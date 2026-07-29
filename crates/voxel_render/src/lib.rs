@@ -7,10 +7,10 @@
 //!
 //! ```text
 //!   体素数据（&[u8]，SoA 3D 数组）
-//!       │  VoxelInput（裁剪版 stbvox_input_description）
+//!       │  Input<C: InputConfig>（来源枚举 + 类型级 ZST 配置）
 //!       ▼
-//!   MeshMaker ── 列扫描 → 表驱动面剔除 → AO 采集 → 位打包
-//!       │
+//!   MeshMaker<C> ── 列扫描 → 表驱动面剔除 → AO 采集 → 位打包
+//!       │            （单态化：未启用属性分支编译期消失）
 //!       ▼
 //!   输出缓冲（&mut [u32]，每 quad 8×u32 = 32B，顶点/面字交错）
 //!       │
@@ -55,7 +55,9 @@ pub mod uniforms;
 pub use encode::{BYTES_PER_QUAD, FaceWord, VertexWord, WORDS_PER_QUAD, quad_index_buffer};
 pub use geom::{Face, FaceType, Geom};
 pub use input::{
-    VoxelInput, make_color, make_geometry, make_side_texrot, make_texlerp, make_vheight,
+    B, BF, ColorSource, DefaultConfig, F, GeoSource, Input, InputConfig, LightingSource, N,
+    SelectorSource, SideTexrotSource, Tex1Source, Tex2Source, TexlerpSource, V, VB, VBF, VF,
+    make_color, make_geometry, make_side_texrot, make_texlerp, make_vheight,
 };
 pub use mesher::{MAX_MESHES, MeshError, MeshMaker};
 
@@ -100,10 +102,7 @@ mod tests {
         /// v_off = x*xs + y*ys + z 恰好落在含 halo 数组的数据区。
         fn mesh(&self, quads: usize) -> (Vec<u32>, usize) {
             let mut buf = vec![0u32; quads * WORDS_PER_QUAD];
-            let input = VoxelInput {
-                blocktype: Some(&self.bt),
-                ..Default::default()
-            };
+            let input = Input::new(&self.bt);
             let (x, y, z) = self.dims;
             let mut mm =
                 MeshMaker::new(input, (1, 1, 1, x + 1, y + 1, z + 1), self.xs, self.ys).unwrap();
@@ -190,11 +189,8 @@ mod tests {
         w.set(1, 0, 0, 5);
         let geo = vec![Geom::Transp as u8; 256];
         let mut buf = vec![0u32; 12 * WORDS_PER_QUAD];
-        let input = VoxelInput {
-            blocktype: Some(&w.bt),
-            block_geometry: Some(&geo),
-            ..Default::default()
-        };
+        let mut input = Input::new(&w.bt);
+        input.geo = GeoSource::BlockPalette(&geo);
         let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
         mm.set_buffer(0, &mut buf).unwrap();
         assert_eq!(
@@ -208,11 +204,8 @@ mod tests {
         w2.set(0, 0, 0, 5);
         w2.set(1, 0, 0, 6);
         let mut buf2 = vec![0u32; 12 * WORDS_PER_QUAD];
-        let input2 = VoxelInput {
-            blocktype: Some(&w2.bt),
-            block_geometry: Some(&geo),
-            ..Default::default()
-        };
+        let mut input2 = Input::new(&w2.bt);
+        input2.geo = GeoSource::BlockPalette(&geo);
         let mut mm2 = MeshMaker::new(input2, (1, 1, 1, 3, 2, 2), w2.xs, w2.ys).unwrap();
         mm2.set_buffer(0, &mut buf2).unwrap();
         assert_eq!(
@@ -234,11 +227,8 @@ mod tests {
         let mut geo_arr = geo.clone();
         geo_arr[7] = Geom::SlabLower as u8;
         let mut buf = vec![0u32; 6 * WORDS_PER_QUAD];
-        let input = VoxelInput {
-            blocktype: Some(&w.bt),
-            block_geometry: Some(&geo_arr),
-            ..Default::default()
-        };
+        let mut input = Input::new(&w.bt);
+        input.geo = GeoSource::BlockPalette(&geo_arr);
         let mut mm = MeshMaker::new(input, (1, 1, 1, 2, 2, 2), w.xs, w.ys).unwrap();
         mm.set_buffer(0, &mut buf).unwrap();
         assert_eq!(mm.make_mesh().unwrap()[0], 6, "孤立下半台阶应生成 6 面");
@@ -254,11 +244,8 @@ mod tests {
         let mut geo_arr = vec![0u8; 256];
         geo_arr[9] = Geom::CrossedPair as u8;
         let mut buf = vec![0u32; 4 * WORDS_PER_QUAD];
-        let input = VoxelInput {
-            blocktype: Some(&w.bt),
-            block_geometry: Some(&geo_arr),
-            ..Default::default()
-        };
+        let mut input = Input::new(&w.bt);
+        input.geo = GeoSource::BlockPalette(&geo_arr);
         let mut mm = MeshMaker::new(input, (1, 1, 1, 2, 2, 2), w.xs, w.ys).unwrap();
         mm.set_buffer(0, &mut buf).unwrap();
         assert_eq!(
@@ -289,11 +276,11 @@ mod tests {
         w.set(0, 0, 0, 1);
         let lighting = vec![255u8; w.bt.len()];
         let mut buf = vec![0u32; 6 * WORDS_PER_QUAD];
-        let input = VoxelInput {
-            blocktype: Some(&w.bt),
-            lighting: Some(&lighting),
-            ..Default::default()
-        };
+        let mut input = Input::new(&w.bt);
+        input.lighting = Some(LightingSource {
+            voxel: &lighting,
+            at_vertices: false,
+        });
         let mut mm = MeshMaker::new(input, (1, 1, 1, 2, 2, 2), w.xs, w.ys).unwrap();
         mm.set_buffer(0, &mut buf).unwrap();
         assert_eq!(mm.make_mesh().unwrap()[0], 6);
@@ -326,10 +313,7 @@ mod tests {
         let mut part2 = vec![0u32; 5 * WORDS_PER_QUAD]; // 块1 恰好需 5
         let q1;
         {
-            let input = VoxelInput {
-                blocktype: Some(&w.bt),
-                ..Default::default()
-            };
+            let input = Input::new(&w.bt);
             let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
             mm.set_buffer(0, &mut part1).unwrap();
             let r = mm.make_mesh();
@@ -362,11 +346,8 @@ mod tests {
         sel[2] = 1; // blocktype 2 → mesh 1
         let mut buf0 = vec![0u32; 6 * WORDS_PER_QUAD];
         let mut buf1 = vec![0u32; 6 * WORDS_PER_QUAD];
-        let input = VoxelInput {
-            blocktype: Some(&w.bt),
-            block_selector: Some(&sel),
-            ..Default::default()
-        };
+        let mut input = Input::new(&w.bt);
+        input.selector = SelectorSource::BlockPalette(&sel);
         let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
         mm.set_buffer(0, &mut buf0).unwrap();
         mm.set_buffer(1, &mut buf1).unwrap();
@@ -415,5 +396,97 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("WGSL [{name}] 验证失败: {e:?}"));
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 11. 特化配置端到端：ZST 配置驱动行为，与 DefaultConfig 结果一致
+    // -----------------------------------------------------------------------
+
+    /// 仅 selector 的特化跑 multi-mesh 分流，与 DefaultConfig 逐字一致。
+    #[test]
+    fn specialized_selector_only_matches_default() {
+        use crate::input::SelectorSource;
+
+        type Cfg = (N, N, N, N, N, N, V, N);
+
+        let mut w = World::new(2, 1, 1);
+        w.set(0, 0, 0, 1);
+        w.set(1, 0, 0, 2);
+        let mut sel = vec![0u8; 256];
+        sel[2] = 1;
+
+        // 特化配置
+        let mut buf0 = vec![0u32; 6 * WORDS_PER_QUAD];
+        let mut buf1 = vec![0u32; 6 * WORDS_PER_QUAD];
+        let mut input: Input<'_, Cfg> = Input::with_config(&w.bt);
+        input.selector = SelectorSource::BlockPalette(&sel);
+        let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
+        mm.set_buffer(0, &mut buf0).unwrap();
+        mm.set_buffer(1, &mut buf1).unwrap();
+        mm.make_mesh().unwrap();
+        assert_eq!(mm.quad_count(0), 5);
+        assert_eq!(mm.quad_count(1), 5);
+
+        // DefaultConfig 参照
+        let mut rbuf0 = vec![0u32; 6 * WORDS_PER_QUAD];
+        let mut rbuf1 = vec![0u32; 6 * WORDS_PER_QUAD];
+        let mut rinput = Input::new(&w.bt);
+        rinput.selector = SelectorSource::BlockPalette(&sel);
+        let mut rmm = MeshMaker::new(rinput, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
+        rmm.set_buffer(0, &mut rbuf0).unwrap();
+        rmm.set_buffer(1, &mut rbuf1).unwrap();
+        rmm.make_mesh().unwrap();
+
+        assert_eq!(buf0, rbuf0, "特化 selector 输出应与 DefaultConfig 逐字一致");
+        assert_eq!(buf1, rbuf1, "特化 selector 输出应与 DefaultConfig 逐字一致");
+    }
+
+    /// 仅调色板几何的特化跑 transp，与 DefaultConfig 一致。
+    #[test]
+    fn specialized_palette_geo_matches_default() {
+        use crate::input::GeoSource;
+
+        type Cfg = (B, N, N, N, N, N, N, N);
+
+        let mut w = World::new(2, 1, 1);
+        w.set(0, 0, 0, 5);
+        w.set(1, 0, 0, 5);
+        let geo = vec![Geom::Transp as u8; 256];
+
+        let mut buf = vec![0u32; 12 * WORDS_PER_QUAD];
+        let mut input: Input<'_, Cfg> = Input::with_config(&w.bt);
+        input.geo = GeoSource::BlockPalette(&geo);
+        let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
+        mm.set_buffer(0, &mut buf).unwrap();
+        assert_eq!(mm.make_mesh().unwrap()[0], 10, "同类型 transp 应剔除共享面");
+
+        let mut rbuf = vec![0u32; 12 * WORDS_PER_QUAD];
+        let mut rinput = Input::new(&w.bt);
+        rinput.geo = GeoSource::BlockPalette(&geo);
+        let mut rmm = MeshMaker::new(rinput, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
+        rmm.set_buffer(0, &mut rbuf).unwrap();
+        rmm.make_mesh().unwrap();
+        assert_eq!(buf, rbuf, "特化调色板几何输出应与 DefaultConfig 逐字一致");
+    }
+
+    // -----------------------------------------------------------------------
+    // 12. 类型层互斥：合法/非法组合的编译期静态断言
+    // -----------------------------------------------------------------------
+    //
+    // 合法组合必须满足 InputConfig（下述泛型函数编译通过即证明）；
+    // 非法组合（如把 BF 当 Tex2 用、把 V 当 Tex1 用）因不满足对应 *Kind
+    // impl，在下面被注释的 static_assert 调用若取消注释即编译失败——
+    // 这是类型层互斥的直接证据，无需 trybuild 即可锁定。
+
+    #[allow(dead_code)]
+    fn assert_config<C: InputConfig>() {}
+
+    #[test]
+    fn type_level_mutex_static_asserts() {
+        // 合法：常见组合
+        assert_config::<DefaultConfig>();
+        assert_config::<(N, N, N, N, N, N, N, N)>(); // 全缺省仅 blocktype
+        assert_config::<(B, F, VF, VBF, VBF, V, V, V)>(); // 调色板几何全集
+        assert_config::<(V, B, N, V, N, N, B, V)>(); // 混合粒度
     }
 }

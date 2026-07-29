@@ -22,7 +22,10 @@
 
 use crate::encode::{FaceWord, VertexWord, WORDS_PER_QUAD};
 use crate::geom::{Face, Geom};
-use crate::input::VoxelInput;
+use crate::input::{
+    ColorKind, DefaultConfig, GeoKind, Input, InputConfig, LightingKind, SelectorKind,
+    SideTexrotKind, Tex2Kind, TexlerpKind,
+};
 use crate::tables::{self, FaceNormal};
 
 /// 网格化错误。
@@ -51,8 +54,11 @@ struct Rot {
 /// 创建时通过 [`MeshMaker::new`] 绑定输入与范围，输出缓冲通过
 /// [`set_buffer`](MeshMaker::set_buffer) 绑定；调用 [`make_mesh`](MeshMaker::make_mesh)
 /// 执行网格化。
-pub struct MeshMaker<'a> {
-    input: VoxelInput<'a>,
+///
+/// 泛型参数 `C` 为类型级输入配置（[`InputConfig`]），单态化后未启用属性的
+/// 分支在编译期消失。
+pub struct MeshMaker<'a, C: InputConfig = DefaultConfig> {
+    input: Input<'a, C>,
 
     // 输入范围（含范围语义与 C 一致：低闭高开，读取 1 体素 halo）
     x0: i32,
@@ -87,20 +93,17 @@ pub struct MeshMaker<'a> {
     cursors: [usize; MAX_MESHES],
 }
 
-impl<'a> MeshMaker<'a> {
+impl<'a, C: InputConfig> MeshMaker<'a, C> {
     /// 创建网格化器。
     ///
     /// - `range` = (x0, y0, z0, x1, y1, z1)，低闭高开；x/y ≤ 127，z ≤ 255。
     /// - `x_stride`/`y_stride`：3D 数组步长（元素），z 恒为 1。
     pub fn new(
-        input: VoxelInput<'a>,
+        input: Input<'a, C>,
         range: (i32, i32, i32, i32, i32, i32),
         x_stride: i32,
         y_stride: i32,
-    ) -> Result<MeshMaker<'a>, MeshError> {
-        if input.blocktype.is_none() {
-            return Err(MeshError::InvalidInput("blocktype 数组必需"));
-        }
+    ) -> Result<MeshMaker<'a, C>, MeshError> {
         let (x0, y0, z0, x1, y1, z1) = range;
         if x1 > 127 || y1 > 127 {
             return Err(MeshError::InvalidInput(
@@ -266,14 +269,12 @@ impl<'a> MeshMaker<'a> {
         let v_off = x * self.x_stride + y * self.y_stride;
         let ns_off = self.y_stride;
         let ew_off = self.x_stride;
-        let bt = self
-            .input
-            .blocktype
-            .ok_or(MeshError::InvalidInput("blocktype 缺失"))?;
+        let bt = self.input.blocktype;
 
         let idx = |o: i32| (v_off + o) as usize;
 
-        if let Some(geo_arr) = self.input.geometry {
+        if C::Geo::PER_VOXEL && self.input.geo_voxel().is_some() {
+            let geo_arr = self.input.geo_voxel().unwrap();
             for z in z0..self.z1 {
                 let zc = idx(z);
                 if bt[zc] != 0
@@ -293,7 +294,8 @@ impl<'a> MeshMaker<'a> {
                     self.make_mesh_for_block_with_geo(x, y, z, v_off + z)?;
                 }
             }
-        } else if let Some(block_geo) = self.input.block_geometry {
+        } else if C::Geo::ANY && self.input.geo_block_palette().is_some() {
+            let block_geo = self.input.geo_block_palette().unwrap();
             for z in z0..self.z1 {
                 let zc = idx(z);
                 if bt[zc] != 0
@@ -333,7 +335,7 @@ impl<'a> MeshMaker<'a> {
     fn make_mesh_for_block(&mut self, x: i32, y: i32, z: i32, v_off: i32) -> Result<(), MeshError> {
         let ns_off = self.y_stride;
         let ew_off = self.x_stride;
-        let bt = self.input.blocktype.unwrap();
+        let bt = self.input.blocktype;
         let base = (v_off) as usize;
 
         let basevert = VertexWord::encode(x as u32, y as u32, (z as u32) << 1, 0, 0);
@@ -441,7 +443,7 @@ impl<'a> MeshMaker<'a> {
     ) -> Result<(), MeshError> {
         let ns_off = self.y_stride;
         let ew_off = self.x_stride;
-        let bt = self.input.blocktype.unwrap();
+        let bt = self.input.blocktype;
 
         let idx = |o: i32| (v_off + o) as usize;
         let cur = idx(0); // v_off 本身
@@ -462,7 +464,8 @@ impl<'a> MeshMaker<'a> {
         let mut ngeo = [0u8; 6];
         let mut nrot = [0u8; 6];
 
-        if let Some(geo_arr) = self.input.geometry {
+        if C::Geo::PER_VOXEL && self.input.geo_voxel().is_some() {
+            let geo_arr = self.input.geo_voxel().unwrap();
             geo = geo_arr[cur];
             for i in 0..6 {
                 ngeo[i] = geo_arr[idx([ew_off, ns_off, -ew_off, -ns_off, 1, -1][i])];
@@ -474,7 +477,7 @@ impl<'a> MeshMaker<'a> {
                 ngeo[i] &= 15;
             }
         } else {
-            let block_geo = self.input.block_geometry.unwrap();
+            let block_geo = self.input.geo_block_palette().unwrap();
             geo = block_geo[cur_bt as usize];
             for i in 0..6 {
                 ngeo[i] = block_geo[nbt[i] as usize];
@@ -748,56 +751,32 @@ impl<'a> MeshMaker<'a> {
         v_off: i32,
         normal: FaceNormal,
     ) -> FaceWord {
-        let bt = self.input.blocktype.unwrap();
         let cur = v_off as usize;
-        let cur_bt = bt[cur];
+        let cur_bt = self.input.blocktype[cur];
         let bt_face = tables::ROTATE_FACE[face as usize][rot.block as usize];
 
         let mut facerot: u32 = rot.facerot as u32;
 
-        let mut color: u32 = match self.input.color {
-            Some(c) => c[cur] as u32,
-            None => 0,
-        };
-
-        let tex1: u32 = if let Some(t) = self.input.block_tex1 {
-            t[cur_bt as usize] as u32
-        } else if let Some(t) = self.input.block_tex1_face {
-            t[cur_bt as usize][bt_face as usize] as u32
-        } else {
-            cur_bt as u32
-        };
-
-        let mut tex2: u32 = if let Some(t) = self.input.block_tex2 {
-            t[cur_bt as usize] as u32
-        } else if let Some(t) = self.input.block_tex2_face {
-            t[cur_bt as usize][bt_face as usize] as u32
-        } else {
+        // 颜色：V 基值 + 调色板非 0 覆盖（C::Color 决定存在哪些粒度）
+        let color: u32 = if C::Color::FLAGS == 0 {
             0
+        } else {
+            self.input.resolve_color(cur, cur_bt, bt_face)
         };
 
-        if let Some(t) = self.input.block_color {
-            let mcol = t[cur_bt as usize];
-            if mcol != 0 {
-                color = mcol as u32;
-            }
-        } else if let Some(t) = self.input.block_color_face {
-            let mcol = t[cur_bt as usize][bt_face as usize];
-            if mcol != 0 {
-                color = mcol as u32;
-            }
-        }
+        // tex1：B/F 调色板，缺省回退 blocktype
+        let tex1: u32 = self.input.resolve_tex1(cur_bt, bt_face);
 
-        if (face as u8) <= Face::South as u8 {
-            if let Some(t) = self.input.side_texrot {
-                facerot = (t[cur] >> (2 * face as u8)) as u32 & 3;
-            } else if let Some(t) = self.input.block_side_texrot {
-                facerot = (t[cur] >> (2 * bt_face)) as u32 & 3;
-            }
-        }
+        // tex2：V > B > F > 0
+        let tex2: u32 = if C::Tex2::FLAGS == 0 {
+            0
+        } else {
+            self.input.resolve_tex2(cur, cur_bt, bt_face)
+        };
 
-        if let Some(t) = self.input.tex2 {
-            tex2 = t[cur] as u32;
+        // side_texrot 仅作用于侧面（E/N/W/S）
+        if C::SideTexrot::ANY && (face as u8) <= Face::South as u8 {
+            facerot = self.input.resolve_facerot(face, cur, bt_face, facerot);
         }
 
         FaceWord::encode(tex1, tex2, color, normal as u32, facerot)
@@ -826,11 +805,12 @@ impl<'a> MeshMaker<'a> {
         // 预计算 AO 值（每顶点 6bit）。必须在 alloc_quad 之前完成，
         // 因为 alloc 借用了 self.buffers，之后无法再访问 self 其它字段。
         let cur = v_off as usize;
-        let ao: [u32; 4] = if let Some(lighting) = self.input.lighting {
-            if self.input.lighting_at_vertices {
+        let ao: [u32; 4] = if let (true, Some(lighting)) = (C::Lighting::ON, self.input.lighting) {
+            if lighting.at_vertices {
                 let mut a = [0u32; 4];
                 for (i, slot) in a.iter_mut().enumerate() {
-                    *slot = (lighting[(v_off + self.cube_vertex_offset[face as usize][i]) as usize]
+                    *slot = (lighting.voxel
+                        [(v_off + self.cube_vertex_offset[face as usize][i]) as usize]
                         & 63) as u32;
                 }
                 a
@@ -840,7 +820,7 @@ impl<'a> MeshMaker<'a> {
                     let vamb_base = cur + self.cube_vertex_offset[face as usize][i] as usize;
                     let mut total: u32 = 0;
                     for j in 0..4 {
-                        total += lighting[(vamb_base as i32
+                        total += lighting.voxel[(vamb_base as i32
                             + self.vertex_gather_offset[face as usize][j])
                             as usize] as u32;
                     }
@@ -866,35 +846,38 @@ impl<'a> MeshMaker<'a> {
     }
 
     /// 对应 C 中 texlerp 解析链（裁剪后保留：block_texlerp / block_texlerp_face / texlerp / 默认 7）。
+    /// 优先级 B > F > V > 默认；`C::Texlerp::FLAGS` 决定存在哪些粒度。
     fn compute_texlerp(&self, rot: Rot, face: Face, v_off: i32) -> [VertexWord; 4] {
-        let bt = self.input.blocktype.unwrap();
         let cur = v_off as usize;
-        let cur_bt = bt[cur];
+        let cur_bt = self.input.blocktype[cur];
 
-        if let Some(t) = self.input.block_texlerp {
-            let val = t[cur_bt as usize] as u32;
-            return [VertexWord::encode(0, 0, 0, 0, val); 4];
-        }
-        if let Some(t) = self.input.block_texlerp_face {
-            let bt_face = tables::ROTATE_FACE[face as usize][rot.block as usize];
-            let val = t[cur_bt as usize][bt_face as usize] as u32;
-            return [VertexWord::encode(0, 0, 0, 0, val); 4];
-        }
-        if let Some(t) = self.input.texlerp {
-            let facelerp = (t[cur] >> tables::FACE_LERP[face as usize]) & 3;
-            if facelerp == 3 {
-                // use_vert：v0.1 无 texlerp_vert3，走 vert_lerp_for_simple 分支
-                let mut out = [VertexWord::default(); 4];
-                for (i, slot) in out.iter_mut().enumerate() {
-                    let off = self.cube_vertex_offset[face as usize][i];
-                    let v = tables::VERT_LERP_FOR_SIMPLE[(t[(v_off + off) as usize] >> 6) as usize]
-                        as u32;
-                    *slot = VertexWord::encode(0, 0, 0, 0, v);
+        if C::Texlerp::FLAGS != 0 {
+            if let Some(t) = self.input.texlerp.block {
+                let val = t[cur_bt as usize] as u32;
+                return [VertexWord::encode(0, 0, 0, 0, val); 4];
+            }
+            if let Some(t) = self.input.texlerp.block_face {
+                let bt_face = tables::ROTATE_FACE[face as usize][rot.block as usize];
+                let val = t[cur_bt as usize][bt_face as usize] as u32;
+                return [VertexWord::encode(0, 0, 0, 0, val); 4];
+            }
+            if let Some(t) = self.input.texlerp.voxel {
+                let facelerp = (t[cur] >> tables::FACE_LERP[face as usize]) & 3;
+                if facelerp == 3 {
+                    // use_vert：v0.1 无 texlerp_vert3，走 vert_lerp_for_simple 分支
+                    let mut out = [VertexWord::default(); 4];
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        let off = self.cube_vertex_offset[face as usize][i];
+                        let v = tables::VERT_LERP_FOR_SIMPLE
+                            [(t[(v_off + off) as usize] >> 6) as usize]
+                            as u32;
+                        *slot = VertexWord::encode(0, 0, 0, 0, v);
+                    }
+                    return out;
+                } else {
+                    let v = tables::VERT_LERP_FOR_FACE_LERP[facelerp as usize] as u32;
+                    return [VertexWord::encode(0, 0, 0, 0, v); 4];
                 }
-                return out;
-            } else {
-                let v = tables::VERT_LERP_FOR_FACE_LERP[facelerp as usize] as u32;
-                return [VertexWord::encode(0, 0, 0, 0, v); 4];
             }
         }
         // 默认：完全不混合 tex2
@@ -907,10 +890,9 @@ impl<'a> MeshMaker<'a> {
 
     /// 选择输出 mesh（对应 C 中 selector / block_selector / default_mesh 链）。
     fn select_mesh(&self, v_off: i32, bt: u8) -> usize {
-        if let Some(s) = self.input.selector {
-            (s[v_off as usize] & 15) as usize
-        } else if let Some(s) = self.input.block_selector {
-            (s[bt as usize] & 15) as usize
+        if C::Selector::ANY {
+            self.input
+                .resolve_selector(v_off as usize, bt, self.default_mesh)
         } else {
             self.default_mesh
         }

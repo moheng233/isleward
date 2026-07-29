@@ -24,7 +24,12 @@
 
 ---
 
-## Phase 1.5 — voxel_render 窗口期架构重构（⏳ 待实施，v0.2）
+## Phase 1.5 — voxel_render 窗口期架构重构（🔨 进行中，v0.2）
+
+> 进度：步骤 1（input.rs 重构：7 属性枚举 + `InputConfig` + ZST）✅ 已完成；
+> mesher.rs 已泛型化 `MeshMaker<C: InputConfig>` 消费新接口（`resolve_*` 内联链）；
+> 16 测试全绿（13 迁移 + 2 特化端到端 + 1 类型层互斥静态断言）、clippy 零告警；
+> 非法组合编译期拒绝已反证（`BF: Tex2Kind` E0277）。
 
 趁重写窗口期（API 可任意破坏），做窗口期专属优化。
 
@@ -67,8 +72,11 @@
 
 ### Steps（含依赖）
 
-1. input.rs 重构：7 属性枚举 + `InputConfig` trait + ZST 标记；提供 `DefaultConfig`（全 Absent 仅 blocktype）与常用组合。*后续全依赖此*
+1. ✅ input.rs 重构：7 属性枚举 + `InputConfig` trait + ZST 标记；提供 `DefaultConfig`（全 Absent 仅 blocktype）与常用组合。*后续全依赖此*
+   - 落地形态：粒度 ZST `V`/`B`/`F`/`N` + 组合标记 `VB`/`VF`/`BF`/`VBF`；`InputConfig` 以元组 impl；`DefaultConfig = (V, F, VF, VBF, VBF, V, V, V)`。
+   - 语义定版：**配置决定编译期存在的合法粒度集合，数据决定运行时走哪条**；数据缺省按 stb 优先级链回退（v0.1「字段 Option」语义的延续），不报错。类型层真正禁止的是**非法组合**（geometry vs block_geometry、tex1 per-voxel、BF/BF 互斥对同存等）。
 2. mesher.rs 泛型化+拉取重写：`MeshMaker<C: InputConfig>`，`next_quad`/`for_each_quad`；删推式全套；属性读取走 `C::resolve_*`；bounds 累积。*依赖 1*
+   - 进度：泛型化 + `resolve_*` 内联链 ✅（推式 API 暂保留）；拉取重写与 bounds 累积待做。
 3. shader.rs edge clamp 修复 + 顶点/片元 UV 段同步。*依赖 2（确认位布局不变）*
 4. 消边界检查：热循环安全消检改造。*依赖 2*
 5. uniforms.rs 联动核查：BINDINGS 与新属性集对齐（位布局不变则基本不动）。

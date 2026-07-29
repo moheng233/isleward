@@ -1,0 +1,136 @@
+# Isleward 体素渲染引擎 — 实施计划
+
+> 本文档是项目级持久计划，记录各阶段目标、已拍板决策与实施步骤。
+> 触发重构的背景：stb_voxel_render.h（2015 C）受单头文件/零依赖限制，自带大量 `@OPTIMIZE`/`@TODO` 已知缺陷；用 Rust 重写时顺手做掉一批优化。本项目**不受**原版"单头文件、零依赖"约束——能提性能/内存效率的依赖可引入。
+> 坐标系沿用 stb：X 右、Y 前、Z 上，Z 轴连续存储。
+
+---
+
+## 总目标
+
+从 stb_voxel_render.h（v0.89）迁移核心网格化算法到纯 Rust 库 `voxel_render`：逐面剔除（非贪心）、32bit 顶点 + 32bit 面数据打包（stb mode 0，32B/quad）、半兰伯特环境光 + AO、双纹理层 + 调色板、crossed_pair 植物。渲染后端 **wgpu + WGSL**；ECS 选型 `hecs`；异步 tokio；序列化 serde + bincode v2。
+**明确不含 vheight 顶点高度地形**（Geom 仅保留编号占位）。
+
+---
+
+## Phase 1 — voxel_render v0.1 纯库（✅ 已完成）
+
+保真移植 + 全绿测试基线。`cargo test -p voxel_render` 13 测试通过、`cargo clippy --all-targets -D warnings` 零告警。
+
+- `tables.rs` 全部 C 静态表 const 化移植；`geom.rs`/`encode.rs` 位打包 newtype；`input.rs` 全 Option `VoxelInput`；`mesher.rs` `MeshMaker` 列扫描/剔除/AO/BufferFull 续传；`shader.rs` WGSL 顶点/片元/alpha-only + `combine_fragment` 占位符拼接；`uniforms.rs` BINDINGS 绑定布局 + 默认值访问器。
+- 验证：位打包字面展开、共享面剔除、3×3×3 外壳快筛、transp 互遮、slab/slope/crossed_pair、AO `(total+2)>>4` 量化、BufferFull 分段==一次、multi-mesh 分流、WGSL 6 组合 naga 校验。
+- v0.1 特性裁剪：solid/transp/slab/slope/crossed_pair/force/knockout + 双纹理 + 调色板 + texlerp + AO；不含 vheight、overlay/ecolor/color2/3、20B/quad 紧凑模式。
+- 与 stb 有意偏差（保真清单）：side_texrot 加 `&3` 掩码；block_side_texrot 按 C 原样以 v_off 索引；selector/block_selector 均 `&15`。
+
+---
+
+## Phase 1.5 — voxel_render 窗口期架构重构（⏳ 待实施，v0.2）
+
+趁重写窗口期（API 可任意破坏），做窗口期专属优化。
+
+### 范围（已拍板）
+
+- **做**：#1+#2 编译期特化+输入 ADT、#3 拉取式输出、#7 已知缺陷修复、#12/#13后半 消边界检查（安全手法）。
+- **排除**：#4 vheight、#5 贪心合并、#6 分层跳过、#8 调色板存储、#9 AoS、#11 压缩（均划给 Phase 2 chunk 数据层，本轮不建 voxel_core）。
+
+### 已拍板决策
+
+| 决策点 | 选择 | 影响 |
+|---|---|---|
+| 特化机制 | 泛型 trait 配置 `MeshMaker<C: InputConfig>` 单态化 | 每属性组合一份特化码，零运行时分支；API 泛型化 |
+| 拉取式输出 | 仅拉取式，废弃推式 set_buffer/make_mesh | 重写 BufferFull/续传测试 |
+| 消边界检查 | 安全手法优先，不用 unsafe | 迭代器/chunks_exact/局部重切片；消检不彻底可接受 |
+| 验证 | 迁移+扩展现有 13 测试 | 逐字对照断言原样保留 |
+
+### 架构设计
+
+**A. 输入 ADT（#2）+ 编译期特化（#1）**
+- 22 个 `Option<&[u8]>` 字段 → 每属性一个枚举：`TexSource`/`GeoSource`/`ColorSource`/`TexlerpSource`/`SideTexrotSource`/`SelectorSource`/`LightingSource`。互斥关系（geometry vs block_geometry 等 7 对）类型层互斥，编译期禁止非法组合。
+- `InputConfig` trait 聚合为类型级配置，ZST 标记"启用哪些属性 + 来源粒度"；`MeshMaker<C: InputConfig>` 单态化，未启用属性分支编译期消失。
+- 优先级链（per-voxel > per-blocktype统一 > per-blocktype×6面 > 默认）从 if/else 串变为各枚举 `resolve(v_off, bt, face) -> u32` 内联方法。
+- 数据载荷（枚举持 `&[u8]`）与配置（ZST）分离；同数据可配不同特化，切片生命周期独立于泛型参数。
+
+**B. 拉取式输出（#3）**
+- `next_quad(&mut self) -> Option<Quad>` / `for_each_quad(&mut self, f: impl FnMut(Quad))`，逐面 yield `[u32; 8]`（交错顶点/面字）。
+- 废弃 `set_buffer`/`make_mesh`/`alloc_quad`/`ensure_quad_capacity`/`cursors`/BufferFull 续传；游标改为内部迭代状态（cur_x/y/z + 当前块待生成面队列），天然支持续传式拉取。
+- multi-mesh：`Quad` 附带 mesh 索引（selector 链结果），调用方分桶，或 `next_quad_for(mesh)` 过滤。
+- 收益：消除峰值内存与"整块生成完再拷贝"延迟尖刺；`alloc_quad` 借用冲突随之消失。
+
+**C. 已知缺陷修复（#7）**
+- bounds 跨 append 累积：`generated_bounds: Option<Aabb>` 随 yield 增长，`bounds()` 返回已生成内容真实 AABB（修复 stb"只记最后 range"）。
+- edge clamp 1.0 边界绕回：顶点着色器 UV 向面中心偏移再取模，片元 texgen 段同步。
+- 斜坡光照/AO 按实际顶点采集：vheight 路径，范围外不做。
+
+**D. 消边界检查（#12/#13后半，安全手法）**
+- 热循环（列扫描邻居、AO 16 次采集、调色板索引）改迭代器/定长窗口/chunks_exact，让编译器消检；查表索引用编译期已知维度访问。
+- 不用 unsafe / get_unchecked；SIMD（u64 位图批测 / std::simd）本轮不做（依赖 chunk 层位图 #8，无 profile 依据）。
+
+### Steps（含依赖）
+
+1. input.rs 重构：7 属性枚举 + `InputConfig` trait + ZST 标记；提供 `DefaultConfig`（全 Absent 仅 blocktype）与常用组合。*后续全依赖此*
+2. mesher.rs 泛型化+拉取重写：`MeshMaker<C: InputConfig>`，`next_quad`/`for_each_quad`；删推式全套；属性读取走 `C::resolve_*`；bounds 累积。*依赖 1*
+3. shader.rs edge clamp 修复 + 顶点/片元 UV 段同步。*依赖 2（确认位布局不变）*
+4. 消边界检查：热循环安全消检改造。*依赖 2*
+5. uniforms.rs 联动核查：BINDINGS 与新属性集对齐（位布局不变则基本不动）。
+6. 测试迁移+扩展：13 测试迁到泛型+拉取 API；BufferFull/续传改"分次拉取逐字==一次"；保留全部逐字对照；新增非法组合编译期拒绝测试。*依赖 2-5*
+7. lib.rs 文档更新：泛型配置/拉取协议/缺陷修复清单。*依赖 6*
+
+### 关键文件
+
+- `crates/voxel_render/src/input.rs` — 全重写（#1/#2 核心）
+- `crates/voxel_render/src/mesher.rs` — 泛型化+拉取重写；bounds 累积；消边界检查
+- `crates/voxel_render/src/shader.rs` — edge clamp 修复
+- `crates/voxel_render/src/uniforms.rs` — BINDINGS 联动核查
+- `crates/voxel_render/src/lib.rs` — 测试迁移+文档；`encode.rs`/`tables.rs`/`geom.rs` 基本不动
+- `crates/voxel_render/Cargo.toml` — 评估 `trybuild` dev-dep；运行时仍零依赖
+
+### 验证
+
+1. `cargo test -p voxel_render` 全绿（迁移 13 测试 + 新增分次拉取逐字==一次 + WGSL 6 组合 naga 校验）
+2. `cargo clippy -p voxel_render --all-targets -- -D warnings` 零告警
+3. 逐字回归锁：单块 6 quad 顶点四元组、crossed_pair 法线序列、AO `(total+2)>>4`、位打包字面展开式——原样通过
+4. （可选）trybuild 编译失败测试：非法属性组合拒绝编译
+5. edge clamp 正确性留待 Phase 2 wgpu 实机渲染验证
+
+### 遗留设计风险
+
+1. **`InputConfig` 形状**：若每属性独立泛型参数会组合爆炸；建议单 trait 聚合 + 关联常量 + 预定义常用 ZST 组合（牺牲一点组合自由度换可用性）。步骤 1 需先定 trait 形状，是最真实的返工风险点。
+2. **拉取式与未来并行**：拉取器是单 maker 状态机，跨 chunk 并行 = 每线程一个实例（#15 结构分离已具备），本轮不实现并行但不阻碍。
+3. **"分次拉取==一次"**的"分段"含义：不再是换缓冲，而是"拉到一半停下再继续"，产出序列须逐字一致（拉取模型天然保证，测试仅锁定）。
+
+---
+
+## Phase 2 — voxel_core + wgpu demo（后续里程碑，仅记录方向）
+
+1. `voxel_core`：`Chunk<const N>`（SoA 列）、`BlockPalette`、**chunk 数据层优化**（#6 分层跳过/非空计数、#8 调色板存储+实心位图、#9 AoS 热数据、#11 zstd 压缩）；serde derive + bincode v2 编解码单测；hecs 组件 `ChunkPos`/`ChunkData`/`DirtyMesh` 与系统函数原型。
+2. `voxel_render_wgpu`：winit 窗口 + wgpu 设备初始化（tokio runtime）、shader module 从 `shader::*_WGSL` 创建、vertex buffer（`&[u32]` bytemuck cast）+ 共享 index buffer 上传、bind group 按 `uniforms::BINDINGS` 建立、texture array 从 `image` 解码 PNG 图集上传、render pass（先单 chunk 后多 chunk frustum culling）、飞行相机。消费 Phase 1.5 的拉取式输出做 staging belt 流式上传。
+3. tokio 集成：`tokio::fs` + bincode 异步 chunk 读写；rayon spawn 网格化 → channel 回传（每线程一个 `MeshMaker<C>` 实例）；纹理异步加载。
+
+### 后续依赖建议（v0.2+，现在不引入）
+
+| 用途 | 推荐 crate |
+|---|---|
+| 渲染 | `wgpu = "24"`（Windows 默认 DX12 后端） |
+| 窗口 | `winit = "0.30"` |
+| ECS | `hecs = "0.10"` |
+| 异步 | `tokio = { version = "1", features = ["fs","rt-multi-thread","sync","net"] }`（设备一次性初始化可备选 `pollster`） |
+| 序列化 | `serde = { version="1", features=["derive"] }` + `bincode = "2"`（用 `serde` feature + `bincode::serde::encode_to_vec` + `config::standard()` 定版） |
+| 数学 | `glam = "0.29"` |
+| 并行网格化 | `rayon = "1"` |
+| 纹理图集解码 | `image = "0.25"` |
+| 切片 cast | `bytemuck`（`&[u32]→&[u8]` 供 `queue.write_buffer`） |
+| 噪声地形 | `noise = "0.9"`（v0.3） |
+| chunk 压缩 | `lz4_flex` 或 `zstd` |
+| 日志 | `tracing` + `tracing-subscriber` |
+
+**明确不需要**：`raylib-rs`（已弃后端）、`nalgebra`（glam 足够）、`bevy_ecs`（已选 hecs）。
+
+---
+
+## 全局约束
+
+- **voxel_render 分层铁律**：不依赖 hecs/tokio/wgpu/serde——纯数据输入、拉取式产出；WGSL 仅以字符串常量导出，crate 不编译不使用。上层 `voxel_render_wgpu` 负责 pipeline/上传/绑定。
+- **naga 仅 dev-dependency**（`features = ["wgsl-in"]`），运行时零依赖承诺不变。
+- **位布局/查表/WGSL 解包常数是 shader 与 Rust 的硬契约**，任何改动需同步两侧。
+- 坐标系：X 右、Y 前、Z 上；3D 数组 Z 连续存储；x/y ≤ 127，z ≤ 255（z 半格精度，内部 <<1）。
+- AGENTS.md 铁律：中文输出；每步行动前先声明；不静默简化/掩盖问题；外部依赖三方验证。

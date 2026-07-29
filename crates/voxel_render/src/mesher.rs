@@ -35,10 +35,14 @@ use crate::input::{
 use crate::tables::{self, FaceNormal};
 
 /// 网格化错误。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(thiserror::Error, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MeshError {
-    /// 输入无效（如范围越界）。
-    InvalidInput(&'static str),
+    /// x/y 范围超过 127（7 bit 坐标限制）。
+    #[error("x/y 范围超过 127（7 bit 坐标限制）")]
+    XyRangeExceeded,
+    /// z 范围超过 255。
+    #[error("z 范围超过 255")]
+    ZRangeExceeded,
 }
 
 /// 输出 mesh 槽位（opaque=0 / transparent=1，对应 C 的 STBVOX_MAX_MESHES=2）。
@@ -134,12 +138,10 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
     ) -> Result<MeshMaker<'a, C>, MeshError> {
         let (x0, y0, z0, x1, y1, z1) = range;
         if x1 > 127 || y1 > 127 {
-            return Err(MeshError::InvalidInput(
-                "x/y 范围超过 127（7 bit 坐标限制）",
-            ));
+            return Err(MeshError::XyRangeExceeded);
         }
         if z1 > 255 {
-            return Err(MeshError::InvalidInput("z 范围超过 255"));
+            return Err(MeshError::ZRangeExceeded);
         }
 
         let mut cube_vertex_offset = [[0; 4]; 6];

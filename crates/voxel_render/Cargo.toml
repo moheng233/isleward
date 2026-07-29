@@ -5,8 +5,7 @@ edition.workspace = true
 description = "体素网格化引擎，移植自 stb_voxel_render.h (v0.89)，纯数据-in-数据-out，零运行时依赖"
 
 [dependencies]
-# 零运行时依赖 —— 本 crate 只操作 &[u8] / &mut [u32]
+thiserror = "2.0.19"
 
 [dev-dependencies]
-# 仅用于单元测试中对导出的 WGSL 字符串做语法解析与验证
 naga = { version = "30", features = ["wgsl-in"] }

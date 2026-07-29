@@ -110,9 +110,10 @@ pub struct MeshMaker<'a, C: InputConfig = DefaultConfig> {
     pos_y: i32,
     pos_z: i32,
 
-    // 列游标：下一个待扫描列（拉取模型按 quad 粒度停，无需 C 的 cur_z 列内断点）
+    // 列游标：下一个待扫描列；cur_z 为列内续扫位置（逐块产出后记住断点）
     cur_x: i32,
     cur_y: i32,
+    cur_z: i32,
 
     default_mesh: usize,
 
@@ -173,6 +174,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
             pos_z: 0,
             cur_x: x0,
             cur_y: y0,
+            cur_z: z0,
             default_mesh: 0,
             pending: [Quad {
                 mesh: 0,
@@ -253,20 +255,22 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         }
     }
 
-    /// 推进列游标，生成下一列的面填入 `pending`；全部扫完返回 `false`。
+    /// 推进列游标，生成下一块的面填入 `pending`；全部扫完返回 `false`。
     ///
-    /// 不变量：`(cur_x, cur_y)` 恒为"下一个待扫描列"。拉到一半停下时游标
-    /// 停在该列之后，下次从下一列继续——产出序列与一次拉完逐字一致。
+    /// 不变量：`(cur_x, cur_y, cur_z)` 恒为"下一个待扫描块"；`cur_z == z0`
+    /// 表示处于列首（需切片重取），否则为列内续扫断点。逐块产出保证
+    /// `pending` 单块队列（≤10）不溢出——拉到一半停下再继续产出序列逐字一致。
     fn advance_columns(&mut self) -> bool {
         while self.cur_x < self.x1 {
             while self.cur_y < self.y1 {
                 let (x, y) = (self.cur_x, self.cur_y);
-                // 先推进游标再扫描：扫描填入 pending 后游标已指向下一列
-                self.cur_y += 1;
-                self.make_mesh_for_column(x, y, self.z0);
-                if self.pending_len > 0 {
+                if self.make_mesh_for_column(x, y) {
+                    // 产出一块的面；游标由 make_mesh_for_column 推进
                     return true;
                 }
+                // 整列无产出（或已扫完）：换下一列，cur_z 复位
+                self.cur_y += 1;
+                self.cur_z = self.z0;
             }
             self.cur_y = self.y0;
             self.cur_x += 1;
@@ -278,7 +282,14 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
     // 列扫描（对应 C 的 stbvox_make_mesh_for_column）
     // -----------------------------------------------------------------------
 
-    fn make_mesh_for_column(&mut self, x: i32, y: i32, z0: i32) {
+    /// 从 `cur_z` 起扫描当前列，产出第一个有可见面的块后返回 `true`；
+    /// 扫到列尾仍无产出返回 `false`（调用方据此换列）。
+    ///
+    /// 逐块产出：每调用一次至多向 `pending` 填一个块的面（≤10），
+    /// 避免一次性扫整列撑爆单块小队列（16×16 地形单列顶+侧面可超 10 面）。
+    /// 扫描下界取自 `self.cur_z`（列首为 `z0`，续扫为上一块之后）。
+    fn make_mesh_for_column(&mut self, x: i32, y: i32) -> bool {
+        let z0 = self.cur_z;
         let v_off = x * self.x_stride + y * self.y_stride;
         let ns_off = self.y_stride;
         let ew_off = self.x_stride;
@@ -287,17 +298,20 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         let idx = |o: i32| (v_off + o) as usize;
 
         // z 连续存储：列内 6 邻居检测可用 3 元素窗口批量表达，一次边界检查
-        // 覆盖三个元素（中心 + z±1 halo）。切片取 [z0-1, z1+1) 共 z1-z0+2 个，
-        // 中心为 col[1..len-1]，与邻居窗口逐一对齐；中心非空检测保持独立迭代器
-        // 以保真 C 的短路求值语义。（消边界检查 #12：迭代器/窗口替代逐元素索引）
-        let col = &bt[idx(z0 - 1)..idx(self.z1 + 1)];
-        let neigh = col.windows(3);
-        let center = col[1..col.len() - 1].iter();
+        // 覆盖三个元素（中心 + z±1 halo）。切片须从列首 z0（self.z0）起取
+        // 以含下 halo；中心与邻居窗口逐一对齐；中心非空检测保持独立迭代器
+        // 以保真 C 的短路求值语义。续扫（cur_z > z0）时窗口跳过已产出块，
+        // 邻居 halo 仍按绝对 z 取，不受影响。（消边界检查 #12）
+        let col = &bt[idx(self.z0 - 1)..idx(self.z1 + 1)];
+        // 续扫起点相对列首的偏移
+        let skip = (self.cur_z - self.z0) as usize;
+        let neigh = col.windows(3).skip(skip);
+        let center = col[1..col.len() - 1].iter().skip(skip);
 
         if C::Geo::PER_VOXEL && self.input.geo_voxel().is_some() {
             let geo_arr = self.input.geo_voxel().unwrap();
-            let gcol = &geo_arr[idx(z0 - 1)..idx(self.z1 + 1)];
-            let mut gz = gcol.windows(3).zip(neigh.clone());
+            let gcol = &geo_arr[idx(self.z0 - 1)..idx(self.z1 + 1)];
+            let mut gz = gcol.windows(3).skip(skip).zip(neigh.clone());
             for ((z, c), (gw, nw)) in (z0..self.z1).zip(center).zip(&mut gz) {
                 if *c != 0
                     && (nw[0] == 0
@@ -313,6 +327,11 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         || gw[2] & 15 == 0)
                 {
                     self.make_mesh_for_block_with_geo(x, y, z, v_off + z);
+                    // 逐块产出：该块若有面（pending 非空）即停，游标指向块后
+                    if self.pending_len > 0 {
+                        self.cur_z = z + 1;
+                        return true;
+                    }
                 }
             }
         } else if C::Geo::ANY && self.input.geo_block_palette().is_some() {
@@ -327,6 +346,10 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         || block_geo[nw[2] as usize] != Geom::Solid as u8)
                 {
                     self.make_mesh_for_block_with_geo(x, y, z, v_off + z);
+                    if self.pending_len > 0 {
+                        self.cur_z = z + 1;
+                        return true;
+                    }
                 }
             }
         } else {
@@ -341,9 +364,15 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         || nw[2] == 0)
                 {
                     self.make_mesh_for_block(x, y, z, v_off + z);
+                    if self.pending_len > 0 {
+                        self.cur_z = z + 1;
+                        return true;
+                    }
                 }
             }
         }
+        // 整列扫完仍无产出
+        false
     }
 
     // -----------------------------------------------------------------------

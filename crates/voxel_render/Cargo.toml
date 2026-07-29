@@ -9,3 +9,7 @@ thiserror = "2.0.19"
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
+# ggez_demo 示例：ggez 0.10 使用 wgpu 29，直接依赖同版本 wgpu 以共享类型
+ggez = { version = "0.10", default-features = false }
+wgpu = "29"
+bytemuck = { version = "1", features = ["derive"] }

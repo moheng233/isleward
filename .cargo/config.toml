@@ -1,0 +1,9 @@
+[build]
+build-dir = "build"
+
+[unstable]
+build-dir-new-layout = true
+codegen-backend = true
+
+[profile.dev]
+codegen-backend = "cranelift"

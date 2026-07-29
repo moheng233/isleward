@@ -4,21 +4,27 @@
 //!
 //! | C 函数 | Rust 方法 |
 //! |---|---|
-//! | `stbvox_make_mesh` | [`MeshMaker::make_mesh`] |
+//! | `stbvox_make_mesh` | [`MeshMaker::for_each_quad`] / [`MeshMaker::next_quad`] |
 //! | `stbvox_make_mesh_for_column` | [`MeshMaker::make_mesh_for_column`] |
 //! | `stbvox_make_mesh_for_block` | [`MeshMaker::make_mesh_for_block`] |
 //! | `stbvox_make_mesh_for_block_with_geo` | [`MeshMaker::make_mesh_for_block_with_geo`] |
 //! | `stbvox_make_mesh_for_face` | [`MeshMaker::make_mesh_for_face`] |
 //! | `stbvox_compute_mesh_face_value` | [`MeshMaker::compute_mesh_face_value`] |
-//! | `stbvox_get_quad_vertex_pointer` | [`MeshMaker::alloc_quad`] |
+//! | `stbvox_get_quad_vertex_pointer` | [`MeshMaker::emit_quad`]（内部） |
 //! | `stbvox_get_transform` / `stbvox_get_bounds` | [`MeshMaker::transform`] / [`MeshMaker::bounds`] |
 //!
-//! ## 输出缓冲模型
+//! ## 拉取式输出模型（Phase 1.5 #3）
 //!
-//! stb 直接把顶点写入调用方提供的原始内存；Rust 版写 `&mut [u32]`，
-//! 每 mesh 一个缓冲，quad 按 8 个 u32（4 顶点 + 4 面字交错）排布。
-//! 缓冲写满时返回 [`MeshError::BufferFull`]，内部游标 `cur_*` 保持断点，
-//! 调用方更换缓冲后再次调用 [`make_mesh`](MeshMaker::make_mesh) 即可续传。
+//! 推式缓冲（`set_buffer`/`make_mesh`/BufferFull 续传）已废弃。`MeshMaker`
+//! 是一个状态机：每次调用 [`next_quad`](MeshMaker::next_quad) 产出一个
+//! [`Quad`]（值类型，附 mesh 索引），直到返回 `None`。
+//!
+//! - **续传天然成立**：状态机驱动（列游标 + 块内待生成面小队列），
+//!   "拉到一半停下再继续"产出序列逐字一致，无需 BufferFull 断点协议。
+//! - **multi-mesh**：`Quad::mesh` 即 selector 链结果，调用方按此分桶；
+//!   不再需要预绑定多个缓冲。
+//! - **bounds 累积（#7 修复）**：[`bounds`](MeshMaker::bounds) 返回**已生成**
+//!   内容的真实 AABB（随 yield 增长），而非 stb"只记最后 range"。
 
 use crate::encode::{FaceWord, VertexWord, WORDS_PER_QUAD};
 use crate::geom::{Face, Geom};
@@ -31,14 +37,33 @@ use crate::tables::{self, FaceNormal};
 /// 网格化错误。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MeshError {
-    /// 输出缓冲已满。保存断点后可换缓冲续传。
-    BufferFull,
-    /// 输入无效（如缺少 blocktype、范围越界）。
+    /// 输入无效（如范围越界）。
     InvalidInput(&'static str),
 }
 
 /// 输出 mesh 槽位（opaque=0 / transparent=1，对应 C 的 STBVOX_MAX_MESHES=2）。
 pub const MAX_MESHES: usize = 2;
+
+/// 单个 quad 的产出单元（32B 顶点/面字交错 + mesh 索引）。
+///
+/// `words` 布局与 stb mode 0 一致：`[v0, f, v1, f, v2, f, v3, f]`。
+/// 值类型产出，消费方零拷贝解包写入顶点缓冲。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Quad {
+    /// 输出 mesh 索引（selector 链结果，0..MAX_MESHES）。
+    pub mesh: u8,
+    /// 8 个 u32：4 顶点字与 4 面字交错。
+    pub words: [u32; WORDS_PER_QUAD],
+}
+
+/// 轴对齐包围盒（已生成 mesh 内容，随 yield 累积）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Aabb {
+    /// 最小角（全局坐标）。
+    pub min: [f32; 3],
+    /// 最大角（全局坐标）。
+    pub max: [f32; 3],
+}
 
 /// C 中 `stbvox_rotate` 的等价物：4 组 2-bit 旋转。
 #[derive(Clone, Copy, Default)]
@@ -51,9 +76,9 @@ struct Rot {
 
 /// 网格化器。对应 C 的 `stbvox_mesh_maker`。
 ///
-/// 创建时通过 [`MeshMaker::new`] 绑定输入与范围，输出缓冲通过
-/// [`set_buffer`](MeshMaker::set_buffer) 绑定；调用 [`make_mesh`](MeshMaker::make_mesh)
-/// 执行网格化。
+/// 创建时通过 [`MeshMaker::new`] 绑定输入与范围；反复调用
+/// [`next_quad`](MeshMaker::next_quad) 拉取产出，或用
+/// [`for_each_quad`](MeshMaker::for_each_quad) 一次性遍历。
 ///
 /// 泛型参数 `C` 为类型级输入配置（[`InputConfig`]），单态化后未启用属性的
 /// 分支在编译期消失。
@@ -61,7 +86,7 @@ pub struct MeshMaker<'a, C: InputConfig = DefaultConfig> {
     input: Input<'a, C>,
 
     // 输入范围（含范围语义与 C 一致：低闭高开，读取 1 体素 halo）
-    x0: i32,
+    // 注：x0 仅参与 cur_x 初始化，扫描下界由 cur_x 承载，故不单独留存。
     y0: i32,
     z0: i32,
     x1: i32,
@@ -81,16 +106,19 @@ pub struct MeshMaker<'a, C: InputConfig = DefaultConfig> {
     pos_y: i32,
     pos_z: i32,
 
-    // 续传游标（对应 C 的 cur_x/cur_y/cur_z）
+    // 列游标：下一个待扫描列（拉取模型按 quad 粒度停，无需 C 的 cur_z 列内断点）
     cur_x: i32,
     cur_y: i32,
-    cur_z: i32,
 
     default_mesh: usize,
 
-    // 输出缓冲：每 mesh 一个 u32 切片 + 写入游标（u32 单位）
-    buffers: [Option<&'a mut [u32]>; MAX_MESHES],
-    cursors: [usize; MAX_MESHES],
+    // 块内待生成面小队列（一个块最多 6 quad；crossed_pair 4 + 潜在 6 也 ≤ 10）
+    pending: [Quad; 10],
+    pending_len: usize,
+    pending_pos: usize,
+
+    // 已生成内容的真实包围盒（#7 修复：随 yield 累积）
+    generated_bounds: Option<Aabb>,
 }
 
 impl<'a, C: InputConfig> MeshMaker<'a, C> {
@@ -129,7 +157,6 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
 
         Ok(MeshMaker {
             input,
-            x0,
             y0,
             z0,
             x1,
@@ -144,10 +171,14 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
             pos_z: 0,
             cur_x: x0,
             cur_y: y0,
-            cur_z: z0,
             default_mesh: 0,
-            buffers: [None, None],
-            cursors: [0; MAX_MESHES],
+            pending: [Quad {
+                mesh: 0,
+                words: [0; WORDS_PER_QUAD],
+            }; 10],
+            pending_len: 0,
+            pending_pos: 0,
+            generated_bounds: None,
         })
     }
 
@@ -158,27 +189,9 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         self.pos_z = z;
     }
 
-    /// 绑定输出缓冲（对应 C 的 `stbvox_set_buffer`）。
-    ///
-    /// `mesh` 取值 0（opaque）或 1（transparent）。缓冲长度应为
-    /// [`WORDS_PER_QUAD`] 的整数倍；多余尾部不会被写入。
-    pub fn set_buffer(&mut self, mesh: usize, buffer: &'a mut [u32]) -> Result<(), MeshError> {
-        if mesh >= MAX_MESHES {
-            return Err(MeshError::InvalidInput("mesh 槽位越界"));
-        }
-        self.cursors[mesh] = 0;
-        self.buffers[mesh] = Some(buffer);
-        Ok(())
-    }
-
     /// 设置默认输出 mesh（对应 C 的 `stbvox_set_default_mesh`）。
     pub fn set_default_mesh(&mut self, mesh: usize) {
         self.default_mesh = mesh;
-    }
-
-    /// 已写入的 quad 数（对应 C 的 `stbvox_get_quad_count`）。
-    pub fn quad_count(&self, mesh: usize) -> usize {
-        self.cursors[mesh] / WORDS_PER_QUAD
     }
 
     /// transform 数据（对应 C 的 `stbvox_get_transform`）。
@@ -196,76 +209,74 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         ]
     }
 
-    /// mesh 全局包围盒（对应 C 的 `stbvox_get_bounds`），用于视锥剔除。
-    pub fn bounds(&self) -> [[f32; 3]; 2] {
-        [
-            [
-                (self.pos_x + self.x0) as f32,
-                (self.pos_y + self.y0) as f32,
-                (self.pos_z + self.z0) as f32,
-            ],
-            [
-                (self.pos_x + self.x1) as f32,
-                (self.pos_y + self.y1) as f32,
-                (self.pos_z + self.z1) as f32,
-            ],
-        ]
+    /// 已生成内容的真实全局包围盒（#7 修复：随 yield 累积），用于视锥剔除。
+    ///
+    /// 尚未产出任何 quad 时返回 `None`；否则返回覆盖所有已产出 quad 的 AABB。
+    pub fn bounds(&self) -> Option<Aabb> {
+        self.generated_bounds
     }
 
     // -----------------------------------------------------------------------
-    // 主入口（对应 C 的 stbvox_make_mesh）
+    // 拉取式主入口（对应 C 的 stbvox_make_mesh 状态机化）
     // -----------------------------------------------------------------------
 
-    /// 执行网格化。返回各 mesh 本次新写入的 quad 数。
+    /// 拉取下一个 quad。产出按列扫描顺序，全部产完后返回 `None`。
     ///
-    /// 若某 mesh 缓冲写满，返回 [`MeshError::BufferFull`]；此时内部断点保留，
-    /// 更换该 mesh 缓冲后再次调用即可从断点续传。
-    pub fn make_mesh(&mut self) -> Result<[usize; MAX_MESHES], MeshError> {
-        let start = self.cursors;
-
-        // 续传路径：从断点列继续（对应 C 中 cur_x>y0||cur_y>y0||cur_z>z0 的分支）
-        if self.cur_x > self.x0 || self.cur_y > self.y0 || self.cur_z > self.z0 {
-            self.make_mesh_for_column(self.cur_x, self.cur_y, self.cur_z)?;
-            self.cur_y += 1;
-            while self.cur_y < self.y1 {
-                self.make_mesh_for_column(self.cur_x, self.cur_y, self.z0)?;
-                self.cur_y += 1;
-            }
-            self.cur_x += 1;
-        }
-
-        let mut x = self.cur_x;
-        while x < self.x1 {
-            let mut y = self.y0;
-            while y < self.y1 {
-                match self.make_mesh_for_column(x, y, self.z0) {
-                    Ok(()) => {}
-                    Err(e @ MeshError::BufferFull) => {
-                        self.cur_x = x;
-                        self.cur_y = y;
-                        return Err(e);
-                    }
-                    Err(e) => return Err(e),
+    /// 状态机驱动：先清空块内 `pending` 队列，再推进列游标扫描下一列，
+    /// 列内各块的面经 [`make_mesh_for_face`](MeshMaker::make_mesh_for_face)
+    /// 填入 `pending`。"拉到一半停下再继续"产出序列逐字一致。
+    pub fn next_quad(&mut self) -> Option<Quad> {
+        loop {
+            if self.pending_pos < self.pending_len {
+                let q = self.pending[self.pending_pos];
+                self.pending_pos += 1;
+                if self.pending_pos == self.pending_len {
+                    // 队列清空，游标复位，为下一列/块做准备
+                    self.pending_len = 0;
+                    self.pending_pos = 0;
                 }
-                y += 1;
+                return Some(q);
+            }
+            // 队列已空：推进列状态机，直到某列产出面或全部扫完
+            if !self.advance_columns() {
+                return None;
+            }
+        }
+    }
+
+    /// 一次性遍历所有产出 quad（拉取式的便捷收集形式）。
+    pub fn for_each_quad(&mut self, mut f: impl FnMut(Quad)) {
+        while let Some(q) = self.next_quad() {
+            f(q);
+        }
+    }
+
+    /// 推进列游标，生成下一列的面填入 `pending`；全部扫完返回 `false`。
+    ///
+    /// 不变量：`(cur_x, cur_y)` 恒为"下一个待扫描列"。拉到一半停下时游标
+    /// 停在该列之后，下次从下一列继续——产出序列与一次拉完逐字一致。
+    fn advance_columns(&mut self) -> bool {
+        while self.cur_x < self.x1 {
+            while self.cur_y < self.y1 {
+                let (x, y) = (self.cur_x, self.cur_y);
+                // 先推进游标再扫描：扫描填入 pending 后游标已指向下一列
+                self.cur_y += 1;
+                self.make_mesh_for_column(x, y, self.z0);
+                if self.pending_len > 0 {
+                    return true;
+                }
             }
             self.cur_y = self.y0;
-            x += 1;
+            self.cur_x += 1;
         }
-        self.cur_x = x;
-
-        // 返回本次新写入的 quad 数（游标是 u32 单位，需除以 WORDS_PER_QUAD）
-        Ok([
-            (self.cursors[0] - start[0]) / WORDS_PER_QUAD,
-            (self.cursors[1] - start[1]) / WORDS_PER_QUAD,
-        ])
+        false
     }
 
     // -----------------------------------------------------------------------
     // 列扫描（对应 C 的 stbvox_make_mesh_for_column）
     // -----------------------------------------------------------------------
 
-    fn make_mesh_for_column(&mut self, x: i32, y: i32, z0: i32) -> Result<(), MeshError> {
+    fn make_mesh_for_column(&mut self, x: i32, y: i32, z0: i32) {
         let v_off = x * self.x_stride + y * self.y_stride;
         let ns_off = self.y_stride;
         let ew_off = self.x_stride;
@@ -291,7 +302,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         || bt[idx(z + 1)] == 0
                         || geo_arr[idx(z + 1)] & 15 == 0)
                 {
-                    self.make_mesh_for_block_with_geo(x, y, z, v_off + z)?;
+                    self.make_mesh_for_block_with_geo(x, y, z, v_off + z);
                 }
             }
         } else if C::Geo::ANY && self.input.geo_block_palette().is_some() {
@@ -306,7 +317,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         || block_geo[bt[idx(z - 1)] as usize] != Geom::Solid as u8
                         || block_geo[bt[idx(z + 1)] as usize] != Geom::Solid as u8)
                 {
-                    self.make_mesh_for_block_with_geo(x, y, z, v_off + z)?;
+                    self.make_mesh_for_block_with_geo(x, y, z, v_off + z);
                 }
             }
         } else {
@@ -321,18 +332,17 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         || bt[idx(z - 1)] == 0
                         || bt[idx(z + 1)] == 0)
                 {
-                    self.make_mesh_for_block(x, y, z, v_off + z)?;
+                    self.make_mesh_for_block(x, y, z, v_off + z);
                 }
             }
         }
-        Ok(())
     }
 
     // -----------------------------------------------------------------------
     // 简单块路径（对应 C 的 stbvox_make_mesh_for_block）
     // -----------------------------------------------------------------------
 
-    fn make_mesh_for_block(&mut self, x: i32, y: i32, z: i32, v_off: i32) -> Result<(), MeshError> {
+    fn make_mesh_for_block(&mut self, x: i32, y: i32, z: i32, v_off: i32) {
         let ns_off = self.y_stride;
         let ew_off = self.x_stride;
         let bt = self.input.blocktype;
@@ -343,9 +353,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
 
         let mesh = self.select_mesh(v_off, bt[base]);
 
-        // 先统计可见面数，再按实际面数预检容量（精确预检，缓冲利用最大化）。
-        // 缓冲不足时整块不写入，游标保持在列断点，换缓冲后整列重来，
-        // 保证"分段生成 == 一次生成"。
+        // 可见面判定（对应 C 的 6 个邻居空检测）
         let vis = [
             bt[(v_off + 1) as usize] == 0,      // Up
             bt[(v_off - 1) as usize] == 0,      // Down
@@ -354,8 +362,6 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
             bt[(v_off + ew_off) as usize] == 0, // East
             bt[(v_off - ew_off) as usize] == 0, // West
         ];
-        let cnt = vis.iter().filter(|&&v| v).count();
-        self.ensure_quad_capacity(mesh, cnt)?;
 
         let vmesh = &tables::VMESH_DELTA_HALF_Z;
 
@@ -369,7 +375,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &vmesh[Face::Up as usize],
                 mesh,
                 FaceNormal::U,
-            )?;
+            );
         }
         if vis[1] {
             rot.facerot = 0;
@@ -381,7 +387,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &vmesh[Face::Down as usize],
                 mesh,
                 FaceNormal::D,
-            )?;
+            );
         }
         if vis[2] {
             self.make_mesh_for_face(
@@ -392,7 +398,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &vmesh[Face::North as usize],
                 mesh,
                 FaceNormal::N,
-            )?;
+            );
         }
         if vis[3] {
             self.make_mesh_for_face(
@@ -403,7 +409,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &vmesh[Face::South as usize],
                 mesh,
                 FaceNormal::S,
-            )?;
+            );
         }
         if vis[4] {
             self.make_mesh_for_face(
@@ -414,7 +420,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &vmesh[Face::East as usize],
                 mesh,
                 FaceNormal::E,
-            )?;
+            );
         }
         if vis[5] {
             self.make_mesh_for_face(
@@ -425,22 +431,15 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &vmesh[Face::West as usize],
                 mesh,
                 FaceNormal::W,
-            )?;
+            );
         }
-        Ok(())
     }
 
     // -----------------------------------------------------------------------
     // 几何块路径（对应 C 的 stbvox_make_mesh_for_block_with_geo）
     // -----------------------------------------------------------------------
 
-    fn make_mesh_for_block_with_geo(
-        &mut self,
-        x: i32,
-        y: i32,
-        z: i32,
-        v_off: i32,
-    ) -> Result<(), MeshError> {
+    fn make_mesh_for_block_with_geo(&mut self, x: i32, y: i32, z: i32, v_off: i32) {
         let ns_off = self.y_stride;
         let ew_off = self.x_stride;
         let bt = self.input.blocktype;
@@ -547,7 +546,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         }
 
         if visible_faces == 0 {
-            return Ok(());
+            return;
         }
 
         let mesh = self.select_mesh(v_off, cur_bt);
@@ -568,9 +567,6 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
             }
 
             let basevert = VertexWord::encode(x as u32, y as u32, (z as u32) << 1, 0, 0);
-            // 精确预检：slab/slope 每可见面生成 1 个 quad
-            self.ensure_quad_capacity(mesh, visible_faces.count_ones() as usize)?;
-
             let mut rotate = Rot::default();
 
             if geo >= Geom::FloorSlopeNorthIsTop as u8 {
@@ -590,7 +586,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         &vmesh[Face::Up as usize],
                         mesh,
                         normal,
-                    )?;
+                    );
                 }
                 if visible_faces & (1 << Face::Down as u8) != 0 {
                     let normal = if geo == Geom::CeilSlopeNorthIsBottom as u8 {
@@ -607,7 +603,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         &vmesh[Face::Down as usize],
                         mesh,
                         normal,
-                    )?;
+                    );
                 }
             } else {
                 if visible_faces & (1 << Face::Up as u8) != 0 {
@@ -620,7 +616,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         &vmesh[Face::Up as usize],
                         mesh,
                         FaceNormal::U,
-                    )?;
+                    );
                 }
                 if visible_faces & (1 << Face::Down as u8) != 0 {
                     rotate.facerot = (4u8.wrapping_sub(simple_rot)) & 3;
@@ -632,7 +628,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                         &vmesh[Face::Down as usize],
                         mesh,
                         FaceNormal::D,
-                    )?;
+                    );
                 }
             }
 
@@ -650,7 +646,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                     &vmesh[Face::North as usize],
                     mesh,
                     FaceNormal::N,
-                )?;
+                );
             }
             if visible_faces & (1 << Face::South as u8) != 0 {
                 self.make_mesh_for_face(
@@ -661,7 +657,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                     &vmesh[Face::South as usize],
                     mesh,
                     FaceNormal::S,
-                )?;
+                );
             }
             if visible_faces & (1 << Face::East as u8) != 0 {
                 self.make_mesh_for_face(
@@ -672,7 +668,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                     &vmesh[Face::East as usize],
                     mesh,
                     FaceNormal::E,
-                )?;
+                );
             }
             if visible_faces & (1 << Face::West as u8) != 0 {
                 self.make_mesh_for_face(
@@ -683,7 +679,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                     &vmesh[Face::West as usize],
                     mesh,
                     FaceNormal::W,
-                )?;
+                );
             }
         }
 
@@ -697,8 +693,6 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 ..Rot::default()
             };
 
-            self.ensure_quad_capacity(mesh, 4)?;
-
             self.make_mesh_for_face(
                 rotate,
                 Face::North,
@@ -707,7 +701,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &tables::VMESH_CROSSED_PAIR[Face::North as usize],
                 mesh,
                 FaceNormal::NeUCross,
-            )?;
+            );
             self.make_mesh_for_face(
                 rotate,
                 Face::South,
@@ -716,7 +710,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &tables::VMESH_CROSSED_PAIR[Face::South as usize],
                 mesh,
                 FaceNormal::SwUCross,
-            )?;
+            );
             self.make_mesh_for_face(
                 rotate,
                 Face::East,
@@ -725,7 +719,7 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &tables::VMESH_CROSSED_PAIR[Face::East as usize],
                 mesh,
                 FaceNormal::SeUCross,
-            )?;
+            );
             self.make_mesh_for_face(
                 rotate,
                 Face::West,
@@ -734,10 +728,8 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 &tables::VMESH_CROSSED_PAIR[Face::West as usize],
                 mesh,
                 FaceNormal::NwUCross,
-            )?;
+            );
         }
-
-        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -796,14 +788,13 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         face_coord: &[VertexWord; 4],
         mesh: usize,
         normal: FaceNormal,
-    ) -> Result<(), MeshError> {
+    ) {
         let face_data = self.compute_mesh_face_value(rot, face, v_off, normal);
 
         // 计算每顶点 texlerp（对应 C 中 p1[4] 的 7 条路径，v0.1 保留 4 条）
         let p1: [VertexWord; 4] = self.compute_texlerp(rot, face, v_off);
 
-        // 预计算 AO 值（每顶点 6bit）。必须在 alloc_quad 之前完成，
-        // 因为 alloc 借用了 self.buffers，之后无法再访问 self 其它字段。
+        // 预计算 AO 值（每顶点 6bit）
         let cur = v_off as usize;
         let ao: [u32; 4] = if let (true, Some(lighting)) = (C::Lighting::ON, self.input.lighting) {
             if lighting.at_vertices {
@@ -833,16 +824,50 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
             [63u32; 4]
         };
 
-        // 分配 quad，取得 4 个顶点槽位（对应 C 的 stbvox_get_quad_vertex_pointer）
-        let mut mv = self.alloc_quad(mesh, face_data)?;
-        for (i, slot) in mv.iter_mut().enumerate() {
-            **slot = vertbase
+        // 组装 quad（对应 C 的 stbvox_get_quad_vertex_pointer + FACE_ATTRIBUTE 交错写入）
+        let mut words = [face_data.0; WORDS_PER_QUAD];
+        let mut verts = [0u32; 4];
+        for i in 0..4 {
+            let v = vertbase
                 .add(face_coord[i])
                 .add(VertexWord::encode(0, 0, 0, ao[i], 0))
                 .add(p1[i])
                 .0;
+            verts[i] = v;
+            words[i * 2] = v;
         }
-        Ok(())
+        self.emit_quad(mesh as u8, words, verts);
+    }
+
+    /// 把组装好的 quad 填入 `pending` 队列并累积 bounds（对应 C 的
+    /// stbvox_get_quad_vertex_pointer 写入 + stbvox 的 bounds 记录，#7 修复为跨 yield 累积）。
+    fn emit_quad(&mut self, mesh: u8, words: [u32; WORDS_PER_QUAD], verts: [u32; 4]) {
+        debug_assert!(self.pending_len < self.pending.len(), "pending 队列溢出");
+        self.pending[self.pending_len] = Quad { mesh, words };
+        self.pending_len += 1;
+
+        // bounds 累积：按 4 个顶点字的打包坐标扩张（顶点坐标即块内位置，
+        // 无需额外几何信息；z 半格精度，>>1 还原），加全局坐标偏移。
+        let off = [self.pos_x as f32, self.pos_y as f32, self.pos_z as f32];
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for &v in &verts {
+            let w = VertexWord(v);
+            let p = [w.x() as f32, w.y() as f32, (w.z() >> 1) as f32];
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k] + off[k]);
+                hi[k] = hi[k].max(p[k] + off[k]);
+            }
+        }
+        match &mut self.generated_bounds {
+            Some(b) => {
+                for k in 0..3 {
+                    b.min[k] = b.min[k].min(lo[k]);
+                    b.max[k] = b.max[k].max(hi[k]);
+                }
+            }
+            g => *g = Some(Aabb { min: lo, max: hi }),
+        }
     }
 
     /// 对应 C 中 texlerp 解析链（裁剪后保留：block_texlerp / block_texlerp_face / texlerp / 默认 7）。
@@ -896,37 +921,5 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         } else {
             self.default_mesh
         }
-    }
-
-    /// 容量预检（对应 C 中 output_cur + size*N > output_end 的检查）。
-    fn ensure_quad_capacity(&self, mesh: usize, quads: usize) -> Result<(), MeshError> {
-        let buf = self.buffers[mesh]
-            .as_ref()
-            .ok_or(MeshError::InvalidInput("输出缓冲未绑定"))?;
-        if self.cursors[mesh] + quads * WORDS_PER_QUAD > buf.len() {
-            return Err(MeshError::BufferFull);
-        }
-        Ok(())
-    }
-
-    /// 分配一个 quad 并写入 4 份面字（对应 C 的 stbvox_get_quad_vertex_pointer +
-    /// FACE_ATTRIBUTE 模式：face 作为第 2 顶点属性交错写入）。
-    ///
-    /// 返回 4 个顶点槽位（偶数索引 0/2/4/6）的可变引用。
-    fn alloc_quad(&mut self, mesh: usize, face: FaceWord) -> Result<[&mut u32; 4], MeshError> {
-        self.ensure_quad_capacity(mesh, 1)?;
-        let buf = self.buffers[mesh].as_mut().unwrap();
-        let start = self.cursors[mesh];
-        let quad = &mut buf[start..start + WORDS_PER_QUAD];
-        // 交错布局：[v0, f, v1, f, v2, f, v3, f]
-        quad[1] = face.0;
-        quad[3] = face.0;
-        quad[5] = face.0;
-        quad[7] = face.0;
-        self.cursors[mesh] += WORDS_PER_QUAD;
-        let [v0, _, v1, _, v2, _, v3, _] = quad else {
-            unreachable!("WORDS_PER_QUAD 恒为 8");
-        };
-        Ok([v0, v1, v2, v3])
     }
 }

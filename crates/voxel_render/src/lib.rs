@@ -11,8 +11,8 @@
 //!       ▼
 //!   MeshMaker<C> ── 列扫描 → 表驱动面剔除 → AO 采集 → 位打包
 //!       │            （单态化：未启用属性分支编译期消失）
-//!       ▼
-//!   输出缓冲（&mut [u32]，每 quad 8×u32 = 32B，顶点/面字交错）
+//!       ▼  next_quad / for_each_quad（拉取式，逐 quad 产出）
+//!   Quad（值类型：mesh 索引 + 8×u32 = 32B，顶点/面字交错）
 //!       │
 //!       ▼  （上层 wgpu 渲染层）
 //!   shader::VERTEX_WGSL / FRAGMENT_WGSL_TEMPLATE（WGSL 字符串，本 crate 不编译）
@@ -29,10 +29,13 @@
 //! - **v0.1 特性裁剪**：支持 solid/transp/slab/slope/crossed_pair/force/knockout +
 //!   双纹理 + 调色板 + texlerp + AO；**不含 vheight 地形、overlay/ecolor/color2/3、
 //!   packed_compact、20B/quad 紧凑模式**。
-//! - **BufferFull 语义**：[`MeshMaker::make_mesh`] 按块做**精确容量预检**
-//!   （按实际可见面数，非最坏 6 面），缓冲不足时整块不写入、游标停在列断点；
-//!   换缓冲后再次调用从断点列整列重来，保证"分段生成 == 一次生成"逐字一致。
-//!   因此调用方应把缓冲建得略大于期望产出，或接受 [`MeshError::BufferFull`] 续传。
+//! - **拉取式输出**（Phase 1.5 #3）：[`MeshMaker::next_quad`] 逐 quad 产出
+//!   [`Quad`]（值类型，附 mesh 索引），[`MeshMaker::for_each_quad`] 一次遍历。
+//!   推式 `set_buffer`/`make_mesh`/`BufferFull` 已废弃；状态机驱动，
+//!   "拉到一半停下再继续"产出序列逐字一致。multi-mesh 由 `Quad::mesh`
+//!   承载，调用方分桶。
+//! - **bounds 累积**（#7 修复）：[`MeshMaker::bounds`] 返回**已生成**内容的
+//!   真实 [`Aabb`]（随 yield 增长），而非 stb"只记最后 range"。
 //!
 //! ## 坐标系
 //!
@@ -59,7 +62,7 @@ pub use input::{
     SelectorSource, SideTexrotSource, Tex1Source, Tex2Source, TexlerpSource, V, VB, VBF, VF,
     make_color, make_geometry, make_side_texrot, make_texlerp, make_vheight,
 };
-pub use mesher::{MAX_MESHES, MeshError, MeshMaker};
+pub use mesher::{Aabb, MAX_MESHES, MeshError, MeshMaker, Quad};
 
 #[cfg(test)]
 mod tests {
@@ -97,18 +100,22 @@ mod tests {
             self.bt[i] = v;
         }
 
-        /// 生成 mesh，返回 (buffer, quad_count)。
+        /// 生成 mesh（拉取式收集），返回 (mesh 0 的扁平 u32 缓冲, quad 数)。
         /// 范围设为逻辑坐标 (1,1,1)..(1+dx, 1+dy, 1+dz)，使 MeshMaker 的
         /// v_off = x*xs + y*ys + z 恰好落在含 halo 数组的数据区。
+        /// `quads` 参数仅作容量提示，拉取式无缓冲上限。
         fn mesh(&self, quads: usize) -> (Vec<u32>, usize) {
-            let mut buf = vec![0u32; quads * WORDS_PER_QUAD];
             let input = Input::new(&self.bt);
             let (x, y, z) = self.dims;
             let mut mm =
                 MeshMaker::new(input, (1, 1, 1, x + 1, y + 1, z + 1), self.xs, self.ys).unwrap();
-            mm.set_buffer(0, &mut buf).unwrap();
-            let n = mm.make_mesh().unwrap();
-            (buf, n[0])
+            let mut buf = Vec::with_capacity(quads * WORDS_PER_QUAD);
+            mm.for_each_quad(|q| {
+                assert_eq!(q.mesh as usize, 0, "World::mesh 只走 mesh 0");
+                buf.extend_from_slice(&q.words);
+            });
+            let n = buf.len() / WORDS_PER_QUAD;
+            (buf, n)
         }
     }
 
@@ -188,31 +195,29 @@ mod tests {
         w.set(0, 0, 0, 5);
         w.set(1, 0, 0, 5);
         let geo = vec![Geom::Transp as u8; 256];
-        let mut buf = vec![0u32; 12 * WORDS_PER_QUAD];
         let mut input = Input::new(&w.bt);
         input.geo = GeoSource::BlockPalette(&geo);
         let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
-        mm.set_buffer(0, &mut buf).unwrap();
-        assert_eq!(
-            mm.make_mesh().unwrap()[0],
-            10,
-            "同类型 transp 相邻应剔除共享面"
-        );
+        let n = {
+            let mut c = 0usize;
+            mm.for_each_quad(|_| c += 1);
+            c
+        };
+        assert_eq!(n, 10, "同类型 transp 相邻应剔除共享面");
 
         // 异类型 transp 相邻：不剔除（各 6 面）
         let mut w2 = World::new(2, 1, 1);
         w2.set(0, 0, 0, 5);
         w2.set(1, 0, 0, 6);
-        let mut buf2 = vec![0u32; 12 * WORDS_PER_QUAD];
         let mut input2 = Input::new(&w2.bt);
         input2.geo = GeoSource::BlockPalette(&geo);
         let mut mm2 = MeshMaker::new(input2, (1, 1, 1, 3, 2, 2), w2.xs, w2.ys).unwrap();
-        mm2.set_buffer(0, &mut buf2).unwrap();
-        assert_eq!(
-            mm2.make_mesh().unwrap()[0],
-            12,
-            "异类型 transp 相邻不应剔除"
-        );
+        let n2 = {
+            let mut c = 0usize;
+            mm2.for_each_quad(|_| c += 1);
+            c
+        };
+        assert_eq!(n2, 12, "异类型 transp 相邻不应剔除");
     }
 
     // -----------------------------------------------------------------------
@@ -226,12 +231,12 @@ mod tests {
         let geo = vec![0u8; 256];
         let mut geo_arr = geo.clone();
         geo_arr[7] = Geom::SlabLower as u8;
-        let mut buf = vec![0u32; 6 * WORDS_PER_QUAD];
         let mut input = Input::new(&w.bt);
         input.geo = GeoSource::BlockPalette(&geo_arr);
         let mut mm = MeshMaker::new(input, (1, 1, 1, 2, 2, 2), w.xs, w.ys).unwrap();
-        mm.set_buffer(0, &mut buf).unwrap();
-        assert_eq!(mm.make_mesh().unwrap()[0], 6, "孤立下半台阶应生成 6 面");
+        let mut n = 0usize;
+        mm.for_each_quad(|_| n += 1);
+        assert_eq!(n, 6, "孤立下半台阶应生成 6 面");
     }
 
     // -----------------------------------------------------------------------
@@ -243,13 +248,13 @@ mod tests {
         w.set(0, 0, 0, 9);
         let mut geo_arr = vec![0u8; 256];
         geo_arr[9] = Geom::CrossedPair as u8;
-        let mut buf = vec![0u32; 4 * WORDS_PER_QUAD];
         let mut input = Input::new(&w.bt);
         input.geo = GeoSource::BlockPalette(&geo_arr);
         let mut mm = MeshMaker::new(input, (1, 1, 1, 2, 2, 2), w.xs, w.ys).unwrap();
-        mm.set_buffer(0, &mut buf).unwrap();
+        let mut buf = Vec::new();
+        mm.for_each_quad(|q| buf.extend_from_slice(&q.words));
         assert_eq!(
-            mm.make_mesh().unwrap()[0],
+            buf.len() / WORDS_PER_QUAD,
             4,
             "crossed_pair 应生成 4 对角面"
         );
@@ -275,15 +280,15 @@ mod tests {
         let mut w = World::new(1, 1, 1);
         w.set(0, 0, 0, 1);
         let lighting = vec![255u8; w.bt.len()];
-        let mut buf = vec![0u32; 6 * WORDS_PER_QUAD];
         let mut input = Input::new(&w.bt);
         input.lighting = Some(LightingSource {
             voxel: &lighting,
             at_vertices: false,
         });
         let mut mm = MeshMaker::new(input, (1, 1, 1, 2, 2, 2), w.xs, w.ys).unwrap();
-        mm.set_buffer(0, &mut buf).unwrap();
-        assert_eq!(mm.make_mesh().unwrap()[0], 6);
+        let mut buf = Vec::new();
+        mm.for_each_quad(|q| buf.extend_from_slice(&q.words));
+        assert_eq!(buf.len() / WORDS_PER_QUAD, 6);
         for q in 0..6 {
             for v in 0..4 {
                 assert_eq!(vertex_at(&buf, q, v).ao(), 63, "全 255 光照应采集到 ao=63");
@@ -292,50 +297,39 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 8. BufferFull resume：小缓冲分两次 == 一次大缓冲
+    // 8. 拉取式续传：分次拉取 == 一次拉完（逐字一致）
     // -----------------------------------------------------------------------
     #[test]
-    fn buffer_full_resume_equivalence() {
+    fn pull_resume_equivalence() {
         let mut w = World::new(2, 1, 1);
         w.set(0, 0, 0, 1);
         w.set(1, 0, 0, 1);
 
-        // 一次生成（10 quad 实际产出；缓冲给 12 以满足块级 6 面预检余量）
-        let (big_full, n_big) = w.mesh(12);
+        // 一次拉完
+        let (big, n_big) = w.mesh(12);
         assert_eq!(n_big, 10);
-        let big = big_full[..10 * WORDS_PER_QUAD].to_vec();
 
-        // 分两次：第一次缓冲只容 6 quad（精确预检，按实际可见面数）。
-        // 块0 可见 5 面、预检 5 通过、写入（cursor=5）；块1 可见 5 面、
-        // 预检需 5，5+5=10>6 → BufferFull，游标停在 5、列断点记 x=2。
-        // 续传从 x=2 重新生成块1 全部 5 面。
-        let mut part1 = vec![0u32; 6 * WORDS_PER_QUAD];
-        let mut part2 = vec![0u32; 5 * WORDS_PER_QUAD]; // 块1 恰好需 5
-        let q1;
-        {
-            let input = Input::new(&w.bt);
-            let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
-            mm.set_buffer(0, &mut part1).unwrap();
-            let r = mm.make_mesh();
-            assert!(
-                matches!(r, Err(MeshError::BufferFull)),
-                "小缓冲应返回 BufferFull"
-            );
-            q1 = mm.quad_count(0);
-            assert_eq!(q1, 5, "第一次应写入块0 的 5 面");
-            mm.set_buffer(0, &mut part2).unwrap();
-            let n2 = mm.make_mesh().unwrap()[0];
-            assert_eq!(q1 + n2, 10, "两次合计应等于 10 quad");
+        // 分次拉取：先拉 5 个停下，再继续拉完。拉取模型状态机天然保证序列一致。
+        let input = Input::new(&w.bt);
+        let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
+        let mut joined: Vec<u32> = Vec::new();
+        for _ in 0..5 {
+            let q = mm.next_quad().expect("前 5 个 quad 应存在");
+            joined.extend_from_slice(&q.words);
         }
-
-        // part1 前 5 个 quad 为块0，part2 前 5 个 quad 为块1；拼接后与一次生成逐字一致
-        let mut joined = part1[..5 * WORDS_PER_QUAD].to_vec();
-        joined.extend_from_slice(&part2[..5 * WORDS_PER_QUAD]);
-        assert_eq!(joined, big, "分段生成结果应与一次生成逐字一致");
+        // 中途停下再继续
+        let mut rest = 0usize;
+        while let Some(q) = mm.next_quad() {
+            joined.extend_from_slice(&q.words);
+            rest += 1;
+        }
+        assert_eq!(rest, 5, "应还剩 5 个 quad");
+        assert_eq!(joined.len() / WORDS_PER_QUAD, 10, "合计应为 10 quad");
+        assert_eq!(joined, big, "分次拉取结果应与一次拉完逐字一致");
     }
 
     // -----------------------------------------------------------------------
-    // 9. multi-mesh selector 分流
+    // 9. multi-mesh selector 分流（拉取式：Quad::mesh 分桶）
     // -----------------------------------------------------------------------
     #[test]
     fn multi_mesh_selector_split() {
@@ -344,17 +338,47 @@ mod tests {
         w.set(1, 0, 0, 2); // → mesh 1
         let mut sel = vec![0u8; 256];
         sel[2] = 1; // blocktype 2 → mesh 1
-        let mut buf0 = vec![0u32; 6 * WORDS_PER_QUAD];
-        let mut buf1 = vec![0u32; 6 * WORDS_PER_QUAD];
         let mut input = Input::new(&w.bt);
         input.selector = SelectorSource::BlockPalette(&sel);
         let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
-        mm.set_buffer(0, &mut buf0).unwrap();
-        mm.set_buffer(1, &mut buf1).unwrap();
-        mm.make_mesh().unwrap();
+        let mut count = [0usize; MAX_MESHES];
+        mm.for_each_quad(|q| count[q.mesh as usize] += 1);
         // 两相邻方块剔除共享面，每块各生成 5 面
-        assert_eq!(mm.quad_count(0), 5, "blocktype 1 应进 mesh 0");
-        assert_eq!(mm.quad_count(1), 5, "blocktype 2 应进 mesh 1");
+        assert_eq!(count[0], 5, "blocktype 1 应进 mesh 0");
+        assert_eq!(count[1], 5, "blocktype 2 应进 mesh 1");
+    }
+
+    // -----------------------------------------------------------------------
+    // 9b. bounds 累积（#7 修复）：已生成内容真实 AABB，随 yield 增长
+    // -----------------------------------------------------------------------
+    #[test]
+    fn bounds_accumulate_over_generated() {
+        // 两个远离的方块：bounds 应覆盖两者（跨多个 yield 累积），而非只记最后 range
+        let mut w = World::new(4, 1, 1);
+        w.set(0, 0, 0, 1);
+        w.set(3, 0, 0, 1);
+        let input = Input::new(&w.bt);
+        let mut mm = MeshMaker::new(input, (1, 1, 1, 5, 2, 2), w.xs, w.ys).unwrap();
+
+        assert_eq!(mm.bounds(), None, "未产出时 bounds 应为 None");
+
+        // 拉第一个 quad（块0，x∈[1,2]）后：bounds 只覆盖块0
+        let q0 = mm.next_quad().expect("应有第一个 quad");
+        assert_eq!(q0.mesh, 0);
+        let b0 = mm.bounds().expect("产出后应有 bounds");
+        assert_eq!(b0.min[0], 1.0, "首 quad 后 min.x 应为块0 左界");
+        assert_eq!(b0.max[0], 2.0, "首 quad 后 max.x 应为块0 右界");
+
+        // 拉完：bounds 覆盖块0（x∈[1,2]）与块1（x∈[4,5]）
+        mm.for_each_quad(|_| {});
+        let b = mm.bounds().expect("拉完后应有 bounds");
+        assert_eq!(b.min[0], 1.0, "min.x 应为块0 左界");
+        assert_eq!(b.max[0], 5.0, "max.x 应为块1 右界（跨 yield 累积）");
+        assert_eq!(b.min[1], 1.0);
+        assert_eq!(b.max[1], 2.0);
+        // z：块高 1 格（z 逻辑 1..2 → 顶点 z 半格 2..4 → 还原 1..2）
+        assert_eq!(b.min[2], 1.0);
+        assert_eq!(b.max[2], 2.0);
     }
 
     // -----------------------------------------------------------------------
@@ -415,27 +439,25 @@ mod tests {
         let mut sel = vec![0u8; 256];
         sel[2] = 1;
 
+        // 收集辅助：按 mesh 分桶为扁平 u32 缓冲
+        fn collect<C2: InputConfig>(input: Input<'_, C2>, w: &World) -> [Vec<u32>; 2] {
+            let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
+            let mut bufs: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+            mm.for_each_quad(|q| bufs[q.mesh as usize].extend_from_slice(&q.words));
+            bufs
+        }
+
         // 特化配置
-        let mut buf0 = vec![0u32; 6 * WORDS_PER_QUAD];
-        let mut buf1 = vec![0u32; 6 * WORDS_PER_QUAD];
         let mut input: Input<'_, Cfg> = Input::with_config(&w.bt);
         input.selector = SelectorSource::BlockPalette(&sel);
-        let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
-        mm.set_buffer(0, &mut buf0).unwrap();
-        mm.set_buffer(1, &mut buf1).unwrap();
-        mm.make_mesh().unwrap();
-        assert_eq!(mm.quad_count(0), 5);
-        assert_eq!(mm.quad_count(1), 5);
+        let [buf0, buf1] = collect(input, &w);
+        assert_eq!(buf0.len() / WORDS_PER_QUAD, 5);
+        assert_eq!(buf1.len() / WORDS_PER_QUAD, 5);
 
         // DefaultConfig 参照
-        let mut rbuf0 = vec![0u32; 6 * WORDS_PER_QUAD];
-        let mut rbuf1 = vec![0u32; 6 * WORDS_PER_QUAD];
         let mut rinput = Input::new(&w.bt);
         rinput.selector = SelectorSource::BlockPalette(&sel);
-        let mut rmm = MeshMaker::new(rinput, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
-        rmm.set_buffer(0, &mut rbuf0).unwrap();
-        rmm.set_buffer(1, &mut rbuf1).unwrap();
-        rmm.make_mesh().unwrap();
+        let [rbuf0, rbuf1] = collect(rinput, &w);
 
         assert_eq!(buf0, rbuf0, "特化 selector 输出应与 DefaultConfig 逐字一致");
         assert_eq!(buf1, rbuf1, "特化 selector 输出应与 DefaultConfig 逐字一致");
@@ -453,19 +475,24 @@ mod tests {
         w.set(1, 0, 0, 5);
         let geo = vec![Geom::Transp as u8; 256];
 
-        let mut buf = vec![0u32; 12 * WORDS_PER_QUAD];
         let mut input: Input<'_, Cfg> = Input::with_config(&w.bt);
         input.geo = GeoSource::BlockPalette(&geo);
-        let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
-        mm.set_buffer(0, &mut buf).unwrap();
-        assert_eq!(mm.make_mesh().unwrap()[0], 10, "同类型 transp 应剔除共享面");
+        let mut buf = Vec::new();
+        MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys)
+            .unwrap()
+            .for_each_quad(|q| buf.extend_from_slice(&q.words));
+        assert_eq!(
+            buf.len() / WORDS_PER_QUAD,
+            10,
+            "同类型 transp 应剔除共享面"
+        );
 
-        let mut rbuf = vec![0u32; 12 * WORDS_PER_QUAD];
         let mut rinput = Input::new(&w.bt);
         rinput.geo = GeoSource::BlockPalette(&geo);
-        let mut rmm = MeshMaker::new(rinput, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
-        rmm.set_buffer(0, &mut rbuf).unwrap();
-        rmm.make_mesh().unwrap();
+        let mut rbuf = Vec::new();
+        MeshMaker::new(rinput, (1, 1, 1, 3, 2, 2), w.xs, w.ys)
+            .unwrap()
+            .for_each_quad(|q| rbuf.extend_from_slice(&q.words));
         assert_eq!(buf, rbuf, "特化调色板几何输出应与 DefaultConfig 逐字一致");
     }
 

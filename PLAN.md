@@ -26,10 +26,12 @@
 
 ## Phase 1.5 — voxel_render 窗口期架构重构（🔨 进行中，v0.2）
 
-> 进度：步骤 1（input.rs 重构：7 属性枚举 + `InputConfig` + ZST）✅ 已完成；
-> mesher.rs 已泛型化 `MeshMaker<C: InputConfig>` 消费新接口（`resolve_*` 内联链）；
-> 16 测试全绿（13 迁移 + 2 特化端到端 + 1 类型层互斥静态断言）、clippy 零告警；
-> 非法组合编译期拒绝已反证（`BF: Tex2Kind` E0277）。
+> 进度：步骤 1（input.rs 重构）✅、步骤 2（mesher.rs 泛型化 + 拉取式重写）✅ 已完成。
+> `MeshMaker<C: InputConfig>` 拉取式状态机：`next_quad`/`for_each_quad` 产出值类型
+> `Quad`（mesh 索引 + `[u32; 8]`）；推式 `set_buffer`/`make_mesh`/`BufferFull`/
+> `alloc_quad`/`cursors` 全套废弃；`bounds()` 改为已生成内容真实 `Aabb`（随 yield 累积）。
+> 17 测试全绿（含分次拉取逐字==一次、bounds 累积、特化端到端、类型互斥静态断言）、
+> clippy 零告警；非法组合编译期拒绝已反证（`BF: Tex2Kind` E0277）。
 
 趁重写窗口期（API 可任意破坏），做窗口期专属优化。
 
@@ -75,8 +77,10 @@
 1. ✅ input.rs 重构：7 属性枚举 + `InputConfig` trait + ZST 标记；提供 `DefaultConfig`（全 Absent 仅 blocktype）与常用组合。*后续全依赖此*
    - 落地形态：粒度 ZST `V`/`B`/`F`/`N` + 组合标记 `VB`/`VF`/`BF`/`VBF`；`InputConfig` 以元组 impl；`DefaultConfig = (V, F, VF, VBF, VBF, V, V, V)`。
    - 语义定版：**配置决定编译期存在的合法粒度集合，数据决定运行时走哪条**；数据缺省按 stb 优先级链回退（v0.1「字段 Option」语义的延续），不报错。类型层真正禁止的是**非法组合**（geometry vs block_geometry、tex1 per-voxel、BF/BF 互斥对同存等）。
-2. mesher.rs 泛型化+拉取重写：`MeshMaker<C: InputConfig>`，`next_quad`/`for_each_quad`；删推式全套；属性读取走 `C::resolve_*`；bounds 累积。*依赖 1*
-   - 进度：泛型化 + `resolve_*` 内联链 ✅（推式 API 暂保留）；拉取重写与 bounds 累积待做。
+2. ✅ mesher.rs 泛型化+拉取重写：`MeshMaker<C: InputConfig>`，`next_quad`/`for_each_quad`；删推式全套；属性读取走 `C::resolve_*`；bounds 累积。*依赖 1*
+   - 落地形态：列游标 `(cur_x, cur_y)` 恒为"下一个待扫描列"单一不变量；块内面经 `make_mesh_for_face` 填入 `pending` 小队列（≤10），`next_quad` 先清空队列再推进列游标。
+   - `Quad` 值类型产出（`mesh: u8` + `words: [u32; 8]`），消费方零拷贝解包；multi-mesh 由 `Quad::mesh` 分桶，无需预绑定多缓冲。
+   - bounds：顶点打包坐标（z>>1 还原 + 全局偏移）随 yield 累积，`bounds() -> Option<Aabb>`。
 3. shader.rs edge clamp 修复 + 顶点/片元 UV 段同步。*依赖 2（确认位布局不变）*
 4. 消边界检查：热循环安全消检改造。*依赖 2*
 5. uniforms.rs 联动核查：BINDINGS 与新属性集对齐（位布局不变则基本不动）。

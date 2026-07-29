@@ -103,7 +103,9 @@ impl<'a> MeshMaker<'a> {
         }
         let (x0, y0, z0, x1, y1, z1) = range;
         if x1 > 127 || y1 > 127 {
-            return Err(MeshError::InvalidInput("x/y 范围超过 127（7 bit 坐标限制）"));
+            return Err(MeshError::InvalidInput(
+                "x/y 范围超过 127（7 bit 坐标限制）",
+            ));
         }
         if z1 > 255 {
             return Err(MeshError::InvalidInput("z 范围超过 255"));
@@ -114,9 +116,8 @@ impl<'a> MeshMaker<'a> {
         for f in 0..6 {
             for v in 0..4 {
                 let vec = tables::VERTEX_VECTOR[f][v];
-                cube_vertex_offset[f][v] = vec[0] as i32 * x_stride
-                    + vec[1] as i32 * y_stride
-                    + vec[2] as i32;
+                cube_vertex_offset[f][v] =
+                    vec[0] as i32 * x_stride + vec[1] as i32 * y_stride + vec[2] as i32;
                 vertex_gather_offset[f][v] = (vec[0] as i32 - 1) * x_stride
                     + (vec[1] as i32 - 1) * y_stride
                     + (vec[2] as i32 - 1);
@@ -265,7 +266,10 @@ impl<'a> MeshMaker<'a> {
         let v_off = x * self.x_stride + y * self.y_stride;
         let ns_off = self.y_stride;
         let ew_off = self.x_stride;
-        let bt = self.input.blocktype.ok_or(MeshError::InvalidInput("blocktype 缺失"))?;
+        let bt = self
+            .input
+            .blocktype
+            .ok_or(MeshError::InvalidInput("blocktype 缺失"))?;
 
         let idx = |o: i32| (v_off + o) as usize;
 
@@ -341,12 +345,12 @@ impl<'a> MeshMaker<'a> {
         // 缓冲不足时整块不写入，游标保持在列断点，换缓冲后整列重来，
         // 保证"分段生成 == 一次生成"。
         let vis = [
-            bt[(v_off + 1) as usize] == 0,        // Up
-            bt[(v_off - 1) as usize] == 0,        // Down
-            bt[(v_off + ns_off) as usize] == 0,   // North
-            bt[(v_off - ns_off) as usize] == 0,   // South
-            bt[(v_off + ew_off) as usize] == 0,   // East
-            bt[(v_off - ew_off) as usize] == 0,   // West
+            bt[(v_off + 1) as usize] == 0,      // Up
+            bt[(v_off - 1) as usize] == 0,      // Down
+            bt[(v_off + ns_off) as usize] == 0, // North
+            bt[(v_off - ns_off) as usize] == 0, // South
+            bt[(v_off + ew_off) as usize] == 0, // East
+            bt[(v_off - ew_off) as usize] == 0, // West
         ];
         let cnt = vis.iter().filter(|&&v| v).count();
         self.ensure_quad_capacity(mesh, cnt)?;
@@ -355,23 +359,71 @@ impl<'a> MeshMaker<'a> {
 
         if vis[0] {
             rot.facerot = 0;
-            self.make_mesh_for_face(rot, Face::Up, v_off, basevert, &vmesh[Face::Up as usize], mesh, FaceNormal::U)?;
+            self.make_mesh_for_face(
+                rot,
+                Face::Up,
+                v_off,
+                basevert,
+                &vmesh[Face::Up as usize],
+                mesh,
+                FaceNormal::U,
+            )?;
         }
         if vis[1] {
             rot.facerot = 0;
-            self.make_mesh_for_face(rot, Face::Down, v_off, basevert, &vmesh[Face::Down as usize], mesh, FaceNormal::D)?;
+            self.make_mesh_for_face(
+                rot,
+                Face::Down,
+                v_off,
+                basevert,
+                &vmesh[Face::Down as usize],
+                mesh,
+                FaceNormal::D,
+            )?;
         }
         if vis[2] {
-            self.make_mesh_for_face(rot, Face::North, v_off, basevert, &vmesh[Face::North as usize], mesh, FaceNormal::N)?;
+            self.make_mesh_for_face(
+                rot,
+                Face::North,
+                v_off,
+                basevert,
+                &vmesh[Face::North as usize],
+                mesh,
+                FaceNormal::N,
+            )?;
         }
         if vis[3] {
-            self.make_mesh_for_face(rot, Face::South, v_off, basevert, &vmesh[Face::South as usize], mesh, FaceNormal::S)?;
+            self.make_mesh_for_face(
+                rot,
+                Face::South,
+                v_off,
+                basevert,
+                &vmesh[Face::South as usize],
+                mesh,
+                FaceNormal::S,
+            )?;
         }
         if vis[4] {
-            self.make_mesh_for_face(rot, Face::East, v_off, basevert, &vmesh[Face::East as usize], mesh, FaceNormal::E)?;
+            self.make_mesh_for_face(
+                rot,
+                Face::East,
+                v_off,
+                basevert,
+                &vmesh[Face::East as usize],
+                mesh,
+                FaceNormal::E,
+            )?;
         }
         if vis[5] {
-            self.make_mesh_for_face(rot, Face::West, v_off, basevert, &vmesh[Face::West as usize], mesh, FaceNormal::W)?;
+            self.make_mesh_for_face(
+                rot,
+                Face::West,
+                v_off,
+                basevert,
+                &vmesh[Face::West as usize],
+                mesh,
+                FaceNormal::W,
+            )?;
         }
         Ok(())
     }
@@ -380,7 +432,13 @@ impl<'a> MeshMaker<'a> {
     // 几何块路径（对应 C 的 stbvox_make_mesh_for_block_with_geo）
     // -----------------------------------------------------------------------
 
-    fn make_mesh_for_block_with_geo(&mut self, x: i32, y: i32, z: i32, v_off: i32) -> Result<(), MeshError> {
+    fn make_mesh_for_block_with_geo(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        v_off: i32,
+    ) -> Result<(), MeshError> {
         let ns_off = self.y_stride;
         let ew_off = self.x_stride;
         let bt = self.input.blocktype.unwrap();
@@ -447,11 +505,13 @@ impl<'a> MeshMaker<'a> {
         let visible_base = tables::HAS_FACE[geo as usize][rot as usize];
         let mut visible_faces: u8 = 0;
 
-        let check = |face: usize, my_geo: u8, my_rot: u8, n_geo: u8, n_rot: u8, n_face: usize| -> u8 {
-            let ftype = tables::FACE_TYPE[my_geo as usize][(face + my_rot as usize) & 3];
-            let ntype = tables::FACE_TYPE[n_geo as usize][(n_face + n_rot as usize) & 3];
-            ((tables::FACE_VISIBLE[ftype as usize] >> (ntype as u8 + 5 - face as u8)) & (1 << face as u8)) as u8
-        };
+        let check =
+            |face: usize, my_geo: u8, my_rot: u8, n_geo: u8, n_rot: u8, n_face: usize| -> u8 {
+                let ftype = tables::FACE_TYPE[my_geo as usize][(face + my_rot as usize) & 3];
+                let ntype = tables::FACE_TYPE[n_geo as usize][(n_face + n_rot as usize) & 3];
+                ((tables::FACE_VISIBLE[ftype as usize] >> (ntype as u8 + 5 - face as u8))
+                    & (1 << face as u8)) as u8
+            };
 
         if visible_base & (1 << Face::East as u8) != 0 {
             visible_faces |= check(0, geo, rot, ngeo[0], nrot[0], 2);
@@ -469,12 +529,14 @@ impl<'a> MeshMaker<'a> {
             // up/down 面无旋转，直接用面索引
             let ftype = tables::FACE_TYPE[geo as usize][Face::Up as usize];
             let ntype = tables::FACE_TYPE[ngeo[4] as usize][Face::Down as usize];
-            visible_faces |= ((tables::FACE_VISIBLE[ftype as usize] >> (ntype as u8 + 5 - 4)) & (1 << 4)) as u8;
+            visible_faces |=
+                ((tables::FACE_VISIBLE[ftype as usize] >> (ntype as u8 + 5 - 4)) & (1 << 4)) as u8;
         }
         if visible_base & (1 << Face::Down as u8) != 0 {
             let ftype = tables::FACE_TYPE[geo as usize][Face::Down as usize];
             let ntype = tables::FACE_TYPE[ngeo[5] as usize][Face::Up as usize];
-            visible_faces |= ((tables::FACE_VISIBLE[ftype as usize] >> (ntype as u8 + 5 - 5)) & (1 << 5)) as u8;
+            visible_faces |=
+                ((tables::FACE_VISIBLE[ftype as usize] >> (ntype as u8 + 5 - 5)) & (1 << 5)) as u8;
         }
 
         if geo == Geom::Force as u8 {
@@ -517,7 +579,15 @@ impl<'a> MeshMaker<'a> {
                         FaceNormal::U
                     };
                     rotate.facerot = simple_rot;
-                    self.make_mesh_for_face(rotate, Face::Up, v_off, basevert, &vmesh[Face::Up as usize], mesh, normal)?;
+                    self.make_mesh_for_face(
+                        rotate,
+                        Face::Up,
+                        v_off,
+                        basevert,
+                        &vmesh[Face::Up as usize],
+                        mesh,
+                        normal,
+                    )?;
                 }
                 if visible_faces & (1 << Face::Down as u8) != 0 {
                     let normal = if geo == Geom::CeilSlopeNorthIsBottom as u8 {
@@ -526,16 +596,40 @@ impl<'a> MeshMaker<'a> {
                         FaceNormal::D
                     };
                     rotate.facerot = (4u8.wrapping_sub(simple_rot)) & 3; // (-simple_rot) & 3
-                    self.make_mesh_for_face(rotate, Face::Down, v_off, basevert, &vmesh[Face::Down as usize], mesh, normal)?;
+                    self.make_mesh_for_face(
+                        rotate,
+                        Face::Down,
+                        v_off,
+                        basevert,
+                        &vmesh[Face::Down as usize],
+                        mesh,
+                        normal,
+                    )?;
                 }
             } else {
                 if visible_faces & (1 << Face::Up as u8) != 0 {
                     rotate.facerot = simple_rot;
-                    self.make_mesh_for_face(rotate, Face::Up, v_off, basevert, &vmesh[Face::Up as usize], mesh, FaceNormal::U)?;
+                    self.make_mesh_for_face(
+                        rotate,
+                        Face::Up,
+                        v_off,
+                        basevert,
+                        &vmesh[Face::Up as usize],
+                        mesh,
+                        FaceNormal::U,
+                    )?;
                 }
                 if visible_faces & (1 << Face::Down as u8) != 0 {
                     rotate.facerot = (4u8.wrapping_sub(simple_rot)) & 3;
-                    self.make_mesh_for_face(rotate, Face::Down, v_off, basevert, &vmesh[Face::Down as usize], mesh, FaceNormal::D)?;
+                    self.make_mesh_for_face(
+                        rotate,
+                        Face::Down,
+                        v_off,
+                        basevert,
+                        &vmesh[Face::Down as usize],
+                        mesh,
+                        FaceNormal::D,
+                    )?;
                 }
             }
 
@@ -545,30 +639,99 @@ impl<'a> MeshMaker<'a> {
             rotate.facerot = 0;
 
             if visible_faces & (1 << Face::North as u8) != 0 {
-                self.make_mesh_for_face(rotate, Face::North, v_off, basevert, &vmesh[Face::North as usize], mesh, FaceNormal::N)?;
+                self.make_mesh_for_face(
+                    rotate,
+                    Face::North,
+                    v_off,
+                    basevert,
+                    &vmesh[Face::North as usize],
+                    mesh,
+                    FaceNormal::N,
+                )?;
             }
             if visible_faces & (1 << Face::South as u8) != 0 {
-                self.make_mesh_for_face(rotate, Face::South, v_off, basevert, &vmesh[Face::South as usize], mesh, FaceNormal::S)?;
+                self.make_mesh_for_face(
+                    rotate,
+                    Face::South,
+                    v_off,
+                    basevert,
+                    &vmesh[Face::South as usize],
+                    mesh,
+                    FaceNormal::S,
+                )?;
             }
             if visible_faces & (1 << Face::East as u8) != 0 {
-                self.make_mesh_for_face(rotate, Face::East, v_off, basevert, &vmesh[Face::East as usize], mesh, FaceNormal::E)?;
+                self.make_mesh_for_face(
+                    rotate,
+                    Face::East,
+                    v_off,
+                    basevert,
+                    &vmesh[Face::East as usize],
+                    mesh,
+                    FaceNormal::E,
+                )?;
             }
             if visible_faces & (1 << Face::West as u8) != 0 {
-                self.make_mesh_for_face(rotate, Face::West, v_off, basevert, &vmesh[Face::West as usize], mesh, FaceNormal::W)?;
+                self.make_mesh_for_face(
+                    rotate,
+                    Face::West,
+                    v_off,
+                    basevert,
+                    &vmesh[Face::West as usize],
+                    mesh,
+                    FaceNormal::W,
+                )?;
             }
         }
 
         // ---- crossed_pair ----
         if geo == Geom::CrossedPair as u8 {
             let basevert = VertexWord::encode(x as u32, y as u32, (z as u32) << 1, 0, 0);
-            let rotate = Rot { block: rot, overlay: rot, ecolor: rot, ..Rot::default() };
+            let rotate = Rot {
+                block: rot,
+                overlay: rot,
+                ecolor: rot,
+                ..Rot::default()
+            };
 
             self.ensure_quad_capacity(mesh, 4)?;
 
-            self.make_mesh_for_face(rotate, Face::North, v_off, basevert, &tables::VMESH_CROSSED_PAIR[Face::North as usize], mesh, FaceNormal::NeUCross)?;
-            self.make_mesh_for_face(rotate, Face::South, v_off, basevert, &tables::VMESH_CROSSED_PAIR[Face::South as usize], mesh, FaceNormal::SwUCross)?;
-            self.make_mesh_for_face(rotate, Face::East, v_off, basevert, &tables::VMESH_CROSSED_PAIR[Face::East as usize], mesh, FaceNormal::SeUCross)?;
-            self.make_mesh_for_face(rotate, Face::West, v_off, basevert, &tables::VMESH_CROSSED_PAIR[Face::West as usize], mesh, FaceNormal::NwUCross)?;
+            self.make_mesh_for_face(
+                rotate,
+                Face::North,
+                v_off,
+                basevert,
+                &tables::VMESH_CROSSED_PAIR[Face::North as usize],
+                mesh,
+                FaceNormal::NeUCross,
+            )?;
+            self.make_mesh_for_face(
+                rotate,
+                Face::South,
+                v_off,
+                basevert,
+                &tables::VMESH_CROSSED_PAIR[Face::South as usize],
+                mesh,
+                FaceNormal::SwUCross,
+            )?;
+            self.make_mesh_for_face(
+                rotate,
+                Face::East,
+                v_off,
+                basevert,
+                &tables::VMESH_CROSSED_PAIR[Face::East as usize],
+                mesh,
+                FaceNormal::SeUCross,
+            )?;
+            self.make_mesh_for_face(
+                rotate,
+                Face::West,
+                v_off,
+                basevert,
+                &tables::VMESH_CROSSED_PAIR[Face::West as usize],
+                mesh,
+                FaceNormal::NwUCross,
+            )?;
         }
 
         Ok(())
@@ -578,7 +741,13 @@ impl<'a> MeshMaker<'a> {
     // 面属性计算（对应 C 的 stbvox_compute_mesh_face_value）
     // -----------------------------------------------------------------------
 
-    fn compute_mesh_face_value(&self, rot: Rot, face: Face, v_off: i32, normal: FaceNormal) -> FaceWord {
+    fn compute_mesh_face_value(
+        &self,
+        rot: Rot,
+        face: Face,
+        v_off: i32,
+        normal: FaceNormal,
+    ) -> FaceWord {
         let bt = self.input.blocktype.unwrap();
         let cur = v_off as usize;
         let cur_bt = bt[cur];
@@ -661,7 +830,8 @@ impl<'a> MeshMaker<'a> {
             if self.input.lighting_at_vertices {
                 let mut a = [0u32; 4];
                 for (i, slot) in a.iter_mut().enumerate() {
-                    *slot = (lighting[(v_off + self.cube_vertex_offset[face as usize][i]) as usize] & 63) as u32;
+                    *slot = (lighting[(v_off + self.cube_vertex_offset[face as usize][i]) as usize]
+                        & 63) as u32;
                 }
                 a
             } else {
@@ -670,7 +840,9 @@ impl<'a> MeshMaker<'a> {
                     let vamb_base = cur + self.cube_vertex_offset[face as usize][i] as usize;
                     let mut total: u32 = 0;
                     for j in 0..4 {
-                        total += lighting[(vamb_base as i32 + self.vertex_gather_offset[face as usize][j]) as usize] as u32;
+                        total += lighting[(vamb_base as i32
+                            + self.vertex_gather_offset[face as usize][j])
+                            as usize] as u32;
                     }
                     // (total + 2) >> 4：>>2 平均 4 采样，>>2 把 8bit 量化到 6bit
                     *slot = (total + 2) >> 4;
@@ -715,7 +887,8 @@ impl<'a> MeshMaker<'a> {
                 let mut out = [VertexWord::default(); 4];
                 for (i, slot) in out.iter_mut().enumerate() {
                     let off = self.cube_vertex_offset[face as usize][i];
-                    let v = tables::VERT_LERP_FOR_SIMPLE[(t[(v_off + off) as usize] >> 6) as usize] as u32;
+                    let v = tables::VERT_LERP_FOR_SIMPLE[(t[(v_off + off) as usize] >> 6) as usize]
+                        as u32;
                     *slot = VertexWord::encode(0, 0, 0, 0, v);
                 }
                 return out;
@@ -745,7 +918,9 @@ impl<'a> MeshMaker<'a> {
 
     /// 容量预检（对应 C 中 output_cur + size*N > output_end 的检查）。
     fn ensure_quad_capacity(&self, mesh: usize, quads: usize) -> Result<(), MeshError> {
-        let buf = self.buffers[mesh].as_ref().ok_or(MeshError::InvalidInput("输出缓冲未绑定"))?;
+        let buf = self.buffers[mesh]
+            .as_ref()
+            .ok_or(MeshError::InvalidInput("输出缓冲未绑定"))?;
         if self.cursors[mesh] + quads * WORDS_PER_QUAD > buf.len() {
             return Err(MeshError::BufferFull);
         }

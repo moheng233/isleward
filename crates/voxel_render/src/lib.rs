@@ -52,10 +52,12 @@ pub mod shader;
 pub mod tables;
 pub mod uniforms;
 
-pub use encode::{quad_index_buffer, FaceWord, VertexWord, BYTES_PER_QUAD, WORDS_PER_QUAD};
+pub use encode::{BYTES_PER_QUAD, FaceWord, VertexWord, WORDS_PER_QUAD, quad_index_buffer};
 pub use geom::{Face, FaceType, Geom};
-pub use input::{make_color, make_geometry, make_side_texrot, make_texlerp, make_vheight, VoxelInput};
-pub use mesher::{MeshError, MeshMaker, MAX_MESHES};
+pub use input::{
+    VoxelInput, make_color, make_geometry, make_side_texrot, make_texlerp, make_vheight,
+};
+pub use mesher::{MAX_MESHES, MeshError, MeshMaker};
 
 #[cfg(test)]
 mod tests {
@@ -195,7 +197,11 @@ mod tests {
         };
         let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
         mm.set_buffer(0, &mut buf).unwrap();
-        assert_eq!(mm.make_mesh().unwrap()[0], 10, "同类型 transp 相邻应剔除共享面");
+        assert_eq!(
+            mm.make_mesh().unwrap()[0],
+            10,
+            "同类型 transp 相邻应剔除共享面"
+        );
 
         // 异类型 transp 相邻：不剔除（各 6 面）
         let mut w2 = World::new(2, 1, 1);
@@ -209,7 +215,11 @@ mod tests {
         };
         let mut mm2 = MeshMaker::new(input2, (1, 1, 1, 3, 2, 2), w2.xs, w2.ys).unwrap();
         mm2.set_buffer(0, &mut buf2).unwrap();
-        assert_eq!(mm2.make_mesh().unwrap()[0], 12, "异类型 transp 相邻不应剔除");
+        assert_eq!(
+            mm2.make_mesh().unwrap()[0],
+            12,
+            "异类型 transp 相邻不应剔除"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -251,7 +261,11 @@ mod tests {
         };
         let mut mm = MeshMaker::new(input, (1, 1, 1, 2, 2, 2), w.xs, w.ys).unwrap();
         mm.set_buffer(0, &mut buf).unwrap();
-        assert_eq!(mm.make_mesh().unwrap()[0], 4, "crossed_pair 应生成 4 对角面");
+        assert_eq!(
+            mm.make_mesh().unwrap()[0],
+            4,
+            "crossed_pair 应生成 4 对角面"
+        );
 
         // 法线应为上倾斜 cross 法线
         let expected = [
@@ -312,11 +326,17 @@ mod tests {
         let mut part2 = vec![0u32; 5 * WORDS_PER_QUAD]; // 块1 恰好需 5
         let q1;
         {
-            let input = VoxelInput { blocktype: Some(&w.bt), ..Default::default() };
+            let input = VoxelInput {
+                blocktype: Some(&w.bt),
+                ..Default::default()
+            };
             let mut mm = MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys).unwrap();
             mm.set_buffer(0, &mut part1).unwrap();
             let r = mm.make_mesh();
-            assert!(matches!(r, Err(MeshError::BufferFull)), "小缓冲应返回 BufferFull");
+            assert!(
+                matches!(r, Err(MeshError::BufferFull)),
+                "小缓冲应返回 BufferFull"
+            );
             q1 = mm.quad_count(0);
             assert_eq!(q1, 5, "第一次应写入块0 的 5 面");
             mm.set_buffer(0, &mut part2).unwrap();
@@ -375,7 +395,10 @@ mod tests {
             ),
             (
                 "fragment_fog",
-                shader::combine_fragment(shader::DEFAULT_LIGHTING_WGSL, shader::FOG_SMOOTHSTEP_WGSL),
+                shader::combine_fragment(
+                    shader::DEFAULT_LIGHTING_WGSL,
+                    shader::FOG_SMOOTHSTEP_WGSL,
+                ),
             ),
             (
                 "fragment_full",

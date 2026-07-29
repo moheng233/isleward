@@ -71,6 +71,7 @@ impl FaceNormal {
 /// 纹理坐标投影向量表。`TEXGEN_S[i]` 与 `TEXGEN_T[i]` 是一对，
 /// 由 face_info 低 3 位索引（e/n/w/s/u/d 及旋转组合）。
 /// 对应 C 的 `stbvox_default_texgen[2][32][3]`。
+#[rustfmt::skip]
 pub const TEXGEN_S: [[f32; 3]; 32] = [
     [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0],
     [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0],
@@ -84,6 +85,7 @@ pub const TEXGEN_S: [[f32; 3]; 32] = [
 ];
 
 /// 见 [`TEXGEN_S`]。对应 C 的 `stbvox_default_texgen[1]`。
+#[rustfmt::skip]
 pub const TEXGEN_T: [[f32; 3]; 32] = [
     [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0],
     [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0],
@@ -104,6 +106,7 @@ const RSQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 const RSQRT3: f32 = 0.577_350_26;
 
 /// 32 项法线表，按 [`FaceNormal`] 索引。对应 C 的 `stbvox_default_normals`。
+#[rustfmt::skip]
 pub const NORMALS: [[f32; 3]; 32] = [
     [1.0, 0.0, 0.0],  // east
     [0.0, 1.0, 0.0],  // north
@@ -156,6 +159,7 @@ pub const DEFAULT_TEXSCALE: [[f32; 4]; 128] = [[1.0, 1.0, 0.0, 0.0]; 128];
 // ---------------------------------------------------------------------------
 
 /// 64 色默认调色板（紧凑 u8 RGB）。对应 C 的 `stbvox_default_palette_compact`。
+#[rustfmt::skip]
 pub const DEFAULT_PALETTE_COMPACT: [[u8; 3]; 64] = [
     [255, 255, 255], [238, 238, 238], [221, 221, 221], [204, 204, 204],
     [187, 187, 187], [170, 170, 170], [153, 153, 153], [136, 136, 136],
@@ -197,10 +201,10 @@ pub const DEFAULT_PALETTE: [[f32; 4]; 64] = {
 /// [0]: 平行光方向（取反）；[1]: 平行光颜色；[2]: 恒定环境色；[3]: 雾色 + 雾距离平方倒数。
 /// 对应 C 的 `stbvox_default_ambient`。
 pub const DEFAULT_AMBIENT: [[f32; 4]; 4] = [
-    [0.0, 0.0, 1.0, 0.0],                    // reversed lighting direction
-    [0.5, 0.5, 0.5, 0.0],                    // directional color
-    [0.5, 0.5, 0.5, 0.0],                    // constant color
-    [0.5, 0.5, 0.5, 1.0 / 1000.0 / 1000.0],  // fog data for simple_fog
+    [0.0, 0.0, 1.0, 0.0],                   // reversed lighting direction
+    [0.5, 0.5, 0.5, 0.0],                   // directional color
+    [0.5, 0.5, 0.5, 0.0],                   // constant color
+    [0.5, 0.5, 0.5, 1.0 / 1000.0 / 1000.0], // fog data for simple_fog
 ];
 
 // ---------------------------------------------------------------------------
@@ -225,6 +229,7 @@ pub const ROTATE_FACE: [[u8; 4]; 6] = [
 
 /// 每个面 4 个顶点的体素内偏移（x, y, z），z 以整格为单位。
 /// 对应 C 的 `stbvox_vertex_vector[6][4][3]`。
+#[rustfmt::skip]
 pub const VERTEX_VECTOR: [[[u8; 3]; 4]; 6] = [
     [[1, 0, 1], [1, 1, 1], [1, 1, 0], [1, 0, 0]], // east
     [[1, 1, 1], [0, 1, 1], [0, 1, 0], [1, 1, 0]], // north
@@ -259,6 +264,7 @@ const fn vw(x: u32, y: u32, z: u32) -> VertexWord {
 /// 普通立方体每面 4 顶点增量（z 以半格为单位，顶面 z=2）。
 /// 对应 C 的 `stbvox_vmesh_delta_normal[6][4]`（在 PRECISION_Z=1 时实际使用
 /// 的是 `stbvox_vmesh_delta_half_z`，见下）。
+#[rustfmt::skip]
 pub const VMESH_DELTA_NORMAL: [[VertexWord; 4]; 6] = [
     [vw(1, 0, 1), vw(1, 1, 1), vw(1, 1, 0), vw(1, 0, 0)],
     [vw(1, 1, 1), vw(0, 1, 1), vw(0, 1, 0), vw(1, 1, 0)],
@@ -270,6 +276,7 @@ pub const VMESH_DELTA_NORMAL: [[VertexWord; 4]; 6] = [
 
 /// 半格 z 精度的立方体每面 4 顶点增量（顶面 z=2，即 1 整格）。
 /// 对应 C 的 `stbvox_vmesh_delta_half_z[6][4]`，PRECISION_Z=1 时简单路径使用。
+#[rustfmt::skip]
 pub const VMESH_DELTA_HALF_Z: [[VertexWord; 4]; 6] = [
     [vw(1, 0, 2), vw(1, 1, 2), vw(1, 1, 0), vw(1, 0, 0)],
     [vw(1, 1, 2), vw(0, 1, 2), vw(0, 1, 0), vw(1, 1, 0)],
@@ -281,6 +288,7 @@ pub const VMESH_DELTA_HALF_Z: [[VertexWord; 4]; 6] = [
 
 /// 几何路径（slab/slope）基础增量，z 全为 0，高度由 [`GEOMETRY_VHEIGHT`] 叠加。
 /// 对应 C 的 `stbvox_vmesh_pre_vheight[6][4]`。
+#[rustfmt::skip]
 pub const VMESH_PRE_VHEIGHT: [[VertexWord; 4]; 6] = [
     [vw(1, 0, 0), vw(1, 1, 0), vw(1, 1, 0), vw(1, 0, 0)],
     [vw(1, 1, 0), vw(0, 1, 0), vw(0, 1, 0), vw(1, 1, 0)],
@@ -292,6 +300,7 @@ pub const VMESH_PRE_VHEIGHT: [[VertexWord; 4]; 6] = [
 
 /// crossed_pair（X 形植物）专用 4 面对角增量。第 5/6 项不使用（保留非退化值防误生成）。
 /// 对应 C 的 `stbvox_vmesh_crossed_pair[6][4]`。
+#[rustfmt::skip]
 pub const VMESH_CROSSED_PAIR: [[VertexWord; 4]; 6] = [
     [vw(1, 0, 2), vw(0, 1, 2), vw(0, 1, 0), vw(1, 0, 0)],
     [vw(1, 1, 2), vw(0, 0, 2), vw(0, 0, 0), vw(1, 1, 0)],
@@ -311,6 +320,7 @@ pub const NUM_ROTATION: usize = 4;
 
 /// `HAS_FACE[geom][rot]`：该几何体在指定旋转下哪些面可能存在的位掩码。
 /// 对应 C 的 `stbvox_hasface[STBVOX_MAX_GEOM][STBVOX_NUM_ROTATION]`。
+#[rustfmt::skip]
 pub const HAS_FACE: [[u8; NUM_ROTATION]; MAX_GEOM] = [
     [0, 0, 0, 0],       // empty
     [0, 0, 0, 0],       // knockout
@@ -410,6 +420,7 @@ pub const FACE_VISIBLE: [u16; FaceType::COUNT] = {
 /// 几何体 8 顶点（zyx 顺序）的 z 高度增量（半格单位）。
 /// 索引：geom ∈ 0..8（solid/slabs/slopes 用），值为 8 个顶点的 z 偏移。
 /// 对应 C 的 `stbvox_geometry_vheight`。
+#[rustfmt::skip]
 pub const GEOMETRY_VHEIGHT: [[VertexWord; 8]; 8] = [
     [vw(0, 0, 0), vw(0, 0, 0), vw(0, 0, 0), vw(0, 0, 0), vw(0, 0, 2), vw(0, 0, 2), vw(0, 0, 2), vw(0, 0, 2)],
     [vw(0, 0, 0), vw(0, 0, 0), vw(0, 0, 0), vw(0, 0, 0), vw(0, 0, 2), vw(0, 0, 2), vw(0, 0, 2), vw(0, 0, 2)],

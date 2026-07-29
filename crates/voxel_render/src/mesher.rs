@@ -286,53 +286,59 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
 
         let idx = |o: i32| (v_off + o) as usize;
 
+        // z 连续存储：列内 6 邻居检测可用 3 元素窗口批量表达，一次边界检查
+        // 覆盖三个元素（中心 + z±1 halo）。切片取 [z0-1, z1+1) 共 z1-z0+2 个，
+        // 中心为 col[1..len-1]，与邻居窗口逐一对齐；中心非空检测保持独立迭代器
+        // 以保真 C 的短路求值语义。（消边界检查 #12：迭代器/窗口替代逐元素索引）
+        let col = &bt[idx(z0 - 1)..idx(self.z1 + 1)];
+        let neigh = col.windows(3);
+        let center = col[1..col.len() - 1].iter();
+
         if C::Geo::PER_VOXEL && self.input.geo_voxel().is_some() {
             let geo_arr = self.input.geo_voxel().unwrap();
-            for z in z0..self.z1 {
-                let zc = idx(z);
-                if bt[zc] != 0
-                    && (bt[idx(z + ns_off)] == 0
-                        || geo_arr[idx(z + ns_off)] & 15 == 0
+            let gcol = &geo_arr[idx(z0 - 1)..idx(self.z1 + 1)];
+            let mut gz = gcol.windows(3).zip(neigh.clone());
+            for ((z, c), (gw, nw)) in (z0..self.z1).zip(center).zip(&mut gz) {
+                if *c != 0
+                    && (nw[0] == 0
+                        || gw[0] & 15 == 0
                         || bt[idx(z - ns_off)] == 0
                         || geo_arr[idx(z - ns_off)] & 15 == 0
                         || bt[idx(z + ew_off)] == 0
                         || geo_arr[idx(z + ew_off)] & 15 == 0
                         || bt[idx(z - ew_off)] == 0
                         || geo_arr[idx(z - ew_off)] & 15 == 0
-                        || bt[idx(z - 1)] == 0
-                        || geo_arr[idx(z - 1)] & 15 == 0
-                        || bt[idx(z + 1)] == 0
-                        || geo_arr[idx(z + 1)] & 15 == 0)
+                        || nw[1] == 0
+                        || nw[2] == 0
+                        || gw[2] & 15 == 0)
                 {
                     self.make_mesh_for_block_with_geo(x, y, z, v_off + z);
                 }
             }
         } else if C::Geo::ANY && self.input.geo_block_palette().is_some() {
             let block_geo = self.input.geo_block_palette().unwrap();
-            for z in z0..self.z1 {
-                let zc = idx(z);
-                if bt[zc] != 0
+            for ((z, c), nw) in (z0..self.z1).zip(center).zip(neigh) {
+                if *c != 0
                     && (block_geo[bt[idx(z + ns_off)] as usize] != Geom::Solid as u8
                         || block_geo[bt[idx(z - ns_off)] as usize] != Geom::Solid as u8
                         || block_geo[bt[idx(z + ew_off)] as usize] != Geom::Solid as u8
                         || block_geo[bt[idx(z - ew_off)] as usize] != Geom::Solid as u8
-                        || block_geo[bt[idx(z - 1)] as usize] != Geom::Solid as u8
-                        || block_geo[bt[idx(z + 1)] as usize] != Geom::Solid as u8)
+                        || block_geo[nw[0] as usize] != Geom::Solid as u8
+                        || block_geo[nw[2] as usize] != Geom::Solid as u8)
                 {
                     self.make_mesh_for_block_with_geo(x, y, z, v_off + z);
                 }
             }
         } else {
-            for z in z0..self.z1 {
-                let zc = idx(z);
+            for ((z, c), nw) in (z0..self.z1).zip(center).zip(neigh) {
                 // 实心且至少一个邻居非实心
-                if bt[zc] != 0
+                if *c != 0
                     && (bt[idx(z + ns_off)] == 0
                         || bt[idx(z - ns_off)] == 0
                         || bt[idx(z + ew_off)] == 0
                         || bt[idx(z - ew_off)] == 0
-                        || bt[idx(z - 1)] == 0
-                        || bt[idx(z + 1)] == 0)
+                        || nw[0] == 0
+                        || nw[2] == 0)
                 {
                     self.make_mesh_for_block(x, y, z, v_off + z);
                 }
@@ -450,14 +456,12 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         let cur = idx(0); // v_off 本身
 
         let cur_bt = bt[cur];
-        let mut nbt = [
-            bt[idx(ew_off)],
-            bt[idx(ns_off)],
-            bt[idx(-ew_off)],
-            bt[idx(-ns_off)],
-            bt[idx(1)],
-            bt[idx(-1)],
-        ];
+        // 6 邻居块类型：E/N/W/S/Up/Down（消边界检查：zip 迭代器替代循环内索引）
+        let n_off = [ew_off, ns_off, -ew_off, -ns_off, 1, -1];
+        let mut nbt = [0u8; 6];
+        for (slot, &o) in nbt.iter_mut().zip(&n_off) {
+            *slot = bt[idx(o)];
+        }
 
         // 采集几何与旋转
         let mut geo: u8;
@@ -468,27 +472,27 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         if C::Geo::PER_VOXEL && self.input.geo_voxel().is_some() {
             let geo_arr = self.input.geo_voxel().unwrap();
             geo = geo_arr[cur];
-            for i in 0..6 {
-                ngeo[i] = geo_arr[idx([ew_off, ns_off, -ew_off, -ns_off, 1, -1][i])];
+            for (slot, &o) in ngeo.iter_mut().zip(&n_off) {
+                *slot = geo_arr[idx(o)];
             }
             rot = (geo >> 4) & 3;
             geo &= 15;
-            for i in 0..6 {
-                nrot[i] = (ngeo[i] >> 4) & 3;
-                ngeo[i] &= 15;
+            for (g, r) in ngeo.iter_mut().zip(nrot.iter_mut()) {
+                *r = (*g >> 4) & 3;
+                *g &= 15;
             }
         } else {
             let block_geo = self.input.geo_block_palette().unwrap();
             geo = block_geo[cur_bt as usize];
-            for i in 0..6 {
-                ngeo[i] = block_geo[nbt[i] as usize];
+            for (g, &t) in ngeo.iter_mut().zip(&nbt) {
+                *g = block_geo[t as usize];
             }
             // 无 per-voxel 旋转源时，从 block_geometry 高 2 bit 取简单旋转
             rot = (geo >> 4) & 3;
             geo &= 15;
-            for i in 0..6 {
-                nrot[i] = (ngeo[i] >> 4) & 3;
-                ngeo[i] &= 15;
+            for (g, r) in ngeo.iter_mut().zip(nrot.iter_mut()) {
+                *r = (*g >> 4) & 3;
+                *g &= 15;
             }
         }
 
@@ -557,15 +561,17 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
         if geo <= Geom::CeilSlopeNorthIsBottom as u8 {
             let mut vmesh = [[VertexWord::default(); 4]; 6];
             let simple_rot = rot;
-            for i in 0..24 {
-                let face = i / 4;
-                let vert = i % 4;
-                // C 用 ((u8*)VERTEX_SELECTOR)[i] 扁平化 [[_;4];6] 数组；
-                // Rust 用 [face][vert] 二维索引等价（face=i/4, vert=i%4）。
-                let sel = tables::VERTEX_SELECTOR[face][vert] as usize;
-                let rvert = tables::ROTATE_VERTEX[sel][rot as usize] as usize;
-                vmesh[face][vert] = tables::VMESH_PRE_VHEIGHT[face][vert]
-                    .add(tables::GEOMETRY_VHEIGHT[geo as usize][rvert]);
+            // C 用 ((u8*)VERTEX_SELECTOR)[i] 扁平化 [[_;4];6] 数组；Rust 以
+            // 二维迭代器等价表达（消边界检查：zip 迭代器，索引关系编译期可知）。
+            let sel_iter = tables::VERTEX_SELECTOR.iter().flat_map(|row| row.iter());
+            let vm_iter = tables::VMESH_PRE_VHEIGHT.iter().flat_map(|row| row.iter());
+            for (dst, (&sel, &vpre)) in vmesh
+                .iter_mut()
+                .flat_map(|row| row.iter_mut())
+                .zip(sel_iter.zip(vm_iter))
+            {
+                let rvert = tables::ROTATE_VERTEX[sel as usize][rot as usize] as usize;
+                *dst = vpre.add(tables::GEOMETRY_VHEIGHT[geo as usize][rvert]);
             }
 
             let basevert = VertexWord::encode(x as u32, y as u32, (z as u32) << 1, 0, 0);
@@ -811,13 +817,12 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
                 let mut a = [0u32; 4];
                 for (i, slot) in a.iter_mut().enumerate() {
                     let vamb_base = cur + self.cube_vertex_offset[face as usize][i] as usize;
-                    let mut total: u32 = 0;
-                    for j in 0..4 {
-                        total += lighting.voxel[(vamb_base as i32
-                            + self.vertex_gather_offset[face as usize][j])
-                            as usize] as u32;
-                    }
                     // (total + 2) >> 4：>>2 平均 4 采样，>>2 把 8bit 量化到 6bit
+                    //（消边界检查：迭代器 sum 替代 4 次逐元素索引）
+                    let total: u32 = self.vertex_gather_offset[face as usize]
+                        .iter()
+                        .map(|&o| lighting.voxel[(vamb_base as i32 + o) as usize] as u32)
+                        .sum();
                     *slot = (total + 2) >> 4;
                 }
                 a

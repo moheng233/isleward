@@ -24,14 +24,20 @@
 
 ---
 
-## Phase 1.5 — voxel_render 窗口期架构重构（🔨 进行中，v0.2）
+## Phase 1.5 — voxel_render 窗口期架构重构（✅ 已完成，v0.2）
 
-> 进度：步骤 1（input.rs 重构）✅、步骤 2（mesher.rs 泛型化 + 拉取式重写）✅ 已完成。
+> 进度：步骤 1-7 全部完成。
 > `MeshMaker<C: InputConfig>` 拉取式状态机：`next_quad`/`for_each_quad` 产出值类型
 > `Quad`（mesh 索引 + `[u32; 8]`）；推式 `set_buffer`/`make_mesh`/`BufferFull`/
 > `alloc_quad`/`cursors` 全套废弃；`bounds()` 改为已生成内容真实 `Aabb`（随 yield 累积）。
-> 17 测试全绿（含分次拉取逐字==一次、bounds 累积、特化端到端、类型互斥静态断言）、
-> clippy 零告警；非法组合编译期拒绝已反证（`BF: Tex2Kind` E0277）。
+> edge clamp 修复（#7）落定片元侧等价方案：两个片元着色器统一 `fract` + 向面中心
+> 收缩 `EDGE_CLAMP_EPSILON`(=1/512) + `textureSampleGrad` 显式导数（stb 的顶点侧偏移
+> 仅是 @TODO 提议从未实现，位布局已满无法承载）；消边界检查（#12）以安全手法落地
+> （列扫描 `windows(3)`、邻居/AO/调色板迭代器化，配套 tex1/tex2 调色板 `& 127` 截断
+> 对齐着色器 texscale 查表口径）。
+> 18 测试全绿（含分次拉取逐字==一次、bounds 累积、特化端到端、edge clamp 锁定、
+> WGSL 6 组合 naga 校验、类型互斥静态断言）、clippy 零告警；非法组合编译期拒绝已反证
+> （`BF: Tex2Kind` E0277），trybuild 未引入（类型层互斥已由无 impl 天然保证）。
 
 趁重写窗口期（API 可任意破坏），做窗口期专属优化。
 
@@ -81,11 +87,14 @@
    - 落地形态：列游标 `(cur_x, cur_y)` 恒为"下一个待扫描列"单一不变量；块内面经 `make_mesh_for_face` 填入 `pending` 小队列（≤10），`next_quad` 先清空队列再推进列游标。
    - `Quad` 值类型产出（`mesh: u8` + `words: [u32; 8]`），消费方零拷贝解包；multi-mesh 由 `Quad::mesh` 分桶，无需预绑定多缓冲。
    - bounds：顶点打包坐标（z>>1 还原 + 全局偏移）随 yield 累积，`bounds() -> Option<Aabb>`。
-3. shader.rs edge clamp 修复 + 顶点/片元 UV 段同步。*依赖 2（确认位布局不变）*
-4. 消边界检查：热循环安全消检改造。*依赖 2*
-5. uniforms.rs 联动核查：BINDINGS 与新属性集对齐（位布局不变则基本不动）。
-6. 测试迁移+扩展：13 测试迁到泛型+拉取 API；BufferFull/续传改"分次拉取逐字==一次"；保留全部逐字对照；新增非法组合编译期拒绝测试。*依赖 2-5*
-7. lib.rs 文档更新：泛型配置/拉取协议/缺陷修复清单。*依赖 6*
+3. ✅ shader.rs edge clamp 修复：片元侧等价方案（fract+中心收缩 ε+textureSampleGrad
+   显式导数），两个片元着色器 texgen 段同步；位布局/顶点着色器不变。*依赖 2*
+4. ✅ 消边界检查：列扫描 `windows(3)` 批量邻居检测、块邻居 zip 采集、AO 迭代器 sum、
+   vmesh 二维迭代器、tex1/tex2 调色板迭代器 + `& 127` 截断口径。*依赖 2*
+5. ✅ uniforms.rs 联动核查：BINDINGS 槽位无变化（edge clamp 仅着色器内 const），已注释记录。
+6. ✅ 测试迁移+扩展：13 测试迁到泛型+拉取 API；BufferFull/续传改"分次拉取逐字==一次"；
+   保留全部逐字对照；类型互斥静态断言；新增 edge clamp 修复锁定测试。
+7. ✅ lib.rs 文档更新：泛型配置/拉取协议/edge clamp/消检口径/缺陷修复清单。
 
 ### 关键文件
 
@@ -98,11 +107,11 @@
 
 ### 验证
 
-1. `cargo test -p voxel_render` 全绿（迁移 13 测试 + 新增分次拉取逐字==一次 + WGSL 6 组合 naga 校验）
-2. `cargo clippy -p voxel_render --all-targets -- -D warnings` 零告警
-3. 逐字回归锁：单块 6 quad 顶点四元组、crossed_pair 法线序列、AO `(total+2)>>4`、位打包字面展开式——原样通过
-4. （可选）trybuild 编译失败测试：非法属性组合拒绝编译
-5. edge clamp 正确性留待 Phase 2 wgpu 实机渲染验证
+1. ✅ `cargo test -p voxel_render` 全绿（18 测试：迁移 13 + 分次拉取逐字==一次 + WGSL 6 组合 naga 校验 + edge clamp 锁定）
+2. ✅ `cargo clippy -p voxel_render --all-targets -- -D warnings` 零告警
+3. ✅ 逐字回归锁：单块 6 quad 顶点四元组、crossed_pair 法线序列、AO `(total+2)>>4`、位打包字面展开式——原样通过
+4. ✅ 非法属性组合编译期拒绝：类型层无 impl 天然 E0277（已反证），trybuild 裁掉
+5. ⏳ edge clamp 正确性留待 Phase 2 wgpu 实机渲染验证
 
 ### 遗留设计风险
 

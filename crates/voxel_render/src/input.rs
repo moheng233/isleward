@@ -494,22 +494,39 @@ impl<'a, C: InputConfig> Input<'a, C> {
     }
 
     /// tex1：B > F > 回退 blocktype。
+    ///
+    /// 调色板值经 `& 127` 截断（对齐着色器 `texscale[tex1_id & 127]` 的查表口径；
+    /// 面字仍保留完整 8bit 供 texture array 层索引）。迭代器 map 表达配合消边界检查。
     #[inline]
     pub fn resolve_tex1(&self, cur_bt: u8, bt_face: u8) -> u32 {
         match self.tex1 {
-            Tex1Source::Block(t) => t[cur_bt as usize] as u32,
-            Tex1Source::BlockFace(t) => t[cur_bt as usize][bt_face as usize] as u32,
+            Tex1Source::Block(t) => t
+                .iter()
+                .copied()
+                .nth(cur_bt as usize)
+                .map_or(cur_bt as u32, |v| (v & 127) as u32),
+            Tex1Source::BlockFace(t) => t
+                .iter()
+                .flat_map(|row| row.iter().copied())
+                .nth(cur_bt as usize * 6 + bt_face as usize)
+                .map_or(cur_bt as u32, |v| (v & 127) as u32),
             Tex1Source::Absent => cur_bt as u32,
         }
     }
 
-    /// tex2：V > B > F > 0。
+    /// tex2：V > B > F > 0。调色板值经 `& 127` 截断（对齐着色器查表口径）。
     #[inline]
     pub fn resolve_tex2(&self, v_off: usize, cur_bt: u8, bt_face: u8) -> u32 {
         let mut tex2: u32 = if let Some(t) = self.tex2.block {
-            t[cur_bt as usize] as u32
+            t.iter()
+                .copied()
+                .nth(cur_bt as usize)
+                .map_or(0, |v| (v & 127) as u32)
         } else if let Some(t) = self.tex2.block_face {
-            t[cur_bt as usize][bt_face as usize] as u32
+            t.iter()
+                .flat_map(|row| row.iter().copied())
+                .nth(cur_bt as usize * 6 + bt_face as usize)
+                .map_or(0, |v| (v & 127) as u32)
         } else {
             0
         };

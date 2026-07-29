@@ -29,8 +29,21 @@
 //!
 //! `@location(0) attr_vertex: u32` + `@location(1) attr_face: u32`，
 //! 顶点缓冲步长 8 字节；面字在 4 个顶点中重复交错，配合共享索引缓冲
-//! （[`crate::encode::quad_index_buffer`]）以 triangle list 渲染。
-
+//! （[`crate::encode::quad_index_buffer`]）以 triangle list 渲染。//!
+//! ## edge clamp 修复（Phase 1.5 #7）
+//!
+//! stb 已知缺陷：纹理坐标由世界位置投影生成，落在整数边界（u/v == 1.0）时
+//! wrap 采样会绕回到 0，面边缘出现一条错误采样。stb 的 `@TODO` 曾提议顶点
+//! 着色器把 UV 向面中心偏移再取模，但 v0.89 从未实现（顶点 32bit 位布局已占满，
+//! 无处存放偏移方向）。本 crate 采用**片元侧等价修复**，位布局不变：
+//!
+//! 1. 采样前对 UV 做 `fract`（stb 的 EDGE_CLAMP 宏路径）；
+//! 2. 向面中心收缩一个 [`EDGE_CLAMP_EPSILON`]，把 [0,1) 映射到 [ε, 1-ε]，
+//!    边界像素不再绕回纹理另一侧；
+//! 3. 用 `textureSampleGrad` 显式传入**未 fract 坐标**的导数，
+//!    避免 fract 在整数边界处导数跳变导致 mip 选级错误。
+//!
+//! 两个片元着色器（textured / alpha-only）的 texgen 段保持一致。
 /// 顶点着色器（对应 C 的 `stbvox_vertex_program`，FACE_ATTRIBUTE 模式）。
 pub const VERTEX_WGSL: &str = r#"
 // 翻译自 stb_voxel_render.h 的 stbvox_vertex_program（mode 0 / FACE_ATTRIBUTE）
@@ -87,6 +100,13 @@ fn vs_main(
 }
 "#;
 
+/// edge clamp 收缩量：fract 后 UV 向面中心收缩的距离（纹素的一小部分）。
+///
+/// [0,1) 映射到 [ε, 1-ε]，消除整数边界（u/v == 1.0 → 0.0）的 wrap 绕回。
+/// 该常数必须与 [`FRAGMENT_WGSL_TEMPLATE`] / [`FRAGMENT_ALPHA_ONLY_WGSL`]
+/// 中的同名 const 同步。
+pub const EDGE_CLAMP_EPSILON: f32 = 1.0 / 512.0;
+
 /// 片元着色器主体模板（对应 C 的 `stbvox_fragment_program`，textured 路径）。
 ///
 /// 包含占位符 `{{LIGHTING_IMPL}}` 与 `{{FOG_IMPL}}`：
@@ -126,6 +146,9 @@ struct AmbientUniforms {
 
 {{FOG_IMPL}}
 
+// edge clamp 收缩量（与 Rust shader::EDGE_CLAMP_EPSILON 同步）
+const EDGE_CLAMP_EPSILON: f32 = 0.001953125;
+
 struct VertexOutput {
     @builtin(position) clip_pos: vec4f,
     @location(0) @interpolate(flat) facedata: vec4u,
@@ -160,8 +183,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     let texcoord_1 = tex1_scale * texcoord;
     let texcoord_2 = tex2_scale * texcoord;
 
-    var tex1 = textureSample(tex_array1, tex_sampler, texcoord_1, i32(tex1_id));
-    var tex2 = textureSample(tex_array2, tex_sampler, texcoord_2, i32(tex2_id));
+    // edge clamp 修复（#7）：fract 后向面中心收缩 ε，消除整数边界 wrap 绕回；
+    // 显式传未 fract 坐标导数，避免 fract 边界处 mip 选级错误。
+    let uv1 = fract(texcoord_1) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON) + vec2f(EDGE_CLAMP_EPSILON);
+    let uv2 = fract(texcoord_2) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON) + vec2f(EDGE_CLAMP_EPSILON);
+
+    var tex1 = textureSampleGrad(tex_array1, tex_sampler, uv1, i32(tex1_id), dpdx(texcoord_1), dpdy(texcoord_1));
+    var tex2 = textureSampleGrad(tex_array2, tex_sampler, uv2, i32(tex2_id), dpdx(texcoord_2), dpdy(texcoord_2));
 
     let emissive = color.a > 1.0;
     color.a = min(color.a, 1.0);
@@ -217,6 +245,9 @@ struct TransformUniforms {
 @group(0) @binding(8) var tex_sampler: sampler;
 @group(1) @binding(0) var<uniform> transform: TransformUniforms;
 
+// edge clamp 收缩量（与 Rust shader::EDGE_CLAMP_EPSILON 同步）
+const EDGE_CLAMP_EPSILON: f32 = 0.001953125;
+
 struct VertexOutput {
     @builtin(position) clip_pos: vec4f,
     @location(0) @interpolate(flat) facedata: vec4u,
@@ -246,12 +277,16 @@ fn fs_alpha_only(in: VertexOutput) -> @location(0) vec4f {
     let texcoord_1 = tex1_scale * texcoord;
     let texcoord_2 = tex2_scale * texcoord;
 
-    var tex1 = textureSample(tex_array1, tex_sampler, texcoord_1, i32(tex1_id));
+    // edge clamp 修复（#7）：与 FRAGMENT_WGSL_TEMPLATE 保持一致
+    let uv1 = fract(texcoord_1) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON) + vec2f(EDGE_CLAMP_EPSILON);
+    let uv2 = fract(texcoord_2) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON) + vec2f(EDGE_CLAMP_EPSILON);
+
+    var tex1 = textureSampleGrad(tex_array1, tex_sampler, uv1, i32(tex1_id), dpdx(texcoord_1), dpdy(texcoord_1));
     if (color_id & 64u) != 0u { tex1.a = tex1.a * color.a; }
     var fragment_alpha = tex1.a;
 
     if !texblend_mode {
-        var tex2 = textureSample(tex_array2, tex_sampler, texcoord_2, i32(tex2_id));
+        var tex2 = textureSampleGrad(tex_array2, tex_sampler, uv2, i32(tex2_id), dpdx(texcoord_2), dpdy(texcoord_2));
         tex2.a = tex2.a * in.texlerp;
         if (color_id & 128u) != 0u { tex2 = tex2 * color.a; }
         fragment_alpha = tex1.a * (1.0 - tex2.a) + tex2.a;

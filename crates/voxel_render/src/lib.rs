@@ -36,6 +36,16 @@
 //!   承载，调用方分桶。
 //! - **bounds 累积**（#7 修复）：[`MeshMaker::bounds`] 返回**已生成**内容的
 //!   真实 [`Aabb`]（随 yield 增长），而非 stb"只记最后 range"。
+//! - **edge clamp 修复**（#7 修复）：纹理坐标恰落在整数边界（u/v == 1.0）时
+//!   wrap 采样绕回纹理另一侧的 stb 已知缺陷，在两个片元着色器中统一修复——
+//!   `fract` 后向面中心收缩 [`shader::EDGE_CLAMP_EPSILON`]，并用 `textureSampleGrad`
+//!   显式传入未 fract 坐标的导数（防 fract 边界处 mip 选级错误）。位布局不变，
+//!   顶点着色器不受影响；正确性留待 wgpu 实机渲染验证。
+//! - **消边界检查**（#12）：热循环（列扫描 6 邻居检测、AO 16 次采集、调色板
+//!   索引）改用安全手法（`windows`/zip/迭代器 map/sum），无 unsafe；
+//!   消检彻底性依赖编译器，不作硬保证。配套口径调整：`tex1`/`tex2` 调色板值
+//!   经 `& 127` 截断（对齐着色器 `texscale[tex_id & 127]` 查表口径，面字仍保留
+//!   完整 8bit 供 texture array 层索引）。
 //!
 //! ## 坐标系
 //!
@@ -423,7 +433,40 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 11. 特化配置端到端：ZST 配置驱动行为，与 DefaultConfig 结果一致
+    // 11. edge clamp 修复锁定（#7）：两个片元着色器的 texgen 段同步修复
+    // -----------------------------------------------------------------------
+    #[test]
+    fn edge_clamp_fix_present_in_fragment_shaders() {
+        // Rust 侧常数与 WGSL 内嵌字面量同步（1/512 = 0.001953125）
+        assert_eq!(shader::EDGE_CLAMP_EPSILON, 0.001953125);
+
+        // 两个片元着色器都必须包含：fract 取模 + 中心收缩 + 显式导数采样
+        let full = shader::combine_fragment(shader::DEFAULT_LIGHTING_WGSL, shader::DEFAULT_FOG_WGSL);
+        for (name, src) in [
+            ("fragment", full.as_str()),
+            ("alpha_only", shader::FRAGMENT_ALPHA_ONLY_WGSL),
+        ] {
+            assert!(
+                src.contains("fract(texcoord_1) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON)"),
+                "[{name}] 缺 tex1 的 fract+中心收缩"
+            );
+            assert!(
+                src.contains("fract(texcoord_2) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON)"),
+                "[{name}] 缺 tex2 的 fract+中心收缩"
+            );
+            assert!(
+                src.contains("textureSampleGrad"),
+                "[{name}] 缺显式导数采样（防 fract 边界 mip 跳变）"
+            );
+            assert!(
+                !src.contains("textureSample(tex_array"),
+                "[{name}] 仍存在未修复的隐式导数采样"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 12. 特化配置端到端：ZST 配置驱动行为，与 DefaultConfig 结果一致
     // -----------------------------------------------------------------------
 
     /// 仅 selector 的特化跑 multi-mesh 分流，与 DefaultConfig 逐字一致。
@@ -497,8 +540,12 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 12. 类型层互斥：合法/非法组合的编译期静态断言
+    // 13. 类型层互斥：合法/非法组合的编译期静态断言
     // -----------------------------------------------------------------------
+    // 非法组合（如 `BF` 当 `Tex2`）无对应 `*Kind` impl → 引用即 E0277 编译失败，
+    // 已在 steps 2 反证（`BF: Tex2Kind` 不成立）；此处对合法组合做正向静态断言。
+    // trybuild 编译失败测试未引入（dev-dep 评估后裁掉：类型层互斥已由无 impl
+    // 天然保证，无需额外框架锁定）。
     //
     // 合法组合必须满足 InputConfig（下述泛型函数编译通过即证明）；
     // 非法组合（如把 BF 当 Tex2 用、把 V 当 Tex1 用）因不满足对应 *Kind

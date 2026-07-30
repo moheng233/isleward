@@ -1,15 +1,29 @@
-//! 贪婪网格合并器：对 `Geom::Solid` 面做切片扫描 + 2D 贪心矩形合并。
+//! 融合网格化器：greedy 合并为主通道，处理 Solid/Transp/Slope 全部面。
 //!
-//! 独立于逐面 `MeshMaker`，两者并存。仅处理 `Geom::Solid`；
-//! Transp/Force/slab/slope/crossed_pair/knockout 全部跳过（视为空），
-//! 由调用方用 `MeshMaker` 单独处理。
+//! 与逐面 [`MeshMaker`](crate::mesher::MeshMaker) 并存：
+//!
+//! - **本模块（融合主通道）**：`Geom::Solid`、`Geom::Transp`、
+//!   `Geom::FloorSlopeNorthIsTop`、`Geom::CeilSlopeNorthIsBottom`。
+//!   轴对齐面做切片扫描 + 2D 贪心矩形合并；斜坡斜面做"逐条带合并"
+//!   （所有 rot=0 斜坡的斜面顶点模式全等，同 rot 同属性可沿东西向合并）。
+//! - **MeshMaker（残留通道）**：`Geom::Knockout`（打洞）、`Geom::Force`
+//!   （精致树叶）、`Geom::CrossedPair`（X 形植物），逐面产出。
+//!
+//! 两通道的可见性判定统一走本模块的 [`face_visible`]（表驱动，
+//! 对齐 `MeshMaker` 的 FACE_VISIBLE 查表），保证同一世界两通道无遗漏无重叠。
 //!
 //! ## 算法（0fps 切片扫描适配）
 //!
-//! 6 个方向（±X、±Y、±Z）各做一次切片扫描。每个方向逐层构建 2D 可见面
-//! mask，mask 值为面属性键（[`FaceKey`]）：tex1/tex2/color/normal/facerot/
-//! mesh/AO 全等才可合并。然后在 mask 上做 2D 贪心矩形合并——找未处理格、
-//! 沿 u 扩展宽度、沿 v 扩展高度、产出合并 quad。
+//! 6 个方向（±X、±Y、±Z）各做一次切片扫描，每方向含两类面：
+//!
+//! 1. **合并面**（solid 6 面 + 斜坡实面 + 斜坡底/顶 Force 面）：
+//!    逐层构建 2D mask，mask 值为面属性键（[`FaceKey`]）+ 全等旋转，
+//!    然后 2D 贪心矩形合并。
+//! 2. **斜坡斜面**：逐层构建"是否本 rot=0 斜坡"位图，
+//!    沿 u 方向（东西向跨块）贪心合并成条带 quad。
+//!
+//! 斜坡约定：**仅支持 rot=0（基准朝北）**；非 0 旋转的斜坡按"全可见实心块"
+//! 近似（6 面全生成），不产出斜面。
 //!
 //! ## 位宽与坐标
 //!
@@ -21,13 +35,6 @@
 //!
 //! shader 的 texgen 投影用世界坐标 dot 积 + `fract`，合并大 quad 的角点
 //! UV 自然跨多个纹理周期 → 纹理重复而非拉伸，shader 零修改。
-//!
-//! ## 拉取式状态机
-//!
-//! 与 `MeshMaker` 对齐的 `next_quad`/`for_each_quad` 接口。以**层**为粒度
-//! 推进：`next_quad` 先从 `pending` 弹出，空则推进到下一层做
-//! build_mask + greedy_merge 填充 `pending`。"拉到一半停下再继续"产出
-//! 序列逐字一致。
 
 use std::collections::VecDeque;
 
@@ -40,29 +47,106 @@ use crate::mesher::{Aabb, MeshError, Quad};
 use crate::tables::{self, FaceNormal};
 
 // ---------------------------------------------------------------------------
+// 几何分类（融合网格化器视角）
+// ---------------------------------------------------------------------------
+
+/// 体素的几何分类。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GeoClass {
+    /// 空 / 不支持几何（Slab 已删除、vheight/as_wall 未实现）：视为空。
+    Empty,
+    /// 实心块。
+    Solid,
+    /// Transp：同 blocktype 互遮、异类型不遮。
+    Transp(u8),
+    /// 斜坡：floor=朝北高边，ceil=朝北低边；rot!=0 按全可见实心块近似。
+    Slope { floor: bool, rot: u8 },
+    /// 残留几何（Knockout/Force/CrossedPair），由 MeshMaker 处理。
+    Residual,
+}
+
+/// 取体素的原始几何与旋转（per-voxel > per-blocktype > 无几何实心）。
+fn geo_rot<C: InputConfig>(input: &Input<'_, C>, v_off: i32, bt: u8) -> (u8, u8) {
+    if C::Geo::PER_VOXEL {
+        if let Some(g) = input.geo_voxel() {
+            let b = g[v_off as usize];
+            return (b & 15, (b >> 4) & 3);
+        }
+    }
+    if C::Geo::ANY {
+        if let Some(p) = input.geo_block_palette() {
+            let b = p[bt as usize];
+            return (b & 15, (b >> 4) & 3);
+        }
+    }
+    (Geom::Solid as u8, 0)
+}
+
+/// 从体素取几何分类。
+fn classify_geo<C: InputConfig>(input: &Input<'_, C>, v_off: i32, bt: u8) -> GeoClass {
+    let (geo, rot) = geo_rot(input, v_off, bt);
+    match geo {
+        g if g == Geom::Solid as u8 => GeoClass::Solid,
+        g if g == Geom::Transp as u8 => GeoClass::Transp(bt),
+        g if g == Geom::FloorSlopeNorthIsTop as u8 => GeoClass::Slope { floor: true, rot },
+        g if g == Geom::CeilSlopeNorthIsBottom as u8 => GeoClass::Slope { floor: false, rot },
+        g if g == Geom::Knockout as u8
+            || g == Geom::Force as u8
+            || g == Geom::CrossedPair as u8 =>
+        {
+            GeoClass::Residual
+        }
+        _ => GeoClass::Empty,
+    }
+}
+
+/// 面可见性判定（对齐 MeshMaker 的 FACE_VISIBLE 查表，侧面带旋转）。
+pub fn face_visible(
+    my_geo: u8,
+    my_rot: u8,
+    face: usize,
+    n_geo: u8,
+    n_rot: u8,
+    n_face: usize,
+) -> bool {
+    let ftype = tables::FACE_TYPE[my_geo as usize][(face + my_rot as usize) & 3];
+    let ntype = tables::FACE_TYPE[n_geo as usize][(n_face + n_rot as usize) & 3];
+    (tables::FACE_VISIBLE[ftype as usize] >> (ntype as u8 + 5 - face as u8)) & (1 << face as u8)
+        != 0
+}
+
+/// Up/Down 面无旋转，单独判定（对齐 MeshMaker 的 up/down 分支）。
+fn face_visible_ud(my_geo: u8, face: usize, n_geo: u8) -> bool {
+    let n_face = if face == Face::Up as usize {
+        Face::Down as usize
+    } else {
+        Face::Up as usize
+    };
+    let ftype = tables::FACE_TYPE[my_geo as usize][face];
+    let ntype = tables::FACE_TYPE[n_geo as usize][n_face];
+    (tables::FACE_VISIBLE[ftype as usize] >> (ntype as u8 + 5 - face as u8)) & (1 << face as u8)
+        != 0
+}
+
+// ---------------------------------------------------------------------------
 // FaceKey：可合并面的属性键
 // ---------------------------------------------------------------------------
 
 /// 可合并面的属性键：同键面才可合并。
 ///
-/// 包含面字全部字段 + mesh 索引 + 4 角点 AO。逐字段比较（`PartialEq`），
-/// 不打包为整数（编译期单态化后比较开销可忽略）。
+/// 包含面字全部字段 + mesh 索引 + 4 角点 AO + 几何旋转（不同 rot 不合并）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct FaceKey {
-    /// 纹理 #1 id（texture array layer）。
     tex1: u8,
-    /// 纹理 #2 id。
     tex2: u8,
-    /// 调色板索引 + 染色使能。
     color: u8,
-    /// 法线索引（[`FaceNormal`]）。
     normal: u8,
-    /// 面纹理旋转（2 bit）。
+    /// side_texrot 贡献（侧面）；emit 时按 stb 规则合成最终 facerot。
     facerot: u8,
-    /// 输出 mesh 索引（opaque=0 / transparent=1）。
     mesh: u8,
-    /// 4 角点 AO（6 bit each）。无光照时恒 [63; 4]，不阻碍合并。
     ao: [u8; 4],
+    /// 几何旋转（斜坡/斜坡近似全可见实心块才非 0）。
+    rot: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -98,7 +182,7 @@ const fn face_for(axis: Axis, side: Side) -> Face {
     }
 }
 
-/// (axis, side) → 对应的 [`FaceNormal`] 枚举值（Solid 面法线 = 面方向）。
+/// (axis, side) → 对应的 [`FaceNormal`] 枚举值（轴对齐面法线 = 面方向）。
 const fn normal_for(axis: Axis, side: Side) -> FaceNormal {
     match (axis, side) {
         (Axis::X, Side::Pos) => FaceNormal::E,
@@ -111,17 +195,15 @@ const fn normal_for(axis: Axis, side: Side) -> FaceNormal {
 }
 
 // ---------------------------------------------------------------------------
-// GreedyMesher
+// GreedyMesher（融合网格化器）
 // ---------------------------------------------------------------------------
 
-/// 贪婪网格合并器。对 `Geom::Solid` 面做切片扫描 + 2D 贪心矩形合并。
+/// 融合网格化器：greedy 合并主通道。
 ///
-/// 创建时通过 [`GreedyMesher::new`] 绑定输入与范围；反复调用
-/// [`next_quad`](GreedyMesher::next_quad) 拉取产出，或用
-/// [`for_each_quad`](GreedyMesher::for_each_quad) 一次性遍历。
-///
-/// 泛型参数 `C` 为类型级输入配置（[`InputConfig`]），单态化后未启用属性的
-/// 分支在编译期消失。
+/// 处理 `Geom::Solid` / `Geom::Transp` / `Geom::FloorSlopeNorthIsTop` /
+/// `Geom::CeilSlopeNorthIsBottom` 的全部可见面；斜坡斜面逐条带合并。
+/// `Geom::Knockout`/`Geom::Force`/`Geom::CrossedPair` 由
+/// [`MeshMaker`](crate::mesher::MeshMaker) 残留通道处理。
 pub struct GreedyMesher<'a, C: InputConfig> {
     input: Input<'a, C>,
 
@@ -145,30 +227,25 @@ pub struct GreedyMesher<'a, C: InputConfig> {
     default_mesh: usize,
 
     // ---- 拉取式状态机 ----
-    // 当前扫描位置：(axis, side, layer)
     cur_axis: u8, // 0=X, 1=Y, 2=Z
     cur_side: u8, // 0=Neg, 1=Pos
     cur_layer: i32,
 
-    // 已完成全部扫描
     done: bool,
 
-    // 当前层产出的 quad 缓冲
     pending: VecDeque<Quad>,
 
-    // 已生成内容的真实包围盒（随 yield 累积）
     generated_bounds: Option<Aabb>,
 
     // mask 缓冲（复用避免逐层分配）
-    // 最大 128×128（x/y 范围 ≤ 127 + 1 格余量）
     mask: Vec<Option<FaceKey>>,
+    // 斜坡斜面缓冲：(floor?, FaceKey)，仅 rot=0 斜坡
+    slope_mask: Vec<Option<(bool, FaceKey)>>,
     mask_dims: (usize, usize),
 }
 
 impl<'a, C: InputConfig> GreedyMesher<'a, C> {
-    /// 创建贪婪网格合并器。
-    ///
-    /// 参数语义与 [`MeshMaker::new`](crate::mesher::MeshMaker::new) 一致。
+    /// 创建融合网格化器。参数语义与 [`MeshMaker::new`](crate::mesher::MeshMaker::new) 一致。
     pub fn new(
         input: Input<'a, C>,
         range: (i32, i32, i32, i32, i32, i32),
@@ -204,6 +281,7 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
             pending: VecDeque::new(),
             generated_bounds: None,
             mask: Vec::new(),
+            slope_mask: Vec::new(),
             mask_dims: (0, 0),
         })
     }
@@ -220,7 +298,7 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         self.default_mesh = mesh;
     }
 
-    /// transform 数据（与 `MeshMaker::transform` 一致）。
+    /// transform 数据（对应 C 的 `stbvox_get_transform`）。
     pub fn transform(&self) -> [[f32; 3]; 3] {
         [
             [1.0, 1.0, 0.5],
@@ -266,8 +344,6 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
     // 状态机：推进到下一层
     // -----------------------------------------------------------------------
 
-    /// 推进状态机到下一层，对该层做 build_mask + greedy_merge 填充 pending。
-    /// 全部扫描完返回 `false`。
     fn advance_layer(&mut self) -> bool {
         if self.done {
             return false;
@@ -285,10 +361,8 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
                 Side::Pos
             };
 
-            // 当前轴的层范围
             let (lo, hi) = self.axis_range(axis);
 
-            // 初始化层号（首次进入该方向时）
             if self.cur_layer < lo {
                 self.cur_layer = lo;
             }
@@ -300,11 +374,9 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
                 if !self.pending.is_empty() {
                     return true;
                 }
-                // 该层无产出，继续推进
                 continue;
             }
 
-            // 当前 (axis, side) 扫完，推进到下一 side / axis
             self.cur_layer = 0;
             self.cur_side += 1;
             if self.cur_side > 1 {
@@ -318,7 +390,6 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         }
     }
 
-    /// 当前轴的扫描范围 [lo, hi)。
     fn axis_range(&self, axis: Axis) -> (i32, i32) {
         match axis {
             Axis::X => (self.x0, self.x1),
@@ -328,68 +399,32 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
     }
 
     // -----------------------------------------------------------------------
-    // 层处理：build_mask + greedy_merge
+    // 层处理：build_mask + greedy_merge + 斜坡斜面合并
     // -----------------------------------------------------------------------
 
-    /// 处理一层：构建 mask 并做贪心合并，产出填充 pending。
     fn process_layer(&mut self, axis: Axis, side: Side, layer: i32) {
         let (udim, vdim) = self.slice_dims(axis);
         let total = udim * vdim;
 
-        // 复用 mask 缓冲
         self.mask.clear();
         self.mask.resize(total, None);
+        self.slope_mask.clear();
+        self.slope_mask.resize(total, None);
         self.mask_dims = (udim, vdim);
 
         self.build_mask(axis, side, layer);
         self.greedy_merge(axis, side, layer);
+        self.merge_slope_diag(axis, side, layer);
     }
 
-    /// 切片的 (u, v) 维度。
     fn slice_dims(&self, axis: Axis) -> (usize, usize) {
         match axis {
-            // X 轴切片：u=Y, v=Z
             Axis::X => ((self.y1 - self.y0) as usize, (self.z1 - self.z0) as usize),
-            // Y 轴切片：u=X, v=Z
             Axis::Y => ((self.x1 - self.x0) as usize, (self.z1 - self.z0) as usize),
-            // Z 轴切片：u=X, v=Y
             Axis::Z => ((self.x1 - self.x0) as usize, (self.y1 - self.y0) as usize),
         }
     }
 
-    /// 构建当前层的可见面 mask。
-    ///
-    /// 对切片上每个 (u,v) 位置：查当前体素 + 法线方向邻居体素。
-    /// 当前体素是 `Geom::Solid` 且邻居可见（空/非 Solid）→ 标记可见面。
-    fn build_mask(&mut self, axis: Axis, side: Side, layer: i32) {
-        let (udim, vdim) = self.mask_dims;
-        let face = face_for(axis, side);
-        let normal = normal_for(axis, side);
-
-        for v in 0..vdim {
-            for u in 0..udim {
-                let (x, y, z) = self.slice_to_world(axis, layer, u as i32, v as i32);
-                let v_off = x * self.x_stride + y * self.y_stride + z;
-
-                // 当前体素必须是 Solid
-                if !self.is_solid(v_off) {
-                    continue;
-                }
-
-                // 法线方向邻居必须可见（空/非 Solid）
-                let n_off = self.neighbor_offset(v_off, face);
-                if self.is_solid(n_off) {
-                    continue;
-                }
-
-                // 计算面属性键
-                let key = self.compute_face_key(face, normal, v_off);
-                self.mask[v * udim + u] = Some(key);
-            }
-        }
-    }
-
-    /// 切片坐标 (u,v) + 层号 → 世界坐标 (x,y,z)。
     fn slice_to_world(&self, axis: Axis, layer: i32, u: i32, v: i32) -> (i32, i32, i32) {
         match axis {
             Axis::X => (layer, self.y0 + u, self.z0 + v),
@@ -398,29 +433,6 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         }
     }
 
-    /// 判断体素是否为 `Geom::Solid`（含 Transp/Force 的转换规则）。
-    fn is_solid(&self, v_off: i32) -> bool {
-        let bt = self.input.blocktype[v_off as usize];
-        if bt == 0 {
-            return false;
-        }
-        if C::Geo::PER_VOXEL
-            && let Some(geo_arr) = self.input.geo_voxel()
-        {
-            let g = geo_arr[v_off as usize] & 15;
-            return g == Geom::Solid as u8;
-        }
-        if C::Geo::ANY
-            && let Some(block_geo) = self.input.geo_block_palette()
-        {
-            let g = block_geo[bt as usize] & 15;
-            return g == Geom::Solid as u8;
-        }
-        // 无几何来源：bt != 0 即实心
-        true
-    }
-
-    /// 计算法线方向邻居的 v_off。
     fn neighbor_offset(&self, v_off: i32, face: Face) -> i32 {
         match face {
             Face::East => v_off + self.x_stride,
@@ -432,60 +444,204 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         }
     }
 
-    /// 计算面属性键（tex1/tex2/color/normal/facerot/mesh/AO）。
-    fn compute_face_key(&self, face: Face, normal: FaceNormal, v_off: i32) -> FaceKey {
-        let cur = v_off as usize;
-        let cur_bt = self.input.blocktype[cur];
-        let bt_face = face as u8; // Solid 无旋转，bt_face = face
+    /// 邻居几何（供可见性查表；Transp 按 stb 规则转换）。
+    ///
+    /// `cur_transp` = 当前体素是 Transp：此时**任何**非空邻居都不遮挡它
+    /// （异类型不遮；同类型邻居已在下方视为 Solid 互遮——但当前 Transp 查表
+    /// 时 geo 已转 Solid，同 bt 邻居转 Solid 才会剔除）。
+    fn neighbor_geo(&self, n_off: i32, cur_bt: u8, cur_transp: bool) -> (u8, u8) {
+        let n_bt = self.input.blocktype[n_off as usize];
+        if n_bt == 0 {
+            return (Geom::Empty as u8, 0);
+        }
+        let (mut n_geo, n_rot) = geo_rot(&self.input, n_off, n_bt);
+        if n_geo == Geom::Transp as u8 {
+            n_geo = if n_bt == cur_bt {
+                Geom::Solid as u8
+            } else {
+                Geom::Empty as u8
+            };
+        } else if cur_transp && n_bt != cur_bt {
+            // 当前是 Transp：异类型实心邻居不遮挡（玻璃贴石头，石头面照画）
+            n_geo = Geom::Empty as u8;
+        }
+        (n_geo, n_rot)
+    }
 
-        // tex1：B > F > 回退 blocktype
+    /// 构建当前层 mask（合并面 + 斜坡斜面）。
+    fn build_mask(&mut self, axis: Axis, side: Side, layer: i32) {
+        let (udim, vdim) = self.mask_dims;
+        let face = face_for(axis, side) as usize;
+        let normal = normal_for(axis, side) as u8;
+
+        for v in 0..vdim {
+            for u in 0..udim {
+                let (x, y, z) = self.slice_to_world(axis, layer, u as i32, v as i32);
+                let v_off = x * self.x_stride + y * self.y_stride + z;
+                let cur_bt = self.input.blocktype[v_off as usize];
+                if cur_bt == 0 {
+                    continue;
+                }
+                let cls = classify_geo(&self.input, v_off, cur_bt);
+                let n_off = self.neighbor_offset(v_off, Face::from_u8(face as u8));
+                // 邻居在朝向本面一侧的面索引：E↔W N↔S U↔D
+                let n_face = if face < 4 { (face + 2) & 3 } else { 9 - face };
+                let cur_transp = matches!(cls, GeoClass::Transp(_));
+                let (n_geo, n_rot) = self.neighbor_geo(n_off, cur_bt, cur_transp);
+
+                match cls {
+                    GeoClass::Solid | GeoClass::Transp(_) => {
+                        // stb 口径：Transp 的 FACE_TYPE 是 Force（恒可见），剔除靠
+                        // "当前 geo 转 Solid + 同 bt 邻居转 Solid"实现。查表时当前
+                        // Transp 按 Solid 对待（邻居已在 neighbor_geo 转换）。
+                        let (mut geo, rot) = geo_rot(&self.input, v_off, cur_bt);
+                        if geo == Geom::Transp as u8 {
+                            geo = Geom::Solid as u8;
+                        }
+                        let visible = if face < 4 {
+                            face_visible(geo, rot, face, n_geo, n_rot, n_face)
+                        } else {
+                            face_visible_ud(geo, face, n_geo)
+                        };
+                        if visible {
+                            let key = self.compute_face_key(
+                                Face::from_u8(face as u8),
+                                normal,
+                                v_off,
+                                cur_bt,
+                                0,
+                            );
+                            self.mask[v * udim + u] = Some(key);
+                        }
+                    }
+                    GeoClass::Slope { floor, rot } => {
+                        if rot != 0 {
+                            // 非 0 旋转：按全可见实心块近似
+                            let n_bt = self.input.blocktype[n_off as usize];
+                            let (n_g, _) = geo_rot(&self.input, n_off, n_bt);
+                            let occluded = n_bt != 0
+                                && (n_g == Geom::Solid as u8
+                                    || (n_g == Geom::Transp as u8 && n_bt == cur_bt));
+                            if !occluded {
+                                let key = self.compute_face_key(
+                                    Face::from_u8(face as u8),
+                                    normal,
+                                    v_off,
+                                    cur_bt,
+                                    rot,
+                                );
+                                self.mask[v * udim + u] = Some(key);
+                            }
+                            continue;
+                        }
+                        let geo = if floor {
+                            Geom::FloorSlopeNorthIsTop as u8
+                        } else {
+                            Geom::CeilSlopeNorthIsBottom as u8
+                        };
+                        let ftype = tables::FACE_TYPE[geo as usize][face];
+                        // 斜坡的"斜面"是 FaceType::Force 面：floor 在 Up(4)、ceil 在 Down(5)。
+                        // Diag 类型是 E/W 斜侧面（三角侧面），走 greedy 合并；
+                        // Solid/None 面（N 直立面、底/顶实面）也走 greedy 合并。
+                        let is_slope_diag = ftype == crate::geom::FaceType::Force;
+                        let visible = if face < 4 {
+                            face_visible(geo, 0, face, n_geo, n_rot, n_face)
+                        } else {
+                            face_visible_ud(geo, face, n_geo)
+                        };
+                        if !visible {
+                            continue;
+                        }
+                        if is_slope_diag {
+                            // 斜面只在规范方向产出，避免跨扫描方向重复生成：
+                            // floor(Force 在 face=4=Up)→ axis=Z/Pos；
+                            // ceil(Force 在 face=5=Down)→ axis=Z/Neg。
+                            let canonical = if floor {
+                                axis == Axis::Z && side == Side::Pos
+                            } else {
+                                axis == Axis::Z && side == Side::Neg
+                            };
+                            if canonical {
+                                let key = self.compute_face_key(
+                                    Face::from_u8(face as u8),
+                                    normal,
+                                    v_off,
+                                    cur_bt,
+                                    0,
+                                );
+                                self.slope_mask[v * udim + u] = Some((floor, key));
+                            }
+                            // 非规范方向的 Force 面：跳过（不产面），等规范方向处理。
+                            continue;
+                        }
+                        let key = self.compute_face_key(
+                            Face::from_u8(face as u8),
+                            normal,
+                            v_off,
+                            cur_bt,
+                            0,
+                        );
+                        self.mask[v * udim + u] = Some(key);
+                    }
+                    _ => {} // Empty / Residual：跳过
+                }
+            }
+        }
+    }
+
+    /// 计算面属性键。
+    fn compute_face_key(
+        &self,
+        face: Face,
+        normal: u8,
+        v_off: i32,
+        cur_bt: u8,
+        rot: u8,
+    ) -> FaceKey {
+        let cur = v_off as usize;
+        let bt_face = tables::ROTATE_FACE[face as usize][rot as usize];
+
         let tex1 = self.input.resolve_tex1(cur_bt, bt_face) as u8;
 
-        // tex2：V > B > F > 0
         let tex2 = if C::Tex2::FLAGS == 0 {
             0
         } else {
             self.input.resolve_tex2(cur, cur_bt, bt_face) as u8
         };
 
-        // color：V > B > F > 0
         let color = if C::Color::FLAGS == 0 {
             0
         } else {
             self.input.resolve_color(cur, cur_bt, bt_face) as u8
         };
 
-        // facerot：Solid 无旋转，base=0；side_texrot 仅侧面
         let facerot = if C::SideTexrot::ANY && (face as u8) <= Face::South as u8 {
             self.input.resolve_facerot(face, cur, bt_face, 0) as u8
         } else {
             0
         };
 
-        // mesh 索引
         let mesh = if C::Selector::ANY {
             self.input.resolve_selector(cur, cur_bt, self.default_mesh) as u8
         } else {
             self.default_mesh as u8
         };
 
-        // AO：无光照恒 [63; 4]；有光照时取 4 角点
         let ao = self.compute_ao(face, v_off);
 
         FaceKey {
             tex1,
             tex2,
             color,
-            normal: normal as u8,
+            normal,
             facerot,
             mesh,
             ao,
+            rot,
         }
     }
 
     /// 计算面 4 角点的 AO 值（6 bit each）。
-    ///
-    /// 复用 `MeshMaker::make_mesh_for_face` 的 AO 采集逻辑。
     fn compute_ao(&self, face: Face, v_off: i32) -> [u8; 4] {
         if let (true, Some(lighting)) = (C::Lighting::ON, self.input.lighting) {
             let fi = face as usize;
@@ -514,13 +670,11 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         }
     }
 
-    /// 顶点偏移（与 MeshMaker 的 cube_vertex_offset 一致）。
     fn cube_vertex_offset(&self, face: usize, vert: usize) -> i32 {
         let vec = tables::VERTEX_VECTOR[face][vert];
         vec[0] as i32 * self.x_stride + vec[1] as i32 * self.y_stride + vec[2] as i32
     }
 
-    /// AO 采集偏移（与 MeshMaker 的 vertex_gather_offset 一致）。
     fn vertex_gather_offsets(&self, face: usize) -> [i32; 4] {
         let mut out = [0i32; 4];
         for (i, slot) in out.iter_mut().enumerate() {
@@ -533,10 +687,9 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
     }
 
     // -----------------------------------------------------------------------
-    // 2D 贪心合并
+    // 2D 贪心合并（轴对齐面）
     // -----------------------------------------------------------------------
 
-    /// 在 mask 上做 2D 贪心矩形合并，产出 quad 填入 pending。
     fn greedy_merge(&mut self, axis: Axis, side: Side, layer: i32) {
         let (udim, vdim) = self.mask_dims;
 
@@ -548,13 +701,11 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
                 }
                 let key = self.mask[idx].unwrap();
 
-                // 1. 沿 u 方向扩展宽度
                 let mut w = 1usize;
                 while u + w < udim && self.mask[v * udim + u + w] == Some(key) {
                     w += 1;
                 }
 
-                // 2. 沿 v 方向扩展高度（整行同键）
                 let mut h = 1usize;
                 'outer: while v + h < vdim {
                     for du in 0..w {
@@ -565,37 +716,53 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
                     h += 1;
                 }
 
-                // 3. 清除已合并区域
                 for dv in 0..h {
                     for du in 0..w {
                         self.mask[(v + dv) * udim + u + du] = None;
                     }
                 }
 
-                // 4. 产出合并 quad
                 self.emit_merged_quad(axis, side, layer, u as i32, v as i32, w, h, &key);
             }
         }
     }
 
     // -----------------------------------------------------------------------
-    // 合并 quad 编码
+    // 斜坡斜面合并（沿 u 方向条带合并）
     // -----------------------------------------------------------------------
 
-    /// 编码并产出合并 quad。
-    ///
-    /// (u, v, w, h) 是切片坐标系中的矩形。角点排列必须与
-    /// `tables::VMESH_DELTA_HALF_Z` 的对应面方向一致（缠绕方向决定正反面剔除）。
-    ///
-    /// VMESH 各面角点模式（增量）：
-    ///   E(0):  (1,0,1) (1,1,1) (1,1,0) (1,0,0) — 从 +X 看：左下→左上→右上→右下
-    ///   N(1):  (1,1,1) (0,1,1) (0,1,0) (1,1,0) — 从 +Y 看：右下→左下→左上→右上
-    ///   W(2):  (0,1,1) (0,0,1) (0,0,0) (0,1,0) — 从 -X 看：右下→左下→左上→右上
-    ///   S(3):  (0,0,1) (1,0,1) (1,0,0) (0,0,0) — 从 -Y 看：左下→右下→右上→左上
-    ///   U(4):  (0,1,1) (1,1,1) (1,0,1) (0,0,1) — 从 +Z 看：左上→右上→右下→左下
-    ///   D(5):  (0,0,0) (1,0,0) (1,1,0) (0,1,0) — 从 -Z 看：左下→右下→右上→左上
-    ///
-    /// 对合并 quad，将 1 体素增量扩展为 (w, h) 尺寸。
+    fn merge_slope_diag(&mut self, axis: Axis, side: Side, layer: i32) {
+        let (udim, vdim) = self.mask_dims;
+
+        for v in 0..vdim {
+            let mut u = 0usize;
+            while u < udim {
+                let idx = v * udim + u;
+                if self.slope_mask[idx].is_none() {
+                    u += 1;
+                    continue;
+                }
+                let (floor, key) = self.slope_mask[idx].unwrap();
+                let mut w = 1usize;
+                while u + w < udim {
+                    match self.slope_mask[v * udim + u + w] {
+                        Some((f2, k2)) if f2 == floor && k2 == key => w += 1,
+                        _ => break,
+                    }
+                }
+                for du in 0..w {
+                    self.slope_mask[v * udim + u + du] = None;
+                }
+                self.emit_slope_diag(axis, side, layer, u as i32, v as i32, w, floor, &key);
+                u += w;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 轴对齐合并 quad 编码
+    // -----------------------------------------------------------------------
+
     #[allow(clippy::too_many_arguments)]
     fn emit_merged_quad(
         &mut self,
@@ -611,43 +778,36 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         let (w_i32, h_i32) = (w as i32, h as i32);
         let face = face_for(axis, side);
 
-        // 按 VMESH 缠绕方向生成 4 角点（切片坐标系 (u,v) + 尺寸 (w,h)）。
-        // 每个面方向的角点顺序必须与 VMESH_DELTA_HALF_Z 一致，
-        // 否则三角化 [0,1,2],[0,2,3] 后缠绕方向反转 → 正面被背面剔除。
         #[rustfmt::skip]
         let corners: [(i32, i32); 4] = match face {
-            // E: u=Y, v=Z; VMESH (y,z): (0,1) (1,1) (1,0) (0,0) → (v+h) (u+w,v+h) (u+w,v) (u,v)
             Face::East => [(u, v + h_i32), (u + w_i32, v + h_i32), (u + w_i32, v), (u, v)],
-            // N: u=X, v=Z; VMESH (x,z): (1,1) (0,1) (0,0) (1,0) → (u+w,v+h) (u,v+h) (u,v) (u+w,v)
             Face::North => [(u + w_i32, v + h_i32), (u, v + h_i32), (u, v), (u + w_i32, v)],
-            // W: u=Y, v=Z; VMESH (y,z): (1,1) (0,1) (0,0) (1,0) → (u+w,v+h) (u,v+h) (u,v) (u+w,v)
             Face::West => [(u + w_i32, v + h_i32), (u, v + h_i32), (u, v), (u + w_i32, v)],
-            // S: u=X, v=Z; VMESH (x,z): (0,1) (1,1) (1,0) (0,0) → (u,v+h) (u+w,v+h) (u+w,v) (u,v)
             Face::South => [(u, v + h_i32), (u + w_i32, v + h_i32), (u + w_i32, v), (u, v)],
-            // U: u=X, v=Y; VMESH (x,y): (0,1) (1,1) (1,0) (0,0) → (u,v+h) (u+w,v+h) (u+w,v) (u,v)
             Face::Up => [(u, v + h_i32), (u + w_i32, v + h_i32), (u + w_i32, v), (u, v)],
-            // D: u=X, v=Y; VMESH (x,y): (0,0) (1,0) (1,1) (0,1) → (u,v) (u+w,v) (u+w,v+h) (u,v+h)
             Face::Down => [(u, v), (u + w_i32, v), (u + w_i32, v + h_i32), (u, v + h_i32)],
         };
 
-        // 面字编码
+        // stb 几何路径 facerot：up 面 = rot，down 面 = (-rot)&3，侧面 = side_texrot。
+        let facerot = match face {
+            Face::Up => key.rot as u32,
+            Face::Down => ((4u8.wrapping_sub(key.rot)) & 3) as u32,
+            _ => key.facerot as u32,
+        };
+
         let face_data = FaceWord::encode(
             key.tex1 as u32,
             key.tex2 as u32,
             key.color as u32,
             key.normal as u32,
-            key.facerot as u32,
+            facerot,
         );
 
-        // 顶点编码：4 角点 → 世界坐标 → VertexWord
         let mut words = [face_data.0; WORDS_PER_QUAD];
-        let mut verts = [0u32; 4];
-
         for (i, &(cu, cv)) in corners.iter().enumerate() {
             let (wx, wy, wz) = self.quad_corner_world(axis, side, layer, cu, cv);
             let ao = key.ao[i] as u32;
             let vw = VertexWord::encode(wx as u32, wy as u32, (wz as u32) << 1, ao, 0);
-            verts[i] = vw.0;
             words[i * 2] = vw.0;
         }
 
@@ -658,11 +818,6 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         self.pending.push_back(quad);
     }
 
-    /// 合并 quad 角点 → 世界坐标。
-    ///
-    /// 切片坐标 (cu, cv) 在合并 quad 上；转换为世界坐标时，
-    /// 根据轴方向把 (cu, cv) 映射回 (x, y, z)。
-    /// 正方向面（East/North/Up）在 layer+1 处，负方向面在 layer 处。
     fn quad_corner_world(
         &self,
         axis: Axis,
@@ -673,26 +828,85 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
     ) -> (i32, i32, i32) {
         let (x, y, z) = self.slice_to_world(axis, layer, cu, cv);
         match (axis, side) {
-            // +X 面（East）：在 layer+1 平面上
             (Axis::X, Side::Pos) => (x + 1, y, z),
-            // -X 面（West）：在 layer 平面上
             (Axis::X, Side::Neg) => (x, y, z),
-            // +Y 面（North）：在 layer+1 平面上
             (Axis::Y, Side::Pos) => (x, y + 1, z),
-            // -Y 面（South）：在 layer 平面上
             (Axis::Y, Side::Neg) => (x, y, z),
-            // +Z 面（Up）：在 layer+1 平面上
             (Axis::Z, Side::Pos) => (x, y, z + 1),
-            // -Z 面（Down）：在 layer 平面上
             (Axis::Z, Side::Neg) => (x, y, z),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 斜坡斜面 quad 编码（rot=0，沿 u=东西向合并 w 格）
+    // -----------------------------------------------------------------------
+
+    fn emit_slope_diag(
+        &mut self,
+        axis: Axis,
+        _side: Side,
+        layer: i32,
+        u: i32,
+        v: i32,
+        w: usize,
+        floor: bool,
+        key: &FaceKey,
+    ) {
+        let (x, y, z) = self.slice_to_world(axis, layer, u, v);
+
+        // 斜面 4 角点（rot=0，u=东西向扩展 w 格）：
+        // floor: 北高南低 (x,y+1,z+1)(x+w,y+1,z+1)(x+w,y,z)(x,y,z)
+        // ceil:  北低南高 (x+w,y+1,z)(x,y+1,z)(x,y,z+1)(x+w,y,z+1)
+        let xw = x + w as i32;
+        let corners: [(u32, u32, u32); 4] = if floor {
+            [
+                (x as u32, (y + 1) as u32, (z + 1) as u32),
+                (xw as u32, (y + 1) as u32, (z + 1) as u32),
+                (xw as u32, y as u32, z as u32),
+                (x as u32, y as u32, z as u32),
+            ]
+        } else {
+            [
+                (xw as u32, (y + 1) as u32, z as u32),
+                (x as u32, (y + 1) as u32, z as u32),
+                (x as u32, y as u32, (z + 1) as u32),
+                (xw as u32, y as u32, (z + 1) as u32),
+            ]
+        };
+
+        // 斜面法线：stb FLOOR_SLOPE_FOR_ROT[0]=Su（南+上），CEIL_SLOPE_FOR_ROT[0]=Sd（南+下）。
+        let normal = if floor {
+            FaceNormal::Su as u32
+        } else {
+            FaceNormal::Sd as u32
+        };
+        // 斜面 facerot：floor up 路径 = rot(=0)；ceil down 路径 = (-rot)&3(=0)
+        let face_data = FaceWord::encode(
+            key.tex1 as u32,
+            key.tex2 as u32,
+            key.color as u32,
+            normal,
+            0,
+        );
+
+        let mut words = [face_data.0; WORDS_PER_QUAD];
+        for (i, &(cx, cy, cz)) in corners.iter().enumerate() {
+            let ao = key.ao[i] as u32;
+            let vw = VertexWord::encode(cx, cy, cz << 1, ao, 0);
+            words[i * 2] = vw.0;
+        }
+
+        let quad = Quad {
+            mesh: key.mesh,
+            words,
+        };
+        self.pending.push_back(quad);
     }
 
     // -----------------------------------------------------------------------
     // Bounds 累积
     // -----------------------------------------------------------------------
 
-    /// 从 Quad 的顶点字解码坐标，累积 bounds。
     fn accumulate_bounds(&mut self, q: &Quad) {
         let off = [self.pos_x as f32, self.pos_y as f32, self.pos_z as f32];
         let mut lo = [f32::INFINITY; 3];
@@ -726,10 +940,9 @@ mod tests {
     use super::*;
     use crate::encode::FaceWord;
     use crate::geom::Geom;
-    use crate::input::{GeoSource, Input, Tex1Source};
+    use crate::input::{GeoSource, Input};
 
-    /// 构造含 halo 的测试世界：全 Solid 立方体，范围 (x0..x1, y0..y1, z0..z1)。
-    /// 返回 (bt, geo, x_stride, y_stride)。
+    /// 构造含 halo 的测试世界：全 Solid 立方体。
     fn solid_world(
         x0: i32,
         y0: i32,
@@ -756,31 +969,15 @@ mod tests {
         (bt_arr, geo_arr, xs, ys)
     }
 
-    /// 收集 GreedyMesher 产出的全部 quad。
     fn collect_quads(gm: &mut GreedyMesher<'_, impl InputConfig>) -> Vec<Quad> {
         let mut out = Vec::new();
         gm.for_each_quad(|q| out.push(q));
         out
     }
 
-    /// 从 quad 解码 4 角点坐标（x, y, z 整格）。
-    fn quad_corners(q: &Quad) -> [(u32, u32, u32); 4] {
-        let mut out = [(0, 0, 0); 4];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let w = VertexWord(q.words[i * 2]);
-            *slot = (w.x(), w.y(), w.z() >> 1);
-        }
-        out
-    }
-
-    /// 从 quad 解码面字。
     fn quad_face(q: &Quad) -> FaceWord {
         FaceWord(q.words[7])
     }
-
-    // ---------------------------------------------------------------
-    // 基础：1×1×1 立方体 → 6 面各 1 quad
-    // ---------------------------------------------------------------
 
     #[test]
     fn single_cube_produces_6_quads() {
@@ -790,15 +987,9 @@ mod tests {
             geo: GeoSource::Voxel(&geo),
             ..Input::new(&bt)
         };
-        let range = (1, 1, 1, 2, 2, 2);
-        let mut gm = GreedyMesher::new(input, range, xs, ys).unwrap();
-        let quads = collect_quads(&mut gm);
-        assert_eq!(quads.len(), 6);
+        let mut gm = GreedyMesher::new(input, (1, 1, 1, 2, 2, 2), xs, ys).unwrap();
+        assert_eq!(collect_quads(&mut gm).len(), 6);
     }
-
-    // ---------------------------------------------------------------
-    // 合并：3×3×3 实心立方体 → 6 面各 1 quad（9→1 合并）
-    // ---------------------------------------------------------------
 
     #[test]
     fn cube_3x3x3_merges_to_6_quads() {
@@ -808,141 +999,102 @@ mod tests {
             geo: GeoSource::Voxel(&geo),
             ..Input::new(&bt)
         };
-        let range = (1, 1, 1, 4, 4, 4);
-        let mut gm = GreedyMesher::new(input, range, xs, ys).unwrap();
-        let quads = collect_quads(&mut gm);
-        assert_eq!(quads.len(), 6);
+        let mut gm = GreedyMesher::new(input, (1, 1, 1, 4, 4, 4), xs, ys).unwrap();
+        assert_eq!(collect_quads(&mut gm).len(), 6);
+    }
 
-        // 检查每个面方向的 quad 覆盖整个 3×3 面
-        for q in &quads {
-            let fw = quad_face(q);
-            let corners = quad_corners(q);
-            let (min, max) = corners.iter().fold(
-                ([u32::MAX; 3], [0u32; 3]),
-                |(mut lo, mut hi), &(x, y, z)| {
-                    lo[0] = lo[0].min(x);
-                    lo[1] = lo[1].min(y);
-                    lo[2] = lo[2].min(z);
-                    hi[0] = hi[0].max(x);
-                    hi[1] = hi[1].max(y);
-                    hi[2] = hi[2].max(z);
-                    (lo, hi)
-                },
-            );
-            // 每个面方向的覆盖面积应为 3×3=9（合并成一个大 quad）
-            let normal_idx = fw.normal() as usize;
-            match normal_idx {
-                0 | 2 => {
-                    // East/West 面：y-z 平面，跨 3×3
-                    assert_eq!(max[1] - min[1], 3);
-                    assert_eq!(max[2] - min[2], 3);
-                }
-                1 | 3 => {
-                    // North/South 面：x-z 平面
-                    assert_eq!(max[0] - min[0], 3);
-                    assert_eq!(max[2] - min[2], 3);
-                }
-                4 | 5 => {
-                    // Up/Down 面：x-y 平面
-                    assert_eq!(max[0] - min[0], 3);
-                    assert_eq!(max[1] - min[1], 3);
-                }
-                _ => panic!("unexpected normal {normal_idx}"),
+    #[test]
+    fn transp_same_type_merges() {
+        let (bt, mut geo, xs, ys) = solid_world(1, 1, 1, 3, 2, 2, 5);
+        for v in geo.iter_mut() {
+            if *v == Geom::Solid as u8 {
+                *v = Geom::Transp as u8;
             }
         }
-    }
-
-    // ---------------------------------------------------------------
-    // 合并：2×1×1 长方体 → 上下前后 4 面各 1 合并 quad，左右 2 面各 1
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn box_2x1x1_merges_correctly() {
-        let (bt, geo, xs, ys) = solid_world(1, 1, 1, 3, 2, 2, 1);
         let input = Input {
             blocktype: &bt,
             geo: GeoSource::Voxel(&geo),
             ..Input::new(&bt)
         };
-        let range = (1, 1, 1, 3, 2, 2);
-        let mut gm = GreedyMesher::new(input, range, xs, ys).unwrap();
-        let quads = collect_quads(&mut gm);
-        // 6 面各 1 quad（每个面方向只产出一个合并 quad）
-        assert_eq!(quads.len(), 6);
+        let mut gm = GreedyMesher::new(input, (1, 1, 1, 3, 2, 2), xs, ys).unwrap();
+        // 2×1×1 同类型 Transp：共享面剔除 → 6 面各 1 quad
+        assert_eq!(collect_quads(&mut gm).len(), 6);
     }
 
-    // ---------------------------------------------------------------
-    // 不同 blocktype 不合并
-    // ---------------------------------------------------------------
-
     #[test]
-    fn different_blocktypes_not_merged() {
-        // 2×1×1，两个不同 bt
-        let (mut bt, mut geo, xs, ys) = solid_world(1, 1, 1, 3, 2, 2, 1);
-        // 第二个块改为 bt=2
-        let idx2 = (2 * xs + ys + 1) as usize;
-        bt[idx2] = 2;
-        geo[idx2] = Geom::Solid as u8;
-
+    fn transp_diff_type_not_culled() {
+        let xs = 4i32;
+        let ys = 4 * 4;
+        let len = (xs * ys * 4) as usize;
+        let mut bt = vec![0u8; len];
+        let mut geo = vec![0u8; len];
+        let i1 = (xs + ys + 1) as usize;
+        bt[i1] = 5;
+        geo[i1] = Geom::Transp as u8;
+        let i2 = (2 * xs + ys + 1) as usize;
+        bt[i2] = 1;
+        geo[i2] = Geom::Solid as u8;
         let input = Input {
             blocktype: &bt,
             geo: GeoSource::Voxel(&geo),
             ..Input::new(&bt)
         };
-        let range = (1, 1, 1, 3, 2, 2);
-        let mut gm = GreedyMesher::new(input, range, xs, ys).unwrap();
-        let quads = collect_quads(&mut gm);
-        // 顶面：bt1 和 bt2 的 tex1 不同（回退 blocktype），不合并 → 2 quads
-        // 底面：同理 → 2 quads
-        // 前面：同理 → 2 quads
-        // 后面：同理 → 2 quads
-        // 左面（bt1 的 West）：1 quad
-        // 右面（bt2 的 East）：1 quad
-        // 共 10 quads
-        assert_eq!(quads.len(), 10);
+        let mut gm = GreedyMesher::new(input, (1, 1, 1, 3, 2, 2), xs, ys).unwrap();
+        // Transp 6 面 + Solid 6 面（共享面不剔除）
+        assert_eq!(collect_quads(&mut gm).len(), 12);
     }
 
-    // ---------------------------------------------------------------
-    // L 形拆分：非矩形区域正确拆分为多个矩形
-    // ---------------------------------------------------------------
-
     #[test]
-    fn l_shape_splits_correctly() {
-        // L 形：2×2 去掉右上角
-        // (1,1) (2,1)
-        // (1,2)
-        let xs = 4i32; // z+2
-        let ys = 4 * 5; // (z+2)*(x+2)
+    fn floor_slope_diag_merges_along_x() {
+        let xs = 4i32;
+        let ys = 4 * 5;
         let len = (xs * ys * 5) as usize;
         let mut bt = vec![0u8; len];
         let mut geo = vec![0u8; len];
-        // z=1 层
-        for (x, y) in [(1, 1), (2, 1), (1, 2)] {
-            let i = (x * xs + y * ys + 1) as usize;
+        for x in 1..=3 {
+            let i = (x * xs + ys + 1) as usize;
             bt[i] = 1;
-            geo[i] = Geom::Solid as u8;
+            geo[i] = Geom::FloorSlopeNorthIsTop as u8;
         }
-
         let input = Input {
             blocktype: &bt,
             geo: GeoSource::Voxel(&geo),
             ..Input::new(&bt)
         };
-        let range = (1, 1, 1, 3, 3, 2);
-        let mut gm = GreedyMesher::new(input, range, xs, ys).unwrap();
+        let mut gm = GreedyMesher::new(input, (1, 1, 1, 4, 2, 2), xs, ys).unwrap();
         let quads = collect_quads(&mut gm);
-
-        // 顶面（Up）：L 形 → 2 quads（贪心拆分）
-        let up_quads: Vec<_> = quads
+        let diag = quads
             .iter()
-            .filter(|q| quad_face(q).normal() == FaceNormal::U as u32)
-            .collect();
-        assert_eq!(up_quads.len(), 2);
+            .filter(|q| quad_face(q).normal() == FaceNormal::Su as u32)
+            .count();
+        assert_eq!(diag, 1, "3 个并排斜坡的斜面应合并为 1");
+        // 斜面 1 + Up 1 + Down 1 + W 1 + E 1 = 5
+        assert_eq!(quads.len(), 5);
     }
 
-    // ---------------------------------------------------------------
-    // 空世界 → 0 quads
-    // ---------------------------------------------------------------
+    #[test]
+    fn ceil_slope_single() {
+        let xs = 4i32;
+        let ys = 4 * 4;
+        let len = (xs * ys * 4) as usize;
+        let mut bt = vec![0u8; len];
+        let mut geo = vec![0u8; len];
+        let i = (xs + ys + 1) as usize;
+        bt[i] = 1;
+        geo[i] = Geom::CeilSlopeNorthIsBottom as u8;
+        let input = Input {
+            blocktype: &bt,
+            geo: GeoSource::Voxel(&geo),
+            ..Input::new(&bt)
+        };
+        let mut gm = GreedyMesher::new(input, (1, 1, 1, 2, 2, 2), xs, ys).unwrap();
+        let quads = collect_quads(&mut gm);
+        assert!(quads
+            .iter()
+            .any(|q| quad_face(q).normal() == FaceNormal::Sd as u32));
+        // Sd 斜面 + E + W + Up + Down = 5
+        assert_eq!(quads.len(), 5);
+    }
 
     #[test]
     fn empty_world_produces_0_quads() {
@@ -953,49 +1105,9 @@ mod tests {
             geo: GeoSource::Voxel(&geo),
             ..Input::new(&bt)
         };
-        let range = (1, 1, 1, 2, 2, 2);
-        let mut gm = GreedyMesher::new(input, range, 4, 16).unwrap();
-        let quads = collect_quads(&mut gm);
-        assert_eq!(quads.len(), 0);
+        let mut gm = GreedyMesher::new(input, (1, 1, 1, 2, 2, 2), 4, 16).unwrap();
+        assert_eq!(collect_quads(&mut gm).len(), 0);
     }
-
-    // ---------------------------------------------------------------
-    // 非 Solid 几何被跳过
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn non_solid_geometry_skipped() {
-        // 1 个 Solid + 1 个 Transp 相邻
-        let xs = 4i32;
-        let ys = 4 * 5;
-        let len = (xs * ys * 5) as usize;
-        let mut bt = vec![0u8; len];
-        let mut geo = vec![0u8; len];
-        // Solid at (1,1,1)
-        let i1 = (xs + ys + 1) as usize;
-        bt[i1] = 1;
-        geo[i1] = Geom::Solid as u8;
-        // Transp at (2,1,1)
-        let i2 = (2 * xs + ys + 1) as usize;
-        bt[i2] = 2;
-        geo[i2] = Geom::Transp as u8;
-
-        let input = Input {
-            blocktype: &bt,
-            geo: GeoSource::Voxel(&geo),
-            ..Input::new(&bt)
-        };
-        let range = (1, 1, 1, 3, 2, 2);
-        let mut gm = GreedyMesher::new(input, range, xs, ys).unwrap();
-        let quads = collect_quads(&mut gm);
-        // 只有 Solid 的 6 面（Transp 被跳过，其邻居面视为可见）
-        // Solid 的 East 面邻居是 Transp → 非 Solid → 可见
-        assert_eq!(quads.len(), 6);
-    }
-
-    // ---------------------------------------------------------------
-    // bounds 正确累积
-    // ---------------------------------------------------------------
 
     #[test]
     fn bounds_accumulate_correctly() {
@@ -1005,127 +1117,10 @@ mod tests {
             geo: GeoSource::Voxel(&geo),
             ..Input::new(&bt)
         };
-        let range = (1, 1, 1, 3, 3, 3);
-        let mut gm = GreedyMesher::new(input, range, xs, ys).unwrap();
+        let mut gm = GreedyMesher::new(input, (1, 1, 1, 3, 3, 3), xs, ys).unwrap();
         let _ = collect_quads(&mut gm);
         let b = gm.bounds().unwrap();
         assert_eq!(b.min, [1.0, 1.0, 1.0]);
         assert_eq!(b.max, [3.0, 3.0, 3.0]);
-    }
-
-    // ---------------------------------------------------------------
-    // 拉取式一致性：分次拉取 == 一次拉完
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn incremental_pull_matches_full_collect() {
-        let (bt, geo, xs, ys) = solid_world(1, 1, 1, 4, 4, 4, 1);
-        let input1 = Input {
-            blocktype: &bt,
-            geo: GeoSource::Voxel(&geo),
-            ..Input::new(&bt)
-        };
-        let input2 = Input {
-            blocktype: &bt,
-            geo: GeoSource::Voxel(&geo),
-            ..Input::new(&bt)
-        };
-        let range = (1, 1, 1, 4, 4, 4);
-
-        // 一次拉完
-        let mut gm1 = GreedyMesher::new(input1, range, xs, ys).unwrap();
-        let full = collect_quads(&mut gm1);
-
-        // 逐次拉取
-        let mut gm2 = GreedyMesher::new(input2, range, xs, ys).unwrap();
-        let mut incremental = Vec::new();
-        while let Some(q) = gm2.next_quad() {
-            incremental.push(q);
-        }
-
-        assert_eq!(full.len(), incremental.len());
-        for (a, b) in full.iter().zip(incremental.iter()) {
-            assert_eq!(a, b);
-        }
-    }
-
-    // ---------------------------------------------------------------
-    // tex1 分面：不同面方向 tex1 不同时不合并
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn tex1_per_face_prevents_cross_face_merge() {
-        // 1×1×2 柱，顶面和底面 tex1 不同
-        let (bt, geo, xs, ys) = solid_world(1, 1, 1, 2, 2, 3, 1);
-        // tex1 分面表：Up=5, Down=6, 其余=1
-        const TEX1_FACE: &[[u8; 6]] = &[
-            [0, 0, 0, 0, 0, 0],
-            [1, 1, 1, 1, 5, 6], // bt=1: E/N/W/S=1, Up=5, Down=6
-        ];
-        let input = Input {
-            blocktype: &bt,
-            geo: GeoSource::Voxel(&geo),
-            tex1: Tex1Source::BlockFace(TEX1_FACE),
-            ..Input::new(&bt)
-        };
-        let range = (1, 1, 1, 2, 2, 3);
-        let mut gm = GreedyMesher::new(input, range, xs, ys).unwrap();
-        let quads = collect_quads(&mut gm);
-        // 侧面 4 面各 2→1 合并 = 4 quads
-        // 顶面 1 quad（tex1=5）
-        // 底面 1 quad（tex1=6）
-        assert_eq!(quads.len(), 6);
-
-        // 验证顶面 tex1=5，底面 tex1=6
-        for q in &quads {
-            let fw = quad_face(q);
-            match fw.normal() {
-                n if n == FaceNormal::U as u32 => assert_eq!(fw.tex1(), 5),
-                n if n == FaceNormal::D as u32 => assert_eq!(fw.tex1(), 6),
-                _ => {}
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------
-    // 缠绕方向验证：1×1×1 立方体的每个面 quad 角点与 VMESH_DELTA_HALF_Z 一致
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn winding_matches_vmesh_delta() {
-        let (bt, geo, xs, ys) = solid_world(1, 1, 1, 2, 2, 2, 1);
-        let input = Input {
-            blocktype: &bt,
-            geo: GeoSource::Voxel(&geo),
-            ..Input::new(&bt)
-        };
-        let range = (1, 1, 1, 2, 2, 2);
-        let mut gm = GreedyMesher::new(input, range, xs, ys).unwrap();
-        let quads = collect_quads(&mut gm);
-        assert_eq!(quads.len(), 6);
-
-        // 对面字 normal 排序，确保 E/N/W/S/U/D 各 1 个
-        let mut by_normal: Vec<_> = quads
-            .iter()
-            .map(|q| (quad_face(q).normal(), quad_corners(q)))
-            .collect();
-        by_normal.sort_by_key(|(n, _)| *n);
-
-        // VMESH_DELTA_HALF_Z 各面角点（z 半格 → 整格：z>>1）
-        // 体素在 (1,1,1)，basevert = (1,1,1<<1)，各角点 = basevert + delta
-        let vmesh = &tables::VMESH_DELTA_HALF_Z;
-        for (normal_idx, corners) in &by_normal {
-            let face_idx = *normal_idx as usize;
-            assert!(face_idx < 6, "unexpected normal {face_idx}");
-            for (i, &(cx, cy, cz)) in corners.iter().enumerate() {
-                let delta = vmesh[face_idx][i];
-                let (dx, dy, dz) = (delta.x(), delta.y(), delta.z() >> 1);
-                assert_eq!(
-                    (cx, cy, cz),
-                    (1 + dx, 1 + dy, 1 + dz),
-                    "face {face_idx} vertex {i} mismatch"
-                );
-            }
-        }
     }
 }

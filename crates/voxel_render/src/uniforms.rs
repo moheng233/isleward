@@ -50,8 +50,12 @@ pub struct BindingInfo {
 /// group 0 = per-frame（相机 + 光照/雾 + 静态表 + 纹理）；
 /// group 1 = per-mesh（transform）。
 ///
+/// 本 crate 固定启用 merged_table：texgen/color_table/texscale 三表合并为
+/// binding 3 单个 storage（`table[0..64]/[64..128]/[128..256]`），不再用 4/5；
+/// light_source（binding 9）为 lighting_simple 所需，见 [`LIGHT_SOURCE_BINDING`]。
+///
 /// 默认值不由本表承载，改用下方 `*_default()` 访问器返回定长数组，
-/// 调用方按 `&[[f32; 4]]` 扁平上传即可。
+/// 调用方按 `&[[f32; 4]]` 扁平上传即可（合并表按 texgen→palette→texscale 顺序拼接）。
 pub const BINDINGS: &[BindingInfo] = &[
     BindingInfo {
         name: "frame",
@@ -81,31 +85,13 @@ pub const BINDINGS: &[BindingInfo] = &[
         default: None, // 由 normals_default() 提供
     },
     BindingInfo {
-        name: "texgen",
+        name: "table",
         group: 0,
         binding: 3,
         kind: BindingKind::StorageRead,
-        count: 64,
+        count: 256, // merged_table：texgen(64) + color_table(64) + texscale(128)
         bytes_per_elem: 16,
-        default: None, // 由 texgen_default() 提供
-    },
-    BindingInfo {
-        name: "color_table",
-        group: 0,
-        binding: 4,
-        kind: BindingKind::StorageRead,
-        count: 64,
-        bytes_per_elem: 16,
-        default: None, // 由 palette_default() 提供
-    },
-    BindingInfo {
-        name: "texscale",
-        group: 0,
-        binding: 5,
-        kind: BindingKind::StorageRead,
-        count: 128,
-        bytes_per_elem: 16,
-        default: None, // 由 texscale_default() 提供
+        default: None, // 由 texgen/palette/texscale_default() 依次拼接上传
     },
     BindingInfo {
         name: "tex_array1",
@@ -145,7 +131,8 @@ pub const BINDINGS: &[BindingInfo] = &[
     },
 ];
 
-/// 可选资源：单点光源（启用 [`crate::shader::LIGHTING_SIMPLE_WGSL`] 时需要）。
+/// 单点光源绑定（lighting_simple，group 0 binding 9）。
+/// [0]=光源位置，[1]=光源颜色。固定启用（见 shader::WGSL_SRC 说明）。
 pub const LIGHT_SOURCE_BINDING: BindingInfo = BindingInfo {
     name: "light_source",
     group: 0,

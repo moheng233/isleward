@@ -15,17 +15,18 @@
 //!   Quad（值类型：mesh 索引 + 8×u32 = 32B，顶点/面字交错）
 //!       │
 //!       ▼  （上层 wgpu 渲染层）
-//!   shader::VERTEX_WGSL / FRAGMENT_WGSL_TEMPLATE（WGSL 字符串，本 crate 不编译）
+//!   shader::WGSL_SRC（单文件 WGSL，编译时 include_str! 嵌入，本 crate 不编译）
 //! ```
 //!
 //! ## 与 stb 的主要差异
 //!
 //! - **mode 0 only**（32B/quad）：顶点与面字交错写入 `&mut [u32]`，无 texture buffer 紧凑模式。
 //! - **无贪心网格化**：逐面剔除，与 stb 一致；shader 依赖 per-face 数据。
-//! - **WGSL 导出**：[`shader`] 模块导出 WGSL 字符串（顶点 / 片元模板 / alpha-only），
-//!   片元模板含 `{{LIGHTING_IMPL}}` / `{{FOG_IMPL}}` 占位符，用 [`shader::combine_fragment`] 注入实现。
-//! - **绑定布局**：[`uniforms::BINDINGS`] 描述 group/binding 槽位；大型表
-//!   （texgen/color_table/texscale/normals）改为 read-only storage buffer 以规避 WGSL vec3 对齐限制。
+//! - **WGSL 导出**：[`shader`] 模块内嵌单文件 WGSL（`src/shaders/voxel.wgsl`），
+//!   顶点 + textured 片元 + alpha-only 片元三入口共存；固定启用 lighting_simple /
+//!   fog_smoothstep / merged_table 三特性（对应 stb 编译开关，此处硬编码）。
+//! - **绑定布局**：[`uniforms::BINDINGS`] 描述 group/binding 槽位；大型表合并为
+//!   read-only storage buffer（merged_table 单表）以规避 WGSL vec3 对齐与 storage 数限制。
 //! - **v0.1 特性裁剪**：支持 solid/transp/slab/slope/crossed_pair/force/knockout +
 //!   双纹理 + 调色板 + texlerp + AO；**不含 vheight 地形、overlay/ecolor/color2/3、
 //!   packed_compact、20B/quad 紧凑模式**。
@@ -38,8 +39,8 @@
 //!   真实 [`Aabb`]（随 yield 增长），而非 stb"只记最后 range"。
 //! - **edge clamp 修复**（#7 修复）：纹理坐标恰落在整数边界（u/v == 1.0）时
 //!   wrap 采样绕回纹理另一侧的 stb 已知缺陷，在两个片元着色器中统一修复——
-//!   `fract` 后向面中心收缩 [`shader::EDGE_CLAMP_EPSILON`]，并用 `textureSampleGrad`
-//!   显式传入未 fract 坐标的导数（防 fract 边界处 mip 选级错误）。位布局不变，
+//!   `fract` 后向面中心收缩 [`shader::EDGE_CLAMP_EPSILON`]，并用 `textureSample`
+//!   隐式梯度采样（MSAA 下良定义）。位布局不变，
 //!   顶点着色器不受影响；正确性留待 wgpu 实机渲染验证。
 //! - **消边界检查**（#12）：热循环（列扫描 6 邻居检测、AO 16 次采集、调色板
 //!   索引）改用安全手法（`windows`/zip/迭代器 map/sum），无 unsafe；
@@ -398,71 +399,53 @@ mod tests {
     fn wgsl_shaders_parse_and_validate() {
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-        let cases: Vec<(&str, String)> = vec![
-            ("vertex", shader::VERTEX_WGSL.to_string()),
-            (
-                "fragment_default",
-                shader::combine_fragment(shader::DEFAULT_LIGHTING_WGSL, shader::DEFAULT_FOG_WGSL),
-            ),
-            (
-                "fragment_lighting",
-                shader::combine_fragment(shader::LIGHTING_SIMPLE_WGSL, shader::DEFAULT_FOG_WGSL),
-            ),
-            (
-                "fragment_fog",
-                shader::combine_fragment(
-                    shader::DEFAULT_LIGHTING_WGSL,
-                    shader::FOG_SMOOTHSTEP_WGSL,
-                ),
-            ),
-            (
-                "fragment_full",
-                shader::combine_fragment(shader::LIGHTING_SIMPLE_WGSL, shader::FOG_SMOOTHSTEP_WGSL),
-            ),
-            ("alpha_only", shader::FRAGMENT_ALPHA_ONLY_WGSL.to_string()),
-        ];
+        let src = shader::WGSL_SRC;
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("WGSL 解析失败:\n{}", e.emit_to_string(src)));
+        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL 验证失败: {e:?}"));
 
-        for (name, src) in cases {
-            let module = naga::front::wgsl::parse_str(&src)
-                .unwrap_or_else(|e| panic!("WGSL [{name}] 解析失败:\n{}", e.emit_to_string(&src)));
-            let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
-            validator
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL [{name}] 验证失败: {e:?}"));
-        }
+        // 三入口共存于同一模块
+        let entries: Vec<_> = module.entry_points.iter().map(|ep| ep.name.as_str()).collect();
+        assert!(entries.contains(&shader::VS_ENTRY), "缺顶点入口: {entries:?}");
+        assert!(entries.contains(&shader::FS_ENTRY), "缺 textured 片元入口: {entries:?}");
+        assert!(
+            entries.contains(&shader::FS_ALPHA_ONLY_ENTRY),
+            "缺 alpha-only 片元入口: {entries:?}"
+        );
+
+        // merged_table：单合并表 + 光源 binding，无三独立表
+        assert!(src.contains("var<storage, read> table: array<vec4f, 256>;"));
+        assert!(src.contains("table[64u + (color_id & 63u)]"));
+        assert!(src.contains("table[128u + (tex1_id & 127u)]"));
+        assert!(!src.contains("var<storage, read> texgen"));
+        assert!(src.contains("var<uniform> light_source"));
     }
 
     // -----------------------------------------------------------------------
-    // 11. edge clamp 修复锁定（#7）：两个片元着色器的 texgen 段同步修复
+    // 11. edge clamp 修复锁定（#7）+ MSAA 适配：两片元着色器 texgen 段同步修复
     // -----------------------------------------------------------------------
     #[test]
     fn edge_clamp_fix_present_in_fragment_shaders() {
         // Rust 侧常数与 WGSL 内嵌字面量同步（1/512 = 0.001953125）
         assert_eq!(shader::EDGE_CLAMP_EPSILON, 0.001953125);
 
-        // 两个片元着色器都必须包含：fract 取模 + 中心收缩 + 显式导数采样
-        let full = shader::combine_fragment(shader::DEFAULT_LIGHTING_WGSL, shader::DEFAULT_FOG_WGSL);
-        for (name, src) in [
-            ("fragment", full.as_str()),
-            ("alpha_only", shader::FRAGMENT_ALPHA_ONLY_WGSL),
-        ] {
-            assert!(
-                src.contains("fract(texcoord_1) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON)"),
-                "[{name}] 缺 tex1 的 fract+中心收缩"
-            );
-            assert!(
-                src.contains("fract(texcoord_2) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON)"),
-                "[{name}] 缺 tex2 的 fract+中心收缩"
-            );
-            assert!(
-                src.contains("textureSampleGrad"),
-                "[{name}] 缺显式导数采样（防 fract 边界 mip 跳变）"
-            );
-            assert!(
-                !src.contains("textureSample(tex_array"),
-                "[{name}] 仍存在未修复的隐式导数采样"
-            );
-        }
+        // 单源含两个片元入口，其 texgen 段都必须有：fract 取模 + 中心收缩 + 隐式梯度采样。
+        // 两个修复点各出现 2 次（fs_main + fs_alpha_only）。
+        let src = shader::WGSL_SRC;
+        let count = |needle: &str| src.matches(needle).count();
+        assert_eq!(
+            count("fract(texcoord_1) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON)"),
+            2,
+            "tex1 的 fract+中心收缩应在两个片元入口各出现一次"
+        );
+        assert_eq!(
+            count("fract(texcoord_2) * (1.0 - 2.0 * EDGE_CLAMP_EPSILON)"),
+            2,
+            "tex2 的 fract+中心收缩应在两个片元入口各出现一次"
+        );
     }
 
     // -----------------------------------------------------------------------

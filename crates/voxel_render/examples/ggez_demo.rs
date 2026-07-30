@@ -18,6 +18,8 @@
 use ggez::event;
 use ggez::glam::{Mat4, Vec3};
 use ggez::graphics::{self};
+use ggez::input::keyboard::{Key, KeyInput};
+use ggez::input::mouse::{self, MouseButton};
 use ggez::{Context, GameResult};
 use std::sync::Arc;
 use voxel_render::encode::{WORDS_PER_QUAD, quad_index_buffer};
@@ -29,13 +31,16 @@ use wgpu::util::DeviceExt;
 
 fn main() -> GameResult {
     let cb = ggez::ContextBuilder::new("voxel_render_demo", "isleward")
-        .window_setup(ggez::conf::WindowSetup::default().title("voxel_render demo"))
+        .window_setup(ggez::conf::WindowSetup::default().title("voxel_render demo").vsync(true))
         .window_mode(ggez::conf::WindowMode::default().dimensions(1024.0, 768.0))
-        .backend(ggez::conf::Backend::Vulkan);
+        .backend(ggez::conf::Backend::Dx12);
     let (mut ctx, event_loop) = cb.build()?;
     let state = MainState::new(&mut ctx);
     event::run(ctx, event_loop, state)
 }
+
+/// 体素渲染的 MSAA 采样数（自管：MSAA 颜色/深度纹理 + resolve 到 1 采样 frame）。
+const MSAA_SAMPLES: u32 = 4;
 
 // ---------------------------------------------------------------------------
 // 方块类型与几何
@@ -55,8 +60,8 @@ const BT_PLANT: u8 = 4;
 // ---------------------------------------------------------------------------
 
 /// 逻辑尺寸（不含 halo）。
-const WORLD_X: i32 = 3;
-const WORLD_Y: i32 = 3;
+const WORLD_X: i32 = 126;
+const WORLD_Y: i32 = 126;
 const WORLD_Z: i32 = 16;
 
 struct World {
@@ -268,35 +273,193 @@ fn texture_bytes() -> (Vec<u8>, Vec<u8>) {
 }
 
 // ---------------------------------------------------------------------------
-// ggez 状态
+// mip 链生成（远处纹理消 moiré）
 // ---------------------------------------------------------------------------
 
-/// 片元 WGSL 组装：在 `combine_fragment` 基础上把三个静态表合并为单 storage。
-///
-/// ggez 将 `max_storage_buffers_per_shader_stage` 硬编码为 2，而 crate 的片元
-/// WGSL 用 3 个 storage（texgen/color_table/texscale）。此处文本替换合并：
-/// `table[0..64]=texgen`、`[64..128]=color_table`、`[128..256]=texscale`，
-/// 顶点 `normal_table` 保持独立（vertex 阶段 1 个 storage，不超限）。
-fn merged_table_fragment() -> String {
-    shader::combine_fragment(shader::DEFAULT_LIGHTING_WGSL, shader::DEFAULT_FOG_WGSL)
-        // 三表声明合并为一个
-        .replace(
-            "@group(0) @binding(3) var<storage, read> texgen: array<vec4f, 64>;\n\
-             @group(0) @binding(4) var<storage, read> color_table: array<vec4f, 64>;\n\
-             @group(0) @binding(5) var<storage, read> texscale: array<vec4f, 128>;",
-            "@group(0) @binding(3) var<storage, read> table: array<vec4f, 256>;",
-        )
-        // texgen[…] → table[…]（texgen 在 [0,64)，偏移 0）
-        .replace("texgen[", "table[")
-        // color_table[…] → table[64u + …]
-        .replace(
-            "color_table[color_id & 63u]",
-            "table[64u + (color_id & 63u)]",
-        )
-        // texscale[…] → table[128u + …]
-        .replace("texscale[tex1_id & 127u]", "table[128u + (tex1_id & 127u)]")
-        .replace("texscale[tex2_id & 127u]", "table[128u + (tex2_id & 127u)]")
+/// 每 quad 的线框线索引：两个三角形 [0,1,2]/[0,2,3] 的全部边（去重）。
+/// LineList 拓扑下每 quad 10 索引：[0,1],[1,2],[0,2],[2,3],[3,0]。
+fn quad_wire_index_buffer(quad_count: usize) -> Vec<u32> {
+    let mut idx = Vec::with_capacity(quad_count * 10);
+    for q in 0..quad_count as u32 {
+        let b = q * 4;
+        idx.extend_from_slice(&[
+            b, b + 1, // 边 0-1
+            b + 1, b + 2, // 边 1-2
+            b, b + 2, // 对角 0-2
+            b + 2, b + 3, // 边 2-3
+            b + 3, b, // 边 3-0
+        ]);
+    }
+    idx
 }
+
+/// blit 下采样着色器：全屏三角，textureSampleLevel 采样上一级 mip 写入当前级。
+/// sRGB 纹理由采样硬件做 sRGB→linear、RENDER_ATTACHMENT 写出做 linear→sRGB，
+/// 跨级平均在线性空间进行，避免 sRGB 直接平均偏暗。
+const MIP_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    // 全屏三角：3 顶点覆盖整个视口
+    var out: VsOut;
+    let xy = vec2f(f32((vi << 1u) & 2u), f32(vi & 2u));
+    out.pos = vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = xy;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4f {
+    // textureSampleLevel(…, 0.0)：固定采上一级 mip（绑定视图只含该级），
+    // 不做隐式梯度选级（渲染目标是 mip，隐式梯度会错级）。
+    return textureSampleLevel(src_tex, src_sampler, in.uv, 0.0);
+}
+"#;
+
+/// 生成纹理数组的完整 mip 链：逐层 × 逐级，上一级 mip 双线性下采样到当前级。
+///
+/// wgpu 无内建 mip 生成器，手工 render pipeline blit。每层每级建两个单 mip 单层
+/// D2 视图：上一级作 sampled texture，当前级作 RENDER_ATTACHMENT。
+fn generate_mipmaps(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    layers: u32,
+    mip_levels: u32,
+    label: &str,
+) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("mip blit"),
+        source: wgpu::ShaderSource::Wgsl(MIP_BLIT_WGSL.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("mip blit bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("mip blit layout"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("mip blit pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("mip blit sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+
+    // 单 mip 单层 D2 视图构造器。
+    let mip_view = |mip: u32, layer: u32| {
+        tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some(label),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_mip_level: mip,
+            mip_level_count: Some(1),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
+    };
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("mip gen"),
+    });
+    for layer in 0..layers {
+        for mip in 1..mip_levels {
+            let src = mip_view(mip - 1, layer);
+            let dst = mip_view(mip, layer);
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mip blit bind"),
+                layout: &bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&src),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mip blit pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+    queue.submit([encoder.finish()]);
+}
+
+// ---------------------------------------------------------------------------
+// ggez 状态
+// ---------------------------------------------------------------------------
 
 struct MainState {
     // CPU 侧统计（HUD 显示）
@@ -316,11 +479,34 @@ struct MainState {
     vb_transp: Option<wgpu::Buffer>,
     ib_transp: Option<wgpu::Buffer>,
     transp_indices: u32,
-    depth: graphics::ScreenImage,
+    // MSAA 渲染目标（颜色 + 深度均为 MSAA_SAMPLES 采样），resolve 到 1 采样 frame。
+    msaa_color: graphics::ScreenImage,
+    msaa_depth: graphics::ScreenImage,
+    // 线框调试（按键 L 切换）：LineList 管线 + 每 quad 三角形边线索引。
+    pipeline_opaque_wire: wgpu::RenderPipeline,
+    pipeline_transp_wire: wgpu::RenderPipeline,
+    ib_opaque_wire: wgpu::Buffer,
+    ib_transp_wire: Option<wgpu::Buffer>,
+    wireframe: bool,
 
-    // 相机
-    center: Vec3,
+    // 相机（轨道模型：目标点 + 球坐标 yaw/pitch/dist）
     aspect: f32,
+    /// 观察目标点（中键拖动平移改变）。
+    cam_target: Vec3,
+    /// 相机轨道半径（滚轮缩放，对数步进）。
+    cam_dist: f32,
+    /// 轨道水平角（弧度，左键拖动或自动旋转改变）。
+    cam_yaw: f32,
+    /// 轨道俯仰角（弧度，左键拖动改变，clamp 防翻转）。
+    cam_pitch: f32,
+    /// 自动旋转开关（空格切换）。
+    auto_rotate: bool,
+    /// 左键拖动旋转中。
+    dragging_rotate: bool,
+    /// 中键拖动平移中。
+    dragging_pan: bool,
+    /// 场景包围球半径（new 时由 bounds 对角线算一次），用于远平面自适应。
+    scene_radius: f32,
 }
 
 impl MainState {
@@ -338,19 +524,12 @@ impl MainState {
         let device = &ctx.gfx.wgpu().device;
         let queue = &ctx.gfx.wgpu().queue;
 
-        // ---- 着色器（vs/fs 各自 module：两者含同名 FrameUniforms 结构体，
-        // 合并在同一 module 会触发 WGSL 重定义错误）----
-        let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("voxel vs"),
-            source: wgpu::ShaderSource::Wgsl(shader::VERTEX_WGSL.into()),
-        });
-        // ggez 把 max_storage_buffers_per_shader_stage 硬编码为 2，而 crate 的片元
-        // WGSL 用 3 个 storage（texgen/color_table/texscale）。此处把三表合并为单个
-        // storage buffer 规避：table[0..64]=texgen、[64..128]=color_table、[128..256]=texscale。
-        let fs_wgsl = merged_table_fragment();
-        let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("voxel fs"),
-            source: wgpu::ShaderSource::Wgsl(fs_wgsl.into()),
+        // ---- 着色器：单模块含 vs_main + fs_main 两入口（同一源，无重定义）。
+        // crate 固定启用 merged_table：三静态表合并为单 storage（binding 3），
+        // 规避 ggez max_storage_buffers_per_shader_stage=2 限制。
+        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("voxel shader"),
+            source: wgpu::ShaderSource::Wgsl(shader::WGSL_SRC.into()),
         });
 
         // ---- 顶点/索引缓冲（两 vertex slot 共享同一缓冲：loc0@0、loc1@4，步长 8B）----
@@ -382,7 +561,28 @@ impl MainState {
             (None, None, 0)
         };
 
+        // ---- 线框线索引缓冲（每 quad 三角形边，LineList）----
+        let wire_idx_opaque = quad_wire_index_buffer(opaque_quads);
+        let ib_opaque_wire = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("opaque wire indices"),
+            contents: bytemuck::cast_slice(&wire_idx_opaque),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let ib_transp_wire = if transp_quads > 0 {
+            let idx = quad_wire_index_buffer(transp_quads);
+            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("transp wire indices"),
+                contents: bytemuck::cast_slice(&idx),
+                usage: wgpu::BufferUsages::INDEX,
+            }))
+        } else {
+            None
+        };
+
         // ---- 纹理数组（单次 write：wgpu 29 create_texture_with_data 不支持多层）----
+        // mip 链：16×16 → 8/4/2/1 共 5 级，根治远处纹理 moiré（MSAA 只管几何边缘）。
+        // usage 加 RENDER_ATTACHMENT：各级 mip 作为 blit 下采样的渲染目标。
+        const MIP_LEVELS: u32 = 5; // log2(16)+1
         let (tex1_bytes, tex2_bytes) = texture_bytes();
         let layer_bytes = (TEX_SIZE * TEX_SIZE * 4) as u64;
         let make_tex = |layers: u32, data: &[u8], label: &str| {
@@ -393,11 +593,13 @@ impl MainState {
                     height: TEX_SIZE,
                     depth_or_array_layers: layers,
                 },
-                mip_level_count: 1,
+                mip_level_count: MIP_LEVELS,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
             queue.write_texture(
@@ -420,17 +622,25 @@ impl MainState {
                 },
             );
             // 显式 D2Array：单层纹理数组（tex_array2）默认会推断成 D2。
-            tex.create_view(&wgpu::TextureViewDescriptor {
+            let view = tex.create_view(&wgpu::TextureViewDescriptor {
                 label: Some(label),
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
-            })
+            });
+            (tex, view)
         };
-        let tex1_view = make_tex(TEX1_LAYERS, &tex1_bytes, "tex_array1");
-        let tex2_view = make_tex(TEX2_LAYERS, &tex2_bytes, "tex_array2");
+        let (tex1, tex1_view) = make_tex(TEX1_LAYERS, &tex1_bytes, "tex_array1");
+        let (tex2, tex2_view) = make_tex(TEX2_LAYERS, &tex2_bytes, "tex_array2");
         let _ = layer_bytes;
 
+        // ---- 生成 mip 链：render pipeline 逐层把上一级 mip 下采样到当前级 ----
+        generate_mipmaps(device, queue, &tex1, TEX1_LAYERS, MIP_LEVELS, "tex1");
+        generate_mipmaps(device, queue, &tex2, TEX2_LAYERS, MIP_LEVELS, "tex2");
+
         // 采样器：edge clamp 依赖 Repeat 寻址（fract 后 wrap 语义），线性过滤。
+        // 片元用 textureSample 隐式梯度，本管线可安全开启 MSAA（sample_count > 1）。
+        // 三线性过滤（min/mag/mipmap 全 Linear）+ mip 链：远处自动选低级 mip 消 moiré。
+        // 各向异性不可用：ggez 用 DeviceDescriptor::default() 未请求 ANISOTROPIC_FILTERING。
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("tex sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -474,6 +684,21 @@ impl MainState {
             contents: bytemuck::cast_slice(&uniforms::transform_default()),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        // 单点光源（lighting_simple）：[0]=位置，[1]=颜色。置于场景上方。
+        let light_source: [[f32; 4]; 2] = [
+            [
+                (bounds.min[0] + bounds.max[0]) * 0.5,
+                (bounds.min[1] + bounds.max[1]) * 0.5,
+                bounds.max[2] + 24.0,
+                0.0,
+            ],
+            [0.9, 0.85, 0.8, 0.0],
+        ];
+        let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("light_source"),
+            contents: bytemuck::cast_slice(&light_source),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
 
         // ---- 绑定布局（槽位与 uniforms::BINDINGS 一致）----
         // 可见性按 WGSL 实际使用精确标注：vertex 只读 frame/normal_table/transform；
@@ -488,6 +713,7 @@ impl MainState {
                 texture_entry(6),    // tex_array1
                 texture_entry(7),    // tex_array2
                 sampler_entry(8),    // tex_sampler
+                uniform_entry(9),    // light_source（fs）
             ],
         });
         let bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -525,6 +751,10 @@ impl MainState {
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: light_buf.as_entire_binding(),
                 },
             ],
         });
@@ -567,18 +797,21 @@ impl MainState {
         // 它由 ScreenImage::new 固定为 Bgra8UnormSrgb，与 surface_format 可能不同。
         let target_format = ctx.gfx.frame().format();
         let make_pipeline =
-            |label: &str, cull: Option<wgpu::Face>, blend: Option<wgpu::BlendState>| {
+            |label: &str,
+             cull: Option<wgpu::Face>,
+             blend: Option<wgpu::BlendState>,
+             topology: wgpu::PrimitiveTopology| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
-                        module: &vs_module,
-                        entry_point: Some("vs_main"),
+                        module: &shader_module,
+                        entry_point: Some(shader::VS_ENTRY),
                         compilation_options: Default::default(),
                         buffers: &vertex_layouts,
                     },
                     primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        topology,
                         strip_index_format: None,
                         front_face: wgpu::FrontFace::Ccw,
                         cull_mode: cull,
@@ -594,10 +827,14 @@ impl MainState {
                         stencil: wgpu::StencilState::default(),
                         bias: wgpu::DepthBiasState::default(),
                     }),
-                    multisample: wgpu::MultisampleState::default(),
+                    // 体素 MSAA：渲染到 MSAA_SAMPLES 采样纹理，resolve 到 1 采样 frame。
+                    multisample: wgpu::MultisampleState {
+                        count: MSAA_SAMPLES,
+                        ..Default::default()
+                    },
                     fragment: Some(wgpu::FragmentState {
-                        module: &fs_module,
-                        entry_point: Some("fs_main"),
+                        module: &shader_module,
+                        entry_point: Some(shader::FS_ENTRY),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: target_format,
@@ -611,10 +848,27 @@ impl MainState {
             };
         // 体素 quad 的绕序：透视投影（proj 翻转 Y）+ look_at 之后正面呈顺时针，
         // 故剔除 Front 才是正确的背面剔除（若改投影/视图需复核绕序方向）。
-        let pipeline_opaque = make_pipeline("opaque", Some(wgpu::Face::Front), None);
-        let pipeline_transp = make_pipeline("transp", None, Some(wgpu::BlendState::ALPHA_BLENDING));
+        let pipeline_opaque =
+            make_pipeline("opaque", Some(wgpu::Face::Front), None, wgpu::PrimitiveTopology::TriangleList);
+        let pipeline_transp =
+            make_pipeline("transp", None, Some(wgpu::BlendState::ALPHA_BLENDING), wgpu::PrimitiveTopology::TriangleList);
+        // 线框：LineList 拓扑，不剔除（线段无正反面），透明线段也带混合。
+        let pipeline_opaque_wire =
+            make_pipeline("opaque wire", None, None, wgpu::PrimitiveTopology::LineList);
+        let pipeline_transp_wire =
+            make_pipeline("transp wire", None, Some(wgpu::BlendState::ALPHA_BLENDING), wgpu::PrimitiveTopology::LineList);
 
-        let depth = graphics::ScreenImage::new_depth(ctx);
+        // MSAA 颜色/深度目标（MSAA_SAMPLES 采样）；颜色格式对齐 frame（Bgra8UnormSrgb）。
+        // ggez 的 ScreenImage::new_depth 硬编码 1 采样，不能用于 MSAA，须自建 raw 深度。
+        let msaa_color =
+            graphics::ScreenImage::new(ctx, 1., 1., MSAA_SAMPLES);
+        let msaa_depth = graphics::ScreenImage::new_raw(
+            ctx,
+            graphics::ImageFormat::Depth32Float,
+            1.,
+            1.,
+            MSAA_SAMPLES,
+        );
         let (w, h) = ctx.gfx.drawable_size();
         let center = Vec3::new(
             (bounds.min[0] + bounds.max[0]) * 0.5,
@@ -637,9 +891,31 @@ impl MainState {
             vb_transp,
             ib_transp,
             transp_indices,
-            depth,
-            center,
+            msaa_color,
+            msaa_depth,
+            pipeline_opaque_wire,
+            pipeline_transp_wire,
+            ib_opaque_wire,
+            ib_transp_wire,
+            wireframe: false,
             aspect: w / h.max(1.0),
+            cam_target: center,
+            cam_dist: 26.0,
+            cam_yaw: 0.0,
+            // 原高度比 d*0.62 → 俯仰角 atan(0.62) ≈ 0.554 rad
+            cam_pitch: 0.62f32.atan(),
+            auto_rotate: true,
+            dragging_rotate: false,
+            dragging_pan: false,
+            // 场景包围球半径：bounds 对角线的一半。
+            scene_radius: {
+                let d = [
+                    bounds.max[0] - bounds.min[0],
+                    bounds.max[1] - bounds.min[1],
+                    bounds.max[2] - bounds.min[2],
+                ];
+                (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() * 0.5
+            },
         }
     }
 }
@@ -710,17 +986,27 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 impl event::EventHandler for MainState {
-    fn update(&mut self, _ctx: &mut Context) -> GameResult {
+    fn update(&mut self, ctx: &mut Context) -> GameResult {
+        // 自动旋转：匀速推进轨道水平角（空格可暂停）。
+        if self.auto_rotate {
+            self.cam_yaw += ctx.time.delta().as_secs_f32() * 0.4;
+        }
         Ok(())
     }
 
     fn draw(&mut self, ctx: &mut Context) -> GameResult {
-        // ---- 相机：绕场景中心缓慢旋转（Z-up 世界）----
-        let t = ctx.time.time_since_start().as_secs_f32() * 0.4;
-        let eye = self.center + Vec3::new(t.cos() * 26.0, t.sin() * 26.0, 16.0);
-        let view = Mat4::look_at_rh(eye, self.center, Vec3::Z);
+        // ---- 轨道相机：目标点 + 球坐标（yaw/pitch/dist）----
+        let d = self.cam_dist;
+        let (sy, cy) = self.cam_yaw.sin_cos();
+        let (sp, cp) = self.cam_pitch.sin_cos();
+        // 球坐标：yaw 绕 Z（Z-up），pitch 为仰角。
+        let eye = self.cam_target + Vec3::new(cy * cp * d, sy * cp * d, sp * d);
+        let view = Mat4::look_at_rh(eye, self.cam_target, Vec3::Z);
         // reverse-Z：perspective_rh 交换 near/far（ggez cube.rs 范式）。
-        let proj = Mat4::perspective_rh(60f32.to_radians(), self.aspect, 100.0, 0.1);
+        // 远平面随相机距离自适应：覆盖「轨道半径 + 场景半径」并留 2x 余量，
+        // 防滚轮拉远后远处体素被远平面截断（看不见）。近平面保持 0.1。
+        let far = (d + self.scene_radius) * 2.0;
+        let proj = Mat4::perspective_rh(60f32.to_radians(), self.aspect, far, 0.1);
         let view_proj = proj * view;
 
         // frame uniform：列主序 mat4x4 + camera_pos。
@@ -735,14 +1021,15 @@ impl event::EventHandler for MainState {
         // ---- 体素渲染 pass（借用帧/encoder 的作用域隔离，之后交给 ggez Canvas）----
         {
             let frame = Arc::new(ctx.gfx.frame().clone());
-            let depth = self.depth.image(ctx);
+            let msaa_color = self.msaa_color.image(ctx);
+            let msaa_depth = self.msaa_depth.image(ctx);
             let cmd = ctx.gfx.commands().expect("frame in progress");
             let mut pass = cmd.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("voxel pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame.wgpu(),
+                    view: msaa_color.wgpu(),
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: Some(frame.wgpu()),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.05,
@@ -750,11 +1037,12 @@ impl event::EventHandler for MainState {
                             b: 0.10,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        // MSAA 纹理解析后无需保留：store Discard 省带宽。
+                        store: wgpu::StoreOp::Discard,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth.wgpu(),
+                    view: msaa_depth.wgpu(),
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
@@ -769,18 +1057,32 @@ impl event::EventHandler for MainState {
             pass.set_bind_group(0, &self.bind_group0, &[]);
             pass.set_bind_group(1, &self.bind_group1, &[]);
 
-            pass.set_pipeline(&self.pipeline_opaque);
+            // 线框：LineList 管线 + 三角形边线索引；填充：TriangleList + 标准 6 索引。
+            let wire = self.wireframe;
+            let (pipe_o, ib_o, n_o) = if wire {
+                (&self.pipeline_opaque_wire, &self.ib_opaque_wire, (self.opaque_quads * 10) as u32)
+            } else {
+                (&self.pipeline_opaque, &self.ib_opaque, self.opaque_indices)
+            };
+            pass.set_pipeline(pipe_o);
             pass.set_vertex_buffer(0, self.vb_opaque.slice(..));
             pass.set_vertex_buffer(1, self.vb_opaque.slice(..));
-            pass.set_index_buffer(self.ib_opaque.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.opaque_indices, 0, 0..1);
+            pass.set_index_buffer(ib_o.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..n_o, 0, 0..1);
 
             if let (Some(vb), Some(ib)) = (&self.vb_transp, &self.ib_transp) {
-                pass.set_pipeline(&self.pipeline_transp);
+                let (pipe_t, n_t) = if wire {
+                    let ibw = self.ib_transp_wire.as_ref().unwrap();
+                    pass.set_index_buffer(ibw.slice(..), wgpu::IndexFormat::Uint32);
+                    (&self.pipeline_transp_wire, (self.transp_quads * 10) as u32)
+                } else {
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    (&self.pipeline_transp, self.transp_indices)
+                };
+                pass.set_pipeline(pipe_t);
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.set_vertex_buffer(1, vb.slice(..));
-                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.transp_indices, 0, 0..1);
+                pass.draw_indexed(0..n_t, 0, 0..1);
             }
         }
 
@@ -788,12 +1090,16 @@ impl event::EventHandler for MainState {
         let mut canvas = graphics::Canvas::from_frame(ctx, None);
         canvas.draw(
             &graphics::Text::new(format!(
-                "voxel_render demo | {} opaque + {} transp quads | bounds {:?}..{:?} | {:.0} FPS",
+                "voxel_render demo | {} opaque + {} transp quads | bounds {:?}..{:?} | {:.0} FPS | \
+                 [L]线框:{} [空格]旋转:{} [左键]旋转 [中键]平移 [滚轮]缩放:{:.0}",
                 self.opaque_quads,
                 self.transp_quads,
                 self.bounds.min.map(|v| v as i32),
                 self.bounds.max.map(|v| v as i32),
                 ctx.time.fps(),
+                if self.wireframe { "开" } else { "关" },
+                if self.auto_rotate { "开" } else { "停" },
+                self.cam_dist,
             )),
             Vec3::new(10.0, 10.0, 0.0).truncate(),
         );
@@ -802,6 +1108,107 @@ impl event::EventHandler for MainState {
 
     fn resize_event(&mut self, _ctx: &mut Context, width: f32, height: f32) -> GameResult {
         self.aspect = width / height.max(1.0);
+        Ok(())
+    }
+
+    /// L 键切换线框模式；空格切换自动旋转。
+    fn key_down_event(
+        &mut self,
+        _ctx: &mut Context,
+        input: KeyInput,
+        _repeated: bool,
+    ) -> GameResult {
+        // 空格实测为 Named(Space)（本 ggez 锁定的 winit 版本仍含 NamedKey::Space）；
+        // L 为 Character("l")。NamedKey 经 ggez re-export 的 winit 导入。
+        use ggez::winit::keyboard::NamedKey;
+        match &input.event.logical_key {
+            Key::Character(c) if c.eq_ignore_ascii_case("l") => {
+                self.wireframe = !self.wireframe;
+            }
+            Key::Named(NamedKey::Space) => {
+                self.auto_rotate = !self.auto_rotate;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 左键按下开始拖动旋转、中键按下开始平移；均锁定并隐藏光标。
+    fn mouse_button_down_event(
+        &mut self,
+        ctx: &mut Context,
+        button: MouseButton,
+        _x: f32,
+        _y: f32,
+    ) -> GameResult {
+        match button {
+            MouseButton::Left => self.dragging_rotate = true,
+            MouseButton::Middle => self.dragging_pan = true,
+            _ => {}
+        }
+        if self.dragging_rotate || self.dragging_pan {
+            // Locked：光标固定原位，持续上报设备位移（raw_mouse_motion_event）。
+            // 不用 ggez 的 set_cursor_grabbed（Windows 下是 Confined，光标卡边缘后位移归零）。
+            ctx.gfx
+                .window()
+                .set_cursor_grab(ggez::winit::window::CursorGrabMode::Locked)
+                .map_err(|e| ggez::GameError::WindowError(e.to_string()))?;
+            mouse::set_cursor_hidden(ctx, true);
+        }
+        Ok(())
+    }
+
+    /// 松开左/中键结束拖动；无拖动时释放捕获并显示光标。
+    fn mouse_button_up_event(
+        &mut self,
+        ctx: &mut Context,
+        button: MouseButton,
+        _x: f32,
+        _y: f32,
+    ) -> GameResult {
+        match button {
+            MouseButton::Left => self.dragging_rotate = false,
+            MouseButton::Middle => self.dragging_pan = false,
+            _ => {}
+        }
+        if !self.dragging_rotate && !self.dragging_pan {
+            ctx.gfx
+                .window()
+                .set_cursor_grab(ggez::winit::window::CursorGrabMode::None)
+                .map_err(|e| ggez::GameError::WindowError(e.to_string()))?;
+            mouse::set_cursor_hidden(ctx, false);
+        }
+        Ok(())
+    }
+
+    /// 拖动位移（设备原始位移，光标锁定后仍持续上报，边缘不断）。
+    /// 左键旋转（yaw/pitch）、中键平移（沿相机右/上方向移动目标点）。
+    fn raw_mouse_motion_event(&mut self, _ctx: &mut Context, dx: f64, dy: f64) -> GameResult {
+        let (dx, dy) = (dx as f32, dy as f32);
+        if self.dragging_rotate {
+            // 旋转：水平 dx → yaw，垂直 dy → pitch（取反使上拖抬头）。灵敏度与距离无关。
+            const ROT_SPEED: f32 = 0.005;
+            self.cam_yaw -= dx * ROT_SPEED;
+            self.cam_pitch = (self.cam_pitch + dy * ROT_SPEED).clamp(-1.5, 1.5);
+        }
+        if self.dragging_pan {
+            // 平移：屏幕 dx/dy 映射到相机右/上方向，按距离缩放（远时移得快）。
+            let (sy, cy) = self.cam_yaw.sin_cos();
+            let (sp, cp) = self.cam_pitch.sin_cos();
+            let forward = Vec3::new(-cy * cp, -sy * cp, -sp).normalize();
+            let right = forward.cross(Vec3::Z).normalize();
+            let up = right.cross(forward).normalize();
+            let scale = self.cam_dist * 0.0016; // 每像素世界位移
+            self.cam_target += (-dx * right + dy * up) * scale;
+        }
+        Ok(())
+    }
+
+    /// 滚轮缩放相机轨道半径（对数步进，拉近/推远）。
+    fn mouse_wheel_event(&mut self, _ctx: &mut Context, _x: f32, y: f32) -> GameResult {
+        // y>0 滚远（推远镜头）→ 乘 1.1；y<0 拉近 → 除 1.1。限制在 [4, 400]。
+        let factor = 1.1f32.powf(-y);
+        self.cam_dist = (self.cam_dist * factor).clamp(4.0, 400.0);
         Ok(())
     }
 }

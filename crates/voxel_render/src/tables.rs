@@ -495,12 +495,12 @@ pub const fn geom_from_u8(v: u8) -> Option<Geom> {
         1 => Some(Geom::Knockout),
         2 => Some(Geom::Solid),
         3 => Some(Geom::Transp),
-        4 => Some(Geom::SlabUpper),
-        5 => Some(Geom::SlabLower),
         6 => Some(Geom::FloorSlopeNorthIsTop),
         7 => Some(Geom::CeilSlopeNorthIsBottom),
         10 => Some(Geom::CrossedPair),
         11 => Some(Geom::Force),
-        _ => None, // 8,9 (as_wall 未实现) 与 12..15 (vheight) v0.1 不支持
+        // 4, 5 = Slab（已删除，按不支持处理）；
+        // 8, 9 (as_wall 未实现) 与 12..15 (vheight) v0.1 不支持
+        _ => None,
     }
 }

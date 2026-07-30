@@ -123,6 +123,14 @@
 
 ## Phase 2 — voxel_core + wgpu demo（后续里程碑，仅记录方向）
 
+> **网格化器融合（已完成，v0.3）**：`MeshMaker` 已删除，功能全部并入
+> `GreedyMesher`（greedy 合并为唯一通道）。Solid/Transp/Force 轴对齐面
+> 2D 贪心矩形合并；rot=0 斜坡斜面逐条带合并（rot≠0 按全可见实心近似）；
+> CrossedPair 逐块产出（不合并）；Knockout 不生面但参与遮挡查表。
+> texlerp 属性链已补入 FaceKey（全等才合并）。`Geom::SlabUpper/SlabLower`
+> 已删除（编号 4/5 输入按 Empty）。`Quad`/`Aabb`/`MeshError`/`MAX_MESHES`
+> 移至 `mesh_types.rs`，crate 根重导出不变。29 测试全绿、clippy 零告警。
+
 1. `voxel_core`：`Chunk<const N>`（SoA 列）、`BlockPalette`、**chunk 数据层优化**（#6 分层跳过/非空计数、#8 调色板存储+实心位图、#9 AoS 热数据、#11 zstd 压缩）；serde derive + bincode v2 编解码单测；hecs 组件 `ChunkPos`/`ChunkData`/`DirtyMesh` 与系统函数原型。
 2. `voxel_render_wgpu`：winit 窗口 + wgpu 设备初始化（tokio runtime）、shader module 从 `shader::*_WGSL` 创建、vertex buffer（`&[u32]` bytemuck cast）+ 共享 index buffer 上传、bind group 按 `uniforms::BINDINGS` 建立、texture array 从 `image` 解码 PNG 图集上传、render pass（先单 chunk 后多 chunk frustum culling）、飞行相机。消费 Phase 1.5 的拉取式输出做 staging belt 流式上传。
 3. tokio 集成：`tokio::fs` + bincode 异步 chunk 读写；rayon spawn 网格化 → channel 回传（每线程一个 `MeshMaker<C>` 实例）；纹理异步加载。

@@ -1,26 +1,29 @@
-//! 融合网格化器：greedy 合并为主通道，处理 Solid/Transp/Slope 全部面。
+//! 统一网格化器：greedy 合并为唯一通道，处理全部几何类型。
 //!
-//! 与逐面 [`MeshMaker`](crate::mesher::MeshMaker) 并存：
-//!
-//! - **本模块（融合主通道）**：`Geom::Solid`、`Geom::Transp`、
-//!   `Geom::FloorSlopeNorthIsTop`、`Geom::CeilSlopeNorthIsBottom`。
+//! - **合并面**：`Geom::Solid`、`Geom::Transp`、`Geom::Force`（按 Solid
+//!   对待，恒可见强制生面）、`Geom::FloorSlopeNorthIsTop`、
+//!   `Geom::CeilSlopeNorthIsBottom`。
 //!   轴对齐面做切片扫描 + 2D 贪心矩形合并；斜坡斜面做"逐条带合并"
 //!   （所有 rot=0 斜坡的斜面顶点模式全等，同 rot 同属性可沿东西向合并）。
-//! - **MeshMaker（残留通道）**：`Geom::Knockout`（打洞）、`Geom::Force`
-//!   （精致树叶）、`Geom::CrossedPair`（X 形植物），逐面产出。
+//! - **逐块面**：`Geom::CrossedPair`（X 形植物，4 片对角 quad 不合并）。
+//! - **Knockout**：打洞体素，自身不生面，但会遮挡邻居面（可见性查表
+//!   天然处理）。
 //!
-//! 两通道的可见性判定统一走本模块的 [`face_visible`]（表驱动，
-//! 对齐 `MeshMaker` 的 FACE_VISIBLE 查表），保证同一世界两通道无遗漏无重叠。
+//! 可见性判定统一走本模块的 [`face_visible`]（表驱动，对齐 stb 的
+//! FACE_VISIBLE 查表），与历史上的逐面 `MeshMaker` 口径一致。
 //!
 //! ## 算法（0fps 切片扫描适配）
 //!
-//! 6 个方向（±X、±Y、±Z）各做一次切片扫描，每方向含两类面：
+//! 主扫描为 6 个方向（±X、±Y、±Z）各一次切片扫描，每方向含两类面：
 //!
-//! 1. **合并面**（solid 6 面 + 斜坡实面 + 斜坡底/顶 Force 面）：
+//! 1. **合并面**（solid/transp/force 6 面 + 斜坡实面 + 斜坡底/顶 Force 面）：
 //!    逐层构建 2D mask，mask 值为面属性键（[`FaceKey`]）+ 全等旋转，
 //!    然后 2D 贪心矩形合并。
 //! 2. **斜坡斜面**：逐层构建"是否本 rot=0 斜坡"位图，
 //!    沿 u 方向（东西向跨块）贪心合并成条带 quad。
+//!
+//! 全部 6 方向扫描完成后，再对 `CrossedPair` 做一次逐块扫描（4 片
+//! 对角 quad 直接产出，不参与合并）。
 //!
 //! 斜坡约定：**仅支持 rot=0（基准朝北）**；非 0 旋转的斜坡按"全可见实心块"
 //! 近似（6 面全生成），不产出斜面。
@@ -42,8 +45,9 @@ use crate::encode::{FaceWord, VertexWord, WORDS_PER_QUAD};
 use crate::geom::{Face, Geom};
 use crate::input::{
     ColorKind, GeoKind, Input, InputConfig, LightingKind, SelectorKind, SideTexrotKind, Tex2Kind,
+    TexlerpKind,
 };
-use crate::mesher::{Aabb, MeshError, Quad};
+use crate::mesh_types::{Aabb, MeshError, Quad};
 use crate::tables::{self, FaceNormal};
 
 // ---------------------------------------------------------------------------
@@ -53,31 +57,35 @@ use crate::tables::{self, FaceNormal};
 /// 体素的几何分类。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GeoClass {
-    /// 空 / 不支持几何（Slab 已删除、vheight/as_wall 未实现）：视为空。
+    /// 空 / 不支持几何（as_wall/vheight 未实现）：视为空。
     Empty,
+    /// Knockout：打洞体素，自身不生面，但遮挡邻居面。
+    Knockout,
     /// 实心块。
     Solid,
     /// Transp：同 blocktype 互遮、异类型不遮。
     Transp(u8),
+    /// Force：精致树叶，按 Solid 参与合并，但所有面恒可见（同类型邻居不剔除）。
+    Force,
     /// 斜坡：floor=朝北高边，ceil=朝北低边；rot!=0 按全可见实心块近似。
     Slope { floor: bool, rot: u8 },
-    /// 残留几何（Knockout/Force/CrossedPair），由 MeshMaker 处理。
-    Residual,
+    /// CrossedPair：X 形植物，逐块产出 4 片对角 quad，不参与合并。
+    CrossedPair,
 }
 
 /// 取体素的原始几何与旋转（per-voxel > per-blocktype > 无几何实心）。
 fn geo_rot<C: InputConfig>(input: &Input<'_, C>, v_off: i32, bt: u8) -> (u8, u8) {
-    if C::Geo::PER_VOXEL {
-        if let Some(g) = input.geo_voxel() {
-            let b = g[v_off as usize];
-            return (b & 15, (b >> 4) & 3);
-        }
+    if C::Geo::PER_VOXEL
+        && let Some(g) = input.geo_voxel()
+    {
+        let b = g[v_off as usize];
+        return (b & 15, (b >> 4) & 3);
     }
-    if C::Geo::ANY {
-        if let Some(p) = input.geo_block_palette() {
-            let b = p[bt as usize];
-            return (b & 15, (b >> 4) & 3);
-        }
+    if C::Geo::ANY
+        && let Some(p) = input.geo_block_palette()
+    {
+        let b = p[bt as usize];
+        return (b & 15, (b >> 4) & 3);
     }
     (Geom::Solid as u8, 0)
 }
@@ -88,14 +96,11 @@ fn classify_geo<C: InputConfig>(input: &Input<'_, C>, v_off: i32, bt: u8) -> Geo
     match geo {
         g if g == Geom::Solid as u8 => GeoClass::Solid,
         g if g == Geom::Transp as u8 => GeoClass::Transp(bt),
+        g if g == Geom::Force as u8 => GeoClass::Force,
         g if g == Geom::FloorSlopeNorthIsTop as u8 => GeoClass::Slope { floor: true, rot },
         g if g == Geom::CeilSlopeNorthIsBottom as u8 => GeoClass::Slope { floor: false, rot },
-        g if g == Geom::Knockout as u8
-            || g == Geom::Force as u8
-            || g == Geom::CrossedPair as u8 =>
-        {
-            GeoClass::Residual
-        }
+        g if g == Geom::CrossedPair as u8 => GeoClass::CrossedPair,
+        g if g == Geom::Knockout as u8 => GeoClass::Knockout,
         _ => GeoClass::Empty,
     }
 }
@@ -134,7 +139,8 @@ fn face_visible_ud(my_geo: u8, face: usize, n_geo: u8) -> bool {
 
 /// 可合并面的属性键：同键面才可合并。
 ///
-/// 包含面字全部字段 + mesh 索引 + 4 角点 AO + 几何旋转（不同 rot 不合并）。
+/// 包含面字全部字段 + mesh 索引 + 4 角点 AO + 4 角点 texlerp +
+/// 几何旋转（不同 rot 不合并）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct FaceKey {
     tex1: u8,
@@ -145,6 +151,7 @@ struct FaceKey {
     facerot: u8,
     mesh: u8,
     ao: [u8; 4],
+    texlerp: [u8; 4],
     /// 几何旋转（斜坡/斜坡近似全可见实心块才非 0）。
     rot: u8,
 }
@@ -198,12 +205,12 @@ const fn normal_for(axis: Axis, side: Side) -> FaceNormal {
 // GreedyMesher（融合网格化器）
 // ---------------------------------------------------------------------------
 
-/// 融合网格化器：greedy 合并主通道。
+/// 统一网格化器：greedy 合并唯一通道。
 ///
-/// 处理 `Geom::Solid` / `Geom::Transp` / `Geom::FloorSlopeNorthIsTop` /
-/// `Geom::CeilSlopeNorthIsBottom` 的全部可见面；斜坡斜面逐条带合并。
-/// `Geom::Knockout`/`Geom::Force`/`Geom::CrossedPair` 由
-/// [`MeshMaker`](crate::mesher::MeshMaker) 残留通道处理。
+/// 处理 `Geom::Solid` / `Geom::Transp` / `Geom::Force` /
+/// `Geom::FloorSlopeNorthIsTop` / `Geom::CeilSlopeNorthIsBottom` 的全部可见面
+/// （合并）；`Geom::CrossedPair` 逐块产出（不合并）；`Geom::Knockout`
+/// 自身不生面但参与邻居遮挡判定。
 pub struct GreedyMesher<'a, C: InputConfig> {
     input: Input<'a, C>,
 
@@ -233,6 +240,11 @@ pub struct GreedyMesher<'a, C: InputConfig> {
 
     done: bool,
 
+    // CrossedPair 逐块扫描游标（主扫描完成后进行）
+    cp_x: i32,
+    cp_y: i32,
+    cp_z: i32,
+
     pending: VecDeque<Quad>,
 
     generated_bounds: Option<Aabb>,
@@ -245,7 +257,7 @@ pub struct GreedyMesher<'a, C: InputConfig> {
 }
 
 impl<'a, C: InputConfig> GreedyMesher<'a, C> {
-    /// 创建融合网格化器。参数语义与 [`MeshMaker::new`](crate::mesher::MeshMaker::new) 一致。
+    /// 创建统一网格化器。`range` 低闭高开；x/y ≤ 127，z ≤ 255。
     pub fn new(
         input: Input<'a, C>,
         range: (i32, i32, i32, i32, i32, i32),
@@ -273,6 +285,9 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
             pos_x: 0,
             pos_y: 0,
             pos_z: 0,
+            cp_x: x0,
+            cp_y: y0,
+            cp_z: z0,
             default_mesh: 0,
             cur_axis: 0,
             cur_side: 0,
@@ -320,14 +335,15 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
     // 拉取式主入口
     // -----------------------------------------------------------------------
 
-    /// 拉取下一个 quad。产出按 6 方向 × 逐层扫描顺序，全部产完后返回 `None`。
+    /// 拉取下一个 quad。产出按 6 方向 × 逐层扫描顺序，随后 CrossedPair
+    /// 逐块扫描；全部产完后返回 `None`。
     pub fn next_quad(&mut self) -> Option<Quad> {
         loop {
             if let Some(q) = self.pending.pop_front() {
                 self.accumulate_bounds(&q);
                 return Some(q);
             }
-            if !self.advance_layer() {
+            if !self.advance_layer() && !self.advance_crossed_pair() {
                 return None;
             }
         }
@@ -455,7 +471,10 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
             return (Geom::Empty as u8, 0);
         }
         let (mut n_geo, n_rot) = geo_rot(&self.input, n_off, n_bt);
-        if n_geo == Geom::Transp as u8 {
+        if n_geo == Geom::Force as u8 {
+            // Force 邻居是实体树叶：遮挡当前面，按 Solid 查表。
+            n_geo = Geom::Solid as u8;
+        } else if n_geo == Geom::Transp as u8 {
             n_geo = if n_bt == cur_bt {
                 Geom::Solid as u8
             } else {
@@ -490,12 +509,13 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
                 let (n_geo, n_rot) = self.neighbor_geo(n_off, cur_bt, cur_transp);
 
                 match cls {
-                    GeoClass::Solid | GeoClass::Transp(_) => {
-                        // stb 口径：Transp 的 FACE_TYPE 是 Force（恒可见），剔除靠
-                        // "当前 geo 转 Solid + 同 bt 邻居转 Solid"实现。查表时当前
-                        // Transp 按 Solid 对待（邻居已在 neighbor_geo 转换）。
+                    GeoClass::Solid | GeoClass::Transp(_) | GeoClass::Force => {
+                        // stb 口径：Transp/Force 查表时按 Solid 对待——
+                        // Transp 剔除靠"同 bt 邻居转 Solid"（neighbor_geo 已转换）；
+                        // Force 的 FACE_TYPE 全 Force（恒可见），转 Solid 后得
+                        // "全 Solid vs 邻居"查表，同样恒可见；两者邻居遮挡语义一致。
                         let (mut geo, rot) = geo_rot(&self.input, v_off, cur_bt);
-                        if geo == Geom::Transp as u8 {
+                        if geo == Geom::Transp as u8 || geo == Geom::Force as u8 {
                             geo = Geom::Solid as u8;
                         }
                         let visible = if face < 4 {
@@ -540,10 +560,20 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
                             Geom::CeilSlopeNorthIsBottom as u8
                         };
                         let ftype = tables::FACE_TYPE[geo as usize][face];
-                        // 斜坡的"斜面"是 FaceType::Force 面：floor 在 Up(4)、ceil 在 Down(5)。
-                        // Diag 类型是 E/W 斜侧面（三角侧面），走 greedy 合并；
-                        // Solid/None 面（N 直立面、底/顶实面）也走 greedy 合并。
+                        // 斜坡三类面分别处理：
+                        //  - FaceType::Force = 斜面（floor 在 Up(4)、ceil 在 Down(5)），
+                        //    进 slope_mask 沿 u 条带合并；
+                        //  - FaceType::Diag* = E/W 三角侧面，**不是**整格正方形，
+                        //    逐块产出退化三角叶片（不可合并）；
+                        //  - FaceType::Solid/None = N 直立面、底/顶实面，进 mask 贪心合并。
                         let is_slope_diag = ftype == crate::geom::FaceType::Force;
+                        let is_side_diag = matches!(
+                            ftype,
+                            crate::geom::FaceType::Diag012
+                                | crate::geom::FaceType::Diag023
+                                | crate::geom::FaceType::Diag013
+                                | crate::geom::FaceType::Diag123
+                        );
                         let visible = if face < 4 {
                             face_visible(geo, 0, face, n_geo, n_rot, n_face)
                         } else {
@@ -574,6 +604,19 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
                             // 非规范方向的 Force 面：跳过（不产面），等规范方向处理。
                             continue;
                         }
+                        if is_side_diag {
+                            // E/W 三角侧面：逐块产出退化三角叶片（不是整格正方形，
+                            // 不参与合并）。
+                            let key = self.compute_face_key(
+                                Face::from_u8(face as u8),
+                                normal,
+                                v_off,
+                                cur_bt,
+                                0,
+                            );
+                            self.emit_slope_side(axis, side, layer, u as i32, v as i32, floor, &key);
+                            continue;
+                        }
                         let key = self.compute_face_key(
                             Face::from_u8(face as u8),
                             normal,
@@ -583,7 +626,7 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
                         );
                         self.mask[v * udim + u] = Some(key);
                     }
-                    _ => {} // Empty / Residual：跳过
+                    _ => {} // Empty / Knockout / CrossedPair：主扫描不生面
                 }
             }
         }
@@ -628,6 +671,7 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         };
 
         let ao = self.compute_ao(face, v_off);
+        let texlerp = self.compute_texlerp(face, rot, v_off);
 
         FaceKey {
             tex1,
@@ -637,8 +681,43 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
             facerot,
             mesh,
             ao,
+            texlerp,
             rot,
         }
+    }
+
+    /// 计算面 4 角点的 texlerp 值（3 bit each）。
+    ///
+    /// 对应 stb 的 texlerp 解析链（裁剪后）：block_texlerp / block_texlerp_face /
+    /// texlerp(per-voxel) / 默认 7。优先级 B > F > V > 默认。
+    fn compute_texlerp(&self, face: Face, rot: u8, v_off: i32) -> [u8; 4] {
+        if C::Texlerp::FLAGS != 0 {
+            let cur = v_off as usize;
+            let cur_bt = self.input.blocktype[cur];
+            if let Some(t) = self.input.texlerp.block {
+                return [t[cur_bt as usize]; 4];
+            }
+            if let Some(t) = self.input.texlerp.block_face {
+                let bt_face = tables::ROTATE_FACE[face as usize][rot as usize];
+                return [t[cur_bt as usize][bt_face as usize]; 4];
+            }
+            if let Some(t) = self.input.texlerp.voxel {
+                let facelerp = (t[cur] >> tables::FACE_LERP[face as usize]) & 3;
+                if facelerp == 3 {
+                    // use_vert：v0.1 无 texlerp_vert3，走 vert_lerp_for_simple 分支
+                    let mut out = [0u8; 4];
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        let off = self.cube_vertex_offset(face as usize, i);
+                        *slot =
+                            tables::VERT_LERP_FOR_SIMPLE[(t[(v_off + off) as usize] >> 6) as usize];
+                    }
+                    return out;
+                }
+                return [tables::VERT_LERP_FOR_FACE_LERP[facelerp as usize]; 4];
+            }
+        }
+        // 默认：完全不混合 tex2
+        [7u8; 4]
     }
 
     /// 计算面 4 角点的 AO 值（6 bit each）。
@@ -807,7 +886,7 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         for (i, &(cu, cv)) in corners.iter().enumerate() {
             let (wx, wy, wz) = self.quad_corner_world(axis, side, layer, cu, cv);
             let ao = key.ao[i] as u32;
-            let vw = VertexWord::encode(wx as u32, wy as u32, (wz as u32) << 1, ao, 0);
+            let vw = VertexWord::encode(wx as u32, wy as u32, (wz as u32) << 1, ao, key.texlerp[i] as u32);
             words[i * 2] = vw.0;
         }
 
@@ -841,6 +920,7 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
     // 斜坡斜面 quad 编码（rot=0，沿 u=东西向合并 w 格）
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_slope_diag(
         &mut self,
         axis: Axis,
@@ -892,7 +972,7 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
         let mut words = [face_data.0; WORDS_PER_QUAD];
         for (i, &(cx, cy, cz)) in corners.iter().enumerate() {
             let ao = key.ao[i] as u32;
-            let vw = VertexWord::encode(cx, cy, cz << 1, ao, 0);
+            let vw = VertexWord::encode(cx, cy, cz << 1, ao, key.texlerp[i] as u32);
             words[i * 2] = vw.0;
         }
 
@@ -901,6 +981,141 @@ impl<'a, C: InputConfig> GreedyMesher<'a, C> {
             words,
         };
         self.pending.push_back(quad);
+    }
+
+    // -----------------------------------------------------------------------
+    // 斜坡 E/W 三角侧面（Diag*，rot=0，逐块产出退化三角叶片）
+    // -----------------------------------------------------------------------
+
+    /// 产出斜坡的 E/W 三角侧面：把整格正方形的两个角点塌缩成同一顶点，
+    /// 形成一个三角形叶片（两三角共一斜边，其一退化为点）。顺序与
+    /// [`emit_merged_quad`] 的 E/W 面一致，仅按斜坡方向塌缩对应角点。
+    ///
+    /// 斜坡约定（rot=0，朝北为高边）：
+    /// - floor：E 面塌缩南边缘（南低北高），W 面塌缩南边缘；
+    /// - ceil ：E 面塌缩北边缘（北低南高），W 面塌缩北边缘。
+    #[allow(clippy::too_many_arguments)]
+    fn emit_slope_side(
+        &mut self,
+        axis: Axis,
+        side: Side,
+        layer: i32,
+        u: i32,
+        v: i32,
+        floor: bool,
+        key: &FaceKey,
+    ) {
+        let face = face_for(axis, side);
+        let (x0, y0, z0) = self.slice_to_world(axis, layer, u, v);
+        let east = matches!(face, Face::East);
+        let xf = if east { x0 + 1 } else { x0 };
+
+        // 4 个候选角点（世界坐标）：
+        let n_up = (xf, y0 + 1, z0 + 1); // 北上
+        let n_dn = (xf, y0 + 1, z0);     // 北下
+        let s_up = (xf, y0, z0 + 1);     // 南上
+        let s_dn = (xf, y0, z0);         // 南下
+
+        // 斜坡 E/W 三角侧面（rot=0 朝北为高边）。把"低边"两角塌缩成一点，
+        // 侧面退化为三角叶片：floor 南低 → 塌南（两南角取 s_dn）；ceil 北低 → 塌北（两北角取 n_dn）。
+        // 绕序对齐实心方块同法线面的"屏幕正面"（cull-Front 口径：E 叉积 -x、W 叉积 +x），
+        // 否则面片反向被剔除。四分支顺序经脚本穷举叉积验证（build/cross_check）。
+        let corners: [(i32, i32, i32); 4] = match (east, floor) {
+            (true, true) => [s_dn, n_up, n_dn, s_dn],  // E floor：塌南，v0==v3
+            (true, false) => [s_up, n_dn, n_dn, s_dn], // E ceil ：塌北，v1==v2
+            (false, true) => [n_dn, n_up, s_dn, s_dn], // W floor：塌南，v2==v3
+            (false, false) => [n_dn, s_up, s_dn, n_dn],// W ceil ：塌北，v0==v3
+        };
+        // 转 u32（z 在编码时按半格精度 <<1）。
+        let corners = corners.map(|(cx, cy, cz)| (cx as u32, cy as u32, cz as u32));
+
+        let face_data = FaceWord::encode(
+            key.tex1 as u32,
+            key.tex2 as u32,
+            key.color as u32,
+            key.normal as u32,
+            key.facerot as u32,
+        );
+
+        let mut words = [face_data.0; WORDS_PER_QUAD];
+        for (i, &(cx, cy, cz)) in corners.iter().enumerate() {
+            let ao = key.ao[i] as u32;
+            let vw = VertexWord::encode(cx, cy, cz << 1, ao, key.texlerp[i] as u32);
+            words[i * 2] = vw.0;
+        }
+
+        let quad = Quad {
+            mesh: key.mesh,
+            words,
+        };
+        self.pending.push_back(quad);
+    }
+
+    // -----------------------------------------------------------------------
+    // CrossedPair 逐块产出（主扫描完成后进行，不参与合并）
+    // -----------------------------------------------------------------------
+
+    /// 推进 CrossedPair 扫描游标，产出下一个 CrossedPair 体素的 4 片 quad。
+    /// 全部扫完返回 `false`。
+    fn advance_crossed_pair(&mut self) -> bool {
+        while self.cp_x < self.x1 {
+            while self.cp_y < self.y1 {
+                while self.cp_z < self.z1 {
+                    let (x, y, z) = (self.cp_x, self.cp_y, self.cp_z);
+                    self.cp_z += 1;
+                    let v_off = x * self.x_stride + y * self.y_stride + z;
+                    let bt = self.input.blocktype[v_off as usize];
+                    if bt != 0
+                        && matches!(classify_geo(&self.input, v_off, bt), GeoClass::CrossedPair)
+                    {
+                        self.emit_crossed_pair(x, y, z, v_off, bt);
+                        return true;
+                    }
+                }
+                self.cp_z = self.z0;
+                self.cp_y += 1;
+            }
+            self.cp_y = self.y0;
+            self.cp_x += 1;
+        }
+        false
+    }
+
+    /// 产出单个 CrossedPair 体素的 4 片对角 quad（对齐 stb 法线顺序 N/S/E/W）。
+    fn emit_crossed_pair(&mut self, x: i32, y: i32, z: i32, v_off: i32, bt: u8) {
+        let mesh = if C::Selector::ANY {
+            self.input
+                .resolve_selector(v_off as usize, bt, self.default_mesh) as u8
+        } else {
+            self.default_mesh as u8
+        };
+        let basevert = VertexWord::encode(x as u32, y as u32, (z as u32) << 1, 0, 0);
+
+        const SPEC: [(Face, FaceNormal); 4] = [
+            (Face::North, FaceNormal::NeUCross),
+            (Face::South, FaceNormal::SwUCross),
+            (Face::East, FaceNormal::SeUCross),
+            (Face::West, FaceNormal::NwUCross),
+        ];
+        for (face, normal) in SPEC {
+            let key = self.compute_face_key(face, normal as u8, v_off, bt, 0);
+            let face_data = FaceWord::encode(
+                key.tex1 as u32,
+                key.tex2 as u32,
+                key.color as u32,
+                normal as u32,
+                key.facerot as u32,
+            );
+            let mut words = [face_data.0; WORDS_PER_QUAD];
+            for i in 0..4 {
+                let v = basevert
+                    .add(tables::VMESH_CROSSED_PAIR[face as usize][i])
+                    .0 + ((key.ao[i] as u32) << 23)
+                    + ((key.texlerp[i] as u32) << 29);
+                words[i * 2] = v;
+            }
+            self.pending.push_back(Quad { mesh, words });
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1070,6 +1285,75 @@ mod tests {
         assert_eq!(diag, 1, "3 个并排斜坡的斜面应合并为 1");
         // 斜面 1 + Up 1 + Down 1 + W 1 + E 1 = 5
         assert_eq!(quads.len(), 5);
+    }
+
+    #[test]
+    fn floor_slope_side_faces_are_degenerate_triangles() {
+        // 单个 rot=0 地板斜坡：E/W 侧面必须是塌缩的三角叶片，而非整格正方形。
+        let xs = 4i32;
+        let ys = 4 * 4;
+        let len = (xs * ys * 4) as usize;
+        let mut bt = vec![0u8; len];
+        let mut geo = vec![0u8; len];
+        let i = (2 * xs + 2 * ys + 1) as usize; // 体素 (2,2,1)，四周留空
+        bt[i] = 1;
+        geo[i] = Geom::FloorSlopeNorthIsTop as u8;
+        let input = Input {
+            blocktype: &bt,
+            geo: GeoSource::Voxel(&geo),
+            ..Input::new(&bt)
+        };
+        // 含 halo 扫描：range 比体素大 1 圈，避免空气邻居剔除边缘面。
+        let mut gm = GreedyMesher::new(input, (1, 1, 0, 4, 4, 3), xs, ys).unwrap();
+        let quads = collect_quads(&mut gm);
+
+        let vert = |q: &Quad, k: usize| {
+            let w = crate::encode::VertexWord(q.words[k * 2]);
+            (w.x() as i32, w.y() as i32, w.z() as i32)
+        };
+        // 叉积法线（v1-v0)×(v2-v0)，退化时回退 (v2-v0)×(v3-v0)。
+        let cross = |q: &Quad| {
+            let v: Vec<_> = (0..4).map(|k| vert(q, k)).collect();
+            let sub = |a: (i32, i32, i32), b: (i32, i32, i32)| [a.0 - b.0, a.1 - b.1, a.2 - b.2];
+            let cr = |u: [i32; 3], w: [i32; 3]| {
+                [
+                    u[1] * w[2] - u[2] * w[1],
+                    u[2] * w[0] - u[0] * w[2],
+                    u[0] * w[1] - u[1] * w[0],
+                ]
+            };
+            let mut n = cr(sub(v[1], v[0]), sub(v[2], v[0]));
+            if n == [0, 0, 0] {
+                n = cr(sub(v[2], v[0]), sub(v[3], v[0]));
+            }
+            (v, n)
+        };
+
+        // floor 斜坡：北高南低。East/West 侧面南边缘塌缩成三角叶片。绕序须与
+        // 实心方块同法线面的"屏幕正面"一致（cull-Front：E 叉积 -x、W +x），
+        // 否则面片反向被剔除（用户报告"E/W 两个面都反了"）。
+        for &(want_normal, want_sign) in
+            &[(FaceNormal::E as u32, -1i32), (FaceNormal::W as u32, 1i32)]
+        {
+            let q = quads
+                .iter()
+                .find(|q| quad_face(q).normal() == want_normal)
+                .unwrap_or_else(|| panic!("应有法线 {want_normal} 的斜坡侧面"));
+            let (v, n) = cross(q);
+            // 侧面 4 顶点 x 恒定（E/W 面）。
+            assert!(v.iter().all(|p| p.0 == v[0].0), "E/W 侧面 x 应恒定");
+            // 塌缩后只剩 3 个不同顶点 = 三角形。
+            let mut uniq = v.clone();
+            uniq.sort();
+            uniq.dedup();
+            assert_eq!(uniq.len(), 3, "斜坡侧面应为 3 顶点三角，实际 {v:?}");
+            // 叉积须与实心方块同法线面同向（E=-x / W=+x），否则面片反向被剔除。
+            assert_eq!(
+                n[0].signum(),
+                want_sign,
+                "法线 {want_normal} 的斜坡侧面绕序方向错误（cross={n:?}）"
+            );
+        }
     }
 
     #[test]

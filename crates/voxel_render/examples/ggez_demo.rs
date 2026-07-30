@@ -1,14 +1,14 @@
 //! voxel_render 可行性验证示例（ggez + wgpu）。
 //!
-//! 程序化体素场景 → `MeshMaker` 网格化 → crate 自带 WGSL 着色器 → ggez 窗口渲染。
+//! 程序化体素场景 → `GreedyMesher` 网格化 → crate 自带 WGSL 着色器 → ggez 窗口渲染。
 //!
 //! 运行：`cargo run -p voxel_render --example ggez_demo`
 //!
 //! 验证点：
-//! - 逐面剔除网格化 + 32bit 顶点/面字打包的完整渲染链路；
+//! - 贪婪网格合并（2D 矩形合并）+ 32bit 顶点/面字打包的完整渲染链路；
 //! - 半兰伯特环境光 + AO（无 lighting 输入时恒 63）；
 //! - transp 玻璃块（同类型互遮剔除、与 solid 邻接不剔除）单独分桶 + alpha 混合；
-//! - crossed_pair 植物 X 形交叉片、slab/slope 特殊几何；
+//! - crossed_pair 植物 X 形交叉片、slope 斜坡特殊几何；
 //! - edge clamp 修复的实机验证（面边缘无 wrap 条纹）。
 //!
 //! 已知限制（与本 crate 口径一致）：
@@ -25,7 +25,7 @@ use std::sync::Arc;
 use voxel_render::encode::{WORDS_PER_QUAD, quad_index_buffer};
 use voxel_render::greedy::GreedyMesher;
 use voxel_render::input::{GeoSource, Input, Tex1Source};
-use voxel_render::mesher::{Aabb, MeshMaker};
+use voxel_render::mesh_types::{Aabb, Quad};
 use voxel_render::shader;
 use voxel_render::uniforms;
 use wgpu::util::DeviceExt;
@@ -38,7 +38,7 @@ fn main() -> GameResult {
                 .vsync(true),
         )
         .window_mode(ggez::conf::WindowMode::default().dimensions(1024.0, 768.0))
-        .backend(ggez::conf::Backend::Dx12);
+        .backend(ggez::conf::Backend::Vulkan);
     let (mut ctx, event_loop) = cb.build()?;
     let state = MainState::new(&mut ctx);
     event::run(ctx, event_loop, state)
@@ -211,9 +211,8 @@ impl World {
         let ph = w.surface_height(10, 10);
         w.set(10, 10, ph + 1, BT_PLANT, 10);
 
-        // slab 与斜坡：Geom::SlabUpper(4) / Geom::FloorSlopeNorthIsTop(6)。
-        let sh = w.surface_height(12, 3);
-        w.set(12, 3, sh + 1, BT_STONE, 4);
+        // 斜坡（Geom::FloorSlopeNorthIsTop(6)）；Slab 几何已删除。
+        let sh = w.surface_height(13, 3);
         w.set(13, 3, sh + 1, BT_STONE, 6);
 
         // 随机几棵树（确定性 xorshift，免 rand 依赖）。
@@ -229,9 +228,9 @@ impl World {
 
     /// 网格化，按"Transp 体素的面"分桶。返回 (不透明 quad 字, 透明 quad 字, 场景 AABB)。
     ///
-    /// `use_greedy` = true 时：Solid 面由 GreedyMesher 产出（合并），
-    /// 非 Solid 面（Transp/Force/CrossedPair/Slab/Slope）由 MeshMaker 产出（逐面）。
-    fn mesh(&self, use_greedy: bool) -> (Vec<u32>, Vec<u32>, Aabb) {
+    /// 统一 GreedyMesher 单通道：Solid/Transp/Force 合并、Slope 条带合并、
+    /// CrossedPair 逐块产出。
+    fn mesh(&self) -> (Vec<u32>, Vec<u32>, Aabb) {
         // tex1 分面表：[方块类型][面]，面顺序 E/N/W/S/Up/Down。
         // 原木(BT_LOG)：4 个侧面用树皮层(5)，顶/底面用年轮层(6)；其余方块全面同层。
         // DefaultConfig 的 Tex1 粒度即 per-blocktype×6面（F），直接喂 BlockFace。
@@ -245,97 +244,37 @@ impl World {
             [0, 0, 0, 0, 0, 0], // 6 占位（未用）
             [7, 7, 7, 7, 7, 7], // 7 树叶
         ];
-        let range = (1, 1, 1, WORLD_X + 1, WORLD_Y + 1, WORLD_Z + 1);
+        // 范围含 1 体素 halo：世界边缘面不被剔除（邻居=空 halo）。
+        let range = (0, 0, 0, WORLD_X + 2, WORLD_Y + 2, WORLD_Z + 2);
 
         let mut opaque: Vec<u32> = Vec::new();
         let mut transp: Vec<u32> = Vec::new();
-        let mut bounds: Option<Aabb> = None;
 
-        // 辅助：累积 bounds（两个 mesher 合并时取并集）。
-        let mut merge_bounds = |b: Option<Aabb>| {
-            if let Some(b) = b {
-                match &mut bounds {
-                    Some(existing) => {
-                        for k in 0..3 {
-                            existing.min[k] = existing.min[k].min(b.min[k]);
-                            existing.max[k] = existing.max[k].max(b.max[k]);
-                        }
-                    }
-                    none => *none = Some(b),
-                }
-            }
+        // ---- GreedyMesher 统一通道：全部几何一次网格化，按 quad_is_transp 分桶 ----
+        let input = Input {
+            blocktype: &self.bt,
+            geo: GeoSource::Voxel(&self.geo),
+            tex1: Tex1Source::BlockFace(TEX1_FACE),
+            ..Input::new(&self.bt)
         };
-
-        if use_greedy {
-            // ---- GreedyMesher：产出全部 Solid 面（合并）→ opaque 桶 ----
-            let input_g = Input {
-                blocktype: &self.bt,
-                geo: GeoSource::Voxel(&self.geo),
-                tex1: Tex1Source::BlockFace(TEX1_FACE),
-                ..Input::new(&self.bt)
-            };
-            let mut gm = GreedyMesher::new(input_g, range, self.x_stride, self.y_stride)
-                .expect("world dimensions within limits");
-            gm.for_each_quad(|q| {
+        let mut gm = GreedyMesher::new(input, range, self.x_stride, self.y_stride)
+            .expect("world dimensions within limits");
+        gm.for_each_quad(|q| {
+            if self.quad_is_transp(&q) {
+                transp.extend_from_slice(&q.words);
+            } else {
                 opaque.extend_from_slice(&q.words);
-            });
-            merge_bounds(gm.bounds());
-
-            // ---- MeshMaker：仅保留非 Solid 面 → 按 quad_is_transp 分桶 ----
-            let input_m = Input {
-                blocktype: &self.bt,
-                geo: GeoSource::Voxel(&self.geo),
-                tex1: Tex1Source::BlockFace(TEX1_FACE),
-                ..Input::new(&self.bt)
-            };
-            let mut mm = MeshMaker::new(input_m, range, self.x_stride, self.y_stride)
-                .expect("world dimensions within limits");
-            mm.for_each_quad(|q| {
-                if self.quad_is_non_solid(&q) {
-                    if self.quad_is_transp(&q) {
-                        transp.extend_from_slice(&q.words);
-                    } else {
-                        opaque.extend_from_slice(&q.words);
-                    }
-                }
-            });
-            merge_bounds(mm.bounds());
-        } else {
-            // ---- 纯 MeshMaker：全部面逐面产出 ----
-            let input = Input {
-                blocktype: &self.bt,
-                geo: GeoSource::Voxel(&self.geo),
-                tex1: Tex1Source::BlockFace(TEX1_FACE),
-                ..Input::new(&self.bt)
-            };
-            let mut mm = MeshMaker::new(input, range, self.x_stride, self.y_stride)
-                .expect("world dimensions within limits");
-            // 诊断：统计各法线方向的 quad 数。
-            let mut normal_hist = [0usize; 32];
-            mm.for_each_quad(|q| {
-                let n = voxel_render::encode::FaceWord(q.words[7]).normal() as usize;
-                normal_hist[n] += 1;
-                if self.quad_is_transp(&q) {
-                    transp.extend_from_slice(&q.words);
-                } else {
-                    opaque.extend_from_slice(&q.words);
-                }
-            });
-            let names = ["E", "N", "W", "S", "U", "D"];
-            for (i, name) in names.iter().enumerate() {
-                eprintln!("  法线 {name}({i}): {} quads", normal_hist[i]);
             }
-            merge_bounds(mm.bounds());
-        }
+        });
 
-        (opaque, transp, bounds.expect("demo scene is not empty"))
+        (opaque, transp, gm.bounds().expect("demo scene is not empty"))
     }
 
     /// 判定 quad 是否属于 Transp 体素的面（进透明桶，cull none + alpha 混合）。
     ///
     /// 顶点字 x/y 为面角点坐标（可能落在体素边界外），z 为半格精度。
     /// 取面中心（4 顶点平均）反查体素，对 axis-aligned 面鲁棒。
-    fn quad_is_transp(&self, q: &voxel_render::mesher::Quad) -> bool {
+    fn quad_is_transp(&self, q: &Quad) -> bool {
         let (mut sx, mut sy, mut sz) = (0u32, 0u32, 0u32);
         for i in 0..4 {
             let v = voxel_render::encode::VertexWord(q.words[i * 2]);
@@ -366,39 +305,6 @@ impl World {
         // 玻璃(Transp)与树叶(Force)都进透明桶：alpha 混合渲染镂空。
         let g = self.geo_at(x, y, z);
         g == TRANSP || g == FORCE
-    }
-
-    /// 判定 quad 是否属于**非 Solid** 体素的面（greedy 模式下由 MeshMaker 保留）。
-    ///
-    /// 与 `quad_is_transp` 相同的面中心反查逻辑，但检查 geo != Solid。
-    /// 非 Solid 类型（Transp/Force/CrossedPair/Slab/Slope/Knockout）返回 true。
-    fn quad_is_non_solid(&self, q: &voxel_render::mesher::Quad) -> bool {
-        let (mut sx, mut sy, mut sz) = (0u32, 0u32, 0u32);
-        for i in 0..4 {
-            let v = voxel_render::encode::VertexWord(q.words[i * 2]);
-            sx += v.x();
-            sy += v.y();
-            sz += v.z();
-        }
-        let cx = (sx / 4) as i32;
-        let cy = (sy / 4) as i32;
-        let cz = (sz / 8) as i32;
-        let fw = voxel_render::encode::FaceWord(q.words[7]);
-        let (dx, dy, dz) = match fw.normal() {
-            0 => (-1, 0, 0),
-            1 => (0, -1, 0),
-            2 => (1, 0, 0),
-            3 => (0, 1, 0),
-            4 => (0, 0, -1),
-            _ => (0, 0, 1),
-        };
-        let (x, y, z) = (cx + dx, cy + dy, cz + dz);
-        if !((1..=WORLD_X).contains(&x) && (1..=WORLD_Y).contains(&y) && (1..=WORLD_Z).contains(&z))
-        {
-            return false;
-        }
-        let g = self.geo_at(x, y, z);
-        g != SOLID && g != 0 // 非 Solid 且非空
     }
 }
 
@@ -760,9 +666,6 @@ struct MainState {
     // CPU 侧统计（HUD 显示）
     opaque_quads: usize,
     transp_quads: usize,
-    // 体素世界（G 键切换 mesher 时重新网格化）
-    world: World,
-    use_greedy: bool,
 
     // GPU 资源
     pipeline_opaque: wgpu::RenderPipeline,
@@ -805,14 +708,12 @@ struct MainState {
 impl MainState {
     fn new(ctx: &mut Context) -> MainState {
         let world = World::demo();
-        let use_greedy = true;
-        let (opaque, transp, bounds) = world.mesh(use_greedy);
+        let (opaque, transp, bounds) = world.mesh();
         let opaque_quads = opaque.len() / WORDS_PER_QUAD;
         let transp_quads = transp.len() / WORDS_PER_QUAD;
         println!(
-            "meshed ({}): {opaque_quads} opaque quads, {transp_quads} transp quads, \
+            "meshed (greedy): {opaque_quads} opaque quads, {transp_quads} transp quads, \
              bounds = {:?} .. {:?}",
-            if use_greedy { "greedy" } else { "culled" },
             bounds.min,
             bounds.max,
         );
@@ -1190,8 +1091,6 @@ impl MainState {
         MainState {
             opaque_quads,
             transp_quads,
-            world,
-            use_greedy,
             pipeline_opaque,
             pipeline_transp,
             bind_group0,
@@ -1234,76 +1133,6 @@ impl MainState {
         let (sy, cy) = self.cam_yaw.sin_cos();
         let (sp, cp) = self.cam_pitch.sin_cos();
         Vec3::new(cy * cp, sy * cp, sp)
-    }
-
-    /// 切换 mesher 并重建网格 + GPU 缓冲。
-    fn remesh(&mut self, ctx: &mut Context) {
-        let device = &ctx.gfx.wgpu().device;
-        let (opaque, transp, _bounds) = self.world.mesh(self.use_greedy);
-        self.opaque_quads = opaque.len() / WORDS_PER_QUAD;
-        self.transp_quads = transp.len() / WORDS_PER_QUAD;
-        println!(
-            "remeshed ({}): {} opaque + {} transp quads",
-            if self.use_greedy { "greedy" } else { "culled" },
-            self.opaque_quads,
-            self.transp_quads,
-        );
-
-        // 重建 opaque 顶点/索引缓冲
-        self.vb_opaque = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("opaque verts"),
-            contents: bytemuck::cast_slice(&opaque),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let opaque_idx = quad_index_buffer(self.opaque_quads);
-        self.ib_opaque = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("opaque indices"),
-            contents: bytemuck::cast_slice(&opaque_idx),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        self.opaque_indices = (self.opaque_quads * 6) as u32;
-
-        // opaque 线框索引
-        let opaque_wire_idx = quad_wire_index_buffer(self.opaque_quads);
-        self.ib_opaque_wire = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("opaque wire indices"),
-            contents: bytemuck::cast_slice(&opaque_wire_idx),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        // 重建 transp 顶点/索引缓冲
-        if self.transp_quads > 0 {
-            self.vb_transp = Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("transp verts"),
-                    contents: bytemuck::cast_slice(&transp),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-            );
-            let transp_idx = quad_index_buffer(self.transp_quads);
-            self.ib_transp = Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("transp indices"),
-                    contents: bytemuck::cast_slice(&transp_idx),
-                    usage: wgpu::BufferUsages::INDEX,
-                }),
-            );
-            self.transp_indices = (self.transp_quads * 6) as u32;
-
-            let transp_wire_idx = quad_wire_index_buffer(self.transp_quads);
-            self.ib_transp_wire = Some(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("transp wire indices"),
-                    contents: bytemuck::cast_slice(&transp_wire_idx),
-                    usage: wgpu::BufferUsages::INDEX,
-                },
-            ));
-        } else {
-            self.vb_transp = None;
-            self.ib_transp = None;
-            self.ib_transp_wire = None;
-            self.transp_indices = 0;
-        }
     }
 }
 
@@ -1510,11 +1339,10 @@ impl event::EventHandler for MainState {
         let mut canvas = graphics::Canvas::from_frame(ctx, None);
         let hud = format!(
             "voxel_render demo | {:.0} FPS\n\
-             mesher: {} | quads: {} opaque + {} transp\n\
-             [L] wireframe: {} | [G] mesher | [LMB] capture [Esc] release\n\
+             mesher: greedy | quads: {} opaque + {} transp\n\
+             [L] wireframe: {} | [LMB] capture [Esc] release\n\
              WASD move | Space/Shift up/down | mouse look",
             ctx.time.fps(),
-            if self.use_greedy { "greedy" } else { "culled" },
             self.opaque_quads,
             self.transp_quads,
             if self.wireframe { "on" } else { "off" },
@@ -1531,7 +1359,7 @@ impl event::EventHandler for MainState {
         Ok(())
     }
 
-    /// L 键切换线框；G 键切换 mesher（culled ↔ greedy）；Esc 释放鼠标捕获。
+    /// L 键切换线框；Esc 释放鼠标捕获。
     fn key_down_event(
         &mut self,
         ctx: &mut Context,
@@ -1542,10 +1370,6 @@ impl event::EventHandler for MainState {
         match &input.event.logical_key {
             Key::Character(c) if c.eq_ignore_ascii_case("l") => {
                 self.wireframe = !self.wireframe;
-            }
-            Key::Character(c) if c.eq_ignore_ascii_case("g") => {
-                self.use_greedy = !self.use_greedy;
-                self.remesh(ctx);
             }
             // 释放鼠标：显示光标、取消锁定（仅在已捕获时）。
             Key::Named(NamedKey::Escape) if self.captured => {

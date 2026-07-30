@@ -5,8 +5,9 @@
 
 /// 体素几何类型。对应 C 的 `enum { STBVOX_GEOM_empty, ... }`。
 ///
-/// v0.1 范围：支持 solid/transp/slab/slope/crossed_pair/force/knockout；
-/// `as_wall` 变体（C 中也未实现）与 vheight（12..15）保留编号但不支持。
+/// 支持 solid/transp/slope/crossed_pair/force/knockout；Slab 已删除
+/// （编号 4/5 保留占位，输入按 Empty 处理）；`as_wall` 变体（C 中也未实现）
+/// 与 vheight（12..15）保留编号但不支持。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[repr(u8)]
 pub enum Geom {
@@ -18,10 +19,7 @@ pub enum Geom {
     Solid = 2,
     /// 实心几何但内容透明；同 blocktype 的邻居正常剔除，不同类型不剔除
     Transp = 3,
-    /// 上半台阶
-    SlabUpper = 4,
-    /// 下半台阶
-    SlabLower = 5,
+    // 4, 5 = SlabUpper/SlabLower：已删除，输入按 Empty 处理
     /// 地板斜坡（北侧为高边）
     FloorSlopeNorthIsTop = 6,
     /// 天花板斜坡（北侧为低边）

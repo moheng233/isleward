@@ -50,7 +50,6 @@ struct LightSourceUniforms {
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<uniform> ambient: AmbientUniforms;
 @group(0) @binding(2) var<storage, read> normal_table: array<vec4f, 32>;
-// merged_table：三表合并为单 storage（[0..64]=texgen、[64..128]=color_table、[128..256]=texscale）
 @group(0) @binding(3) var<storage, read> table: array<vec4f, 256>;
 @group(0) @binding(6) var tex_array1: texture_2d_array<f32>;
 @group(0) @binding(7) var tex_array2: texture_2d_array<f32>;

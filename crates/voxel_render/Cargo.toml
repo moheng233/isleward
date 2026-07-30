@@ -13,3 +13,5 @@ naga = { version = "30", features = ["wgsl-in"] }
 ggez = { version = "0.10", default-features = false }
 wgpu = "29"
 bytemuck = { version = "1", features = ["derive"] }
+# ggez_demo 从 PNG 加载 Minecraft 方块纹理（仅需 png 解码）
+image = { version = "0.25", default-features = false, features = ["png"] }

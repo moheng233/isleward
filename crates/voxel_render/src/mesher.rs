@@ -312,19 +312,25 @@ impl<'a, C: InputConfig> MeshMaker<'a, C> {
             let geo_arr = self.input.geo_voxel().unwrap();
             let gcol = &geo_arr[idx(self.z0 - 1)..idx(self.z1 + 1)];
             let mut gz = gcol.windows(3).skip(skip).zip(neigh.clone());
+            // 快筛修正（对 C v0.89 已知缺陷的修复，C 注释自承 TODO check up and down）：
+            // C 原版判据是「邻居 bt==0 || geo==0 才生面」，会把"邻居是 CrossedPair/
+            // Transp/Slab 等非实心非空几何"误判为被包围而跳过，导致下方实心块的顶面
+            // 被植物、玻璃等穿透型邻居错误剔除。这里与 block_palette 路径对齐：
+            // 邻居几何不是实心（Solid）即视为可穿透，当前块需进面生成。
+            let solid = Geom::Solid as u8;
             for ((z, c), (gw, nw)) in (z0..self.z1).zip(center).zip(&mut gz) {
                 if *c != 0
                     && (nw[0] == 0
-                        || gw[0] & 15 == 0
+                        || gw[0] & 15 != solid
                         || bt[idx(z - ns_off)] == 0
-                        || geo_arr[idx(z - ns_off)] & 15 == 0
+                        || geo_arr[idx(z - ns_off)] & 15 != solid
                         || bt[idx(z + ew_off)] == 0
-                        || geo_arr[idx(z + ew_off)] & 15 == 0
+                        || geo_arr[idx(z + ew_off)] & 15 != solid
                         || bt[idx(z - ew_off)] == 0
-                        || geo_arr[idx(z - ew_off)] & 15 == 0
+                        || geo_arr[idx(z - ew_off)] & 15 != solid
                         || nw[1] == 0
                         || nw[2] == 0
-                        || gw[2] & 15 == 0)
+                        || gw[2] & 15 != solid)
                 {
                     self.make_mesh_for_block_with_geo(x, y, z, v_off + z);
                     // 逐块产出：该块若有面（pending 非空）即停，游标指向块后

@@ -393,6 +393,270 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // 9c. CrossedPair 不遮挡下方实心块的 Up 面（per-voxel geo 路径，复现 demo 口径）
+    //     对应 ggez_demo 树苗脚下顶面被剔的报告：按 stb 口径 CrossedPair 的 Down 面
+    //     是 None，不该遮挡下方 Solid 块的 Up 面。
+    // -----------------------------------------------------------------------
+    #[test]
+    fn crossed_pair_does_not_cull_block_below() {
+        // 1×1×2：z=0 实心块（geo=Solid），z=1 放 CrossedPair 植物。
+        let mut w = World::new(1, 1, 2);
+        w.set(0, 0, 0, 1); // 实心块
+        w.set(0, 0, 1, 2); // 植物（blocktype 2）
+        // per-voxel geo：z=0 格 = Solid(2)，z=1 格 = CrossedPair(10)，其余 0。
+        let mut geo = vec![0u8; w.bt.len()];
+        let idx = |x: i32, y: i32, z: i32| ((x + 1) * w.xs + (y + 1) * w.ys + (z + 1)) as usize;
+        geo[idx(0, 0, 0)] = Geom::Solid as u8;
+        geo[idx(0, 0, 1)] = Geom::CrossedPair as u8;
+        let mut input = Input::new(&w.bt);
+        input.geo = GeoSource::Voxel(&geo);
+
+        let mut mm = MeshMaker::new(input, (1, 1, 1, 2, 2, 3), w.xs, w.ys).unwrap();
+        let mut buf = Vec::new();
+        mm.for_each_quad(|q| buf.extend_from_slice(&q.words));
+        let n = buf.len() / WORDS_PER_QUAD;
+        // 实心块应生成全部 6 面（含朝上的 Up 面），植物另算；至少要有 6 个 solid quad。
+        assert!(n >= 6, "实心块至少应有 6 面，实际总 quad = {n}");
+        // 必须存在一个法线为 U(4) 的 quad（即下方实心块的 Up 面未被剔除）。
+        let has_up = (0..n).any(|q| face_at(&buf, q).normal() == tables::FaceNormal::U as u32);
+        assert!(has_up, "CrossedPair 不应剔除下方实心块的 Up 面");
+    }
+
+    // -----------------------------------------------------------------------
+    // 9d. 与 demo 完全一致的输入组合：GeoSource::Voxel + Tex1Source::BlockFace，
+    //     CrossedPair 在上。隔离 BlockFace 是否影响面生成（ggez_demo 黑面排查）。
+    // -----------------------------------------------------------------------
+    #[test]
+    fn crossed_pair_blockface_combo_keeps_up_face() {
+        let mut w = World::new(1, 1, 2);
+        w.set(0, 0, 0, 1); // 实心块（blocktype 1）
+        w.set(0, 0, 1, 2); // 植物（blocktype 2）
+        let mut geo = vec![0u8; w.bt.len()];
+        let idx = |x: i32, y: i32, z: i32| ((x + 1) * w.xs + (y + 1) * w.ys + (z + 1)) as usize;
+        geo[idx(0, 0, 0)] = Geom::Solid as u8;
+        geo[idx(0, 0, 1)] = Geom::CrossedPair as u8;
+        // BlockFace 分面表：与 demo 同型（每 blocktype 6 面）。
+        const TEX1_FACE: &[[u8; 6]] = &[
+            [0, 0, 0, 0, 0, 0],
+            [1, 1, 1, 1, 1, 1], // bt1：全面同层
+            [4, 4, 4, 4, 4, 4], // bt2 植物
+        ];
+        let mut input = Input::new(&w.bt);
+        input.geo = GeoSource::Voxel(&geo);
+        input.tex1 = Tex1Source::BlockFace(TEX1_FACE);
+
+        let mut mm = MeshMaker::new(input, (1, 1, 1, 2, 2, 3), w.xs, w.ys).unwrap();
+        let mut buf = Vec::new();
+        mm.for_each_quad(|q| buf.extend_from_slice(&q.words));
+        let n = buf.len() / WORDS_PER_QUAD;
+        let has_up = (0..n).any(|q| face_at(&buf, q).normal() == tables::FaceNormal::U as u32);
+        assert!(
+            has_up,
+            "BlockFace 组合下 CrossedPair 仍不应剔除下方 Up 面（总 quad={n}）"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 9e. 回归锁定：stb per-voxel geo 列快筛缺陷修复。
+    //     C 原版 v0.89 的 per-voxel 快筛用「邻居 bt==0 || geo==0 才生面」，会把
+    //     CrossedPair/Transp/Slab 等非实心非空邻居误判为被包围而跳过整块，导致
+    //     下方实心块顶面被植物/玻璃错误剔除（C 注释自承 TODO check up and down）。
+    //     修复后与 block_palette 路径对齐：邻居几何非实心即视为可穿透。
+    //     用 demo 的 idx 公式、GeoSource::Voxel + BlockFace + 相同 range/stride 复刻
+    //     真实大地形，锁定"树苗正下方泥土块顶面（Up）必须产出"。
+    // -----------------------------------------------------------------------
+    #[test]
+    fn solid_block_under_crossed_pair_keeps_up_face() {
+        const WORLD_X: i32 = 126;
+        const WORLD_Y: i32 = 126;
+        const WORLD_Z: i32 = 16;
+        const BT_DIRT: u8 = 1;
+        const BT_STONE: u8 = 2;
+        const BT_GLASS: u8 = 3;
+        const BT_PLANT: u8 = 4;
+        const BT_LOG: u8 = 5;
+        const BT_LEAVES: u8 = 7;
+        const SOLID: u8 = 2;
+        const TRANSP: u8 = 3;
+        const FORCE: u8 = 11;
+
+        struct DemoWorld {
+            bt: Vec<u8>,
+            geo: Vec<u8>,
+            x_stride: i32,
+            y_stride: i32,
+        }
+        impl DemoWorld {
+            fn idx(&self, x: i32, y: i32, z: i32) -> usize {
+                (x * self.x_stride + y * self.y_stride + z) as usize
+            }
+            fn set(&mut self, x: i32, y: i32, z: i32, bt: u8, geo: u8) {
+                let i = self.idx(x, y, z);
+                self.bt[i] = bt;
+                self.geo[i] = geo;
+            }
+            fn surface_height(&self, x: i32, y: i32) -> i32 {
+                for z in (1..=WORLD_Z).rev() {
+                    if self.bt[self.idx(x, y, z)] != 0 {
+                        return z;
+                    }
+                }
+                0
+            }
+            fn hill_height(x: i32, y: i32) -> i32 {
+                let fx = x as f32;
+                let fy = y as f32;
+                let h = (fx * 0.11).sin() * (fy * 0.13).cos() * 3.0
+                    + (fx * 0.05 + 1.7).sin() * (fy * 0.06 + 0.4).sin() * 4.0
+                    + (fx * 0.23 + fy * 0.19).sin() * 1.5;
+                (6.0 + h).round().clamp(2.0, 12.0) as i32
+            }
+            fn add_tree(&mut self, x: i32, y: i32) {
+                let base = self.surface_height(x, y);
+                if base == 0 || base + 6 > WORLD_Z {
+                    return;
+                }
+                let trunk_h = 4;
+                for z in (base + 1)..=(base + trunk_h) {
+                    self.set(x, y, z, BT_LOG, SOLID);
+                }
+                let top = base + trunk_h;
+                for dz in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        for dy in -2i32..=2 {
+                            let corner = dx.abs() == 2 && dy.abs() == 2 && dz.abs() == 2;
+                            let is_trunk = dx == 0 && dy == 0 && dz <= 0;
+                            if corner || is_trunk {
+                                continue;
+                            }
+                            let (lx, ly, lz) = (x + dx, y + dy, top + dz);
+                            if (1..=WORLD_X).contains(&lx)
+                                && (1..=WORLD_Y).contains(&ly)
+                                && (1..=WORLD_Z).contains(&lz)
+                                && self.bt[self.idx(lx, ly, lz)] == 0
+                            {
+                                self.set(lx, ly, lz, BT_LEAVES, FORCE);
+                            }
+                        }
+                    }
+                }
+            }
+            fn demo() -> DemoWorld {
+                let xs = WORLD_Z + 2;
+                let ys = (WORLD_Z + 2) * (WORLD_X + 2);
+                let len = (xs * ys * (WORLD_Y + 2)) as usize;
+                let mut w = DemoWorld {
+                    bt: vec![0u8; len],
+                    geo: vec![0u8; len],
+                    x_stride: xs,
+                    y_stride: ys,
+                };
+                for x in 1..=WORLD_X {
+                    for y in 1..=WORLD_Y {
+                        let h = Self::hill_height(x, y);
+                        for z in 1..=h {
+                            let bt = if z == h && (x + y) % 5 == 0 {
+                                BT_STONE
+                            } else {
+                                BT_DIRT
+                            };
+                            w.set(x, y, z, bt, SOLID);
+                        }
+                    }
+                }
+                let gh = w.surface_height(5, 5);
+                w.set(5, 5, gh + 1, BT_GLASS, TRANSP);
+                w.set(6, 5, gh + 1, BT_STONE, SOLID);
+                let ph = w.surface_height(10, 10);
+                w.set(10, 10, ph + 1, BT_PLANT, 10);
+                let sh = w.surface_height(12, 3);
+                w.set(12, 3, sh + 1, BT_STONE, 4);
+                w.set(13, 3, sh + 1, BT_STONE, 6);
+                let mut rng = Rng(0x5EED);
+                for _ in 0..10 {
+                    let tx = 3 + (rng.next() % (WORLD_X as u32 - 6)) as i32;
+                    let ty = 3 + (rng.next() % (WORLD_Y as u32 - 6)) as i32;
+                    w.add_tree(tx, ty);
+                }
+                w
+            }
+        }
+        struct Rng(u32);
+        impl Rng {
+            fn next(&mut self) -> u32 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                self.0 = x;
+                x
+            }
+        }
+
+        let w = DemoWorld::demo();
+        let ph = w.surface_height(10, 10);
+
+        const TEX1_FACE: &[[u8; 6]] = &[
+            [0, 0, 0, 0, 0, 0],
+            [1, 1, 1, 1, 1, 1],
+            [2, 2, 2, 2, 2, 2],
+            [3, 3, 3, 3, 3, 3],
+            [4, 4, 4, 4, 4, 4],
+            [5, 5, 5, 5, 6, 6],
+            [0, 0, 0, 0, 0, 0],
+            [7, 7, 7, 7, 7, 7],
+        ];
+        let input = Input {
+            blocktype: &w.bt,
+            geo: GeoSource::Voxel(&w.geo),
+            tex1: Tex1Source::BlockFace(TEX1_FACE),
+            ..Input::new(&w.bt)
+        };
+        let range = (1, 1, 1, WORLD_X + 1, WORLD_Y + 1, WORLD_Z + 1);
+        let mut mm = MeshMaker::new(input, range, w.x_stride, w.y_stride).unwrap();
+
+        let mut buf: Vec<u32> = Vec::new();
+        mm.for_each_quad(|q| buf.extend_from_slice(&q.words));
+        let n = buf.len() / WORDS_PER_QUAD;
+
+        // 树苗正下方泥土 (10,10,ph-1) 的 Up 面：树苗在 ph，脚下泥土在 ph-1，
+        // 其顶面（Up）位于顶点 z 半格 = ph*2（体素 ph-1 的顶 = 第 ph 格底）。
+        let target_z = (ph * 2) as u32;
+        let mut found_up = false;
+        for q in 0..n {
+            let f = crate::encode::FaceWord(buf[q * WORDS_PER_QUAD + 7]);
+            if f.normal() != crate::tables::FaceNormal::U as u32 {
+                continue;
+            }
+            let mut xs = [0u32; 4];
+            let mut ys = [0u32; 4];
+            let mut zs = [0u32; 4];
+            for v in 0..4 {
+                let vw = crate::encode::VertexWord(buf[q * WORDS_PER_QUAD + v * 2]);
+                xs[v] = vw.x();
+                ys[v] = vw.y();
+                zs[v] = vw.z();
+            }
+            let covers = xs.iter().all(|&x| x == 10 || x == 11)
+                && ys.iter().all(|&y| y == 10 || y == 11)
+                && zs.iter().all(|&z| z == target_z)
+                && xs.contains(&10)
+                && xs.contains(&11)
+                && ys.contains(&10)
+                && ys.contains(&11);
+            if covers {
+                found_up = true;
+                break;
+            }
+        }
+        assert!(
+            found_up,
+            "树苗正下方泥土方块 (10,10,{}) 的 Up 面应产出",
+            ph - 1
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // 10. quad_index_buffer 已在 encode 模块内测；此处测 WGSL 合法性
     // -----------------------------------------------------------------------
     #[test]
@@ -408,9 +672,19 @@ mod tests {
             .unwrap_or_else(|e| panic!("WGSL 验证失败: {e:?}"));
 
         // 三入口共存于同一模块
-        let entries: Vec<_> = module.entry_points.iter().map(|ep| ep.name.as_str()).collect();
-        assert!(entries.contains(&shader::VS_ENTRY), "缺顶点入口: {entries:?}");
-        assert!(entries.contains(&shader::FS_ENTRY), "缺 textured 片元入口: {entries:?}");
+        let entries: Vec<_> = module
+            .entry_points
+            .iter()
+            .map(|ep| ep.name.as_str())
+            .collect();
+        assert!(
+            entries.contains(&shader::VS_ENTRY),
+            "缺顶点入口: {entries:?}"
+        );
+        assert!(
+            entries.contains(&shader::FS_ENTRY),
+            "缺 textured 片元入口: {entries:?}"
+        );
         assert!(
             entries.contains(&shader::FS_ALPHA_ONLY_ENTRY),
             "缺 alpha-only 片元入口: {entries:?}"
@@ -507,11 +781,7 @@ mod tests {
         MeshMaker::new(input, (1, 1, 1, 3, 2, 2), w.xs, w.ys)
             .unwrap()
             .for_each_quad(|q| buf.extend_from_slice(&q.words));
-        assert_eq!(
-            buf.len() / WORDS_PER_QUAD,
-            10,
-            "同类型 transp 应剔除共享面"
-        );
+        assert_eq!(buf.len() / WORDS_PER_QUAD, 10, "同类型 transp 应剔除共享面");
 
         let mut rinput = Input::new(&w.bt);
         rinput.geo = GeoSource::BlockPalette(&geo);

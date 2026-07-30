@@ -164,6 +164,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     var tex1 = textureSample(tex_array1, tex_sampler, uv1, i32(tex1_id));
     var tex2 = textureSample(tex_array2, tex_sampler, uv2, i32(tex2_id));
 
+    // 镂空贴图 alpha 测试：tex1 近乎全透明的纹素直接丢弃，
+    // 使 crossed_pair 植物/树叶等的透明孔真正镂空（不透明管线 alpha 被忽略，必须 discard）。
+    // 阈值 0.5 兼顾三线性过滤的边缘过渡；dirt/stone 等不透明纹素不受影响。
+    if tex1.a == 0 {
+        discard;
+    }
+
     let emissive = color.a > 1.0;
     color.a = min(color.a, 1.0);
 

@@ -2350,6 +2350,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "ggez",
+ "image",
  "naga 30.0.0",
  "thiserror 2.0.19",
  "wgpu",

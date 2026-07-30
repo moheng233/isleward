@@ -23,7 +23,7 @@ use ggez::input::mouse::{self, MouseButton};
 use ggez::{Context, GameResult};
 use std::sync::Arc;
 use voxel_render::encode::{WORDS_PER_QUAD, quad_index_buffer};
-use voxel_render::input::{GeoSource, Input};
+use voxel_render::input::{GeoSource, Input, Tex1Source};
 use voxel_render::mesher::{Aabb, MeshMaker};
 use voxel_render::shader;
 use voxel_render::uniforms;
@@ -31,7 +31,11 @@ use wgpu::util::DeviceExt;
 
 fn main() -> GameResult {
     let cb = ggez::ContextBuilder::new("voxel_render_demo", "isleward")
-        .window_setup(ggez::conf::WindowSetup::default().title("voxel_render demo").vsync(true))
+        .window_setup(
+            ggez::conf::WindowSetup::default()
+                .title("voxel_render demo")
+                .vsync(true),
+        )
         .window_mode(ggez::conf::WindowMode::default().dimensions(1024.0, 768.0))
         .backend(ggez::conf::Backend::Dx12);
     let (mut ctx, event_loop) = cb.build()?;
@@ -54,6 +58,18 @@ const BT_STONE: u8 = 2;
 const BT_GLASS: u8 = 3;
 /// 植物（CrossedPair X 形交叉片，tex1 = 4 超出纹理层数，见 tex1 来源说明）。
 const BT_PLANT: u8 = 4;
+/// 原木（实心立方体；tex1 分面：侧面 = 5 树皮 / 顶底 = 6 年轮，见 TEX1_FACE）。
+const BT_LOG: u8 = 5;
+/// 树叶（Transp 几何：镂空贴图进透明桶 alpha 混合；tex1 = 7）。
+/// 用 Transp 而非 solid+discard：solid 时 mip 下采样会把镂空孔平均放大、远处掏空树冠。
+const BT_LEAVES: u8 = 7;
+
+/// Geom 枚举值（stb 口径，geo 字节低 4 位）：实心 / 半透明 / 强制生面 / 交叉片。
+const SOLID: u8 = 2;
+const TRANSP: u8 = 3;
+const FORCE: u8 = 11;
+#[allow(dead_code)]
+const CROSSED_PAIR: u8 = 10;
 
 // ---------------------------------------------------------------------------
 // 体素世界（照搬 lib.rs 测试的 World 约定：含 1 体素 halo，Z 连续存储）
@@ -91,7 +107,65 @@ impl World {
         self.geo[self.idx(x, y, z)]
     }
 
-    /// 构造演示场景：起伏地形 + 玻璃/邻接石 + 植物 + slab/slope。
+    /// 体素列 (x,y) 的表面高度（最高非空 z）；无方块返回 0。供种树定位与相机初始落点。
+    fn surface_height(&self, x: i32, y: i32) -> i32 {
+        for z in (1..=WORLD_Z).rev() {
+            if self.bt[self.idx(x, y, z)] != 0 {
+                return z;
+            }
+        }
+        0
+    }
+
+    /// 平滑山丘高度（2..=12）：三个不同波长的 value 正弦叠加，产生连绵起伏。
+    fn hill_height(x: i32, y: i32) -> i32 {
+        let fx = x as f32;
+        let fy = y as f32;
+        let h = (fx * 0.11).sin() * (fy * 0.13).cos() * 3.0
+            + (fx * 0.05 + 1.7).sin() * (fy * 0.06 + 0.4).sin() * 4.0
+            + (fx * 0.23 + fy * 0.19).sin() * 1.5;
+        (6.0 + h).round().clamp(2.0, 12.0) as i32
+    }
+
+    /// 在 (x,y) 的表面种一棵树：原木树干竖列 + 球形树叶冠。树顶须在 WORLD_Z 内。
+    fn add_tree(&mut self, x: i32, y: i32) {
+        let base = self.surface_height(x, y);
+        if base == 0 || base + 6 > WORLD_Z {
+            return; // 地表太浅或空间不足，跳过
+        }
+        let trunk_h = 4;
+        // 树干：base+1 ..= base+trunk_h。
+        for z in (base + 1)..=(base + trunk_h) {
+            self.set(x, y, z, BT_LOG, SOLID);
+        }
+        // 树冠：以树干顶端为中心的近似球（Chebyshev 距离裁剪成方块团）。
+        let top = base + trunk_h;
+        for dz in -2i32..=2 {
+            for dx in -2i32..=2 {
+                for dy in -2i32..=2 {
+                    // 去掉最外 8 个角，呈圆润球状；树干中心位置不覆盖（保留原木）。
+                    let corner = dx.abs() == 2 && dy.abs() == 2 && dz.abs() == 2;
+                    let is_trunk = dx == 0 && dy == 0 && dz <= 0;
+                    if corner || is_trunk {
+                        continue;
+                    }
+                    let (lx, ly, lz) = (x + dx, y + dy, top + dz);
+                    if (1..=WORLD_X).contains(&lx)
+                        && (1..=WORLD_Y).contains(&ly)
+                        && (1..=WORLD_Z).contains(&lz)
+                        && self.bt[self.idx(lx, ly, lz)] == 0
+                    {
+                        // 树叶用 Geom::Force（fancy leaves）：内外都生面，
+                        // 透过镂空纹理看进树冠仍有面接住视线，不会空心。
+                        // 若用 Transp：同类型互遮只剩外壳，透过镂空看进内部会成片镂空。
+                        self.set(lx, ly, lz, BT_LEAVES, FORCE);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 构造演示场景：连绵山丘地形 + 玻璃/邻接石 + 植物 + slab/slope + 若干棵树。
     fn demo() -> World {
         let xs = WORLD_Z + 2;
         let ys = (WORLD_Z + 2) * (WORLD_X + 2);
@@ -103,12 +177,10 @@ impl World {
             y_stride: ys,
         };
 
-        // 起伏地形：高度 2..=4，z=1..=h 填满泥土，表层点缀石头。
-        // 实心几何显式写 Geom::Solid(2)。
-        const SOLID: u8 = 2;
+        // 连绵山丘：z=1..=h 填满泥土，表层点缀石头。实心几何显式写 Geom::Solid(2)。
         for x in 1..=WORLD_X {
             for y in 1..=WORLD_Y {
-                let h = 2 + ((x * 7 + y * 13) % 3);
+                let h = Self::hill_height(x, y);
                 for z in 1..=h {
                     let bt = if z == h && (x + y) % 5 == 0 {
                         BT_STONE
@@ -120,26 +192,51 @@ impl World {
             }
         }
 
-        // 玻璃块（Transp，几何字节 = Geom::Transp(3)）+ 邻接石头：
-        // 验证"与 solid 邻接的面不剔除、同类型互遮剔除"。
-        w.set(5, 5, 5, BT_GLASS, 3);
-        w.set(6, 5, 5, BT_STONE, SOLID);
+        // 玻璃块（Transp 几何）+ 邻接石头：
+        // 验证"与 solid 邻接的面不剔除、同类型互遮剔除"。放在对应柱的表面。
+        let gh = w.surface_height(5, 5);
+        w.set(5, 5, gh + 1, BT_GLASS, TRANSP);
+        w.set(6, 5, gh + 1, BT_STONE, SOLID);
 
-        // 植物（Geom::CrossedPair(10)）立在山顶。
-        w.set(10, 10, 4, BT_PLANT, 10);
+        // 植物（Geom::CrossedPair(10)）立在一处地表。
+        let ph = w.surface_height(10, 10);
+        w.set(10, 10, ph + 1, BT_PLANT, 10);
 
         // slab 与斜坡：Geom::SlabUpper(4) / Geom::FloorSlopeNorthIsTop(6)。
-        w.set(12, 3, 5, BT_STONE, 4);
-        w.set(13, 3, 5, BT_STONE, 6);
+        let sh = w.surface_height(12, 3);
+        w.set(12, 3, sh + 1, BT_STONE, 4);
+        w.set(13, 3, sh + 1, BT_STONE, 6);
+
+        // 随机几棵树（确定性 xorshift，免 rand 依赖）。
+        let mut rng = Rng(0x5EED);
+        for _ in 0..10 {
+            let tx = 3 + (rng.next() % (WORLD_X as u32 - 6)) as i32;
+            let ty = 3 + (rng.next() % (WORLD_Y as u32 - 6)) as i32;
+            w.add_tree(tx, ty);
+        }
 
         w
     }
 
     /// 网格化，按"Transp 体素的面"分桶。返回 (不透明 quad 字, 透明 quad 字, 场景 AABB)。
     fn mesh(&self) -> (Vec<u32>, Vec<u32>, Aabb) {
+        // tex1 分面表：[方块类型][面]，面顺序 E/N/W/S/Up/Down。
+        // 原木(BT_LOG)：4 个侧面用树皮层(5)，顶/底面用年轮层(6)；其余方块全面同层。
+        // DefaultConfig 的 Tex1 粒度即 per-blocktype×6面（F），直接喂 BlockFace。
+        const TEX1_FACE: &[[u8; 6]] = &[
+            [0, 0, 0, 0, 0, 0], // 0 empty（不渲染）
+            [1, 1, 1, 1, 1, 1], // 1 泥土
+            [2, 2, 2, 2, 2, 2], // 2 石头
+            [3, 3, 3, 3, 3, 3], // 3 玻璃
+            [4, 4, 4, 4, 4, 4], // 4 植物
+            [5, 5, 5, 5, 6, 6], // 5 原木：E/N/W/S=树皮(5)，Up/Down=年轮(6)
+            [0, 0, 0, 0, 0, 0], // 6 占位（未用）
+            [7, 7, 7, 7, 7, 7], // 7 树叶
+        ];
         let input = Input {
             blocktype: &self.bt,
             geo: GeoSource::Voxel(&self.geo),
+            tex1: Tex1Source::BlockFace(TEX1_FACE),
             ..Input::new(&self.bt)
         };
         let range = (1, 1, 1, WORLD_X + 1, WORLD_Y + 1, WORLD_Z + 1);
@@ -148,13 +245,22 @@ impl World {
 
         let mut opaque: Vec<u32> = Vec::new();
         let mut transp: Vec<u32> = Vec::new();
+        // 诊断：统计各法线方向的 quad 数，定位是否有朝向的面系统性缺失。
+        let mut normal_hist = [0usize; 32];
         mm.for_each_quad(|q| {
+            let n = voxel_render::encode::FaceWord(q.words[7]).normal() as usize;
+            normal_hist[n] += 1;
             if self.quad_is_transp(&q) {
                 transp.extend_from_slice(&q.words);
             } else {
                 opaque.extend_from_slice(&q.words);
             }
         });
+        // FaceNormal: E=0,N=1,W=2,S=3,U=4,D=5（其余为斜坡/交叉法线）
+        let names = ["E", "N", "W", "S", "U", "D"];
+        for (i, name) in names.iter().enumerate() {
+            eprintln!("  法线 {name}({i}): {} quads", normal_hist[i]);
+        }
 
         let bounds = mm.bounds().expect("demo scene is not empty");
         (opaque, transp, bounds)
@@ -188,10 +294,13 @@ impl World {
             _ => (0, 0, 1),  // Down → 体素在上
         };
         let (x, y, z) = (cx + dx, cy + dy, cz + dz);
-        (1..=WORLD_X).contains(&x)
-            && (1..=WORLD_Y).contains(&y)
-            && (1..=WORLD_Z).contains(&z)
-            && self.geo_at(x, y, z) == 3
+        if !((1..=WORLD_X).contains(&x) && (1..=WORLD_Y).contains(&y) && (1..=WORLD_Z).contains(&z))
+        {
+            return false;
+        }
+        // 玻璃(Transp)与树叶(Force)都进透明桶：alpha 混合渲染镂空。
+        let g = self.geo_at(x, y, z);
+        g == TRANSP || g == FORCE
     }
 }
 
@@ -201,12 +310,15 @@ impl World {
 
 /// 纹理层边长（纹素）。
 const TEX_SIZE: u32 = 16;
-/// tex_array1 层数：0 占位 / 1 泥土 / 2 石头 / 3 玻璃 / 4 植物。
-const TEX1_LAYERS: u32 = 5;
+/// tex_array1 层数：0 占位 / 1 泥土 / 2 石头 / 3 玻璃 / 4 植物 / 5 树皮 / 6 年轮 / 7 树叶。
+const TEX1_LAYERS: u32 = 8;
 /// tex_array2 层数：0 必须全透明（alpha 合成 `mix(tex1, tex2, tex2.a)` 的缺省行为）。
 const TEX2_LAYERS: u32 = 1;
 
-/// 确定性伪随机（xorshift32），避免引入 rand 依赖。
+/// Minecraft 方块纹理所在目录（真实 MC 资源包，16×16 PNG）。
+const TEXTURE_DIR: &str = r"D:\textures\block";
+
+/// 确定性伪随机（xorshift32），用于随机种树，避免引入 rand 依赖。
 struct Rng(u32);
 
 impl Rng {
@@ -220,55 +332,135 @@ impl Rng {
     }
 }
 
-/// 生成一层 16×16 RGBA 像素。`base` 为基础色，`noise` 为亮度抖动幅度，
-/// `alpha_fn` 决定每纹素 alpha（植物层用它抠出透明孔）。
-fn make_layer(base: [u8; 3], noise: u8, seed: u32, alpha_fn: impl Fn(u32, u32) -> u8) -> Vec<u8> {
-    let mut rng = Rng(seed | 1);
-    let mut px = Vec::with_capacity((TEX_SIZE * TEX_SIZE * 4) as usize);
-    for y in 0..TEX_SIZE {
-        for x in 0..TEX_SIZE {
-            let jitter = (rng.next() % (u32::from(noise) * 2 + 1)) as i32 - i32::from(noise);
-            for c in base {
-                px.push(c.saturating_add(jitter as u8));
+/// 加载一张 16×16 PNG 为 RGBA8 层数据。缺失文件回退为 `fallback` 纯色。
+/// 非 16×16 或非 RGBA 的 PNG 经 `to_rgba8` + 最近邻重采样统一到 16×16。
+fn load_layer(name: &str, fallback: [u8; 3]) -> Vec<u8> {
+    let path = format!(r"{TEXTURE_DIR}\{name}.png");
+    let n = (TEX_SIZE * TEX_SIZE) as usize;
+    match image::open(&path) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            if rgba.width() == TEX_SIZE && rgba.height() == TEX_SIZE {
+                rgba.into_raw()
+            } else {
+                // 尺寸不符：重采样到 16×16（MC 资源包理论全 16×16，此处兜底）。
+                let resized = image::imageops::resize(
+                    &rgba,
+                    TEX_SIZE,
+                    TEX_SIZE,
+                    image::imageops::FilterType::Nearest,
+                );
+                resized.into_raw()
             }
-            px.push(alpha_fn(x, y));
         }
+        Err(e) => {
+            eprintln!("纹理加载失败 {path}: {e}，回退纯色 {fallback:?}");
+            let mut px = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                px.extend_from_slice(&[fallback[0], fallback[1], fallback[2], 255]);
+            }
+            px
+        }
+    }
+}
+
+/// 玻璃层：MC `glass.png` 几乎全透明仅边框可见。整面统一为半透明玻璃：
+/// 镂空孔填淡蓝色，不透明边框保留纹理；alpha 统一 160（明显高于透明、
+/// 又保留玻璃通透感），避免 alpha 过低导致整块近乎隐形。
+fn load_glass_layer() -> Vec<u8> {
+    let mut px = load_layer("glass", [170, 220, 235]);
+    for p in px.as_chunks_mut::<4>().0 {
+        if p[3] < 16 {
+            // 透明孔 → 淡蓝色（保留玻璃底色）。
+            p[0] = 170;
+            p[1] = 220;
+            p[2] = 235;
+        }
+        // 整面统一半透明。
+        p[3] = 160;
     }
     px
 }
 
-/// 植物纹理：绿色竖条 + 顶部叶冠图案，背景全透明（CrossedPair 镂空）。
-fn plant_alpha(x: u32, y: u32) -> u8 {
-    let stem = (6..=9).contains(&x) && y >= 4;
-    let crown = (3..=12).contains(&x) && (1..=5).contains(&y);
-    if stem || crown { 255 } else { 0 }
+/// 颜色渗色：透明孔（alpha<16）取其 4 邻域任一不透明像素的 RGB，避免
+/// 双线性/三线性过滤把透明孔的黑色 RGB 渗进实体边缘（“边缘脏”）。迭代两遍传播到靠内透明区。
+fn bleed_transparent_rgb(px: &mut [u8]) {
+    let n = TEX_SIZE as usize;
+    let idx = |x: usize, y: usize| (y * n + x) * 4;
+    for _ in 0..2 {
+        let src = px.to_vec();
+        for y in 0..n {
+            for x in 0..n {
+                let i = idx(x, y);
+                if src[i + 3] < 16 {
+                    // 找一个不透明邻居的颜色。
+                    let neighbors = [
+                        (x.wrapping_sub(1), y),
+                        (x + 1, y),
+                        (x, y.wrapping_sub(1)),
+                        (x, y + 1),
+                    ];
+                    for (nx, ny) in neighbors {
+                        if nx < n && ny < n {
+                            let j = idx(nx, ny);
+                            if src[j + 3] >= 16 {
+                                px[i] = src[j];
+                                px[i + 1] = src[j + 1];
+                                px[i + 2] = src[j + 2];
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 植物层（CrossedPair 镂空 + alpha 测试）。两个修复：
+/// 1. fern.png 是灰度贴图（原版靠 colormap 染色），逐像素乘以绿色染绿；
+/// 2. 透明孔黑 RGB 颜色渗色，消除过滤黑晕。
+fn load_plant_layer() -> Vec<u8> {
+    let mut px = load_layer("fern", [58, 148, 52]);
+
+    // 1) 染色：灰度叶片 × 绿色。
+    const TINT: [u8; 3] = [96, 168, 64];
+    for p in px.as_chunks_mut::<4>().0 {
+        p[0] = ((u16::from(p[0]) * u16::from(TINT[0])) / 255) as u8;
+        p[1] = ((u16::from(p[1]) * u16::from(TINT[1])) / 255) as u8;
+        p[2] = ((u16::from(p[2]) * u16::from(TINT[2])) / 255) as u8;
+    }
+
+    // 2) 颜色渗色。
+    bleed_transparent_rgb(&mut px);
+    px
+}
+
+/// 树叶层：oak_leaves.png 本身绿色带镂空孔（84 全透明 + 172 不透明），
+/// solid 方块靠 fs_main alpha 测试镂空。只需颜色渗色防黑边，无需染色。
+fn load_leaves_layer() -> Vec<u8> {
+    let mut px = load_layer("oak_leaves", [58, 148, 52]);
+    bleed_transparent_rgb(&mut px);
+    px
 }
 
 /// 组装两张纹理数组的像素数据（层顺序连续拼接）。
 fn texture_bytes() -> (Vec<u8>, Vec<u8>) {
-    let opaque = |x: u32, y: u32| {
-        let _ = (x, y);
-        255u8
-    };
+    let n = (TEX_SIZE * TEX_SIZE * 4) as usize;
+    let placeholder = vec![0u8; n]; // 层 0：占位（不会被采样）
     let tex1 = [
-        make_layer([0, 0, 0], 0, 1, opaque), // 层 0：占位（不会被采样）
-        make_layer([122, 85, 52], 24, 2, opaque), // 层 1：泥土（棕底噪点）
-        make_layer([128, 128, 132], 20, 3, opaque), // 层 2：石头（灰底噪点）
-        make_layer([170, 220, 235], 6, 4, |x, y| {
-            // 层 3：玻璃（淡蓝半透明，边缘略亮模拟边框）
-            if x == 0 || y == 0 || x == TEX_SIZE - 1 || y == TEX_SIZE - 1 {
-                200
-            } else {
-                90
-            }
-        }),
-        make_layer([58, 148, 52], 18, 5, plant_alpha), // 层 4：植物（带透明孔）
+        placeholder,                               // 层 0：占位
+        load_layer("dirt", [122, 85, 52]),         // 层 1：泥土
+        load_layer("stone", [128, 128, 132]),      // 层 2：石头
+        load_glass_layer(),                        // 层 3：玻璃（淡蓝半透明 + 镂空边框）
+        load_plant_layer(),                        // 层 4：植物（染绿 + 颜色渗色的蕨）
+        load_layer("oak_log", [106, 84, 50]),      // 层 5：树皮（原木侧面）
+        load_layer("oak_log_top", [178, 144, 90]), // 层 6：年轮（原木顶/底面）
+        load_leaves_layer(),                       // 层 7：树叶（镂空 + 颜色渗色）
     ]
     .concat();
-    let tex2 = make_layer([0, 0, 0], 0, 6, |x, y| {
-        let _ = (x, y);
-        0u8 // 层 0 全透明：alpha 合成时 albedo = tex1
-    });
+    // tex_array2 层 0 全透明：alpha 合成 `mix(tex1, tex2, tex2.a)` 时 albedo = tex1。
+    let tex2 = vec![0u8; n];
     (tex1, tex2)
 }
 
@@ -283,11 +475,16 @@ fn quad_wire_index_buffer(quad_count: usize) -> Vec<u32> {
     for q in 0..quad_count as u32 {
         let b = q * 4;
         idx.extend_from_slice(&[
-            b, b + 1, // 边 0-1
-            b + 1, b + 2, // 边 1-2
-            b, b + 2, // 对角 0-2
-            b + 2, b + 3, // 边 2-3
-            b + 3, b, // 边 3-0
+            b,
+            b + 1, // 边 0-1
+            b + 1,
+            b + 2, // 边 1-2
+            b,
+            b + 2, // 对角 0-2
+            b + 2,
+            b + 3, // 边 2-3
+            b + 3,
+            b, // 边 3-0
         ]);
     }
     idx
@@ -465,7 +662,6 @@ struct MainState {
     // CPU 侧统计（HUD 显示）
     opaque_quads: usize,
     transp_quads: usize,
-    bounds: Aabb,
 
     // GPU 资源
     pipeline_opaque: wgpu::RenderPipeline,
@@ -489,22 +685,18 @@ struct MainState {
     ib_transp_wire: Option<wgpu::Buffer>,
     wireframe: bool,
 
-    // 相机（轨道模型：目标点 + 球坐标 yaw/pitch/dist）
+    // 相机（第一人称模型：位置 + yaw/pitch 朝向）
     aspect: f32,
-    /// 观察目标点（中键拖动平移改变）。
-    cam_target: Vec3,
-    /// 相机轨道半径（滚轮缩放，对数步进）。
-    cam_dist: f32,
-    /// 轨道水平角（弧度，左键拖动或自动旋转改变）。
+    /// 相机位置（眼点）。WASD 在水平面移动，Space/Shift 升降。
+    cam_pos: Vec3,
+    /// 水平朝向角（弧度，绕 Z 轴）。鼠标左右移动改变。
     cam_yaw: f32,
-    /// 轨道俯仰角（弧度，左键拖动改变，clamp 防翻转）。
+    /// 俯仰角（弧度，鼠标上下移动改变，clamp 防翻转）。
     cam_pitch: f32,
-    /// 自动旋转开关（空格切换）。
-    auto_rotate: bool,
-    /// 左键拖动旋转中。
-    dragging_rotate: bool,
-    /// 中键拖动平移中。
-    dragging_pan: bool,
+    /// 是否已捕获鼠标（点左键进入第一人称，Esc 释放）。
+    captured: bool,
+    /// 场景中心（new 时由 bounds 算出），用于初始机位与远平面。
+    scene_center: Vec3,
     /// 场景包围球半径（new 时由 bounds 对角线算一次），用于远平面自适应。
     scene_radius: f32,
 }
@@ -570,11 +762,13 @@ impl MainState {
         });
         let ib_transp_wire = if transp_quads > 0 {
             let idx = quad_wire_index_buffer(transp_quads);
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("transp wire indices"),
-                contents: bytemuck::cast_slice(&idx),
-                usage: wgpu::BufferUsages::INDEX,
-            }))
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("transp wire indices"),
+                    contents: bytemuck::cast_slice(&idx),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+            )
         } else {
             None
         };
@@ -637,16 +831,17 @@ impl MainState {
         generate_mipmaps(device, queue, &tex1, TEX1_LAYERS, MIP_LEVELS, "tex1");
         generate_mipmaps(device, queue, &tex2, TEX2_LAYERS, MIP_LEVELS, "tex2");
 
-        // 采样器：edge clamp 依赖 Repeat 寻址（fract 后 wrap 语义），线性过滤。
+        // 采样器：edge clamp 依赖 Repeat 寻址（fract 后 wrap 语义）。
         // 片元用 textureSample 隐式梯度，本管线可安全开启 MSAA（sample_count > 1）。
-        // 三线性过滤（min/mag/mipmap 全 Linear）+ mip 链：远处自动选低级 mip 消 moiré。
+        // mag=Nearest：近景放大走最近邻，保持 Minecraft 像素风清晰（Linear 会糊成一片）。
+        // min/mipmap=Linear + mip 链：远处缩小走三线性，自动选低级 mip 消 moiré。
         // 各向异性不可用：ggez 用 DeviceDescriptor::default() 未请求 ANISOTROPIC_FILTERING。
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("tex sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
@@ -796,72 +991,84 @@ impl MainState {
         // 管线 target 必须对齐实际渲染目标——ggez 的中间帧图（frame_image）。
         // 它由 ScreenImage::new 固定为 Bgra8UnormSrgb，与 surface_format 可能不同。
         let target_format = ctx.gfx.frame().format();
-        let make_pipeline =
-            |label: &str,
-             cull: Option<wgpu::Face>,
-             blend: Option<wgpu::BlendState>,
-             topology: wgpu::PrimitiveTopology| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader_module,
-                        entry_point: Some(shader::VS_ENTRY),
-                        compilation_options: Default::default(),
-                        buffers: &vertex_layouts,
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: cull,
-                        unclipped_depth: false,
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        conservative: false,
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        // ggez 官方 cube.rs 范式：reverse-Z（Clear 0 + Greater）。
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::Greater),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    // 体素 MSAA：渲染到 MSAA_SAMPLES 采样纹理，resolve 到 1 采样 frame。
-                    multisample: wgpu::MultisampleState {
-                        count: MSAA_SAMPLES,
-                        ..Default::default()
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader_module,
-                        entry_point: Some(shader::FS_ENTRY),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: target_format,
-                            blend,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        // 体素 quad 的绕序：透视投影（proj 翻转 Y）+ look_at 之后正面呈顺时针，
-        // 故剔除 Front 才是正确的背面剔除（若改投影/视图需复核绕序方向）。
-        let pipeline_opaque =
-            make_pipeline("opaque", Some(wgpu::Face::Front), None, wgpu::PrimitiveTopology::TriangleList);
-        let pipeline_transp =
-            make_pipeline("transp", None, Some(wgpu::BlendState::ALPHA_BLENDING), wgpu::PrimitiveTopology::TriangleList);
+        let make_pipeline = |label: &str,
+                             cull: Option<wgpu::Face>,
+                             blend: Option<wgpu::BlendState>,
+                             topology: wgpu::PrimitiveTopology| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader_module,
+                    entry_point: Some(shader::VS_ENTRY),
+                    compilation_options: Default::default(),
+                    buffers: &vertex_layouts,
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    strip_index_format: None,
+                    // 体素正面绕序在第一人称投影（proj 翻转 Y + look_at）下呈顺时针，
+                    // 故 front_face=Cw：Cw 三角形=正面保留、Ccw=背面被 cull Back 剔除。
+                    front_face: wgpu::FrontFace::Cw,
+                    cull_mode: cull,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    // ggez 官方 cube.rs 范式：reverse-Z（Clear 0 + Greater）。
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                // 体素 MSAA：渲染到 MSAA_SAMPLES 采样纹理，resolve 到 1 采样 frame。
+                multisample: wgpu::MultisampleState {
+                    count: MSAA_SAMPLES,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader_module,
+                    entry_point: Some(shader::FS_ENTRY),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        // 体素 quad 绕序：第一人称透视（proj 翻转 Y）+ look_at 下正面呈顺时针(Cw)、
+        // 背面逆时针(Ccw)。配合 front_face=Cw，cull Back 剔除逆时针背面（正确背面剔除）。
+        let pipeline_opaque = make_pipeline(
+            "opaque",
+            Some(wgpu::Face::Back),
+            None,
+            wgpu::PrimitiveTopology::TriangleList,
+        );
+        let pipeline_transp = make_pipeline(
+            "transp",
+            None,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            wgpu::PrimitiveTopology::TriangleList,
+        );
         // 线框：LineList 拓扑，不剔除（线段无正反面），透明线段也带混合。
         let pipeline_opaque_wire =
             make_pipeline("opaque wire", None, None, wgpu::PrimitiveTopology::LineList);
-        let pipeline_transp_wire =
-            make_pipeline("transp wire", None, Some(wgpu::BlendState::ALPHA_BLENDING), wgpu::PrimitiveTopology::LineList);
+        let pipeline_transp_wire = make_pipeline(
+            "transp wire",
+            None,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            wgpu::PrimitiveTopology::LineList,
+        );
 
         // MSAA 颜色/深度目标（MSAA_SAMPLES 采样）；颜色格式对齐 frame（Bgra8UnormSrgb）。
         // ggez 的 ScreenImage::new_depth 硬编码 1 采样，不能用于 MSAA，须自建 raw 深度。
-        let msaa_color =
-            graphics::ScreenImage::new(ctx, 1., 1., MSAA_SAMPLES);
+        let msaa_color = graphics::ScreenImage::new(ctx, 1., 1., MSAA_SAMPLES);
         let msaa_depth = graphics::ScreenImage::new_raw(
             ctx,
             graphics::ImageFormat::Depth32Float,
@@ -879,7 +1086,6 @@ impl MainState {
         MainState {
             opaque_quads,
             transp_quads,
-            bounds,
             pipeline_opaque,
             pipeline_transp,
             bind_group0,
@@ -899,14 +1105,12 @@ impl MainState {
             ib_transp_wire,
             wireframe: false,
             aspect: w / h.max(1.0),
-            cam_target: center,
-            cam_dist: 26.0,
-            cam_yaw: 0.0,
-            // 原高度比 d*0.62 → 俯仰角 atan(0.62) ≈ 0.554 rad
-            cam_pitch: 0.62f32.atan(),
-            auto_rotate: true,
-            dragging_rotate: false,
-            dragging_pan: false,
+            // 第一人称初始机位：场景中心上空，朝向 -X，略俯视。
+            cam_pos: center + Vec3::new(0.0, 0.0, 16.0),
+            cam_yaw: std::f32::consts::PI, // 初始朝 -X
+            cam_pitch: -0.35,
+            captured: false,
+            scene_center: center,
             // 场景包围球半径：bounds 对角线的一半。
             scene_radius: {
                 let d = [
@@ -917,6 +1121,13 @@ impl MainState {
                 (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() * 0.5
             },
         }
+    }
+
+    /// 水平朝向单位向量（yaw 绕 Z，Z-up）。
+    fn forward(&self) -> Vec3 {
+        let (sy, cy) = self.cam_yaw.sin_cos();
+        let (sp, cp) = self.cam_pitch.sin_cos();
+        Vec3::new(cy * cp, sy * cp, sp)
     }
 }
 
@@ -987,26 +1198,55 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 
 impl event::EventHandler for MainState {
     fn update(&mut self, ctx: &mut Context) -> GameResult {
-        // 自动旋转：匀速推进轨道水平角（空格可暂停）。
-        if self.auto_rotate {
-            self.cam_yaw += ctx.time.delta().as_secs_f32() * 0.4;
+        // 第一人称 WASD 移动：仅在已捕获鼠标时响应（避免释放后还移动）。
+        if self.captured {
+            use ggez::input::keyboard::KeyCode;
+            use ggez::winit::keyboard::PhysicalKey;
+            let kb = &ctx.keyboard;
+            let pressed = |code: KeyCode| kb.is_physical_key_pressed(&PhysicalKey::Code(code));
+
+            let dt = ctx.time.delta().as_secs_f32();
+            const SPEED: f32 = 12.0; // 方块/秒
+            // 水平面朝向（不含俯仰）：yaw 绕 Z。fwd=(cy,sy,0)，
+            // 右向 = forward × up（Z-up 右手系，与 draw 的 look_at_rh 一致）= (sy,-cy,0)。
+            let (sy, cy) = self.cam_yaw.sin_cos();
+            let fwd = Vec3::new(cy, sy, 0.0);
+            let right = Vec3::new(sy, -cy, 0.0);
+
+            let mut mv = Vec3::ZERO;
+            if pressed(KeyCode::KeyW) {
+                mv += fwd;
+            }
+            if pressed(KeyCode::KeyS) {
+                mv -= fwd;
+            }
+            if pressed(KeyCode::KeyD) {
+                mv += right;
+            }
+            if pressed(KeyCode::KeyA) {
+                mv -= right;
+            }
+            if pressed(KeyCode::Space) {
+                mv += Vec3::Z;
+            }
+            if pressed(KeyCode::ShiftLeft) {
+                mv -= Vec3::Z;
+            }
+            if mv != Vec3::ZERO {
+                self.cam_pos += mv.normalize() * SPEED * dt;
+            }
         }
         Ok(())
     }
 
     fn draw(&mut self, ctx: &mut Context) -> GameResult {
-        // ---- 轨道相机：目标点 + 球坐标（yaw/pitch/dist）----
-        let d = self.cam_dist;
-        let (sy, cy) = self.cam_yaw.sin_cos();
-        let (sp, cp) = self.cam_pitch.sin_cos();
-        // 球坐标：yaw 绕 Z（Z-up），pitch 为仰角。
-        let eye = self.cam_target + Vec3::new(cy * cp * d, sy * cp * d, sp * d);
-        let view = Mat4::look_at_rh(eye, self.cam_target, Vec3::Z);
+        // ---- 第一人称相机：位置 + 朝向（yaw/pitch），look_at ----
+        let eye = self.cam_pos;
+        let view = Mat4::look_at_rh(eye, eye + self.forward(), Vec3::Z);
         // reverse-Z：perspective_rh 交换 near/far（ggez cube.rs 范式）。
-        // 远平面随相机距离自适应：覆盖「轨道半径 + 场景半径」并留 2x 余量，
-        // 防滚轮拉远后远处体素被远平面截断（看不见）。近平面保持 0.1。
-        let far = (d + self.scene_radius) * 2.0;
-        let proj = Mat4::perspective_rh(60f32.to_radians(), self.aspect, far, 0.1);
+        // 远平面覆盖「相机到场景中心距离 + 场景半径」并留 2x 余量，防远处体素被截断。
+        let far = (eye.distance(self.scene_center) + self.scene_radius) * 2.0;
+        let proj = Mat4::perspective_rh(70f32.to_radians(), self.aspect, far, 0.1);
         let view_proj = proj * view;
 
         // frame uniform：列主序 mat4x4 + camera_pos。
@@ -1060,7 +1300,11 @@ impl event::EventHandler for MainState {
             // 线框：LineList 管线 + 三角形边线索引；填充：TriangleList + 标准 6 索引。
             let wire = self.wireframe;
             let (pipe_o, ib_o, n_o) = if wire {
-                (&self.pipeline_opaque_wire, &self.ib_opaque_wire, (self.opaque_quads * 10) as u32)
+                (
+                    &self.pipeline_opaque_wire,
+                    &self.ib_opaque_wire,
+                    (self.opaque_quads * 10) as u32,
+                )
             } else {
                 (&self.pipeline_opaque, &self.ib_opaque, self.opaque_indices)
             };
@@ -1090,16 +1334,13 @@ impl event::EventHandler for MainState {
         let mut canvas = graphics::Canvas::from_frame(ctx, None);
         canvas.draw(
             &graphics::Text::new(format!(
-                "voxel_render demo | {} opaque + {} transp quads | bounds {:?}..{:?} | {:.0} FPS | \
-                 [L]线框:{} [空格]旋转:{} [左键]旋转 [中键]平移 [滚轮]缩放:{:.0}",
+                "voxel_render demo | {} opaque + {} transp quads | {:.0} FPS | \
+                 [L]线框:{} | [点左键]第一人称 [Esc]释放 | WASD移动 空格升 Shift降 鼠标转视角 | 捕获:{}",
                 self.opaque_quads,
                 self.transp_quads,
-                self.bounds.min.map(|v| v as i32),
-                self.bounds.max.map(|v| v as i32),
                 ctx.time.fps(),
                 if self.wireframe { "开" } else { "关" },
-                if self.auto_rotate { "开" } else { "停" },
-                self.cam_dist,
+                if self.captured { "是" } else { "否" },
             )),
             Vec3::new(10.0, 10.0, 0.0).truncate(),
         );
@@ -1111,29 +1352,33 @@ impl event::EventHandler for MainState {
         Ok(())
     }
 
-    /// L 键切换线框模式；空格切换自动旋转。
+    /// L 键切换线框；Esc 释放鼠标捕获（退出第一人称）。
     fn key_down_event(
         &mut self,
-        _ctx: &mut Context,
+        ctx: &mut Context,
         input: KeyInput,
         _repeated: bool,
     ) -> GameResult {
-        // 空格实测为 Named(Space)（本 ggez 锁定的 winit 版本仍含 NamedKey::Space）；
-        // L 为 Character("l")。NamedKey 经 ggez re-export 的 winit 导入。
         use ggez::winit::keyboard::NamedKey;
         match &input.event.logical_key {
             Key::Character(c) if c.eq_ignore_ascii_case("l") => {
                 self.wireframe = !self.wireframe;
             }
-            Key::Named(NamedKey::Space) => {
-                self.auto_rotate = !self.auto_rotate;
+            // 释放鼠标：显示光标、取消锁定（仅在已捕获时）。
+            Key::Named(NamedKey::Escape) if self.captured => {
+                self.captured = false;
+                ctx.gfx
+                    .window()
+                    .set_cursor_grab(ggez::winit::window::CursorGrabMode::None)
+                    .map_err(|e| ggez::GameError::WindowError(e.to_string()))?;
+                mouse::set_cursor_hidden(ctx, false);
             }
             _ => {}
         }
         Ok(())
     }
 
-    /// 左键按下开始拖动旋转、中键按下开始平移；均锁定并隐藏光标。
+    /// 点左键进入第一人称：锁定并隐藏光标，开始接收鼠标旋转 + WASD 移动。
     fn mouse_button_down_event(
         &mut self,
         ctx: &mut Context,
@@ -1141,12 +1386,8 @@ impl event::EventHandler for MainState {
         _x: f32,
         _y: f32,
     ) -> GameResult {
-        match button {
-            MouseButton::Left => self.dragging_rotate = true,
-            MouseButton::Middle => self.dragging_pan = true,
-            _ => {}
-        }
-        if self.dragging_rotate || self.dragging_pan {
+        if button == MouseButton::Left && !self.captured {
+            self.captured = true;
             // Locked：光标固定原位，持续上报设备位移（raw_mouse_motion_event）。
             // 不用 ggez 的 set_cursor_grabbed（Windows 下是 Confined，光标卡边缘后位移归零）。
             ctx.gfx
@@ -1158,57 +1399,14 @@ impl event::EventHandler for MainState {
         Ok(())
     }
 
-    /// 松开左/中键结束拖动；无拖动时释放捕获并显示光标。
-    fn mouse_button_up_event(
-        &mut self,
-        ctx: &mut Context,
-        button: MouseButton,
-        _x: f32,
-        _y: f32,
-    ) -> GameResult {
-        match button {
-            MouseButton::Left => self.dragging_rotate = false,
-            MouseButton::Middle => self.dragging_pan = false,
-            _ => {}
-        }
-        if !self.dragging_rotate && !self.dragging_pan {
-            ctx.gfx
-                .window()
-                .set_cursor_grab(ggez::winit::window::CursorGrabMode::None)
-                .map_err(|e| ggez::GameError::WindowError(e.to_string()))?;
-            mouse::set_cursor_hidden(ctx, false);
-        }
-        Ok(())
-    }
-
-    /// 拖动位移（设备原始位移，光标锁定后仍持续上报，边缘不断）。
-    /// 左键旋转（yaw/pitch）、中键平移（沿相机右/上方向移动目标点）。
+    /// 鼠标位移旋转视角（设备原始位移，光标锁定后仍持续上报）。
+    /// 仅在已捕获时生效：左右 → yaw，上下 → pitch。
     fn raw_mouse_motion_event(&mut self, _ctx: &mut Context, dx: f64, dy: f64) -> GameResult {
-        let (dx, dy) = (dx as f32, dy as f32);
-        if self.dragging_rotate {
-            // 旋转：水平 dx → yaw，垂直 dy → pitch（取反使上拖抬头）。灵敏度与距离无关。
-            const ROT_SPEED: f32 = 0.005;
-            self.cam_yaw -= dx * ROT_SPEED;
-            self.cam_pitch = (self.cam_pitch + dy * ROT_SPEED).clamp(-1.5, 1.5);
+        if self.captured {
+            const SENS: f32 = 0.0032;
+            self.cam_yaw -= dx as f32 * SENS;
+            self.cam_pitch = (self.cam_pitch - dy as f32 * SENS).clamp(-1.55, 1.55);
         }
-        if self.dragging_pan {
-            // 平移：屏幕 dx/dy 映射到相机右/上方向，按距离缩放（远时移得快）。
-            let (sy, cy) = self.cam_yaw.sin_cos();
-            let (sp, cp) = self.cam_pitch.sin_cos();
-            let forward = Vec3::new(-cy * cp, -sy * cp, -sp).normalize();
-            let right = forward.cross(Vec3::Z).normalize();
-            let up = right.cross(forward).normalize();
-            let scale = self.cam_dist * 0.0016; // 每像素世界位移
-            self.cam_target += (-dx * right + dy * up) * scale;
-        }
-        Ok(())
-    }
-
-    /// 滚轮缩放相机轨道半径（对数步进，拉近/推远）。
-    fn mouse_wheel_event(&mut self, _ctx: &mut Context, _x: f32, y: f32) -> GameResult {
-        // y>0 滚远（推远镜头）→ 乘 1.1；y<0 拉近 → 除 1.1。限制在 [4, 400]。
-        let factor = 1.1f32.powf(-y);
-        self.cam_dist = (self.cam_dist * factor).clamp(4.0, 400.0);
         Ok(())
     }
 }

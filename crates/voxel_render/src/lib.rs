@@ -47,6 +47,11 @@
 //!   消检彻底性依赖编译器，不作硬保证。配套口径调整：`tex1`/`tex2` 调色板值
 //!   经 `& 127` 截断（对齐着色器 `texscale[tex_id & 127]` 查表口径，面字仍保留
 //!   完整 8bit 供 texture array 层索引）。
+//! - **贪婪网格合并**（Phase 2）：[`GreedyMesher`] 对 `Geom::Solid` 面做切片
+//!   扫描 + 2D 贪心矩形合并（0fps 算法适配），与逐面 [`MeshMaker`] 并存。
+//!   非 Solid 几何（Transp/Force/slab/slope/crossed_pair）由 `MeshMaker`
+//!   处理。产出复用 [`Quad`] 类型，shader 零修改（texgen 世界坐标投影
+//!   天然支持纹理重复平铺）。
 //!
 //! ## 坐标系
 //!
@@ -60,6 +65,7 @@
 
 pub mod encode;
 pub mod geom;
+pub mod greedy;
 pub mod input;
 pub mod mesher;
 pub mod shader;
@@ -68,6 +74,7 @@ pub mod uniforms;
 
 pub use encode::{BYTES_PER_QUAD, FaceWord, VertexWord, WORDS_PER_QUAD, quad_index_buffer};
 pub use geom::{Face, FaceType, Geom};
+pub use greedy::GreedyMesher;
 pub use input::{
     B, BF, ColorSource, DefaultConfig, F, GeoSource, Input, InputConfig, LightingSource, N,
     SelectorSource, SideTexrotSource, Tex1Source, Tex2Source, TexlerpSource, V, VB, VBF, VF,

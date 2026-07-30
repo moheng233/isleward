@@ -23,6 +23,7 @@ use ggez::input::mouse::{self, MouseButton};
 use ggez::{Context, GameResult};
 use std::sync::Arc;
 use voxel_render::encode::{WORDS_PER_QUAD, quad_index_buffer};
+use voxel_render::greedy::GreedyMesher;
 use voxel_render::input::{GeoSource, Input, Tex1Source};
 use voxel_render::mesher::{Aabb, MeshMaker};
 use voxel_render::shader;
@@ -76,9 +77,9 @@ const CROSSED_PAIR: u8 = 10;
 // ---------------------------------------------------------------------------
 
 /// 逻辑尺寸（不含 halo）。
-const WORLD_X: i32 = 126;
-const WORLD_Y: i32 = 126;
-const WORLD_Z: i32 = 16;
+const WORLD_X: i32 = 32;
+const WORLD_Y: i32 = 32;
+const WORLD_Z: i32 = 32;
 
 struct World {
     /// blocktype 数组，尺寸 (X+2, Y+2, Z+2)，Z 连续。
@@ -130,26 +131,37 @@ impl World {
     /// 在 (x,y) 的表面种一棵树：原木树干竖列 + 球形树叶冠。树顶须在 WORLD_Z 内。
     fn add_tree(&mut self, x: i32, y: i32) {
         let base = self.surface_height(x, y);
-        if base == 0 || base + 6 > WORLD_Z {
+        if base == 0 || base + 8 > WORLD_Z {
             return; // 地表太浅或空间不足，跳过
         }
-        let trunk_h = 4;
-        // 树干：base+1 ..= base+trunk_h。
+        let trunk_h = 3;
+        // 裸露树干：base+1 ..= base+trunk_h（3 格，树冠之下可见）。
         for z in (base + 1)..=(base + trunk_h) {
             self.set(x, y, z, BT_LOG, SOLID);
         }
-        // 树冠：以树干顶端为中心的近似球（Chebyshev 距离裁剪成方块团）。
-        let top = base + trunk_h;
+        // 树冠底部在树干顶端之上（base+trunk_h+1），树冠中心 = 底部+2。
+        // 树冠内部树干贯穿到树冠顶部之下 1 格（树顶不露原木截面）。
+        let canopy_base = base + trunk_h + 1; // 树冠底部 z
+        let canopy_center = canopy_base + 2;   // 树冠中心 z
+        // 树冠内部树干：canopy_base ..= canopy_center+1（顶部 dz=2 格留给树叶）
+        for z in canopy_base..=(canopy_center + 1) {
+            if z <= WORLD_Z {
+                self.set(x, y, z, BT_LOG, SOLID);
+            }
+        }
+        // 树冠：以 canopy_center 为中心的近似球（Chebyshev 距离裁剪成方块团）。
         for dz in -2i32..=2 {
             for dx in -2i32..=2 {
                 for dy in -2i32..=2 {
-                    // 去掉最外 8 个角，呈圆润球状；树干中心位置不覆盖（保留原木）。
+                    // 去掉最外 8 个角，呈圆润球状。
                     let corner = dx.abs() == 2 && dy.abs() == 2 && dz.abs() == 2;
-                    let is_trunk = dx == 0 && dy == 0 && dz <= 0;
+                    // 树干中心位置不覆盖（保留原木），但树顶（dz=+2）中心
+                    // 必须有树叶封顶（树干只到 canopy_center+1，此格无树干）。
+                    let is_trunk = dx == 0 && dy == 0 && dz < 2;
                     if corner || is_trunk {
                         continue;
                     }
-                    let (lx, ly, lz) = (x + dx, y + dy, top + dz);
+                    let (lx, ly, lz) = (x + dx, y + dy, canopy_center + dz);
                     if (1..=WORLD_X).contains(&lx)
                         && (1..=WORLD_Y).contains(&ly)
                         && (1..=WORLD_Z).contains(&lz)
@@ -158,7 +170,7 @@ impl World {
                         // 树叶用 Geom::Force（fancy leaves）：内外都生面，
                         // 透过镂空纹理看进树冠仍有面接住视线，不会空心。
                         // 若用 Transp：同类型互遮只剩外壳，透过镂空看进内部会成片镂空。
-                        self.set(lx, ly, lz, BT_LEAVES, FORCE);
+                        self.set(lx, ly, lz, BT_LEAVES, TRANSP);
                     }
                 }
             }
@@ -177,16 +189,13 @@ impl World {
             y_stride: ys,
         };
 
-        // 连绵山丘：z=1..=h 填满泥土，表层点缀石头。实心几何显式写 Geom::Solid(2)。
+        // 连绵山丘：z=1..=h 填充，地下石头、表层泥土。实心几何显式写 Geom::Solid(2)。
         for x in 1..=WORLD_X {
             for y in 1..=WORLD_Y {
                 let h = Self::hill_height(x, y);
                 for z in 1..=h {
-                    let bt = if z == h && (x + y) % 5 == 0 {
-                        BT_STONE
-                    } else {
-                        BT_DIRT
-                    };
+                    // 表层 2 格泥土，其余地下石头。
+                    let bt = if z > h - 2 { BT_DIRT } else { BT_STONE };
                     w.set(x, y, z, bt, SOLID);
                 }
             }
@@ -219,7 +228,10 @@ impl World {
     }
 
     /// 网格化，按"Transp 体素的面"分桶。返回 (不透明 quad 字, 透明 quad 字, 场景 AABB)。
-    fn mesh(&self) -> (Vec<u32>, Vec<u32>, Aabb) {
+    ///
+    /// `use_greedy` = true 时：Solid 面由 GreedyMesher 产出（合并），
+    /// 非 Solid 面（Transp/Force/CrossedPair/Slab/Slope）由 MeshMaker 产出（逐面）。
+    fn mesh(&self, use_greedy: bool) -> (Vec<u32>, Vec<u32>, Aabb) {
         // tex1 分面表：[方块类型][面]，面顺序 E/N/W/S/Up/Down。
         // 原木(BT_LOG)：4 个侧面用树皮层(5)，顶/底面用年轮层(6)；其余方块全面同层。
         // DefaultConfig 的 Tex1 粒度即 per-blocktype×6面（F），直接喂 BlockFace。
@@ -233,37 +245,90 @@ impl World {
             [0, 0, 0, 0, 0, 0], // 6 占位（未用）
             [7, 7, 7, 7, 7, 7], // 7 树叶
         ];
-        let input = Input {
-            blocktype: &self.bt,
-            geo: GeoSource::Voxel(&self.geo),
-            tex1: Tex1Source::BlockFace(TEX1_FACE),
-            ..Input::new(&self.bt)
-        };
         let range = (1, 1, 1, WORLD_X + 1, WORLD_Y + 1, WORLD_Z + 1);
-        let mut mm = MeshMaker::new(input, range, self.x_stride, self.y_stride)
-            .expect("world dimensions within limits");
 
         let mut opaque: Vec<u32> = Vec::new();
         let mut transp: Vec<u32> = Vec::new();
-        // 诊断：统计各法线方向的 quad 数，定位是否有朝向的面系统性缺失。
-        let mut normal_hist = [0usize; 32];
-        mm.for_each_quad(|q| {
-            let n = voxel_render::encode::FaceWord(q.words[7]).normal() as usize;
-            normal_hist[n] += 1;
-            if self.quad_is_transp(&q) {
-                transp.extend_from_slice(&q.words);
-            } else {
-                opaque.extend_from_slice(&q.words);
+        let mut bounds: Option<Aabb> = None;
+
+        // 辅助：累积 bounds（两个 mesher 合并时取并集）。
+        let mut merge_bounds = |b: Option<Aabb>| {
+            if let Some(b) = b {
+                match &mut bounds {
+                    Some(existing) => {
+                        for k in 0..3 {
+                            existing.min[k] = existing.min[k].min(b.min[k]);
+                            existing.max[k] = existing.max[k].max(b.max[k]);
+                        }
+                    }
+                    none => *none = Some(b),
+                }
             }
-        });
-        // FaceNormal: E=0,N=1,W=2,S=3,U=4,D=5（其余为斜坡/交叉法线）
-        let names = ["E", "N", "W", "S", "U", "D"];
-        for (i, name) in names.iter().enumerate() {
-            eprintln!("  法线 {name}({i}): {} quads", normal_hist[i]);
+        };
+
+        if use_greedy {
+            // ---- GreedyMesher：产出全部 Solid 面（合并）→ opaque 桶 ----
+            let input_g = Input {
+                blocktype: &self.bt,
+                geo: GeoSource::Voxel(&self.geo),
+                tex1: Tex1Source::BlockFace(TEX1_FACE),
+                ..Input::new(&self.bt)
+            };
+            let mut gm = GreedyMesher::new(input_g, range, self.x_stride, self.y_stride)
+                .expect("world dimensions within limits");
+            gm.for_each_quad(|q| {
+                opaque.extend_from_slice(&q.words);
+            });
+            merge_bounds(gm.bounds());
+
+            // ---- MeshMaker：仅保留非 Solid 面 → 按 quad_is_transp 分桶 ----
+            let input_m = Input {
+                blocktype: &self.bt,
+                geo: GeoSource::Voxel(&self.geo),
+                tex1: Tex1Source::BlockFace(TEX1_FACE),
+                ..Input::new(&self.bt)
+            };
+            let mut mm = MeshMaker::new(input_m, range, self.x_stride, self.y_stride)
+                .expect("world dimensions within limits");
+            mm.for_each_quad(|q| {
+                if self.quad_is_non_solid(&q) {
+                    if self.quad_is_transp(&q) {
+                        transp.extend_from_slice(&q.words);
+                    } else {
+                        opaque.extend_from_slice(&q.words);
+                    }
+                }
+            });
+            merge_bounds(mm.bounds());
+        } else {
+            // ---- 纯 MeshMaker：全部面逐面产出 ----
+            let input = Input {
+                blocktype: &self.bt,
+                geo: GeoSource::Voxel(&self.geo),
+                tex1: Tex1Source::BlockFace(TEX1_FACE),
+                ..Input::new(&self.bt)
+            };
+            let mut mm = MeshMaker::new(input, range, self.x_stride, self.y_stride)
+                .expect("world dimensions within limits");
+            // 诊断：统计各法线方向的 quad 数。
+            let mut normal_hist = [0usize; 32];
+            mm.for_each_quad(|q| {
+                let n = voxel_render::encode::FaceWord(q.words[7]).normal() as usize;
+                normal_hist[n] += 1;
+                if self.quad_is_transp(&q) {
+                    transp.extend_from_slice(&q.words);
+                } else {
+                    opaque.extend_from_slice(&q.words);
+                }
+            });
+            let names = ["E", "N", "W", "S", "U", "D"];
+            for (i, name) in names.iter().enumerate() {
+                eprintln!("  法线 {name}({i}): {} quads", normal_hist[i]);
+            }
+            merge_bounds(mm.bounds());
         }
 
-        let bounds = mm.bounds().expect("demo scene is not empty");
-        (opaque, transp, bounds)
+        (opaque, transp, bounds.expect("demo scene is not empty"))
     }
 
     /// 判定 quad 是否属于 Transp 体素的面（进透明桶，cull none + alpha 混合）。
@@ -301,6 +366,39 @@ impl World {
         // 玻璃(Transp)与树叶(Force)都进透明桶：alpha 混合渲染镂空。
         let g = self.geo_at(x, y, z);
         g == TRANSP || g == FORCE
+    }
+
+    /// 判定 quad 是否属于**非 Solid** 体素的面（greedy 模式下由 MeshMaker 保留）。
+    ///
+    /// 与 `quad_is_transp` 相同的面中心反查逻辑，但检查 geo != Solid。
+    /// 非 Solid 类型（Transp/Force/CrossedPair/Slab/Slope/Knockout）返回 true。
+    fn quad_is_non_solid(&self, q: &voxel_render::mesher::Quad) -> bool {
+        let (mut sx, mut sy, mut sz) = (0u32, 0u32, 0u32);
+        for i in 0..4 {
+            let v = voxel_render::encode::VertexWord(q.words[i * 2]);
+            sx += v.x();
+            sy += v.y();
+            sz += v.z();
+        }
+        let cx = (sx / 4) as i32;
+        let cy = (sy / 4) as i32;
+        let cz = (sz / 8) as i32;
+        let fw = voxel_render::encode::FaceWord(q.words[7]);
+        let (dx, dy, dz) = match fw.normal() {
+            0 => (-1, 0, 0),
+            1 => (0, -1, 0),
+            2 => (1, 0, 0),
+            3 => (0, 1, 0),
+            4 => (0, 0, -1),
+            _ => (0, 0, 1),
+        };
+        let (x, y, z) = (cx + dx, cy + dy, cz + dz);
+        if !((1..=WORLD_X).contains(&x) && (1..=WORLD_Y).contains(&y) && (1..=WORLD_Z).contains(&z))
+        {
+            return false;
+        }
+        let g = self.geo_at(x, y, z);
+        g != SOLID && g != 0 // 非 Solid 且非空
     }
 }
 
@@ -662,6 +760,9 @@ struct MainState {
     // CPU 侧统计（HUD 显示）
     opaque_quads: usize,
     transp_quads: usize,
+    // 体素世界（G 键切换 mesher 时重新网格化）
+    world: World,
+    use_greedy: bool,
 
     // GPU 资源
     pipeline_opaque: wgpu::RenderPipeline,
@@ -704,13 +805,16 @@ struct MainState {
 impl MainState {
     fn new(ctx: &mut Context) -> MainState {
         let world = World::demo();
-        let (opaque, transp, bounds) = world.mesh();
+        let use_greedy = true;
+        let (opaque, transp, bounds) = world.mesh(use_greedy);
         let opaque_quads = opaque.len() / WORDS_PER_QUAD;
         let transp_quads = transp.len() / WORDS_PER_QUAD;
         println!(
-            "meshed: {opaque_quads} opaque quads, {transp_quads} transp quads, \
+            "meshed ({}): {opaque_quads} opaque quads, {transp_quads} transp quads, \
              bounds = {:?} .. {:?}",
-            bounds.min, bounds.max,
+            if use_greedy { "greedy" } else { "culled" },
+            bounds.min,
+            bounds.max,
         );
 
         let device = &ctx.gfx.wgpu().device;
@@ -1086,6 +1190,8 @@ impl MainState {
         MainState {
             opaque_quads,
             transp_quads,
+            world,
+            use_greedy,
             pipeline_opaque,
             pipeline_transp,
             bind_group0,
@@ -1128,6 +1234,76 @@ impl MainState {
         let (sy, cy) = self.cam_yaw.sin_cos();
         let (sp, cp) = self.cam_pitch.sin_cos();
         Vec3::new(cy * cp, sy * cp, sp)
+    }
+
+    /// 切换 mesher 并重建网格 + GPU 缓冲。
+    fn remesh(&mut self, ctx: &mut Context) {
+        let device = &ctx.gfx.wgpu().device;
+        let (opaque, transp, _bounds) = self.world.mesh(self.use_greedy);
+        self.opaque_quads = opaque.len() / WORDS_PER_QUAD;
+        self.transp_quads = transp.len() / WORDS_PER_QUAD;
+        println!(
+            "remeshed ({}): {} opaque + {} transp quads",
+            if self.use_greedy { "greedy" } else { "culled" },
+            self.opaque_quads,
+            self.transp_quads,
+        );
+
+        // 重建 opaque 顶点/索引缓冲
+        self.vb_opaque = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("opaque verts"),
+            contents: bytemuck::cast_slice(&opaque),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let opaque_idx = quad_index_buffer(self.opaque_quads);
+        self.ib_opaque = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("opaque indices"),
+            contents: bytemuck::cast_slice(&opaque_idx),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        self.opaque_indices = (self.opaque_quads * 6) as u32;
+
+        // opaque 线框索引
+        let opaque_wire_idx = quad_wire_index_buffer(self.opaque_quads);
+        self.ib_opaque_wire = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("opaque wire indices"),
+            contents: bytemuck::cast_slice(&opaque_wire_idx),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        // 重建 transp 顶点/索引缓冲
+        if self.transp_quads > 0 {
+            self.vb_transp = Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("transp verts"),
+                    contents: bytemuck::cast_slice(&transp),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            );
+            let transp_idx = quad_index_buffer(self.transp_quads);
+            self.ib_transp = Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("transp indices"),
+                    contents: bytemuck::cast_slice(&transp_idx),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+            );
+            self.transp_indices = (self.transp_quads * 6) as u32;
+
+            let transp_wire_idx = quad_wire_index_buffer(self.transp_quads);
+            self.ib_transp_wire = Some(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("transp wire indices"),
+                    contents: bytemuck::cast_slice(&transp_wire_idx),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            ));
+        } else {
+            self.vb_transp = None;
+            self.ib_transp = None;
+            self.ib_transp_wire = None;
+            self.transp_indices = 0;
+        }
     }
 }
 
@@ -1332,16 +1508,19 @@ impl event::EventHandler for MainState {
 
         // ---- HUD（ggez 2D，覆盖在体素画面之上；ggez 负责 present）----
         let mut canvas = graphics::Canvas::from_frame(ctx, None);
+        let hud = format!(
+            "voxel_render demo | {:.0} FPS\n\
+             mesher: {} | quads: {} opaque + {} transp\n\
+             [L] wireframe: {} | [G] mesher | [LMB] capture [Esc] release\n\
+             WASD move | Space/Shift up/down | mouse look",
+            ctx.time.fps(),
+            if self.use_greedy { "greedy" } else { "culled" },
+            self.opaque_quads,
+            self.transp_quads,
+            if self.wireframe { "on" } else { "off" },
+        );
         canvas.draw(
-            &graphics::Text::new(format!(
-                "voxel_render demo | {} opaque + {} transp quads | {:.0} FPS | \
-                 [L]线框:{} | [点左键]第一人称 [Esc]释放 | WASD移动 空格升 Shift降 鼠标转视角 | 捕获:{}",
-                self.opaque_quads,
-                self.transp_quads,
-                ctx.time.fps(),
-                if self.wireframe { "开" } else { "关" },
-                if self.captured { "是" } else { "否" },
-            )),
+            &graphics::Text::new(hud),
             Vec3::new(10.0, 10.0, 0.0).truncate(),
         );
         canvas.finish(ctx)
@@ -1352,7 +1531,7 @@ impl event::EventHandler for MainState {
         Ok(())
     }
 
-    /// L 键切换线框；Esc 释放鼠标捕获（退出第一人称）。
+    /// L 键切换线框；G 键切换 mesher（culled ↔ greedy）；Esc 释放鼠标捕获。
     fn key_down_event(
         &mut self,
         ctx: &mut Context,
@@ -1363,6 +1542,10 @@ impl event::EventHandler for MainState {
         match &input.event.logical_key {
             Key::Character(c) if c.eq_ignore_ascii_case("l") => {
                 self.wireframe = !self.wireframe;
+            }
+            Key::Character(c) if c.eq_ignore_ascii_case("g") => {
+                self.use_greedy = !self.use_greedy;
+                self.remesh(ctx);
             }
             // 释放鼠标：显示光标、取消锁定（仅在已捕获时）。
             Key::Named(NamedKey::Escape) if self.captured => {

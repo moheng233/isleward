@@ -874,9 +874,15 @@ impl MainState {
             .chain(uniforms::texscale_default())
             .collect();
         let table_buf = storage("merged_table", &merged);
+        // 环境光：默认表平行光 0.5 + 恒定 0.5 对 Down 面恰好抵消
+        // （dot([0,0,-1],[0,0,1])=-1 → -0.5+0.5=0），底面渲染成纯黑。
+        // 提高恒定环境色到 0.65：Down 面保留 0.15 底光，Up 面 0.5+0.65 经
+        // clamp 仍为 1.0（与默认视觉一致），仅暗面被抬亮。
+        let mut ambient = uniforms::ambient_default();
+        ambient[2] = [0.65, 0.65, 0.65, 0.0];
         let ambient_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ambient"),
-            contents: bytemuck::cast_slice(&uniforms::ambient_default()),
+            contents: bytemuck::cast_slice(&ambient),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let transform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

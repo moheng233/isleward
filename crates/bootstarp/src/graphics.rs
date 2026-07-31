@@ -1,0 +1,207 @@
+use std::sync::Arc;
+
+use winit::window::Window;
+
+use crate::conf::Conf;
+use crate::error::{BootError, WgpuError};
+
+/// 图形上下文，管理 wgpu 设备、表面和渲染目标。
+///
+/// 所有 GPU 资源的中央管理器。
+pub struct GraphicsContext {
+    /// 窗口句柄（Arc 共享）
+    pub window: Arc<Window>,
+    /// wgpu 设备
+    pub device: wgpu::Device,
+    /// wgpu 命令队列
+    pub queue: wgpu::Queue,
+    /// wgpu 表面
+    pub surface: wgpu::Surface<'static>,
+    /// 表面配置
+    pub config: wgpu::SurfaceConfiguration,
+    /// 窗口物理尺寸
+    pub size: winit::dpi::PhysicalSize<u32>,
+    /// 表面纹理格式
+    pub surface_format: wgpu::TextureFormat,
+}
+
+impl GraphicsContext {
+    /// 创建图形上下文。
+    pub(crate) async fn new(window: Arc<Window>, _conf: &Conf) -> Result<Self, BootError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(WgpuError::from)?;
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(WgpuError::from)?;
+
+        // wgpu 30: request_device 只接受 DeviceDescriptor，不再有第二个 trace 参数
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::default(),
+                required_limits: wgpu::Limits::default(),
+                label: None,
+                memory_hints: Default::default(),
+                experimental_features: wgpu::ExperimentalFeatures::default(),
+                trace: Default::default(),
+            })
+            .await
+            .map_err(WgpuError::from)?;
+
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let surface_format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: surface_format,
+            width: size.width,
+            height: size.height,
+            present_mode: if _conf.window_mode.vsync {
+                wgpu::PresentMode::Fifo
+            } else {
+                wgpu::PresentMode::Immediate
+            },
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+
+        surface.configure(&device, &config);
+
+        Ok(Self {
+            window,
+            device,
+            queue,
+            surface,
+            config,
+            size,
+            surface_format,
+        })
+    }
+
+    /// 开始新一帧，获取表面纹理及其视图。
+    ///
+    /// 返回一个 [`Frame`]，通过 [`Frame::present`] 提交到屏幕。
+    /// `present` 内部调用 `queue.present()`（wgpu 30 新 API）。
+    pub fn acquire_frame(&self) -> Result<Frame<'_>, BootError> {
+        let surface_tex = self.surface.get_current_texture();
+        let surface_tex = extract_surface_texture(surface_tex)?;
+        let view = surface_tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        Ok(Frame {
+            surface_tex,
+            view,
+            queue: &self.queue,
+        })
+    }
+
+    /// 处理窗口大小变化。
+    pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
+        if new_size.width > 0 && new_size.height > 0 {
+            self.size = new_size;
+            self.config.width = new_size.width;
+            self.config.height = new_size.height;
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    /// 获取窗口的宽高比。
+    pub fn aspect_ratio(&self) -> f32 {
+        self.size.width as f32 / self.size.height as f32
+    }
+
+    /// 获取绘制表面的大小（物理像素）。
+    pub fn drawable_size(&self) -> (f32, f32) {
+        (self.size.width as f32, self.size.height as f32)
+    }
+}
+
+impl std::fmt::Debug for GraphicsContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphicsContext")
+            .field("size", &self.size)
+            .field("surface_format", &self.surface_format)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 从 `CurrentSurfaceTexture` 中提取 `SurfaceTexture`。
+fn extract_surface_texture(
+    cst: wgpu::CurrentSurfaceTexture,
+) -> Result<wgpu::SurfaceTexture, BootError> {
+    // wgpu 30: CurrentSurfaceTexture 枚举
+    // Success/Suboptimal → 成功获取 SurfaceTexture
+    #[allow(unreachable_patterns)]
+    match cst {
+        wgpu::CurrentSurfaceTexture::Success(tex) => Ok(tex),
+        wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+            // 建议重新 configure，但仍可用
+            Ok(tex)
+        }
+        wgpu::CurrentSurfaceTexture::Timeout => {
+            Err(BootError::Wgpu(WgpuError::SurfaceTimeout))
+        }
+        wgpu::CurrentSurfaceTexture::Occluded => {
+            Err(BootError::Wgpu(WgpuError::SurfaceOccluded))
+        }
+        wgpu::CurrentSurfaceTexture::Outdated => {
+            Err(BootError::Wgpu(WgpuError::SurfaceOutdated))
+        }
+        wgpu::CurrentSurfaceTexture::Lost => {
+            Err(BootError::Wgpu(WgpuError::SurfaceLost))
+        }
+        wgpu::CurrentSurfaceTexture::Validation => {
+            Err(BootError::Wgpu(WgpuError::SurfaceValidation))
+        }
+        other => Err(BootError::Wgpu(WgpuError::SurfaceOther(format!(
+            "{other:?}"
+        )))),
+    }
+}
+
+/// 一帧渲染目标。
+///
+/// 持有当前帧的 `SurfaceTexture` 和视图引用。
+/// 调用 [`Frame::present`] 通过 `Queue::present()` 提交（wgpu 30 新 API）。
+pub struct Frame<'a> {
+    surface_tex: wgpu::SurfaceTexture,
+    view: wgpu::TextureView,
+    queue: &'a wgpu::Queue,
+}
+
+impl Frame<'_> {
+    /// 获取帧的纹理视图，用于创建渲染通道。
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// 提交帧到屏幕。
+    ///
+    /// wgpu 30: 调用 `Queue::present(surface_texture)`（替代 v29 的 `SurfaceTexture::present()`）。
+    pub fn present(self) {
+        self.queue.present(self.surface_tex);
+    }
+}
+
+impl std::fmt::Debug for Frame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame").finish_non_exhaustive()
+    }
+}
+

@@ -9,9 +9,12 @@ thiserror = "2.0.19"
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
-# ggez_demo 示例：ggez 0.10 使用 wgpu 29，直接依赖同版本 wgpu 以共享类型
-ggez = { version = "0.10", default-features = false }
-wgpu = "29"
+# bootstarp_demo 示例：bootstarp（winit 0.30 + wgpu 30），egui 提供 HUD。
+# 不启用 bootstarp 默认的 audio（demo 无音频需求）。
+bootstarp = { path = "../bootstarp", default-features = false, features = ["egui"] }
+wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
-# ggez_demo 从 PNG 加载 Minecraft 方块纹理（仅需 png 解码）
+# 数学库（相机投影/视图矩阵）；显式锁定 0.32.1（0.32 系列最新）
+glam = "0.33.2"
+# bootstarp_demo 从 PNG 加载 Minecraft 方块纹理（仅需 png 解码）
 image = { version = "0.25", default-features = false, features = ["png"] }

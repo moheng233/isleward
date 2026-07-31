@@ -1,27 +1,28 @@
-//! voxel_render 可行性验证示例（ggez + wgpu）。
+//! voxel_render 可行性验证示例（bootstarp + wgpu 30）。
 //!
-//! 程序化体素场景 → `GreedyMesher` 网格化 → crate 自带 WGSL 着色器 → ggez 窗口渲染。
+//! 程序化体素场景 → `GreedyMesher` 网格化 → crate 自带 WGSL 着色器 → bootstarp 窗口渲染。
 //!
-//! 运行：`cargo run -p voxel_render --example ggez_demo`
+//! 运行：`cargo run -p voxel_render --example bootstarp_demo`
 //!
 //! 验证点：
 //! - 贪婪网格合并（2D 矩形合并）+ 32bit 顶点/面字打包的完整渲染链路；
 //! - 半兰伯特环境光 + AO（无 lighting 输入时恒 63）；
 //! - transp 玻璃块（同类型互遮剔除、与 solid 邻接不剔除）单独分桶 + alpha 混合；
 //! - crossed_pair 植物 X 形交叉片、slope 斜坡特殊几何；
-//! - edge clamp 修复的实机验证（面边缘无 wrap 条纹）。
+//! - edge clamp 修复的实机验证（面边缘无 wrap 条纹）；
+//! - HUD 由 egui 渲染（bootstarp feature = "egui"），叠加在体素画面之上。
 //!
 //! 已知限制（与本 crate 口径一致）：
 //! - tex1 回退 = blocktype，texscale 仅 128 项，blocktype > 127 时着色器按 `& 127` 查缩放；
 //! - 调色板染色（color）、texlerp 双纹理混合、AO 输入、multi-mesh selector 本示例不覆盖。
 
-use ggez::event;
-use ggez::glam::{Mat4, Vec3};
-use ggez::graphics::{self};
-use ggez::input::keyboard::{Key, KeyInput};
-use ggez::input::mouse::{self, MouseButton};
-use ggez::{Context, GameResult};
-use std::sync::Arc;
+use bootstarp::event;
+use bootstarp::winit::event::{KeyEvent, MouseButton};use bootstarp::winit::keyboard::{Key, KeyCode, NamedKey};
+use bootstarp::winit::window::CursorGrabMode;
+use bootstarp::{Context, ContextBuilder, GameResult, WindowMode};
+use glam::camera::rh::proj::directx;
+use glam::camera::rh::view::look_at_mat4;
+use glam::Vec3;
 use voxel_render::encode::{WORDS_PER_QUAD, quad_index_buffer};
 use voxel_render::greedy::GreedyMesher;
 use voxel_render::input::{GeoSource, Input, Tex1Source};
@@ -30,18 +31,18 @@ use voxel_render::shader;
 use voxel_render::uniforms;
 use wgpu::util::DeviceExt;
 
+// egui（bootstarp feature = "egui"，dev-dependencies 已固定启用）。
+use bootstarp::egui;
+
 fn main() -> GameResult {
-    let cb = ggez::ContextBuilder::new("voxel_render_demo", "isleward")
-        .window_setup(
-            ggez::conf::WindowSetup::default()
-                .title("voxel_render demo")
-                .vsync(true),
+    let (conf, event_loop) = ContextBuilder::new("voxel_render_demo", "isleward")
+        .window_mode(
+            WindowMode::default()
+                .dimensions(1024.0, 768.0)
+                .title("voxel_render demo"),
         )
-        .window_mode(ggez::conf::WindowMode::default().dimensions(1024.0, 768.0))
-        .backend(ggez::conf::Backend::Vulkan);
-    let (mut ctx, event_loop) = cb.build()?;
-    let state = MainState::new(&mut ctx);
-    event::run(ctx, event_loop, state)
+        .build()?;
+    event::run(conf, event_loop, MainState::new)
 }
 
 /// 体素渲染的 MSAA 采样数（自管：MSAA 颜色/深度纹理 + resolve 到 1 采样 frame）。
@@ -659,7 +660,7 @@ fn generate_mipmaps(
 }
 
 // ---------------------------------------------------------------------------
-// ggez 状态
+// bootstarp 状态
 // ---------------------------------------------------------------------------
 
 struct MainState {
@@ -680,8 +681,9 @@ struct MainState {
     ib_transp: Option<wgpu::Buffer>,
     transp_indices: u32,
     // MSAA 渲染目标（颜色 + 深度均为 MSAA_SAMPLES 采样），resolve 到 1 采样 frame。
-    msaa_color: graphics::ScreenImage,
-    msaa_depth: graphics::ScreenImage,
+    // bootstarp 无 ScreenImage：自建 wgpu::Texture，尺寸跟随窗口（resize 时重建）。
+    msaa_color: wgpu::Texture,
+    msaa_depth: wgpu::Texture,
     // 线框调试（按键 L 切换）：LineList 管线 + 每 quad 三角形边线索引。
     pipeline_opaque_wire: wgpu::RenderPipeline,
     pipeline_transp_wire: wgpu::RenderPipeline,
@@ -718,12 +720,12 @@ impl MainState {
             bounds.max,
         );
 
-        let device = &ctx.gfx.wgpu().device;
-        let queue = &ctx.gfx.wgpu().queue;
+        let device = &ctx.gfx.device;
+        let queue = &ctx.gfx.queue;
 
         // ---- 着色器：单模块含 vs_main + fs_main 两入口（同一源，无重定义）。
         // crate 固定启用 merged_table：三静态表合并为单 storage（binding 3），
-        // 规避 ggez max_storage_buffers_per_shader_stage=2 限制。
+        // 规避 wgpu max_storage_buffers_per_shader_stage 限制。
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("voxel shader"),
             source: wgpu::ShaderSource::Wgsl(shader::WGSL_SRC.into()),
@@ -778,12 +780,11 @@ impl MainState {
             None
         };
 
-        // ---- 纹理数组（单次 write：wgpu 29 create_texture_with_data 不支持多层）----
+        // ---- 纹理数组（单次 write：wgpu 30 create_texture_with_data 不支持多层）----
         // mip 链：16×16 → 8/4/2/1 共 5 级，根治远处纹理 moiré（MSAA 只管几何边缘）。
         // usage 加 RENDER_ATTACHMENT：各级 mip 作为 blit 下采样的渲染目标。
         const MIP_LEVELS: u32 = 5; // log2(16)+1
         let (tex1_bytes, tex2_bytes) = texture_bytes();
-        let layer_bytes = (TEX_SIZE * TEX_SIZE * 4) as u64;
         let make_tex = |layers: u32, data: &[u8], label: &str| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -830,7 +831,6 @@ impl MainState {
         };
         let (tex1, tex1_view) = make_tex(TEX1_LAYERS, &tex1_bytes, "tex_array1");
         let (tex2, tex2_view) = make_tex(TEX2_LAYERS, &tex2_bytes, "tex_array2");
-        let _ = layer_bytes;
 
         // ---- 生成 mip 链：render pipeline 逐层把上一级 mip 下采样到当前级 ----
         generate_mipmaps(device, queue, &tex1, TEX1_LAYERS, MIP_LEVELS, "tex1");
@@ -840,7 +840,7 @@ impl MainState {
         // 片元用 textureSample 隐式梯度，本管线可安全开启 MSAA（sample_count > 1）。
         // mag=Nearest：近景放大走最近邻，保持 Minecraft 像素风清晰（Linear 会糊成一片）。
         // min/mipmap=Linear + mip 链：远处缩小走三线性，自动选低级 mip 消 moiré。
-        // 各向异性不可用：ggez 用 DeviceDescriptor::default() 未请求 ANISOTROPIC_FILTERING。
+        // 各向异性不可用：bootstarp 未在 DeviceDescriptor 请求 ANISOTROPIC_FILTERING。
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("tex sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -902,7 +902,7 @@ impl MainState {
 
         // ---- 绑定布局（槽位与 uniforms::BINDINGS 一致）----
         // 可见性按 WGSL 实际使用精确标注：vertex 只读 frame/normal_table/transform；
-        // 片元三表合并为单个 storage（binding 3），规避 max_storage_buffers_per_shader_stage=2。
+        // 片元三表合并为单个 storage（binding 3），规避 storage 数受限后端。
         let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("group0"),
             entries: &[
@@ -973,8 +973,9 @@ impl MainState {
             bind_group_layouts: &[Some(&bgl0), Some(&bgl1)],
             immediate_size: 0,
         });
+        // 顶点输入布局（wgpu 30：buffers 为 Option 槽位，可留空槽）。
         let vertex_layouts = [
-            wgpu::VertexBufferLayout {
+            Some(wgpu::VertexBufferLayout {
                 array_stride: 8,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[wgpu::VertexAttribute {
@@ -982,8 +983,8 @@ impl MainState {
                     offset: 0,
                     shader_location: 0,
                 }],
-            },
-            wgpu::VertexBufferLayout {
+            }),
+            Some(wgpu::VertexBufferLayout {
                 array_stride: 8,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[wgpu::VertexAttribute {
@@ -991,11 +992,10 @@ impl MainState {
                     offset: 4,
                     shader_location: 1,
                 }],
-            },
+            }),
         ];
-        // 管线 target 必须对齐实际渲染目标——ggez 的中间帧图（frame_image）。
-        // 它由 ScreenImage::new 固定为 Bgra8UnormSrgb，与 surface_format 可能不同。
-        let target_format = ctx.gfx.frame().format();
+        // 管线 target 必须对齐实际渲染目标——bootstarp 表面纹理（sRGB）。
+        let target_format = ctx.gfx.surface_format;
         let make_pipeline = |label: &str,
                              cull: Option<wgpu::Face>,
                              blend: Option<wgpu::BlendState>,
@@ -1022,7 +1022,7 @@ impl MainState {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    // ggez 官方 cube.rs 范式：reverse-Z（Clear 0 + Greater）。
+                    // reverse-Z（Clear 0 + Greater）。
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: wgpu::StencilState::default(),
@@ -1071,17 +1071,38 @@ impl MainState {
             wgpu::PrimitiveTopology::LineList,
         );
 
-        // MSAA 颜色/深度目标（MSAA_SAMPLES 采样）；颜色格式对齐 frame（Bgra8UnormSrgb）。
-        // ggez 的 ScreenImage::new_depth 硬编码 1 采样，不能用于 MSAA，须自建 raw 深度。
-        let msaa_color = graphics::ScreenImage::new(ctx, 1., 1., MSAA_SAMPLES);
-        let msaa_depth = graphics::ScreenImage::new_raw(
-            ctx,
-            graphics::ImageFormat::Depth32Float,
-            1.,
-            1.,
-            MSAA_SAMPLES,
-        );
+        // MSAA 颜色/深度目标（MSAA_SAMPLES 采样）；颜色格式对齐表面（sRGB）。
+        // bootstarp 无 ScreenImage：自建 wgpu::Texture，尺寸跟随窗口。
         let (w, h) = ctx.gfx.drawable_size();
+        let (w, h) = (w.max(1.0) as u32, h.max(1.0) as u32);
+        let msaa_color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("msaa color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let msaa_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("msaa depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
         let center = Vec3::new(
             (bounds.min[0] + bounds.max[0]) * 0.5,
             (bounds.min[1] + bounds.max[1]) * 0.5,
@@ -1109,7 +1130,7 @@ impl MainState {
             ib_opaque_wire,
             ib_transp_wire,
             wireframe: false,
-            aspect: w / h.max(1.0),
+            aspect: w as f32 / h.max(1) as f32,
             // 第一人称初始机位：场景中心上空，朝向 -X，略俯视。
             cam_pos: center + Vec3::new(0.0, 0.0, 16.0),
             cam_yaw: std::f32::consts::PI, // 初始朝 -X
@@ -1126,6 +1147,41 @@ impl MainState {
                 (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() * 0.5
             },
         }
+    }
+
+    /// 重建 MSAA 渲染目标（颜色 + 深度），尺寸跟随窗口。
+    /// bootstarp 无自动 resize 的 ScreenImage，窗口尺寸变化时须重建。
+    fn recreate_msaa(&mut self, ctx: &mut Context, width: f32, height: f32) {
+        let device = &ctx.gfx.device;
+        let (w, h) = (width.max(1.0) as u32, height.max(1.0) as u32);
+        self.msaa_color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("msaa color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: ctx.gfx.surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        self.msaa_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("msaa depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
     }
 
     /// 水平朝向单位向量（yaw 绕 Z，Z-up）。
@@ -1205,15 +1261,12 @@ impl event::EventHandler for MainState {
     fn update(&mut self, ctx: &mut Context) -> GameResult {
         // 第一人称 WASD 移动：仅在已捕获鼠标时响应（避免释放后还移动）。
         if self.captured {
-            use ggez::input::keyboard::KeyCode;
-            use ggez::winit::keyboard::PhysicalKey;
-            let kb = &ctx.keyboard;
-            let pressed = |code: KeyCode| kb.is_physical_key_pressed(&PhysicalKey::Code(code));
+            let pressed = |code: KeyCode| ctx.keyboard.is_key_down(code);
 
-            let dt = ctx.time.delta().as_secs_f32();
+            let dt = ctx.time.delta_secs();
             const SPEED: f32 = 12.0; // 方块/秒
             // 水平面朝向（不含俯仰）：yaw 绕 Z。fwd=(cy,sy,0)，
-            // 右向 = forward × up（Z-up 右手系，与 draw 的 look_at_rh 一致）= (sy,-cy,0)。
+            // 右向 = forward × up（Z-up 右手系，与 draw 的 look_at_mat4 一致）= (sy,-cy,0)。
             let (sy, cy) = self.cam_yaw.sin_cos();
             let fwd = Vec3::new(cy, sy, 0.0);
             let right = Vec3::new(sy, -cy, 0.0);
@@ -1241,17 +1294,41 @@ impl event::EventHandler for MainState {
                 self.cam_pos += mv.normalize() * SPEED * dt;
             }
         }
+
+        // ---- egui HUD：update 中构建 UI，draw 中渲染叠加在体素画面之上 ----
+        if let Some(egui_state) = ctx.egui.as_mut() {
+            let raw = egui_state.take_egui_input(&ctx.gfx);
+            let hud = format!(
+                "voxel_render demo | {:.0} FPS\n\
+                 mesher: greedy | quads: {} opaque + {} transp\n\
+                 [L] wireframe: {} | [LMB] capture [Esc] release\n\
+                 WASD move | Space/Shift up/down | mouse look",
+                ctx.time.fps(),
+                self.opaque_quads,
+                self.transp_quads,
+                if self.wireframe { "on" } else { "off" },
+            );
+            // 借用 hud（run 的 ui 闭包是 FnMut，可多次调用，不能 move）。
+            egui_state.run(raw, |ui| {
+                egui::Window::new("HUD")
+                    .default_pos([12.0, 12.0])
+                    .show(ui.ctx(), |ui| {
+                        ui.label(hud.as_str());
+                    });
+            });
+        }
         Ok(())
     }
 
     fn draw(&mut self, ctx: &mut Context) -> GameResult {
         // ---- 第一人称相机：位置 + 朝向（yaw/pitch），look_at ----
         let eye = self.cam_pos;
-        let view = Mat4::look_at_rh(eye, eye + self.forward(), Vec3::Z);
-        // reverse-Z：perspective_rh 交换 near/far（ggez cube.rs 范式）。
+        let view = look_at_mat4(eye, eye + self.forward(), Vec3::Z);
+        // reverse-Z：directx::perspective 交换 near/far 参数——近平面 → 深度 1、
+        // 远平面 → 深度 0（wgpu NDC [0,1]），配合深度测试 Greater + Clear 0。
         // 远平面覆盖「相机到场景中心距离 + 场景半径」并留 2x 余量，防远处体素被截断。
         let far = (eye.distance(self.scene_center) + self.scene_radius) * 2.0;
-        let proj = Mat4::perspective_rh(70f32.to_radians(), self.aspect, far, 0.1);
+        let proj = directx::perspective(70f32.to_radians(), self.aspect, far, 0.1);
         let view_proj = proj * view;
 
         // frame uniform：列主序 mat4x4 + camera_pos。
@@ -1259,22 +1336,30 @@ impl event::EventHandler for MainState {
         frame_data[..16].copy_from_slice(&view_proj.to_cols_array());
         frame_data[16..19].copy_from_slice(&eye.to_array());
         ctx.gfx
-            .wgpu()
             .queue
             .write_buffer(&self.frame_buf, 0, bytemuck::cast_slice(&frame_data));
 
-        // ---- 体素渲染 pass（借用帧/encoder 的作用域隔离，之后交给 ggez Canvas）----
+        // ---- 体素渲染 pass：MSAA 颜色/深度 → resolve 到 1 采样 frame ----
+        let frame = ctx.gfx.acquire_frame()?;
+        let msaa_color = self
+            .msaa_color
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let msaa_depth = self
+            .msaa_depth
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = ctx
+            .gfx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("voxel pass"),
+            });
         {
-            let frame = Arc::new(ctx.gfx.frame().clone());
-            let msaa_color = self.msaa_color.image(ctx);
-            let msaa_depth = self.msaa_depth.image(ctx);
-            let cmd = ctx.gfx.commands().expect("frame in progress");
-            let mut pass = cmd.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("voxel pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: msaa_color.wgpu(),
+                    view: &msaa_color,
                     depth_slice: None,
-                    resolve_target: Some(frame.wgpu()),
+                    resolve_target: Some(frame.view()),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.05,
@@ -1287,7 +1372,7 @@ impl event::EventHandler for MainState {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: msaa_depth.wgpu(),
+                    view: &msaa_depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
@@ -1334,28 +1419,20 @@ impl event::EventHandler for MainState {
                 pass.draw_indexed(0..n_t, 0, 0..1);
             }
         }
+        ctx.gfx.queue.submit([enc.finish()]);
 
-        // ---- HUD（ggez 2D，覆盖在体素画面之上；ggez 负责 present）----
-        let mut canvas = graphics::Canvas::from_frame(ctx, None);
-        let hud = format!(
-            "voxel_render demo | {:.0} FPS\n\
-             mesher: greedy | quads: {} opaque + {} transp\n\
-             [L] wireframe: {} | [LMB] capture [Esc] release\n\
-             WASD move | Space/Shift up/down | mouse look",
-            ctx.time.fps(),
-            self.opaque_quads,
-            self.transp_quads,
-            if self.wireframe { "on" } else { "off" },
-        );
-        canvas.draw(
-            &graphics::Text::new(hud),
-            Vec3::new(10.0, 10.0, 0.0).truncate(),
-        );
-        canvas.finish(ctx)
+        // ---- egui HUD 叠加（LoadOp::Load 保留体素画面；ggez 的 Canvas 由 egui 替代）----
+        if let Some(egui_state) = ctx.egui.as_mut() {
+            egui_state.render(&ctx.gfx, &frame)?;
+        }
+        frame.present();
+        Ok(())
     }
 
-    fn resize_event(&mut self, _ctx: &mut Context, width: f32, height: f32) -> GameResult {
+    fn resize_event(&mut self, ctx: &mut Context, width: f32, height: f32) -> GameResult {
         self.aspect = width / height.max(1.0);
+        // MSAA 渲染目标尺寸跟随窗口（bootstarp 无自动 resize，须重建）。
+        self.recreate_msaa(ctx, width, height);
         Ok(())
     }
 
@@ -1363,22 +1440,19 @@ impl event::EventHandler for MainState {
     fn key_down_event(
         &mut self,
         ctx: &mut Context,
-        input: KeyInput,
+        input: KeyEvent,
         _repeated: bool,
     ) -> GameResult {
-        use ggez::winit::keyboard::NamedKey;
-        match &input.event.logical_key {
+        match &input.logical_key {
             Key::Character(c) if c.eq_ignore_ascii_case("l") => {
                 self.wireframe = !self.wireframe;
             }
             // 释放鼠标：显示光标、取消锁定（仅在已捕获时）。
             Key::Named(NamedKey::Escape) if self.captured => {
                 self.captured = false;
-                ctx.gfx
-                    .window()
-                    .set_cursor_grab(ggez::winit::window::CursorGrabMode::None)
-                    .map_err(|e| ggez::GameError::WindowError(e.to_string()))?;
-                mouse::set_cursor_hidden(ctx, false);
+                ctx.gfx.window.set_cursor_grab(CursorGrabMode::None)?;
+                // winit 0.30：set_cursor_visible 返回 ()（grab 才返回 Result）。
+                ctx.gfx.window.set_cursor_visible(true);
             }
             _ => {}
         }
@@ -1396,12 +1470,12 @@ impl event::EventHandler for MainState {
         if button == MouseButton::Left && !self.captured {
             self.captured = true;
             // Locked：光标固定原位，持续上报设备位移（raw_mouse_motion_event）。
-            // 不用 ggez 的 set_cursor_grabbed（Windows 下是 Confined，光标卡边缘后位移归零）。
+            // 不用 Confined（光标卡边缘后位移归零）。
             ctx.gfx
-                .window()
-                .set_cursor_grab(ggez::winit::window::CursorGrabMode::Locked)
-                .map_err(|e| ggez::GameError::WindowError(e.to_string()))?;
-            mouse::set_cursor_hidden(ctx, true);
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)?;
+            // winit 0.30：set_cursor_visible 返回 ()（grab 才返回 Result）。
+            ctx.gfx.window.set_cursor_visible(false);
         }
         Ok(())
     }

@@ -16,13 +16,14 @@
 //! - tex1 回退 = blocktype，texscale 仅 128 项，blocktype > 127 时着色器按 `& 127` 查缩放；
 //! - 调色板染色（color）、texlerp 双纹理混合、AO 输入、multi-mesh selector 本示例不覆盖。
 
-use bootstarp::event;
-use bootstarp::winit::event::{KeyEvent, MouseButton};use bootstarp::winit::keyboard::{Key, KeyCode, NamedKey};
-use bootstarp::winit::window::CursorGrabMode;
-use bootstarp::{Context, ContextBuilder, GameResult, WindowMode};
+use bootstarp_render::event;
+use bootstarp_render::winit::event::{KeyEvent, MouseButton};
+use bootstarp_render::winit::keyboard::{Key, KeyCode, NamedKey};
+use bootstarp_render::winit::window::CursorGrabMode;
+use bootstarp_render::{Context, ContextBuilder, GameResult, WindowMode};
+use glam::Vec3;
 use glam::camera::rh::proj::directx;
 use glam::camera::rh::view::look_at_mat4;
-use glam::Vec3;
 use voxel_render::encode::{WORDS_PER_QUAD, quad_index_buffer};
 use voxel_render::greedy::GreedyMesher;
 use voxel_render::input::{GeoSource, Input, Tex1Source};
@@ -32,7 +33,7 @@ use voxel_render::uniforms;
 use wgpu::util::DeviceExt;
 
 // egui（bootstarp feature = "egui"，dev-dependencies 已固定启用）。
-use bootstarp::egui;
+use bootstarp_render::egui;
 
 fn main() -> GameResult {
     let (conf, event_loop) = ContextBuilder::new("voxel_render_demo", "isleward")
@@ -143,7 +144,7 @@ impl World {
         // 树冠底部在树干顶端之上（base+trunk_h+1），树冠中心 = 底部+2。
         // 树冠内部树干贯穿到树冠顶部之下 1 格（树顶不露原木截面）。
         let canopy_base = base + trunk_h + 1; // 树冠底部 z
-        let canopy_center = canopy_base + 2;   // 树冠中心 z
+        let canopy_center = canopy_base + 2; // 树冠中心 z
         // 树冠内部树干：canopy_base ..= canopy_center+1（顶部 dz=2 格留给树叶）
         for z in canopy_base..=(canopy_center + 1) {
             if z <= WORLD_Z {
@@ -268,7 +269,11 @@ impl World {
             }
         });
 
-        (opaque, transp, gm.bounds().expect("demo scene is not empty"))
+        (
+            opaque,
+            transp,
+            gm.bounds().expect("demo scene is not empty"),
+        )
     }
 
     /// 判定 quad 是否属于 Transp 体素的面（进透明桶，cull none + alpha 混合）。
@@ -716,8 +721,7 @@ impl MainState {
         println!(
             "meshed (greedy): {opaque_quads} opaque quads, {transp_quads} transp quads, \
              bounds = {:?} .. {:?}",
-            bounds.min,
-            bounds.max,
+            bounds.min, bounds.max,
         );
 
         let device = &ctx.gfx.device;
@@ -1477,9 +1481,7 @@ impl event::EventHandler for MainState {
             self.captured = true;
             // Locked：光标固定原位，持续上报设备位移（raw_mouse_motion_event）。
             // 不用 Confined（光标卡边缘后位移归零）。
-            ctx.gfx
-                .window
-                .set_cursor_grab(CursorGrabMode::Locked)?;
+            ctx.gfx.window.set_cursor_grab(CursorGrabMode::Locked)?;
             // winit 0.30：set_cursor_visible 返回 ()（grab 才返回 Result）。
             ctx.gfx.window.set_cursor_visible(false);
         }

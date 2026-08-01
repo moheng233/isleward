@@ -11,7 +11,7 @@ thiserror = "2.0.19"
 naga = { version = "30", features = ["wgsl-in"] }
 # bootstarp_demo 示例：bootstarp（winit 0.30 + wgpu 30），egui 提供 HUD。
 # 不启用 bootstarp 默认的 audio（demo 无音频需求）。
-bootstarp = { path = "../bootstarp", default-features = false, features = ["egui"] }
+bootstarp_render = { path = "../bootstarp_render", default-features = false, features = ["egui"] }
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 # 数学库（相机投影/视图矩阵）；显式锁定 0.32.1（0.32 系列最新）

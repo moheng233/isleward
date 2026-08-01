@@ -4,9 +4,9 @@
 //! 启用 egui HUD：`cargo run -p bootstarp --example triangle --features egui`
 
 #[cfg(feature = "egui")]
-use bootstarp::egui_ui::egui;
-use bootstarp::event::{self, EventHandler};
-use bootstarp::{Context, ContextBuilder, GameResult, WindowMode};
+use bootstarp_render::egui_ui::egui;
+use bootstarp_render::event::{self, EventHandler};
+use bootstarp_render::{Context, ContextBuilder, GameResult, WindowMode};
 
 struct Tri {
     pipeline: wgpu::RenderPipeline,

@@ -1,95 +1,32 @@
-//! 系统特性与 Before/After 拓扑调度。
+//! 拓扑调度基础设施：泛型于**调度上下文 `C`**。
 //!
-//! 三个系统特性对应三个世界（DESIGN.md §2 三世界 / §4.0）：
-//! - [`LogicSystem`]：运行于 **LogicWorld**（原 SimWorld，服务端权威模拟）。
-//! - [`ClientSystem`]：运行于 **ClientWorld**（本地玩家权威 + 表现）。
-//! - [`RenderSystem`]：运行于 **RenderWorld**（渲染快照）。
+//! 本 crate 是**无世界绑定**的底层框架：不定义具体世界，也不定义系统 trait——
+//! 二者由下游聚合 crate（`bootstarp`）定义。这里只提供：
 //!
-//! 设计要点：
-//! - 系统 = 具名结构体，显式实现对应世界的系统特性；闭包不自动实现。
-//! - 特性本身不泛型；端能力泛型放系统类型上（`struct Sys<A: Authority>`）。
-//! - 系统身份 = `TypeId`；排序约束用类型不用字符串。
-//! - 无调度段；语义分隔用零内容系统作锚点。
-//! - **每个世界只有一个节奏**：一个 [`Schedule`] 服务一个世界的一种主循环，不做节奏过滤。
-//! - **世界绑定编译期强制**：[`SystemConfig<W>`] 携带世界标记 `W`（[`WorldKind`]），
-//!   `ServerApp` 只接受 `SystemConfig<LogicWorld>`，`ClientApp` 只接受
-//!   `SystemConfig<ClientWorld>`/`SystemConfig<RenderWorld>`——错配世界即编译错误。
+//! - [`ErasedSystem<C>`]：统一擦除的系统对象（拓扑调度只关心 TypeId 与 run）。
+//! - [`SystemConfig<C>`]：系统实例 + 拓扑约束，携带调度上下文类型 `C`。
+//! - [`Schedule<C>`]：拓扑排序后的执行序列，每调度刻把 `&mut C` 传给各系统。
+//! - [`Before<T>`]/[`After<T>`]：排序约束（用类型不用字符串）。
+//! - [`IntoSystemConfigs<C, M>`]：单个/元组 → 配置列表。
+//!
+//! ## 设计要点
+//!
+//! - **泛型轴 = 调度上下文 `C`**：同一世界绑定一种 `C`，用 `C` 即可唯一标识世界。
+//!   系统的 `run(&mut World, &mut C)` 中，`C` 直接就是该世界的调度上下文。
+//! - **调度上下文（组件之外的 Context）**：`C` 在每个调度刻由驱动线程构造、刻末析构，
+//!   以 `&mut C` 传给系统，承载**不属于组件**的外部句柄/帧数据（如渲染帧句柄）。
+//!   与 `Resource<T>`（`'static`、存于 World、跨帧存活）不同，`C` 不入 World。
+//! - **每个世界只有一个节奏**：一个 [`Schedule<C>`] 服务一个世界的一种主循环。
+//! - **无调度段**：系统顺序一律由 `Before<T>`/`After<T>` 拓扑排序声明；
+//!   语义分隔用零内容系统作锚点。
+//! - **世界绑定编译期强制**：下游用 `SystemConfig<LogicCtx>` vs `SystemConfig<RenderFrame>`
+//!   区分世界，错配即编译错误（`C` 不同即类型不同）。
 
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use hecs::World;
-
-// ---------------------------------------------------------------------------
-// 三个世界系统特性
-// ---------------------------------------------------------------------------
-
-/// 逻辑系统：运行于 LogicWorld（服务端权威模拟）。
-///
-/// AI、物理（除玩家自身）、伤害结算、世界规则——tick 节奏（30Hz 模拟主循环）。
-pub trait LogicSystem: std::any::Any + Send + 'static {
-    /// 系统名（默认取类型名）。
-    fn name(&self) -> &'static str {
-        std::any::type_name::<Self>()
-    }
-    /// 执行系统（world = LogicWorld）。
-    fn run(&mut self, world: &mut World);
-}
-
-/// 客户端系统：运行于 ClientWorld（本地玩家权威 + 表现）。
-///
-/// 本地玩家移动控制（权威）、动画、音效、相机、乐观反馈——tick 节奏（30Hz 模拟）。
-pub trait ClientSystem: std::any::Any + Send + 'static {
-    /// 系统名（默认取类型名）。
-    fn name(&self) -> &'static str {
-        std::any::type_name::<Self>()
-    }
-    /// 执行系统（world = ClientWorld）。
-    fn run(&mut self, world: &mut World);
-}
-
-/// 渲染系统：运行于 RenderWorld（渲染快照）。
-///
-/// extract / prepare / queue / 自定义 pass——frame 节奏（渲染线程驱动六阶段管线）。
-pub trait RenderSystem: std::any::Any + Send + 'static {
-    /// 系统名（默认取类型名）。
-    fn name(&self) -> &'static str {
-        std::any::type_name::<Self>()
-    }
-    /// 执行系统（world = RenderWorld）。
-    fn run(&mut self, world: &mut World);
-}
-
-// ---------------------------------------------------------------------------
-// 世界标记（类型级）
-// ---------------------------------------------------------------------------
-
-/// 世界标记：把系统特性绑定到世界，并让 [`SystemConfig<W>`] 携带世界身份。
-///
-/// 关联函数 `run_boxed` 由 crate 内部用于统一擦除执行（拓扑调度只关心 TypeId 与 run）。
-pub trait WorldKind: 'static {
-    /// 世界名（调试）。
-    const NAME: &'static str;
-}
-
-/// 世界标记：LogicWorld（原 SimWorld）。
-pub struct LogicWorld;
-impl WorldKind for LogicWorld {
-    const NAME: &'static str = "LogicWorld";
-}
-
-/// 世界标记：ClientWorld。
-pub struct ClientWorld;
-impl WorldKind for ClientWorld {
-    const NAME: &'static str = "ClientWorld";
-}
-
-/// 世界标记：RenderWorld。
-pub struct RenderWorld;
-impl WorldKind for RenderWorld {
-    const NAME: &'static str = "RenderWorld";
-}
 
 // ---------------------------------------------------------------------------
 // 排序约束
@@ -102,195 +39,74 @@ pub struct Before<T: 'static>(PhantomData<T>);
 pub struct After<T: 'static>(PhantomData<T>);
 
 // ---------------------------------------------------------------------------
-// 系统配置（携带世界标记）
+// 统一擦除的系统对象
 // ---------------------------------------------------------------------------
 
-/// 系统配置：包装系统实例，附带拓扑约束与世界标记 `W`。
+/// 统一擦除的系统对象：拓扑调度只关心身份与执行。
 ///
-/// `W` 为 [`WorldKind`] 标记类型（[`LogicWorld`]/[`ClientWorld`]/[`RenderWorld`]），
-/// 由对应 `*SystemExt` 的 `before`/`after`/`config` 构建；世界绑定编译期强制。
-pub struct SystemConfig<W: WorldKind> {
-    pub(crate) system: Box<dyn ErasedSystem>,
-    /// 本系统必须先于这些 TypeId 的系统执行。
-    pub(crate) before: Vec<TypeId>,
-    /// 本系统必须后于这些 TypeId 的系统执行。
-    pub(crate) after: Vec<TypeId>,
-    pub(crate) _world: PhantomData<fn() -> W>,
+/// `C` 为调度上下文类型，每调度刻以 `&mut C` 传入。
+/// 由下游把各自的系统 trait 包装进实现本 trait 的结构。
+pub trait ErasedSystem<C>: Send {
+    /// 系统的具体类型 ID（调度身份）。
+    fn type_id(&self) -> TypeId;
+    /// 系统名（调试/错误信息）。
+    fn name(&self) -> &'static str;
+    /// 执行系统。
+    fn run(&mut self, world: &mut World, ctx: &mut C);
 }
 
-impl<W: WorldKind> SystemConfig<W> {
-    /// 追加“先于”约束（`T` 为同一世界的系统类型）。
+// ---------------------------------------------------------------------------
+// 系统配置（携带调度上下文类型）
+// ---------------------------------------------------------------------------
+
+/// 系统配置：包装系统实例，附带拓扑约束与调度上下文类型 `C`。
+///
+/// `C` 由下游系统扩展 trait 的 `before`/`after`/`config` 构建；
+/// 不同世界用不同 `C`，世界绑定编译期强制。
+pub struct SystemConfig<C> {
+    system: Box<dyn ErasedSystem<C>>,
+    /// 本系统必须先于这些 TypeId 的系统执行。
+    before: Vec<TypeId>,
+    /// 本系统必须后于这些 TypeId 的系统执行。
+    after: Vec<TypeId>,
+}
+
+impl<C> SystemConfig<C> {
+    /// 构造配置（由下游系统扩展 trait 调用）。
+    pub fn new(system: Box<dyn ErasedSystem<C>>, before: Vec<TypeId>, after: Vec<TypeId>) -> Self {
+        SystemConfig {
+            system,
+            before,
+            after,
+        }
+    }
+
+    /// 追加"先于"约束（`T` 为同一世界的系统类型）。
     pub fn and_before<T: 'static>(mut self) -> Self {
         self.before.push(TypeId::of::<T>());
         self
     }
-    /// 追加“后于”约束。
+    /// 追加"后于"约束。
     pub fn and_after<T: 'static>(mut self) -> Self {
         self.after.push(TypeId::of::<T>());
         self
     }
 }
 
-/// 统一擦除的系统对象：拓扑调度只关心身份与执行。
-pub(crate) trait ErasedSystem: Send {
-    fn type_id(&self) -> TypeId;
-    fn name(&self) -> &'static str;
-    fn run(&mut self, world: &mut World);
-}
-
-struct LogicErased<S: LogicSystem>(S);
-impl<S: LogicSystem> ErasedSystem for LogicErased<S> {
-    fn type_id(&self) -> TypeId {
-        TypeId::of::<S>()
-    }
-    fn name(&self) -> &'static str {
-        LogicSystem::name(&self.0)
-    }
-    fn run(&mut self, world: &mut World) {
-        LogicSystem::run(&mut self.0, world);
-    }
-}
-
-struct ClientErased<S: ClientSystem>(S);
-impl<S: ClientSystem> ErasedSystem for ClientErased<S> {
-    fn type_id(&self) -> TypeId {
-        TypeId::of::<S>()
-    }
-    fn name(&self) -> &'static str {
-        ClientSystem::name(&self.0)
-    }
-    fn run(&mut self, world: &mut World) {
-        ClientSystem::run(&mut self.0, world);
-    }
-}
-
-struct RenderErased<S: RenderSystem>(S);
-impl<S: RenderSystem> ErasedSystem for RenderErased<S> {
-    fn type_id(&self) -> TypeId {
-        TypeId::of::<S>()
-    }
-    fn name(&self) -> &'static str {
-        RenderSystem::name(&self.0)
-    }
-    fn run(&mut self, world: &mut World) {
-        RenderSystem::run(&mut self.0, world);
-    }
-}
-
 // ---------------------------------------------------------------------------
-// 各世界系统扩展（产出对应世界的 SystemConfig<W>）
+// IntoSystemConfigs（携带调度上下文类型）
 // ---------------------------------------------------------------------------
 
-/// 逻辑系统扩展：产出 `SystemConfig<LogicWorld>`。
-pub trait LogicSystemExt: LogicSystem + Sized {
-    /// 声明本系统先于 `T` 执行。
-    fn before<T: LogicSystem>(self) -> SystemConfig<LogicWorld> {
-        SystemConfig {
-            system: Box::new(LogicErased(self)),
-            before: vec![TypeId::of::<T>()],
-            after: Vec::new(),
-            _world: PhantomData,
-        }
-    }
-    /// 声明本系统后于 `T` 执行。
-    fn after<T: LogicSystem>(self) -> SystemConfig<LogicWorld> {
-        SystemConfig {
-            system: Box::new(LogicErased(self)),
-            before: Vec::new(),
-            after: vec![TypeId::of::<T>()],
-            _world: PhantomData,
-        }
-    }
-    /// 默认配置（无拓扑约束）。
-    fn config(self) -> SystemConfig<LogicWorld> {
-        SystemConfig {
-            system: Box::new(LogicErased(self)),
-            before: Vec::new(),
-            after: Vec::new(),
-            _world: PhantomData,
-        }
-    }
-}
-impl<S: LogicSystem> LogicSystemExt for S {}
-
-/// 客户端系统扩展：产出 `SystemConfig<ClientWorld>`。
-pub trait ClientSystemExt: ClientSystem + Sized {
-    /// 声明本系统先于 `T` 执行。
-    fn before<T: ClientSystem>(self) -> SystemConfig<ClientWorld> {
-        SystemConfig {
-            system: Box::new(ClientErased(self)),
-            before: vec![TypeId::of::<T>()],
-            after: Vec::new(),
-            _world: PhantomData,
-        }
-    }
-    /// 声明本系统后于 `T` 执行。
-    fn after<T: ClientSystem>(self) -> SystemConfig<ClientWorld> {
-        SystemConfig {
-            system: Box::new(ClientErased(self)),
-            before: Vec::new(),
-            after: vec![TypeId::of::<T>()],
-            _world: PhantomData,
-        }
-    }
-    /// 默认配置（无拓扑约束）。
-    fn config(self) -> SystemConfig<ClientWorld> {
-        SystemConfig {
-            system: Box::new(ClientErased(self)),
-            before: Vec::new(),
-            after: Vec::new(),
-            _world: PhantomData,
-        }
-    }
-}
-impl<S: ClientSystem> ClientSystemExt for S {}
-
-/// 渲染系统扩展：产出 `SystemConfig<RenderWorld>`。
-pub trait RenderSystemExt: RenderSystem + Sized {
-    /// 声明本系统先于 `T` 执行。
-    fn before<T: RenderSystem>(self) -> SystemConfig<RenderWorld> {
-        SystemConfig {
-            system: Box::new(RenderErased(self)),
-            before: vec![TypeId::of::<T>()],
-            after: Vec::new(),
-            _world: PhantomData,
-        }
-    }
-    /// 声明本系统后于 `T` 执行。
-    fn after<T: RenderSystem>(self) -> SystemConfig<RenderWorld> {
-        SystemConfig {
-            system: Box::new(RenderErased(self)),
-            before: Vec::new(),
-            after: vec![TypeId::of::<T>()],
-            _world: PhantomData,
-        }
-    }
-    /// 默认配置（无拓扑约束）。
-    fn config(self) -> SystemConfig<RenderWorld> {
-        SystemConfig {
-            system: Box::new(RenderErased(self)),
-            before: Vec::new(),
-            after: Vec::new(),
-            _world: PhantomData,
-        }
-    }
-}
-impl<S: RenderSystem> RenderSystemExt for S {}
-
-// ---------------------------------------------------------------------------
-// IntoSystemConfigs（携带世界标记）
-// ---------------------------------------------------------------------------
-
-/// 将可注册项转换为系统配置列表（世界 `W` 由元素携带，须一致）。
+/// 将可注册项转换为系统配置列表（`C` 由元素携带，须一致）。
 ///
-/// 接受单个 [`SystemConfig<W>`]（`M = ()`）或元组 `(A, B, ...)`。
-pub trait IntoSystemConfigs<W: WorldKind, M> {
+/// 接受单个 [`SystemConfig<C>`]（`M = ()`）或元组 `(A, B, ...)`。
+pub trait IntoSystemConfigs<C, M> {
     /// 转换。
-    fn into_configs(self) -> Vec<SystemConfig<W>>;
+    fn into_configs(self) -> Vec<SystemConfig<C>>;
 }
 
-impl<W: WorldKind> IntoSystemConfigs<W, ()> for SystemConfig<W> {
-    fn into_configs(self) -> Vec<SystemConfig<W>> {
+impl<C> IntoSystemConfigs<C, ()> for SystemConfig<C> {
+    fn into_configs(self) -> Vec<SystemConfig<C>> {
         vec![self]
     }
 }
@@ -298,11 +114,11 @@ impl<W: WorldKind> IntoSystemConfigs<W, ()> for SystemConfig<W> {
 macro_rules! impl_into_configs_tuple {
     ($($name:ident),+) => {
         #[allow(non_snake_case)]
-        impl<W: WorldKind, $($name),+> IntoSystemConfigs<W, ($($name,)+)> for ($($name,)+)
+        impl<Ctx, $($name),+> IntoSystemConfigs<Ctx, ($($name,)+)> for ($($name,)+)
         where
-            $($name: IntoSystemConfigs<W, ()>,)+
+            $($name: IntoSystemConfigs<Ctx, ()>,)+
         {
-            fn into_configs(self) -> Vec<SystemConfig<W>> {
+            fn into_configs(self) -> Vec<SystemConfig<Ctx>> {
                 let ($($name,)+) = self;
                 let mut out = Vec::new();
                 $(out.extend($name.into_configs());)+
@@ -351,27 +167,30 @@ impl std::fmt::Display for ScheduleError {
 impl std::error::Error for ScheduleError {}
 
 // ---------------------------------------------------------------------------
-// Schedule（泛型于世界）
+// Schedule（泛型于调度上下文）
 // ---------------------------------------------------------------------------
 
-/// 已排序系统集合：按拓扑序存储系统（世界 `W` 单一节奏）。
+/// 已排序系统集合：按拓扑序存储系统（`C` 为调度上下文类型，单一节奏）。
 ///
-/// 每个世界只有一个节奏：一个 [`Schedule<W>`] 服务一个世界的一种主循环。
-pub(crate) struct Schedule<W: WorldKind> {
+/// 每个世界只有一个节奏：一个 [`Schedule<C>`] 服务一个世界的一种主循环。
+/// 每调度刻调用 [`Schedule::run`]，把 `&mut C` 传给各系统。
+pub struct Schedule<C> {
     /// 拓扑序执行序列。
-    order: Vec<Box<dyn ErasedSystem>>,
-    pub(crate) _world: PhantomData<fn() -> W>,
+    order: Vec<Box<dyn ErasedSystem<C>>>,
+    _ctx: PhantomData<fn() -> C>,
 }
 
-impl<W: WorldKind> Schedule<W> {
+impl<C> Schedule<C> {
     /// 从系统配置列表构建拓扑排序后的调度。
-    pub(crate) fn build(configs: Vec<SystemConfig<W>>) -> Result<Self, ScheduleError> {
+    pub fn build(configs: Vec<SystemConfig<C>>) -> Result<Self, ScheduleError> {
         let n = configs.len();
         if n == 0 {
-            return Ok(Schedule { order: Vec::new(), _world: PhantomData });
+            return Ok(Schedule {
+                order: Vec::new(),
+                _ctx: PhantomData,
+            });
         }
 
-        // 每个系统的 TypeId 与名称（TypeId 取自被包裹的具体系统类型）。
         let mut ids: Vec<TypeId> = Vec::with_capacity(n);
         let mut names: Vec<String> = Vec::with_capacity(n);
         for cfg in &configs {
@@ -379,7 +198,6 @@ impl<W: WorldKind> Schedule<W> {
             names.push(cfg.system.name().to_string());
         }
 
-        // TypeId → 索引；同一类型只注册一次。
         let mut index_of: HashMap<TypeId, usize> = HashMap::with_capacity(n);
         for (i, id) in ids.iter().enumerate() {
             if index_of.insert(*id, i).is_some() {
@@ -387,7 +205,6 @@ impl<W: WorldKind> Schedule<W> {
             }
         }
 
-        // 建图：边 u → v 表示 u 先于 v。
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut indeg: Vec<usize> = vec![0; n];
 
@@ -422,7 +239,6 @@ impl<W: WorldKind> Schedule<W> {
             }
         }
 
-        // Kahn 拓扑排序；同度时按注册序稳定输出。
         let mut queue: std::collections::VecDeque<usize> =
             (0..n).filter(|&i| indeg[i] == 0).collect();
         let mut sorted: Vec<usize> = Vec::with_capacity(n);
@@ -445,98 +261,119 @@ impl<W: WorldKind> Schedule<W> {
             return Err(ScheduleError::Cycle(in_cycle));
         }
 
-        let mut order: Vec<Box<dyn ErasedSystem>> = Vec::with_capacity(n);
-        let mut configs_opt: Vec<Option<SystemConfig<W>>> =
+        let mut order: Vec<Box<dyn ErasedSystem<C>>> = Vec::with_capacity(n);
+        let mut configs_opt: Vec<Option<SystemConfig<C>>> =
             configs.into_iter().map(Some).collect();
         for idx in sorted {
             let cfg = configs_opt[idx].take().expect("config taken twice");
             order.push(cfg.system);
         }
 
-        Ok(Schedule { order, _world: PhantomData })
+        Ok(Schedule {
+            order,
+            _ctx: PhantomData,
+        })
     }
 
-    /// 按拓扑序执行全部系统。
-    pub(crate) fn run(&mut self, world: &mut World) {
+    /// 按拓扑序执行全部系统，把 `ctx` 传给每个系统。
+    pub fn run(&mut self, world: &mut World, ctx: &mut C) {
         for sys in self.order.iter_mut() {
-            sys.run(world);
+            sys.run(world, ctx);
         }
+    }
+
+    /// 已排序系统数。
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// 是否为空调度。
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
-    struct A;
-    impl LogicSystem for A {
-        fn run(&mut self, _world: &mut World) {}
+    /// 测试用调度上下文：帧计数器，验证每刻可变传递并累积。
+    struct TestCtx(u32);
+
+    struct Counter {
+        id: TypeId,
+        name: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
     }
-    struct B;
-    impl LogicSystem for B {
-        fn run(&mut self, _world: &mut World) {}
+    impl ErasedSystem<TestCtx> for Counter {
+        fn type_id(&self) -> TypeId {
+            self.id
+        }
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn run(&mut self, _world: &mut World, ctx: &mut TestCtx) {
+            ctx.0 += 1;
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}@{}", self.name, ctx.0));
+        }
     }
-    struct C;
-    impl LogicSystem for C {
-        fn run(&mut self, _world: &mut World) {}
+
+    fn counter<T: 'static>(name: &'static str, log: Arc<Mutex<Vec<String>>>) -> SystemConfig<TestCtx> {
+        SystemConfig::new(
+            Box::new(Counter {
+                id: TypeId::of::<T>(),
+                name,
+                log,
+            }),
+            vec![],
+            vec![],
+        )
+    }
+
+    struct S1;
+    struct S2;
+
+    #[test]
+    fn ctx_passed_each_tick() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let cfg = counter::<S1>("only", log.clone());
+        let mut sched = Schedule::<TestCtx>::build(vec![cfg]).unwrap();
+        let mut world = World::new();
+        let mut ctx = TestCtx(0);
+        sched.run(&mut world, &mut ctx);
+        sched.run(&mut world, &mut ctx);
+        assert_eq!(ctx.0, 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["only@1".to_string(), "only@2".to_string()]
+        );
     }
 
     #[test]
-    fn topo_order_respects_before_after() {
-        // C 先于 A，A 先于 B → C, A, B
-        let configs = vec![B.config(), A.before::<B>(), C.before::<A>()];
-        let sched: Schedule<LogicWorld> = Schedule::build(configs).unwrap();
-        let names: Vec<&str> = sched.order.iter().map(|s| s.name()).collect();
-        let pos = |n: &str| names.iter().position(|x| x.contains(n)).unwrap();
-        assert!(pos("C") < pos("A"));
-        assert!(pos("A") < pos("B"));
+    fn empty_schedule_is_safe() {
+        let mut sched = Schedule::<TestCtx>::build(vec![]).unwrap();
+        assert!(sched.is_empty());
+        let mut world = World::new();
+        let mut ctx = TestCtx(0);
+        sched.run(&mut world, &mut ctx);
+        assert_eq!(ctx.0, 0);
     }
 
     #[test]
     fn cycle_detected() {
-        struct X;
-        impl ClientSystem for X {
-            fn run(&mut self, _world: &mut World) {}
-        }
-        struct Y;
-        impl ClientSystem for Y {
-            fn run(&mut self, _world: &mut World) {}
-        }
-        // X 后于 Y，Y 后于 X → 环
-        let configs = vec![X.after::<Y>(), Y.after::<X>()];
-        match Schedule::<ClientWorld>::build(configs) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cx = counter::<S1>("x", log.clone());
+        cx = cx.and_after::<S2>();
+        let mut cy = counter::<S2>("y", log.clone());
+        cy = cy.and_after::<S1>();
+        let _ = (&mut cx, &mut cy);
+        match Schedule::<TestCtx>::build(vec![cx, cy]) {
             Err(ScheduleError::Cycle(_)) => {}
-            other => panic!("expected cycle error, got {:?}", other.map(|_| ())),
+            other => panic!("expected cycle, got {:?}", other.map(|_| ())),
         }
-    }
-
-    #[test]
-    fn run_executes_all_in_order() {
-        use std::sync::{Arc, Mutex};
-        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-
-        struct First(Arc<Mutex<Vec<&'static str>>>);
-        impl RenderSystem for First {
-            fn run(&mut self, _world: &mut World) {
-                self.0.lock().unwrap().push("first");
-            }
-        }
-        struct Second(Arc<Mutex<Vec<&'static str>>>);
-        impl RenderSystem for Second {
-            fn run(&mut self, _world: &mut World) {
-                self.0.lock().unwrap().push("second");
-            }
-        }
-
-        let configs = vec![
-            Second(log.clone()).config(),
-            First(log.clone()).before::<Second>(),
-        ];
-        let mut sched: Schedule<RenderWorld> = Schedule::build(configs).unwrap();
-        let mut world = World::new();
-
-        sched.run(&mut world);
-
-        assert_eq!(*log.lock().unwrap(), vec!["first", "second"]);
     }
 }

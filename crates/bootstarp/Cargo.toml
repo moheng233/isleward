@@ -1,0 +1,20 @@
+[package]
+name = "bootstarp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bootstarp_render = { path = "../bootstarp_render" }
+bootstarp_ecs = { path = "../bootstarp_ecs" }
+bootstarp_net = { path = "../bootstarp_net" }
+log = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[features]
+default = ["local"]
+# Loopback 传输（单机/房主，铁律二）
+local = ["bootstarp_net/local"]
+# Renet 传输（多人远端）
+renet = ["bootstarp_net/renet"]
+# 转发渲染框架的 egui 集成
+egui = ["bootstarp_render/egui"]

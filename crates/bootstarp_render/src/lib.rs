@@ -6,7 +6,7 @@
 //! ## 快速开始
 //!
 //! ```no_run
-//! use bootstarp::*;
+//! use bootstarp_render::*;
 //!
 //! struct MyGame;
 //!

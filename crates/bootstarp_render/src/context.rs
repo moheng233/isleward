@@ -59,7 +59,7 @@ impl std::fmt::Debug for Context {
 /// # 示例
 ///
 /// ```no_run
-/// use bootstarp::{ContextBuilder, WindowMode};
+/// use bootstarp_render::{ContextBuilder, WindowMode};
 ///
 /// let (conf, event_loop) = ContextBuilder::new("my_game", "author")
 ///     .window_mode(WindowMode::default().dimensions(1024.0, 768.0))

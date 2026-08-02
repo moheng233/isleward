@@ -15,8 +15,8 @@ pub struct GraphicsContext {
     pub device: wgpu::Device,
     /// wgpu 命令队列
     pub queue: wgpu::Queue,
-    /// wgpu 表面
-    pub surface: wgpu::Surface<'static>,
+    /// wgpu 表面（Arc 共享：可克隆出 'static 句柄供渲染世界调度上下文持有）
+    pub surface: Arc<wgpu::Surface<'static>>,
     /// 表面配置
     pub config: wgpu::SurfaceConfiguration,
     /// 窗口物理尺寸
@@ -87,7 +87,7 @@ impl GraphicsContext {
             window,
             device,
             queue,
-            surface,
+            surface: Arc::new(surface),
             config,
             size,
             surface_format,

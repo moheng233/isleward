@@ -17,9 +17,9 @@
 //! ```no_run
 //! # #[cfg(feature = "egui")]
 //! # {
-//! use bootstarp::egui_ui::{egui, EguiState};
-//! use bootstarp::event::EventHandler;
-//! use bootstarp::{Context, GameResult};
+//! use bootstarp_render::egui_ui::{egui, EguiState};
+//! use bootstarp_render::event::EventHandler;
+//! use bootstarp_render::{Context, GameResult};
 //!
 //! struct MyGame {
 //!     egui: EguiState,
@@ -149,7 +149,7 @@ impl EguiState {
     /// ```no_run
     /// # #[cfg(feature = "egui")]
     /// # {
-    /// use bootstarp::egui_ui::{egui, EguiState};
+    /// use bootstarp_render::egui_ui::{egui, EguiState};
     /// # let mut egui_state: EguiState = unimplemented!();
     /// # let raw = egui::RawInput::default();
     /// egui_state.run(raw, |ui| {

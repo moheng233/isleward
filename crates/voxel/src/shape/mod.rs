@@ -43,6 +43,8 @@
 
 use std::sync::LazyLock;
 
+use simba::simd::{f32x8, SimdBool, SimdComplexField, SimdPartialOrd, SimdRealField, SimdValue};
+
 use crate::consts::*;
 
 mod adjacency;
@@ -304,36 +306,36 @@ struct ShapeSpec {
 }
 
 impl ShapeSpec {
-    /// 下表面高度。
+    /// 下表面高度（车道泛型：`f32` 标量或 `f32x8` SIMD）。
     #[inline]
-    fn l(&self, x: f32, y: f32) -> f32 {
-        let fx = self.lx.a * x + self.lx.b;
-        let fy = self.ly.a * y + self.ly.b;
-        combine(self.lu, fx, fy).clamp(0.0, 1.0)
+    fn l<T: SimdRealField>(&self, x: T, y: T) -> T {
+        let fx = T::from_subset(&self.lx.a) * x + T::from_subset(&self.lx.b);
+        let fy = T::from_subset(&self.ly.a) * y + T::from_subset(&self.ly.b);
+        combine(self.lu, fx, fy).simd_clamp(T::from_subset(&0.0), T::from_subset(&1.0))
     }
 
-    /// 上表面高度。
+    /// 上表面高度（车道泛型）。
     #[inline]
-    fn u(&self, x: f32, y: f32) -> f32 {
-        let fx = self.ux.a * x + self.ux.b;
-        let fy = self.uy.a * y + self.uy.b;
-        combine(self.uu, fx, fy).clamp(0.0, 1.0)
+    fn u<T: SimdRealField>(&self, x: T, y: T) -> T {
+        let fx = T::from_subset(&self.ux.a) * x + T::from_subset(&self.ux.b);
+        let fy = T::from_subset(&self.uy.a) * y + T::from_subset(&self.uy.b);
+        combine(self.uu, fx, fy).simd_clamp(T::from_subset(&0.0), T::from_subset(&1.0))
     }
 
-    /// 点是否在形状内。
+    /// 点是否在形状内（车道泛型：返回 `bool` 或 SIMD 掩码）。
     #[inline]
-    fn contains(&self, x: f32, y: f32, z: f32) -> bool {
+    fn contains<T: SimdRealField + Copy>(&self, x: T, y: T, z: T) -> T::SimdBool {
         let l = self.l(x, y);
         let u = self.u(x, y);
-        z >= l && z <= u
+        z.simd_ge(l) & z.simd_le(u)
     }
 }
 
 #[inline]
-fn combine(op: Combine, a: f32, b: f32) -> f32 {
+fn combine<T: SimdRealField>(op: Combine, a: T, b: T) -> T {
     match op {
-        Combine::Min => a.min(b),
-        Combine::Max => a.max(b),
+        Combine::Min => a.simd_min(b),
+        Combine::Max => a.simd_max(b),
     }
 }
 
@@ -452,24 +454,36 @@ fn build_shapes() -> [ShapeInfo; MAX_SHAPES] {
     t
 }
 
-/// 体积分数与质心（相对格心）数值积分。
+/// 体积分数与质心（相对格心）数值积分（SIMD：z 方向 8 车道）。
+///
+/// 对每个 (x, y) 列，`l`/`u` 是该列常数（`f32x8::splat`），z 方向用一条
+/// 8 车道向量一次比较 8 个连续采样点：计数走 `bitmask + popcnt`，质心走
+/// `select + 水平求和`。采样网格与标量参考完全一致 ⇒ 体积计数精确相等
+/// （一致性测试锁定）。
 fn integrate(spec: &ShapeSpec) -> (f32, [f32; 3]) {
+    let lanes = f32x8::LANES;
     let n = INTEGRATE_N;
     let step = 1.0 / n as f32;
     let mut vol = 0u64;
     let (mut sx, mut sy, mut sz) = (0f64, 0f64, 0f64);
     for i in 0..n {
-        let x = (i as f32 + 0.5) * step;
+        let x = f32x8::splat((i as f32 + 0.5) * step);
         for j in 0..n {
-            let y = (j as f32 + 0.5) * step;
-            for k in 0..n {
-                let z = (k as f32 + 0.5) * step;
-                if spec.contains(x, y, z) {
-                    vol += 1;
-                    sx += x as f64;
-                    sy += y as f64;
-                    sz += z as f64;
-                }
+            let y = f32x8::splat((j as f32 + 0.5) * step);
+            // 列常数：l/u 只依赖 (x, y)，一次算好，16 个 z 块共享。
+            let l = spec.l(x, y);
+            let u = spec.u(x, y);
+            let mut k = 0usize;
+            while k < n {
+                let z =
+                    f32x8::from(core::array::from_fn(|lane| ((k + lane) as f32 + 0.5) * step));
+                let inside = z.simd_ge(l) & z.simd_le(u);
+                let cnt = inside.bitmask().count_ones() as u64;
+                vol += cnt;
+                sx += x.extract(0) as f64 * cnt as f64;
+                sy += y.extract(0) as f64 * cnt as f64;
+                sz += z.select(inside, f32x8::splat(0.0)).simd_horizontal_sum() as f64;
+                k += lanes;
             }
         }
     }
@@ -487,24 +501,25 @@ fn integrate(spec: &ShapeSpec) -> (f32, [f32; 3]) {
     (volume, centroid)
 }
 
-/// 面内采样：该面是否存在任何覆盖。
+/// 面内采样：该面是否存在任何覆盖（SIMD：每块 8 个采样点，`any` 早退）。
 fn face_covered(spec: &ShapeSpec, face: u8) -> bool {
+    let lanes = f32x8::LANES;
     let n = FACE_N;
     let step = 1.0 / n as f32;
-    for i in 0..n {
-        let u = (i as f32 + 0.5) * step;
-        for j in 0..n {
-            let v = (j as f32 + 0.5) * step;
+    for i in (0..n).step_by(lanes) {
+        let u = f32x8::from(core::array::from_fn(|lane| ((i + lane) as f32 + 0.5) * step));
+        for j in (0..n).step_by(lanes) {
+            let v = f32x8::from(core::array::from_fn(|lane| ((j + lane) as f32 + 0.5) * step));
             let (x, y, z) = match face {
-                FACE_NEG_X => (0.0, u, v),
-                FACE_POS_X => (1.0, u, v),
-                FACE_NEG_Y => (u, 0.0, v),
-                FACE_POS_Y => (u, 1.0, v),
-                FACE_NEG_Z => (u, v, 0.0),
-                FACE_POS_Z => (u, v, 1.0),
+                FACE_NEG_X => (f32x8::splat(0.0), u, v),
+                FACE_POS_X => (f32x8::splat(1.0), u, v),
+                FACE_NEG_Y => (u, f32x8::splat(0.0), v),
+                FACE_POS_Y => (u, f32x8::splat(1.0), v),
+                FACE_NEG_Z => (u, v, f32x8::splat(0.0)),
+                FACE_POS_Z => (u, v, f32x8::splat(1.0)),
                 _ => unreachable!("面位越界"),
             };
-            if spec.contains(x, y, z) {
+            if spec.contains(x, y, z).any() {
                 return true;
             }
         }
@@ -528,6 +543,66 @@ mod tests {
 
     fn info(s: Shape) -> &'static ShapeInfo {
         &SHAPES[s as usize]
+    }
+
+    /// 标量参考实现（神谕）：逐体素扫描积分，用于 SIMD 版逐位一致性对照。
+    fn integrate_scalar(spec: &ShapeSpec) -> (f32, [f32; 3]) {
+        let n = INTEGRATE_N;
+        let step = 1.0 / n as f32;
+        let mut vol = 0u64;
+        let (mut sx, mut sy, mut sz) = (0f64, 0f64, 0f64);
+        for i in 0..n {
+            let x = (i as f32 + 0.5) * step;
+            for j in 0..n {
+                let y = (j as f32 + 0.5) * step;
+                for k in 0..n {
+                    let z = (k as f32 + 0.5) * step;
+                    if spec.contains(x, y, z) {
+                        vol += 1;
+                        sx += x as f64;
+                        sy += y as f64;
+                        sz += z as f64;
+                    }
+                }
+            }
+        }
+        let count = (n * n * n) as f64;
+        let volume = (vol as f64 / count) as f32;
+        let centroid = if vol > 0 {
+            [
+                (sx / vol as f64 - 0.5) as f32,
+                (sy / vol as f64 - 0.5) as f32,
+                (sz / vol as f64 - 0.5) as f32,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        (volume, centroid)
+    }
+
+    /// 标量参考实现（神谕）：逐点面覆盖扫描。
+    fn face_covered_scalar(spec: &ShapeSpec, face: u8) -> bool {
+        let n = FACE_N;
+        let step = 1.0 / n as f32;
+        for i in 0..n {
+            let u = (i as f32 + 0.5) * step;
+            for j in 0..n {
+                let v = (j as f32 + 0.5) * step;
+                let (x, y, z) = match face {
+                    FACE_NEG_X => (0.0, u, v),
+                    FACE_POS_X => (1.0, u, v),
+                    FACE_NEG_Y => (u, 0.0, v),
+                    FACE_POS_Y => (u, 1.0, v),
+                    FACE_NEG_Z => (u, v, 0.0),
+                    FACE_POS_Z => (u, v, 1.0),
+                    _ => unreachable!("面位越界"),
+                };
+                if spec.contains(x, y, z) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[test]
@@ -650,5 +725,76 @@ mod tests {
             assert_close(cu[1], cd[1], 0.02, &format!("{} 翻转质心 y", up.name()));
             assert_close(cu[2], -cd[2], 0.02, &format!("{} 翻转质心 z", up.name()));
         }
+    }
+
+    #[test]
+    fn simd_integration_matches_scalar() {
+        // SIMD 版与标量神谕对照：体积计数必须精确相等（同一采样网格、同一判定），
+        // 质心因累加顺序不同允许末位浮点差（f32 水平归约引入，容差 1e-6）。
+        for (i, spec) in SPECS.iter().enumerate() {
+            let (v_simd, c_simd) = integrate(spec);
+            let (v_scalar, c_scalar) = integrate_scalar(spec);
+            assert_eq!(v_simd, v_scalar, "体积不一致（形状 {i}）");
+            for d in 0..3 {
+                assert!(
+                    (c_simd[d] - c_scalar[d]).abs() <= 1e-6,
+                    "质心不一致（形状 {i}, 轴 {d}）：SIMD={} 标量={}",
+                    c_simd[d],
+                    c_scalar[d]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_face_covered_matches_scalar() {
+        // 面覆盖判定（`any` 早退）必须与逐点扫描结果精确一致。
+        for (i, spec) in SPECS.iter().enumerate() {
+            for f in 0..6 {
+                assert_eq!(
+                    face_covered(spec, 1u8 << f),
+                    face_covered_scalar(spec, 1u8 << f),
+                    "面覆盖不一致（形状 {i}, 面 {f}）"
+                );
+            }
+        }
+    }
+
+    /// 基准报告：mean/min/加速比（SIMD 相对标量，基于 benchmark crate 采样）。
+    fn report(name: &str, simd: &[benchmark::Duration], scalar: &[benchmark::Duration]) {
+        let mean = |v: &[benchmark::Duration]| -> f64 {
+            v.iter().map(|d| d.as_nanos() as f64).sum::<f64>() / v.len() as f64
+        };
+        let min = |v: &[benchmark::Duration]| -> u128 {
+            v.iter().map(|d| d.as_nanos()).min().unwrap_or_default()
+        };
+        let ma = mean(simd);
+        let mb = mean(scalar);
+        println!(
+            "{name}: SIMD mean={ma:.0}ns min={}ns | 标量 mean={mb:.0}ns min={}ns | 加速 {:.2}×",
+            min(simd),
+            min(scalar),
+            mb / ma.max(1e-12)
+        );
+    }
+
+    /// SIMD 积分 vs 标量神谕的微基准（benchmark crate；默认忽略；release 运行）：
+    /// `cargo test --release -p voxel -- --ignored --nocapture`
+    #[test]
+    #[ignore = "性能基准（release 手动运行）"]
+    fn bench_integration_simd_vs_scalar() {
+        use benchmark::benchmark_block;
+        let rounds = 200usize;
+        let simd = benchmark_block!(rounds, {
+            for spec in SPECS.iter() {
+                std::hint::black_box(integrate(spec));
+            }
+        });
+        let scalar = benchmark_block!(rounds, {
+            for spec in SPECS.iter() {
+                std::hint::black_box(integrate_scalar(spec));
+            }
+        });
+        report("integrate 26 形状", &simd, &scalar);
     }
 }

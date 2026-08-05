@@ -280,6 +280,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "benchmark"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d61797ffde8fa6cdbf9bfdbaea4208e028bb049ea918de49b7cb35de0dc1a6e5"
+
+[[package]]
 name = "bincode-next"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3852,6 +3858,7 @@ checksum = "8d5208a9710a6ca1c2da0d64289a5dcca13deb05afdedf651f4e11bcd9fc53eb"
 name = "voxel"
 version = "0.1.0"
 dependencies = [
+ "benchmark",
  "simba",
 ]
 

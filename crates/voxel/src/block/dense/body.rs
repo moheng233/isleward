@@ -57,6 +57,19 @@ impl BodyStorage {
         (&self.voxels[base..base + ROW_LEN]).try_into().expect("行切片长度恒为 32")
     }
 
+    /// SIMD 行掩码：一次 64 字节宽加载，得出行内非空气体素的位掩码
+    /// （位 `x` = 第 `x` 个体素非空，与逐位约定 `1u32 << x` 一致）。
+    ///
+    /// 行基址 64 B 对齐（分配纪律）+ 行恰好 64 B ⇒ 该宽加载是**对齐**的、
+    /// 单缓存线的。AVX2 目标下为 2×256 位比较 + movemask + popcnt，
+    /// 替代 32 次标量移位/分支。
+    #[inline]
+    pub fn row_mask_simd(&self, row: usize) -> u32 {
+        use simba::simd::{u16x32, SimdBool, SimdPartialOrd, SimdValue};
+        let v = u16x32::from(*self.row(row));
+        v.simd_ne(u16x32::splat(0)).bitmask() as u32
+    }
+
     /// 底层符号流（供消费方批量遍历/SIMD）。
     #[inline]
     pub fn as_slice(&self) -> &[u16; VOXELS] {

@@ -22,6 +22,8 @@
 
 use std::sync::LazyLock;
 
+use simba::simd::{f32x8, SimdBool, SimdValue};
+
 use super::{ShapeSpec, OCCLUSION_N, SHAPE_COUNT, SPECS};
 use crate::consts::*;
 
@@ -79,34 +81,34 @@ impl ShapeAdjacency {
 /// 采样判定 `a 覆盖 ⊆ b 覆盖` 与 `b 覆盖 ⊆ a 覆盖`，返回对应位。
 ///
 /// 无覆盖侧不置位：该面不存在，遮挡无意义（保证空气等形状的表项自洽）。
+///
+/// SIMD：接触面 (u, v) 网格 8 车道成块，`in_a`/`in_b` 为掩码；块内任一点
+/// 违反包含即清位（`(in_a & !in_b).any()`），与逐点扫描语义逐位一致。
 fn occlusion_pair(a: &ShapeSpec, b: &ShapeSpec, axis: usize) -> u8 {
+    let lanes = f32x8::LANES;
     let n = OCCLUSION_N;
     let step = 1.0 / n as f32;
     let (mut a_seen, mut b_seen) = (false, false);
     let (mut a_subset_b, mut b_subset_a) = (true, true);
-    for i in 0..n {
-        let u = (i as f32 + 0.5) * step;
-        for j in 0..n {
-            let v = (j as f32 + 0.5) * step;
+    for i in (0..n).step_by(lanes) {
+        let u = f32x8::from(core::array::from_fn(|lane| ((i + lane) as f32 + 0.5) * step));
+        for j in (0..n).step_by(lanes) {
+            let v = f32x8::from(core::array::from_fn(|lane| ((j + lane) as f32 + 0.5) * step));
             let (pa, pb) = match axis {
-                AXIS_X => ((1.0, u, v), (0.0, u, v)),
-                AXIS_Y => ((u, 1.0, v), (u, 0.0, v)),
-                AXIS_Z => ((u, v, 1.0), (u, v, 0.0)),
+                AXIS_X => ((f32x8::splat(1.0), u, v), (f32x8::splat(0.0), u, v)),
+                AXIS_Y => ((u, f32x8::splat(1.0), v), (u, f32x8::splat(0.0), v)),
+                AXIS_Z => ((u, v, f32x8::splat(1.0)), (u, v, f32x8::splat(0.0))),
                 _ => unreachable!("轴越界"),
             };
             let in_a = a.contains(pa.0, pa.1, pa.2);
             let in_b = b.contains(pb.0, pb.1, pb.2);
-            if in_a {
-                a_seen = true;
-                if !in_b {
-                    a_subset_b = false;
-                }
+            a_seen |= in_a.any();
+            b_seen |= in_b.any();
+            if (in_a & !in_b).any() {
+                a_subset_b = false;
             }
-            if in_b {
-                b_seen = true;
-                if !in_a {
-                    b_subset_a = false;
-                }
+            if (in_b & !in_a).any() {
+                b_subset_a = false;
             }
         }
     }
@@ -130,6 +132,110 @@ impl core::fmt::Debug for ShapeAdjacency {
 mod tests {
     use super::*;
     use crate::shape::Shape;
+
+    /// 标量参考实现（神谕）：逐点双向包含判定，用于 SIMD 版一致性对照。
+    fn occlusion_pair_scalar(a: &ShapeSpec, b: &ShapeSpec, axis: usize) -> u8 {
+        let n = OCCLUSION_N;
+        let step = 1.0 / n as f32;
+        let (mut a_seen, mut b_seen) = (false, false);
+        let (mut a_subset_b, mut b_subset_a) = (true, true);
+        for i in 0..n {
+            let u = (i as f32 + 0.5) * step;
+            for j in 0..n {
+                let v = (j as f32 + 0.5) * step;
+                let (pa, pb) = match axis {
+                    AXIS_X => ((1.0, u, v), (0.0, u, v)),
+                    AXIS_Y => ((u, 1.0, v), (u, 0.0, v)),
+                    AXIS_Z => ((u, v, 1.0), (u, v, 0.0)),
+                    _ => unreachable!("轴越界"),
+                };
+                let in_a = a.contains(pa.0, pa.1, pa.2);
+                let in_b = b.contains(pb.0, pb.1, pb.2);
+                if in_a {
+                    a_seen = true;
+                    if !in_b {
+                        a_subset_b = false;
+                    }
+                }
+                if in_b {
+                    b_seen = true;
+                    if !in_a {
+                        b_subset_a = false;
+                    }
+                }
+            }
+        }
+        let mut bits = 0;
+        if a_seen && a_subset_b {
+            bits |= OCC_BIT_A_SUBSET_B;
+        }
+        if b_seen && b_subset_a {
+            bits |= OCC_BIT_B_SUBSET_A;
+        }
+        bits
+    }
+
+    #[test]
+    fn simd_occlusion_matches_scalar() {
+        // SIMD 版与标量神谕对照：全形状对 × 全轴必须精确一致。
+        for (a, spec_a) in SPECS.iter().enumerate() {
+            for (b, spec_b) in SPECS.iter().enumerate() {
+                for axis in [AXIS_X, AXIS_Y, AXIS_Z] {
+                    assert_eq!(
+                        occlusion_pair(spec_a, spec_b, axis),
+                        occlusion_pair_scalar(spec_a, spec_b, axis),
+                        "遮挡判定不一致 (a={a}, b={b}, axis={axis})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 基准报告：mean/min/加速比（SIMD 相对标量，基于 benchmark crate 采样）。
+    fn report(name: &str, simd: &[benchmark::Duration], scalar: &[benchmark::Duration]) {
+        let mean = |v: &[benchmark::Duration]| -> f64 {
+            v.iter().map(|d| d.as_nanos() as f64).sum::<f64>() / v.len() as f64
+        };
+        let min = |v: &[benchmark::Duration]| -> u128 {
+            v.iter().map(|d| d.as_nanos()).min().unwrap_or_default()
+        };
+        let ma = mean(simd);
+        let mb = mean(scalar);
+        println!(
+            "{name}: SIMD mean={ma:.0}ns min={}ns | 标量 mean={mb:.0}ns min={}ns | 加速 {:.2}×",
+            min(simd),
+            min(scalar),
+            mb / ma.max(1e-12)
+        );
+    }
+
+    /// SIMD 遮挡判定 vs 标量神谕的微基准（benchmark crate；默认忽略；release 运行）：
+    /// `cargo test --release -p voxel -- --ignored --nocapture`
+    #[test]
+    #[ignore = "性能基准（release 手动运行）"]
+    fn bench_occlusion_simd_vs_scalar() {
+        use benchmark::benchmark_block;
+        let rounds = 50usize;
+        let simd = benchmark_block!(rounds, {
+            for spec_a in SPECS.iter() {
+                for spec_b in SPECS.iter() {
+                    for axis in [AXIS_X, AXIS_Y, AXIS_Z] {
+                        std::hint::black_box(occlusion_pair(spec_a, spec_b, axis));
+                    }
+                }
+            }
+        });
+        let scalar = benchmark_block!(rounds, {
+            for spec_a in SPECS.iter() {
+                for spec_b in SPECS.iter() {
+                    for axis in [AXIS_X, AXIS_Y, AXIS_Z] {
+                        std::hint::black_box(occlusion_pair_scalar(spec_a, spec_b, axis));
+                    }
+                }
+            }
+        });
+        report("occlusion_pair 26²×3 轴", &simd, &scalar);
+    }
 
     #[test]
     fn adjacency_cube_semantics() {

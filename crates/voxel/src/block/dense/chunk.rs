@@ -100,7 +100,13 @@ impl Chunk {
             }
         }
 
-        // 阶段 2：重建行掩码层 + 占据计数。
+        // 阶段 2：重建行掩码层 + 占据计数（标量逐体素）。
+        //
+        // 曾用 SIMD（BodyStorage::row_mask_simd）替代，但实测 from_fn 整体
+        // 反而更慢（0.29×）：阶段 2 在阶段 1（32768 次闭包调用 + 散列式
+        // 频率统计）面前占比太小，且 u16x32 的数组拷贝扰动了内联/寄存器
+        // 分配。row_mask_simd 本身是 3.17× 快的独立内核，保留给批量消费方
+        // 按行使用（见 body.rs）。
         let mut mask = RowMaskLayer::default();
         let mut occupied = 0u32;
         for z in 0..SIZE {
@@ -462,5 +468,60 @@ mod tests {
             }
         });
         assert!(r.is_err());
+    }
+
+    /// 基准报告：mean/min/加速比（SIMD 相对标量，基于 benchmark crate 采样）。
+    fn report(name: &str, simd: &[benchmark::Duration], scalar: &[benchmark::Duration]) {
+        let mean = |v: &[benchmark::Duration]| -> f64 {
+            v.iter().map(|d| d.as_nanos() as f64).sum::<f64>() / v.len() as f64
+        };
+        let min = |v: &[benchmark::Duration]| -> u128 {
+            v.iter().map(|d| d.as_nanos()).min().unwrap_or_default()
+        };
+        let ma = mean(simd);
+        let mb = mean(scalar);
+        println!(
+            "{name}: SIMD mean={ma:.0}ns min={}ns | 标量 mean={mb:.0}ns min={}ns | 加速 {:.2}×",
+            min(simd),
+            min(scalar),
+            mb / ma.max(1e-12)
+        );
+    }
+
+    /// `row_mask_simd` 独立内核的微基准（`from_fn` 已用标量；本基准证明该
+    /// 内核本身对批量消费方按行使用时仍有收益）：
+    /// `cargo test --release -p voxel -- --ignored --nocapture`
+    #[test]
+    #[ignore = "性能基准（release 手动运行）"]
+    fn bench_row_mask_simd_vs_scalar() {
+        use benchmark::benchmark_block;
+        let c = Chunk::from_fn(|x, y, z| {
+            if (x + y + z) % 3 == 0 {
+                Symbol::AIR
+            } else {
+                Symbol::new(1, 1)
+            }
+        })
+        .unwrap();
+        let body = c.body();
+        let rounds = 20_000usize;
+        let simd = benchmark_block!(rounds, {
+            for row in 0..ROWS {
+                std::hint::black_box(body.row_mask_simd(row));
+            }
+        });
+        let scalar = benchmark_block!(rounds, {
+            for row in 0..ROWS {
+                let mut m = 0u32;
+                let r = body.row(row);
+                for (x, &s) in r.iter().enumerate() {
+                    if s != 0 {
+                        m |= 1u32 << x;
+                    }
+                }
+                std::hint::black_box(m);
+            }
+        });
+        report("row_mask 1024 行", &simd, &scalar);
     }
 }

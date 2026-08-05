@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-simba = { version = "0.10.1", features = ["portable_simd"] }
+simba.workspace = true
+glam.workspace = true
 
 [dev-dependencies]
 benchmark = "0.8.0"

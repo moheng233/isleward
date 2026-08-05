@@ -21,11 +21,12 @@
 //! ├── block/         # 单区块抽象与实现（统一接口预留，未实现）
 //! │   ├── dense/     #   直存形态（当前实现，64 KiB 主体 + 4 KiB 行掩码层）
 //! │   └── packed/    #   打包形态（S2/S3，预留，未实现）
-//! └── model/         # VoxelModel：多区块容器（预留，未实现）
+//! └── model/         # VoxelModel：多区块容器（两级稀疏 + 模型级事务）
 //! ```
 //!
-//! 本次结构整理仅建立骨架：`block` 的统一接口 trait、`packed` 实现与
-//! `model` 层均为预留，不含任何模型代码。
+//! `block` 的统一接口 trait 与 `packed` 实现仍为预留；`model` 层已实现
+//! （见其模块文档）：**位置 → 区块**的映射、空区折叠、三态槽位与
+//! **模型级修改事务**（跨区块批量编辑 + 单次原子发布）。
 //!
 //! ## 解剖图
 //!
@@ -61,7 +62,9 @@
 //! - **射线查询**：粗层拒绝后进入本块；平面汇总让 DDA 整平面跨越空层，
 //!   行掩码拒绝空行，命中候选才做形状精测。
 //! - **编辑事务**：[`Chunk::begin_edit`] → [`ChunkEdit::set`] 批量记账
-//!   → [`ChunkEdit::publish`] 单次发布。
+//!   → [`ChunkEdit::publish`] 单次发布；模型层在此基础上上卷为
+//!   **模型级事务**（[`model::ModelEdit`]）：跨区块批量编辑 + 单次原子
+//!   发布，读者要么看到旧版本要么看到新版本（`Arc` 快照替换）。
 //!
 //! ## 不属于区块、但区块工作所必需的外部结构
 //!
@@ -103,5 +106,6 @@ mod symbol;
 
 pub use block::dense::{BodyStorage, Chunk, ChunkEdit, ChunkHeader, EditError, EmissionTable, NonEmptyRows, RowMaskLayer, SymbolTable, TableFull};
 pub use consts::*;
+pub use model::{Aabb, I3, ModelEdit, ModelVersion, RegionKey, Slot, StorageKind, VoxelModel};
 pub use shape::{Shape, ShapeAdjacency, ShapeInfo, ADJACENCY, SHAPES, SHAPE_COUNT};
 pub use symbol::Symbol;

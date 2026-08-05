@@ -10,10 +10,20 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
 hecs = "0.11"
 glam = "0.33"
 rapier3d = { version = "0.34", features = ["parallel", "simd-nightly"] }
 rayon = "1.12"
 wgpu = "30"
 winit = "0.30"
+simba = { version = "0.10.1", features = ["portable_simd"] }
+
+[dependencies]
+hecs.workspace = true
+glam.workspace = true
+rapier3d.workspace = true
+rayon.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+

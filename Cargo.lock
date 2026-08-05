@@ -3859,6 +3859,7 @@ name = "voxel"
 version = "0.1.0"
 dependencies = [
  "benchmark",
+ "glam 0.33.3",
  "simba",
 ]
 

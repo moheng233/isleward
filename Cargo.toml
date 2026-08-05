@@ -11,9 +11,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# bevy_ecs 遗留依赖已清理（DESIGN.md M1）；ECS 由 crates/bootstarp_ecs（hecs 封装）承担。
-bootstarp_ecs = { path = "crates/bootstarp_ecs" }
-rapier3d = { version = "0.34.0", features = ["parallel", "simd-nightly"] }
-rayon = "1.12.0"
-wgpu = "30.0.0"
-winit = "0.30.13"
+hecs = "0.11"
+glam = "0.33"
+rapier3d = { version = "0.34", features = ["parallel", "simd-nightly"] }
+rayon = "1.12"
+wgpu = "30"
+winit = "0.30"

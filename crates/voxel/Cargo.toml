@@ -1,0 +1,7 @@
+[package]
+name = "voxel"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+simba = { version = "0.10.1", features = ["portable_simd"] }

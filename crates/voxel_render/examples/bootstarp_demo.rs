@@ -34,9 +34,9 @@ use bootstarp_render::{Context, ContextBuilder, GameResult, WindowMode};
 use glam::Vec3;
 use glam::camera::rh::proj::directx;
 use glam::camera::rh::view::look_at_mat4;
-use voxel::{I3, Shape, Symbol, VoxelModel};
+use voxel::{Chunk, I3, Shape, Symbol, VoxelModel};
 use voxel_render::bake::TILE_SIZE;
-use voxel_render::cache::{BakeSummary, MeshCache};
+use voxel_render::cache::{BakeMode, BakeSummary, MeshCache};
 use voxel_render::encode::{FaceWord, WORDS_PER_QUAD, quad_index_buffer};
 use voxel_render::shader;
 use voxel_render::uniforms;
@@ -83,7 +83,7 @@ const TRANSPARENT_MATERIALS: [u8; 2] = [MAT_GLASS, MAT_LEAVES];
 // ---------------------------------------------------------------------------
 
 /// 地形范围（含）：x,y ∈ [-TERRAIN, TERRAIN]（约 16×16 区块 = 单瓦片内）。
-const TERRAIN: i32 = 2048;
+const TERRAIN: i32 = 512;
 /// 平滑山丘高度（2..=10）：三个不同波长的正弦叠加，产生连绵起伏。
 fn hill_height(x: i32, y: i32) -> i32 {
     let fx = x as f32;
@@ -160,21 +160,44 @@ fn sym(shape: Shape, material: u8) -> Symbol {
     Symbol::new(shape as u8, material)
 }
 
+/// 计时并打印耗时日志：`label` 左对齐 + 毫秒（两位小数）。
+fn timed<T>(label: &str, f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let r = f();
+    println!("{label:<36} {:>10.2} ms", t.elapsed().as_secs_f64() * 1e3);
+    r
+}
+
 /// 构建演示场景：山丘地形 + 玻璃/邻接石 + 斜坡 + 几棵树 + 远距方块（跨区块）。
 fn build_world() -> VoxelModel {
     let mut model = VoxelModel::empty();
 
-    // ---- 山丘：z=1..=h 填充（地下石头、表层泥土），单事务批量 set ----
+    // ---- 山丘：逐区块生成 Chunk 后整体替换（模型层簿记 O(区块)）----
+    // 高度 2..=10 全部落在 z 区块 0。每块预计算 32×32 列高（每列一次
+    // hill_height，避免 from_fn 闭包内按 z 层重复计算），再由列高表生成区块。
     {
         let mut e = model.begin_edit();
-        for x in -TERRAIN..=TERRAIN {
-            for y in -TERRAIN..=TERRAIN {
-                let h = hill_height(x, y);
-                for z in 1..=h {
-                    // 表层 2 格泥土，其余地下石头。
-                    let m = if z > h - 2 { MAT_DIRT } else { MAT_STONE };
-                    e.set(I3::new(x, y, z), sym(Shape::Full, m)).unwrap();
+        let bmax = TERRAIN.div_euclid(32);
+        for bx in -bmax..=bmax {
+            for by in -bmax..=bmax {
+                let mut col_h = [[0i32; 32]; 32];
+                for ly in 0..32i32 {
+                    for lx in 0..32i32 {
+                        col_h[ly as usize][lx as usize] = hill_height(bx * 32 + lx, by * 32 + ly);
+                    }
                 }
+                let chunk = Chunk::from_fn(move |lx, ly, lz| {
+                    let h = col_h[ly][lx];
+                    let z = lz as i32;
+                    if z >= 1 && z <= h {
+                        // 表层 2 格泥土，其余地下石头。
+                        sym(Shape::Full, if z > h - 2 { MAT_DIRT } else { MAT_STONE })
+                    } else {
+                        Symbol::AIR
+                    }
+                })
+                .expect("2 种符号不触发 TableFull");
+                e.set_block(I3::new(bx, by, 0), chunk).unwrap();
             }
         }
         e.publish();
@@ -562,6 +585,8 @@ struct MainState {
     // 统计（HUD）
     opaque_quads: usize,
     transp_quads: usize,
+    /// 待烘焙瓦片数（HUD 显示；按帧步进烘焙的进度指示）。
+    pending_tiles: usize,
 
     // GPU 管线
     pipeline_opaque: wgpu::RenderPipeline,
@@ -592,16 +617,12 @@ struct MainState {
 
 impl MainState {
     fn new(ctx: &mut Context) -> MainState {
-        let model = build_world();
-        let mut cache = MeshCache::new();
-        let snap = model.snapshot();
-        let last_bake = cache.bake(&model, &snap);
+        let model = timed("构建场景 build_world", build_world);
+        let cache = MeshCache::new();
+        // 按帧步进：首次烘焙不在此阻塞，由 update 每帧从队列出队一个瓦片烘焙。
         println!(
-            "baked: version {} -> {}，{} 瓦片 / {} quad（合并窗口 {}³）",
-            snap.version(),
-            cache.baked_version(),
-            cache.tile_count(),
-            cache.quads(),
+            "build_world: 按帧烘焙 {} 瓦片（合并窗口 {}³）",
+            model.occupied_blocks().max(1),
             TILE_SIZE,
         );
 
@@ -627,11 +648,18 @@ impl MainState {
         }
 
         // bind_group0 绑定真实的 frame_buf（相机每帧写入），由辅助函数一并创建。
-        let (bind_group0, frame_buf) = create_bind_group0(ctx);
+        let (bind_group0, frame_buf) =
+            timed("GPU 资源（纹理/mip/绑定）", || create_bind_group0(ctx));
         let mut st = MainState {
             model,
             cache,
-            last_bake,
+            last_bake: BakeSummary {
+                mode: BakeMode::Noop,
+                rebaked: 0,
+                total_tiles: 0,
+                dirty: 0,
+                quads: 0,
+            },
             block_gpus: HashMap::new(),
             transform_buf: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("transform"),
@@ -641,6 +669,7 @@ impl MainState {
             }),
             opaque_quads: 0,
             transp_quads: 0,
+            pending_tiles: 0,
             pipeline_opaque: create_pipeline(ctx, "opaque", None, None, wgpu::PrimitiveTopology::TriangleList),
             pipeline_transp: create_pipeline(
                 ctx,
@@ -676,8 +705,8 @@ impl MainState {
         let (w, h) = (w.max(1.0) as u32, h.max(1.0) as u32);
         st.aspect = w as f32 / h.max(1) as f32;
 
-        // 第一次烘焙后重建 GPU 缓冲（shader module 已建，见 create_pipeline）。
-        st.rebuild_gpu(ctx);
+        // 初始无烘焙内容（GPU 资源为空），由 update 每帧烘焙一个瓦片后
+        // 增量重建（首次烘焙完成后内容逐帧补全）。
         st
     }
 
@@ -817,25 +846,12 @@ impl MainState {
         }));
     }
 
-    /// 编辑一个体素 → publish → 增量烘焙 → 重建 GPU 缓冲。
-    /// 返回烘焙摘要（HUD 显示增量规模）。
-    fn edit_voxel(&mut self, ctx: &mut Context, pos: I3, s: Symbol) {
+    /// 编辑一个体素 → publish（烘焙由 update 每帧步进，不在此阻塞）。
+    fn edit_voxel(&mut self, _ctx: &mut Context, pos: I3, s: Symbol) {
         let mut e = self.model.begin_edit();
         if e.set(pos, s).is_ok() {
             e.publish();
-            let snap = self.model.snapshot();
-            let summary = self.cache.bake(&self.model, &snap);
-            self.last_bake = summary;
-            self.rebuild_gpu(ctx);
-            println!(
-                "编辑 {pos:?} → {:?}: mode={:?} rebaked={} dirty={} tiles={} quads={}",
-                s,
-                summary.mode,
-                summary.rebaked,
-                summary.dirty,
-                summary.total_tiles,
-                summary.quads,
-            );
+            println!("编辑 {pos:?} → {:?}（烘焙逐帧推进）", s);
         } else {
             // 编辑失败（如符号表满）→ 放弃事务。
             e.discard();
@@ -1244,6 +1260,17 @@ fn create_msaa_depth(ctx: &Context) -> wgpu::Texture {
 
 impl event::EventHandler for MainState {
     fn update(&mut self, ctx: &mut Context) -> GameResult {
+        // ---- 烘焙：rayon 后台并行处理全部待处理瓦片，主线程结算 ----
+        // 编辑/新版本把受影响瓦片入队后，线程池并行烘焙；scope 返回时全部
+        // 完成，bake 结束后内容即完整。主线程仅做入队/结算，不参与烘焙。
+        let snap = self.model.snapshot();
+        let summary = self.cache.bake(&self.model, &snap);
+        self.last_bake = summary;
+        self.pending_tiles = self.cache.pending_tiles();
+        if summary.rebaked > 0 {
+            self.rebuild_gpu(ctx);
+        }
+
         // 第一人称 WASD 移动：仅在已捕获鼠标时响应。
         if self.captured {
             let pressed = |code: KeyCode| ctx.keyboard.is_key_down(code);
@@ -1286,7 +1313,7 @@ impl event::EventHandler for MainState {
             let hud = format!(
                 "voxel_render demo（VoxelModel + MeshCache）| {:.0} FPS\n\
                  version {} | {} 瓦片 / {} quad（{} opaque + {} transp）\n\
-                 last bake: {:?} rebaked={} dirty={}\n\
+                 待烘焙瓦片: {} | last bake: {:?} rebaked={} dirty={}\n\
                  [T] 放置 [G] 删除 [L] 线框 | [LMB] 捕获 [Esc] 释放\n\
                  WASD 移动 | Space/Shift 升降 | 鼠标视角",
                 ctx.time.fps(),
@@ -1295,6 +1322,7 @@ impl event::EventHandler for MainState {
                 self.opaque_quads + self.transp_quads,
                 self.opaque_quads,
                 self.transp_quads,
+                self.pending_tiles,
                 s.mode,
                 s.rebaked,
                 s.dirty,

@@ -454,6 +454,7 @@ impl VoxelModel {
 mod tests {
     use super::*;
     use crate::consts::MAX_SYMBOLS;
+    use crate::Chunk;
     use crate::EditError;
     use std::collections::{HashMap, HashSet};
 
@@ -1358,6 +1359,229 @@ mod tests {
         let mut d: Vec<I3> = m.dirty_blocks_between(0, &m.snapshot()).unwrap().collect();
         sort_i3(&mut d);
         assert_eq!(d, vec![I3::ZERO]);
+    }
+
+    // -----------------------------------------------------------------------
+    // set_block：用生成的区块整体替换指定区块的槽位
+    // -----------------------------------------------------------------------
+
+    /// 内容 AABB 恰为单点 `(lx, ly, lz)`（块内坐标）的区块。
+    fn point_chunk(l: I3) -> Chunk {
+        Chunk::from_fn(move |x, y, z| {
+            if (x, y, z) == (l.x as usize, l.y as usize, l.z as usize) {
+                sym(1, 1)
+            } else {
+                Symbol::AIR
+            }
+        })
+        .unwrap()
+    }
+
+    /// 空槽 + 部分内容区块 → 体素可见、AABB 精确到内容（非整块）、脏区块记录。
+    #[test]
+    fn set_block_replaces_empty_slot_with_exact_aabb() {
+        let mut m = VoxelModel::empty();
+        {
+            let mut e = m.begin_edit();
+            e.set_block(I3::new(1, -2, 3), point_chunk(I3::new(5, 6, 7)))
+                .unwrap();
+            e.publish();
+        }
+        // 区块 (1,-2,3) 基址 (32,-64,96) + 块内 (5,6,7) → 全局 (37,-58,103)。
+        let truth: HashMap<(i32, i32, i32), Symbol> =
+            HashMap::from([((37, -58, 103), sym(1, 1))]);
+        assert_model_matches_truth(&m, &truth);
+        assert_eq!(m.occupied_blocks(), 1);
+        assert_eq!(m.occupied_voxels(), 1);
+        // 脏区块。
+        let snap = m.snapshot();
+        let mut dirty: Vec<I3> = snap.dirty_blocks().collect();
+        sort_i3(&mut dirty);
+        assert_eq!(dirty, vec![I3::new(1, -2, 3)]);
+    }
+
+    /// 替换既有内容（uniform 整块 → 部分内容区块）：旧内容全部消失，AABB 收缩。
+    #[test]
+    fn set_block_replaces_existing_content() {
+        let mut m = VoxelModel::empty();
+        {
+            let mut e = m.begin_edit();
+            e.set_block_uniform(I3::ZERO, sym(1, 1)).unwrap();
+            e.publish();
+        }
+        assert_eq!(m.occupied_voxels(), 32 * 32 * 32);
+        {
+            let mut e = m.begin_edit();
+            e.set_block(I3::ZERO, point_chunk(I3::new(0, 0, 0))).unwrap();
+            e.publish();
+        }
+        let truth: HashMap<(i32, i32, i32), Symbol> = HashMap::from([((0, 0, 0), sym(1, 1))]);
+        assert_model_matches_truth(&m, &truth);
+        assert_eq!(m.occupied_voxels(), 1);
+    }
+
+    /// 空区块替换 → 等价 clear_block（销槽）。
+    #[test]
+    fn set_block_empty_chunk_clears() {
+        let mut m = VoxelModel::empty();
+        {
+            let mut e = m.begin_edit();
+            e.set_block(I3::ZERO, Chunk::from_fn(|_, _, _| sym(1, 1)).unwrap())
+                .unwrap();
+            e.publish();
+        }
+        assert_eq!(m.occupied_blocks(), 1);
+        {
+            let mut e = m.begin_edit();
+            e.set_block(I3::ZERO, Chunk::empty()).unwrap();
+            e.publish();
+        }
+        assert_eq!(m.occupied_blocks(), 0);
+        assert_eq!(m.occupied_voxels(), 0);
+        assert_eq!(m.aabb(), None);
+        assert_eq!(m.symbol_at(I3::new(0, 0, 0)), Symbol::AIR);
+    }
+
+    /// 同事务先 set 后 set_block：set 痕迹被整体覆盖，AABB 结算精确
+    /// （base 为空 + 移除内容 → 发布全量重算，见 compute_aabb）。
+    #[test]
+    fn set_block_after_set_same_transaction_overrides() {
+        let mut m = VoxelModel::empty();
+        {
+            let mut e = m.begin_edit();
+            e.set(I3::new(3, 3, 3), sym(1, 1)).unwrap();
+            e.set_block(I3::ZERO, point_chunk(I3::new(9, 9, 9))).unwrap();
+            e.publish();
+        }
+        let truth: HashMap<(i32, i32, i32), Symbol> =
+            HashMap::from([((9, 9, 9), sym(1, 1))]);
+        assert_model_matches_truth(&m, &truth);
+    }
+
+    /// 传入与当前槽位同一 `Arc<Chunk>` → 无操作（版本不递增）。
+    #[test]
+    fn set_block_same_arc_is_noop() {
+        let mut m = VoxelModel::empty();
+        let chunk = std::sync::Arc::new(point_chunk(I3::new(0, 0, 0)));
+        {
+            let mut e = m.begin_edit();
+            e.set_block(I3::ZERO, chunk.clone()).unwrap();
+            e.publish();
+        }
+        let v1 = m.version();
+        {
+            let mut e = m.begin_edit();
+            e.set_block(I3::ZERO, chunk).unwrap();
+            e.publish();
+        }
+        assert_eq!(m.version(), v1, "同一区块对象替换应为无操作");
+        assert_eq!(m.occupied_voxels(), 1);
+    }
+
+    /// fuzz：随机 set_block / set / clear_block 混合，神谕逐体素校验。
+    #[test]
+    fn set_block_fuzz_matches_truth() {
+        let mut rng = Lcg(0xB10C);
+        let mut m = VoxelModel::empty();
+        let mut truth: HashMap<(i32, i32, i32), Symbol> = HashMap::new();
+        for _ in 0..30 {
+            let b = I3::new(
+                rng.next() as i32 % 5 - 2,
+                rng.next() as i32 % 5 - 2,
+                rng.next() as i32 % 3 - 1,
+            );
+            match rng.next() % 4 {
+                // 随机稀疏区块：先按 (z,y,x) 序预生成模式缓冲（from_fn 闭包
+                // 是 `Fn`，不能捕获可变 rng），再从缓冲构建区块与神谕。
+                0 => {
+                    let mut buf = Vec::with_capacity(32 * 32 * 32);
+                    for _ in 0..32 * 32 * 32 {
+                        buf.push(if rng.next() % 10 == 0 {
+                            sym(1, (rng.next() % 20 + 1) as u8)
+                        } else {
+                            Symbol::AIR
+                        });
+                    }
+                    let chunk = Chunk::from_fn(|x, y, z| buf[z * 1024 + y * 32 + x])
+                        .expect("≤20 种符号不触发 TableFull");
+                    let base = b * 32;
+                    truth.retain(|&(x, y, z), _| {
+                        !((base.x..base.x + 32).contains(&x)
+                            && (base.y..base.y + 32).contains(&y)
+                            && (base.z..base.z + 32).contains(&z))
+                    });
+                    let mut e = m.begin_edit();
+                    e.set_block(b, chunk).unwrap();
+                    e.publish();
+                    for z in 0..32 {
+                        for y in 0..32 {
+                            for x in 0..32 {
+                                let s = buf[z * 1024 + y * 32 + x];
+                                if !s.is_air() {
+                                    truth.insert(
+                                        (base.x + x as i32, base.y + y as i32, base.z + z as i32),
+                                        s,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                // 单点 set。
+                1 => {
+                    let v = I3::new(
+                        rng.next() as i32 % 40 - 20,
+                        rng.next() as i32 % 40 - 20,
+                        rng.next() as i32 % 40 - 20,
+                    );
+                    let s = if rng.next() % 3 == 0 {
+                        Symbol::AIR
+                    } else {
+                        sym(1, (rng.next() % 20 + 1) as u8)
+                    };
+                    let mut e = m.begin_edit();
+                    e.set(v, s).unwrap();
+                    e.publish();
+                    if s.is_air() {
+                        truth.remove(&(v.x, v.y, v.z));
+                    } else {
+                        truth.insert((v.x, v.y, v.z), s);
+                    }
+                }
+                // 整块清空。
+                2 => {
+                    let mut e = m.begin_edit();
+                    e.clear_block(b).unwrap();
+                    e.publish();
+                    let base = b * 32;
+                    truth.retain(|&(x, y, z), _| {
+                        !((base.x..base.x + 32).contains(&x)
+                            && (base.y..base.y + 32).contains(&y)
+                            && (base.z..base.z + 32).contains(&z))
+                    });
+                }
+                // 同事务 set + set_block（覆盖路径）。
+                _ => {
+                    let mut e = m.begin_edit();
+                    e.set(
+                        I3::new(b.x * 32 + (rng.next() % 32) as i32, b.y * 32, b.z * 32),
+                        sym(1, 1),
+                    )
+                    .unwrap();
+                    e.set_block(b, point_chunk(I3::new(3, 3, 3))).unwrap();
+                    e.publish();
+                    let base = b * 32;
+                    truth.retain(|&(x, y, z), _| {
+                        !((base.x..base.x + 32).contains(&x)
+                            && (base.y..base.y + 32).contains(&y)
+                            && (base.z..base.z + 32).contains(&z))
+                    });
+                    truth.insert((base.x + 3, base.y + 3, base.z + 3), sym(1, 1));
+                }
+            }
+            assert_model_matches_truth(&m, &truth);
+        }
+        assert!(m.occupied_blocks() > 0);
     }
 }
 

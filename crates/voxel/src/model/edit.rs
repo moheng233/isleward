@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use crate::model::coord::{pack3, unpack3, Aabb, I3, I3Ops, RegionKey};
 use crate::model::regions::RegionTable;
-use crate::model::slot::Slot;
+use crate::model::slot::{chunk_aabb, Slot};
 use crate::model::slab::{Slab, MAX_SLAB_LOG2};
 use crate::model::{DirtySet, ModelHeader, ModelVersion, Storage, VoxelModel};
 use crate::symbol::Symbol;
@@ -409,7 +409,9 @@ fn note_range(ledger: &mut WorkLedger, b: I3, lmin: I3, lmax: I3, removed: bool)
 /// - 无写入 → 沿用 base AABB；
 /// - 未删除 → `base ∪ touched`（扩张方向恒正确）；
 /// - 删除但未触碰 base 边界 → `base ∪ touched`（touched 全在内部，等于 base）；
-/// - 删除且触碰边界 → 全量重算（遍历所有非空块，罕见路径）。
+/// - 删除且触碰边界 → 全量重算（遍历所有非空块，罕见路径）；
+/// - base 为空但本事务移除过内容 → 全量重算（touched 是事务内全部触碰点的
+///   并集，可能含被整体覆盖编辑的残留体素，仅合并会过度扩张）。
 fn compute_aabb(storage: &Storage, touched: Option<Aabb>, cleared: bool, base_aabb: Option<Aabb>) -> Option<Aabb> {
     let touched = touched?;
     let merged = match base_aabb {
@@ -417,8 +419,10 @@ fn compute_aabb(storage: &Storage, touched: Option<Aabb>, cleared: bool, base_aa
         Some(ba) => ba.union(touched),
     };
     if cleared
-        && let Some(ba) = base_aabb
-        && touched.touches_boundary(ba)
+        && match base_aabb {
+            None => true,
+            Some(ba) => touched.touches_boundary(ba),
+        }
     {
         return scan_aabb(storage);
     }
@@ -546,6 +550,69 @@ impl<'m> ModelEdit<'m> {
             *slot = Slot::Empty;
         });
         note_block(&mut self.work.ledger, b, true);
+        Ok(())
+    }
+
+    /// 用生成的区块**整体替换**指定区块的槽位（区块生成器的批量构造入口）。
+    ///
+    /// `chunk` 接受 [`Chunk`] 或 `Arc<Chunk>`（如 [`Chunk::from_fn`] 生成的
+    /// 区块）；空块（`chunk.is_empty()`）等价于 [`ModelEdit::clear_block`]。
+    /// 这是 [`ModelEdit::set_block_uniform`] 的**一般形式**——uniform 是
+    /// 「整块同符号」特例，本方法支持任意内容分布（地表、山丘、舱壁剖面等），
+    /// 且模型层簿记从逐体素降为 **O(块)**。
+    ///
+    /// 语义：
+    /// - 本事务对该块的既有体素编辑被**整体覆盖**（脏区块记录保留，与
+    ///   [`ModelEdit::set_block_uniform`] 一致）；
+    /// - AABB 按「旧内容 ∪ 新内容」精确记账：新内容来自区块掩码层
+    ///   [`chunk_aabb`]（O(块) 微秒级），移除过内容则置 `cleared`——触碰
+    ///   模型边界或 base 为空时发布走全量重算，保持最小包围盒不变量；
+    /// - 传入与当前槽位**同一区块对象**（`Arc` 指针相同）→ 无操作，
+    ///   不启动事务；
+    /// - 区块内符号种类上限（32）由生成器保证（`from_fn` 超限返回
+    ///   `TableFull`），本方法不再检查。
+    pub fn set_block(&mut self, b: I3, chunk: impl Into<Arc<Chunk>>) -> Result<(), EditError> {
+        let chunk = chunk.into();
+        if chunk.is_empty() {
+            return self.clear_block(b);
+        }
+        let key = pack3(b.x, b.y, b.z);
+        let cur = self.slot_visible(b);
+        // 已是同一区块对象（Arc 指针相同）→ 无操作（不启动事务）。
+        if !self.work.ledger.edited.contains_key(&key)
+            && cur.is_some_and(|s| matches!(s, Slot::Chunk(c) if Arc::ptr_eq(c, &chunk)))
+        {
+            return Ok(());
+        }
+        // 旧内容（块内局部 AABB）：Empty → None / Uniform → 整块 / Chunk → 掩码层。
+        let old_aabb = cur.and_then(|s| match s {
+            Slot::Empty => None,
+            Slot::Uniform(_) => Some(Aabb {
+                min: I3::ZERO,
+                max: I3::splat(31),
+            }),
+            Slot::Chunk(c) => chunk_aabb(c),
+        });
+        self.work.ensure_started(&self.base);
+        // 本事务已编辑过该块：其修改被整体覆盖，丢弃簿记（脏区块记录保留）。
+        let discarded = self.work.ledger.edited.remove(&key);
+        self.work.ledger.dirty.insert(key);
+        self.ensure_contains(b);
+        // 新块内容 AABB（非空块必有内容）。
+        let new_aabb = chunk_aabb(&chunk).expect("非空块必有内容 AABB");
+        self.work.with_slot(&self.base, b, |slot| {
+            *slot = Slot::Chunk(chunk);
+        });
+        // AABB 记账：旧内容（移除，可能收缩）+ 新内容（扩张）。旧槽为空但
+        // 丢弃了非空编辑时，编辑体素已由先前 `set` 的 note 计入 touched，
+        // 仅需置 cleared（触碰边界 / base 为空时发布全量重算，见 compute_aabb）。
+        let removed = old_aabb.is_some() || discarded.is_some_and(|e| e.occupied() > 0);
+        if let Some(old) = old_aabb {
+            note_range(&mut self.work.ledger, b, old.min, old.max, removed);
+        } else if removed {
+            self.work.ledger.cleared = true;
+        }
+        note_range(&mut self.work.ledger, b, new_aabb.min, new_aabb.max, false);
         Ok(())
     }
 

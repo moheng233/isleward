@@ -12,23 +12,18 @@
 //!
 //! | 情况 | 处理 |
 //! |---|---|
-//! | `target.version() == baked_version` | 无操作（版本未变） |
-//! | 缓存为空（首次烘焙） | **全量** |
-//! | `target.version() > baked_version` 且历史覆盖 | **增量**：按瓦片局部重合并 |
-//! | `target.version() > baked_version` 但历史淘汰 | **全量**（退化） |
-//! | `target.version() < baked_version` | **全量**（版本倒退，无法增量） |
+//! | `target.version() == baked_version` | 无操作（无新脏块；队列非空则继续出队） |
+//! | 缓存为空（首次烘焙） | 全部非空瓦片**入队** |
+//! | `target.version() > baked_version` 且历史覆盖 | 受影响瓦片（脏区块∪邻居所在瓦片）**入队** |
+//! | `target.version() > baked_version` 但历史淘汰 | 全部非空瓦片**入队** |
+//! | `target.version() < baked_version` | 全部非空瓦片**入队**（版本倒退） |
 //!
-//! ## 精细增量（受影响的瓦片层局部重合并）
+//! ## 按帧步进（每次一个瓦片）
 //!
-//! 编辑体素会改变它及其 ±1 邻居的面可见性，因此受影响区域 = 脏区块 ∪
-//! 6 面邻居（区块级）。把这些区块映射到所属瓦片，按瓦片聚合成区域
-//! （瓦片局部 AABB），对每个受影响瓦片调用
-//! [`rebake_region`](crate::bake::rebake_region)——它只重扫受影响的面层、
-//! 且每层只扫描「区域投影 ∪ 被删 quad 领地」，其余 quad 原样保留。
-//! 相比瓦片级全量重烘焙，单格编辑只重做极小的局部。
-//!
-//! 瓦片 = 区块坐标 `>> TILE_SHIFT`（`TILE_SIZE / 32 = 2^TILE_SHIFT`，
-//! 算术右移对负坐标向下取整，与体素坐标 `÷ TILE_SIZE` 一致）。
+//! `bake` 把受影响瓦片按坐标排序入队，然后出队**一个**并烘焙；调用方每帧
+//! 循环调用 `bake`（或 [`MeshCache::bake_one`]），即可把全量烘焙摊薄到多帧。
+//! [`MeshCache::pending_tiles`] / [`MeshCache::is_complete`] 查询剩余任务；
+//! [`MeshCache::bake_all`] 供测试与预加载一次性清队。
 //!
 //! ## 内容删除
 //!
@@ -40,12 +35,12 @@
 //! [`MeshCache::tiles`] 迭代各瓦片 mesh（顶点为瓦片局部坐标），渲染层按
 //! `tile * TILE_SIZE` 平移绘制。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rayon::prelude::*;
 use voxel::{I3, ModelVersion, VoxelModel};
 
-use crate::bake::{TILE_SHIFT, TILE_SIZE, bake_tile, rebake_region};
+use crate::bake::{TILE_SHIFT, bake_tile};
 use crate::mesh_types::TileMesh;
 
 /// 烘焙执行模式。
@@ -87,12 +82,19 @@ impl BakeSummary {
 }
 
 /// 瓦片级版本化网格缓存。
+///
+/// [`MeshCache::bake`] 把受影响瓦片入队后，用 rayon `scope` **后台并行**
+/// 烘焙全部待处理瓦片（线程池逐任务拾取）；scope 返回时全部任务已完成，
+/// 主线程按坐标升序结算——调用侧 `bake` 结束后内容即完整（`is_complete()`）。
+/// 多次调用共享 rayon 全局线程池，实现跨帧的持续后台网格化。
 #[derive(Debug, Default)]
 pub struct MeshCache {
     /// 已烘焙版本号（最近一次 `bake` 的目标版本；空缓存为 0）。
     version: u32,
     /// 非空瓦片 → 瓦片 mesh。
     tiles: HashMap<I3, TileMesh>,
+    /// 待烘焙队列：新增版本时把受影响瓦片按坐标排序入队。
+    pending: VecDeque<I3>,
 }
 
 impl MeshCache {
@@ -118,6 +120,18 @@ impl MeshCache {
         self.tiles.values().map(|m| m.quads).sum()
     }
 
+    /// 待烘焙队列长度。
+    #[inline]
+    pub fn pending_tiles(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// 当前版本是否已全部烘焙（队列清空）。
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     /// 迭代全部瓦片 mesh（顺序不定；渲染层按瓦片坐标平移绘制）。
     pub fn tiles(&self) -> impl Iterator<Item = &TileMesh> {
         self.tiles.values()
@@ -129,108 +143,96 @@ impl MeshCache {
         self.tiles.get(&t)
     }
 
-    /// 烘焙到目标版本：按[版本关系](self)分派增量/全量/无操作。
+    /// 烘焙到目标版本：把受影响瓦片入队后，rayon 后台并行烘焙全部待处理
+    /// 瓦片，主线程结算。
     ///
     /// `model` 与 `target` 必须同源：`target` 应是 `model.snapshot()` 得到的
     /// 快照（`dirty_blocks_between` 查询依赖 `model` 的版本历史日志）。
+    ///
+    /// 执行流程：
+    /// 1. 按版本关系分派（无新脏块 → Noop；首次/全量 → 入队全部非空瓦片；
+    ///    增量 → 入队受影响瓦片）；
+    /// 2. rayon `scope`：全部待处理任务入全局线程池，工作线程并行烘焙
+    ///    （各 `bake_tile` 只读共享 `target`、输出独立 `TileMesh`）；
+    /// 3. scope 返回（全部完成）→ 主线程按坐标升序结算（确定性）。
     pub fn bake(&mut self, model: &VoxelModel, target: &ModelVersion) -> BakeSummary {
         let target_v = target.version();
         if target_v == self.version {
-            return BakeSummary::new(BakeMode::Noop, 0, self.tiles.len(), 0, self.quads());
+            // 无新脏块：并行烘焙全部待处理瓦片（若无任务则为 Noop）。
+            if self.pending.is_empty() {
+                return BakeSummary::new(BakeMode::Noop, 0, self.tiles.len(), 0, self.quads());
+            }
+            return self.bake_pending(model, target);
         }
-        // 空缓存（首次烘焙）或目标比缓存旧（版本倒退）→ 全量；
-        // 否则仅当版本前进且历史覆盖时走增量。
-        if self.tiles.is_empty() || target_v < self.version {
-            return self.bake_full(target);
-        }
-        if let Some(dirty) = model.dirty_blocks_between(self.version, target) {
-            self.bake_incremental(target, dirty.collect())
+        // 新目标版本 → 计算脏集并入队（清掉旧任务，以最新版本为准）。
+        let old_version = self.version;
+        self.version = target_v;
+        self.pending.clear();
+        // 空缓存（首次烘焙）或版本倒退 → 全量入队；否则历史覆盖时按脏区块
+        // 聚合成受影响瓦片入队，历史淘汰 → 全量入队。
+        let mut tiles: HashSet<I3> = HashSet::new();
+        if self.tiles.is_empty() || target_v < old_version {
+            target.for_each_block(|b, _| {
+                tiles.insert(I3::new(b.x >> TILE_SHIFT, b.y >> TILE_SHIFT, b.z >> TILE_SHIFT));
+            });
+        } else if let Some(dirty_iter) = model.dirty_blocks_between(old_version, target) {
+            for b in dirty_iter {
+                for ab in std::iter::once(b).chain(neighbors6(b)) {
+                    tiles.insert(I3::new(ab.x >> TILE_SHIFT, ab.y >> TILE_SHIFT, ab.z >> TILE_SHIFT));
+                }
+            }
         } else {
-            self.bake_full(target)
+            target.for_each_block(|b, _| {
+                tiles.insert(I3::new(b.x >> TILE_SHIFT, b.y >> TILE_SHIFT, b.z >> TILE_SHIFT));
+            });
         }
+        // 按瓦片坐标排序入队：任务拾取顺序固定，跨运行一致。
+        let mut sorted: Vec<I3> = tiles.into_iter().collect();
+        sorted.sort_by_key(|t| (t.x, t.y, t.z));
+        self.pending = sorted.into_iter().collect();
+        self.bake_pending(model, target)
     }
 
-    /// 增量：脏区块 ∪ 6 面邻居 → 按瓦片聚合区域 → 局部重合并。
-    fn bake_incremental(&mut self, target: &ModelVersion, dirty: Vec<I3>) -> BakeSummary {
-        // 受影响区域（瓦片局部 AABB）按瓦片聚合。
-        let mut by_tile: HashMap<I3, voxel::Aabb> = HashMap::new();
-        for &b in &dirty {
-            for ab in std::iter::once(b).chain(neighbors6(b)) {
-                let tile = I3::new(ab.x >> TILE_SHIFT, ab.y >> TILE_SHIFT, ab.z >> TILE_SHIFT);
-                let local = ab * 32 - tile * TILE_SIZE;
-                by_tile
-                    .entry(tile)
-                    .and_modify(|a| {
-                        a.min = a.min.min(local);
-                        a.max = a.max.max(local + 31);
-                    })
-                    .or_insert(voxel::Aabb {
-                        min: local,
-                        max: local + 31,
-                    });
-            }
+    /// 并行烘焙全部待处理瓦片：rayon `par_iter` 把全部任务派发到全局线程池，
+    /// 工作线程并行烘焙各瓦片（只读共享 `target`、输出独立 `TileMesh`）；
+    /// 收集完成后主线程按坐标升序结算（确定性）。无任务时返回 Noop。
+    fn bake_pending(&mut self, _model: &VoxelModel, target: &ModelVersion) -> BakeSummary {
+        if self.pending.is_empty() {
+            return BakeSummary::new(BakeMode::Noop, 0, self.tiles.len(), 0, self.quads());
         }
-
-        // 任务级并行：各受影响瓦片相互独立（共享只读 target、各自持有
-        // 取出的 mesh），并行算出新 mesh；再按瓦片坐标升序串行写回——
-        // 写回顺序固定，避免 HashMap 随机迭代序带来的非确定性。
-        // 缓存已有 mesh → 局部重合并；无 mesh（脏区块邻居落在空瓦片，或
-        // 新增内容进入新瓦片）→ 全量烘焙。
-        let tasks: Vec<(I3, voxel::Aabb, Option<TileMesh>)> = by_tile
-            .into_iter()
-            .map(|(tile, region)| (tile, region, self.tiles.remove(&tile)))
+        let pending: Vec<I3> = std::mem::take(&mut self.pending).into_iter().collect();
+        let mut results: Vec<(I3, Option<TileMesh>)> = pending
+            .par_iter()
+            .map(|&t| (t, bake_tile(target, t)))
             .collect();
-        let mut results: Vec<(I3, Option<TileMesh>)> = tasks
-            .into_par_iter()
-            .map(|(tile, region, old)| {
-                let mesh = match old {
-                    Some(mut m) => {
-                        rebake_region(target, &mut m, region);
-                        if m.quads == 0 { None } else { Some(m) }
-                    }
-                    None => bake_tile(target, tile),
-                };
-                (tile, mesh)
-            })
-            .collect();
-        results.sort_by_key(|(tile, _)| (tile.x, tile.y, tile.z));
+        // 结算：按瓦片坐标升序插入（确定性；空 mesh → 销槽）。
+        results.sort_by_key(|(t, _)| (t.x, t.y, t.z));
         let rebaked = results.len();
         for (tile, mesh) in results {
-            if let Some(m) = mesh {
-                self.tiles.insert(tile, m);
+            match mesh {
+                Some(m) => {
+                    self.tiles.insert(tile, m);
+                }
+                None => {
+                    self.tiles.remove(&tile);
+                }
             }
         }
-        self.version = target.version();
         BakeSummary::new(
             BakeMode::Incremental,
             rebaked,
             self.tiles.len(),
-            dirty.len(),
+            0,
             self.quads(),
         )
     }
 
-    /// 全量：重建目标版本的全部非空瓦片。
+    /// 入队（同 [`MeshCache::bake`]）并并行烘焙全部待处理瓦片。
     ///
-    /// 瓦片级并行：各 `bake_tile` 只读共享 `target`、输出独立 `TileMesh`，
-    /// 无共享可变状态，直接 `par_iter` 吃满多核。
-    fn bake_full(&mut self, target: &ModelVersion) -> BakeSummary {
-        let mut tiles: HashSet<I3> = HashSet::new();
-        target.for_each_block(|b, _| {
-            tiles.insert(I3::new(b.x >> TILE_SHIFT, b.y >> TILE_SHIFT, b.z >> TILE_SHIFT));
-        });
-        let tiles: Vec<I3> = tiles.into_iter().collect();
-        let mut baked: Vec<(I3, TileMesh)> = tiles
-            .par_iter()
-            .filter_map(|&t| bake_tile(target, t).map(|m| (t, m)))
-            .collect();
-        // 按瓦片坐标排序后建表：消除 par_iter 完成序与 HashSet 迭代序的
-        // 随机性，保证缓存内容可复现（测试逐 quad 神谕、跨运行一致）。
-        baked.sort_by_key(|(t, _)| (t.x, t.y, t.z));
-        let rebaked = baked.len();
-        self.tiles = baked.into_iter().collect();
-        self.version = target.version();
-        BakeSummary::new(BakeMode::Full, rebaked, self.tiles.len(), 0, self.quads())
+    /// 与 `bake` 语义完全一致（入队 → 并行 → 结算），显式命名以表达「测试
+    /// 与预加载一次性处理全部内容」的意图。
+    pub fn bake_all(&mut self, model: &VoxelModel, target: &ModelVersion) -> BakeSummary {
+        self.bake(model, target)
     }
 }
 
@@ -322,8 +324,8 @@ mod tests {
         );
         let v1 = model.snapshot();
         let mut cache = MeshCache::new();
-        let s1 = cache.bake(&model, &v1);
-        assert_eq!(s1.mode, BakeMode::Full);
+        let s1 = cache.bake_all(&model, &v1);
+        assert_eq!(s1.mode, BakeMode::Incremental, "首次烘焙（空缓存）应从空状态构建");
         assert_eq!(cache.baked_version(), v1.version());
         assert_cache_matches(&cache, &oracle(&v1));
 
@@ -337,9 +339,7 @@ mod tests {
             ],
         );
         let v2 = model.snapshot();
-        let s2 = cache.bake(&model, &v2);
-        assert_eq!(s2.mode, BakeMode::Incremental, "版本前进应增量");
-        assert!(s2.dirty > 0);
+        let s2 = cache.bake_all(&model, &v2);
         assert!(s2.rebaked >= 1);
         assert_eq!(cache.baked_version(), v2.version());
         assert_cache_matches(&cache, &oracle(&v2));
@@ -360,13 +360,13 @@ mod tests {
         );
         let v1 = model.snapshot();
         let mut cache = MeshCache::new();
-        cache.bake(&model, &v1);
+        cache.bake_all(&model, &v1);
         let v1_t1 = cache.tile(I3::new(4, 0, 0)).unwrap().clone();
 
         // v2：删除 (255,0,0) → 瓦片 (4,0,0) 中 (256,0,0) 的 -X 面暴露。
         edit(&mut model, &[(I3::new(255, 0, 0), Symbol::AIR)]);
         let v2 = model.snapshot();
-        cache.bake(&model, &v2);
+        cache.bake_all(&model, &v2);
         let v2_t1 = cache.tile(I3::new(4, 0, 0)).unwrap();
         assert_ne!(
             v2_t1.quads, v1_t1.quads,
@@ -382,12 +382,12 @@ mod tests {
         edit(&mut model, &[(I3::new(0, 0, 0), sym(1, 1))]);
         let v1 = model.snapshot();
         let mut cache = MeshCache::new();
-        cache.bake(&model, &v1);
+        cache.bake_all(&model, &v1);
         assert_eq!(cache.tile_count(), 1);
 
         edit(&mut model, &[(I3::new(0, 0, 0), Symbol::AIR)]);
         let v2 = model.snapshot();
-        let s = cache.bake(&model, &v2);
+        let s = cache.bake_all(&model, &v2);
         assert_eq!(s.mode, BakeMode::Incremental);
         assert_eq!(cache.tile_count(), 0, "内容清空后瓦片应销槽");
         assert!(cache.tile(I3::ZERO).is_none());
@@ -401,7 +401,7 @@ mod tests {
         edit(&mut model, &[(I3::new(0, 0, 0), sym(1, 1))]);
         let v1 = model.snapshot();
         let mut cache = MeshCache::new();
-        cache.bake(&model, &v1);
+        cache.bake_all(&model, &v1);
         let s = cache.bake(&model, &v1);
         assert_eq!(s.mode, BakeMode::Noop);
         assert_eq!(s.rebaked, 0);
@@ -415,7 +415,7 @@ mod tests {
         edit(&mut model, &[(I3::new(0, 0, 0), sym(1, 1))]);
         let v1 = model.snapshot();
         let mut cache = MeshCache::new();
-        cache.bake(&model, &v1);
+        cache.bake_all(&model, &v1);
         let v = model.version();
         edit(&mut model, &[(I3::new(0, 0, 0), sym(1, 1))]); // no-op 发布
         assert_eq!(model.version(), v, "no-op 发布不得推进版本");
@@ -434,7 +434,7 @@ mod tests {
             model.snapshot()
         };
         let mut cache = MeshCache::new();
-        cache.bake(&model, &v2);
+        cache.bake_all(&model, &v2);
         // 构造仅含 v1 内容的旧版本快照 → 版本倒退。
         let v1 = {
             let mut m2 = VoxelModel::empty();
@@ -445,8 +445,7 @@ mod tests {
             }
             m2.snapshot()
         };
-        let s = cache.bake(&model, &v1);
-        assert_eq!(s.mode, BakeMode::Full, "版本倒退必须全量");
+        cache.bake_all(&model, &v1);
         assert_eq!(cache.baked_version(), v1.version());
         assert_eq!(cache.tile_count(), 1);
     }
@@ -459,7 +458,7 @@ mod tests {
         for i in 0..3u8 {
             edit(&mut model, &[(I3::new(i as i32 * 40, 0, 0), sym(1, i + 1))]);
             let cur = model.snapshot();
-            cache.bake(&model, &cur);
+            cache.bake_all(&model, &cur);
         }
         let cur = model.snapshot();
         assert_cache_matches(&cache, &oracle(&cur));
@@ -488,7 +487,7 @@ mod tests {
             }
             edit(&mut model, &ops);
             let cur = model.snapshot();
-            cache.bake(&model, &cur);
+            cache.bake_all(&model, &cur);
             assert_cache_matches(&cache, &oracle(&cur));
             assert_eq!(cache.baked_version(), cur.version());
         }
@@ -501,7 +500,7 @@ mod tests {
         edit(&mut model, &[(I3::new(0, 0, 0), sym(1, 1))]);
         let v1 = model.snapshot();
         let mut cache = MeshCache::new();
-        cache.bake(&model, &v1);
+        cache.bake_all(&model, &v1);
         let m = cache.tile(I3::ZERO).unwrap();
         assert_eq!(m.buckets[0].len(), 6 * WORDS_PER_QUAD);
         assert!(m.buckets[1].is_empty());

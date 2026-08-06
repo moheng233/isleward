@@ -2,7 +2,8 @@
 //!
 //! 把 [`ModelVersion`] 快照烘焙为**瓦片级 mesh**（[`TileMesh`]）。网格化器
 //! 只接受模型快照作为输入（无数组提取层）：按瓦片（[`TILE_SIZE`]³ 体素）
-//! 从模型全局读体素（[`ModelVersion::symbol_at`]），**6 方向行扫描贪婪合并**
+//! 从模型全局读体素（先按区块取只读引用 [`ModelVersion::block_slot`]，块内
+//! 坐标直接索引，见 [`TileReader`]），**6 方向行扫描贪婪合并**
 //! 产矩形 quad，面可见判定完全复用 voxel 的形状系统。
 //!
 //! ## 贪婪合并（合并窗口 = 瓦片）
@@ -37,7 +38,10 @@
 //! [`rebake_region`] 在受限区域重新合并并替换，[`rebuild_buckets`]
 //! 从索引重建顶点字。版本号记录与增量调度见 [`crate::cache::MeshCache`]。
 
-use voxel::{ADJACENCY, I3, ModelVersion, SHAPES};
+use std::collections::HashMap;
+
+use voxel::model::I3Ops;
+use voxel::{ADJACENCY, I3, ModelVersion, SHAPES, Slot, Symbol};
 
 use crate::encode::{FaceWord, VertexWord};
 use crate::mesh_types::{Aabb, FaceRect, MAX_MESHES, TileMesh};
@@ -47,7 +51,7 @@ use crate::tables::FaceNormal;
 ///
 /// 须满足 `TILE_SIZE <= 256`（顶点字 x/y 9 bit、z 半格 10 bit 的上限）且为
 /// 2 的幂（瓦片坐标由区块坐标算术右移得出，见 [`crate::cache`]）。
-pub const TILE_SIZE: i32 = 64;
+pub const TILE_SIZE: i32 = 128;
 
 /// 区块坐标 → 瓦片坐标的算术右移量：`TILE_SIZE / 32 = 2^TILE_SHIFT`。
 /// `TILE_SIZE=64` 时 = 1（区块 32³，64/32=2）。瓦片坐标 = 区块 `>> TILE_SHIFT`，
@@ -162,6 +166,46 @@ fn is_pos_face(bit: u8) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// 瓦片区块只读视图
+// ---------------------------------------------------------------------------
+
+/// 瓦片烘焙的**区块只读视图**：替代逐体素 [`ModelVersion::symbol_at`]，
+/// 先按区块坐标取槽引用（[`ModelVersion::block_slot`]）并缓存，之后块内
+/// 体素走 [`Slot::read`] 直接索引。
+///
+/// 一层 2D 切片（含邻居 ±1 halo）至多触及 3³ 区块；整个瓦片（[`TILE_SIZE`]
+/// 64 = 2³ 区块 + 每轴 halo）至多 4³ 个。槽引用缓存**跨层复用**，读取路径
+/// 从「除法取模 + 存储匹配」降为「一次哈希 + 数组索引」。
+struct TileReader<'a> {
+    version: &'a ModelVersion,
+    cache: HashMap<I3, Option<&'a Slot>>,
+}
+
+impl<'a> TileReader<'a> {
+    fn new(version: &'a ModelVersion) -> Self {
+        Self {
+            version,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// 读单个体素（范围外 / 空区块 = 空气）。槽引用惰性缓存：
+    /// `None`（区块不在存储中，全空气）同样缓存，避免重复查找。
+    #[inline]
+    fn read(&mut self, v: I3) -> Symbol {
+        let b = v.block();
+        let slot = self
+            .cache
+            .entry(b)
+            .or_insert_with(|| self.version.block_slot(b));
+        match slot {
+            Some(s) => s.read(v.in_block()),
+            None => Symbol::AIR,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 贪婪合并（合并窗口 = 瓦片）
 // ---------------------------------------------------------------------------
 
@@ -195,20 +239,22 @@ fn face_offset(f: &FaceDesc) -> i32 {
 /// 体素 `p` 在方向 `d` 上的**合并键**：`0` = 不产面，否则 `材质号 + 1`。
 ///
 /// 面存在性 + 邻居遮挡（与 v0 逐体素判定完全一致）决定键是否为 0；
-/// 材质号（+1 避开 0）决定同层可合并的组。
+/// 材质号（+1 避开 0）决定同层可合并的组。读取走 [`TileReader`]
+/// （按区块取槽引用后块内索引，避免逐体素全局查询）。
 #[inline]
-fn face_key(version: &ModelVersion, tile: I3, p: I3, d: usize) -> u32 {
-    let s = version.symbol_at(tile * TILE_SIZE + p);
+fn face_key(reader: &mut TileReader, tile: I3, p: I3, d: usize) -> u32 {
+    let f = &FACES[d];
+    let a = tile * TILE_SIZE + p;
+    let s = reader.read(a);
     let a_shape = s.shape();
     if a_shape == 0 {
         return 0;
     }
-    let f = &FACES[d];
     if SHAPES[a_shape as usize].faces & f.bit == 0 {
         return 0;
     }
-    let np = p + I3::new(f.dir[0], f.dir[1], f.dir[2]);
-    let n_shape = version.symbol_at(tile * TILE_SIZE + np).shape();
+    let np = a + I3::new(f.dir[0], f.dir[1], f.dir[2]);
+    let n_shape = reader.read(np).shape();
     if !face_visible(a_shape, f, n_shape) {
         return 0;
     }
@@ -236,7 +282,7 @@ struct SliceRange {
 }
 
 fn scan_layer(
-    version: &ModelVersion,
+    reader: &mut TileReader,
     tile: I3,
     d: usize,
     layer: i32,
@@ -257,7 +303,7 @@ fn scan_layer(
             let mut p = [layer, layer, layer];
             p[u_axis] = range.u_lo + ux as i32;
             p[v_axis] = range.v_lo + vy as i32;
-            keys[vy * w + ux] = face_key(version, tile, I3::new(p[0], p[1], p[2]), d);
+            keys[vy * w + ux] = face_key(reader, tile, I3::new(p[0], p[1], p[2]), d);
         }
     }
     // 贪婪合并（used = 本层已产出 quad 的格）。
@@ -392,6 +438,7 @@ pub fn bake_tile(version: &ModelVersion, tile: I3) -> Option<TileMesh> {
     let rmin = lo - tmin;
     let rmax = hi - tmin;
 
+    let mut reader = TileReader::new(version);
     let mut index: [Vec<FaceRect>; 6] = Default::default();
     for (d, f) in FACES.iter().enumerate() {
         let n_axis = f.n_axis;
@@ -412,7 +459,7 @@ pub fn bake_tile(version: &ModelVersion, tile: I3) -> Option<TileMesh> {
                 v_lo,
                 v_hi,
             };
-            let rects = scan_layer(version, tile, d, layer, range, &[]);
+            let rects = scan_layer(&mut reader, tile, d, layer, range, &[]);
             index[d].extend(rects);
         }
     }
@@ -446,6 +493,7 @@ pub fn bake_tile(version: &ModelVersion, tile: I3) -> Option<TileMesh> {
 /// `quads == 0` 时由调用方判断瓦片已空（本函数不返回 `None`）。
 pub fn rebake_region(version: &ModelVersion, mesh: &mut TileMesh, region: voxel::Aabb) {
     let tile = mesh.tile;
+    let mut reader = TileReader::new(version);
     for (d, f) in FACES.iter().enumerate() {
         let (n_axis, u_axis, v_axis) = (f.n_axis, f.u_axis, f.v_axis);
         // 受影响面层（clip 到瓦片）：面层必须对应**本瓦片内**的体素层。
@@ -531,7 +579,7 @@ pub fn rebake_region(version: &ModelVersion, mesh: &mut TileMesh, region: voxel:
                 v_lo,
                 v_hi,
             };
-            let fresh = scan_layer(version, tile, d, body_layer, range, &covered);
+            let fresh = scan_layer(&mut reader, tile, d, body_layer, range, &covered);
             // 层内按 (v0, u0) 升序——与全量扫描顺序一致，保证输出确定性
             // （buckets 由 index 逐字重建，顺序必须可复现）。
             let mut combined = kept;

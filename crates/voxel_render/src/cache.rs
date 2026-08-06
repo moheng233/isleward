@@ -27,8 +27,8 @@
 //! 且每层只扫描「区域投影 ∪ 被删 quad 领地」，其余 quad 原样保留。
 //! 相比瓦片级全量重烘焙，单格编辑只重做极小的局部。
 //!
-//! 瓦片 = 区块坐标 `>> 3`（`TILE_SIZE / 32 = 8 = 2³`，算术右移对负坐标
-//! 向下取整，与体素坐标 `÷ 256` 一致）。
+//! 瓦片 = 区块坐标 `>> TILE_SHIFT`（`TILE_SIZE / 32 = 2^TILE_SHIFT`，
+//! 算术右移对负坐标向下取整，与体素坐标 `÷ TILE_SIZE` 一致）。
 //!
 //! ## 内容删除
 //!
@@ -45,7 +45,7 @@ use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 use voxel::{I3, ModelVersion, VoxelModel};
 
-use crate::bake::{TILE_SIZE, bake_tile, rebake_region};
+use crate::bake::{TILE_SHIFT, TILE_SIZE, bake_tile, rebake_region};
 use crate::mesh_types::TileMesh;
 
 /// 烘焙执行模式。
@@ -156,7 +156,7 @@ impl MeshCache {
         let mut by_tile: HashMap<I3, voxel::Aabb> = HashMap::new();
         for &b in &dirty {
             for ab in std::iter::once(b).chain(neighbors6(b)) {
-                let tile = I3::new(ab.x >> 3, ab.y >> 3, ab.z >> 3);
+                let tile = I3::new(ab.x >> TILE_SHIFT, ab.y >> TILE_SHIFT, ab.z >> TILE_SHIFT);
                 let local = ab * 32 - tile * TILE_SIZE;
                 by_tile
                     .entry(tile)
@@ -174,19 +174,22 @@ impl MeshCache {
         // 任务级并行：各受影响瓦片相互独立（共享只读 target、各自持有
         // 取出的 mesh），并行算出新 mesh；再按瓦片坐标升序串行写回——
         // 写回顺序固定，避免 HashMap 随机迭代序带来的非确定性。
-        // 仅重合并缓存中已存在的瓦片；by_tile 里无 mesh 的瓦片（脏区块
-        // 邻居落在空瓦片）跳过——它们本就无内容，邻居编辑不产生新面。
-        let tasks: Vec<(I3, voxel::Aabb, TileMesh)> = by_tile
+        // 缓存已有 mesh → 局部重合并；无 mesh（脏区块邻居落在空瓦片，或
+        // 新增内容进入新瓦片）→ 全量烘焙。
+        let tasks: Vec<(I3, voxel::Aabb, Option<TileMesh>)> = by_tile
             .into_iter()
-            .filter_map(|(tile, region)| {
-                self.tiles.remove(&tile).map(|m| (tile, region, m))
-            })
+            .map(|(tile, region)| (tile, region, self.tiles.remove(&tile)))
             .collect();
         let mut results: Vec<(I3, Option<TileMesh>)> = tasks
             .into_par_iter()
-            .map(|(tile, region, mut m)| {
-                rebake_region(target, &mut m, region);
-                let mesh = if m.quads == 0 { None } else { Some(m) };
+            .map(|(tile, region, old)| {
+                let mesh = match old {
+                    Some(mut m) => {
+                        rebake_region(target, &mut m, region);
+                        if m.quads == 0 { None } else { Some(m) }
+                    }
+                    None => bake_tile(target, tile),
+                };
                 (tile, mesh)
             })
             .collect();
@@ -214,7 +217,7 @@ impl MeshCache {
     fn bake_full(&mut self, target: &ModelVersion) -> BakeSummary {
         let mut tiles: HashSet<I3> = HashSet::new();
         target.for_each_block(|b, _| {
-            tiles.insert(I3::new(b.x >> 3, b.y >> 3, b.z >> 3));
+            tiles.insert(I3::new(b.x >> TILE_SHIFT, b.y >> TILE_SHIFT, b.z >> TILE_SHIFT));
         });
         let tiles: Vec<I3> = tiles.into_iter().collect();
         let mut baked: Vec<(I3, TileMesh)> = tiles
@@ -272,7 +275,7 @@ mod tests {
         let mut map = HashMap::new();
         let mut tiles: HashSet<I3> = HashSet::new();
         version.for_each_block(|b, _| {
-            tiles.insert(I3::new(b.x >> 3, b.y >> 3, b.z >> 3));
+            tiles.insert(I3::new(b.x >> TILE_SHIFT, b.y >> TILE_SHIFT, b.z >> TILE_SHIFT));
         });
         for t in tiles {
             if let Some(m) = bake_tile(version, t) {
@@ -346,7 +349,8 @@ mod tests {
     #[test]
     fn neighbor_tile_rebaked_with_dirty() {
         let mut model = VoxelModel::empty();
-        // 瓦片 (0,0,0) 的 +X 边界（体素 255）与瓦片 (1,0,0) 的 -X 边界（体素 256）。
+        // TILE_SIZE=64：瓦片 (3,0,0) 的 +X 边界（体素 255）与瓦片 (4,0,0) 的
+        // -X 边界（体素 256）。
         edit(
             &mut model,
             &[
@@ -357,13 +361,13 @@ mod tests {
         let v1 = model.snapshot();
         let mut cache = MeshCache::new();
         cache.bake(&model, &v1);
-        let v1_t1 = cache.tile(I3::new(1, 0, 0)).unwrap().clone();
+        let v1_t1 = cache.tile(I3::new(4, 0, 0)).unwrap().clone();
 
-        // v2：删除 (255,0,0) → 瓦片 (1,0,0) 中 (256,0,0) 的 -X 面暴露（5→6）。
+        // v2：删除 (255,0,0) → 瓦片 (4,0,0) 中 (256,0,0) 的 -X 面暴露。
         edit(&mut model, &[(I3::new(255, 0, 0), Symbol::AIR)]);
         let v2 = model.snapshot();
         cache.bake(&model, &v2);
-        let v2_t1 = cache.tile(I3::new(1, 0, 0)).unwrap();
+        let v2_t1 = cache.tile(I3::new(4, 0, 0)).unwrap();
         assert_ne!(
             v2_t1.quads, v1_t1.quads,
             "相邻瓦片的 mesh 应因遮挡变化"

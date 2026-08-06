@@ -83,7 +83,7 @@ const TRANSPARENT_MATERIALS: [u8; 2] = [MAT_GLASS, MAT_LEAVES];
 // ---------------------------------------------------------------------------
 
 /// 地形范围（含）：x,y ∈ [-TERRAIN, TERRAIN]（约 16×16 区块 = 单瓦片内）。
-const TERRAIN: i32 = 32;
+const TERRAIN: i32 = 2048;
 /// 平滑山丘高度（2..=10）：三个不同波长的正弦叠加，产生连绵起伏。
 fn hill_height(x: i32, y: i32) -> i32 {
     let fx = x as f32;

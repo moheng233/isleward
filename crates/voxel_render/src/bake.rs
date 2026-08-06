@@ -49,6 +49,11 @@ use crate::tables::FaceNormal;
 /// 2 的幂（瓦片坐标由区块坐标算术右移得出，见 [`crate::cache`]）。
 pub const TILE_SIZE: i32 = 64;
 
+/// 区块坐标 → 瓦片坐标的算术右移量：`TILE_SIZE / 32 = 2^TILE_SHIFT`。
+/// `TILE_SIZE=64` 时 = 1（区块 32³，64/32=2）。瓦片坐标 = 区块 `>> TILE_SHIFT`，
+/// 对负坐标算术右移即 floor，与体素坐标 `÷ TILE_SIZE` 一致。
+pub const TILE_SHIFT: i32 = TILE_SIZE.trailing_zeros() as i32 - 5;
+
 // ---------------------------------------------------------------------------
 // 面描述：voxel 面位 → (stb 法线索引, 方向, 4 角点)
 // ---------------------------------------------------------------------------
@@ -834,7 +839,7 @@ mod tests {
         let mut by_tile: std::collections::HashMap<I3, voxel::Aabb> = Default::default();
         for b in dirty {
             for ab in std::iter::once(b).chain(neighbors6(b)) {
-                let tile = I3::new(ab.x >> 3, ab.y >> 3, ab.z >> 3);
+                let tile = I3::new(ab.x >> TILE_SHIFT, ab.y >> TILE_SHIFT, ab.z >> TILE_SHIFT);
                 let local_min = ab * 32 - tile * TILE_SIZE;
                 let local_max = local_min + I3::new(31, 31, 31);
                 by_tile
@@ -920,7 +925,7 @@ mod tests {
         // 覆盖模型 AABB 涉及的全部瓦片。
         let mut tiles_seen: std::collections::HashSet<I3> = Default::default();
         v.for_each_block(|b, _| {
-            let t = I3::new(b.x >> 3, b.y >> 3, b.z >> 3);
+            let t = I3::new(b.x >> TILE_SHIFT, b.y >> TILE_SHIFT, b.z >> TILE_SHIFT);
             tiles_seen.insert(t);
         });
         for t in tiles_seen {

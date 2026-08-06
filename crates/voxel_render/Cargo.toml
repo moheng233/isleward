@@ -2,12 +2,14 @@
 name = "voxel_render"
 version.workspace = true
 edition.workspace = true
-description = "体素网格化引擎，移植自 stb_voxel_render.h (v0.89)，纯数据-in-数据-out，零运行时依赖"
+description = "体素网格化引擎：直接消费 voxel::VoxelModel 快照，复用 voxel 形状系统做面可见判定，区块级版本化增量烘焙"
 
 [dependencies]
-thiserror = "2.0.19"
+voxel = { path = "../voxel" }
+rayon.workspace = true
 
 [dev-dependencies]
+# WGSL 校验测试用（shader 模块内嵌 WGSL 的语法/语义验证）。
 naga = { version = "30", features = ["wgsl-in"] }
 # bootstarp_demo 示例：bootstarp（winit 0.30 + wgpu 30），egui 提供 HUD。
 # 不启用 bootstarp 默认的 audio（demo 无音频需求）。

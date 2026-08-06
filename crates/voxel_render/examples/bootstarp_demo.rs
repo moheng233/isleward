@@ -1,20 +1,30 @@
-//! voxel_render 可行性验证示例（bootstarp + wgpu 30）。
+//! voxel_render 渲染示例（bootstarp + wgpu 30）——VoxelModel 版本化增量烘焙。
 //!
-//! 程序化体素场景 → `GreedyMesher` 网格化 → crate 自带 WGSL 着色器 → bootstarp 窗口渲染。
+//! 场景构建于 `VoxelModel`（符号 = shape×material）→ `MeshCache` **瓦片级贪婪
+//! 合并烘焙**（合并窗口 = 瓦片 256³ = 1/8 m 尺度下 32 m；跨 32³ 存储区块边界
+//! 合并，山丘/长条表面 → 单 quad）→ 逐瓦片 transform 平移 → bootstarp 窗口
+//! 渲染。运行时编辑（T 放置 / G 删除）演示精细增量烘焙：CPU 只重扫受影响
+//! 瓦片的面层局部，GPU 侧重建顶点缓冲。
 //!
 //! 运行：`cargo run -p voxel_render --example bootstarp_demo`
 //!
 //! 验证点：
-//! - 贪婪网格合并（2D 矩形合并）+ 32bit 顶点/面字打包的完整渲染链路；
-//! - 半兰伯特环境光 + AO（无 lighting 输入时恒 63）；
-//! - transp 玻璃块（同类型互遮剔除、与 solid 邻接不剔除）单独分桶 + alpha 混合；
-//! - crossed_pair 植物 X 形交叉片、slope 斜坡特殊几何；
-//! - edge clamp 修复的实机验证（面边缘无 wrap 条纹）；
-//! - HUD 由 egui 渲染（bootstarp feature = "egui"），叠加在体素画面之上。
+//! - 新体素系统完整链路：VoxelModel → ModelVersion 快照 → MeshCache 烘焙；
+//! - **瓦片级贪婪合并**：顶点为瓦片局部坐标，每瓦片 transform 平移（t[1]）、
+//!   texgen 世界坐标投影（t[2]）→ 纹理平铺与瓦片坐标解耦；山丘 Up 面/长条
+//!   面合并为单 quad（跨区块边界）；
+//! - 透明材质分桶：按面字 tex1（= 材质号直通）判定透明材质集合，
+//!   单独 alpha 混合桶（cull none）；
+//! - 精细增量烘焙：编辑 → publish → bake → 受影响瓦片的面层局部重合并
+//!   （HUD 显示）；
+//! - MSAA 自管渲染、mip 链消 moiré、线框调试、第一人称相机 + egui HUD。
 //!
-//! 已知限制（与本 crate 口径一致）：
-//! - tex1 回退 = blocktype，texscale 仅 128 项，blocktype > 127 时着色器按 `& 127` 查缩放；
-//! - 调色板染色（color）、texlerp 双纹理混合、AO 输入、multi-mesh selector 本示例不覆盖。
+//! 已知限制（与本 crate v0 口径一致）：
+//! - 只产轴对齐 quad：斜坡/角形状斜面近似为整格平面（遮挡判定仍精确）；
+//! - 无 per-face 纹理：原木侧面/顶底同层（旧 DEMO 的 TEX1_FACE 分面已裁）；
+//! - 透明材质未按视距排序（小场景可接受）；无 AO 输入（恒 15，4 bit 最大）。
+
+use std::collections::HashMap;
 
 use bootstarp_render::event;
 use bootstarp_render::winit::event::{KeyEvent, MouseButton};
@@ -24,10 +34,10 @@ use bootstarp_render::{Context, ContextBuilder, GameResult, WindowMode};
 use glam::Vec3;
 use glam::camera::rh::proj::directx;
 use glam::camera::rh::view::look_at_mat4;
-use voxel_render::encode::{WORDS_PER_QUAD, quad_index_buffer};
-use voxel_render::greedy::GreedyMesher;
-use voxel_render::input::{GeoSource, Input, Tex1Source};
-use voxel_render::mesh_types::{Aabb, Quad};
+use voxel::{I3, Shape, Symbol, VoxelModel};
+use voxel_render::bake::TILE_SIZE;
+use voxel_render::cache::{BakeSummary, MeshCache};
+use voxel_render::encode::{FaceWord, WORDS_PER_QUAD, quad_index_buffer};
 use voxel_render::shader;
 use voxel_render::uniforms;
 use wgpu::util::DeviceExt;
@@ -40,7 +50,7 @@ fn main() -> GameResult {
         .window_mode(
             WindowMode::default()
                 .dimensions(1024.0, 768.0)
-                .title("voxel_render demo"),
+                .title("voxel_render demo（VoxelModel + MeshCache）"),
         )
         .build()?;
     event::run(conf, event_loop, MainState::new)
@@ -50,283 +60,39 @@ fn main() -> GameResult {
 const MSAA_SAMPLES: u32 = 4;
 
 // ---------------------------------------------------------------------------
-// 方块类型与几何
+// 材质（tex1 = 材质号直通，纹理数组层索引）
 // ---------------------------------------------------------------------------
 
-/// 泥土（实心立方体，tex1 = 1）。
-const BT_DIRT: u8 = 1;
-/// 石头（实心立方体，tex1 = 2）。
-const BT_STONE: u8 = 2;
-/// 玻璃（Transp 几何：同类型互遮剔除，与 solid 邻接不剔除；tex1 = 3 玻璃层）。
-const BT_GLASS: u8 = 3;
-/// 植物（CrossedPair X 形交叉片，tex1 = 4 超出纹理层数，见 tex1 来源说明）。
-const BT_PLANT: u8 = 4;
-/// 原木（实心立方体；tex1 分面：侧面 = 5 树皮 / 顶底 = 6 年轮，见 TEX1_FACE）。
-const BT_LOG: u8 = 5;
-/// 树叶（Transp 几何：镂空贴图进透明桶 alpha 混合；tex1 = 7）。
-/// 用 Transp 而非 solid+discard：solid 时 mip 下采样会把镂空孔平均放大、远处掏空树冠。
-const BT_LEAVES: u8 = 7;
+/// 泥土（Full 方块，tex1 = 1）。
+const MAT_DIRT: u8 = 1;
+/// 石头（Full 方块，tex1 = 2）。
+const MAT_STONE: u8 = 2;
+/// 玻璃（Full 方块；tex1 = 3 玻璃层）。**透明材质**：alpha 混合桶。
+const MAT_GLASS: u8 = 3;
+/// 原木（Full 方块，tex1 = 5 树皮层；无 per-face 分面，见模块文档）。
+const MAT_LOG: u8 = 5;
+/// 树叶（Full 方块；tex1 = 7 树叶层）。**透明材质**：alpha 测试镂空 + 混合桶。
+const MAT_LEAVES: u8 = 7;
 
-/// Geom 枚举值（stb 口径，geo 字节低 4 位）：实心 / 半透明 / 强制生面 / 交叉片。
-const SOLID: u8 = 2;
-const TRANSP: u8 = 3;
-const FORCE: u8 = 11;
-#[allow(dead_code)]
-const CROSSED_PAIR: u8 = 10;
+/// 透明材质集合：这些材质的 quad 进透明桶（alpha 混合、cull none）。
+/// 新系统无 stb Transp/Force 几何概念，透明以材质属性表达（面字 tex1 判定）。
+const TRANSPARENT_MATERIALS: [u8; 2] = [MAT_GLASS, MAT_LEAVES];
 
 // ---------------------------------------------------------------------------
-// 体素世界（照搬 lib.rs 测试的 World 约定：含 1 体素 halo，Z 连续存储）
+// 场景构建（VoxelModel）
 // ---------------------------------------------------------------------------
 
-/// 逻辑尺寸（不含 halo）。
-const WORLD_X: i32 = 32;
-const WORLD_Y: i32 = 32;
-const WORLD_Z: i32 = 32;
-
-struct World {
-    /// blocktype 数组，尺寸 (X+2, Y+2, Z+2)，Z 连续。
-    bt: Vec<u8>,
-    /// per-voxel 几何数组，与 bt 同尺寸同 stride。
-    /// stb 口径：低 4 位 Geom（0=Empty、2=Solid、3=Transp、10=CrossedPair），
-    /// 高 2 位旋转。实心必须显式 `Geom::Solid`，不存在"0=缺省实心"的回退。
-    geo: Vec<u8>,
-    x_stride: i32,
-    y_stride: i32,
+/// 地形范围（含）：x,y ∈ [-TERRAIN, TERRAIN]（约 16×16 区块 = 单瓦片内）。
+const TERRAIN: i32 = 32;
+/// 平滑山丘高度（2..=10）：三个不同波长的正弦叠加，产生连绵起伏。
+fn hill_height(x: i32, y: i32) -> i32 {
+    let fx = x as f32;
+    let fy = y as f32;
+    let h = (fx * 0.11).sin() * (fy * 0.13).cos() * 3.0
+        + (fx * 0.05 + 1.7).sin() * (fy * 0.06 + 0.4).sin() * 4.0
+        + (fx * 0.23 + fy * 0.19).sin() * 1.5;
+    (6.0 + h).round().clamp(2.0, 10.0) as i32
 }
-
-impl World {
-    /// 逻辑坐标 (x,y,z)（1..=WORLD_*）→ 数组下标。
-    fn idx(&self, x: i32, y: i32, z: i32) -> usize {
-        (x * self.x_stride + y * self.y_stride + z) as usize
-    }
-
-    fn set(&mut self, x: i32, y: i32, z: i32, bt: u8, geo: u8) {
-        let i = self.idx(x, y, z);
-        self.bt[i] = bt;
-        self.geo[i] = geo;
-    }
-
-    fn geo_at(&self, x: i32, y: i32, z: i32) -> u8 {
-        self.geo[self.idx(x, y, z)]
-    }
-
-    /// 体素列 (x,y) 的表面高度（最高非空 z）；无方块返回 0。供种树定位与相机初始落点。
-    fn surface_height(&self, x: i32, y: i32) -> i32 {
-        for z in (1..=WORLD_Z).rev() {
-            if self.bt[self.idx(x, y, z)] != 0 {
-                return z;
-            }
-        }
-        0
-    }
-
-    /// 平滑山丘高度（2..=12）：三个不同波长的 value 正弦叠加，产生连绵起伏。
-    fn hill_height(x: i32, y: i32) -> i32 {
-        let fx = x as f32;
-        let fy = y as f32;
-        let h = (fx * 0.11).sin() * (fy * 0.13).cos() * 3.0
-            + (fx * 0.05 + 1.7).sin() * (fy * 0.06 + 0.4).sin() * 4.0
-            + (fx * 0.23 + fy * 0.19).sin() * 1.5;
-        (6.0 + h).round().clamp(2.0, 12.0) as i32
-    }
-
-    /// 在 (x,y) 的表面种一棵树：原木树干竖列 + 球形树叶冠。树顶须在 WORLD_Z 内。
-    fn add_tree(&mut self, x: i32, y: i32) {
-        let base = self.surface_height(x, y);
-        if base == 0 || base + 8 > WORLD_Z {
-            return; // 地表太浅或空间不足，跳过
-        }
-        let trunk_h = 3;
-        // 裸露树干：base+1 ..= base+trunk_h（3 格，树冠之下可见）。
-        for z in (base + 1)..=(base + trunk_h) {
-            self.set(x, y, z, BT_LOG, SOLID);
-        }
-        // 树冠底部在树干顶端之上（base+trunk_h+1），树冠中心 = 底部+2。
-        // 树冠内部树干贯穿到树冠顶部之下 1 格（树顶不露原木截面）。
-        let canopy_base = base + trunk_h + 1; // 树冠底部 z
-        let canopy_center = canopy_base + 2; // 树冠中心 z
-        // 树冠内部树干：canopy_base ..= canopy_center+1（顶部 dz=2 格留给树叶）
-        for z in canopy_base..=(canopy_center + 1) {
-            if z <= WORLD_Z {
-                self.set(x, y, z, BT_LOG, SOLID);
-            }
-        }
-        // 树冠：以 canopy_center 为中心的近似球（Chebyshev 距离裁剪成方块团）。
-        for dz in -2i32..=2 {
-            for dx in -2i32..=2 {
-                for dy in -2i32..=2 {
-                    // 去掉最外 8 个角，呈圆润球状。
-                    let corner = dx.abs() == 2 && dy.abs() == 2 && dz.abs() == 2;
-                    // 树干中心位置不覆盖（保留原木），但树顶（dz=+2）中心
-                    // 必须有树叶封顶（树干只到 canopy_center+1，此格无树干）。
-                    let is_trunk = dx == 0 && dy == 0 && dz < 2;
-                    if corner || is_trunk {
-                        continue;
-                    }
-                    let (lx, ly, lz) = (x + dx, y + dy, canopy_center + dz);
-                    if (1..=WORLD_X).contains(&lx)
-                        && (1..=WORLD_Y).contains(&ly)
-                        && (1..=WORLD_Z).contains(&lz)
-                        && self.bt[self.idx(lx, ly, lz)] == 0
-                    {
-                        // 树叶用 Geom::Force（fancy leaves）：内外都生面，
-                        // 透过镂空纹理看进树冠仍有面接住视线，不会空心。
-                        // 若用 Transp：同类型互遮只剩外壳，透过镂空看进内部会成片镂空。
-                        self.set(lx, ly, lz, BT_LEAVES, TRANSP);
-                    }
-                }
-            }
-        }
-    }
-
-    /// 构造演示场景：连绵山丘地形 + 玻璃/邻接石 + 植物 + slab/slope + 若干棵树。
-    fn demo() -> World {
-        let xs = WORLD_Z + 2;
-        let ys = (WORLD_Z + 2) * (WORLD_X + 2);
-        let len = (xs * ys * (WORLD_Y + 2)) as usize;
-        let mut w = World {
-            bt: vec![0u8; len],
-            geo: vec![0u8; len],
-            x_stride: xs,
-            y_stride: ys,
-        };
-
-        // 连绵山丘：z=1..=h 填充，地下石头、表层泥土。实心几何显式写 Geom::Solid(2)。
-        for x in 1..=WORLD_X {
-            for y in 1..=WORLD_Y {
-                let h = Self::hill_height(x, y);
-                for z in 1..=h {
-                    // 表层 2 格泥土，其余地下石头。
-                    let bt = if z > h - 2 { BT_DIRT } else { BT_STONE };
-                    w.set(x, y, z, bt, SOLID);
-                }
-            }
-        }
-
-        // 玻璃块（Transp 几何）+ 邻接石头：
-        // 验证"与 solid 邻接的面不剔除、同类型互遮剔除"。放在对应柱的表面。
-        let gh = w.surface_height(5, 5);
-        w.set(5, 5, gh + 1, BT_GLASS, TRANSP);
-        w.set(6, 5, gh + 1, BT_STONE, SOLID);
-
-        // 植物（Geom::CrossedPair(10)）立在一处地表。
-        let ph = w.surface_height(10, 10);
-        w.set(10, 10, ph + 1, BT_PLANT, 10);
-
-        // 斜坡（Geom::FloorSlopeNorthIsTop(6)）；Slab 几何已删除。
-        let sh = w.surface_height(13, 3);
-        w.set(13, 3, sh + 1, BT_STONE, 6);
-
-        // 随机几棵树（确定性 xorshift，免 rand 依赖）。
-        let mut rng = Rng(0x5EED);
-        for _ in 0..10 {
-            let tx = 3 + (rng.next() % (WORLD_X as u32 - 6)) as i32;
-            let ty = 3 + (rng.next() % (WORLD_Y as u32 - 6)) as i32;
-            w.add_tree(tx, ty);
-        }
-
-        w
-    }
-
-    /// 网格化，按"Transp 体素的面"分桶。返回 (不透明 quad 字, 透明 quad 字, 场景 AABB)。
-    ///
-    /// 统一 GreedyMesher 单通道：Solid/Transp/Force 合并、Slope 条带合并、
-    /// CrossedPair 逐块产出。
-    fn mesh(&self) -> (Vec<u32>, Vec<u32>, Aabb) {
-        // tex1 分面表：[方块类型][面]，面顺序 E/N/W/S/Up/Down。
-        // 原木(BT_LOG)：4 个侧面用树皮层(5)，顶/底面用年轮层(6)；其余方块全面同层。
-        // DefaultConfig 的 Tex1 粒度即 per-blocktype×6面（F），直接喂 BlockFace。
-        const TEX1_FACE: &[[u8; 6]] = &[
-            [0, 0, 0, 0, 0, 0], // 0 empty（不渲染）
-            [1, 1, 1, 1, 1, 1], // 1 泥土
-            [2, 2, 2, 2, 2, 2], // 2 石头
-            [3, 3, 3, 3, 3, 3], // 3 玻璃
-            [4, 4, 4, 4, 4, 4], // 4 植物
-            [5, 5, 5, 5, 6, 6], // 5 原木：E/N/W/S=树皮(5)，Up/Down=年轮(6)
-            [0, 0, 0, 0, 0, 0], // 6 占位（未用）
-            [7, 7, 7, 7, 7, 7], // 7 树叶
-        ];
-        // 范围含 1 体素 halo：世界边缘面不被剔除（邻居=空 halo）。
-        let range = (0, 0, 0, WORLD_X + 2, WORLD_Y + 2, WORLD_Z + 2);
-
-        let mut opaque: Vec<u32> = Vec::new();
-        let mut transp: Vec<u32> = Vec::new();
-
-        // ---- GreedyMesher 统一通道：全部几何一次网格化，按 quad_is_transp 分桶 ----
-        let input = Input {
-            blocktype: &self.bt,
-            geo: GeoSource::Voxel(&self.geo),
-            tex1: Tex1Source::BlockFace(TEX1_FACE),
-            ..Input::new(&self.bt)
-        };
-        let mut gm = GreedyMesher::new(input, range, self.x_stride, self.y_stride)
-            .expect("world dimensions within limits");
-        gm.for_each_quad(|q| {
-            if self.quad_is_transp(&q) {
-                transp.extend_from_slice(&q.words);
-            } else {
-                opaque.extend_from_slice(&q.words);
-            }
-        });
-
-        (
-            opaque,
-            transp,
-            gm.bounds().expect("demo scene is not empty"),
-        )
-    }
-
-    /// 判定 quad 是否属于 Transp 体素的面（进透明桶，cull none + alpha 混合）。
-    ///
-    /// 顶点字 x/y 为面角点坐标（可能落在体素边界外），z 为半格精度。
-    /// 取面中心（4 顶点平均）反查体素，对 axis-aligned 面鲁棒。
-    fn quad_is_transp(&self, q: &Quad) -> bool {
-        let (mut sx, mut sy, mut sz) = (0u32, 0u32, 0u32);
-        for i in 0..4 {
-            let v = voxel_render::encode::VertexWord(q.words[i * 2]);
-            sx += v.x();
-            sy += v.y();
-            sz += v.z();
-        }
-        // 面中心（z 半格 → /8 得体素内中心，取整到体素）。
-        let cx = (sx / 4) as i32;
-        let cy = (sy / 4) as i32;
-        let cz = (sz / 8) as i32;
-        // Transp 面的中心可能恰在两体素边界（如玻璃西面 x=5 与石头东邻接），
-        // 沿面法线反方向退半格再查。
-        let fw = voxel_render::encode::FaceWord(q.words[7]);
-        let (dx, dy, dz) = match fw.normal() {
-            0 => (-1, 0, 0), // East 面 → 体素在西侧
-            1 => (0, -1, 0), // North → 体素在南侧
-            2 => (1, 0, 0),  // West → 体素在东侧
-            3 => (0, 1, 0),  // South → 体素在北侧
-            4 => (0, 0, -1), // Up → 体素在下
-            _ => (0, 0, 1),  // Down → 体素在上
-        };
-        let (x, y, z) = (cx + dx, cy + dy, cz + dz);
-        if !((1..=WORLD_X).contains(&x) && (1..=WORLD_Y).contains(&y) && (1..=WORLD_Z).contains(&z))
-        {
-            return false;
-        }
-        // 玻璃(Transp)与树叶(Force)都进透明桶：alpha 混合渲染镂空。
-        let g = self.geo_at(x, y, z);
-        g == TRANSP || g == FORCE
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 程序化纹理（16×16 RGBA 纹理数组）
-// ---------------------------------------------------------------------------
-
-/// 纹理层边长（纹素）。
-const TEX_SIZE: u32 = 16;
-/// tex_array1 层数：0 占位 / 1 泥土 / 2 石头 / 3 玻璃 / 4 植物 / 5 树皮 / 6 年轮 / 7 树叶。
-const TEX1_LAYERS: u32 = 8;
-/// tex_array2 层数：0 必须全透明（alpha 合成 `mix(tex1, tex2, tex2.a)` 的缺省行为）。
-const TEX2_LAYERS: u32 = 1;
-
-/// Minecraft 方块纹理所在目录（真实 MC 资源包，16×16 PNG）。
-const TEXTURE_DIR: &str = r"D:\textures\block";
 
 /// 确定性伪随机（xorshift32），用于随机种树，避免引入 rand 依赖。
 struct Rng(u32);
@@ -341,6 +107,119 @@ impl Rng {
         x
     }
 }
+
+/// 在 (x,y) 的表面种一棵树：原木树干竖列 + 松散树叶冠。
+/// 新系统 Full 形状互遮，树冠做成"外壳 + 稀疏内部"，保证外壳饱满。
+/// `terrain_height` 返回 (x,y) 处地表高度（按需计算，避免与 TERRAIN 同规模
+/// 的栈数组——大 TERRAIN 下栈溢出崩溃）。
+fn add_tree(model: &mut VoxelModel, terrain_height: impl Fn(i32, i32) -> i32, x: i32, y: i32) {
+    let base = terrain_height(x, y);
+    let trunk_h = 3;
+    // 裸露树干：base+1 ..= base+trunk_h。
+    for z in (base + 1)..=(base + trunk_h) {
+        let _ = model_set(model, I3::new(x, y, z), sym(Shape::Full, MAT_LOG));
+    }
+    // 树冠底部在树干顶端之上，中心 = 底部+2。
+    let canopy_base = base + trunk_h + 1;
+    let canopy_center = canopy_base + 2;
+    // 树冠内部树干：canopy_base ..= canopy_center+1。
+    for z in canopy_base..=(canopy_center + 1) {
+        let _ = model_set(model, I3::new(x, y, z), sym(Shape::Full, MAT_LOG));
+    }
+    // 树冠：以 canopy_center 为中心的近似球（Chebyshev 距离裁剪成方块团）。
+    for dz in -2i32..=2 {
+        for dx in -2i32..=2 {
+            for dy in -2i32..=2 {
+                // 去掉最外 8 角呈圆润球状；内部距中心 >1 的格也去掉 → 松散树冠
+                // （Full 互遮只留外壳，松散内部让外壳有起伏、不呆板）。
+                let corner = dx.abs() == 2 && dy.abs() == 2 && dz.abs() == 2;
+                let hollow = dx.abs() > 1 && dy.abs() > 1;
+                let is_trunk = dx == 0 && dy == 0 && dz < 2;
+                if corner || hollow || is_trunk {
+                    continue;
+                }
+                let (lx, ly, lz) = (x + dx, y + dy, canopy_center + dz);
+                if lz >= 2 && model.symbol_at(I3::new(lx, ly, lz)).is_air() {
+                    let _ = model_set(model, I3::new(lx, ly, lz), sym(Shape::Full, MAT_LEAVES));
+                }
+            }
+        }
+    }
+}
+
+/// 在模型上 set 一个符号（单事务外逐次编辑；批量场景用编辑函数内 set）。
+fn model_set(model: &mut VoxelModel, v: I3, s: Symbol) -> Result<(), voxel::EditError> {
+    let mut e = model.begin_edit();
+    e.set(v, s)?;
+    e.publish();
+    Ok(())
+}
+
+/// 符号构造（shape + material）。
+fn sym(shape: Shape, material: u8) -> Symbol {
+    Symbol::new(shape as u8, material)
+}
+
+/// 构建演示场景：山丘地形 + 玻璃/邻接石 + 斜坡 + 几棵树 + 远距方块（跨区块）。
+fn build_world() -> VoxelModel {
+    let mut model = VoxelModel::empty();
+
+    // ---- 山丘：z=1..=h 填充（地下石头、表层泥土），单事务批量 set ----
+    {
+        let mut e = model.begin_edit();
+        for x in -TERRAIN..=TERRAIN {
+            for y in -TERRAIN..=TERRAIN {
+                let h = hill_height(x, y);
+                for z in 1..=h {
+                    // 表层 2 格泥土，其余地下石头。
+                    let m = if z > h - 2 { MAT_DIRT } else { MAT_STONE };
+                    e.set(I3::new(x, y, z), sym(Shape::Full, m)).unwrap();
+                }
+            }
+        }
+        e.publish();
+    }
+
+    // ---- 玻璃块 + 邻接石头（验证透明桶 + 与实体邻接的剔除）----
+    // 新系统 Full 形状互遮：玻璃底面（贴土）被遮、与石头的接触面被遮，其余可见。
+    let gh = hill_height(5, 5);
+    let _ = model_set(&mut model, I3::new(5, 5, gh + 1), sym(Shape::Full, MAT_GLASS));
+    let _ = model_set(&mut model, I3::new(6, 5, gh + 1), sym(Shape::Full, MAT_STONE));
+
+    // ---- 斜坡两个方向（RampUpYNeg=南低北高；RampDownYNeg=北低南高）----
+    let sh = hill_height(13, 3);
+    let _ = model_set(&mut model, I3::new(13, 3, sh + 1), sym(Shape::RampUpYNeg, MAT_STONE));
+    let _ = model_set(&mut model, I3::new(15, 3, sh + 1), sym(Shape::RampDownYNeg, MAT_STONE));
+
+    // ---- 随机几棵树 ----
+    let mut rng = Rng(0x5EED);
+    for _ in 0..6 {
+        let tx = (rng.next() % (2 * TERRAIN as u32 - 4)) as i32 - TERRAIN + 2;
+        let ty = (rng.next() % (2 * TERRAIN as u32 - 4)) as i32 - TERRAIN + 2;
+        add_tree(&mut model, hill_height, tx, ty);
+    }
+
+    // ---- 远距方块：跨区块（触发多区块 + 展示区块平移）----
+    let _ = model_set(&mut model, I3::new(200, 0, 1), sym(Shape::Full, MAT_STONE));
+    let _ = model_set(&mut model, I3::new(200, 0, 2), sym(Shape::Full, MAT_STONE));
+    let _ = model_set(&mut model, I3::new(201, 0, 1), sym(Shape::Full, MAT_GLASS));
+
+    model
+}
+
+// ---------------------------------------------------------------------------
+// 程序化纹理（16×16 RGBA 纹理数组）
+// ---------------------------------------------------------------------------
+
+/// 纹理层边长（纹素）。
+const TEX_SIZE: u32 = 16;
+/// tex_array1 层数：0 占位 / 1 泥土 / 2 石头 / 3 玻璃 / 5 树皮 / 7 树叶。
+const TEX1_LAYERS: u32 = 8;
+/// tex_array2 层数：0 必须全透明（alpha 合成 `mix(tex1, tex2, tex2.a)` 的缺省行为）。
+const TEX2_LAYERS: u32 = 1;
+
+/// Minecraft 方块纹理所在目录（真实 MC 资源包，16×16 PNG）。
+const TEXTURE_DIR: &str = r"D:\textures\block";
 
 /// 加载一张 16×16 PNG 为 RGBA8 层数据。缺失文件回退为 `fallback` 纯色。
 /// 非 16×16 或非 RGBA 的 PNG 经 `to_rgba8` + 最近邻重采样统一到 16×16。
@@ -374,26 +253,21 @@ fn load_layer(name: &str, fallback: [u8; 3]) -> Vec<u8> {
     }
 }
 
-/// 玻璃层：MC `glass.png` 几乎全透明仅边框可见。整面统一为半透明玻璃：
-/// 镂空孔填淡蓝色，不透明边框保留纹理；alpha 统一 160（明显高于透明、
-/// 又保留玻璃通透感），避免 alpha 过低导致整块近乎隐形。
+/// 玻璃层：整面统一半透明（alpha 160）+ 透明孔填淡蓝，避免近隐形。
 fn load_glass_layer() -> Vec<u8> {
     let mut px = load_layer("glass", [170, 220, 235]);
     for p in px.as_chunks_mut::<4>().0 {
         if p[3] < 16 {
-            // 透明孔 → 淡蓝色（保留玻璃底色）。
             p[0] = 170;
             p[1] = 220;
             p[2] = 235;
         }
-        // 整面统一半透明。
         p[3] = 160;
     }
     px
 }
 
-/// 颜色渗色：透明孔（alpha<16）取其 4 邻域任一不透明像素的 RGB，避免
-/// 双线性/三线性过滤把透明孔的黑色 RGB 渗进实体边缘（“边缘脏”）。迭代两遍传播到靠内透明区。
+/// 颜色渗色：透明孔取其 4 邻域任一不透明像素的 RGB，避免过滤把黑 RGB 渗进实体边缘。
 fn bleed_transparent_rgb(px: &mut [u8]) {
     let n = TEX_SIZE as usize;
     let idx = |x: usize, y: usize| (y * n + x) * 4;
@@ -403,7 +277,6 @@ fn bleed_transparent_rgb(px: &mut [u8]) {
             for x in 0..n {
                 let i = idx(x, y);
                 if src[i + 3] < 16 {
-                    // 找一个不透明邻居的颜色。
                     let neighbors = [
                         (x.wrapping_sub(1), y),
                         (x + 1, y),
@@ -427,27 +300,7 @@ fn bleed_transparent_rgb(px: &mut [u8]) {
     }
 }
 
-/// 植物层（CrossedPair 镂空 + alpha 测试）。两个修复：
-/// 1. fern.png 是灰度贴图（原版靠 colormap 染色），逐像素乘以绿色染绿；
-/// 2. 透明孔黑 RGB 颜色渗色，消除过滤黑晕。
-fn load_plant_layer() -> Vec<u8> {
-    let mut px = load_layer("fern", [58, 148, 52]);
-
-    // 1) 染色：灰度叶片 × 绿色。
-    const TINT: [u8; 3] = [96, 168, 64];
-    for p in px.as_chunks_mut::<4>().0 {
-        p[0] = ((u16::from(p[0]) * u16::from(TINT[0])) / 255) as u8;
-        p[1] = ((u16::from(p[1]) * u16::from(TINT[1])) / 255) as u8;
-        p[2] = ((u16::from(p[2]) * u16::from(TINT[2])) / 255) as u8;
-    }
-
-    // 2) 颜色渗色。
-    bleed_transparent_rgb(&mut px);
-    px
-}
-
-/// 树叶层：oak_leaves.png 本身绿色带镂空孔（84 全透明 + 172 不透明），
-/// solid 方块靠 fs_main alpha 测试镂空。只需颜色渗色防黑边，无需染色。
+/// 树叶层：镂空 + 颜色渗色防黑边。
 fn load_leaves_layer() -> Vec<u8> {
     let mut px = load_layer("oak_leaves", [58, 148, 52]);
     bleed_transparent_rgb(&mut px);
@@ -462,10 +315,10 @@ fn texture_bytes() -> (Vec<u8>, Vec<u8>) {
         placeholder,                               // 层 0：占位
         load_layer("dirt", [122, 85, 52]),         // 层 1：泥土
         load_layer("stone", [128, 128, 132]),      // 层 2：石头
-        load_glass_layer(),                        // 层 3：玻璃（淡蓝半透明 + 镂空边框）
-        load_plant_layer(),                        // 层 4：植物（染绿 + 颜色渗色的蕨）
-        load_layer("oak_log", [106, 84, 50]),      // 层 5：树皮（原木侧面）
-        load_layer("oak_log_top", [178, 144, 90]), // 层 6：年轮（原木顶/底面）
+        load_glass_layer(),                        // 层 3：玻璃（淡蓝半透明）
+        vec![0u8; n],                              // 层 4：占位（未用）
+        load_layer("oak_log", [106, 84, 50]),      // 层 5：树皮（原木）
+        vec![0u8; n],                              // 层 6：占位（未用）
         load_leaves_layer(),                       // 层 7：树叶（镂空 + 颜色渗色）
     ]
     .concat();
@@ -501,8 +354,6 @@ fn quad_wire_index_buffer(quad_count: usize) -> Vec<u32> {
 }
 
 /// blit 下采样着色器：全屏三角，textureSampleLevel 采样上一级 mip 写入当前级。
-/// sRGB 纹理由采样硬件做 sRGB→linear、RENDER_ATTACHMENT 写出做 linear→sRGB，
-/// 跨级平均在线性空间进行，避免 sRGB 直接平均偏暗。
 const MIP_BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_sampler: sampler;
@@ -514,7 +365,6 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
-    // 全屏三角：3 顶点覆盖整个视口
     var out: VsOut;
     let xy = vec2f(f32((vi << 1u) & 2u), f32(vi & 2u));
     out.pos = vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
@@ -524,16 +374,11 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
-    // textureSampleLevel(…, 0.0)：固定采上一级 mip（绑定视图只含该级），
-    // 不做隐式梯度选级（渲染目标是 mip，隐式梯度会错级）。
     return textureSampleLevel(src_tex, src_sampler, in.uv, 0.0);
 }
 "#;
 
 /// 生成纹理数组的完整 mip 链：逐层 × 逐级，上一级 mip 双线性下采样到当前级。
-///
-/// wgpu 无内建 mip 生成器，手工 render pipeline blit。每层每级建两个单 mip 单层
-/// D2 视图：上一级作 sampled texture，当前级作 RENDER_ATTACHMENT。
 fn generate_mipmaps(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -665,255 +510,447 @@ fn generate_mipmaps(
 }
 
 // ---------------------------------------------------------------------------
+// 每瓦片 GPU 资源
+// ---------------------------------------------------------------------------
+
+/// 单个桶（opaque / transp）的 GPU 缓冲。
+struct BucketGpu {
+    vb: wgpu::Buffer,
+    /// 填充索引（triangle list，每 quad 6 索引）。
+    ib: wgpu::Buffer,
+    /// 线框索引（line list，每 quad 10 索引）。
+    ib_wire: wgpu::Buffer,
+    fill_indices: u32,
+    wire_indices: u32,
+}
+
+/// 每瓦片的 GPU 资源（顶点为瓦片局部坐标，draw 时经 dynamic transform 平移）。
+struct BlockGpu {
+    /// 瓦片 → transform 动态偏移（256B stride；64B 数据 + 填充）。
+    offset_o: u32,
+    offset_t: u32,
+    opaque: Option<BucketGpu>,
+    transp: Option<BucketGpu>,
+}
+
+/// 动态 uniform 偏移对齐（wgpu 要求 min_uniform_buffer_offset_alignment 倍数，通常 256）。
+const TRANSFORM_STRIDE: usize = 256;
+
+/// 相机放置缩放：让每个方块在视觉上呈现为 1/8 m。
+///
+/// 实现方式 = **摄像机的缩放**：transform 保持体素坐标（1 方块 = 1 单位，
+/// 纹理每方块恰好一个周期），把相机的场景中心/半径/初始位置/移动速度
+/// 放到 `CAMERA_SCALE` 倍远的坐标系里观察——方块视觉尺寸随之缩小 8 倍，
+/// 纹理平铺不受影响（texgen 仍按体素坐标投影）。
+const CAMERA_SCALE: f32 = 8.0;
+
+// ---------------------------------------------------------------------------
 // bootstarp 状态
 // ---------------------------------------------------------------------------
 
 struct MainState {
-    // CPU 侧统计（HUD 显示）
+    // 体素系统（数据源 + 烘焙缓存）
+    model: VoxelModel,
+    cache: MeshCache,
+    /// 最近一次烘焙摘要（HUD 显示）。
+    last_bake: BakeSummary,
+
+    // 每瓦片 GPU 资源 + transform
+    block_gpus: HashMap<I3, BlockGpu>,
+    transform_buf: wgpu::Buffer,
+
+    // 统计（HUD）
     opaque_quads: usize,
     transp_quads: usize,
 
-    // GPU 资源
+    // GPU 管线
     pipeline_opaque: wgpu::RenderPipeline,
     pipeline_transp: wgpu::RenderPipeline,
     bind_group0: wgpu::BindGroup,
-    bind_group1: wgpu::BindGroup,
+    /// per-tile transform（动态偏移），rebuild_gpu 时重建（尺寸变化须重绑）。
+    bind_group1: Option<wgpu::BindGroup>,
     frame_buf: wgpu::Buffer,
-    vb_opaque: wgpu::Buffer,
-    ib_opaque: wgpu::Buffer,
-    opaque_indices: u32,
-    vb_transp: Option<wgpu::Buffer>,
-    ib_transp: Option<wgpu::Buffer>,
-    transp_indices: u32,
     // MSAA 渲染目标（颜色 + 深度均为 MSAA_SAMPLES 采样），resolve 到 1 采样 frame。
-    // bootstarp 无 ScreenImage：自建 wgpu::Texture，尺寸跟随窗口（resize 时重建）。
     msaa_color: wgpu::Texture,
     msaa_depth: wgpu::Texture,
-    // 线框调试（按键 L 切换）：LineList 管线 + 每 quad 三角形边线索引。
+    // 线框调试（按键 L 切换）：LineList 管线。
     pipeline_opaque_wire: wgpu::RenderPipeline,
     pipeline_transp_wire: wgpu::RenderPipeline,
-    ib_opaque_wire: wgpu::Buffer,
-    ib_transp_wire: Option<wgpu::Buffer>,
     wireframe: bool,
 
     // 相机（第一人称模型：位置 + yaw/pitch 朝向）
     aspect: f32,
-    /// 相机位置（眼点）。WASD 在水平面移动，Space/Shift 升降。
     cam_pos: Vec3,
-    /// 水平朝向角（弧度，绕 Z 轴）。鼠标左右移动改变。
     cam_yaw: f32,
-    /// 俯仰角（弧度，鼠标上下移动改变，clamp 防翻转）。
     cam_pitch: f32,
-    /// 是否已捕获鼠标（点左键进入第一人称，Esc 释放）。
     captured: bool,
-    /// 场景中心（new 时由 bounds 算出），用于初始机位与远平面。
+    /// 场景中心（new 时由模型 AABB 算出），用于初始机位与远平面。
     scene_center: Vec3,
-    /// 场景包围球半径（new 时由 bounds 对角线算一次），用于远平面自适应。
+    /// 场景包围球半径，用于远平面自适应。
     scene_radius: f32,
 }
 
 impl MainState {
     fn new(ctx: &mut Context) -> MainState {
-        let world = World::demo();
-        let (opaque, transp, bounds) = world.mesh();
-        let opaque_quads = opaque.len() / WORDS_PER_QUAD;
-        let transp_quads = transp.len() / WORDS_PER_QUAD;
+        let model = build_world();
+        let mut cache = MeshCache::new();
+        let snap = model.snapshot();
+        let last_bake = cache.bake(&model, &snap);
         println!(
-            "meshed (greedy): {opaque_quads} opaque quads, {transp_quads} transp quads, \
-             bounds = {:?} .. {:?}",
-            bounds.min, bounds.max,
+            "baked: version {} -> {}，{} 瓦片 / {} quad（合并窗口 {}³）",
+            snap.version(),
+            cache.baked_version(),
+            cache.tile_count(),
+            cache.quads(),
+            TILE_SIZE,
         );
 
         let device = &ctx.gfx.device;
+
+        // 相机与远平面参数从模型 AABB 计算（model 之后 move 进 MainState）。
+        // 相机坐标系 = 体素坐标 × CAMERA_SCALE（方块视觉 1/8 m，纹理不受影响）。
+        let (mut scene_center, mut scene_radius, mut cam_pos) = (Vec3::ZERO, 10.0f32, Vec3::ZERO);
+        if let Some(aabb) = model.aabb() {
+            scene_center = Vec3::new(
+                (aabb.min.x + aabb.max.x) as f32 * 0.5,
+                (aabb.min.y + aabb.max.y) as f32 * 0.5,
+                (aabb.min.z + aabb.max.z) as f32 * 0.5,
+            ) * CAMERA_SCALE;
+            let d = Vec3::new(
+                (aabb.max.x - aabb.min.x) as f32,
+                (aabb.max.y - aabb.min.y) as f32,
+                (aabb.max.z - aabb.min.z) as f32,
+            ) * CAMERA_SCALE;
+            scene_radius = d.length() * 0.5;
+            // 初始机位：场景中心上空 16 方块（体素）× CAMERA_SCALE。
+            cam_pos = scene_center + Vec3::new(0.0, 0.0, 16.0 * CAMERA_SCALE);
+        }
+
+        // bind_group0 绑定真实的 frame_buf（相机每帧写入），由辅助函数一并创建。
+        let (bind_group0, frame_buf) = create_bind_group0(ctx);
+        let mut st = MainState {
+            model,
+            cache,
+            last_bake,
+            block_gpus: HashMap::new(),
+            transform_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("transform"),
+                size: 1,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            opaque_quads: 0,
+            transp_quads: 0,
+            pipeline_opaque: create_pipeline(ctx, "opaque", None, None, wgpu::PrimitiveTopology::TriangleList),
+            pipeline_transp: create_pipeline(
+                ctx,
+                "transp",
+                None,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                wgpu::PrimitiveTopology::TriangleList,
+            ),
+            bind_group0,
+            bind_group1: None,
+            frame_buf,
+            msaa_color: create_msaa_color(ctx),
+            msaa_depth: create_msaa_depth(ctx),
+            pipeline_opaque_wire: create_pipeline(ctx, "opaque wire", None, None, wgpu::PrimitiveTopology::LineList),
+            pipeline_transp_wire: create_pipeline(
+                ctx,
+                "transp wire",
+                None,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                wgpu::PrimitiveTopology::LineList,
+            ),
+            wireframe: false,
+            aspect: 1.0,
+            cam_pos,
+            cam_yaw: std::f32::consts::PI,
+            cam_pitch: -0.35,
+            captured: false,
+            scene_center,
+            scene_radius,
+        };
+
+        let (w, h) = ctx.gfx.drawable_size();
+        let (w, h) = (w.max(1.0) as u32, h.max(1.0) as u32);
+        st.aspect = w as f32 / h.max(1) as f32;
+
+        // 第一次烘焙后重建 GPU 缓冲（shader module 已建，见 create_pipeline）。
+        st.rebuild_gpu(ctx);
+        st
+    }
+
+    /// 重建全部瓦片的 GPU 缓冲 + transform 动态偏移。
+    ///
+    /// CPU 侧烘焙是精细增量的（`bake` 只重扫受影响瓦片的面层局部）；此处为
+    /// 演示简化，GPU 侧全量重建（瓦片数少，成本可忽略）。透明分桶按面字 tex1
+    /// （= 材质号直通）判定透明材质集合。
+    fn rebuild_gpu(&mut self, ctx: &mut Context) {
+        let device = &ctx.gfx.device;
         let queue = &ctx.gfx.queue;
 
-        // ---- 着色器：单模块含 vs_main + fs_main 两入口（同一源，无重定义）。
-        // crate 固定启用 merged_table：三静态表合并为单 storage（binding 3），
-        // 规避 wgpu max_storage_buffers_per_shader_stage 限制。
-        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("voxel shader"),
-            source: wgpu::ShaderSource::Wgsl(shader::WGSL_SRC.into()),
-        });
-
-        // ---- 顶点/索引缓冲（两 vertex slot 共享同一缓冲：loc0@0、loc1@4，步长 8B）----
-        let vb_opaque = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("opaque verts"),
-            contents: bytemuck::cast_slice(&opaque),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let opaque_idx = quad_index_buffer(opaque_quads);
-        let ib_opaque = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("opaque indices"),
-            contents: bytemuck::cast_slice(&opaque_idx),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let (vb_transp, ib_transp, transp_indices) = if transp_quads > 0 {
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("transp verts"),
-                contents: bytemuck::cast_slice(&transp),
-                usage: wgpu::BufferUsages::VERTEX,
+        // 拆桶：每瓦片 (tile, opaque 字, transp 字)。
+        struct Bucket {
+            tile: I3,
+            opaque: Vec<u32>,
+            transp: Vec<u32>,
+        }
+        let mut buckets: Vec<Bucket> = Vec::new();
+        let mut opaque_quads = 0usize;
+        let mut transp_quads = 0usize;
+        for m in self.cache.tiles() {
+            let mut op = Vec::new();
+            let mut tr = Vec::new();
+            for w in m.buckets[0].as_chunks::<WORDS_PER_QUAD>().0 {
+                let f = FaceWord(w[1]);
+                if TRANSPARENT_MATERIALS.contains(&(f.tex1() as u8)) {
+                    tr.extend_from_slice(w);
+                } else {
+                    op.extend_from_slice(w);
+                }
+            }
+            opaque_quads += op.len() / WORDS_PER_QUAD;
+            transp_quads += tr.len() / WORDS_PER_QUAD;
+            buckets.push(Bucket {
+                tile: m.tile,
+                opaque: op,
+                transp: tr,
             });
-            let idx = quad_index_buffer(transp_quads);
-            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("transp indices"),
-                contents: bytemuck::cast_slice(&idx),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-            (Some(vb), Some(ib), (transp_quads * 6) as u32)
-        } else {
-            (None, None, 0)
-        };
+        }
+        self.opaque_quads = opaque_quads;
+        self.transp_quads = transp_quads;
 
-        // ---- 线框线索引缓冲（每 quad 三角形边，LineList）----
-        let wire_idx_opaque = quad_wire_index_buffer(opaque_quads);
-        let ib_opaque_wire = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("opaque wire indices"),
-            contents: bytemuck::cast_slice(&wire_idx_opaque),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let ib_transp_wire = if transp_quads > 0 {
-            let idx = quad_wire_index_buffer(transp_quads);
-            Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("transp wire indices"),
+        // 每瓦片 GPU 缓冲。
+        let mut gpus = HashMap::new();
+        for (i, b) in buckets.iter().enumerate() {
+            let make = |words: &[u32]| -> Option<BucketGpu> {
+                if words.is_empty() {
+                    return None;
+                }
+                let quads = words.len() / WORDS_PER_QUAD;
+                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tile verts"),
+                    contents: bytemuck::cast_slice(words),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let idx = quad_index_buffer(quads);
+                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tile indices"),
                     contents: bytemuck::cast_slice(&idx),
                     usage: wgpu::BufferUsages::INDEX,
-                }),
-            )
-        } else {
-            None
-        };
-
-        // ---- 纹理数组（单次 write：wgpu 30 create_texture_with_data 不支持多层）----
-        // mip 链：16×16 → 8/4/2/1 共 5 级，根治远处纹理 moiré（MSAA 只管几何边缘）。
-        // usage 加 RENDER_ATTACHMENT：各级 mip 作为 blit 下采样的渲染目标。
-        const MIP_LEVELS: u32 = 5; // log2(16)+1
-        let (tex1_bytes, tex2_bytes) = texture_bytes();
-        let make_tex = |layers: u32, data: &[u8], label: &str| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: TEX_SIZE,
-                    height: TEX_SIZE,
-                    depth_or_array_layers: layers,
-                },
-                mip_level_count: MIP_LEVELS,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(TEX_SIZE * 4),
-                    rows_per_image: Some(TEX_SIZE),
-                },
-                wgpu::Extent3d {
-                    width: TEX_SIZE,
-                    height: TEX_SIZE,
-                    depth_or_array_layers: layers,
+                });
+                let wire = quad_wire_index_buffer(quads);
+                let ib_wire = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tile wire indices"),
+                    contents: bytemuck::cast_slice(&wire),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                Some(BucketGpu {
+                    vb,
+                    ib,
+                    ib_wire,
+                    fill_indices: (quads * 6) as u32,
+                    wire_indices: (quads * 10) as u32,
+                })
+            };
+            gpus.insert(
+                b.tile,
+                BlockGpu {
+                    offset_o: (i * 2 * TRANSFORM_STRIDE) as u32,
+                    offset_t: (i * 2 * TRANSFORM_STRIDE + TRANSFORM_STRIDE) as u32,
+                    opaque: make(&b.opaque),
+                    transp: make(&b.transp),
                 },
             );
-            // 显式 D2Array：单层纹理数组（tex_array2）默认会推断成 D2。
-            let view = tex.create_view(&wgpu::TextureViewDescriptor {
-                label: Some(label),
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
+        }
+        self.block_gpus = gpus;
+
+        // transform 动态 uniform：每瓦片 2 槽（opaque/transp 各一，内容相同）
+        // stride 256B；t[0]=scale(1，保持体素坐标 → 纹理每方块一个周期)、
+        // t[1]=translate(tile*TILE_SIZE)、t[2]=texgen 偏移(tile*TILE_SIZE)。
+        // 视觉缩放由相机完成（CAMERA_SCALE），见模块文档。
+        let n = buckets.len();
+        let mut raw = vec![0u8; n * 2 * TRANSFORM_STRIDE];
+        for (i, b) in buckets.iter().enumerate() {
+            let (bx, by, bz) = (
+                b.tile.x as f32 * TILE_SIZE as f32,
+                b.tile.y as f32 * TILE_SIZE as f32,
+                b.tile.z as f32 * TILE_SIZE as f32,
+            );
+            let data: [[f32; 4]; 3] = [
+                [1.0, 1.0, 1.0, 0.0],
+                [bx, by, bz, 0.0],
+                [bx, by, bz, 0.0],
+            ];
+            for slot in 0..2 {
+                let base = (i * 2 + slot) * TRANSFORM_STRIDE;
+                raw[base..base + 48].copy_from_slice(bytemuck::cast_slice(&data));
+            }
+        }
+        if self.transform_buf.size() < raw.len() as u64 {
+            self.transform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("transform"),
+                size: raw.len().max(1) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
-            (tex, view)
-        };
-        let (tex1, tex1_view) = make_tex(TEX1_LAYERS, &tex1_bytes, "tex_array1");
-        let (tex2, tex2_view) = make_tex(TEX2_LAYERS, &tex2_bytes, "tex_array2");
+        }
+        queue.write_buffer(&self.transform_buf, 0, &raw);
 
-        // ---- 生成 mip 链：render pipeline 逐层把上一级 mip 下采样到当前级 ----
-        generate_mipmaps(device, queue, &tex1, TEX1_LAYERS, MIP_LEVELS, "tex1");
-        generate_mipmaps(device, queue, &tex2, TEX2_LAYERS, MIP_LEVELS, "tex2");
+        // bind_group1 引用真实的 transform 缓冲（rebuild 后尺寸可能变化，须重建绑定）。
+        // 动态偏移绑定的 resource 必须用 BufferBinding 限定单槽大小（48B）：
+        // 若用 as_entire_binding() 会把整个 buffer 视为绑定范围，dynamic offset
+        // 必须为 0（offset + 绑定范围 > buffer.size → 校验失败）。
+        let bgl1 = create_bgl1(ctx);
+        self.bind_group1 = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("group1"),
+            layout: &bgl1,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &self.transform_buf,
+                    offset: 0,
+                    size: Some(wgpu::BufferSize::new(48).expect("48 > 0")),
+                }),
+            }],
+        }));
+    }
 
-        // 采样器：edge clamp 依赖 Repeat 寻址（fract 后 wrap 语义）。
-        // 片元用 textureSample 隐式梯度，本管线可安全开启 MSAA（sample_count > 1）。
-        // mag=Nearest：近景放大走最近邻，保持 Minecraft 像素风清晰（Linear 会糊成一片）。
-        // min/mipmap=Linear + mip 链：远处缩小走三线性，自动选低级 mip 消 moiré。
-        // 各向异性不可用：bootstarp 未在 DeviceDescriptor 请求 ANISOTROPIC_FILTERING。
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("tex sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+    /// 编辑一个体素 → publish → 增量烘焙 → 重建 GPU 缓冲。
+    /// 返回烘焙摘要（HUD 显示增量规模）。
+    fn edit_voxel(&mut self, ctx: &mut Context, pos: I3, s: Symbol) {
+        let mut e = self.model.begin_edit();
+        if e.set(pos, s).is_ok() {
+            e.publish();
+            let snap = self.model.snapshot();
+            let summary = self.cache.bake(&self.model, &snap);
+            self.last_bake = summary;
+            self.rebuild_gpu(ctx);
+            println!(
+                "编辑 {pos:?} → {:?}: mode={:?} rebaked={} dirty={} tiles={} quads={}",
+                s,
+                summary.mode,
+                summary.rebaked,
+                summary.dirty,
+                summary.total_tiles,
+                summary.quads,
+            );
+        } else {
+            // 编辑失败（如符号表满）→ 放弃事务。
+            e.discard();
+        }
+    }
+
+    /// 相机前方 `dist` 处的瞄准体素（向下取整）。
+    ///
+    /// 相机在放大 `CAMERA_SCALE` 倍的坐标系里，瞄准目标须换算回体素坐标。
+    fn aim_pos(&self, dist: f32) -> I3 {
+        let p = (self.cam_pos + self.forward() * dist) / CAMERA_SCALE;
+        I3::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
+    }
+
+    /// 水平朝向单位向量（yaw 绕 Z，Z-up）。
+    fn forward(&self) -> Vec3 {
+        let (sy, cy) = self.cam_yaw.sin_cos();
+        let (sp, cp) = self.cam_pitch.sin_cos();
+        Vec3::new(cy * cp, sy * cp, sp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 渲染管线与绑定（模块级辅助，避免 borrow 纠缠）
+// ---------------------------------------------------------------------------
+
+/// 主渲染管线（group0 + group1，见 uniforms::BINDINGS）。
+fn create_pipeline(
+    ctx: &Context,
+    label: &str,
+    cull: Option<wgpu::Face>,
+    blend: Option<wgpu::BlendState>,
+    topology: wgpu::PrimitiveTopology,
+) -> wgpu::RenderPipeline {
+    let device = &ctx.gfx.device;
+    let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("voxel shader"),
+        source: wgpu::ShaderSource::Wgsl(shader::WGSL_SRC.into()),
+    });
+    let bgl0 = create_bgl0(ctx);
+    let bgl1 = create_bgl1(ctx);
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("voxel layout"),
+        bind_group_layouts: &[Some(&bgl0), Some(&bgl1)],
+        immediate_size: 0,
+    });
+    let vertex_layouts = [
+        Some(wgpu::VertexBufferLayout {
+            array_stride: 8,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint32,
+                offset: 0,
+                shader_location: 0,
+            }],
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: 8,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint32,
+                offset: 4,
+                shader_location: 1,
+            }],
+        }),
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader_module,
+            entry_point: Some(shader::VS_ENTRY),
+            compilation_options: Default::default(),
+            buffers: &vertex_layouts,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode: cull,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
             ..Default::default()
-        });
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader_module,
+            entry_point: Some(shader::FS_ENTRY),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: ctx.gfx.surface_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
 
-        // ---- uniform / storage 缓冲 ----
-        let frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frame"),
-            size: 80, // mat4x4(64) + camera_pos vec4(16)
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let storage = |label: &str, data: &[[f32; 4]]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytemuck::cast_slice(data),
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-        };
-        let normal_buf = storage("normal_table", &uniforms::normals_default());
-        // 合并表：texgen(64) ++ color_table(64) ++ texscale(128) = 256 vec4。
-        let merged: Vec<[f32; 4]> = uniforms::texgen_default()
-            .into_iter()
-            .chain(uniforms::palette_default())
-            .chain(uniforms::texscale_default())
-            .collect();
-        let table_buf = storage("merged_table", &merged);
-        // 环境光：默认表平行光 0.5 + 恒定 0.5 对 Down 面恰好抵消
-        // （dot([0,0,-1],[0,0,1])=-1 → -0.5+0.5=0），底面渲染成纯黑。
-        // 提高恒定环境色到 0.65：Down 面保留 0.15 底光，Up 面 0.5+0.65 经
-        // clamp 仍为 1.0（与默认视觉一致），仅暗面被抬亮。
-        let mut ambient = uniforms::ambient_default();
-        ambient[2] = [0.65, 0.65, 0.65, 0.0];
-        let ambient_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ambient"),
-            contents: bytemuck::cast_slice(&ambient),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let transform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("transform"),
-            contents: bytemuck::cast_slice(&uniforms::transform_default()),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        // 单点光源（lighting_simple）：[0]=位置，[1]=颜色。置于场景上方。
-        let light_source: [[f32; 4]; 2] = [
-            [
-                (bounds.min[0] + bounds.max[0]) * 0.5,
-                (bounds.min[1] + bounds.max[1]) * 0.5,
-                bounds.max[2] + 24.0,
-                0.0,
-            ],
-            [0.9, 0.85, 0.8, 0.0],
-        ];
-        let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("light_source"),
-            contents: bytemuck::cast_slice(&light_source),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
-        // ---- 绑定布局（槽位与 uniforms::BINDINGS 一致）----
-        // 可见性按 WGSL 实际使用精确标注：vertex 只读 frame/normal_table/transform；
-        // 片元三表合并为单个 storage（binding 3），规避 storage 数受限后端。
-        let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+/// group0 绑定布局（与 uniforms::BINDINGS 槽位一致；transform 在 group1）。
+fn create_bgl0(ctx: &Context) -> wgpu::BindGroupLayout {
+    ctx.gfx
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("group0"),
             entries: &[
                 uniform_entry(0),    // frame（vs+fs）
@@ -925,284 +962,184 @@ impl MainState {
                 sampler_entry(8),    // tex_sampler
                 uniform_entry(9),    // light_source（fs）
             ],
-        });
-        let bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("group1"),
-            entries: &[uniform_entry(0)], // transform
-        });
-        let bind_group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("group0"),
-            layout: &bgl0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: ambient_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: normal_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: table_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&tex1_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&tex2_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: light_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let bind_group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("group1"),
-            layout: &bgl1,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: transform_buf.as_entire_binding(),
-            }],
-        });
-
-        // ---- 渲染管线（不透明 + 透明，同布局同着色器）----
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("voxel layout"),
-            bind_group_layouts: &[Some(&bgl0), Some(&bgl1)],
-            immediate_size: 0,
-        });
-        // 顶点输入布局（wgpu 30：buffers 为 Option 槽位，可留空槽）。
-        let vertex_layouts = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 8,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &[wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Uint32,
-                    offset: 0,
-                    shader_location: 0,
-                }],
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 8,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &[wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Uint32,
-                    offset: 4,
-                    shader_location: 1,
-                }],
-            }),
-        ];
-        // 管线 target 必须对齐实际渲染目标——bootstarp 表面纹理（sRGB）。
-        let target_format = ctx.gfx.surface_format;
-        let make_pipeline = |label: &str,
-                             cull: Option<wgpu::Face>,
-                             blend: Option<wgpu::BlendState>,
-                             topology: wgpu::PrimitiveTopology| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader_module,
-                    entry_point: Some(shader::VS_ENTRY),
-                    compilation_options: Default::default(),
-                    buffers: &vertex_layouts,
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    strip_index_format: None,
-                    // 体素正面绕序在第一人称投影（proj 翻转 Y + look_at）下呈顺时针，
-                    // 故 front_face=Cw：Cw 三角形=正面保留、Ccw=背面被 cull Back 剔除。
-                    front_face: wgpu::FrontFace::Cw,
-                    cull_mode: cull,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    // reverse-Z（Clear 0 + Greater）。
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Greater),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                // 体素 MSAA：渲染到 MSAA_SAMPLES 采样纹理，resolve 到 1 采样 frame。
-                multisample: wgpu::MultisampleState {
-                    count: MSAA_SAMPLES,
-                    ..Default::default()
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader_module,
-                    entry_point: Some(shader::FS_ENTRY),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        // 体素 quad 绕序：第一人称透视（proj 翻转 Y）+ look_at 下正面呈顺时针(Cw)、
-        // 背面逆时针(Ccw)。配合 front_face=Cw，cull Back 剔除逆时针背面（正确背面剔除）。
-        let pipeline_opaque = make_pipeline(
-            "opaque",
-            Some(wgpu::Face::Back),
-            None,
-            wgpu::PrimitiveTopology::TriangleList,
-        );
-        let pipeline_transp = make_pipeline(
-            "transp",
-            None,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::PrimitiveTopology::TriangleList,
-        );
-        // 线框：LineList 拓扑，不剔除（线段无正反面），透明线段也带混合。
-        let pipeline_opaque_wire =
-            make_pipeline("opaque wire", None, None, wgpu::PrimitiveTopology::LineList);
-        let pipeline_transp_wire = make_pipeline(
-            "transp wire",
-            None,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            wgpu::PrimitiveTopology::LineList,
-        );
-
-        // MSAA 颜色/深度目标（MSAA_SAMPLES 采样）；颜色格式对齐表面（sRGB）。
-        // bootstarp 无 ScreenImage：自建 wgpu::Texture，尺寸跟随窗口。
-        let (w, h) = ctx.gfx.drawable_size();
-        let (w, h) = (w.max(1.0) as u32, h.max(1.0) as u32);
-        let msaa_color = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("msaa color"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: target_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let msaa_depth = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("msaa depth"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let center = Vec3::new(
-            (bounds.min[0] + bounds.max[0]) * 0.5,
-            (bounds.min[1] + bounds.max[1]) * 0.5,
-            (bounds.min[2] + bounds.max[2]) * 0.5,
-        );
-
-        MainState {
-            opaque_quads,
-            transp_quads,
-            pipeline_opaque,
-            pipeline_transp,
-            bind_group0,
-            bind_group1,
-            frame_buf,
-            vb_opaque,
-            ib_opaque,
-            opaque_indices: (opaque_quads * 6) as u32,
-            vb_transp,
-            ib_transp,
-            transp_indices,
-            msaa_color,
-            msaa_depth,
-            pipeline_opaque_wire,
-            pipeline_transp_wire,
-            ib_opaque_wire,
-            ib_transp_wire,
-            wireframe: false,
-            aspect: w as f32 / h.max(1) as f32,
-            // 第一人称初始机位：场景中心上空，朝向 -X，略俯视。
-            cam_pos: center + Vec3::new(0.0, 0.0, 16.0),
-            cam_yaw: std::f32::consts::PI, // 初始朝 -X
-            cam_pitch: -0.35,
-            captured: false,
-            scene_center: center,
-            // 场景包围球半径：bounds 对角线的一半。
-            scene_radius: {
-                let d = [
-                    bounds.max[0] - bounds.min[0],
-                    bounds.max[1] - bounds.min[1],
-                    bounds.max[2] - bounds.min[2],
-                ];
-                (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() * 0.5
-            },
-        }
-    }
-
-    /// 重建 MSAA 渲染目标（颜色 + 深度），尺寸跟随窗口。
-    /// bootstarp 无自动 resize 的 ScreenImage，窗口尺寸变化时须重建。
-    fn recreate_msaa(&mut self, ctx: &mut Context, width: f32, height: f32) {
-        let device = &ctx.gfx.device;
-        let (w, h) = (width.max(1.0) as u32, height.max(1.0) as u32);
-        self.msaa_color = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("msaa color"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: ctx.gfx.surface_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        self.msaa_depth = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("msaa depth"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-    }
-
-    /// 水平朝向单位向量（yaw 绕 Z，Z-up）。
-    fn forward(&self) -> Vec3 {
-        let (sy, cy) = self.cam_yaw.sin_cos();
-        let (sp, cp) = self.cam_pitch.sin_cos();
-        Vec3::new(cy * cp, sy * cp, sp)
-    }
+        })
 }
 
-// BindGroupLayout entry 构造辅助（合并可见性，WGSL 双 entry 同 module 要求）。
+/// group1 绑定布局：per-tile transform（**动态偏移**，每瓦片一个）。
+fn create_bgl1(ctx: &Context) -> wgpu::BindGroupLayout {
+    ctx.gfx
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("group1"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    // wgpu 30：BufferSize::new 返回 Option，字段本身也是 Option。
+                    min_binding_size: wgpu::BufferSize::new(48),
+                },
+                count: None,
+            }],
+        })
+}
+
+/// group0 绑定组（静态缓冲/纹理，创建一次）并返回其绑定的 frame 缓冲
+/// （相机 view_proj/camera_pos 每帧写入该缓冲）。
+fn create_bind_group0(ctx: &Context) -> (wgpu::BindGroup, wgpu::Buffer) {
+    let device = &ctx.gfx.device;
+    let bgl0 = create_bgl0(ctx);
+
+    // ---- 静态缓冲 ----
+    let storage = |label: &str, data: &[[f32; 4]]| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(data),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    };
+    let normal_buf = storage("normal_table", &uniforms::normals_default());
+    let merged: Vec<[f32; 4]> = uniforms::texgen_default()
+        .into_iter()
+        .chain(uniforms::palette_default())
+        .chain(uniforms::texscale_default())
+        .collect();
+    let table_buf = storage("merged_table", &merged);
+    // 环境光：恒定色抬到 0.65，避免 Down 面纯黑（默认 0.5 与平行光恰好抵消）。
+    let mut ambient = uniforms::ambient_default();
+    ambient[2] = [0.65, 0.65, 0.65, 0.0];
+    let ambient_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("ambient"),
+        contents: bytemuck::cast_slice(&ambient),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    // 单点光源：[0]=位置（场景上方），[1]=颜色。
+    let light_source: [[f32; 4]; 2] = [
+        [0.0, 0.0, 40.0, 0.0],
+        [0.9, 0.85, 0.8, 0.0],
+    ];
+    let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("light_source"),
+        contents: bytemuck::cast_slice(&light_source),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+
+    // ---- 纹理数组 ----
+    const MIP_LEVELS: u32 = 5; // log2(16)+1
+    let (tex1_bytes, tex2_bytes) = texture_bytes();
+    let make_tex = |layers: u32, data: &[u8], label: &str| {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: TEX_SIZE,
+                height: TEX_SIZE,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: MIP_LEVELS,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        queue_write_texture(ctx, &tex, data, layers);
+        let view = tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some(label),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        (tex, view)
+    };
+    let (tex1, tex1_view) = make_tex(TEX1_LAYERS, &tex1_bytes, "tex_array1");
+    let (tex2, tex2_view) = make_tex(TEX2_LAYERS, &tex2_bytes, "tex_array2");
+    generate_mipmaps(device, &ctx.gfx.queue, &tex1, TEX1_LAYERS, MIP_LEVELS, "tex1");
+    generate_mipmaps(device, &ctx.gfx.queue, &tex2, TEX2_LAYERS, MIP_LEVELS, "tex2");
+
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("tex sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
+    });
+
+    let frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("frame"),
+        size: 80, // mat4x4(64) + camera_pos vec4(16)
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("group0"),
+        layout: &bgl0,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: ambient_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: normal_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: table_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&tex1_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&tex2_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: light_buf.as_entire_binding(),
+            },
+        ],
+    });
+    (bind, frame_buf)
+}
+
+fn queue_write_texture(ctx: &Context, tex: &wgpu::Texture, data: &[u8], layers: u32) {
+    ctx.gfx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(TEX_SIZE * 4),
+            rows_per_image: Some(TEX_SIZE),
+        },
+        wgpu::Extent3d {
+            width: TEX_SIZE,
+            height: TEX_SIZE,
+            depth_or_array_layers: layers,
+        },
+    );
+}
+
+// BindGroupLayout entry 构造辅助。
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -1217,7 +1154,6 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// 顶点阶段只读 storage（normal_table）。
 fn storage_entry_vs(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -1231,7 +1167,6 @@ fn storage_entry_vs(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// 片元阶段只读 storage（texgen/color_table/texscale）。
 fn storage_entry_fs(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -1267,16 +1202,55 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn create_msaa_color(ctx: &Context) -> wgpu::Texture {
+    let device = &ctx.gfx.device;
+    let (w, h) = ctx.gfx.drawable_size();
+    let (w, h) = (w.max(1.0) as u32, h.max(1.0) as u32);
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("msaa color"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format: ctx.gfx.surface_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
+}
+
+fn create_msaa_depth(ctx: &Context) -> wgpu::Texture {
+    let device = &ctx.gfx.device;
+    let (w, h) = ctx.gfx.drawable_size();
+    let (w, h) = (w.max(1.0) as u32, h.max(1.0) as u32);
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("msaa depth"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
+}
+
 impl event::EventHandler for MainState {
     fn update(&mut self, ctx: &mut Context) -> GameResult {
-        // 第一人称 WASD 移动：仅在已捕获鼠标时响应（避免释放后还移动）。
+        // 第一人称 WASD 移动：仅在已捕获鼠标时响应。
         if self.captured {
             let pressed = |code: KeyCode| ctx.keyboard.is_key_down(code);
 
             let dt = ctx.time.delta_secs();
-            const SPEED: f32 = 12.0; // 方块/秒
-            // 水平面朝向（不含俯仰）：yaw 绕 Z。fwd=(cy,sy,0)，
-            // 右向 = forward × up（Z-up 右手系，与 draw 的 look_at_mat4 一致）= (sy,-cy,0)。
+            // 相机坐标系放大 CAMERA_SCALE 倍，移动速度同比例（保持 12 方块/秒观感）。
+            const SPEED: f32 = 12.0 * CAMERA_SCALE;
             let (sy, cy) = self.cam_yaw.sin_cos();
             let fwd = Vec3::new(cy, sy, 0.0);
             let right = Vec3::new(sy, -cy, 0.0);
@@ -1305,20 +1279,26 @@ impl event::EventHandler for MainState {
             }
         }
 
-        // ---- egui HUD：update 中构建 UI，draw 中渲染叠加在体素画面之上 ----
+        // ---- egui HUD ----
         if let Some(egui_state) = ctx.egui.as_mut() {
             let raw = egui_state.take_egui_input(&ctx.gfx);
+            let s = self.last_bake;
             let hud = format!(
-                "voxel_render demo | {:.0} FPS\n\
-                 mesher: greedy | quads: {} opaque + {} transp\n\
-                 [L] wireframe: {} | [LMB] capture [Esc] release\n\
-                 WASD move | Space/Shift up/down | mouse look",
+                "voxel_render demo（VoxelModel + MeshCache）| {:.0} FPS\n\
+                 version {} | {} 瓦片 / {} quad（{} opaque + {} transp）\n\
+                 last bake: {:?} rebaked={} dirty={}\n\
+                 [T] 放置 [G] 删除 [L] 线框 | [LMB] 捕获 [Esc] 释放\n\
+                 WASD 移动 | Space/Shift 升降 | 鼠标视角",
                 ctx.time.fps(),
+                self.cache.baked_version(),
+                self.cache.tile_count(),
+                self.opaque_quads + self.transp_quads,
                 self.opaque_quads,
                 self.transp_quads,
-                if self.wireframe { "on" } else { "off" },
+                s.mode,
+                s.rebaked,
+                s.dirty,
             );
-            // 借用 hud（run 的 ui 闭包是 FnMut，可多次调用，不能 move）。
             egui_state.run(raw, |ui| {
                 egui::Window::new("HUD")
                     .default_pos([12.0, 12.0])
@@ -1331,12 +1311,9 @@ impl event::EventHandler for MainState {
     }
 
     fn draw(&mut self, ctx: &mut Context) -> GameResult {
-        // ---- 第一人称相机：位置 + 朝向（yaw/pitch），look_at ----
+        // ---- 第一人称相机 ----
         let eye = self.cam_pos;
         let view = look_at_mat4(eye, eye + self.forward(), Vec3::Z);
-        // reverse-Z：directx::perspective 交换 near/far 参数——近平面 → 深度 1、
-        // 远平面 → 深度 0（wgpu NDC [0,1]），配合深度测试 Greater + Clear 0。
-        // 远平面覆盖「相机到场景中心距离 + 场景半径」并留 2x 余量，防远处体素被截断。
         let far = (eye.distance(self.scene_center) + self.scene_radius) * 2.0;
         let proj = directx::perspective(70f32.to_radians(), self.aspect, far, 0.1);
         let view_proj = proj * view;
@@ -1349,7 +1326,7 @@ impl event::EventHandler for MainState {
             .queue
             .write_buffer(&self.frame_buf, 0, bytemuck::cast_slice(&frame_data));
 
-        // ---- 体素渲染 pass：MSAA 颜色/深度 → resolve 到 1 采样 frame ----
+        // ---- 体素渲染 pass：MSAA → resolve 到 1 采样 frame ----
         let frame = ctx.gfx.acquire_frame()?;
         let msaa_color = self
             .msaa_color
@@ -1377,7 +1354,6 @@ impl event::EventHandler for MainState {
                             b: 0.10,
                             a: 1.0,
                         }),
-                        // MSAA 纹理解析后无需保留：store Discard 省带宽。
                         store: wgpu::StoreOp::Discard,
                     },
                 })],
@@ -1395,43 +1371,53 @@ impl event::EventHandler for MainState {
             });
 
             pass.set_bind_group(0, &self.bind_group0, &[]);
-            pass.set_bind_group(1, &self.bind_group1, &[]);
-
-            // 线框：LineList 管线 + 三角形边线索引；填充：TriangleList + 标准 6 索引。
             let wire = self.wireframe;
-            let (pipe_o, ib_o, n_o) = if wire {
-                (
-                    &self.pipeline_opaque_wire,
-                    &self.ib_opaque_wire,
-                    (self.opaque_quads * 10) as u32,
-                )
-            } else {
-                (&self.pipeline_opaque, &self.ib_opaque, self.opaque_indices)
-            };
-            pass.set_pipeline(pipe_o);
-            pass.set_vertex_buffer(0, self.vb_opaque.slice(..));
-            pass.set_vertex_buffer(1, self.vb_opaque.slice(..));
-            pass.set_index_buffer(ib_o.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..n_o, 0, 0..1);
+            let bg1 = self.bind_group1.as_ref().expect("rebuild_gpu 后必有 group1");
 
-            if let (Some(vb), Some(ib)) = (&self.vb_transp, &self.ib_transp) {
-                let (pipe_t, n_t) = if wire {
-                    let ibw = self.ib_transp_wire.as_ref().unwrap();
-                    pass.set_index_buffer(ibw.slice(..), wgpu::IndexFormat::Uint32);
-                    (&self.pipeline_transp_wire, (self.transp_quads * 10) as u32)
-                } else {
+            // ---- opaque 桶：全部瓦片（cull Back）----
+            for blk in self.block_gpus.values() {
+                if let Some(g) = &blk.opaque {
+                    let (pipe, ib, n) = if wire {
+                        (
+                            &self.pipeline_opaque_wire,
+                            &g.ib_wire,
+                            g.wire_indices,
+                        )
+                    } else {
+                        (&self.pipeline_opaque, &g.ib, g.fill_indices)
+                    };
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(1, bg1, &[blk.offset_o]);
+                    pass.set_vertex_buffer(0, g.vb.slice(..));
+                    pass.set_vertex_buffer(1, g.vb.slice(..));
                     pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    (&self.pipeline_transp, self.transp_indices)
-                };
-                pass.set_pipeline(pipe_t);
-                pass.set_vertex_buffer(0, vb.slice(..));
-                pass.set_vertex_buffer(1, vb.slice(..));
-                pass.draw_indexed(0..n_t, 0, 0..1);
+                    pass.draw_indexed(0..n, 0, 0..1);
+                }
+            }
+            // ---- transp 桶（alpha 混合、cull none）----
+            for blk in self.block_gpus.values() {
+                if let Some(g) = &blk.transp {
+                    let (pipe, ib, n) = if wire {
+                        (
+                            &self.pipeline_transp_wire,
+                            &g.ib_wire,
+                            g.wire_indices,
+                        )
+                    } else {
+                        (&self.pipeline_transp, &g.ib, g.fill_indices)
+                    };
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(1, bg1, &[blk.offset_t]);
+                    pass.set_vertex_buffer(0, g.vb.slice(..));
+                    pass.set_vertex_buffer(1, g.vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..n, 0, 0..1);
+                }
             }
         }
         ctx.gfx.queue.submit([enc.finish()]);
 
-        // ---- egui HUD 叠加（LoadOp::Load 保留体素画面；ggez 的 Canvas 由 egui 替代）----
+        // ---- egui HUD 叠加（LoadOp::Load 保留体素画面）----
         if let Some(egui_state) = ctx.egui.as_mut() {
             egui_state.render(&ctx.gfx, &frame)?;
         }
@@ -1441,12 +1427,12 @@ impl event::EventHandler for MainState {
 
     fn resize_event(&mut self, ctx: &mut Context, width: f32, height: f32) -> GameResult {
         self.aspect = width / height.max(1.0);
-        // MSAA 渲染目标尺寸跟随窗口（bootstarp 无自动 resize，须重建）。
-        self.recreate_msaa(ctx, width, height);
+        self.msaa_color = create_msaa_color(ctx);
+        self.msaa_depth = create_msaa_depth(ctx);
         Ok(())
     }
 
-    /// L 键切换线框；Esc 释放鼠标捕获。
+    /// L 键切换线框；T 放置方块（材质轮换）；G 删除相机前方方块；Esc 释放鼠标。
     fn key_down_event(
         &mut self,
         ctx: &mut Context,
@@ -1457,11 +1443,27 @@ impl event::EventHandler for MainState {
             Key::Character(c) if c.eq_ignore_ascii_case("l") => {
                 self.wireframe = !self.wireframe;
             }
-            // 释放鼠标：显示光标、取消锁定（仅在已捕获时）。
+            // 放置：相机前方 5 方块（放大坐标系 5*CAMERA_SCALE），材质轮换。
+            Key::Character(c) if c.eq_ignore_ascii_case("t") => {
+                let pos = self.aim_pos(5.0 * CAMERA_SCALE);
+                let mat = match self.cache.baked_version() % 4 {
+                    0 => MAT_DIRT,
+                    1 => MAT_STONE,
+                    2 => MAT_LOG,
+                    _ => MAT_LEAVES,
+                };
+                self.edit_voxel(ctx, pos, sym(Shape::Full, mat));
+            }
+            // 删除：相机前方 5 方块（该格非空气才删）。
+            Key::Character(c) if c.eq_ignore_ascii_case("g") => {
+                let pos = self.aim_pos(5.0 * CAMERA_SCALE);
+                if !self.model.symbol_at(pos).is_air() {
+                    self.edit_voxel(ctx, pos, Symbol::AIR);
+                }
+            }
             Key::Named(NamedKey::Escape) if self.captured => {
                 self.captured = false;
                 ctx.gfx.window.set_cursor_grab(CursorGrabMode::None)?;
-                // winit 0.30：set_cursor_visible 返回 ()（grab 才返回 Result）。
                 ctx.gfx.window.set_cursor_visible(true);
             }
             _ => {}
@@ -1469,7 +1471,7 @@ impl event::EventHandler for MainState {
         Ok(())
     }
 
-    /// 点左键进入第一人称：锁定并隐藏光标，开始接收鼠标旋转 + WASD 移动。
+    /// 点左键进入第一人称：锁定并隐藏光标。
     fn mouse_button_down_event(
         &mut self,
         ctx: &mut Context,
@@ -1479,17 +1481,13 @@ impl event::EventHandler for MainState {
     ) -> GameResult {
         if button == MouseButton::Left && !self.captured {
             self.captured = true;
-            // Locked：光标固定原位，持续上报设备位移（raw_mouse_motion_event）。
-            // 不用 Confined（光标卡边缘后位移归零）。
             ctx.gfx.window.set_cursor_grab(CursorGrabMode::Locked)?;
-            // winit 0.30：set_cursor_visible 返回 ()（grab 才返回 Result）。
             ctx.gfx.window.set_cursor_visible(false);
         }
         Ok(())
     }
 
     /// 鼠标位移旋转视角（设备原始位移，光标锁定后仍持续上报）。
-    /// 仅在已捕获时生效：左右 → yaw，上下 → pitch。
     fn raw_mouse_motion_event(&mut self, _ctx: &mut Context, dx: f64, dy: f64) -> GameResult {
         if self.captured {
             const SENS: f32 = 0.0032;
@@ -1499,3 +1497,4 @@ impl event::EventHandler for MainState {
         Ok(())
     }
 }
+

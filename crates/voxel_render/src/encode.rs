@@ -2,15 +2,17 @@
 //!
 //! ## 顶点字（`VertexWord`）
 //!
-//! 对应 C 的 `stbvox_vertex_encode(x,y,z,ao,texlerp)`：
+//! 位布局支持**瓦片局部坐标**（[`crate::bake::TILE_SIZE`] 默认 256，即 1/8 m 尺度下
+//! 32 m 的贪婪合并窗口；角点坐标 0..=256 安全落在 9 bit 内）：
 //!
 //! ```text
-//!   位  0..6   x      7 bit  chunk 局部坐标（0..127）
-//!   位  7..13  y      7 bit  chunk 局部坐标（0..127）
-//!   位 14..22  z      9 bit  半格单位（0..511 → 0..255.5 格）
-//!   位 23..28  ao     6 bit  环境光遮蔽 / 烘焙光照（0..63）
-//!   位 29..31  texlerp 3 bit 纹理 #2 交叉淡化权重（0..7）
+//!   位  0..8   x      9 bit  瓦片局部坐标（0..511）
+//!   位  9..17  y      9 bit  瓦片局部坐标（0..511）
+//!   位 18..27  z      10 bit 半格单位（0..1023 → 0..511.5 格）
+//!   位 28..31  ao     4 bit  环境光遮蔽 / 烘焙光照（0..15）
 //! ```
+//!
+//! `texlerp`（纹理 #2 交叉淡化）在 v0 无实际语义（恒 7）已删除，位权让给坐标。
 //!
 //! ## 面字（`FaceWord`）
 //!
@@ -28,48 +30,43 @@
 //! 两个类型都是 `u32` 的 newtype，输出缓冲为 `&mut [u32]`，
 //! 顶点与面字交错排布（每 quad 8 个 u32 = 32 字节，与 stb mode 0 一致）。
 
-/// 打包顶点字。对应 C 的 `stbvox_mesh_vertex`（`STBVOX_ICONFIG_VERTEX_32`）。
+/// 打包顶点字。位布局见[模块文档](self)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(transparent)]
 pub struct VertexWord(pub u32);
 
 impl VertexWord {
-    /// 对应 C 宏 `stbvox_vertex_encode(x,y,z,ao,texlerp)`。
+    /// 编码顶点：`x`（9 bit）+ `y`（9 bit）+ `z`（10 bit 半格）+ `ao`（4 bit）。
     ///
-    /// 与 C 完全一致：直接移位拼接，不做范围检查（调用方保证各字段在位宽内）。
+    /// 直接移位拼接，不做范围检查（调用方保证各字段在位宽内）。`z` 为半格单位
+    /// （体素格坐标 `<<1`），瓦片局部角点 `0..=TILE_SIZE` 恒在 9/10 bit 内。
     #[inline]
-    pub const fn encode(x: u32, y: u32, z: u32, ao: u32, texlerp: u32) -> VertexWord {
-        VertexWord(x + (y << 7) + (z << 14) + (ao << 23) + (texlerp << 29))
+    pub const fn encode(x: u32, y: u32, z: u32, ao: u32) -> VertexWord {
+        VertexWord(x + (y << 9) + (z << 18) + (ao << 28))
     }
 
-    /// 解码 x 字段（位 0..6）。
+    /// 解码 x 字段（位 0..8）。
     #[inline]
     pub const fn x(self) -> u32 {
-        self.0 & 127
+        self.0 & 511
     }
 
-    /// 解码 y 字段（位 7..13）。
+    /// 解码 y 字段（位 9..17）。
     #[inline]
     pub const fn y(self) -> u32 {
-        (self.0 >> 7) & 127
+        (self.0 >> 9) & 511
     }
 
-    /// 解码 z 字段（位 14..22），半格单位。
+    /// 解码 z 字段（位 18..27），半格单位。
     #[inline]
     pub const fn z(self) -> u32 {
-        (self.0 >> 14) & 511
+        (self.0 >> 18) & 1023
     }
 
-    /// 解码 ao 字段（位 23..28）。
+    /// 解码 ao 字段（位 28..31）。
     #[inline]
     pub const fn ao(self) -> u32 {
-        (self.0 >> 23) & 63
-    }
-
-    /// 解码 texlerp 字段（位 29..31）。
-    #[inline]
-    pub const fn texlerp(self) -> u32 {
-        self.0 >> 29
+        (self.0 >> 28) & 15
     }
 
     /// 字段加法（对应 C 中直接对打包值做 `+` 的惯用法）。
@@ -173,15 +170,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vertex_encode_matches_c_layout() {
-        // 手工对照 C 宏：x=1, y=2, z=3, ao=4, texlerp=5
-        let v = VertexWord::encode(1, 2, 3, 4, 5);
-        assert_eq!(v.0, 1 + (2 << 7) + (3 << 14) + (4 << 23) + (5 << 29));
+    fn vertex_encode_layout() {
+        // 手工对照位布局：x=1, y=2, z=3, ao=4
+        let v = VertexWord::encode(1, 2, 3, 4);
+        assert_eq!(v.0, 1 + (2 << 9) + (3 << 18) + (4 << 28));
         assert_eq!(v.x(), 1);
         assert_eq!(v.y(), 2);
         assert_eq!(v.z(), 3);
         assert_eq!(v.ao(), 4);
-        assert_eq!(v.texlerp(), 5);
+    }
+
+    #[test]
+    fn vertex_coords_support_256_tile() {
+        // 256³ 瓦片角点坐标（x/y = 256，z 半格 = 512）必须在位宽内且往返一致。
+        let v = VertexWord::encode(256, 256, 512, 15);
+        assert_eq!(v.x(), 256);
+        assert_eq!(v.y(), 256);
+        assert_eq!(v.z(), 512);
+        assert_eq!(v.ao(), 15);
+        // 位 28..31 为 ao：ao=15 时高 4 位全 1，坐标字段不受污染。
+        assert_eq!(v.0 >> 28, 15);
     }
 
     #[test]

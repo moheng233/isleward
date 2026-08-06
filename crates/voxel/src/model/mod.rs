@@ -295,6 +295,29 @@ impl ModelVersion {
         }
     }
 
+    /// 取区块坐标的槽位（区块不在存储中 → `None`，即全空气）。
+    ///
+    /// 网格化 / 物理等消费方按区块取槽后，可借 [`Slot::Chunk`] 的掩码层
+    /// （[`crate::Chunk::plane_summary`] / [`crate::Chunk::row_mask_xy`]）
+    /// 做稀疏扫描，避免逐体素查询；跨区块邻居仍走 [`Self::symbol_at`]。
+    ///
+    /// 语义与 [`Self::symbol_at`] 一致：`None` = 空气（slab 越界 / 区域
+    /// 不存在）；`Some(Slot::Empty)` 理论上可能出现在区域表内，同样视为空气。
+    pub fn block_slot(&self, b: I3) -> Option<&Slot> {
+        match &self.storage {
+            Storage::Slab(slab) => {
+                if slab.contains(b) {
+                    Some(slab.slot(b))
+                } else {
+                    None
+                }
+            }
+            Storage::RegionTable(rt) => rt
+                .region(RegionKey::encode(b.region()))
+                .map(|r| r.slot(b.in_region())),
+        }
+    }
+
     /// 全量遍历非空槽（`(区块坐标, &Slot)`；顺序由存储形态保证——
     /// slab 顺序扫 / 区域表逐区域扫，缓存友好）。
     pub fn for_each_block(&self, f: impl FnMut(I3, &Slot)) {
@@ -790,6 +813,32 @@ mod tests {
         }
         assert_eq!(m.aabb(), None);
         assert_eq!(m.occupied_blocks(), 0);
+    }
+
+    #[test]
+    fn block_slot_lookup_matches_symbol_at() {
+        let mut m = VoxelModel::empty();
+        {
+            let mut e = m.begin_edit();
+            e.set_block_uniform(I3::new(0, 0, 0), sym(1, 1)).unwrap();
+            e.set(I3::new(100, 0, 0), sym(2, 2)).unwrap();
+            e.publish();
+        }
+        // 区块 (0,0,0) → Uniform 槽。
+        let s = m.snapshot();
+        assert!(matches!(s.block_slot(I3::ZERO), Some(Slot::Uniform(_))));
+        // 区块 (3,0,0) → Chunk 槽（体素 (100,0,0) = 块 (3,0,0) 内 (4,0,0)）。
+        assert!(matches!(s.block_slot(I3::new(3, 0, 0)), Some(Slot::Chunk(_))));
+        // 空区块（slab 越界 / 区域不存在）→ None。
+        assert!(s.block_slot(I3::new(1000, 1000, 1000)).is_none());
+        // block_slot 与 symbol_at 语义一致：slot 读 == 点读。
+        for b in [I3::ZERO, I3::new(3, 0, 0), I3::new(-5, 2, 7)] {
+            for l in [I3::ZERO, I3::new(31, 31, 31), I3::new(7, 0, 0)] {
+                let want = s.symbol_at(b * 32 + l);
+                let got = s.block_slot(b).map(|slot| slot.read(l)).unwrap_or(Symbol::AIR);
+                assert_eq!(got, want, "区块 {b:?} 局部 {l:?} 读取不一致");
+            }
+        }
     }
 
     #[test]

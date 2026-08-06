@@ -66,8 +66,7 @@ struct VertexOutput {
     @location(0) @interpolate(flat) facedata: vec4u,
     @location(1) voxelspace_pos: vec3f,
     @location(2) vnormal: vec3f,
-    @location(3) texlerp: f32,
-    @location(4) amb_occ: f32,
+    @location(3) amb_occ: f32,
 };
 
 // ----------------------------------------------------------------------------
@@ -84,12 +83,11 @@ fn vs_main(
 
     // 解包顶点字（与 Rust encode::VertexWord 位布局一致）
     let offset = vec3f(
-        f32(attr_vertex & 127u),          // a[0..6]   x
-        f32((attr_vertex >> 7u) & 127u),  // a[7..13]  y
-        f32((attr_vertex >> 14u) & 511u), // a[14..22] z（半格）
+        f32(attr_vertex & 511u),          // a[0..8]   x
+        f32((attr_vertex >> 9u) & 511u),  // a[9..17]  y
+        f32((attr_vertex >> 18u) & 1023u), // a[18..27] z（半格）
     );
-    out.amb_occ = f32((attr_vertex >> 23u) & 63u) / 63.0; // a[23..28]
-    out.texlerp = f32(attr_vertex >> 29u) / 7.0;          // a[29..31]
+    out.amb_occ = f32((attr_vertex >> 28u) & 15u) / 15.0; // a[28..31]
 
     out.vnormal = normal_table[(facedata.w >> 2u) & 31u].xyz;
     out.voxelspace_pos = offset * transform.t[0].xyz;      // mesh-to-object scale
@@ -177,7 +175,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     if (color_id & 64u) != 0u { tex1 = tex1 * color; }
     var fragment_alpha = tex1.a;
     if (color_id & 128u) != 0u { tex2 = tex2 * color; }
-    tex2.a = tex2.a * in.texlerp;
+    // texlerp 已从顶点字删除（v0 恒 1）：tex2 混合权重恒为 tex2 自身 alpha。
 
     if texblend_mode {
         // multiply 模式（细节纹理）：额外 ×2.0，均值 0.5 的细节图可保持亮度
@@ -243,7 +241,7 @@ fn fs_alpha_only(in: VertexOutput) -> @location(0) vec4f {
 
     if !texblend_mode {
         var tex2 = textureSample(tex_array2, tex_sampler, uv2, i32(tex2_id));
-        tex2.a = tex2.a * in.texlerp;
+        // texlerp 已删除（恒 1）：tex2 混合权重恒为 tex2 自身 alpha。
         if (color_id & 128u) != 0u { tex2 = tex2 * color.a; }
         fragment_alpha = tex1.a * (1.0 - tex2.a) + tex2.a;
     }

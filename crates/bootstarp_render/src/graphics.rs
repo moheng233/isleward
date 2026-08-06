@@ -56,7 +56,20 @@ impl GraphicsContext {
             .await
             .map_err(WgpuError::from)?;
 
-        let size = window.inner_size();
+        let mut size = window.inner_size();
+        // Windows 上 `create_window` 返回后窗口可能尚未完成首次布局/DPI 适配，
+        // `inner_size()` 会短暂返回 0；wgpu 不允许 0 尺寸 surface。用配置的逻辑
+        // 尺寸 × scale_factor 兜底（与 `WindowAttributes::with_inner_size` 一致）。
+        if size.width == 0 || size.height == 0 {
+            let scale = window.scale_factor().max(1.0);
+            size = winit::dpi::PhysicalSize::new(
+                (_conf.window_mode.width * scale as f32).max(1.0) as u32,
+                (_conf.window_mode.height * scale as f32).max(1.0) as u32,
+            );
+            log::warn!(
+                "窗口初始尺寸为 0，用配置尺寸兜底：{size:?}（scale={scale}）"
+            );
+        }
         let caps = surface.get_capabilities(&adapter);
         let surface_format = caps
             .formats

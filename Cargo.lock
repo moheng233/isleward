@@ -3872,7 +3872,8 @@ dependencies = [
  "glam 0.33.3",
  "image",
  "naga",
- "thiserror 2.0.19",
+ "rayon",
+ "voxel",
  "wgpu",
 ]
 

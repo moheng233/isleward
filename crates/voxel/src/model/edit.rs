@@ -22,7 +22,7 @@ use crate::model::coord::{pack3, unpack3, Aabb, I3, I3Ops, RegionKey};
 use crate::model::regions::RegionTable;
 use crate::model::slot::{chunk_aabb, Slot};
 use crate::model::slab::{Slab, MAX_SLAB_LOG2};
-use crate::model::{DirtySet, ModelHeader, ModelVersion, Storage, VoxelModel};
+use crate::model::{BlockChange, ChangeJournal, DirtySet, ModelHeader, ModelVersion, Storage, VoxelModel};
 use crate::symbol::Symbol;
 use crate::{BLOCK_SIZE, Chunk, ChunkEdit, EditError};
 
@@ -62,6 +62,32 @@ pub(crate) struct WorkLedger {
     /// 独立于 `edited`：块级操作（uniform 填充/整块清空）与 Empty/Uniform
     /// 升态路径直接改槽位、不进 `edited`，但同样产生脏区块。
     pub(crate) dirty: HashSet<u64>,
+    /// 每块体素级变更簿记（发布时进入 [`crate::model::ChangeJournal`]；
+    /// 与 `dirty` 一一对应，每脏区块必有一项）。
+    pub(crate) changed: HashMap<u64, BlockJournal>,
+}
+
+/// 单区块的体素级变更簿记（发布时折叠为 [`crate::model::BlockChange`]）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BlockJournal {
+    /// 块内变化 AABB（局部坐标，含边界；`whole_block` 时未使用）。
+    local: Option<(I3, I3)>,
+    /// 本版本该块是否发生过体素删除。
+    cleared: bool,
+    /// 整块逃逸阀：整块清空 / `Uniform` 升降态 / 整块替换等无法用单 AABB
+    /// 精确描述 → 置位，发布时 `whole_block = true`，不再使用 `local`。
+    whole_block: bool,
+}
+
+impl BlockJournal {
+    /// 并入块内变化范围（并集；单点或子范围写入）。
+    #[inline]
+    fn note_local(&mut self, lmin: I3, lmax: I3) {
+        self.local = Some(match self.local {
+            None => (lmin, lmax),
+            Some((mn, mx)) => (mn.min(lmin), mx.max(lmax)),
+        });
+    }
 }
 
 impl ModelWork {
@@ -73,6 +99,7 @@ impl ModelWork {
                 touched_aabb: None,
                 cleared: false,
                 dirty: HashSet::new(),
+                changed: HashMap::new(),
             },
         }
     }
@@ -126,7 +153,47 @@ impl ModelWork {
                 };
             });
         }
-        // 2) 摘要重算 + AABB 结算；脏区块集合（有序去重）随版本发布。
+        // 2) 摘要重算 + AABB 结算；脏区块集合（有序去重）随版本发布；
+        //    体素级变更日志（ChangeJournal）随版本发布（PLAN §6.1）。
+        let new_version = base
+            .header
+            .version
+            .checked_add(1)
+            .expect("模型版本号已耗尽");
+        let journal = ChangeJournal {
+            source_revision: base.header.version,
+            changes: {
+                let mut keys: Vec<u64> = self.ledger.dirty.iter().copied().collect();
+                keys.sort_unstable();
+                keys.into_iter()
+                    .map(|key| {
+                        let b = unpack3(key);
+                        let entry = self
+                            .ledger
+                            .changed
+                            .get(&key)
+                            .expect("脏区块必有体素级簿记");
+                        BlockChange {
+                            block: b,
+                            local_aabb: if entry.whole_block {
+                                Aabb {
+                                    min: I3::ZERO,
+                                    max: I3::splat(BLOCK_SIZE as i32 - 1),
+                                }
+                            } else {
+                                let (mn, mx) = entry
+                                    .local
+                                    .expect("非整块脏区块必有局部变化 AABB");
+                                Aabb { min: mn, max: mx }
+                            },
+                            block_revision: new_version,
+                            cleared: entry.cleared,
+                            whole_block: entry.whole_block,
+                        }
+                    })
+                    .collect()
+            },
+        };
         let dirty = DirtySet::from_keys(self.ledger.dirty.drain());
         let (storage, occupied_blocks, aabb) = match self.storage {
             WorkStorage::Slab(mut slab) => {
@@ -151,15 +218,12 @@ impl ModelWork {
         Some(ModelVersion {
             storage,
             header: ModelHeader {
-                version: base
-                    .header
-                    .version
-                    .checked_add(1)
-                    .expect("模型版本号已耗尽"),
+                version: new_version,
                 occupied_blocks,
                 aabb,
             },
             dirty,
+            journal,
         })
     }
 
@@ -222,7 +286,7 @@ impl ModelWork {
     }
 }
 
-/// 体素级记账：写入点并入 touched AABB；删除置 `cleared`。
+/// 体素级记账：写入点并入 touched AABB；删除置 `cleared`；逐区块簿记。
 fn note(ledger: &mut WorkLedger, v: I3, removed: bool) {
     let p = Aabb::point(v);
     ledger.touched_aabb = Some(match ledger.touched_aabb {
@@ -232,9 +296,16 @@ fn note(ledger: &mut WorkLedger, v: I3, removed: bool) {
     if removed {
         ledger.cleared = true;
     }
+    // 逐区块体素级簿记（ChangeJournal 输入，PLAN §6.1）。
+    let b = v.block();
+    let key = pack3(b.x, b.y, b.z);
+    let l = v.in_block();
+    let entry = ledger.changed.entry(key).or_default();
+    entry.note_local(l, l);
+    entry.cleared |= removed;
 }
 
-/// 块级记账：整块并入 touched AABB；删除置 `cleared`。
+/// 块级记账：整块并入 touched AABB；删除置 `cleared`；置整块逃逸阀。
 fn note_block(ledger: &mut WorkLedger, b: I3, removed: bool) {
     let min = b * BLOCK_SIZE as i32;
     let ba = Aabb {
@@ -248,6 +319,22 @@ fn note_block(ledger: &mut WorkLedger, b: I3, removed: bool) {
     if removed {
         ledger.cleared = true;
     }
+    // 整块级操作（uniform/清空/整块替换）无法用单 AABB 精确描述 → 逃逸阀。
+    mark_whole_block(ledger, b, removed);
+}
+
+/// 标记区块为结构性整块变化，但不改变模型内容 AABB 簿记。
+///
+/// `set_block` 的新内容可以是一个很小的局部区块；若直接调用 [`note_block`]
+/// 会错误把模型内容 AABB 扩到整个 32³。这个辅助只升级 ChangeJournal 的
+/// 渲染回退粒度，体素内容 AABB 仍由调用方已有的 `note`/`note_range` 精确
+/// 计算。
+fn mark_whole_block(ledger: &mut WorkLedger, b: I3, removed: bool) {
+    let key = pack3(b.x, b.y, b.z);
+    let entry = ledger.changed.entry(key).or_default();
+    entry.local = None;
+    entry.cleared |= removed;
+    entry.whole_block = true;
 }
 
 /// 槽位级写入分派（三态槽位的编辑路径）。
@@ -264,6 +351,9 @@ fn write_slot(
     sym: Symbol,
     removed: bool,
 ) -> Result<(), EditError> {
+    // Uniform -> Chunk 会改变槽位表示，即使实际改的是单个体素，也必须让
+    // renderer 走整块回退（PLAN §6.1 whole_block 逃逸阀）。
+    let was_uniform = matches!(slot, Slot::Uniform(_));
     match slot {
         Slot::Empty => {
             // 空气已被 set 开头的同符号短路排除。
@@ -296,6 +386,9 @@ fn write_slot(
     }
     ledger.dirty.insert(key);
     note(ledger, v, removed);
+    if was_uniform {
+        mark_whole_block(ledger, v.block(), removed);
+    }
     Ok(())
 }
 
@@ -350,6 +443,7 @@ fn fill_slot(
                 };
                 ledger.dirty.insert(key);
                 note_range(ledger, b, mn, mx, sym.is_air());
+                mark_whole_block(ledger, b, sym.is_air());
             }
         }
         Slot::Chunk(arc) => {
@@ -392,7 +486,8 @@ fn write_range(edit: &mut ChunkEdit, lmin: I3, lmax: I3, sym: Symbol) -> Result<
     Ok(changed_min.zip(changed_max))
 }
 
-/// 块内子区域记账：实际变化的体素边界并入 touched AABB；删除置 `cleared`。
+/// 块内子区域记账：实际变化的体素边界并入 touched AABB；删除置 `cleared`；
+/// 逐区块簿记（ChangeJournal 输入）。
 fn note_range(ledger: &mut WorkLedger, b: I3, lmin: I3, lmax: I3, removed: bool) {
     let base = b * BLOCK_SIZE as i32;
     let ra = Aabb {
@@ -406,6 +501,10 @@ fn note_range(ledger: &mut WorkLedger, b: I3, lmin: I3, lmax: I3, removed: bool)
     if removed {
         ledger.cleared = true;
     }
+    let key = pack3(b.x, b.y, b.z);
+    let entry = ledger.changed.entry(key).or_default();
+    entry.note_local(lmin, lmax);
+    entry.cleared |= removed;
 }
 
 /// 事务内的 AABB 结算（`compute` 见模块文档与设计报告 §6 不变量表）。
@@ -617,6 +716,9 @@ impl<'m> ModelEdit<'m> {
             self.work.ledger.cleared = true;
         }
         note_range(&mut self.work.ledger, b, new_aabb.min, new_aabb.max, false);
+        // 任意 set_block 都是槽位整体替换：渲染侧不能从一个局部 AABB 推断
+        // 条带来源/Uniform 状态变化，必须触发整块回退。
+        mark_whole_block(&mut self.work.ledger, b, removed);
         Ok(())
     }
 

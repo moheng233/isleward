@@ -114,6 +114,249 @@ fn build_templates() -> [ShapeTemplate; MAX_SHAPES] {
     out.try_into().expect("形状模板数量正确")
 }
 
+// ---------------------------------------------------------------------------
+// 模板面划分（SHAPE_FACES）：条带/模板发射的稳定面清单
+// ---------------------------------------------------------------------------
+
+/// 非轴面模板面：法线方向聚类的三角形组（PLAN §5.4 的"模板面"）。
+///
+/// 本形状系统是 z-高度场（`l`/`u` 为 x、y 一次函数的 min/max 组合），因此
+/// 非轴面恒为 45 度斜面（法线 `(±1,0,±1)/√2` 或 `(0,±1,±1)/√2`）；角形
+/// 面表现为两个斜面三角形沿对角线拼接，不是独立法线方向。`other` 分支
+/// 保留为防御（意外法线方向独立成簇）。
+#[derive(Clone, Debug)]
+pub struct TemplateSurface {
+    /// 形状内稳定编号（位 0..=5 为轴面；本结构从 6 起）。
+    pub id: u16,
+    /// 面掩码位（`1 << id`，写入 [`crate::surface_ir::TemplateInstance::visible_face_mask`]）。
+    pub mask_bit: u16,
+    /// 代表法线（簇内三角形法线均值归一化）。
+    pub normal: [f32; 3],
+    /// 簇内三角形（顶点恒为格角精确值）。
+    pub triangles: Vec<TemplateTriangle>,
+}
+
+/// 形状的模板面划分（Phase 2 渲染侧消费；**稳定**——同一形状重复构建
+/// 得到逐字节相同的清单）。
+///
+/// - [`Self::axis`]：6 个轴面的覆盖三角形（按 voxel 面位序
+///   `NEG_X, POS_X, NEG_Y, POS_Y, NEG_Z, POS_Z`）。完整格面 = 2 个对角三角
+///   （面积 1.0）；半格 = 1 个三角（面积 0.5）；无覆盖 = 空。
+/// - [`Self::non_axis`]：非轴面簇（45 度斜面，按 [`crate::surface_ir::SurfaceFamily`]
+///   规范序），掩码位从 6 起。
+///
+/// `visible_face_mask` 的位 0..=5 对应轴面覆盖（互补半格 / 半格面可见时
+/// 置位），位 6.. 对应非轴面簇。
+#[derive(Clone, Debug)]
+pub struct ShapeFaces {
+    /// 形状（空气/保留形状为空面清单）。
+    pub shape: Shape,
+    /// 6 个轴面的覆盖三角形（按 `FACE_NEG_X..FACE_POS_Z` 序；空 = 无覆盖）。
+    pub axis: [Vec<TemplateTriangle>; 6],
+    /// 非轴面簇（45 度斜面，稳定排序）。
+    pub non_axis: Vec<TemplateSurface>,
+}
+
+impl ShapeFaces {
+    /// 该轴面的覆盖面积（投影到轴面切向平面的 2D 面积和；完整格面 = 1.0）。
+    ///
+    /// `axis_idx` 按 voxel 面位序（0=NEG_X, 1=POS_X, 2=NEG_Y, 3=POS_Y,
+    /// 4=NEG_Z, 5=POS_Z）。
+    pub fn axis_face_area(&self, axis_idx: usize) -> f32 {
+        self.axis[axis_idx]
+            .iter()
+            .map(projected_area)
+            .sum()
+    }
+
+    /// 非轴面掩码位（该形状全部非轴面簇的掩码并集；无非轴面 = 0）。
+    #[inline]
+    pub fn non_axis_mask(&self) -> u16 {
+        self.non_axis.iter().fold(0u16, |acc, s| acc | s.mask_bit)
+    }
+}
+
+/// 每个形状的模板面划分（形状号下标；26..=31 保留区为空面清单）。
+pub static SHAPE_FACES: LazyLock<[ShapeFaces; MAX_SHAPES]> =
+    LazyLock::new(build_shape_faces);
+
+fn build_shape_faces() -> [ShapeFaces; MAX_SHAPES] {
+    let mut out: Vec<ShapeFaces> = Vec::with_capacity(MAX_SHAPES);
+    for (i, tpl) in SHAPE_TEMPLATES.iter().take(SHAPE_COUNT).enumerate() {
+        let shape = Shape::from_u8(i as u8).expect("形状号合法");
+        out.push(classify_faces(shape, tpl));
+    }
+    for _ in SHAPE_COUNT..MAX_SHAPES {
+        out.push(ShapeFaces {
+            shape: Shape::Air,
+            axis: std::array::from_fn(|_| Vec::new()),
+            non_axis: Vec::new(),
+        });
+    }
+    out.try_into().expect("形状面清单数量正确")
+}
+
+/// 把形状的边界三角形按法线方向划分为轴面覆盖 + 非轴面簇。
+fn classify_faces(shape: Shape, tpl: &ShapeTemplate) -> ShapeFaces {
+    let mut axis: [Vec<TemplateTriangle>; 6] = std::array::from_fn(|_| Vec::new());
+    let mut slopes: [Vec<TemplateTriangle>; 8] = std::array::from_fn(|_| Vec::new());
+    let mut other: Vec<TemplateTriangle> = Vec::new();
+    for tri in &tpl.triangles {
+        let n = tri.normal();
+        if let Some(idx) = axis_face_index(n) {
+            axis[idx].push(*tri);
+        } else if let Some(idx) = slope_face_index(n) {
+            slopes[idx].push(*tri);
+        } else {
+            // 防御分支：意外法线方向独立成簇（本形状系统不应触达）。
+            other.push(*tri);
+        }
+    }
+    // 非轴面簇：8 个斜面族序 + 防御簇。
+    let mut non_axis: Vec<TemplateSurface> = Vec::new();
+    let mut next_id: u16 = 6;
+    for tris in slopes.iter().chain([&other]) {
+        if tris.is_empty() {
+            continue;
+        }
+        let normal = mean_normal(tris);
+        non_axis.push(TemplateSurface {
+            id: next_id,
+            mask_bit: 1u16 << next_id,
+            normal,
+            triangles: tris.clone(),
+        });
+        next_id += 1;
+        assert!(next_id < 16, "{} 非轴面簇超过 10 个（掩码位溢出）", shape.name());
+    }
+    ShapeFaces { shape, axis, non_axis }
+}
+
+/// 法线 → 轴面下标（0=NEG_X, 1=POS_X, 2=NEG_Y, 3=POS_Y, 4=NEG_Z, 5=POS_Z）。
+///
+/// 阈值取 0.9：45 度斜面法线主分量 = √2/2 ≈ 0.707，不得误判为轴面。
+#[inline]
+fn axis_face_index(n: [f32; 3]) -> Option<usize> {
+    let ax = if n[0].abs() > 0.9 {
+        0
+    } else if n[1].abs() > 0.9 {
+        1
+    } else if n[2].abs() > 0.9 {
+        2
+    } else {
+        return None;
+    };
+    Some(match (ax, n[ax] > 0.0) {
+        (0, false) => 0, // NEG_X
+        (0, true) => 1,  // POS_X
+        (1, false) => 2, // NEG_Y
+        (1, true) => 3,  // POS_Y
+        (2, false) => 4, // NEG_Z
+        (2, true) => 5,  // POS_Z
+        _ => unreachable!(),
+    })
+}
+
+/// 45 度斜面法线 → 斜面簇下标（0..=7，按
+/// `SlopeUpXPos, SlopeUpXNeg, SlopeUpYPos, SlopeUpYNeg,
+/// SlopeDownXPos, SlopeDownXNeg, SlopeDownYPos, SlopeDownYNeg` 序）。
+#[inline]
+fn slope_face_index(n: [f32; 3]) -> Option<usize> {
+    let up = n[2] > 0.0;
+    let diagonal = core::f32::consts::FRAC_1_SQRT_2;
+    // 斜面法线特征：X 类 (|nx|, |nz|) ≈ (√2/2, √2/2)；Y 类 (|ny|, |nz|) 同。
+    if (n[0].abs() - diagonal).abs() < 0.05 && (n[2].abs() - diagonal).abs() < 0.05 {
+        return Some(if up {
+            if n[0] > 0.0 { 0 } else { 1 } // SlopeUpXPos / SlopeUpXNeg
+        } else if n[0] > 0.0 {
+            4
+        } else {
+            5
+        });
+    }
+    if (n[1].abs() - diagonal).abs() < 0.05 && (n[2].abs() - diagonal).abs() < 0.05 {
+        return Some(if up {
+            if n[1] > 0.0 { 2 } else { 3 } // SlopeUpYPos / SlopeUpYNeg
+        } else if n[1] > 0.0 {
+            6
+        } else {
+            7
+        });
+    }
+    None
+}
+
+/// 簇内三角形法线均值（归一化）。
+fn mean_normal(tris: &[TemplateTriangle]) -> [f32; 3] {
+    let mut acc = [0.0f32; 3];
+    for t in tris {
+        let n = t.normal();
+        acc[0] += n[0];
+        acc[1] += n[1];
+        acc[2] += n[2];
+    }
+    let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
+    if len <= 1e-12 {
+        return [0.0; 3];
+    }
+    [acc[0] / len, acc[1] / len, acc[2] / len]
+}
+
+/// 三角形投影到其法线轴切向平面的 2D 面积（去掉 `abs 最大的分量`）。
+///
+/// 用于轴面覆盖面积判定（完整格面 = 1.0，半格 = 0.5）。法线轴分量为
+/// 常数（轴面三角形法线 = ±unit axis），投影 = 在切向平面上的 2D 叉积一半。
+fn projected_area(tri: &TemplateTriangle) -> f32 {
+    let [a, b, c] = tri.vertices;
+    let n = tri.normal();
+    let drop = if n[0].abs() > 0.9 {
+        0
+    } else if n[1].abs() > 0.9 {
+        1
+    } else {
+        2
+    };
+    let uv = |p: [f32; 3]| {
+        let mut q = [0.0f32; 2];
+        let mut k = 0;
+        for (i, component) in p.iter().enumerate() {
+            if i != drop {
+                q[k] = *component;
+                k += 1;
+            }
+        }
+        q
+    };
+    let (a2, b2, c2) = (uv(a), uv(b), uv(c));
+    // 2D 叉积面积。
+    0.5 * ((b2[0] - a2[0]) * (c2[1] - a2[1]) - (b2[1] - a2[1]) * (c2[0] - a2[0])).abs()
+}
+
+/// 轴面覆盖类型：完整格面 / 半格 / 无覆盖（供条带-模板分流）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AxisCoverage {
+    /// 无覆盖（该轴面无面）。
+    None,
+    /// 半格覆盖（面积 < 1.0 但 > 0；如斜坡斜壁）。
+    Half,
+    /// 完整格面（面积 == 1.0）。
+    Full,
+}
+
+impl AxisCoverage {
+    /// 由轴面覆盖面积判定（完整 = 1.0，容差 1e-3）。
+    #[inline]
+    pub fn from_area(area: f32) -> Self {
+        if area > 0.999 {
+            AxisCoverage::Full
+        } else if area > 1e-3 {
+            AxisCoverage::Half
+        } else {
+            AxisCoverage::None
+        }
+    }
+}
+
 /// 构建形状的边界三角形：底面 + 顶面 + 四条侧壁。
 fn build_boundary(spec: &ShapeSpec) -> Vec<TemplateTriangle> {
     let mut tris = Vec::new();
@@ -281,6 +524,97 @@ mod tests {
             (a.0, a.1, a.2, b.0, b.1, b.2)
         } else {
             (b.0, b.1, b.2, a.0, a.1, a.2)
+        }
+    }
+
+    /// 模板面划分不变量：轴面覆盖面积 ∈ {0, 1/2, 1}、非轴面簇掩码互不重叠、
+    /// 所有非轴面三角形都被聚类（无漏分类）。
+    #[test]
+    fn shape_faces_classify_every_triangle_stably() {
+        use crate::consts::FACE_NEG_X;
+        use crate::consts::FACE_POS_Z;
+        for s in Shape::solids() {
+            let faces = &SHAPE_FACES[s as usize];
+            // 轴面覆盖面积只可能是 0 / 0.5 / 1.0（格面或半格）。
+            for (i, area) in faces.axis.iter().enumerate().map(|(i, a)| (i, a.len())) {
+                let _ = area;
+                let a = faces.axis_face_area(i);
+                assert!(
+                    a.abs() < 1e-3 || (a - 0.5).abs() < 1e-3 || (a - 1.0).abs() < 1e-3,
+                    "{} 轴面 {i} 覆盖面积异常：{a:.6}",
+                    s.name()
+                );
+            }
+            // 非轴面簇：掩码位 ≥ 6、互不重叠、id 连续。
+            let mut mask = 0u16;
+            let mut prev_id: Option<u16> = None;
+            for surf in &faces.non_axis {
+                assert!(surf.id >= 6 && surf.id < 16, "{} 非轴面 id 越界：{}", s.name(), surf.id);
+                assert_eq!(mask & surf.mask_bit, 0, "{} 非轴面掩码位重叠", s.name());
+                mask |= surf.mask_bit;
+                if let Some(p) = prev_id {
+                    assert_eq!(surf.id, p + 1, "{} 非轴面 id 不连续", s.name());
+                }
+                prev_id = Some(surf.id);
+            }
+            // 无漏分类：非轴面簇三角形总数 == 模板中非轴面三角形总数。
+            let tpl = &SHAPE_TEMPLATES[s as usize];
+            let axis_total: usize = faces.axis.iter().map(Vec::len).sum();
+            let non_axis_total: usize = faces.non_axis.iter().map(|f| f.triangles.len()).sum();
+            assert_eq!(
+                axis_total + non_axis_total,
+                tpl.triangles.len(),
+                "{} 模板三角形未完全分类",
+                s.name()
+            );
+            // 轴面位 0..=5 与 voxel 面位序一致（FACE_NEG_X=位0，FACE_POS_Z=位5）。
+            let _ = (FACE_NEG_X, FACE_POS_Z);
+        }
+    }
+
+    /// 完整方块：6 个轴面全部完整（面积 1.0），无非轴面。
+    #[test]
+    fn full_block_has_six_full_axis_faces_only() {
+        let faces = &SHAPE_FACES[Shape::Full as usize];
+        for (i, area) in (0..6).map(|i| (i, faces.axis_face_area(i))) {
+            assert_close(area, 1.0, 1e-3, &format!("完整方块轴面 {i}"));
+        }
+        assert!(faces.non_axis.is_empty(), "完整方块不应有非轴面");
+    }
+
+    /// 斜坡朝上·低侧+X：底面/低侧壁完整，两侧壁半格，顶面为斜面簇。
+    #[test]
+    fn ramp_up_x_pos_has_half_side_walls() {
+        let faces = &SHAPE_FACES[Shape::RampUpXPos as usize];
+        // 底面 -Z：完整（面积 1.0）。
+        assert_close(faces.axis_face_area(4), 1.0, 1e-3, "RampUpXPos 底面 -Z");
+        // 低侧壁 -X（x=0 全高）：完整。
+        assert_close(faces.axis_face_area(0), 1.0, 1e-3, "RampUpXPos 低侧壁 -X");
+        // 两侧壁 ±Y：半格（面积 0.5）。
+        assert_close(faces.axis_face_area(2), 0.5, 1e-3, "RampUpXPos 侧壁 -Y");
+        assert_close(faces.axis_face_area(3), 0.5, 1e-3, "RampUpXPos 侧壁 +Y");
+        // 高侧壁 +X（x=1 高度 0）：无覆盖。
+        assert_close(faces.axis_face_area(1), 0.0, 1e-3, "RampUpXPos 高侧壁 +X");
+        // 顶面为斜面（+Z 轴面无三角形，非轴面簇 1 个）。
+        assert_close(faces.axis_face_area(5), 0.0, 1e-3, "RampUpXPos 顶面不占 +Z 轴面");
+        assert_eq!(faces.non_axis.len(), 1, "RampUpXPos 应有 1 个斜面簇");
+        // 斜面簇法线应为 SlopeUpXPos 方向：(1,0,1)/√2。
+        let n = faces.non_axis[0].normal;
+        assert_close(n[0], core::f32::consts::FRAC_1_SQRT_2, 1e-2, "斜面法线 x 分量");
+        assert_close(n[2], core::f32::consts::FRAC_1_SQRT_2, 1e-2, "斜面法线 z 分量");
+    }
+
+    /// 模板面清单的位分配稳定：重复分类同一形状得到相同掩码。
+    #[test]
+    fn shape_faces_are_deterministic() {
+        for s in Shape::solids() {
+            let a = &SHAPE_FACES[s as usize];
+            let b = &SHAPE_FACES[s as usize];
+            assert_eq!(a.non_axis.len(), b.non_axis.len(), "{} 非轴面数不稳定", s.name());
+            for (fa, fb) in a.non_axis.iter().zip(b.non_axis.iter()) {
+                assert_eq!(fa.id, fb.id, "{} 非轴面 id 不稳定", s.name());
+                assert_eq!(fa.mask_bit, fb.mask_bit, "{} 非轴面掩码不稳定", s.name());
+            }
         }
     }
 

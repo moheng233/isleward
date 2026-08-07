@@ -5,12 +5,12 @@
 
 ## 当前阶段
 
-**Phase 1 完成**（共享形状表面与 IR）——第一切片（表面族、合并键、64 位编解码、模板实例）+ 第二切片（四态遮挡、孤立几何模板、互补升整格、层偏置 roundtrip）全部落地，退出条件满足。
+**Phase 2 完成**（CPU 条带、模板池与 RenderDirtyJournal）——`ChangeJournal` 发布、14 族脏平面投影、区块独立条带生成与 RLE、`CpuStripeCache` 增量重建、不可变源段全部落地，退出条件满足。
 
 ```text
 Phase 0 基线与契约冻结 ......... ✅ 完成
 Phase 1 共享形状表面和 IR ....... ✅ 完成
-Phase 2 CPU 条带/模板池/脏日志 ... ⬜ 未开始
+Phase 2 CPU 条带/模板池/脏日志 ... ✅ 完成
 Phase 3 CPU 区域展开和合并 oracle . ⬜ 未开始
 Phase 4 GPU ABI/源堆/G0-G6 ....... ⬜ 未开始
 Phase 5 CanonicalGreedy 对照 ..... ⬜ 未开始
@@ -75,16 +75,49 @@ Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
 |---|---|
 | `cargo test -p voxel --lib` | 全绿（124，含四态遮挡/模板/层偏置新增 12 个） |
 | `cargo test -p voxel --lib shape::template` | 5 passed（闭流形/外向法线/非退化/体积/空气空模板） |
-| `cargo test -p voxel_render --lib` | 25 passed（依赖兼容无回归） |
+### Phase 2：CPU 条带、模板池与 RenderDirtyJournal ✅
+
+**目标**：让 CPU 条带成为渲染侧输入权威，发布不可变源段，并保证增量缓存与全量扫描逐字节一致。
+
+落点：
+
+- `crates/voxel/src/model/{mod,edit}.rs`
+  - 发布 `ChangeJournal` / `BlockChange`：**体素粒度**变更日志（PLAN §6.1 铁律——不发布面粒度）
+  - `local_aabb` 精确投影输入（单点 `1×1×1`、连续盒取并集）；`whole_block` 逃逸阀覆盖整块清空 / `Uniform` 升降态 / `set_block` 整块替换 / Uniform→Chunk 升态
+  - 事务内逐区块 `BlockJournal` 簿记（`note`/`note_block`/`note_range` 三路径统一记账）；发布时排序去重
+- `crates/voxel/src/shape/template.rs`：`SHAPE_FACES` 模板面划分——6 轴面覆盖三角形（完整/半格/无覆盖，面积 0/0.5/1）+ 非轴面法线簇（45 度斜面，掩码位 6..）；`AxisCoverage` 供条带/模板分流
+- `crates/voxel_render/src/cpu/journal.rs`（新增）：`RenderDirtyJournal`
+  - `BuildToken`（source/target/dependency/epoch）与 `full_rebuild` 缓存删除语义
+  - **正交脏任务投影**：中心区块 + 最多 6 个正交邻居 slab；角点编辑绝不产生棱/对角任务
+  - 14 族 `PlaneKey` 面粒度去重；**区域局部**层编码（负区域不产生负层）
+  - 版本关系分派：直接前驱→精确增量；多版本间隙→脏区块整块回退；历史淘汰/首次/倒退→全量重建
+  - Phase 2 保守提交组：整个 journal 一个组，跨区域光晕原子提交
+- `crates/voxel_render/src/cpu/strips.rs`（新增）：`StripeTask` → `StripeBatch`
+  - 四态遮挡（`occlusion_four_state` / `_neg`）+ `SHAPE_FACES` 覆盖分流；互补半格同区块升整格、跨区块/不可升保留模板
+  - 行内 RLE 仅同 `MergeKey` 一维极大段，**区块 32 列内合并**（跨块记录首尾相接，Phase 3 平面展开无缝合并）
+  - 记录坐标**区域局部**；斜面族不伪装为轴向完整格条带
+- `crates/voxel_render/src/cpu/cache.rs`（新增）：`CpuStripeCache`
+  - 区块/扫描线索引（`LineKey`），空行销槽；模板按受影响体素重建
+  - **Phase 2 固定键空间**（256 材质，ID=材质号）：增量与全量逐字节一致的关键（追加式键表会让旧行 key_id 漂移）
+  - `rebuild_journal`：`full_rebuild` 先清空旧行/模板，再从目标快照全量重建（删除块清除 + 未变化块保留）
+  - `plane_surfaces` / `pack_plane_segment` / `unpack_plane_segment`：完整平面来源描述
+- `crates/voxel_render/src/cpu/source_arena.rs`（新增）：不可变源段 + 延迟回收 + 碎片整理（旧段不被覆盖，`SubmissionId` 驱动回收）
+
+## 验证状态
+
+| 项 | 结果 |
+|---|---|
+| `cargo test -p voxel --lib` | 全绿（130，含 ChangeJournal/SHAPE_FACES 新增 6 个） |
+| `cargo test -p voxel_render --lib` | 全绿（44，含 CPU 管线新增 19 个） |
+| `cargo test -p voxel -p voxel_render --all-targets` | 全绿（示例/集成目标无回归） |
 | `cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` | 零告警 |
 
-## 下一步（Phase 2）
+## 下一步（Phase 3）
 
-1. `crates/voxel/src/model/{mod,edit}.rs`：发布 `ChangeJournal`（`BlockChange`：区块键 + `local_aabb` + 整块逃逸阀）
-2. `crates/voxel_render/src/cpu/journal.rs`：`RenderDirtyJournal`（脏 AABB 扩张 + 14 族平面去重 + 光晕依赖 + 提交组）
-3. `crates/voxel_render/src/cpu/strips.rs`：只读快照任务、边界光晕读取、区块独立条带生成（RLE 不跨区块二维合并）
-4. `crates/voxel_render/src/cpu/cache.rs` / `source_arena.rs`：`CpuStripeCache` + 不可变源段
-5. 通过 Phase 2 退出条件后进入 Phase 3：CPU 区域平面 oracle（`surface_ir/merge.rs` + `cpu/oracle.rs`）
+1. `crates/voxel/src/surface_ir/merge.rs`：`RunMerge` 与 `CanonicalGreedy` 区域平面 oracle
+2. `crates/voxel_render/src/cpu/oracle.rs`：从 `PlaneSource` 展开 `PlaneGrid`，debug 冲突检测
+3. 验收：`one_material_wall_across_8x8_blocks_is_one_rect` / `incremental_region_surface_equals_full_rebuild` / `canonical_greedy_matches_cpu_oracle_rect_by_rect`
+4. 通过 Phase 3 退出条件后进入 Phase 4：GPU ABI、源堆与 G0-G6 RunMerge
 
 ## 已知坑（勿重犯）
 
@@ -93,3 +126,7 @@ Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
 - 存储层 `RegionKey` 与渲染 `RegionProfile` 语义分离：未来渲染 profile 改变时，渲染代码用 `DefaultRegionProfile`，不得借用存储层 `I3Ops::region()`
 - **互补半格判定必须用开内部（`contains_open`）**：闭合采样把共享边界（斜面接触面对角线）计为重叠，`DISJOINT` 漏判 → 互补降级为 Partial
 - **SIMD 双车道共享索引只采样块对角线**：u/v 都是 8 车道向量时 lane-wise 求交只覆盖 8×8 块的 8 个对角点（1152/9216）。覆盖类位（DISJOINT/UNION_FULL）会漏采，必须一轴车道 + 另一轴标量外循环
+- **增量缓存键表禁止追加式累积**：`MergeKeyId` 只在批次内有意义；按“已见过的键”累积会让新键改变既有 ID，旧行仍持旧编码 → 增量与全量逐字节不一致。Phase 2 用 256 材质固定键空间；引入可变渲染属性时必须改为带 provenance 的行缓存并在批次提交时整体重编码
+- **全量回退必须重建目标快照全部非空区块**：只重放脏块任务会丢失未变化区块；同时必须清空旧行/模板（历史淘汰中已删除的区块没有任务可销行）
+- **脏 AABB 投影禁止三维笛卡尔切分**：角点编辑会被切成 27 个任务（含棱/对角邻居）。正确做法是中心区块 + 6 个正交邻居各一格边界 slab
+- **IR 坐标为区域局部**（层 ∈ [0, REGION_VOXELS]，负区域不产生负层）；`RegionKey::encode` 接受区域坐标，不能对其再次调用 `block→region` 换算

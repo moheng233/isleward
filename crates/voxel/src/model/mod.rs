@@ -75,6 +75,47 @@ use slab::Slab;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DirtySet(Vec<u64>);
 
+/// 单个区块的变更记录（渲染增量的**体素粒度**输入，PLAN §6.1）。
+///
+/// 三个字段并存是有意为之，不是过渡设计：
+///
+/// - [`Self::block`] 是**分层键**：对齐存储层 `RegionKey` 组织，供条带缓存
+///   的区块索引基、六面邻居光晕来源定位、历史淘汰时的整块回退单位使用。
+/// - [`Self::local_aabb`] 是**精确投影输入**（块内局部坐标，含边界）：单点
+///   编辑产生 `1×1×1`，沿长条编辑产生连续盒；渲染侧把它向各族做保守扩张+
+///   投影得到精确脏平面，避免整区块全平面重扫。
+/// - [`Self::whole_block`] 是**逃逸阀**：整块清空、`Uniform` 升降态、整块
+///   替换等无法用单 AABB 精确描述的修改置 `true`，渲染侧把该区块可能贡献的
+///   全部族平面标脏，不再使用 `local_aabb`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlockChange {
+    /// 区块坐标（分层键，不是性能妥协）。
+    pub block: I3,
+    /// 块内局部变化 AABB（含边界；`whole_block` 时语义为整块）。
+    pub local_aabb: Aabb,
+    /// 该区块最后一次变化对应的模型版本号（单调递增）。
+    pub block_revision: u64,
+    /// 本版本该区块是否发生过体素删除（潜在 AABB 收缩）。
+    pub cleared: bool,
+    /// 整块逃逸阀：无法用单 AABB 精确描述 → 渲染侧整块全族平面标脏。
+    pub whole_block: bool,
+}
+
+/// 不可变版本随带的**体素级变更日志**：`source_revision -> target` 之间每个
+/// 脏区块的精确变化范围。
+///
+/// **分层纪律**（PLAN §6.1 铁律）：本日志只存「体素粒度变更」；「面粒度
+/// 变更」（14 族 `PlaneKey`/脏面簇）由 [`voxel_render::cpu::journal`] 派生，
+/// 不反向依赖渲染几何。`source_revision` 是本日志起点版本号，`changes` 按
+/// 区块坐标字典序排列。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeJournal {
+    /// 本日志起点版本号（`changes` 相对它的增量；首个版本为 0）。
+    pub source_revision: u64,
+    /// 脏区块变更（按区块坐标字典序，每区块至多一项）。
+    pub changes: Vec<BlockChange>,
+}
+
 impl DirtySet {
     /// 从区块键集合构建（排序去重）。
     pub(crate) fn from_keys(keys: impl IntoIterator<Item = u64>) -> Self {
@@ -216,6 +257,8 @@ pub struct ModelVersion {
     pub(crate) header: ModelHeader,
     /// 本版本相对前一版本的脏区块（有序去重）。
     dirty: DirtySet,
+    /// 本版本相对前一版本的体素级变更日志（渲染增量输入）。
+    journal: ChangeJournal,
 }
 
 impl ModelVersion {
@@ -225,6 +268,7 @@ impl ModelVersion {
             storage: Storage::empty(),
             header: ModelHeader::default(),
             dirty: DirtySet::default(),
+            journal: ChangeJournal::default(),
         }
     }
 
@@ -274,6 +318,17 @@ impl ModelVersion {
     #[inline]
     pub fn dirty_count(&self) -> usize {
         self.dirty.0.len()
+    }
+
+    /// 本版本相对前一版本的**体素级变更日志**（渲染增量输入，PLAN §6.1）。
+    ///
+    /// 首个版本（版本 0，空模型）的日志为空；每个发布版本记录
+    /// `source_revision`（上一版本号）与脏区块的精确变化范围。消费方按
+    /// 「上一版本 + 本日志」做增量重建；日志不可得时退化为
+    /// [`Self::dirty_blocks`] / 全量（见 [`VoxelModel::dirty_blocks_between`]）。
+    #[inline]
+    pub fn journal(&self) -> &ChangeJournal {
+        &self.journal
     }
 
     /// 读单个体素（范围外为空气）。
@@ -1249,6 +1304,76 @@ mod tests {
         // 空版本无脏区块。
         let empty = VoxelModel::empty().snapshot();
         assert_eq!(empty.dirty_count(), 0);
+    }
+
+    /// ChangeJournal 发布精确的块内局部 AABB：每个脏区块恰一项、按区块
+    /// 坐标排序，且版本字段绑定发布后的不可变版本。
+    #[test]
+    fn change_journal_tracks_exact_local_aabbs() {
+        let mut m = VoxelModel::empty();
+        {
+            let mut e = m.begin_edit();
+            // 同一区块两点：局部 AABB 应取精确并集。
+            e.set(I3::new(3, 4, 5), sym(1, 1)).unwrap();
+            e.set(I3::new(10, 11, 12), sym(1, 1)).unwrap();
+            // 第二块：全局 x=40 -> 块 (1,0,0) 内 x=8。
+            e.set(I3::new(40, 6, 7), sym(2, 2)).unwrap();
+            e.publish();
+        }
+        let snap = m.snapshot();
+        let journal = snap.journal();
+        assert_eq!(journal.source_revision, 0);
+        assert_eq!(journal.changes.len(), 2);
+        let first = journal.changes[0];
+        assert_eq!(first.block, I3::ZERO);
+        assert_eq!(first.local_aabb, Aabb {
+            min: I3::new(3, 4, 5),
+            max: I3::new(10, 11, 12),
+        });
+        assert_eq!(first.block_revision, snap.version());
+        assert!(!first.cleared);
+        assert!(!first.whole_block);
+        let second = journal.changes[1];
+        assert_eq!(second.block, I3::new(1, 0, 0));
+        assert_eq!(second.local_aabb, Aabb::point(I3::new(8, 6, 7)));
+        assert_eq!(second.block_revision, snap.version());
+        assert!(!second.cleared);
+        assert!(!second.whole_block);
+    }
+
+    /// Uniform/clear 等块级状态变化使用 whole_block 逃逸阀，不能假装成一个
+    /// 精确体素 AABB；删除标记随 clear_block 发布。
+    #[test]
+    fn change_journal_marks_whole_block_operations() {
+        let mut m = VoxelModel::empty();
+        {
+            let mut e = m.begin_edit();
+            e.set_block_uniform(I3::new(1, -2, 3), sym(1, 1)).unwrap();
+            e.publish();
+        }
+        let first = m.snapshot();
+        let change = first.journal().changes.as_slice();
+        assert_eq!(change.len(), 1);
+        assert_eq!(change[0].block, I3::new(1, -2, 3));
+        assert_eq!(change[0].local_aabb, Aabb {
+            min: I3::ZERO,
+            max: I3::splat(31),
+        });
+        assert!(change[0].whole_block);
+        assert!(!change[0].cleared);
+
+        {
+            let mut e = m.begin_edit();
+            e.clear_block(I3::new(1, -2, 3)).unwrap();
+            e.publish();
+        }
+        let second = m.snapshot();
+        let change = second.journal().changes.as_slice();
+        assert_eq!(second.journal().source_revision, first.version());
+        assert_eq!(change.len(), 1);
+        assert_eq!(change[0].block, I3::new(1, -2, 3));
+        assert!(change[0].whole_block);
+        assert!(change[0].cleared);
     }
 
     #[test]

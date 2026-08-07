@@ -51,7 +51,9 @@ mod adjacency;
 pub use adjacency::{ADJACENCY, FaceOcclusion, ShapeAdjacency};
 
 mod template;
-pub use template::{ShapeTemplate, TemplateTriangle, SHAPE_TEMPLATES};
+pub use template::{
+    AxisCoverage, ShapeFaces, ShapeTemplate, TemplateSurface, TemplateTriangle, SHAPE_FACES, SHAPE_TEMPLATES,
+};
 
 /// 实体形状总数（形状号 0..=25；26..=31 为保留区）。
 pub const SHAPE_COUNT: usize = 26;

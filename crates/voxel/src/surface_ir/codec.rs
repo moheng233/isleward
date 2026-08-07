@@ -93,7 +93,7 @@ impl MergeKey {
 /// ID 分配顺序固定（PLAN §5.1）：先收集、再 `sort_unstable`、再 `dedup`、
 /// 再按下标分配 [`MergeKeyId`]。任何依赖 `HashMap` 迭代顺序的写法都被
 /// 禁止。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct KeyTable {
     /// 规范排序后的键序列（按下标 = [`MergeKeyId`]）。
     pub keys: Vec<MergeKey>,

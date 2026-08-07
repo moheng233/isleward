@@ -23,11 +23,23 @@
 //! `KeyTable::canonicalize` 必须排序后去重再分配 ID——**禁止**用 `HashMap`
 //! 的迭代顺序直接设 ID。模板排序固定为
 //! `template_id -> position.z -> position.y -> position.x -> key`。
+//!
+//! ## 平面合并（Phase 3）
+//!
+//! [`merge`] 提供固定渲染区域的共享合并核心：`PlaneGrid` 工作区、
+//! `RunMerge` 与 `CanonicalGreedy` 两种合并模式，输出可编码的
+//! [`SurfaceRecord`]。扫描固定为 `row -> column`，区域边长由
+//! [`RegionProfile`] 推导；来源占用位图用 `bitvec::BitVec<u64, Lsb0>`
+//! 表达，不依赖 GPU。
 
 pub mod codec;
 pub mod family;
+pub mod merge;
+pub mod region;
 pub mod template;
 
 pub use codec::{RecordError, RecordWords, SurfaceRecord};
 pub use family::{PlaneCell, PlaneMapping, SurfaceFamily, SurfaceFamilyInfo, SURFACE_FAMILY_COUNT};
+pub use merge::{merge_plane, CellConflict, MergeMode, PlaneCellError, PlaneGrid, REGION_VOXELS};
+pub use region::{CpuFaceGeometry, CpuRegionFace, CpuRegionSurface};
 pub use template::{complementary_can_upgrade, TemplateInstance};

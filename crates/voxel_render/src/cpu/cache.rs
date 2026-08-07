@@ -13,13 +13,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use voxel::model::{Aabb, I3, I3Ops, RegionKey};
-use voxel::surface_ir::codec::{KeyTable, MergeKey, MergeKeyId, RecordWords, RenderClass, SurfaceRecord};
+use voxel::model::{Aabb, I3Ops, RegionKey, I3};
+use voxel::surface_ir::codec::{
+    KeyTable, MergeKey, MergeKeyId, RecordWords, RenderClass, SurfaceRecord,
+};
 use voxel::surface_ir::family::{SurfaceFamily, SurfaceFamilyInfo};
 use voxel::surface_ir::template::TemplateInstance;
-use voxel::ModelVersion;
+use voxel::{DefaultRegionProfile, ModelVersion, RegionProfile};
 
-use crate::cpu::journal::{ALL_SURFACE_FAMILIES, BuildToken, REGION_VOXELS, RenderDirtyJournal};
+use crate::cpu::journal::{BuildToken, RenderDirtyJournal, ALL_SURFACE_FAMILIES, REGION_VOXELS};
 use crate::cpu::source_arena::{SegmentId, StripeSourceArena};
 use crate::cpu::strips::{self, CpuBuildError, StripeSource, StripeTask};
 
@@ -172,7 +174,8 @@ impl CpuStripeCache {
             // Phase 2 固定键空间；显式重置使全量回退不携带无关状态。
             self.key_table = phase2_key_table();
             self.target_revision = 0;
-            let result = self.rebuild_dirty_lines(full_stripe_tasks(Arc::clone(&snapshot), journal.token));
+            let result =
+                self.rebuild_dirty_lines(full_stripe_tasks(Arc::clone(&snapshot), journal.token));
             // 空目标快照没有任何 task，但缓存仍必须结算到目标 revision。
             self.target_revision = journal.token.target_revision;
             return result;
@@ -210,9 +213,12 @@ impl CpuStripeCache {
                     .map(|words| {
                         let rec = SurfaceRecord::decode(*words).expect("缓存行记录解码失败");
                         let mk = batch.key_table.keys[rec.key.0 as usize];
-                        SurfaceRecord { key: remap(mk), ..rec }
-                            .encode()
-                            .expect("缓存行记录重映射失败")
+                        SurfaceRecord {
+                            key: remap(mk),
+                            ..rec
+                        }
+                        .encode()
+                        .expect("缓存行记录重映射失败")
                     })
                     .collect();
                 if remapped.is_empty() {
@@ -277,19 +283,98 @@ impl CpuStripeCache {
             if line.source.region != region {
                 continue;
             }
-            let entry = out.entry((key.family, key.layer)).or_insert_with(|| PlaneSurface {
-                family: key.family,
-                layer: key.layer,
-                rows: Vec::new(),
-                target_revision: self.target_revision,
-            });
+            let entry = out
+                .entry((key.family, key.layer))
+                .or_insert_with(|| PlaneSurface {
+                    family: key.family,
+                    layer: key.layer,
+                    rows: Vec::new(),
+                    line_sources: Vec::new(),
+                    target_revision: self.target_revision,
+                });
             entry.rows.push((key.row, line.records.to_vec()));
+            entry.line_sources.push(PlaneLineSource {
+                owner_block: line.source.owner_block,
+                row: key.row,
+                record_count: line.records.len() as u16,
+            });
         }
+        // 行与来源元数据必须成对排序（同一次排序，避免分叉）：排序键固定
+        // 为 `(row, owner_block.x, owner_block.y, owner_block.z)`。同 row 的
+        // 多条 entry（不同区块）按索引各自保留，不得按 row 值重排或去重。
         for entry in out.values_mut() {
-            entry.rows.sort_unstable_by_key(|(row, _)| *row);
+            debug_assert_eq!(
+                entry.rows.len(),
+                entry.line_sources.len(),
+                "行表与来源元数据必须一一对应"
+            );
+            let mut paired: Vec<(u16, Vec<RecordWords>, PlaneLineSource)> = entry
+                .rows
+                .drain(..)
+                .zip(entry.line_sources.drain(..))
+                .map(|((row, records), src)| {
+                    debug_assert_eq!(row, src.row, "行来源与行表行必须一致");
+                    debug_assert_eq!(
+                        records.len() as u16,
+                        src.record_count,
+                        "行来源记录数与行表必须一致"
+                    );
+                    (row, records, src)
+                })
+                .collect();
+            paired.sort_unstable_by_key(|(row, _, src)| {
+                (
+                    *row,
+                    src.owner_block.x,
+                    src.owner_block.y,
+                    src.owner_block.z,
+                )
+            });
+            entry.rows = paired
+                .iter()
+                .map(|(row, records, _)| (*row, records.clone()))
+                .collect();
+            entry.line_sources = paired.into_iter().map(|(_, _, src)| src).collect();
         }
         out.into_values().collect()
     }
+
+    /// 区域内模板实例（按 [`TemplateKey::block`] 用 [`DefaultRegionProfile`]
+    /// 推导渲染区域后筛选）。
+    ///
+    /// 区域坐标由 `REGION_SHIFT` 算术右移推导（负坐标正确 floor），不借用
+    /// 存储层 `I3Ops::region()` 的隐式契约。返回顺序 = 缓存 `BTreeMap`
+    /// 迭代顺序（稳定确定）；消费方按需 [`CpuRegionSurface::canonicalize`]
+    /// 规范化。
+    pub fn templates_for_region(&self, region: RegionKey) -> Vec<TemplateInstance> {
+        let region_coord = region.decode();
+        let shift = <DefaultRegionProfile as RegionProfile>::REGION_SHIFT as i32;
+        self.templates
+            .iter()
+            .filter(|(key, _)| {
+                key.block[0] >> shift == region_coord.x
+                    && key.block[1] >> shift == region_coord.y
+                    && key.block[2] >> shift == region_coord.z
+            })
+            .map(|(_, t)| *t)
+            .collect()
+    }
+}
+
+/// 一行条带的来源元数据（CPU provenance 侧车，PLAN Phase 3 T2）。
+///
+/// 与 [`PlaneSurface::rows`] / packed 行表按**索引**对齐
+/// （`line_sources[i] <=> rows[i] <=> packed row table entry data[1+i]`），
+/// 不按 `row` 数值关联：同 `(family, layer, row)` 可来自多个区块，重复
+/// 行是合法常态。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlaneLineSource {
+    /// 来源区块。
+    pub owner_block: I3,
+    /// 行坐标（区域局部 v 轴；与打包行表一致）。
+    pub row: u16,
+    /// 该行 RLE 记录数（与打包行表 count 字段对齐）。
+    pub record_count: u16,
 }
 
 /// 区域平面表面：一个 (族, 层) 平面的完整条带（Phase 3 展开输入）。
@@ -301,6 +386,8 @@ pub struct PlaneSurface {
     pub layer: i16,
     /// 行表（区域局部行 v, 记录序列），按行升序；空行不出现。
     pub rows: Vec<(u16, Vec<RecordWords>)>,
+    /// 行来源元数据（索引对齐 `rows`；见 [`PlaneLineSource`]）。
+    pub line_sources: Vec<PlaneLineSource>,
     /// 目标版本。
     pub target_revision: u64,
 }
@@ -316,6 +403,9 @@ pub struct PlaneSource {
     pub layer: i16,
     /// 条带源段（完整平面，非本次增量）。
     pub stripe_segments: Vec<SegmentId>,
+    /// 每个条带段的行来源元数据（外层索引对齐 `stripe_segments`：
+    /// `stripe_line_sources[i]` 描述 `stripe_segments[i]` 的 packed 行表）。
+    pub stripe_line_sources: Vec<Vec<PlaneLineSource>>,
     /// 模板源段（Phase 2 模板走区块级重建，暂不打包到平面段）。
     pub template_segments: Vec<SegmentId>,
     /// 目标版本。
@@ -346,6 +436,7 @@ impl StripeSourceArena<RecordWords> {
             family: surface.family,
             layer: surface.layer,
             stripe_segments: vec![id],
+            stripe_line_sources: vec![surface.line_sources.clone()],
             template_segments: Vec::new(),
             target_revision: revision,
         }
@@ -354,6 +445,19 @@ impl StripeSourceArena<RecordWords> {
 
 /// 打包平面段（布局见 [`StripeSourceArena::insert_plane_surface`]）。
 pub fn pack_plane_segment(surface: &PlaneSurface) -> Vec<RecordWords> {
+    debug_assert_eq!(
+        surface.rows.len(),
+        surface.line_sources.len(),
+        "行表与来源元数据必须一一对应"
+    );
+    for ((row, records), src) in surface.rows.iter().zip(&surface.line_sources) {
+        debug_assert_eq!(*row, src.row, "来源行必须与行表行一致");
+        debug_assert_eq!(
+            records.len() as u16,
+            src.record_count,
+            "来源记录数必须与行表一致"
+        );
+    }
     let mut out = Vec::new();
     let row_count = surface.rows.len();
     let mut offset = 1 + row_count as u32;
@@ -377,7 +481,7 @@ pub fn pack_plane_segment(surface: &PlaneSurface) -> Vec<RecordWords> {
 /// 解包平面段（Phase 3 平面展开 / 神谕对照使用）。
 ///
 /// 返回 `(区域局部行 v, 记录切片)` 列表（按行升序）。布局非法（行表越界、
-/// 计数和越界）返回 `None`。
+/// 计数和越界、行表项 `lo` 指向行表区内部）返回 `None`。
 pub fn unpack_plane_segment(data: &[RecordWords]) -> Option<Vec<(u16, &[RecordWords])>> {
     let row_count = data.first()?.lo as usize;
     // header + 行表。
@@ -391,6 +495,11 @@ pub fn unpack_plane_segment(data: &[RecordWords]) -> Option<Vec<(u16, &[RecordWo
         let row = (entry.hi >> 16) as u16;
         let count = (entry.hi & 0xFFFF) as usize;
         let offset = entry.lo as usize;
+        // 防御校验：记录池偏移必须落在行表区之后（`lo < table_end` 指向
+        // header/行表区自身，是非法布局——不得把行表区数据当记录切片解出）。
+        if offset < table_end {
+            return None;
+        }
         let end = offset.checked_add(count)?;
         if end > data.len() {
             return None;
@@ -401,7 +510,10 @@ pub fn unpack_plane_segment(data: &[RecordWords]) -> Option<Vec<(u16, &[RecordWo
 }
 
 /// 把渲染脏日志变为条带任务（快照 + 令牌 + 变更集合）。
-pub fn journal_to_tasks(journal: &RenderDirtyJournal, snapshot: Arc<ModelVersion>) -> Vec<StripeTask> {
+pub fn journal_to_tasks(
+    journal: &RenderDirtyJournal,
+    snapshot: Arc<ModelVersion>,
+) -> Vec<StripeTask> {
     journal
         .changes
         .iter()
@@ -491,7 +603,10 @@ mod tests {
             assert_eq!(la.records, lb.records, "扫描线记录不一致");
         }
         assert_eq!(cache.templates, full.templates, "模板实例不一致");
-        assert_eq!(cache.target_revision, full.target_revision, "目标版本不一致");
+        assert_eq!(
+            cache.target_revision, full.target_revision,
+            "目标版本不一致"
+        );
     }
 
     /// 随机编辑的增量条带缓存等于同 revision 全量条带扫描（退出条件）。
@@ -543,9 +658,7 @@ mod tests {
             let vn = model.snapshot();
             let journal = build_render_dirty_journal(&model, Some(&prev), Arc::clone(&vn), 1);
             let tasks = journal_to_tasks(&journal, Arc::clone(&vn));
-            cache
-                .rebuild_dirty_lines(tasks)
-                .expect("增量条带重建");
+            cache.rebuild_dirty_lines(tasks).expect("增量条带重建");
             assert_full_eq(&cache, &vn, 1);
             prev = vn;
         }
@@ -557,7 +670,8 @@ mod tests {
         let mut model = VoxelModel::empty();
         {
             let mut e = model.begin_edit();
-            e.fill(I3::new(0, 0, 0), I3::new(95, 31, 31), sym(1, 5)).unwrap();
+            e.fill(I3::new(0, 0, 0), I3::new(95, 31, 31), sym(1, 5))
+                .unwrap();
             e.publish();
         }
         let prev = model.snapshot();
@@ -572,9 +686,7 @@ mod tests {
         let vn = model.snapshot();
         let journal = build_render_dirty_journal(&model, Some(&prev), Arc::clone(&vn), 1);
         let tasks = journal_to_tasks(&journal, Arc::clone(&vn));
-        cache
-            .rebuild_dirty_lines(tasks)
-            .expect("整块清空增量重建");
+        cache.rebuild_dirty_lines(tasks).expect("整块清空增量重建");
         assert_full_eq(&cache, &vn, 1);
         // 区块 (0,0,0) 的行应全部销空（增量与全量一致）。
         let block_key = I3::ZERO.to_array();
@@ -598,8 +710,14 @@ mod tests {
         }
         let v1 = model.snapshot();
         let mut cache = full_cache(&v1, 1);
-        assert!(cache.lines.keys().any(|k| k.block == I3::new(1, 0, 0).to_array()));
-        assert!(cache.lines.keys().any(|k| k.block == I3::new(3, 0, 0).to_array()));
+        assert!(cache
+            .lines
+            .keys()
+            .any(|k| k.block == I3::new(1, 0, 0).to_array()));
+        assert!(cache
+            .lines
+            .keys()
+            .any(|k| k.block == I3::new(3, 0, 0).to_array()));
 
         // v2：删除区块 (1,0,0)。
         {
@@ -621,16 +739,26 @@ mod tests {
             .expect("历史淘汰全量重建");
         assert_full_eq(&cache, &v3, 1);
         assert!(
-            cache.lines.keys().all(|k| k.block != I3::new(1, 0, 0).to_array()),
+            cache
+                .lines
+                .keys()
+                .all(|k| k.block != I3::new(1, 0, 0).to_array()),
             "已删除区块的旧条带不得在历史淘汰后残留"
         );
         assert!(
-            cache.lines.keys().any(|k| k.block == I3::new(3, 0, 0).to_array()),
+            cache
+                .lines
+                .keys()
+                .any(|k| k.block == I3::new(3, 0, 0).to_array()),
             "全量回退必须重建目标快照中未变化的区块"
         );
     }
 
-    /// 平面段打包/解包 round-trip（行表 + 记录池）。
+    /// 平面段打包/解包 round-trip（行表 + 记录池 + 来源元数据侧车）。
+    ///
+    /// 覆盖：`RecordWords` 布局 round-trip；`rows` 与 `line_sources` 索引
+    /// 对齐；同 row 不同 owner_block 的多条 entry 按索引保留（不得按 row
+    /// 去重或错配）。
     #[test]
     fn plane_segment_pack_unpack_roundtrip() {
         use voxel::surface_ir::codec::{MergeKeyId, SurfaceRecord};
@@ -648,30 +776,149 @@ mod tests {
             .encode()
             .unwrap()
         };
+        // 两个相同 row=7、不同 owner_block 的 entry（同平面多区块行是合法常态）。
         let surface = PlaneSurface {
             family: SurfaceFamily::PosY,
             layer: 32,
             rows: vec![
                 (0, vec![rec(0, 0, 16), rec(0, 16, 16)]),
                 (7, vec![rec(7, 32, 32)]),
+                (7, vec![rec(7, 0, 8)]),
                 (31, vec![]),
+            ],
+            line_sources: vec![
+                PlaneLineSource {
+                    owner_block: I3::new(1, 0, 0),
+                    row: 0,
+                    record_count: 2,
+                },
+                PlaneLineSource {
+                    owner_block: I3::new(2, 0, 0),
+                    row: 7,
+                    record_count: 1,
+                },
+                PlaneLineSource {
+                    owner_block: I3::new(5, 3, 9),
+                    row: 7,
+                    record_count: 1,
+                },
+                PlaneLineSource {
+                    owner_block: I3::new(3, 0, 0),
+                    row: 31,
+                    record_count: 0,
+                },
             ],
             target_revision: 3,
         };
+        // 打包前断言：rows 与 line_sources 索引对齐（同长度、row 与记录数对应）。
+        assert_eq!(
+            surface.rows.len(),
+            surface.line_sources.len(),
+            "行表与侧车必须同长度"
+        );
+        for ((row, records), src) in surface.rows.iter().zip(&surface.line_sources) {
+            assert_eq!(*row, src.row, "侧车行必须与行表行一致");
+            assert_eq!(
+                records.len() as u16,
+                src.record_count,
+                "侧车记录数必须与行表一致"
+            );
+        }
         let data = pack_plane_segment(&surface);
         let rows = unpack_plane_segment(&data).expect("解包");
-        assert_eq!(rows.len(), 3, "行数 round-trip");
+        assert_eq!(rows.len(), 4, "行数 round-trip");
         assert_eq!(rows[0].0, 0);
         assert_eq!(rows[0].1.len(), 2);
         assert_eq!(rows[1].0, 7);
         assert_eq!(rows[1].1.len(), 1);
-        assert_eq!(rows[2].0, 31);
-        assert_eq!(rows[2].1.len(), 0);
+        assert_eq!(
+            rows[2].0, 7,
+            "同 row 的多条 entry 必须按索引保留，不得按 row 去重"
+        );
+        assert_eq!(rows[2].1.len(), 1);
+        assert_eq!(rows[3].0, 31);
+        assert_eq!(rows[3].1.len(), 0);
         // 记录内容逐字一致。
         assert_eq!(rows[0].1[0], rec(0, 0, 16));
         assert_eq!(rows[1].1[0], rec(7, 32, 32));
+        assert_eq!(rows[2].1[0], rec(7, 0, 8));
         // 非法布局拒绝。
         assert!(unpack_plane_segment(&[]).is_none());
         assert!(unpack_plane_segment(&[RecordWords { lo: 5, hi: 0 }]).is_none());
+    }
+
+    /// 防御校验：行表项 `lo` 指向行表区内部（记录池偏移 < table_end）的
+    /// 损坏段必须被拒绝——不得把行表区数据当作记录切片解出。
+    #[test]
+    fn unpack_rejects_table_entry_lo_inside_table() {
+        // header(N=1) + 行表项(lo=1 → 指向行表区自身) + 记录池（1 词）。
+        let data = vec![
+            RecordWords { lo: 1, hi: 0 }, // header：N=1
+            RecordWords { lo: 1, hi: 1 }, // 行表项 (row=0, count=1)，lo=1 < table_end=2
+            RecordWords { lo: 0, hi: 0 }, // 记录池
+        ];
+        assert!(
+            unpack_plane_segment(&data).is_none(),
+            "行表项 lo 指向行表区内部必须拒绝"
+        );
+
+        // 对照：lo 恰好等于 table_end 的合法布局仍能解包。
+        let ok = vec![
+            RecordWords { lo: 1, hi: 0 }, // header：N=1
+            RecordWords { lo: 2, hi: 1 }, // 行表项 (row=0, count=1)，lo=2 == table_end
+            RecordWords { lo: 0, hi: 0 }, // 记录池
+        ];
+        let rows = unpack_plane_segment(&ok).expect("合法布局应解包");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 0);
+        assert_eq!(rows[0].1.len(), 1);
+        assert_eq!(rows[0].1[0], RecordWords { lo: 0, hi: 0 });
+    }
+
+    /// `insert_plane_surface` 复制来源元数据侧车：外层 `stripe_segments`
+    /// 与 `stripe_line_sources` 索引对齐，内容按索引原样复制。
+    #[test]
+    fn plane_source_sidecar_aligns_with_segments() {
+        use voxel::surface_ir::codec::{MergeKeyId, SurfaceRecord};
+        use voxel::surface_ir::family::SurfaceFamily;
+        let surface = PlaneSurface {
+            family: SurfaceFamily::PosY,
+            layer: 32,
+            rows: vec![(
+                0,
+                vec![SurfaceRecord {
+                    family: SurfaceFamily::PosY,
+                    layer: 32,
+                    row: 0,
+                    start: 0,
+                    width: 32,
+                    height: 1,
+                    key: MergeKeyId(5),
+                }
+                .encode()
+                .unwrap()],
+            )],
+            line_sources: vec![PlaneLineSource {
+                owner_block: I3::new(1, 0, 0),
+                row: 0,
+                record_count: 1,
+            }],
+            target_revision: 7,
+        };
+        let mut arena = StripeSourceArena::new();
+        let region = RegionKey::encode(I3::new(0, 0, 0));
+        let source = arena.insert_plane_surface(&surface, region, 7);
+        assert_eq!(source.stripe_segments.len(), 1);
+        assert_eq!(
+            source.stripe_line_sources.len(),
+            source.stripe_segments.len(),
+            "外层段数与侧车数必须一致"
+        );
+        assert_eq!(
+            source.stripe_line_sources[0], surface.line_sources,
+            "侧车必须按索引原样复制"
+        );
+        assert_eq!(source.region, region);
+        assert_eq!(source.target_revision, 7);
     }
 }

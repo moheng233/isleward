@@ -23,16 +23,23 @@
 
 pub mod cache;
 pub mod journal;
+pub mod oracle;
 pub mod source_arena;
 pub mod strips;
 
 pub use cache::{
-    journal_to_tasks, full_stripe_tasks, CachedLine, CpuStripeCache, LineKey, PlaneSource, PlaneSurface,
-    StripeDelta, TemplateKey,
+    full_stripe_tasks, journal_to_tasks, CachedLine, CpuStripeCache, LineKey, PlaneLineSource,
+    PlaneSource, PlaneSurface, StripeDelta, TemplateKey,
 };
 pub use journal::{
-    build_render_dirty_journal, ALL_SURFACE_FAMILIES, AXIAL_FAMILIES, BlockDependency, BuildToken,
-    CommitGroup, CommitGroupId, PlaneKey, REGION_VOXELS, RenderChange, RenderDirtyJournal,
+    build_render_dirty_journal, BlockDependency, BuildToken, CommitGroup, CommitGroupId, PlaneKey,
+    RenderChange, RenderDirtyJournal, ALL_SURFACE_FAMILIES, AXIAL_FAMILIES, REGION_VOXELS,
 };
-pub use source_arena::{CompactReport, ImmutableSegment, SegmentId, StripeSourceArena, SubmissionId};
+pub use oracle::{
+    build_region_surface, expand_plane, ExpandedPlane, OracleConflict, OracleError,
+    RecordProvenance,
+};
+pub use source_arena::{
+    CompactReport, ImmutableSegment, SegmentId, StripeSourceArena, SubmissionId,
+};
 pub use strips::{build_stripes, CpuBuildError, StripeBatch, StripeLine, StripeSource, StripeTask};

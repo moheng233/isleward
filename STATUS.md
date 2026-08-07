@@ -5,13 +5,13 @@
 
 ## 当前阶段
 
-**Phase 2 完成**（CPU 条带、模板池与 RenderDirtyJournal）——`ChangeJournal` 发布、14 族脏平面投影、区块独立条带生成与 RLE、`CpuStripeCache` 增量重建、不可变源段全部落地，退出条件满足。
+**Phase 3 完成**（CPU 区域展开和合并 oracle）——`CanonicalGreedy` 神谕落地、CPU 区域展开与合并 oracle 发布、增量重建与全量重建逐字节一致，Phase 3 退出条件满足，GPU 实现可将其作为对照基准。
 
 ```text
 Phase 0 基线与契约冻结 ......... ✅ 完成
 Phase 1 共享形状表面和 IR ....... ✅ 完成
 Phase 2 CPU 条带/模板池/脏日志 ... ✅ 完成
-Phase 3 CPU 区域展开和合并 oracle . ⬜ 未开始
+Phase 3 CPU 区域展开和合并 oracle . ✅ 完成
 Phase 4 GPU ABI/源堆/G0-G6 ....... ⬜ 未开始
 Phase 5 CanonicalGreedy 对照 ..... ⬜ 未开始
 Phase 6 构建代/活跃代/提交组 ...... ⬜ 未开始
@@ -103,21 +103,48 @@ Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
   - `plane_surfaces` / `pack_plane_segment` / `unpack_plane_segment`：完整平面来源描述
 - `crates/voxel_render/src/cpu/source_arena.rs`（新增）：不可变源段 + 延迟回收 + 碎片整理（旧段不被覆盖，`SubmissionId` 驱动回收）
 
+### Phase 3：CPU 区域展开和合并 oracle ✅
+
+**目标**：在没有 GPU 的情况下锁定区域平面真值和两种合并规则，为 GPU 实现提供逐矩形对照基准。
+
+落点：
+
+- `crates/voxel/src/surface_ir/merge.rs`（新增）
+  - `PlaneGrid`：256×256 面键网格 + 覆盖位图 + 冲突诊断（`clear` → `set_cell` 逐单元展开 → `merge_plane`）
+  - `MergeMode::{RunMerge, CanonicalGreedy}` + `merge_plane`：`CanonicalGreedy` 按 row→column 找首个未覆盖单元为锚点、先宽后高扩展，输出顺序 = 锚点发现顺序（row→column 升序）；`RunMerge` 行内同 key 极大连续段 + 纵向合并，输出按 `(row, start)` 升序
+  - 重复写入返回 `PlaneCellError::AlreadyOccupied`，首写保留并记录冲突（诊断信息，不吞错）
+- `crates/voxel/src/surface_ir/region.rs`（新增）
+  - `CpuFaceGeometry` / `CpuRegionFace` / `CpuRegionSurface` + `canonicalize`：faces 按 family→layer→row→start→key 稳定排序，与 GPU `CanonicalGreedy` 对照顺序一致
+- `crates/voxel_render/src/cpu/oracle.rs`（新增）：区域展开与合并 oracle
+  - `expand_plane`：逐段 unpack + 侧车 zip 校验（行数/记录数/记录 family·layer·row/高度=1）+ 逐格写入 provenance（首写保存来源，重复写入生成 `OracleConflict`）
+  - `build_region_surface`：region/revision/template 校验、重复 plane key 拒绝、冲突升级为 `OracleError::Conflicts`，输出 `CpuRegionSurface`
+  - `OracleError` 结构化错误；错误路径 7 变体单点测试 + 负区域全链路测试
+- `crates/voxel_render/src/cpu/cache.rs`
+  - `PlaneSource.stripe_line_sources`：行来源侧车（与 `stripe_segments` 外层成对）
+  - `PlaneSurface.line_sources`：`plane_surfaces` 行表与来源元数据**成对同键排序**，键固定 `(row, owner_block.x, owner_block.y, owner_block.z)`，同 row 跨区块多条按索引各自保留，不得按 row 去重
+  - `templates_for_region`：用 `REGION_SHIFT` 算术右移推导区域坐标（负区块正确 floor），不借用存储层 `I3Ops::region()`
+- 加固：`unpack_plane_segment` 防御校验（行表项 `offset < table_end` → None，损坏段不得把行表区当记录解出）
+
 ## 验证状态
 
 | 项 | 结果 |
 |---|---|
-| `cargo test -p voxel --lib` | 全绿（130，含 ChangeJournal/SHAPE_FACES 新增 6 个） |
-| `cargo test -p voxel_render --lib` | 全绿（44，含 CPU 管线新增 19 个） |
+| `cargo test -p voxel --lib` | 全绿（147） |
+| `cargo test -p voxel_render --lib` | 全绿（62，含 oracle 集成测试 16 个与 PLAN 六个验收测试） |
 | `cargo test -p voxel -p voxel_render --all-targets` | 全绿（示例/集成目标无回归） |
 | `cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` | 零告警 |
 
-## 下一步（Phase 3）
+PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_blocks_is_one_rect` / `block_boundary_is_not_a_rect_boundary` / `region_boundary_is_a_hard_boundary` / `incremental_region_surface_equals_full_rebuild` / `stripe_pool_and_template_pool_partition_surface_set` / `canonical_greedy_matches_cpu_oracle_rect_by_rect`。
 
-1. `crates/voxel/src/surface_ir/merge.rs`：`RunMerge` 与 `CanonicalGreedy` 区域平面 oracle
-2. `crates/voxel_render/src/cpu/oracle.rs`：从 `PlaneSource` 展开 `PlaneGrid`，debug 冲突检测
-3. 验收：`one_material_wall_across_8x8_blocks_is_one_rect` / `incremental_region_surface_equals_full_rebuild` / `canonical_greedy_matches_cpu_oracle_rect_by_rect`
-4. 通过 Phase 3 退出条件后进入 Phase 4：GPU ABI、源堆与 G0-G6 RunMerge
+## 下一步（Phase 4）
+
+1. `crates/voxel_render/src/gpu/abi.rs`：固定 CPU/WGSL POD ABI 与 buffer usage
+2. 源堆（`gpu/source_heap.rs`）与 key 表：脏源段上传持久堆，plane task 引用完整当前段列表
+3. G0-G6 RunMerge 编排（`gpu/mesher.rs` + `gpu/workspace.rs`）：G0 清空和条带展开 → G1 统计选 `RunMerge` → G2/G3/G4 count/prefix/emit → G5/G6 族段和状态输出
+4. `expand/stats/merge_count/merge_emit/compact` WGSL（`shaders/*.wgsl`）：全部通过 naga，不用竞争式原子决定记录顺序
+5. headless 读回测试框架：naga + wgpu 读回，固定容量溢出只设置状态并拒绝提交
+
+CPU oracle（`build_region_surface` + `merge_plane`）已就绪，作为 Phase 4/5 GPU 输出的覆盖等价与逐矩形对照基准。
 
 ## 已知坑（勿重犯）
 
@@ -130,3 +157,7 @@ Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
 - **全量回退必须重建目标快照全部非空区块**：只重放脏块任务会丢失未变化区块；同时必须清空旧行/模板（历史淘汰中已删除的区块没有任务可销行）
 - **脏 AABB 投影禁止三维笛卡尔切分**：角点编辑会被切成 27 个任务（含棱/对角邻居）。正确做法是中心区块 + 6 个正交邻居各一格边界 slab
 - **IR 坐标为区域局部**（层 ∈ [0, REGION_VOXELS]，负区域不产生负层）；`RegionKey::encode` 接受区域坐标，不能对其再次调用 `block→region` 换算
+- **`unpack_plane_segment` 行表项偏移必须 `>= table_end`**（N+1）：损坏段若把行表项偏移指回行表区内部，会把行表区当记录解出；防御校验一律返回 `None`
+- **`plane_surfaces` 的行表与 sidecar 必须成对同键排序**（`(row, owner_block.x, owner_block.y, owner_block.z)`）：不得行表与来源各自排序（分叉）或按 row 去重——同 row 跨区块多条是常态
+- **`CanonicalGreedy` 锚点顺序 = row→column 扫描发现顺序**：输出顺序不得依赖 `HashMap` 迭代，否则同一网格多次构建输出不稳定
+- **负区域**：`RegionKey` 偏置编码支持负坐标，但 IR 层仍是区域局部 `[0, 256]`；`templates_for_region` 用 `REGION_SHIFT` 算术右移（负区块 floor）推导，不得借用存储层 `I3Ops::region()`

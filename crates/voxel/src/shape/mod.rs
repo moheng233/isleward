@@ -48,7 +48,10 @@ use simba::simd::{f32x8, SimdBool, SimdComplexField, SimdPartialOrd, SimdRealFie
 use crate::consts::*;
 
 mod adjacency;
-pub use adjacency::{ADJACENCY, ShapeAdjacency};
+pub use adjacency::{ADJACENCY, FaceOcclusion, ShapeAdjacency};
+
+mod template;
+pub use template::{ShapeTemplate, TemplateTriangle, SHAPE_TEMPLATES};
 
 /// 实体形状总数（形状号 0..=25；26..=31 为保留区）。
 pub const SHAPE_COUNT: usize = 26;
@@ -328,6 +331,19 @@ impl ShapeSpec {
         let l = self.l(x, y);
         let u = self.u(x, y);
         z.simd_ge(l) & z.simd_le(u)
+    }
+
+    /// 点是否在形状**开内部**（车道泛型）。
+    ///
+    /// 与 [`Self::contains`] 的唯一区别是边界用严格不等：`l < z < u`。
+    /// 用于"正面积重叠"判定——两个形状只在边界相切（共享一条边/一个点）
+    /// 时，开内部互不相交，可以视为互补半格；闭合区间会把边界上的采样点
+    /// 计为重叠（见 [`super::adjacency::occlusion_pair`] 的 `DISJOINT` 位）。
+    #[inline]
+    fn contains_open<T: SimdRealField + Copy>(&self, x: T, y: T, z: T) -> T::SimdBool {
+        let l = self.l(x, y);
+        let u = self.u(x, y);
+        z.simd_gt(l) & z.simd_lt(u)
     }
 }
 

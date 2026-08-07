@@ -71,6 +71,23 @@ impl MergeKeyId {
     pub const EMPTY: MergeKeyId = MergeKeyId(u16::MAX);
 }
 
+impl MergeKey {
+    /// 互补半格升整格的两侧键兼容性（PLAN §7.2 第 5 步）。
+    ///
+    /// 升整格把两个半格合并为一个完整矩形，因此所有影响几何/纹理/采样/
+    /// 渲染队列的字段必须一致；`family_variant` 是两侧半格的固有差异
+    /// （不同族/变体互补），不参与兼容比较。
+    #[inline]
+    pub fn complementary_compatible(self, other: MergeKey) -> bool {
+        self.material == other.material
+            && self.render_class == other.render_class
+            && self.uv_mode == other.uv_mode
+            && self.uv_flags == other.uv_flags
+            && self.sample_flags == other.sample_flags
+            && self.geometry_flags == other.geometry_flags
+    }
+}
+
 /// 规范合并键表：批次内按字典序排序去重后的 [`MergeKey`] 序列。
 ///
 /// ID 分配顺序固定（PLAN §5.1）：先收集、再 `sort_unstable`、再 `dedup`、
@@ -587,6 +604,55 @@ mod tests {
             SurfaceRecord::decode(words).unwrap_err(),
             RecordError::ReservedBitsNonZero
         );
+    }
+
+    #[test]
+    fn surface_family_layer_bias_roundtrip() {
+        // 每个族在其合法层闭区间内逐层 roundtrip：层码经过偏置后必须还原。
+        for f in 0..SURFACE_FAMILY_COUNT as u8 {
+            let family = SurfaceFamily::from_u8(f).unwrap();
+            let m = family.mapping();
+            for layer in m.layer_min..=m.layer_max {
+                let code = encode_layer(family, layer).expect("合法层编码失败");
+                assert!(code <= LAYER_MASK, "{family:?} 层码超 10 位");
+                let back = decode_layer(family, code).expect("层码解码失败");
+                assert_eq!(back, layer, "{family:?} 层 {layer} roundtrip 失败");
+            }
+        }
+    }
+
+    #[test]
+    fn negative_slope_layer_is_not_unsigned_region_coord() {
+        // 层是族相关的有符号量：负层必须被拒绝，不得被当作无符号区域坐标
+        // 截断（PLAN 14.1 测试；斜面层偏置当前为 0，未来加偏置后该机制不变）。
+        for f in 0..SURFACE_FAMILY_COUNT as u8 {
+            let family = SurfaceFamily::from_u8(f).unwrap();
+            assert!(
+                encode_layer(family, -1).is_err(),
+                "{family:?} 负层应拒绝"
+            );
+        }
+        // 记录编码同样拒绝负层与超上界层。
+        let neg = SurfaceRecord {
+            family: SurfaceFamily::SlopeUpXPos,
+            layer: -1,
+            row: 0,
+            start: 0,
+            width: 1,
+            height: 1,
+            key: MergeKeyId(0),
+        };
+        assert_eq!(neg.encode().unwrap_err(), RecordError::LayerOutOfRange);
+        let over = SurfaceRecord {
+            family: SurfaceFamily::SlopeUpXPos,
+            layer: 257,
+            row: 0,
+            start: 0,
+            width: 1,
+            height: 1,
+            key: MergeKeyId(0),
+        };
+        assert_eq!(over.encode().unwrap_err(), RecordError::LayerOutOfRange);
     }
 
     // 测试专用辅助。

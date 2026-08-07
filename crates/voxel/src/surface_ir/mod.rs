@@ -30,4 +30,4 @@ pub mod template;
 
 pub use codec::{RecordError, RecordWords, SurfaceRecord};
 pub use family::{PlaneCell, PlaneMapping, SurfaceFamily, SurfaceFamilyInfo, SURFACE_FAMILY_COUNT};
-pub use template::TemplateInstance;
+pub use template::{complementary_can_upgrade, TemplateInstance};

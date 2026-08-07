@@ -108,5 +108,5 @@ mod symbol;
 pub use block::dense::{BodyStorage, Chunk, ChunkEdit, ChunkHeader, EditError, EmissionTable, NonEmptyRows, RowMaskLayer, SymbolTable, TableFull};
 pub use consts::*;
 pub use model::{Aabb, I3, ModelEdit, ModelVersion, RegionKey, Slot, StorageKind, VoxelModel};
-pub use shape::{Shape, ShapeAdjacency, ShapeInfo, ADJACENCY, SHAPES, SHAPE_COUNT};
+pub use shape::{Shape, ShapeAdjacency, ShapeInfo, ShapeTemplate, TemplateTriangle, ADJACENCY, SHAPES, SHAPE_COUNT, SHAPE_TEMPLATES};
 pub use symbol::Symbol;

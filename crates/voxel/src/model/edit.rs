@@ -24,7 +24,7 @@ use crate::model::slot::{chunk_aabb, Slot};
 use crate::model::slab::{Slab, MAX_SLAB_LOG2};
 use crate::model::{DirtySet, ModelHeader, ModelVersion, Storage, VoxelModel};
 use crate::symbol::Symbol;
-use crate::{Chunk, ChunkEdit, EditError};
+use crate::{BLOCK_SIZE, Chunk, ChunkEdit, EditError};
 
 /// 均匀区块构造：整个 32³ 为单一符号（单符号永不触发 `TableFull`）。
 fn uniform_chunk(u: Symbol) -> Chunk {
@@ -151,7 +151,11 @@ impl ModelWork {
         Some(ModelVersion {
             storage,
             header: ModelHeader {
-                version: base.header.version.wrapping_add(1),
+                version: base
+                    .header
+                    .version
+                    .checked_add(1)
+                    .expect("模型版本号已耗尽"),
                 occupied_blocks,
                 aabb,
             },
@@ -232,10 +236,10 @@ fn note(ledger: &mut WorkLedger, v: I3, removed: bool) {
 
 /// 块级记账：整块并入 touched AABB；删除置 `cleared`。
 fn note_block(ledger: &mut WorkLedger, b: I3, removed: bool) {
-    let min = b * 32;
+    let min = b * BLOCK_SIZE as i32;
     let ba = Aabb {
         min,
-        max: min + I3::splat(31),
+        max: min + I3::splat(BLOCK_SIZE as i32 - 1),
     };
     ledger.touched_aabb = Some(match ledger.touched_aabb {
         None => ba,
@@ -390,7 +394,7 @@ fn write_range(edit: &mut ChunkEdit, lmin: I3, lmax: I3, sym: Symbol) -> Result<
 
 /// 块内子区域记账：实际变化的体素边界并入 touched AABB；删除置 `cleared`。
 fn note_range(ledger: &mut WorkLedger, b: I3, lmin: I3, lmax: I3, removed: bool) {
-    let base = b * 32;
+    let base = b * BLOCK_SIZE as i32;
     let ra = Aabb {
         min: base + lmin,
         max: base + lmax,
@@ -736,7 +740,7 @@ impl<'m> ModelEdit<'m> {
     }
 
     /// 事务起点版本号（发布后 +1）。
-    pub fn version(&self) -> u32 {
+    pub fn version(&self) -> u64 {
         self.base.header.version
     }
 

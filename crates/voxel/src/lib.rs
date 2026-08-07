@@ -102,6 +102,7 @@ pub mod block;
 mod consts;
 pub mod model;
 pub mod shape;
+pub mod surface_ir;
 mod symbol;
 
 pub use block::dense::{BodyStorage, Chunk, ChunkEdit, ChunkHeader, EditError, EmissionTable, NonEmptyRows, RowMaskLayer, SymbolTable, TableFull};

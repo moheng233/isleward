@@ -19,6 +19,8 @@
 use core::hash::{BuildHasherDefault, Hasher};
 use std::collections::HashMap;
 
+use crate::{BLOCK_SIZE, DefaultRegionProfile, RegionProfile, STORAGE_REGION_BLOCKS_AXIS, STORAGE_REGION_SHIFT};
+
 pub use glam::IVec3 as I3;
 
 /// 体素↔区块↔区域换算与逐轴比较的扩展方法（glam 类型不能加固有方法）。
@@ -26,13 +28,15 @@ pub use glam::IVec3 as I3;
 /// 换算全部基于 glam 的逐分量位移/按位与运算（`IVec3 >> IVec3`、`& IVec3`），
 /// 对负数保持算术右移（floor）与补码取模语义。
 pub trait I3Ops {
-    /// 体素坐标 → 区块坐标（算术右移 5，负数即 floor）。
+    /// 体素坐标 → 区块坐标（负数即 floor）。
     fn block(self) -> Self;
-    /// 体素坐标 → 区块内偏移（`& 31`，负数得到补码取模 [0, 31]）。
+    /// 体素坐标 → 区块内偏移（负数得到补码取模 [0, [`BLOCK_SIZE`]-1]）。
     fn in_block(self) -> Self;
-    /// 区块坐标 → 区域坐标（算术右移 3）。
+    /// 区块坐标 → 存储层 [`RegionKey`] 坐标（固定每轴 8 区块）。
+    ///
+    /// 不等同于随渲染 profile 变化的区域换算；见模块级 "分层换算" 说明。
     fn region(self) -> Self;
-    /// 区块坐标 → 区域内偏移（`& 7`）。
+    /// 区块坐标 → 存储层 [`RegionKey`] 内偏移（固定每轴 8 区块）。
     fn in_region(self) -> Self;
     /// 逐轴 `<`（全部分量严格小于）。
     fn lt_axis(self, o: Self) -> bool;
@@ -41,22 +45,22 @@ pub trait I3Ops {
 impl I3Ops for I3 {
     #[inline]
     fn block(self) -> Self {
-        self >> Self::splat(5)
+        self >> Self::splat(<DefaultRegionProfile as RegionProfile>::BLOCK_SHIFT as i32)
     }
 
     #[inline]
     fn in_block(self) -> Self {
-        self & Self::splat(31)
+        self & Self::splat(BLOCK_SIZE as i32 - 1)
     }
 
     #[inline]
     fn region(self) -> Self {
-        self >> Self::splat(3)
+        self >> Self::splat(STORAGE_REGION_SHIFT as i32)
     }
 
     #[inline]
     fn in_region(self) -> Self {
-        self & Self::splat(7)
+        self & Self::splat(STORAGE_REGION_BLOCKS_AXIS as i32 - 1)
     }
 
     #[inline]
@@ -264,10 +268,35 @@ mod tests {
         assert_eq!(I3::new(-1, -33, 31).in_block(), I3::new(31, 31, 31));
         assert_eq!(I3::new(-1, -8, -9).region(), I3::new(-1, -1, -2));
         assert_eq!(I3::new(-1, 7, 8).in_region(), I3::new(7, 7, 0));
-        // 块内偏移与区块坐标回环：v == b*32 + l。
+        // 块内偏移与区块坐标回环。
         let v = I3::new(-12345, 6789, -1);
         let (b, l) = (v.block(), v.in_block());
-        assert_eq!(b * 32 + l, v);
+        assert_eq!(b * BLOCK_SIZE as i32 + l, v);
+    }
+
+    #[test]
+    fn default_region_profile_matches_storage_region_coordinates() {
+        use crate::DefaultRegionProfile as Profile;
+        use crate::RegionProfile;
+
+        assert_eq!(<Profile as RegionProfile>::BLOCKS_AXIS, STORAGE_REGION_BLOCKS_AXIS);
+        assert_eq!(<Profile as RegionProfile>::VOXELS_AXIS, 256);
+        assert_eq!(<Profile as RegionProfile>::BLOCK_SHIFT, 5);
+        assert_eq!(<Profile as RegionProfile>::REGION_SHIFT, 3);
+        assert_eq!(STORAGE_REGION_SHIFT, 3);
+
+        for block in [I3::ZERO, I3::new(7, -8, 15), I3::new(-1, -9, -16)] {
+            assert_eq!(
+                block.region(),
+                block >> I3::splat(<Profile as RegionProfile>::REGION_SHIFT as i32),
+                "区块 {block:?} 的默认 profile 区域换算不一致"
+            );
+            assert_eq!(
+                block.in_region(),
+                block & I3::splat(<Profile as RegionProfile>::BLOCKS_AXIS as i32 - 1),
+                "区块 {block:?} 的默认 profile 区域内偏移不一致"
+            );
+        }
     }
 
     #[test]

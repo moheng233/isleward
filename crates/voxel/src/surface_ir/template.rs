@@ -1,0 +1,82 @@
+//! 模板实例：半格三角面、角形面与无法表达为完整连续格面的几何入口。
+//!
+//! 这些形状不进入 [`crate::surface_ir::codec::SurfaceRecord`] 的连续矩形
+//! 路径，而由独立的模板池承载（PLAN §5.4）。模板排序固定为
+//! `template_id -> position.z -> position.y -> position.x -> key`，**不使用**
+//! `HashMap` 迭代顺序。
+//!
+//! 完整格面与半格模板面互不重复：可见性由形状模板与邻接覆盖关系共同决定，
+//! 不能只复制 `Shape::faces`（PLAN §7.2 第 5 步）。
+
+use crate::surface_ir::codec::MergeKeyId;
+
+/// 模板实例（半格/角形/不可连续化面）。
+///
+/// 位置是**区域局部体素坐标**，范围 `0..REGION_VOXELS`（区域 profile 由调用
+/// 方约束；本结构不内嵌 profile，避免渲染语义渗入 `voxel` 的存储层）。
+/// `visible_face_mask` 由形状模板与邻接覆盖关系共同决定。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TemplateInstance {
+    /// 模板 ID（形状 → 模板映射的稳定 ID）。
+    pub template_id: u16,
+    /// 形状编号（0..=25，见 [`crate::Shape`]）。
+    pub shape: u8,
+    /// 可见面掩码（具体位定义由形状模板确定，PLAN §5.4）。
+    pub visible_face_mask: u16,
+    /// 区域局部体素坐标 `[0, REGION_VOXELS]`。
+    pub position: [u16; 3],
+    /// 批内合并键 ID。
+    pub key: MergeKeyId,
+    /// 模板标志位（互补半格升整格、纹理补丁等，PLAN §5.4）。
+    pub flags: u16,
+}
+
+impl TemplateInstance {
+    /// 模板排序键（固定：`template_id -> z -> y -> x -> key`）。
+    ///
+    /// 用于把模板序列稳定化——`HashMap` 迭代顺序不可参与排序（PLAN §5.4
+    /// 不可妥协点）。
+    #[inline]
+    pub fn sort_key(self) -> (u16, u16, u16, u16, u16) {
+        (
+            self.template_id,
+            self.position[2],
+            self.position[1],
+            self.position[0],
+            self.key.0,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_key_is_template_then_z_y_x_key() {
+        let a = TemplateInstance {
+            template_id: 1,
+            shape: 0,
+            visible_face_mask: 0,
+            position: [1, 2, 3],
+            key: MergeKeyId(7),
+            flags: 0,
+        };
+        let b = TemplateInstance {
+            template_id: 1,
+            shape: 0,
+            visible_face_mask: 0,
+            position: [1, 2, 4],
+            key: MergeKeyId(7),
+            flags: 0,
+        };
+        // b 的 z 更大 → a < b。
+        assert!(a.sort_key() < b.sort_key());
+        // 相同位置不同 template_id 也按 template_id 排序。
+        let c = TemplateInstance {
+            template_id: 0,
+            ..b
+        };
+        assert!(c.sort_key() < b.sort_key());
+    }
+}

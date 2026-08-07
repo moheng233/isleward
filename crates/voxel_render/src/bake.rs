@@ -635,7 +635,7 @@ mod tests {
     }
 
     /// 编辑模型 → 新版本快照（返回新版本号）。
-    fn edit(model: &mut VoxelModel, ops: &[(I3, Symbol)]) -> u32 {
+    fn edit(model: &mut VoxelModel, ops: &[(I3, Symbol)]) -> u64 {
         let mut e = model.begin_edit();
         for &(v, s) in ops {
             e.set(v, s).unwrap();

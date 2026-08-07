@@ -19,11 +19,13 @@ use std::sync::Arc;
 use crate::model::coord::{new_region_map, I3, RegionKey, RegionMap};
 use crate::model::slot::Slot;
 use crate::model::Storage;
+use crate::STORAGE_REGION_BLOCKS_AXIS;
 
 /// 区域每轴区块数（8）。
-pub(crate) const REGION_BLOCKS: i32 = 8;
+pub(crate) const REGION_BLOCKS: i32 = STORAGE_REGION_BLOCKS_AXIS as i32;
 /// 区域槽位数（8³ = 512）。
-pub(crate) const REGION_SLOTS: usize = 512;
+pub(crate) const REGION_SLOTS: usize =
+    STORAGE_REGION_BLOCKS_AXIS * STORAGE_REGION_BLOCKS_AXIS * STORAGE_REGION_BLOCKS_AXIS;
 
 /// 平铺区域瓦片：8×8×8 = 512 槽，纯下标寻址。
 #[derive(Clone, Debug)]

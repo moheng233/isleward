@@ -90,7 +90,7 @@ impl BakeSummary {
 #[derive(Debug, Default)]
 pub struct MeshCache {
     /// 已烘焙版本号（最近一次 `bake` 的目标版本；空缓存为 0）。
-    version: u32,
+    version: u64,
     /// 非空瓦片 → 瓦片 mesh。
     tiles: HashMap<I3, TileMesh>,
     /// 待烘焙队列：新增版本时把受影响瓦片按坐标排序入队。
@@ -105,7 +105,7 @@ impl MeshCache {
 
     /// 已烘焙版本号（本缓存记录的目标版本；增量烘焙的起点）。
     #[inline]
-    pub fn baked_version(&self) -> u32 {
+    pub fn baked_version(&self) -> u64 {
         self.version
     }
 
@@ -301,7 +301,7 @@ mod tests {
     }
 
     /// 编辑模型 → 新版本快照。
-    fn edit(model: &mut VoxelModel, ops: &[(I3, Symbol)]) -> u32 {
+    fn edit(model: &mut VoxelModel, ops: &[(I3, Symbol)]) -> u64 {
         let mut e = model.begin_edit();
         for &(v, s) in ops {
             e.set(v, s).unwrap();
@@ -346,28 +346,33 @@ mod tests {
     }
 
     /// 瓦片边界编辑：脏区块的 6 面邻居落入相邻瓦片 → 两瓦片都重烘焙且一致。
+    ///
+    /// `TILE_SIZE=128`（[`crate::bake::TILE_SIZE`]）。体素 `(127,0,0)` 落在
+    /// 区块 `(3,0,0)` → 瓦片 `(0,0,0)`；体素 `(128,0,0)` 落在区块 `(4,0,0)`
+    /// → 瓦片 `(1,0,0)`。删除 `(127,0,0)` 会暴露瓦片 `(1,0,0)` 中 `(128,0,0)`
+    /// 的 -X 面。**修正前**测试按已过时的 `TILE_SIZE=64` 写死且取瓦片
+    /// `(4,0,0)`，与当前 `TILE_SIZE=128` 不一致——`cache.tile` 必 `None`。
+    /// 见 `PLAN.md` Phase 0 旧 tile 语义漂移归因。
     #[test]
     fn neighbor_tile_rebaked_with_dirty() {
         let mut model = VoxelModel::empty();
-        // TILE_SIZE=64：瓦片 (3,0,0) 的 +X 边界（体素 255）与瓦片 (4,0,0) 的
-        // -X 边界（体素 256）。
         edit(
             &mut model,
             &[
-                (I3::new(255, 0, 0), sym(1, 1)),
-                (I3::new(256, 0, 0), sym(1, 1)),
+                (I3::new(127, 0, 0), sym(1, 1)),
+                (I3::new(128, 0, 0), sym(1, 1)),
             ],
         );
         let v1 = model.snapshot();
         let mut cache = MeshCache::new();
         cache.bake_all(&model, &v1);
-        let v1_t1 = cache.tile(I3::new(4, 0, 0)).unwrap().clone();
+        let v1_t1 = cache.tile(I3::new(1, 0, 0)).unwrap().clone();
 
-        // v2：删除 (255,0,0) → 瓦片 (4,0,0) 中 (256,0,0) 的 -X 面暴露。
-        edit(&mut model, &[(I3::new(255, 0, 0), Symbol::AIR)]);
+        // v2：删除 (127,0,0) → 瓦片 (1,0,0) 中 (128,0,0) 的 -X 面暴露。
+        edit(&mut model, &[(I3::new(127, 0, 0), Symbol::AIR)]);
         let v2 = model.snapshot();
         cache.bake_all(&model, &v2);
-        let v2_t1 = cache.tile(I3::new(4, 0, 0)).unwrap();
+        let v2_t1 = cache.tile(I3::new(1, 0, 0)).unwrap();
         assert_ne!(
             v2_t1.quads, v1_t1.quads,
             "相邻瓦片的 mesh 应因遮挡变化"

@@ -111,7 +111,7 @@ impl Iterator for DirtyBlocks {
 /// 但模型的对比查询只依赖这个轻量日志。
 #[derive(Debug, Clone)]
 pub(crate) struct VersionLog {
-    entries: VecDeque<(u32, DirtySet)>,
+    entries: VecDeque<(u64, DirtySet)>,
     capacity: usize,
 }
 
@@ -124,7 +124,7 @@ impl VersionLog {
     }
 
     /// 追加一个版本；超过容量时淘汰最旧条目。
-    pub(crate) fn push(&mut self, version: u32, dirty: DirtySet) {
+    pub(crate) fn push(&mut self, version: u64, dirty: DirtySet) {
         if self.entries.len() == self.capacity {
             self.entries.pop_front();
         }
@@ -132,12 +132,12 @@ impl VersionLog {
     }
 
     /// 历史中最旧的版本号（无历史为 `None`）。
-    pub(crate) fn oldest(&self) -> Option<u32> {
+    pub(crate) fn oldest(&self) -> Option<u64> {
         self.entries.front().map(|(v, _)| *v)
     }
 
     /// 迭代 `(from, to]` 区间内各版本的脏区块（未去重，供合并）。
-    fn between(&self, from: u32, to: u32, acc: &mut Vec<u64>) {
+    fn between(&self, from: u64, to: u64, acc: &mut Vec<u64>) {
         for (v, dirty) in &self.entries {
             if *v > from && *v <= to {
                 acc.extend_from_slice(&dirty.0);
@@ -199,7 +199,7 @@ pub enum StorageKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct ModelHeader {
     /// 版本戳：每次发布 +1（空发布不递增）。
-    pub(crate) version: u32,
+    pub(crate) version: u64,
     /// 非空区块计数。
     pub(crate) occupied_blocks: u32,
     /// 内容 AABB（体素坐标，含边界；空模型为 `None`）。
@@ -230,7 +230,7 @@ impl ModelVersion {
 
     /// 版本戳。
     #[inline]
-    pub fn version(&self) -> u32 {
+    pub fn version(&self) -> u64 {
         self.header.version
     }
 
@@ -385,7 +385,7 @@ impl VoxelModel {
 
     /// 版本戳。
     #[inline]
-    pub fn version(&self) -> u32 {
+    pub fn version(&self) -> u64 {
         self.current.version()
     }
 
@@ -428,14 +428,14 @@ impl VoxelModel {
     /// - `from >= to.version()` → 空区间，返回空迭代器；
     /// - `from` 早于版本历史起点（该版本的脏集合已被环形缓冲淘汰）→
     ///   `None`，调用方须退化为**全量**处理。
-    pub fn dirty_blocks_between(&self, from: u32, to: &ModelVersion) -> Option<DirtyBlocks> {
+    pub fn dirty_blocks_between(&self, from: u64, to: &ModelVersion) -> Option<DirtyBlocks> {
         let to_v = to.version();
         if from >= to_v {
             return Some(DirtyBlocks { inner: Vec::new().into_iter() });
         }
         // 历史最旧条目 = from+1 时恰好全覆盖；更旧则部分丢失 → 需全量。
         let oldest = self.log.oldest()?;
-        if from + 1 < oldest {
+        if from.saturating_add(1) < oldest {
             return None;
         }
         let mut acc = Vec::new();
@@ -869,7 +869,7 @@ mod tests {
             let mut e = m.begin_edit();
             e.set(I3::new(i, 0, 0), sym(1, 1)).unwrap();
             e.publish();
-            assert_eq!(m.version(), (i + 1) as u32);
+            assert_eq!(m.version(), (i + 1) as u64);
         }
     }
 
@@ -1496,7 +1496,7 @@ mod tests {
                 0 => {
                     let mut buf = Vec::with_capacity(32 * 32 * 32);
                     for _ in 0..32 * 32 * 32 {
-                        buf.push(if rng.next() % 10 == 0 {
+                        buf.push(if rng.next().is_multiple_of(10) {
                             sym(1, (rng.next() % 20 + 1) as u8)
                         } else {
                             Symbol::AIR
@@ -1534,7 +1534,7 @@ mod tests {
                         rng.next() as i32 % 40 - 20,
                         rng.next() as i32 % 40 - 20,
                     );
-                    let s = if rng.next() % 3 == 0 {
+                    let s = if rng.next().is_multiple_of(3) {
                         Symbol::AIR
                     } else {
                         sym(1, (rng.next() % 20 + 1) as u8)

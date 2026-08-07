@@ -12,8 +12,55 @@
 //! 64 字节，**每一行自动落在缓存线边界上**——任何沿行方向的 SIMD 加载都是
 //! 对齐的、单缓存线的、无撕裂的。这个性质由分配纪律一次性锁死，不靠运行时检查。
 
-/// 每轴体素数（区块边长）。
-pub const SIZE: usize = 32;
+/// 存储区块每轴体素数（区块边长）。
+///
+/// 所有跨 crate 的区块坐标换算都应使用该常量，而不是散落的 `32`。
+pub const BLOCK_SIZE: usize = 32;
+/// 每轴区块尺寸的二进制移位量。
+pub const BLOCK_SHIFT: u32 = BLOCK_SIZE.trailing_zeros();
+/// 存储层每轴固定的 RegionKey 区块数。
+///
+/// 这是 `voxel::RegionKey` 的存储组织契约，不随渲染 profile 改变。
+pub const STORAGE_REGION_BLOCKS_AXIS: usize = 8;
+/// 存储层区块坐标到 RegionKey 坐标的算术右移量。
+pub const STORAGE_REGION_SHIFT: u32 = STORAGE_REGION_BLOCKS_AXIS.trailing_zeros();
+/// 每轴体素数的兼容别名。
+///
+/// 新代码应使用 [`BLOCK_SIZE`]；此别名保留给现有存储层，待其内部完成迁移后删除。
+pub const SIZE: usize = BLOCK_SIZE;
+
+/// 编译期固定的渲染区域 profile。
+///
+/// 区域不是存储层的动态配置：它定义条带和矩形 IR 的最大局部坐标范围。
+/// `voxel` 只提供 profile 契约，不依赖任何渲染或 GPU 类型。
+pub trait RegionProfile {
+    /// 每轴包含的 32^3 存储区块数。
+    const BLOCKS_AXIS: usize;
+    /// 每轴区域局部体素数。
+    const VOXELS_AXIS: usize;
+    /// 体素坐标到区块坐标的算术右移量。
+    const BLOCK_SHIFT: u32;
+    /// 区块坐标到区域坐标的算术右移量。
+    const REGION_SHIFT: u32;
+}
+
+/// 首个固定区域 profile：每轴 8 个区块，即 256^3 体素。
+#[derive(Clone, Copy, Debug)]
+pub enum Profile8 {}
+
+impl RegionProfile for Profile8 {
+    const BLOCKS_AXIS: usize = STORAGE_REGION_BLOCKS_AXIS;
+    const VOXELS_AXIS: usize = BLOCK_SIZE * Self::BLOCKS_AXIS;
+    const BLOCK_SHIFT: u32 = BLOCK_SHIFT;
+    const REGION_SHIFT: u32 = Self::BLOCKS_AXIS.trailing_zeros();
+}
+
+/// 当前默认渲染区域 profile。
+pub type DefaultRegionProfile = Profile8;
+
+const _: () = assert!(<Profile8 as RegionProfile>::VOXELS_AXIS <= 256);
+const _: () = assert!(<Profile8 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
+const _: () = assert!(<Profile8 as RegionProfile>::BLOCKS_AXIS == STORAGE_REGION_BLOCKS_AXIS);
 /// 每行体素数（也是每平面行数）。
 pub const ROW_LEN: usize = SIZE;
 /// 每平面行数。

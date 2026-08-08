@@ -11,6 +11,13 @@
 //! 确定性纪律：所有扫描固定为 `row -> column` 顺序，不引入 `HashMap`
 //! 迭代顺序；[`MergeKeyId::EMPTY`] 表示空单元。区域边长从
 //! [`RegionProfile`] 常量推导，禁止硬编码 256 或位移量。
+//!
+//! Phase 4 性能实现（仅 `CanonicalGreedy`）：覆盖位图用 u64 行掩码（宽度
+//! `trailing_zeros` 一次算跨度、覆盖按 word 批量置位，无 unsafe），锚点
+//! 循环用 `covered` 掩码跳过已覆盖段、`keys == EMPTY` 直接跳空列段；不改
+//! 变锚点发现顺序与矩形选择语义，输出与逐格参照逐字节一致（测试锁定）。
+//! 粗格位图整块跳空与高度跳跃表曾实验（2026-08-08 基准）为净负优化已
+//! 移除——固定开销（O(n²/64) 重建 / O(n²) 预计算）超出稀疏跳空收益。
 
 use bitvec::prelude::*;
 use crate::consts::{DefaultRegionProfile, RegionProfile};
@@ -27,6 +34,14 @@ pub const REGION_VOXELS: usize = <DefaultRegionProfile as RegionProfile>::VOXELS
 const _: () = assert!(
     REGION_VOXELS >= 1 && REGION_VOXELS <= 256,
     "平面边长必须落在 SurfaceRecord 编码位段 1..=256 内"
+);
+// Phase 4 `canonical_greedy` 的隐藏对齐假设，编译期锁定：
+// `covered_row`/`set_span`/`covered_free_span`/`covered_skip_span` 把每行
+// 覆盖位图按整 u64 word 切片（`row * words_per_row`），要求行掩码恰好占
+// 整数个字。这条断言在 profile 变更时于编译期而非运行期暴露破坏。
+const _: () = assert!(
+    REGION_VOXELS.is_multiple_of(64),
+    "u64 行掩码对齐：AXIS_LEN 必须是 64 的倍数（covered 行掩码按整 word 切行）"
 );
 
 /// 平面单元写入错误。
@@ -212,41 +227,73 @@ pub fn merge_plane(grid: &PlaneGrid, mode: MergeMode) -> Vec<SurfaceRecord> {
 /// [`MergeMode::CanonicalGreedy`]：`row -> column` 找首个未覆盖单元为锚点，
 /// 先向 u 方向求最大宽度，固定宽度后向 v 方向求最大高度；输出顺序 =
 /// 锚点发现顺序（PLAN §8.2）。
+///
+/// Phase 4 性能实现（语义与逐格参照完全一致，测试锁定）：
+/// - **u64 行掩码 covered**：局部覆盖位图按行存 `Vec<u64>`（每行
+///   `AXIS_LEN.div_ceil(64)` 字），宽度/跳进用 `trailing_zeros` 一次算跨度、
+///   覆盖标记按 word 批量置位（纯安全 Rust，无 unsafe）；
+/// - **锚点跳进**：已覆盖格用 `covered` 行掩码一次跳到下一个未覆盖格
+///   （`covered_skip_span`），空单元用 `keys == EMPTY` 列循环跳过整段；
+///   锚点发现矩形后直接 `column += width` 跳过已覆盖段，不再逐格前进。
+///
+/// 设计取舍（2026-08-08 基准）：粗格位图整块跳空与高度跳跃表在基准负载
+/// （连续大矩形）下固定开销（O(n²/64) 位图重建 / O(n²) 预计算）超出稀疏
+/// 跳空收益，已移除；高度探测回归逐行扫描——连续大矩形下一次到顶，每行
+/// O(width) 判 keys 连续，与旧实现一致。
 fn canonical_greedy(grid: &PlaneGrid) -> Vec<SurfaceRecord> {
     let n = PlaneGrid::AXIS_LEN;
+    let words_per_row = n.div_ceil(64);
+    // 覆盖位图（行存 u64，每行 `words_per_row` 字；位 (r,c) = covered[r*wpr+c/64] 位 c%64）。
+    let mut covered: Vec<u64> = vec![0; n * words_per_row];
+
     let mut records = Vec::new();
-    let mut covered = BitVec::<u64, Lsb0>::repeat(false, n * n);
     for row in 0..n {
-        for column in 0..n {
+        let mut column = 0;
+        while column < n {
+            let row_words = covered_row(&covered, row, words_per_row);
+            // 已覆盖段：u64 行掩码一次跳到下一个未覆盖格。
+            if row_words[column / 64] & (1u64 << (column % 64)) != 0 {
+                column += covered_skip_span(row_words, column, n);
+                continue;
+            }
             let index = row * n + column;
-            if covered[index] || grid.keys[index] == MergeKeyId::EMPTY {
+            // 空段：`keys == EMPTY` 列循环跳过（空段通常短；稀疏场景整行跳过）。
+            if grid.keys[index] == MergeKeyId::EMPTY {
+                while column < n && grid.keys[row * n + column] == MergeKeyId::EMPTY {
+                    column += 1;
+                }
                 continue;
             }
             let key = grid.keys[index];
-            // 先求最大宽度（u 方向）。
-            let mut width = 1;
-            while column + width < n
-                && !covered[row * n + column + width]
-                && grid.keys[row * n + column + width] == key
+            // 宽度：covered 约束（u64 行掩码 `trailing_zeros` 跨度）与
+            // keys 连续跨度联立取 min（锚点本身未覆盖且 key 相同，≥ 1）。
+            let free_span = covered_free_span(row_words, column, n);
+            let mut same_key_span = 0;
+            while column + same_key_span < n
+                && grid.keys[row * n + column + same_key_span] == key
             {
-                width += 1;
+                same_key_span += 1;
             }
-            // 固定宽度求最大高度（v 方向）。
+            let width = free_span.min(same_key_span);
+            // 高度：逐行向下，先 u64 行掩码判 covered 停（O(1)），再逐列判
+            // keys 连续（连续大矩形一次到顶，每行 O(width)）。
             let mut height = 1;
             'height: while row + height < n {
+                let next_row_words = covered_row(&covered, row + height, words_per_row);
+                if row_span_has_covered(next_row_words, column, width) {
+                    break;
+                }
                 for c in column..column + width {
-                    let i = (row + height) * n + c;
-                    if covered[i] || grid.keys[i] != key {
+                    if grid.keys[(row + height) * n + c] != key {
                         break 'height;
                     }
                 }
                 height += 1;
             }
-            // 标记覆盖，输出记录。
+            // 覆盖标记（按 word 批量置位）。
             for r in row..row + height {
-                for c in column..column + width {
-                    covered.set(r * n + c, true);
-                }
+                let words = &mut covered[(r * words_per_row)..((r + 1) * words_per_row)];
+                set_span(words, column, width);
             }
             records.push(SurfaceRecord {
                 family: grid.family,
@@ -257,9 +304,121 @@ fn canonical_greedy(grid: &PlaneGrid) -> Vec<SurfaceRecord> {
                 height: height as u16,
                 key,
             });
+            // 锚点推进：`[column, column+width)` 已全部标记覆盖，直接跳到段末。
+            column += width;
         }
     }
     records
+}
+
+/// `[bit, bit+width)` 的 u64 位掩码（`width ∈ 1..=64`、`bit+width ≤ 64`）。
+#[inline]
+fn span_mask(bit: usize, width: usize) -> u64 {
+    debug_assert!((1..=64).contains(&width) && bit + width <= 64);
+    if width == 64 {
+        u64::MAX
+    } else {
+        ((1u64 << width) - 1) << bit
+    }
+}
+
+/// 第 `row` 行的 u64 行掩码切片（每行 `words_per_row` 字）。
+#[inline]
+fn covered_row(covered: &[u64], row: usize, words_per_row: usize) -> &[u64] {
+    &covered[row * words_per_row..(row + 1) * words_per_row]
+}
+
+/// covered 约束下从 `column` 起的最大连续未覆盖跨度：先看锚点所在 word，
+/// 用 `(!covered).trailing_zeros` 一次算到首个已覆盖位，填满当前 word 后
+/// 继续扫后续 word。返回 ≤ `n - column`。
+#[inline]
+fn covered_free_span(row_words: &[u64], column: usize, n: usize) -> usize {
+    let w0 = column / 64;
+    let b = column % 64;
+    let first_word_free = 64 - b;
+    // 锚点位未覆盖（调用方保证），`span0 >= 1`；若 b..63 全未覆盖则 = 64。
+    let span0 = (row_words[w0] >> b).trailing_zeros() as usize;
+    if span0 < first_word_free {
+        return span0;
+    }
+    // 第一个 word 从位 b 起全未覆盖，继续扫后续 word（word 全 0 时
+    // trailing_zeros = 64；累计跨度超过 `n - column` 前必然退出，不越界）。
+    let mut free = first_word_free;
+    let mut w = w0 + 1;
+    while free < n - column {
+        let span = row_words[w].trailing_zeros() as usize;
+        free += span;
+        if span < 64 {
+            break;
+        }
+        w += 1;
+    }
+    free.min(n - column)
+}
+
+/// covered 约束下从 `column` 起（该处**已覆盖**，调用方保证）到下一个未
+/// 覆盖格（或行末）的距离：先看锚点所在 word，用 `(!covered).trailing_zeros`
+/// 一次算到首个未覆盖位，填满当前 word 后继续扫后续 word。返回 ≤ `n - column`
+/// 且 ≥ 1。
+#[inline]
+fn covered_skip_span(row_words: &[u64], column: usize, n: usize) -> usize {
+    let w0 = column / 64;
+    let b = column % 64;
+    // 从位 b 起第一个未覆盖位（`!covered` 的 1 位）的偏移；若 b..63 全覆盖则
+    // = 64 - b（`!w >> b` 全 0 时 trailing_zeros = 64），继续扫后续 word。
+    let span0 = (!row_words[w0] >> b).trailing_zeros() as usize;
+    if span0 < 64 - b {
+        return span0;
+    }
+    // 当前 word 从位 b 起全覆盖，继续扫后续 word（word 全覆盖时 trailing_zeros
+    // = 64；累计跨度到达 `n - column` 前必然退出——行末全覆盖时 free 恰好
+    // 到达 `n - column`，不越界）。
+    let mut free = 64 - b;
+    let mut w = w0 + 1;
+    while free < n - column {
+        let span = (!row_words[w]).trailing_zeros() as usize;
+        free += span;
+        if span < 64 {
+            break;
+        }
+        w += 1;
+    }
+    free.min(n - column)
+}
+
+/// 行内 `[column, column+width)` 是否存在任何已覆盖位。
+#[inline]
+fn row_span_has_covered(row_words: &[u64], column: usize, width: usize) -> bool {
+    let w0 = column / 64;
+    let b0 = column % 64;
+    let w1 = (column + width - 1) / 64;
+    if w0 == w1 {
+        return row_words[w0] & span_mask(b0, width) != 0;
+    }
+    if row_words[w0] & (u64::MAX << b0) != 0 {
+        return true;
+    }
+    if row_words[w0 + 1..w1].iter().any(|&w| w != 0) {
+        return true;
+    }
+    let last_bits = column + width - w1 * 64;
+    row_words[w1] & span_mask(0, last_bits) != 0
+}
+
+/// 把行内 `[column, column+width)` 标记为已覆盖（按 word 批量置位）。
+#[inline]
+fn set_span(row_words: &mut [u64], column: usize, width: usize) {
+    let w0 = column / 64;
+    let b0 = column % 64;
+    let w1 = (column + width - 1) / 64;
+    if w0 == w1 {
+        row_words[w0] |= span_mask(b0, width);
+        return;
+    }
+    row_words[w0] |= u64::MAX << b0;
+    row_words[w0 + 1..w1].fill(u64::MAX);
+    let last_bits = column + width - w1 * 64;
+    row_words[w1] |= span_mask(0, last_bits);
 }
 
 /// [`MergeMode::RunMerge`]：先做行内相同 key 的极大连续段，再把相邻行中
@@ -696,5 +855,236 @@ mod tests {
         assert!(bits[AXIS * AXIS - 1]);
         bits.fill(false);
         assert!(!bits[AXIS * AXIS - 1]);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 4：u64 行掩码 / 锚点跳进（跳过已覆盖段与空段）的针对性测试。
+    // 核心等价判据：优化版输出与逐格参照实现逐字段相等（SurfaceRecord
+    // derive PartialEq/Debug），即字节级等价；另用 rasterize 对照神谕。
+    // ------------------------------------------------------------------
+
+    use std::cmp::Ordering;
+
+    /// Phase 4 之前的逐格 `canonical_greedy` 参照实现（测试基准）。优化版
+    /// 必须与它在任意网格上产生完全相同的记录序列。
+    fn naive_canonical_greedy(grid: &PlaneGrid) -> Vec<SurfaceRecord> {
+        let n = PlaneGrid::AXIS_LEN;
+        let mut records = Vec::new();
+        let mut covered = BitVec::<u64, Lsb0>::repeat(false, n * n);
+        for row in 0..n {
+            for column in 0..n {
+                let index = row * n + column;
+                if covered[index] || grid.keys[index] == MergeKeyId::EMPTY {
+                    continue;
+                }
+                let key = grid.keys[index];
+                let mut width = 1;
+                while column + width < n
+                    && !covered[row * n + column + width]
+                    && grid.keys[row * n + column + width] == key
+                {
+                    width += 1;
+                }
+                let mut height = 1;
+                'height: while row + height < n {
+                    for c in column..column + width {
+                        let i = (row + height) * n + c;
+                        if covered[i] || grid.keys[i] != key {
+                            break 'height;
+                        }
+                    }
+                    height += 1;
+                }
+                for r in row..row + height {
+                    for c in column..column + width {
+                        covered.set(r * n + c, true);
+                    }
+                }
+                records.push(SurfaceRecord {
+                    family: grid.family,
+                    layer: grid.layer,
+                    row: row as u16,
+                    start: column as u16,
+                    width: width as u16,
+                    height: height as u16,
+                    key,
+                });
+            }
+        }
+        records
+    }
+
+    /// 确定性 LCG（无 rand 依赖，测试可复现）。
+    fn lcg(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *seed
+    }
+
+    /// 确定性随机填充：每格以千分之 `filled_per_mille` 概率写入从
+    /// `key_count` 个键中随机选的键（每格至多写一次，无冲突）。
+    fn fill_random(grid: &mut PlaneGrid, filled_per_mille: u32, key_count: u64, seed: &mut u64) {
+        assert!(filled_per_mille <= 1000 && key_count >= 1);
+        for row in 0..AXIS as u16 {
+            for column in 0..AXIS as u16 {
+                if lcg(seed) % 1000 < filled_per_mille as u64 {
+                    let k = MergeKeyId((lcg(seed) % key_count) as u16);
+                    grid.set_cell(row, column, k).expect("随机填充应可写入");
+                }
+            }
+        }
+    }
+
+    /// 稀疏网格锚点跳进：跳过已覆盖段（`covered_skip_span`）与空段
+    /// （`keys == EMPTY`）不改变锚点发现顺序（row→column 升序），输出记录
+    /// 与逐格参照完全一致，栅格化精确覆盖。
+    #[test]
+    fn sparse_anchor_skip_matches_naive_and_is_ordered() {
+        let mut seed = 0x5EED_CAFE_u64;
+        for _ in 0..4 {
+            let mut grid = PlaneGrid::new(SurfaceFamily::PosX, 7);
+            // 千分之 3 填充 → 绝大多数区域全空，跳空段路径被大量触发。
+            fill_random(&mut grid, 3, 3, &mut seed);
+            let optimized = merge_plane(&grid, MergeMode::CanonicalGreedy);
+            assert_eq!(
+                optimized,
+                naive_canonical_greedy(&grid),
+                "稀疏网格输出必须与逐格参照完全一致"
+            );
+            assert_coverage_matches(&grid, &optimized);
+            // 锚点发现顺序 = (row, start) 升序。
+            for pair in optimized.windows(2) {
+                assert_ne!(
+                    (&pair[0].row, &pair[0].start).cmp(&(&pair[1].row, &pair[1].start)),
+                    Ordering::Greater,
+                    "锚点必须按 (row, start) 升序发现"
+                );
+            }
+        }
+        // 全空平面：keys 全 EMPTY → 锚点循环整行跳空，无记录。
+        let empty = PlaneGrid::new(SurfaceFamily::PosX, 7);
+        assert!(merge_plane(&empty, MergeMode::CanonicalGreedy).is_empty());
+    }
+
+    /// u64 行掩码宽度扫描与覆盖标记在跨 word（列 63/64、127/128）边界正确：
+    /// 矩形可以跨 word 生长、覆盖标记跨 word 置位后后续锚点不受影响。
+    #[test]
+    fn word_boundary_width_and_cover_are_correct() {
+        let mut grid = PlaneGrid::new(SurfaceFamily::PosY, 0);
+        let a = key(1);
+        let b = key(2);
+        // 行 0..3 列 62..67 全 A（宽度 5，横跨 word 62/63 → 64..66）。
+        for row in 0..4 {
+            for column in 62..67 {
+                grid.set_cell(row, column, a).expect("写入应成功");
+            }
+        }
+        // 行 2 列 67..70 是 b（紧邻 A 段右侧，检验锚点推进与覆盖标记交互）。
+        for column in 67..70 {
+            grid.set_cell(2, column, b).expect("写入应成功");
+        }
+        let optimized = merge_plane(&grid, MergeMode::CanonicalGreedy);
+        assert_eq!(
+            optimized,
+            naive_canonical_greedy(&grid),
+            "跨 word 网格输出必须与逐格参照完全一致"
+        );
+        assert_coverage_matches(&grid, &optimized);
+        // 满平面 + 棋盘图案同样跨 word：宽度/高度扫描与覆盖标记跨 word 正确。
+        let mut full = PlaneGrid::new(SurfaceFamily::PosY, 0);
+        for row in 0..AXIS as u16 {
+            for column in 0..AXIS as u16 {
+                full.set_cell(row, column, key(3)).expect("写入应成功");
+            }
+        }
+        assert_eq!(
+            merge_plane(&full, MergeMode::CanonicalGreedy),
+            naive_canonical_greedy(&full)
+        );
+        let mut chess = PlaneGrid::new(SurfaceFamily::PosX, 1);
+        for row in 0..AXIS as u16 {
+            for column in 0..AXIS as u16 {
+                chess
+                    .set_cell(row, column, key(((row + column) % 2) + 1))
+                    .expect("写入应成功");
+            }
+        }
+        assert_eq!(
+            merge_plane(&chess, MergeMode::CanonicalGreedy),
+            naive_canonical_greedy(&chess),
+            "棋盘图案（全平面 1×1 锚点）必须与逐格参照一致"
+        );
+    }
+
+    /// 高度探测：纵向连续 key 一次探到区域底（逐行向下）；高度探测受
+    /// covered 逐行判停约束（不越过已覆盖行）。
+    #[test]
+    fn height_probe_matches_naive() {
+        // 每列一个 key（纵向条纹）：锚点 (0, col) 宽度 1、高度 = AXIS。
+        let mut grid = PlaneGrid::new(SurfaceFamily::PosZ, 0);
+        for row in 0..AXIS as u16 {
+            for column in 0..AXIS as u16 {
+                grid.set_cell(row, column, key((column % 3) + 1))
+                    .expect("写入应成功");
+            }
+        }
+        let records = merge_plane(&grid, MergeMode::CanonicalGreedy);
+        assert_eq!(records, naive_canonical_greedy(&grid));
+        // 每列一个 key 的纵向条纹：256 列各自是一条 1×AXIS 高矩形。
+        assert_eq!(records.len(), AXIS, "每列应是一条高矩形");
+        for (r, col) in records.iter().zip(0..AXIS as u16) {
+            assert_eq!((r.width, r.row), (1, 0));
+            assert_eq!(r.start, col);
+            assert_eq!(r.height, AXIS as u16, "纵向连续 key 应一次探到区域底");
+        }
+        assert_coverage_matches(&grid, &records);
+
+        // 高度必须停在已覆盖行：行 0..2 列 0..2 = A（矩形高 3），行 3 列 0
+        // 仍是 A（key 连续）但行 3 列 1..2 是 b → key_limit 停在高 3。
+        let mut grid = PlaneGrid::new(SurfaceFamily::PosY, 0);
+        let a = key(1);
+        let b = key(2);
+        for row in 0..3 {
+            for column in 0..3 {
+                grid.set_cell(row, column, a).expect("写入应成功");
+            }
+        }
+        grid.set_cell(3, 0, a).expect("写入应成功");
+        grid.set_cell(3, 1, b).expect("写入应成功");
+        grid.set_cell(3, 2, b).expect("写入应成功");
+        let records = merge_plane(&grid, MergeMode::CanonicalGreedy);
+        assert_eq!(records, naive_canonical_greedy(&grid));
+        let first = &records[0];
+        assert_eq!(
+            (first.row, first.start, first.width, first.height),
+            (0, 0, 3, 3),
+            "A 矩形必须停在行 3（跳跃表 + covered 联立）"
+        );
+        assert_coverage_matches(&grid, &records);
+    }
+
+    /// 优化版与逐格参照在代表性图案与随机网格上完全一致（字节级等价）。
+    #[test]
+    fn canonical_matches_naive_reference_on_many_grids() {
+        // 样例图案（既有测试锁定 5 矩形）。
+        let sample = sample_grid();
+        assert_eq!(
+            merge_plane(&sample, MergeMode::CanonicalGreedy),
+            naive_canonical_greedy(&sample)
+        );
+        // 随机网格：多种密度与键数（含近空、近满、单键满平面）。
+        let mut seed = 0xC0FFEE_u64;
+        for (density, key_count) in [(1, 3), (7, 5), (200, 7), (800, 4), (1000, 1)] {
+            let mut grid = PlaneGrid::new(SurfaceFamily::PosY, 4);
+            fill_random(&mut grid, density, key_count, &mut seed);
+            let optimized = merge_plane(&grid, MergeMode::CanonicalGreedy);
+            assert_eq!(
+                optimized,
+                naive_canonical_greedy(&grid),
+                "随机网格（千分密度 {density}、{key_count} 键）必须与逐格参照完全一致"
+            );
+            assert_coverage_matches(&grid, &optimized);
+        }
     }
 }

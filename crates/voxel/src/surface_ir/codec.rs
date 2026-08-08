@@ -133,14 +133,13 @@ impl KeyTable {
 
 /// 64 位记录的物理两个字布局（CPU↔GPU 通用 POD）。
 ///
-/// 不派生 `bytemuck::Pod`/`Zeroable`——`voxel` crate 保持**零渲染依赖**
-/// （PLAN §3.1 surface_ir 不依赖 wgpu/rayon/serde/网络）。
-/// `voxel_render` 侧如需 `bytemuck::Pod` 可用
-/// `bytemuck::Pod::zeroed()` + `copy_from_slice` 包一层，或在该 crate 内
-/// 定义薄包装 `GpuRecordWords { lo: u32, hi: u32 }` 并派生 derive——本类型
-/// 只保证 `#[repr(C)]` + 字段顺序，使 `from_bytes`/`to_bytes` 字节一致。
+/// 派生 `bytemuck::Pod`/`Zeroable`：bytemuck 是纯内存布局标记库，不引入
+/// 渲染/并行/序列化/网络依赖，不违反 PLAN §3.1 renderer-neutral 契约。
+/// 只对本类型派生——`MergeKey`/`SurfaceRecord`/`KeyTable`/`MergeKeyId`
+/// 含枚举、Vec 或语义不明确，均不派生 Pod。字段顺序与 `#[repr(C)]` 是
+/// ABI 的一部分，`voxel_render::gpu::abi` 直接以 `pub use` 复用本类型。
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RecordWords {
     /// 低 32 位。
     pub lo: u32,

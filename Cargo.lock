@@ -4124,6 +4124,7 @@ version = "0.1.0"
 dependencies = [
  "benchmark",
  "bitvec",
+ "bytemuck",
  "glam 0.33.3",
  "simba",
 ]

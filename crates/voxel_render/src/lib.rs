@@ -59,6 +59,7 @@ pub mod bake;
 pub mod cache;
 pub mod cpu;
 pub mod encode;
+pub mod gpu;
 pub mod mesh_types;
 pub mod shader;
 pub mod tables;
@@ -88,5 +89,29 @@ mod tests {
             naga::valid::Capabilities::all(),
         );
         validator.validate(&module).expect("WGSL 语义校验失败");
+    }
+
+    /// Phase 4 计算着色器模块必须全部通过 naga 的 WGSL 校验。
+    /// 每个文件独立 parse + validate（naga 30 前端不支持跨文件组合）。
+    #[test]
+    fn wgsl_compute_modules_validate() {
+        let modules: &[(&str, &str)] = &[
+            ("expand", include_str!("shaders/expand.wgsl")),
+            ("stats", include_str!("shaders/stats.wgsl")),
+            ("merge_count", include_str!("shaders/merge_count.wgsl")),
+            ("merge_emit", include_str!("shaders/merge_emit.wgsl")),
+            ("compact", include_str!("shaders/compact.wgsl")),
+        ];
+        for (name, src) in modules {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("WGSL 语法错误（{name}）: {e:?}"));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("WGSL 语义校验失败（{name}）: {e:?}"));
+        }
     }
 }

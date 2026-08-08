@@ -4139,6 +4139,7 @@ dependencies = [
  "glam 0.33.3",
  "image",
  "naga",
+ "pollster",
  "rayon",
  "voxel",
  "wgpu",

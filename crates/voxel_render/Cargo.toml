@@ -13,6 +13,9 @@ bytemuck = { version = "1", features = ["derive"] }
 [dev-dependencies]
 # WGSL 校验测试用（shader 模块内嵌 WGSL 的语法/语义验证）。
 naga = { version = "30", features = ["wgsl-in"] }
+# headless GPU 集成测试用（同步等待 request_adapter/request_device；
+# 无窗口 display handle，见 tests/gpu_mesher.rs）。
+pollster = "1.0.1"
 # 统计驱动微基准（Phase 0 基准护栏：`cargo bench -p voxel_render --bench surface_ir`）。
 criterion = "0.8"
 # bootstarp_demo 示例：bootstarp（winit 0.30 + wgpu 30），egui 提供 HUD。

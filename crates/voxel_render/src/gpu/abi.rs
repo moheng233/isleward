@@ -198,8 +198,10 @@ pub struct GpuPlaneTask {
 }
 
 /// 族段描述（PLAN §9.1、§9.3 G5 输出）：压紧后的矩形区间与可见 ID 区间。
+///
+/// `PartialEq, Eq` 供读回断言与确定性比对（纯数据 POD，派生不改布局）。
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuFamilySegment {
     /// 矩形区间起始（build rect buffer）。
     pub rect_begin: u32,
@@ -212,8 +214,10 @@ pub struct GpuFamilySegment {
 }
 
 /// DrawIndirect 参数（PLAN §9.1、§10.1）：`vertex_pulling` + `instance` 间接绘制。
+///
+/// `PartialEq, Eq` 供读回断言与确定性比对（纯数据 POD，派生不改布局）。
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrawIndirectArgs {
     /// 顶点数（固定 quad 展开后 = 矩形数 × 6）。
     pub vertex_count: u32,
@@ -226,8 +230,10 @@ pub struct DrawIndirectArgs {
 }
 
 /// 构建状态/溢出诊断（PLAN §9.1、§9.2 状态缓冲）：GPU 回写，CPU 低频读取。
+///
+/// `PartialEq, Eq` 供读回断言与确定性比对（纯数据 POD，派生不改布局）。
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuBuildStatus {
     /// 本批矩形总数。
     pub rect_count: u32,
@@ -353,6 +359,32 @@ pub const MERGE_MODE_CANONICAL_GREEDY: u32 = 1;
 
 // G1 按 density 阈值核定 mode（PLAN §9.3）：阈值与核定逻辑随 mesher 切片
 // 落地，abi 只冻结 mode 编码。
+
+/// 工作波次最大平面任务数（Workspace/Mesher 固定容量，不自动扩容）。
+///
+/// 面键网格/覆盖位图按每平面独立网格分配（容量 = `MAX_PLANE_TASKS ×
+/// PLANE_CELL_COUNT` 个 u32），G0 清空按固定容量执行（expand.wgsl 无
+/// task_count uniform binding，清空不依赖任务数）。WGSL 硬编码常量
+/// `MAX_PLANE_TASKS` 必须与本值同步。单个 256³ 区域最多 ~140 个非空平面
+/// （14 族 × 每族若干层），256 留足裕量。
+pub const MAX_PLANE_TASKS: u32 = 256;
+
+/// G1 每平面复杂度统计（对应 stats.wgsl 的 `PlaneStats`；读回测试用）。
+///
+/// `merge_mode` 编码与 [`MERGE_MODE_RUN_MERGE`] / [`MERGE_MODE_CANONICAL_GREEDY`]
+/// 一致（0 = RunMerge / 1 = CanonicalGreedy）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuPlaneStats {
+    /// 非空 cell 数（0..=65536）。
+    pub density: u32,
+    /// 行内极大段总数。
+    pub run_count: u32,
+    /// 行内段间材料切换次数。
+    pub material_switches: u32,
+    /// 本 plane 选定的合并模式（0 = RUN_MERGE / 1 = CANONICAL_GREEDY）。
+    pub merge_mode: u32,
+}
 
 #[cfg(test)]
 mod tests {

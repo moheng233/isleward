@@ -34,7 +34,7 @@ struct PlaneTask {
 struct SourceSegment {
     word_offset: u32,
     word_count: u32,
-    owner_block_id: u32,
+    column_block_mask: u32, // 沿 plane column/u 轴的区块覆盖掩码（低 REGION_BLOCKS_AXIS=8 位有效）
     flags: u32,
 };
 

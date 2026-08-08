@@ -4,7 +4,7 @@
 //!
 //! - 记录字直接复用 [`voxel::surface_ir::RecordWords`]（64 位 POD），
 //!   `GpuRecord`/`GpuStripeRecord` 都是它的 `[u32; 2]` 视图，**不在本模块
-//!   重复定义薄包装**。最终矩形不包含 `owner_block_id`；来源区块只在
+//!   重复定义薄包装**。最终矩形不包含来源区块所有权；来源区块只在
 //!   条带源段与调试阶段使用（PLAN §9.1 末尾）。
 //! - 位段常量与 `voxel::surface_ir::codec` 的 encode/decode 内联实现一致，
 //!   由 round-trip 测试锁定，防止漂移（见 [`FAMILY_BITS`] 及其后位段组）。
@@ -70,14 +70,21 @@ pub const LAYER_CODE_MASK: u64 = ((1u64 << LAYER_CODE_BITS) - 1) << LAYER_CODE_S
 pub const ROW_MASK: u64 = ((1u64 << ROW_BITS) - 1) << ROW_SHIFT;
 pub const START_MASK: u64 = ((1u64 << START_BITS) - 1) << START_SHIFT;
 pub const WIDTH_MINUS_ONE_MASK: u64 = ((1u64 << WIDTH_MINUS_ONE_BITS) - 1) << WIDTH_MINUS_ONE_SHIFT;
-pub const HEIGHT_MINUS_ONE_MASK: u64 = ((1u64 << HEIGHT_MINUS_ONE_BITS) - 1) << HEIGHT_MINUS_ONE_SHIFT;
+pub const HEIGHT_MINUS_ONE_MASK: u64 =
+    ((1u64 << HEIGHT_MINUS_ONE_BITS) - 1) << HEIGHT_MINUS_ONE_SHIFT;
 pub const KEY_ID_MASK: u64 = ((1u64 << KEY_ID_BITS) - 1) << KEY_ID_SHIFT;
 pub const RECORD_RESERVED_MASK: u64 = ((1u64 << RESERVED_BITS) - 1) << RESERVED_SHIFT;
 
 // 位段总宽 == 64（与 codec.rs 的编译期断言等价）。
 const _: () = assert!(
-    FAMILY_BITS + LAYER_CODE_BITS + ROW_BITS + START_BITS
-        + WIDTH_MINUS_ONE_BITS + HEIGHT_MINUS_ONE_BITS + KEY_ID_BITS + RESERVED_BITS
+    FAMILY_BITS
+        + LAYER_CODE_BITS
+        + ROW_BITS
+        + START_BITS
+        + WIDTH_MINUS_ONE_BITS
+        + HEIGHT_MINUS_ONE_BITS
+        + KEY_ID_BITS
+        + RESERVED_BITS
         == 64,
     "位段总和必须 == 64"
 );
@@ -102,8 +109,37 @@ pub const COVERAGE_WORDS: u32 = PLANE_CELL_COUNT / 32;
 pub const PLANE_KEY_COUNT: u32 = PLANE_CELL_COUNT;
 
 const _: () = assert!(REGION_VOXELS == 256, "首版区域必须为 256³ 体素");
-const _: () = assert!(PLANE_CELL_COUNT.is_multiple_of(32), "覆盖位图必须按 32 cell/字对齐");
+const _: () = assert!(
+    PLANE_CELL_COUNT.is_multiple_of(32),
+    "覆盖位图必须按 32 cell/字对齐"
+);
 const _: () = assert!(REGION_VOXELS.is_power_of_two(), "区域轴长必须为 2 的幂");
+
+/// 区域每轴区块数（当前 Profile8 = 8）。
+///
+/// [`GpuSourceSegment::column_block_mask`] 的语义宽度由本常量决定；物理
+/// 字段固定 `u32`（WGSL storage ABI 不使用 u8/u16 标量，避免对齐/打包
+/// 差异）。Profile16（`BLOCKS_AXIS == 16`）的低 16 位可容纳掩码，但
+/// **16×32=512 已超过当前 `RecordWords` 的 `row/start` 各 8 位与
+/// `REGION_VOXELS <= 256` 契约**——启用 Profile16 前必须先设计新
+/// `SurfaceRecord` ABI，不能只换掩码类型就启用。
+pub const REGION_BLOCKS_AXIS: u32 = DefaultRegionProfile::BLOCKS_AXIS as u32;
+/// 区域沿 column/u 轴全部区块的掩码（Profile8 = 0xFF）。
+pub const REGION_COLUMN_BLOCK_MASK: u32 = if REGION_BLOCKS_AXIS == 32 {
+    u32::MAX
+} else {
+    (1u32 << REGION_BLOCKS_AXIS) - 1
+};
+
+const _: () = assert!(
+    REGION_BLOCKS_AXIS > 0 && REGION_BLOCKS_AXIS <= 32,
+    "区域轴长必须在 1..=32，超出 u32 掩码位宽"
+);
+
+/// 源段标志：段描述一个打包的平面段（header + 行表 + 记录池）。
+pub const SOURCE_SEGMENT_FLAG_PACKED_PLANE: u32 = 1 << 0;
+/// 源段标志：`column_block_mask` 有效（非零；零 = 无来源区块信息）。
+pub const SOURCE_SEGMENT_FLAG_COLUMN_MASK_VALID: u32 = 1 << 1;
 
 // ---------------------------------------------------------------------------
 // PLAN §9.1 POD 结构
@@ -111,8 +147,14 @@ const _: () = assert!(REGION_VOXELS.is_power_of_two(), "区域轴长必须为 2 
 
 /// 条带源段描述（PLAN §9.1）：引用条带源堆内的连续记录区间。
 ///
-/// `owner_block_id` 只在展开/调试阶段使用——最终矩形不包含来源区块所有权
-/// （PLAN §1.3 核心规则）。
+/// `column_block_mask` 是来源区块的快速摘要：物理字段保持 `u32`（WGSL
+/// storage ABI 不使用 u8/u16 标量，避免对齐/打包差异）。低
+/// [`REGION_BLOCKS_AXIS`] 位有效——当前 Profile8 下使用低 8 位，bit `b`
+/// 置位表示该段沿 plane 的 column/u 轴（`SurfaceFamilyInfo::mapping` 的
+/// `u_axis`）覆盖了区域第 `b` 个区块：全跨 = `0xFF`
+/// （[`REGION_COLUMN_BLOCK_MASK`]），跨 block 4/5/6 = `0x70`。这是快速
+/// 摘要/诊断，**不替代** CPU `PlaneSource::stripe_line_sources` 侧车里的
+/// 逐行 provenance（PLAN §1.3：最终矩形不包含来源区块所有权）。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuSourceSegment {
@@ -120,9 +162,10 @@ pub struct GpuSourceSegment {
     pub word_offset: u32,
     /// 段内记录字数。
     pub word_count: u32,
-    /// 来源区块 ID（调试/展开期用，最终矩形不含）。
-    pub owner_block_id: u32,
-    /// 段标志位（保留，后续切片定义）。
+    /// 沿 plane column/u 轴的区块覆盖掩码（低 [`REGION_BLOCKS_AXIS`] 位有效）。
+    pub column_block_mask: u32,
+    /// 段标志位（[`SOURCE_SEGMENT_FLAG_PACKED_PLANE`] /
+    /// [`SOURCE_SEGMENT_FLAG_COLUMN_MASK_VALID`]）。
     pub flags: u32,
 }
 
@@ -196,6 +239,103 @@ pub struct GpuBuildStatus {
     pub build_epoch: u32,
 }
 
+/// GPU 合并键表项（PLAN §9.2 key 表上传）。
+///
+/// [`voxel::surface_ir::codec::MergeKey`] 的 32B 薄包装（`MergeKey` 含枚举
+/// 字段且未派生 Pod，不能直接 `cast_slice`）。`render_class` 显式 match 编码：
+/// Opaque=0 / Masked=1 / Blend=2，**不依赖**枚举布局做 transmute。
+/// `reserved` 恒 0（避免未初始化内存参与 GPU 侧比较/哈希）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuMergeKey {
+    /// 材质号（0..=255）。
+    pub material: u32,
+    /// 渲染类（Opaque=0 / Masked=1 / Blend=2）。
+    pub render_class: u32,
+    /// 族内变体。
+    pub family_variant: u32,
+    /// 纹理映射模式。
+    pub uv_mode: u32,
+    /// 纹理上下文标志。
+    pub uv_flags: u32,
+    /// 几何标志。
+    pub geometry_flags: u32,
+    /// 采样标志。
+    pub sample_flags: u32,
+    /// 保留（恒 0）。
+    pub reserved: u32,
+}
+
+impl From<voxel::surface_ir::codec::MergeKey> for GpuMergeKey {
+    fn from(key: voxel::surface_ir::codec::MergeKey) -> Self {
+        use voxel::surface_ir::codec::RenderClass;
+        Self {
+            material: u32::from(key.material),
+            render_class: match key.render_class {
+                RenderClass::Opaque => 0,
+                RenderClass::Masked => 1,
+                RenderClass::Blend => 2,
+            },
+            family_variant: u32::from(key.family_variant),
+            uv_mode: u32::from(key.uv_mode),
+            uv_flags: u32::from(key.uv_flags),
+            geometry_flags: u32::from(key.geometry_flags),
+            sample_flags: u32::from(key.sample_flags),
+            reserved: 0,
+        }
+    }
+}
+
+/// GPU 模板实例（PLAN §9.2 模板源堆上传）。
+///
+/// [`voxel::surface_ir::TemplateInstance`] 的 32B 薄包装（原类型未派生
+/// `#[repr(C)]`/Pod；本模块**不修改** voxel 侧类型）。字段级转换，位置
+/// 展开为三个标量，避免 `[u16; 3]` 的对齐/打包差异。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuTemplateInstance {
+    /// 模板 ID。
+    pub template_id: u32,
+    /// 形状编号（0..=25）。
+    pub shape: u32,
+    /// 可见面掩码。
+    pub visible_face_mask: u32,
+    /// 区域局部体素坐标 X。
+    pub position_x: u32,
+    /// 区域局部体素坐标 Y。
+    pub position_y: u32,
+    /// 区域局部体素坐标 Z。
+    pub position_z: u32,
+    /// 批内合并键 ID。
+    pub key: u32,
+    /// 模板标志位。
+    pub flags: u32,
+}
+
+impl From<voxel::surface_ir::TemplateInstance> for GpuTemplateInstance {
+    fn from(t: voxel::surface_ir::TemplateInstance) -> Self {
+        Self {
+            template_id: u32::from(t.template_id),
+            shape: u32::from(t.shape),
+            visible_face_mask: u32::from(t.visible_face_mask),
+            position_x: u32::from(t.position[0]),
+            position_y: u32::from(t.position[1]),
+            position_z: u32::from(t.position[2]),
+            key: u32::from(t.key.0),
+            flags: u32::from(t.flags),
+        }
+    }
+}
+
+/// GPU 平面任务计数（对齐 `stats/merge_count/merge_emit.wgsl` 的
+/// `TaskCount { value: u32 }` uniform；4B，天然 4 字节对齐）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuTaskCount {
+    /// 任务数。
+    pub value: u32,
+}
+
 // ---------------------------------------------------------------------------
 // 常量与枚举占位
 // ---------------------------------------------------------------------------
@@ -217,8 +357,21 @@ pub const MERGE_MODE_CANONICAL_GREEDY: u32 = 1;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voxel::surface_ir::codec::MergeKeyId;
-    use voxel::surface_ir::{SurfaceFamily, SurfaceRecord};
+    use voxel::surface_ir::codec::{MergeKey, MergeKeyId, RenderClass};
+    use voxel::surface_ir::{SurfaceFamily, SurfaceRecord, TemplateInstance};
+
+    /// 最小合法合并键（测试转换映射用）。
+    fn sample_key() -> MergeKey {
+        MergeKey {
+            material: 0,
+            render_class: RenderClass::Opaque,
+            family_variant: 0,
+            uv_mode: 0,
+            uv_flags: 0,
+            geometry_flags: 0,
+            sample_flags: 0,
+        }
+    }
 
     /// 从 64 位值取出（已含偏移的）掩码字段。
     fn field(bits: u64, mask: u64, shift: u32) -> u64 {
@@ -228,8 +381,14 @@ mod tests {
     #[test]
     fn bit_layout_total_width_is_64() {
         assert_eq!(
-            FAMILY_BITS + LAYER_CODE_BITS + ROW_BITS + START_BITS
-                + WIDTH_MINUS_ONE_BITS + HEIGHT_MINUS_ONE_BITS + KEY_ID_BITS + RESERVED_BITS,
+            FAMILY_BITS
+                + LAYER_CODE_BITS
+                + ROW_BITS
+                + START_BITS
+                + WIDTH_MINUS_ONE_BITS
+                + HEIGHT_MINUS_ONE_BITS
+                + KEY_ID_BITS
+                + RESERVED_BITS,
             64
         );
     }
@@ -256,7 +415,10 @@ mod tests {
         assert_eq!(field(bits, LAYER_CODE_MASK, LAYER_CODE_SHIFT), 128);
         assert_eq!(field(bits, ROW_MASK, ROW_SHIFT), 200);
         assert_eq!(field(bits, START_MASK, START_SHIFT), 100);
-        assert_eq!(field(bits, WIDTH_MINUS_ONE_MASK, WIDTH_MINUS_ONE_SHIFT) + 1, 50);
+        assert_eq!(
+            field(bits, WIDTH_MINUS_ONE_MASK, WIDTH_MINUS_ONE_SHIFT) + 1,
+            50
+        );
         assert_eq!(
             field(bits, HEIGHT_MINUS_ONE_MASK, HEIGHT_MINUS_ONE_SHIFT) + 1,
             1
@@ -297,7 +459,10 @@ mod tests {
     #[test]
     fn record_words_is_pod_and_castable() {
         let records = [
-            RecordWords { lo: 0x1122_3344, hi: 0x5566_7788 },
+            RecordWords {
+                lo: 0x1122_3344,
+                hi: 0x5566_7788,
+            },
             RecordWords::ZERO,
         ];
         // Pod 派生生效：可整块按字节切片上传。
@@ -318,5 +483,101 @@ mod tests {
         // mode 编码是 ABI（G1 写、G2-G4 读），冻结后不得漂移。
         assert_eq!(MERGE_MODE_RUN_MERGE, 0);
         assert_eq!(MERGE_MODE_CANONICAL_GREEDY, 1);
+    }
+
+    #[test]
+    fn gpu_merge_key_maps_fields_and_render_class() {
+        let key = MergeKey {
+            material: 7,
+            render_class: RenderClass::Masked,
+            family_variant: 3,
+            uv_mode: 2,
+            uv_flags: 0x1122,
+            geometry_flags: 0x3344,
+            sample_flags: 0x5566,
+        };
+        let gpu = GpuMergeKey::from(key);
+        assert_eq!(gpu.material, 7);
+        assert_eq!(gpu.render_class, 1);
+        assert_eq!(gpu.family_variant, 3);
+        assert_eq!(gpu.uv_mode, 2);
+        assert_eq!(gpu.uv_flags, 0x1122);
+        assert_eq!(gpu.geometry_flags, 0x3344);
+        assert_eq!(gpu.sample_flags, 0x5566);
+        assert_eq!(gpu.reserved, 0, "reserved 必须恒 0");
+        // 三种 RenderClass 显式映射（Opaque=0 / Masked=1 / Blend=2）。
+        let rc = |rc: RenderClass| {
+            GpuMergeKey::from(MergeKey {
+                render_class: rc,
+                ..sample_key()
+            })
+            .render_class
+        };
+        assert_eq!(rc(RenderClass::Opaque), 0);
+        assert_eq!(rc(RenderClass::Masked), 1);
+        assert_eq!(rc(RenderClass::Blend), 2);
+        assert_eq!(std::mem::size_of::<GpuMergeKey>(), 32);
+        assert_eq!(std::mem::align_of::<GpuMergeKey>(), 4);
+        // 8 字段全零的默认值也能当 key 表初始内容。
+        assert_eq!(GpuMergeKey::default().reserved, 0);
+    }
+
+    #[test]
+    fn gpu_template_instance_maps_fields() {
+        let t = TemplateInstance {
+            template_id: 9,
+            shape: 12,
+            visible_face_mask: 0b101010,
+            position: [1, 2, 300],
+            key: MergeKeyId(0xABCD),
+            flags: 7,
+        };
+        let gpu = GpuTemplateInstance::from(t);
+        assert_eq!(gpu.template_id, 9);
+        assert_eq!(gpu.shape, 12);
+        assert_eq!(gpu.visible_face_mask, 0b101010);
+        assert_eq!(
+            (gpu.position_x, gpu.position_y, gpu.position_z),
+            (1, 2, 300)
+        );
+        assert_eq!(gpu.key, 0xABCD);
+        assert_eq!(gpu.flags, 7);
+        assert_eq!(std::mem::size_of::<GpuTemplateInstance>(), 32);
+        assert_eq!(std::mem::align_of::<GpuTemplateInstance>(), 4);
+    }
+
+    #[test]
+    fn gpu_task_count_is_4_bytes() {
+        assert_eq!(std::mem::size_of::<GpuTaskCount>(), 4);
+        assert_eq!(std::mem::align_of::<GpuTaskCount>(), 4);
+        assert_eq!(GpuTaskCount { value: 42 }.value, 42);
+    }
+
+    #[test]
+    fn region_blocks_axis_constants_match_profile8() {
+        assert_eq!(REGION_BLOCKS_AXIS, 8);
+        assert_eq!(REGION_COLUMN_BLOCK_MASK, 0xFF);
+        assert_eq!(SOURCE_SEGMENT_FLAG_PACKED_PLANE, 1);
+        assert_eq!(SOURCE_SEGMENT_FLAG_COLUMN_MASK_VALID, 2);
+        // 全跨 = 低 8 位全置位。
+        assert_eq!((1u32 << REGION_BLOCKS_AXIS) - 1, REGION_COLUMN_BLOCK_MASK);
+        // 编译期断言保证轴长在 u32 掩码位宽内（const block 由编译器求值，
+        // 改动常量破坏该契约会在编译期失败而非运行时；clippy 接受此写法）。
+        const {
+            assert!(REGION_BLOCKS_AXIS > 0 && REGION_BLOCKS_AXIS <= 32);
+        }
+    }
+
+    #[test]
+    fn gpu_source_segment_field_is_column_block_mask() {
+        // 字段改名后尺寸/对齐 ABI 不变，且默认 flags=0。
+        let seg = GpuSourceSegment {
+            word_offset: 16,
+            word_count: 8,
+            column_block_mask: 0x70,
+            flags: SOURCE_SEGMENT_FLAG_PACKED_PLANE | SOURCE_SEGMENT_FLAG_COLUMN_MASK_VALID,
+        };
+        assert_eq!(std::mem::size_of::<GpuSourceSegment>(), 16);
+        assert_eq!(seg.column_block_mask, 0x70);
     }
 }

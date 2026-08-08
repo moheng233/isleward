@@ -5,14 +5,14 @@
 
 ## 当前阶段
 
-**Phase 4 进行中**（切片一：ABI 与 WGSL 接口框架冻结）——`gpu::abi` POD 与位段常量冻结、`RecordWords` 派生 `bytemuck::Pod`、5 个 G0-G6 计算 WGSL 接口骨架通过 naga 校验。剩余子切片（source_heap / workspace / mesher G0-G6 RunMerge / headless 读回 + CPU oracle 覆盖等价）已细分，见下文"Phase 4 剩余子切片"。
+**Phase 4 进行中**（切片一+二完成）——切片一冻结 `gpu::abi` POD 与位段常量、`RecordWords` 派生 `bytemuck::Pod`、5 个 G0-G6 WGSL 接口骨架通过 naga；切片二落地持久 `SourceHeap`、key/模板上传、稳定 `GpuPlaneTask` 构造、固定容量拒绝与延迟回收，并把用户提议的区块位掩码落在 `GpuSourceSegment.column_block_mask`。剩余切片（workspace+mesher G0-G6 RunMerge / headless 读回 + CPU oracle 覆盖等价）见下文"Phase 4 剩余子切片"。
 
 ```text
 Phase 0 基线与契约冻结 ......... ✅ 完成
 Phase 1 共享形状表面和 IR ....... ✅ 完成
 Phase 2 CPU 条带/模板池/脏日志 ... ✅ 完成
 Phase 3 CPU 区域展开和合并 oracle . ✅ 完成
-Phase 4 GPU ABI/源堆/G0-G6 ....... 🟡 进行中（切片一 ✅ ABI + WGSL 框架冻结）
+Phase 4 GPU ABI/源堆/G0-G6 ....... 🟡 进行中（切片一 ✅ / 切片二 ✅ / 切片三⬜ / 切片四⬜）
 Phase 5 CanonicalGreedy 对照 ..... ⬜ 未开始
 Phase 6 构建代/活跃代/提交组 ...... ⬜ 未开始
 Phase 7 Vertex Pulling/剔除/indirect ⬜ 未开始
@@ -160,17 +160,50 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 - `crates/voxel_render/src/shaders/compact.wgsl`（新增，G5+G6 双入口）：`@workgroup_size(1)` family 粒度，4 binding；两个入口 early return + TODO
 - `crates/voxel_render/src/lib.rs` `mod tests`：新增 `wgsl_compute_modules_validate` 测试，对 5 个新 WGSL 文件用 `include_str!` 嵌入后逐个 naga parse + validate（naga 30 前端不支持跨文件组合）；**保留旧 `wgsl_shaders_parse_and_validate` 不动**
 
+### Phase 4 切片二：持久 SourceHeap 与稳定 PlaneTask 构造 ✅
+
+**目标**：落地 `gpu/source_heap.rs`——持久条带/源段/模板/key 四缓冲、稳定 `GpuPlaneTask` 构造、固定容量拒绝、延迟回收，并把用户提议的"Profile8 用 u8 位掩码表示条带跨过的区块"落在 `GpuSourceSegment.column_block_mask`。不接入 mesher/workspace/headless 读回（切片三/四）。
+
+落点：
+
+- `crates/voxel_render/src/gpu/abi.rs`：
+  - `GpuSourceSegment` 第三字段 `owner_block_id: u32` → `column_block_mask: u32`（物理仍 u32；低 `REGION_BLOCKS_AXIS` 位有效）
+  - 新增 `REGION_BLOCKS_AXIS=8`、`REGION_COLUMN_BLOCK_MASK=0xFF`、`SOURCE_SEGMENT_FLAG_PACKED_PLANE=1`、`SOURCE_SEGMENT_FLAG_COLUMN_MASK_VALID=2`；编译期断言 `1<=REGION_BLOCKS_AXIS<=32`，文档明确"Profile16 需新 `SurfaceRecord` ABI（16×32=512 超 row/start 8 位与 `REGION_VOXELS<=256`），不能只换掩码类型就启用"
+  - 新增 `GpuMergeKey`(32B, Pod) + `From<MergeKey>`（`render_class` 显式 match，不 transmute；reserved 恒 0）
+  - 新增 `GpuTemplateInstance`(32B, Pod) + `From<TemplateInstance>`（position 展开为三标量；**不修改** voxel 侧 `TemplateInstance` 派生）
+  - 新增 `GpuTaskCount`(4B, Pod) 以对齐 `stats/merge_count/merge_emit.wgsl` 的 `TaskCount{value:u32}`
+- `crates/voxel_render/src/gpu/source_heap.rs`（新增，~2335 行）：`SourceHeap` + `SourceHeapState` + `RangeAllocator` + `PlannedUpload`
+  - 4 缓冲：`stripe_records`/`source_segments`/`templates`/`keys`，全部 `STORAGE | COPY_DST`（前两个 debug 可加 `COPY_SRC`）；`validate_config` 逐个检查零容量、`checked_mul` 字节、`max_storage_buffer_binding_size`、`max_buffer_size`
+  - 事务性：`plan_upload` 在可 Clone 的 `RangeAllocator` 副本上 dry-run，任一校验/分配失败返回 `SourceHeapError`，不修改 state、不产生 upload id、不调用 `queue.write_buffer`；只有 plan 全成功才 commit + 写入
+  - 稳定 `GpuPlaneTask`：按 `(family, layer)` 规范排序 source（不信任调用方顺序），`plane_order` 连续；`build_epoch` u64→u32 用 `try_into`（溢出显式拒绝）；`layer_code` 用 dummy `SurfaceRecord::encode` 提取位段（与 codec 一致，正族 `layer=32` 边界不做有符号 cast）
+  - 校验全路径：`TokenRevisionMismatch`/`PlaneRegionMismatch`/`PlaneRevisionMismatch`/`DuplicatePlane`/`BuildEpochOverflow`/`LayerOutOfRange`/`StripesMismatch`/`MissingSegment`/`TemplateSegmentsUnsupported`/`KeyTableMismatch`/`Capacity`/`ColumnBlockOutOfRange`/`ColumnBlockCoordinateOverflow`/`CountOverflow`
+  - 回收纪律：`SourceHeap` **不主动**调用 `arena.retire_after`（同 SegmentId 可能仍是当前 CPU source）；descriptor/template range 经 `retire_upload`+`collect_completed_uploads` 释放；条带物理 range 仅在 `arena.collect_retired` 返回该 ID 后才释放（`collect_retired_segments`）；`retire_upload` 单调（只能推迟，不能调早）
+  - key 表：首次上传后保留 CPU shadow，相同复用、不同返回 `KeyTableMismatch`（不静默覆盖在途 key buffer）；空 key 表不分配、不建 shadow（不锁死后续非空表）；key offset 恒 0 已文档化
+  - 边界加固：所有 `usize→u32` 经 `count_to_u32` checked；mask `world - origin` 用 `checked_sub`（i32 溢出返回结构化错误而非 UB/wrap）
+- `crates/voxel_render/src/gpu/mod.rs`：追加 `pub mod source_heap;` + 模块文档
+- `crates/voxel_render/src/shaders/expand.wgsl`：`SourceSegment` 字段名同步为 `column_block_mask`（仅字段名/注释，binding 与 struct 大小不变）
+
+**用户位掩码设计落地**（已写入仓库记忆 `voxel-render-phase4-slice2.md`）：
+
+- 一个固定 `family/layer` 的整面段最多含 $1×8×8=64$ 个 owner block（法向轴固定 1、row 轴 8、column 轴 8）；单 `u8` 不能表达整面全部 owner block，只能精确表达"沿 plane column/u 轴覆盖哪些区块"
+- `column_block_mask` 低 `REGION_BLOCKS_AXIS` 位有效：bit `b` 置位 = 该段沿 `family.mapping().u_axis` 覆盖区域第 `b` 个区块；全跨=`0xFF`、跨 block 4/5/6=`0x70`、负区域 `world -8..-1`→LSB 0..7
+- 物理字段仍 `u32`：WGSL storage ABI 不使用 u8/u16 标量（避免对齐/打包差异）；Profile16 的低 16 位可容纳 mask，但启用前必须先设计新 `SurfaceRecord` ABI
+- 精确 provenance 不丢：法向 block 由 `(family, layer)` 推导（正族先 `layer-1` 再除 32），row block 由 `row / 32` 推导，column block 由每条记录 `start / 32` 推导；mask 是快速摘要/诊断，**不替代** CPU `PlaneSource.stripe_line_sources` 侧车的逐行 provenance
+- `flags` 有 `PACKED_PLANE` 与 `COLUMN_MASK_VALID`；mask==0 不置 `COLUMN_MASK_VALID`
+
 ## 验证状态
 
 | 项 | 结果 |
 |---|---|
 | `cargo test -p voxel --lib` | 全绿（160） |
-| `cargo test -p voxel_render --lib` | 全绿（73，新增 abi 7 + wgsl_compute_modules_validate 1；原 65 无回归） |
-| `cargo test -p voxel_render --lib gpu::` | 7 passed（abi 位段/几何/POD/cast round-trip） |
+| `cargo test -p voxel_render --lib` | 全绿（112，含 abi 12 + source_heap 33；切片一 73 基线上 +39） |
+| `cargo test -p voxel_render --lib gpu::` | 46 passed（abi 12 + source_heap 33，新增 4 加固测试） |
 | `cargo test -p voxel_render --lib wgsl` | 2 passed（旧 voxel.wgsl + 新 5 模块） |
+| `cargo test -p voxel -p voxel_render --all-targets` | 全绿（voxel 160 / voxel_render 112 + perf_determinism 1） |
 | `cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` | 零告警 |
+| `rustfmt --check --edition 2024 gpu/source_heap.rs gpu/abi.rs` | 通过（全仓 `cargo fmt --check` 有 pre-existing 格式债，非本切片引入） |
 
-关键决策（写入仓库记忆 `voxel-render-phase4-slice1.md`）：
+切片一关键决策（写入仓库记忆 `voxel-render-phase4-slice1.md`）：
 
 - **`voxel` 侧加 bytemuck 依赖 + `RecordWords` 派生 Pod**：避免在 abi.rs 重复定义薄包装；`RecordWords` 已是 `#[repr(C)] { lo, hi }` 8B，派生 Pod 后 `bytemuck::cast_slice` 直接可用。bytemuck 是纯内存布局标记库，不违反 renderer-neutral 契约
 - **`gpu/abi` 是 CPU/WGSL POD 唯一权威**：位段常量组以 abi.rs 为单一来源，codec.rs 的 encode/decode 不变；WGSL 内硬编码数值 + `// 对应 gpu::abi::<NAME>` 注释对齐，漂移由 abi 测试 + 未来上传代码锁定
@@ -181,22 +214,7 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 
 ## Phase 4 剩余子切片
 
-切片一冻结了 ABI 与 WGSL 接口框架。剩余 Phase 4 工作按依赖顺序细分（每切片独立验收，依赖前一切片）：
-
-### 切片二：源堆与 key 表上传（`gpu/source_heap.rs`）
-
-**目标**：把脏源段上传到持久 source heap，plane task 引用完整当前段列表（PLAN §9.2 缓冲区清单前 3 行）。
-
-落点：`crates/voxel_render/src/gpu/source_heap.rs`（新增）、`gpu/mod.rs` 追加 `pub mod source_heap;`。
-
-工作：
-1. `SourceHeap`：条带源堆 + 模板源堆 + key 表三缓冲（`STORAGE + COPY_DST`，调试可加 `COPY_SRC`），持久不可变段存储
-2. `upload_segments`：批量 `queue.write_buffer` 上传 `RecordWords`/`TemplateInstance` 段；段边界对齐 8 字节
-3. `GpuPlaneTask` 构造：从 `CpuStripeCache::plane_surfaces` + `StripeSourceArena` 推导每 plane 的 `segment_begin/count/template_begin/count/family/layer_code/plane_order/build_epoch`
-4. `key 表上传`：`CpuStripeCache::key_table` 规范排序后按 `MergeKey` 字段编码上传（`MergeKey` 非 Pod，需在 abi 加 `GpuMergeKey` POD 薄包装，或在 source_heap 内做字段级拷贝）
-5. 段延迟回收：与 `StripeSourceArena::collect_retired` + `SubmissionId` 集成
-
-完成条件：上传后 `GpuPlaneTask` 列表与 CPU `PlaneSource` 一一对应；`GpuSourceSegment.owner_block_id` 正确；容量不足时不静默裁剪。**不接入 mesher、不做读回**（切片三接入）。
+切片一+二已完成（ABI/WGSL 框架 + SourceHeap）。剩余 Phase 4 工作按依赖顺序细分（每切片独立验收，依赖前一切片）：
 
 ### 切片三：workspace 与 G0-G6 RunMerge 编排（`gpu/workspace.rs` + `gpu/mesher.rs`）
 
@@ -232,7 +250,9 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 
 ## 下一步（Phase 4）
 
-按上方"Phase 4 剩余子切片"顺序推进：切片二（source_heap）→ 切片三（workspace + mesher G0-G6 RunMerge）→ 切片四（headless 读回 + CPU oracle 覆盖等价）。
+按上方"Phase 4 剩余子切片"顺序推进：切片三（workspace + mesher G0-G6 RunMerge）→ 切片四（headless 读回 + CPU oracle 覆盖等价）。
+
+切片二已就绪的契约供切片三消费：`SourceHeap` 的 4 个 buffer getter + `SourceUpload.plane_tasks`/`segment_begin/count` + `GpuTaskCount`/`GpuMergeKey`/`GpuTemplateInstance` POD + fixed 容量溢出语义。
 
 CPU oracle（`build_region_surface` + `merge_plane`）已就绪，作为 Phase 4 切片三/四 GPU 输出的覆盖等价与逐矩形对照基准。
 

@@ -21,6 +21,8 @@
 
 use std::sync::LazyLock;
 
+use glam::Vec3;
+
 use crate::consts::MAX_SHAPES;
 use super::{Shape, ShapeSpec, SPECS, SHAPE_COUNT};
 
@@ -28,32 +30,36 @@ use super::{Shape, ShapeSpec, SPECS, SHAPE_COUNT};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct TemplateTriangle {
     /// 顶点（格坐标，f32 精确值）。
-    pub vertices: [[f32; 3]; 3],
+    pub vertices: [Vec3; 3],
 }
 
 impl TemplateTriangle {
     /// 顶点顺序右手定则的法线（未归一化）。
     #[inline]
-    pub fn normal_unscaled(&self) -> [f32; 3] {
+    pub fn normal_unscaled(&self) -> Vec3 {
         let [a, b, c] = self.vertices;
-        cross3(sub3(b, a), sub3(c, a))
+        (b - a).cross(c - a)
     }
 
     /// 单位法线（零面积三角形返回零向量）。
-    pub fn normal(&self) -> [f32; 3] {
+    ///
+    /// ⚠️ 不能用 `Vec3::normalize_or_zero`：其零判定是 `length_squared <= f32::EPSILON`
+    /// （≈1.19e-7），与本实现 `len <= 1e-12`（`length_squared <= 1e-24`）相差 17 个
+    /// 数量级，会改变近零向量的行为，必须保留 1e-12 阈值。
+    pub fn normal(&self) -> Vec3 {
         let n = self.normal_unscaled();
-        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let len = n.length();
         if len <= 1e-12 {
-            return [0.0; 3];
+            return Vec3::ZERO;
         }
-        [n[0] / len, n[1] / len, n[2] / len]
+        n / len
     }
 
     /// 三角形质心。
     #[inline]
-    pub fn centroid(&self) -> [f32; 3] {
+    pub fn centroid(&self) -> Vec3 {
         let [a, b, c] = self.vertices;
-        [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0]
+        (a + b + c) / 3.0
     }
 }
 
@@ -77,21 +83,21 @@ impl ShapeTemplate {
     }
 
     /// 网格质心（体积加权四面体；闭朝外网格有效，空模板返回零向量）。
-    pub fn centroid(&self) -> [f32; 3] {
+    pub fn centroid(&self) -> Vec3 {
         let (mut vol_sum, mut cx, mut cy, mut cz) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         for t in &self.triangles {
             let [a, b, c] = t.vertices;
             let sv = signed_tetra_volume(t.vertices);
             vol_sum += sv;
             // 四面体 (原点, a, b, c) 质心 = (a+b+c)/4。
-            cx += sv * (a[0] + b[0] + c[0]) / 4.0;
-            cy += sv * (a[1] + b[1] + c[1]) / 4.0;
-            cz += sv * (a[2] + b[2] + c[2]) / 4.0;
+            cx += sv * (a.x + b.x + c.x) / 4.0;
+            cy += sv * (a.y + b.y + c.y) / 4.0;
+            cz += sv * (a.z + b.z + c.z) / 4.0;
         }
         if vol_sum.abs() <= 1e-12 {
-            return [0.0; 3];
+            return Vec3::ZERO;
         }
-        [cx / vol_sum, cy / vol_sum, cz / vol_sum]
+        Vec3::new(cx / vol_sum, cy / vol_sum, cz / vol_sum)
     }
 }
 
@@ -131,7 +137,7 @@ pub struct TemplateSurface {
     /// 面掩码位（`1 << id`，写入 [`crate::surface_ir::TemplateInstance::visible_face_mask`]）。
     pub mask_bit: u16,
     /// 代表法线（簇内三角形法线均值归一化）。
-    pub normal: [f32; 3],
+    pub normal: Vec3,
     /// 簇内三角形（顶点恒为格角精确值）。
     pub triangles: Vec<TemplateTriangle>,
 }
@@ -236,12 +242,12 @@ fn classify_faces(shape: Shape, tpl: &ShapeTemplate) -> ShapeFaces {
 ///
 /// 阈值取 0.9：45 度斜面法线主分量 = √2/2 ≈ 0.707，不得误判为轴面。
 #[inline]
-fn axis_face_index(n: [f32; 3]) -> Option<usize> {
-    let ax = if n[0].abs() > 0.9 {
+fn axis_face_index(n: Vec3) -> Option<usize> {
+    let ax = if n.x.abs() > 0.9 {
         0
-    } else if n[1].abs() > 0.9 {
+    } else if n.y.abs() > 0.9 {
         1
-    } else if n[2].abs() > 0.9 {
+    } else if n.z.abs() > 0.9 {
         2
     } else {
         return None;
@@ -261,23 +267,23 @@ fn axis_face_index(n: [f32; 3]) -> Option<usize> {
 /// `SlopeUpXPos, SlopeUpXNeg, SlopeUpYPos, SlopeUpYNeg,
 /// SlopeDownXPos, SlopeDownXNeg, SlopeDownYPos, SlopeDownYNeg` 序）。
 #[inline]
-fn slope_face_index(n: [f32; 3]) -> Option<usize> {
-    let up = n[2] > 0.0;
+fn slope_face_index(n: Vec3) -> Option<usize> {
+    let up = n.z > 0.0;
     let diagonal = core::f32::consts::FRAC_1_SQRT_2;
     // 斜面法线特征：X 类 (|nx|, |nz|) ≈ (√2/2, √2/2)；Y 类 (|ny|, |nz|) 同。
-    if (n[0].abs() - diagonal).abs() < 0.05 && (n[2].abs() - diagonal).abs() < 0.05 {
+    if (n.x.abs() - diagonal).abs() < 0.05 && (n.z.abs() - diagonal).abs() < 0.05 {
         return Some(if up {
-            if n[0] > 0.0 { 0 } else { 1 } // SlopeUpXPos / SlopeUpXNeg
-        } else if n[0] > 0.0 {
+            if n.x > 0.0 { 0 } else { 1 } // SlopeUpXPos / SlopeUpXNeg
+        } else if n.x > 0.0 {
             4
         } else {
             5
         });
     }
-    if (n[1].abs() - diagonal).abs() < 0.05 && (n[2].abs() - diagonal).abs() < 0.05 {
+    if (n.y.abs() - diagonal).abs() < 0.05 && (n.z.abs() - diagonal).abs() < 0.05 {
         return Some(if up {
-            if n[1] > 0.0 { 2 } else { 3 } // SlopeUpYPos / SlopeUpYNeg
-        } else if n[1] > 0.0 {
+            if n.y > 0.0 { 2 } else { 3 } // SlopeUpYPos / SlopeUpYNeg
+        } else if n.y > 0.0 {
             6
         } else {
             7
@@ -286,20 +292,17 @@ fn slope_face_index(n: [f32; 3]) -> Option<usize> {
     None
 }
 
-/// 簇内三角形法线均值（归一化）。
-fn mean_normal(tris: &[TemplateTriangle]) -> [f32; 3] {
-    let mut acc = [0.0f32; 3];
+/// 簇内三角形法线均值（归一化；1e-12 阈值见 [`TemplateTriangle::normal`]）。
+fn mean_normal(tris: &[TemplateTriangle]) -> Vec3 {
+    let mut acc = Vec3::ZERO;
     for t in tris {
-        let n = t.normal();
-        acc[0] += n[0];
-        acc[1] += n[1];
-        acc[2] += n[2];
+        acc += t.normal();
     }
-    let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
+    let len = acc.length();
     if len <= 1e-12 {
-        return [0.0; 3];
+        return Vec3::ZERO;
     }
-    [acc[0] / len, acc[1] / len, acc[2] / len]
+    acc / len
 }
 
 /// 三角形投影到其法线轴切向平面的 2D 面积（去掉 `abs 最大的分量`）。
@@ -309,19 +312,19 @@ fn mean_normal(tris: &[TemplateTriangle]) -> [f32; 3] {
 fn projected_area(tri: &TemplateTriangle) -> f32 {
     let [a, b, c] = tri.vertices;
     let n = tri.normal();
-    let drop = if n[0].abs() > 0.9 {
+    let drop = if n.x.abs() > 0.9 {
         0
-    } else if n[1].abs() > 0.9 {
+    } else if n.y.abs() > 0.9 {
         1
     } else {
         2
     };
-    let uv = |p: [f32; 3]| {
+    let uv = |p: Vec3| {
         let mut q = [0.0f32; 2];
         let mut k = 0;
-        for (i, component) in p.iter().enumerate() {
+        for (i, component) in [p.x, p.y, p.z].into_iter().enumerate() {
             if i != drop {
-                q[k] = *component;
+                q[k] = component;
                 k += 1;
             }
         }
@@ -361,9 +364,9 @@ impl AxisCoverage {
 fn build_boundary(spec: &ShapeSpec) -> Vec<TemplateTriangle> {
     let mut tris = Vec::new();
     // 底面：z = l(x,y)，外向法线 -z。
-    append_graph(spec, Graph::Lower, [0.0, 0.0, -1.0], &mut tris);
+    append_graph(spec, Graph::Lower, Vec3::NEG_Z, &mut tris);
     // 顶面：z = u(x,y)，外向法线 +z。
-    append_graph(spec, Graph::Upper, [0.0, 0.0, 1.0], &mut tris);
+    append_graph(spec, Graph::Upper, Vec3::Z, &mut tris);
     // 四条侧壁。
     append_wall(spec, Wall::X0, &mut tris);
     append_wall(spec, Wall::X1, &mut tris);
@@ -393,15 +396,15 @@ fn graph_value(spec: &ShapeSpec, g: Graph, x: f32, y: f32) -> f32 {
 /// 对角拆两个三角；否则图形沿一条对角线折叠——折痕由中点值唯一确定
 /// （`f(0.5,0.5)` 等于哪条对角的 3D 中点高度即取哪条）。`outward` 指定外向
 /// 法线，自然绕向不符时翻转。
-fn append_graph(spec: &ShapeSpec, g: Graph, outward: [f32; 3], tris: &mut Vec<TemplateTriangle>) {
+fn append_graph(spec: &ShapeSpec, g: Graph, outward: Vec3, tris: &mut Vec<TemplateTriangle>) {
     let z00 = graph_value(spec, g, 0.0, 0.0);
     let z10 = graph_value(spec, g, 1.0, 0.0);
     let z11 = graph_value(spec, g, 1.0, 1.0);
     let z01 = graph_value(spec, g, 0.0, 1.0);
-    let p00 = [0.0, 0.0, z00];
-    let p10 = [1.0, 0.0, z10];
-    let p11 = [1.0, 1.0, z11];
-    let p01 = [0.0, 1.0, z01];
+    let p00 = Vec3::new(0.0, 0.0, z00);
+    let p10 = Vec3::new(1.0, 0.0, z10);
+    let p11 = Vec3::new(1.0, 1.0, z11);
+    let p01 = Vec3::new(0.0, 1.0, z01);
     // 折痕判定：中点值匹配哪条对角（扁平四边形时二者相等，任取 p00-p11）。
     let z_mid = graph_value(spec, g, 0.5, 0.5);
     let crease_a = (z00 + z11) * 0.5;
@@ -430,32 +433,32 @@ fn append_wall(spec: &ShapeSpec, wall: Wall, tris: &mut Vec<TemplateTriangle>) {
     // 四边形顶点：A=(端点0, l)、B=(端点0, u)、C=(端点1, u)、D=(端点1, l)。
     let (a, b, c, d, outward) = match wall {
         Wall::X0 => (
-            [0.0, 0.0, spec.l(0.0, 0.0)],
-            [0.0, 0.0, spec.u(0.0, 0.0)],
-            [0.0, 1.0, spec.u(0.0, 1.0)],
-            [0.0, 1.0, spec.l(0.0, 1.0)],
-            [-1.0, 0.0, 0.0],
+            Vec3::new(0.0, 0.0, spec.l(0.0, 0.0)),
+            Vec3::new(0.0, 0.0, spec.u(0.0, 0.0)),
+            Vec3::new(0.0, 1.0, spec.u(0.0, 1.0)),
+            Vec3::new(0.0, 1.0, spec.l(0.0, 1.0)),
+            Vec3::NEG_X,
         ),
         Wall::X1 => (
-            [1.0, 0.0, spec.l(1.0, 0.0)],
-            [1.0, 0.0, spec.u(1.0, 0.0)],
-            [1.0, 1.0, spec.u(1.0, 1.0)],
-            [1.0, 1.0, spec.l(1.0, 1.0)],
-            [1.0, 0.0, 0.0],
+            Vec3::new(1.0, 0.0, spec.l(1.0, 0.0)),
+            Vec3::new(1.0, 0.0, spec.u(1.0, 0.0)),
+            Vec3::new(1.0, 1.0, spec.u(1.0, 1.0)),
+            Vec3::new(1.0, 1.0, spec.l(1.0, 1.0)),
+            Vec3::X,
         ),
         Wall::Y0 => (
-            [0.0, 0.0, spec.l(0.0, 0.0)],
-            [0.0, 0.0, spec.u(0.0, 0.0)],
-            [1.0, 0.0, spec.u(1.0, 0.0)],
-            [1.0, 0.0, spec.l(1.0, 0.0)],
-            [0.0, -1.0, 0.0],
+            Vec3::new(0.0, 0.0, spec.l(0.0, 0.0)),
+            Vec3::new(0.0, 0.0, spec.u(0.0, 0.0)),
+            Vec3::new(1.0, 0.0, spec.u(1.0, 0.0)),
+            Vec3::new(1.0, 0.0, spec.l(1.0, 0.0)),
+            Vec3::NEG_Y,
         ),
         Wall::Y1 => (
-            [0.0, 1.0, spec.l(0.0, 1.0)],
-            [0.0, 1.0, spec.u(0.0, 1.0)],
-            [1.0, 1.0, spec.u(1.0, 1.0)],
-            [1.0, 1.0, spec.l(1.0, 1.0)],
-            [0.0, 1.0, 0.0],
+            Vec3::new(0.0, 1.0, spec.l(0.0, 1.0)),
+            Vec3::new(0.0, 1.0, spec.u(0.0, 1.0)),
+            Vec3::new(1.0, 1.0, spec.u(1.0, 1.0)),
+            Vec3::new(1.0, 1.0, spec.l(1.0, 1.0)),
+            Vec3::Y,
         ),
     };
     push_tri_oriented(tris, a, b, c, outward);
@@ -465,16 +468,16 @@ fn append_wall(spec: &ShapeSpec, wall: Wall, tris: &mut Vec<TemplateTriangle>) {
 /// 追加三角形：零面积跳过；法线（右手定则）与 `outward` 反向时翻转绕向。
 fn push_tri_oriented(
     tris: &mut Vec<TemplateTriangle>,
-    a: [f32; 3],
-    b: [f32; 3],
-    c: [f32; 3],
-    outward: [f32; 3],
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    outward: Vec3,
 ) {
-    let n = cross3(sub3(b, a), sub3(c, a));
-    if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] <= 1e-12 {
+    let n = (b - a).cross(c - a);
+    if n.length_squared() <= 1e-12 {
         return;
     }
-    let dot = n[0] * outward[0] + n[1] * outward[1] + n[2] * outward[2];
+    let dot = n.dot(outward);
     if dot >= 0.0 {
         tris.push(TemplateTriangle { vertices: [a, b, c] });
     } else {
@@ -482,27 +485,10 @@ fn push_tri_oriented(
     }
 }
 
+/// 有符号四面体 (原点, a, b, c) 体积 = `a · (b × c) / 6`。
 #[inline]
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-/// 有符号四面体 (原点, a, b, c) 体积 = `(a × b)·c / 6`。
-#[inline]
-fn signed_tetra_volume([a, b, c]: [[f32; 3]; 3]) -> f32 {
-    (a[0] * (b[1] * c[2] - b[2] * c[1])
-        - a[1] * (b[0] * c[2] - b[2] * c[0])
-        + a[2] * (b[0] * c[1] - b[1] * c[0]))
-        / 6.0
+fn signed_tetra_volume([a, b, c]: [Vec3; 3]) -> f32 {
+    a.dot(b.cross(c)) / 6.0
 }
 
 #[cfg(test)]
@@ -514,11 +500,11 @@ mod tests {
     }
 
     /// 无向边键：顶点坐标放大到 4096 倍取整（模板坐标恒为格角精确值）。
-    fn edge_key(p: [f32; 3], q: [f32; 3]) -> (i32, i32, i32, i32, i32, i32) {
+    fn edge_key(p: Vec3, q: Vec3) -> (i32, i32, i32, i32, i32, i32) {
         let k = |v: f32| (v * 4096.0).round() as i32;
         let (a, b) = (
-            (k(p[0]), k(p[1]), k(p[2])),
-            (k(q[0]), k(q[1]), k(q[2])),
+            (k(p.x), k(p.y), k(p.z)),
+            (k(q.x), k(q.y), k(q.z)),
         );
         if a <= b {
             (a.0, a.1, a.2, b.0, b.1, b.2)
@@ -600,8 +586,8 @@ mod tests {
         assert_eq!(faces.non_axis.len(), 1, "RampUpXPos 应有 1 个斜面簇");
         // 斜面簇法线应为 SlopeUpXPos 方向：(1,0,1)/√2。
         let n = faces.non_axis[0].normal;
-        assert_close(n[0], core::f32::consts::FRAC_1_SQRT_2, 1e-2, "斜面法线 x 分量");
-        assert_close(n[2], core::f32::consts::FRAC_1_SQRT_2, 1e-2, "斜面法线 z 分量");
+        assert_close(n.x, core::f32::consts::FRAC_1_SQRT_2, 1e-2, "斜面法线 x 分量");
+        assert_close(n.z, core::f32::consts::FRAC_1_SQRT_2, 1e-2, "斜面法线 z 分量");
     }
 
     /// 模板面清单的位分配稳定：重复分类同一形状得到相同掩码。
@@ -646,11 +632,11 @@ mod tests {
         for s in Shape::solids() {
             let t = &SHAPE_TEMPLATES[s as usize];
             let c = t.centroid();
-            assert!(c != [0.0; 3], "{} 质心不应为零", s.name());
+            assert!(c != Vec3::ZERO, "{} 质心不应为零", s.name());
             for tri in &t.triangles {
                 let n = tri.normal();
                 let tc = tri.centroid();
-                let d = (tc[0] - c[0]) * n[0] + (tc[1] - c[1]) * n[1] + (tc[2] - c[2]) * n[2];
+                let d = (tc - c).dot(n);
                 assert!(d > 1e-5, "{} 三角形法线朝内（dot={d:.6}）", s.name());
             }
         }
@@ -662,7 +648,7 @@ mod tests {
             let t = &SHAPE_TEMPLATES[s as usize];
             for (i, tri) in t.triangles.iter().enumerate() {
                 let n = tri.normal_unscaled();
-                let area2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+                let area2 = n.length_squared();
                 assert!(area2 > 1e-12, "{} 三角形 {i} 退化（零面积）", s.name());
             }
         }
@@ -691,5 +677,163 @@ mod tests {
         for i in SHAPE_COUNT..MAX_SHAPES {
             assert!(SHAPE_TEMPLATES[i].triangles.is_empty(), "保留区 {i} 应为空模板");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 近零向量行为回归（glam::Vec3 迁移固化）
+    // -----------------------------------------------------------------------
+    //
+    // 背景：`TemplateTriangle::normal`、`ShapeTemplate::centroid`、`mean_normal`
+    // 三处显式保留 `<= 1e-12` 阈值（正常化前长度/体积判零）。**为什么不用
+    // `glam::Vec3::normalize_or_zero`**：其零判定是 `length_squared <= f32::EPSILON`
+    // （≈1.19e-7，即长度 ≤ ~3.45e-4 返回零），与本实现 `len <= 1e-12`
+    // （`length_squared <= 1e-24`）相差约 17 个数量级——长度/体积落在
+    // (1e-12, 3.45e-4) 的输入会从"归一化为单位向量"变成"返回零向量"。
+    // 下列测试在此区间构造输入，断言手写语义；若未来误用 `normalize_or_zero`
+    // 或把阈值改成 `f32::EPSILON` 量级，这些断言**必然失败**。
+
+    /// `TemplateTriangle::normal` 的近零区间行为（主陷阱点）：法线长度
+    /// `1e-8 ∈ (1e-12, 3.45e-4)`，手写语义应归一化为单位向量 (0,0,1)。
+    /// `normalize_or_zero` 会因 `length_squared = 1e-16 <= f32::EPSILON` 返回
+    /// `Vec3::ZERO`，此断言必失败。构造余量：1e-8 距 1e-12 有 1e4 倍、距
+    /// 3.45e-4 有 3.5e4 倍余量。
+    #[test]
+    fn template_triangle_normal_distinguishes_1e12_from_epsilon() {
+        // (b-a)×(c-a) = (1e-4,0,0)×(0,1e-4,0) = (0,0,1e-8)，len = 1e-8。
+        let tri = TemplateTriangle {
+            vertices: [Vec3::ZERO, Vec3::new(1e-4, 0.0, 0.0), Vec3::new(0.0, 1e-4, 0.0)],
+        };
+        let n = tri.normal();
+        assert!(n != Vec3::ZERO, "近零法线不应被当成零向量（1e-12 阈值）");
+        assert_close(n.x, 0.0, 1e-6, "法线 x");
+        assert_close(n.y, 0.0, 1e-6, "法线 y");
+        assert_close(n.z, 1.0, 1e-6, "法线 z");
+        assert_close(n.length(), 1.0, 1e-6, "法线长度");
+    }
+
+    /// 边界分支：零面积三角形（共线 / 顶点重合）返回 `Vec3::ZERO`
+    /// （`len = 0 <= 1e-12` 分支）。
+    #[test]
+    fn template_triangle_normal_zero_for_degenerate() {
+        // 共线三点（零面积）。
+        let collinear = TemplateTriangle {
+            vertices: [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)],
+        };
+        assert_eq!(collinear.normal(), Vec3::ZERO, "共线三角形法线应为零");
+        // 顶点重合（b == a）。
+        let repeated = TemplateTriangle {
+            vertices: [Vec3::ZERO, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)],
+        };
+        assert_eq!(repeated.normal(), Vec3::ZERO, "顶点重合三角形法线应为零");
+    }
+
+    /// `ShapeTemplate::centroid` 的近零区间行为（主陷阱点 2）：单个三角形模板，
+    /// 有符号四面体体积 ≈ 1.67e-7 ∈ (1e-12, 3.45e-4)。手写 `vol_sum.abs() <= 1e-12`
+    /// 语义：非零体积 → 返回加权质心 (2.5e-4, 2.5e-4, 0.75)；若阈值被误改成
+    /// `f32::EPSILON` 量级（长度语义 ~3.45e-4），该体积被误判为零 → 返回
+    /// `Vec3::ZERO`，此断言必失败。构造余量：1.67e-7 距 1e-12 有 1.7e5 倍、
+    /// 距 3.45e-4 有 ~2e3 倍余量。
+    ///
+    /// 注意：三角形必须放在 z=1 平面（四面体含原点）；若 `a` 为原点，
+    /// `signed_tetra_volume = a·(b×c)/6` 恒为 0，无法构造出目标体积。
+    #[test]
+    fn shape_template_centroid_distinguishes_1e12_from_epsilon() {
+        // a=(0,0,1), b=(1e-3,0,1), c=(0,1e-3,1)：b×c = (-1e-3,-1e-3,1e-6)，
+        // a·(b×c) = 1e-6 ⇒ vol = 1e-6/6 ≈ 1.67e-7。
+        let tpl = ShapeTemplate {
+            shape: Shape::Full,
+            triangles: vec![TemplateTriangle {
+                vertices: [
+                    Vec3::new(0.0, 0.0, 1.0),
+                    Vec3::new(1e-3, 0.0, 1.0),
+                    Vec3::new(0.0, 1e-3, 1.0),
+                ],
+            }],
+        };
+        let c = tpl.centroid();
+        // 四面体 (原点,a,b,c) 质心 = (a+b+c)/4 = (2.5e-4, 2.5e-4, 0.75)。
+        assert!(c != Vec3::ZERO, "非零体积模板质心不应为零（1e-12 阈值）");
+        assert_close(c.x, 2.5e-4, 1e-5, "质心 x");
+        assert_close(c.y, 2.5e-4, 1e-5, "质心 y");
+        assert_close(c.z, 0.75, 1e-5, "质心 z");
+    }
+
+    /// `ShapeTemplate::centroid` 阈值区分强化：体积 ≈ 1.67e-9，同时落在
+    /// (1e-12, 1.19e-7) 内——即使未来把阈值误改成**字面** `f32::EPSILON`
+    /// （1.19e-7，非其平方根 3.45e-4），也会被误判为零。上例 1.67e-7
+    /// 无法捕获这种改写（1.67e-7 > 1.19e-7），故此例补上。构造余量：
+    /// 1.67e-9 距 1e-12 有 1.7e3 倍、距 1.19e-7 有 71 倍余量。
+    #[test]
+    fn shape_template_centroid_below_epsilon_still_nonzero() {
+        // a=(0,0,1), b=(1e-4,0,1), c=(0,1e-4,1)：vol = 1e-8/6 ≈ 1.67e-9。
+        let tpl = ShapeTemplate {
+            shape: Shape::Full,
+            triangles: vec![TemplateTriangle {
+                vertices: [
+                    Vec3::new(0.0, 0.0, 1.0),
+                    Vec3::new(1e-4, 0.0, 1.0),
+                    Vec3::new(0.0, 1e-4, 1.0),
+                ],
+            }],
+        };
+        let c = tpl.centroid();
+        // (a+b+c)/4 = (2.5e-5, 2.5e-5, 0.75)。
+        assert!(c != Vec3::ZERO, "亚 EPSILON 体积模板质心不应为零（1e-12 阈值）");
+        assert_close(c.x, 2.5e-5, 1e-6, "质心 x");
+        assert_close(c.y, 2.5e-5, 1e-6, "质心 y");
+        assert_close(c.z, 0.75, 1e-5, "质心 z");
+    }
+
+    /// 边界分支：空三角形列表 → `vol_sum = 0 <= 1e-12` → `Vec3::ZERO`。
+    #[test]
+    fn shape_template_centroid_zero_for_empty() {
+        let tpl = ShapeTemplate { shape: Shape::Full, triangles: vec![] };
+        assert_eq!(tpl.centroid(), Vec3::ZERO, "空模板质心应为零");
+    }
+
+    /// `mean_normal` 完全抵消分支：两个相反单位法线（反向绕向），acc 累加
+    /// `(0,0,1)+(0,0,-1) = (0,0,0)` 精确为 0 → 返回 `Vec3::ZERO`。
+    #[test]
+    fn mean_normal_exact_cancellation_returns_zero() {
+        // t1 法线 (0,0,1)；t2 反向绕向法线 (0,0,-1)。
+        let t1 = TemplateTriangle { vertices: [Vec3::ZERO, Vec3::X, Vec3::Y] };
+        let t2 = TemplateTriangle { vertices: [Vec3::ZERO, Vec3::Y, Vec3::X] };
+        assert_eq!(mean_normal(&[t1, t2]), Vec3::ZERO, "完全抵消的均值法线应为零");
+    }
+
+    /// `mean_normal` 同向分支：两个同向单位法线，acc = (0,0,2) 归一化为 (0,0,1)
+    /// （覆盖非零路径，锁定"归一化"而非"返回零"语义）。
+    #[test]
+    fn mean_normal_same_direction_normalizes() {
+        let t1 = TemplateTriangle { vertices: [Vec3::ZERO, Vec3::X, Vec3::Y] };
+        let t2 = TemplateTriangle {
+            vertices: [Vec3::X, Vec3::new(2.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)],
+        };
+        let n = mean_normal(&[t1, t2]);
+        assert!(n != Vec3::ZERO, "同向均值法线不应为零");
+        assert_close(n.x, 0.0, 1e-6, "均值法线 x");
+        assert_close(n.y, 0.0, 1e-6, "均值法线 y");
+        assert_close(n.z, 1.0, 1e-6, "均值法线 z");
+    }
+
+    /// `mean_normal` 阈值区分：近抵消构造使 acc 长度 = 1e-6 ∈ (1e-12, 3.45e-4)。
+    /// 手写语义归一化为 (1,0,0)；若误用 `normalize_or_zero`，
+    /// `length_squared = 1e-12 <= f32::EPSILON` → 返回 `Vec3::ZERO`，此断言必失败。
+    /// 构造余量：1e-6 距 1e-12 有 1e6 倍、距 3.45e-4 有 ~3.5e2 倍余量。
+    #[test]
+    fn mean_normal_near_cancellation_keeps_unit_direction() {
+        // n1 = (0,0,1)（t1）。t2 = (0,1,0)×(1,0,1e-6) = (1e-6,0,-1)，
+        // 其 length_squared = 1+1e-12，f32 中 1+1e-12 舍入回 1.0（1e-12 低于
+        // f32::EPSILON 的一半），故 n2 = (1e-6,0,-1) 精确为单位向量。
+        // acc = (0,0,1)+(1e-6,0,-1) = (1e-6,0,0)（1.0 与 -1.0 精确抵消）。
+        let t1 = TemplateTriangle { vertices: [Vec3::ZERO, Vec3::X, Vec3::Y] };
+        let t2 = TemplateTriangle {
+            vertices: [Vec3::ZERO, Vec3::Y, Vec3::new(1.0, 0.0, 1e-6)],
+        };
+        let n = mean_normal(&[t1, t2]);
+        assert!(n != Vec3::ZERO, "近抵消均值法线不应被当成零向量（1e-12 阈值）");
+        assert_close(n.x, 1.0, 1e-6, "均值法线 x");
+        assert_close(n.y, 0.0, 1e-6, "均值法线 y");
+        assert_close(n.z, 0.0, 1e-6, "均值法线 z");
     }
 }

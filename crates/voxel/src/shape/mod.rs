@@ -43,6 +43,7 @@
 
 use std::sync::LazyLock;
 
+use glam::Vec3;
 use simba::simd::{f32x8, SimdBool, SimdComplexField, SimdPartialOrd, SimdRealField, SimdValue};
 
 use crate::consts::*;
@@ -277,7 +278,7 @@ pub struct ShapeInfo {
     /// 体积分数（0..=1）：体素单元内被该形状占据的体积比例。
     pub volume: f32,
     /// 固有质心偏移（格单位，格心为原点；数值积分生成，精度 ~1%）。
-    pub centroid: [f32; 3],
+    pub centroid: Vec3,
 }
 
 // ---------------------------------------------------------------------------
@@ -453,7 +454,7 @@ fn build_shapes() -> [ShapeInfo; MAX_SHAPES] {
     let mut t = [ShapeInfo {
         faces: 0,
         volume: 0.0,
-        centroid: [0.0; 3],
+        centroid: Vec3::ZERO,
     }; MAX_SHAPES];
     for (i, spec) in SPECS.iter().enumerate() {
         let mut faces = 0u8;
@@ -478,7 +479,7 @@ fn build_shapes() -> [ShapeInfo; MAX_SHAPES] {
 /// 8 车道向量一次比较 8 个连续采样点：计数走 `bitmask + popcnt`，质心走
 /// `select + 水平求和`。采样网格与标量参考完全一致 ⇒ 体积计数精确相等
 /// （一致性测试锁定）。
-fn integrate(spec: &ShapeSpec) -> (f32, [f32; 3]) {
+fn integrate(spec: &ShapeSpec) -> (f32, Vec3) {
     let lanes = f32x8::LANES;
     let n = INTEGRATE_N;
     let step = 1.0 / n as f32;
@@ -508,13 +509,13 @@ fn integrate(spec: &ShapeSpec) -> (f32, [f32; 3]) {
     let count = (n * n * n) as f64;
     let volume = (vol as f64 / count) as f32;
     let centroid = if vol > 0 {
-        [
+        Vec3::new(
             (sx / vol as f64 - 0.5) as f32,
             (sy / vol as f64 - 0.5) as f32,
             (sz / vol as f64 - 0.5) as f32,
-        ]
+        )
     } else {
-        [0.0; 3]
+        Vec3::ZERO
     };
     (volume, centroid)
 }
@@ -564,7 +565,7 @@ mod tests {
     }
 
     /// 标量参考实现（神谕）：逐体素扫描积分，用于 SIMD 版逐位一致性对照。
-    fn integrate_scalar(spec: &ShapeSpec) -> (f32, [f32; 3]) {
+    fn integrate_scalar(spec: &ShapeSpec) -> (f32, Vec3) {
         let n = INTEGRATE_N;
         let step = 1.0 / n as f32;
         let mut vol = 0u64;
@@ -587,13 +588,13 @@ mod tests {
         let count = (n * n * n) as f64;
         let volume = (vol as f64 / count) as f32;
         let centroid = if vol > 0 {
-            [
+            Vec3::new(
                 (sx / vol as f64 - 0.5) as f32,
                 (sy / vol as f64 - 0.5) as f32,
                 (sz / vol as f64 - 0.5) as f32,
-            ]
+            )
         } else {
-            [0.0; 3]
+            Vec3::ZERO
         };
         (volume, centroid)
     }

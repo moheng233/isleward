@@ -121,6 +121,24 @@ impl PlaneGrid {
         if key == MergeKeyId::EMPTY {
             return Err(PlaneCellError::EmptyKey);
         }
+        self.set_cell_unchecked(row, column, key)
+    }
+
+    /// 写入一个非空面键（热路径版本：跳过越界与 [`MergeKeyId::EMPTY`]
+    /// 前置检查，保留已占用检查与冲突记录）。
+    ///
+    /// **调用方责任**：行/列必须落在 `[0, AXIS_LEN)` 内且 `key` 非空；
+    /// 违反前置条件会导致越界 panic 或破坏 `keys != EMPTY` 占用不变量，
+    /// 本方法不校验。目标已占用返回 [`PlaneCellError::AlreadyOccupied`]，
+    /// 保留首写并记录冲突——与 [`PlaneGrid::set_cell`] 完全一致。纯安全
+    /// Rust，不使用 unsafe。
+    #[inline]
+    pub fn set_cell_unchecked(
+        &mut self,
+        row: u16,
+        column: u16,
+        key: MergeKeyId,
+    ) -> Result<(), PlaneCellError> {
         let index = Self::index(row, column);
         let previous = self.keys[index];
         if previous != MergeKeyId::EMPTY {
@@ -599,6 +617,52 @@ mod tests {
         assert!(!grid.is_occupied(AXIS as u16, 0));
         assert_eq!(grid.conflict_count, 0);
         assert!(grid.conflicts().is_empty());
+    }
+
+    /// `set_cell_unchecked` 与 `set_cell` 在合法输入上行为一致：满平面首写
+    /// 成功、重复写入保留首写并记录相同冲突。
+    #[test]
+    fn set_cell_unchecked_agrees_with_set_cell_on_valid_input() {
+        let mut via_checked = PlaneGrid::new(SurfaceFamily::PosY, 1);
+        let mut via_unchecked = PlaneGrid::new(SurfaceFamily::PosY, 1);
+        let k = key(9);
+        for row in 0..AXIS as u16 {
+            for column in 0..AXIS as u16 {
+                via_checked.set_cell(row, column, k).expect("单元应可写入");
+                via_unchecked
+                    .set_cell_unchecked(row, column, k)
+                    .expect("单元应可写入");
+            }
+        }
+        assert_eq!(via_checked.keys, via_unchecked.keys);
+        assert_eq!(
+            via_checked.occupied.as_raw_slice(),
+            via_unchecked.occupied.as_raw_slice()
+        );
+        assert_eq!(via_checked.conflict_count, via_unchecked.conflict_count);
+
+        // 重复写入：两条路径都返回 AlreadyOccupied、保留首写、冲突详情一致。
+        let first = key(10);
+        let second = key(11);
+        let mut g_checked = PlaneGrid::new(SurfaceFamily::PosY, 1);
+        let mut g_unchecked = PlaneGrid::new(SurfaceFamily::PosY, 1);
+        g_checked.set_cell(2, 3, first).expect("首写应成功");
+        g_unchecked
+            .set_cell_unchecked(2, 3, first)
+            .expect("首写应成功");
+        assert_eq!(
+            g_checked.set_cell(2, 3, second).unwrap_err(),
+            PlaneCellError::AlreadyOccupied
+        );
+        assert_eq!(
+            g_unchecked
+                .set_cell_unchecked(2, 3, second)
+                .unwrap_err(),
+            PlaneCellError::AlreadyOccupied
+        );
+        assert_eq!(g_checked.cell(2, 3), Some(first));
+        assert_eq!(g_unchecked.cell(2, 3), Some(first));
+        assert_eq!(g_checked.conflicts(), g_unchecked.conflicts());
     }
 
     #[test]

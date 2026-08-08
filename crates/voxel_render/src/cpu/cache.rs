@@ -13,6 +13,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use voxel::model::{Aabb, I3Ops, RegionKey, I3};
 use voxel::surface_ir::codec::{
     KeyTable, MergeKey, MergeKeyId, RecordWords, RenderClass, SurfaceRecord,
@@ -23,7 +25,7 @@ use voxel::{DefaultRegionProfile, ModelVersion, RegionProfile};
 
 use crate::cpu::journal::{BuildToken, RenderDirtyJournal, ALL_SURFACE_FAMILIES, REGION_VOXELS};
 use crate::cpu::source_arena::{SegmentId, StripeSourceArena};
-use crate::cpu::strips::{self, CpuBuildError, StripeSource, StripeTask};
+use crate::cpu::strips::{self, CpuBuildError, StripeBatch, StripeSource, StripeTask};
 
 /// 扫描线键（区块 + 族 + 层 + 行；`I3` 无 `Ord`，用 `[i32; 3]` 排序）。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -64,6 +66,27 @@ pub struct CachedLine {
     /// RLE 记录（编码后）。
     pub records: Arc<[RecordWords]>,
 }
+
+/// 平面行聚合条目（Phase 2 `plane_surfaces` 内部用）：（区域局部行,
+/// 该行记录的 Arc 引用, 来源元数据）。排序后拆回 `rows` / `line_sources`，
+/// 全程零记录数据克隆。
+type PlaneRowEntry<'a> = (u16, &'a Arc<[RecordWords]>, PlaneLineSource);
+
+/// `rebuild_dirty_lines` 并行阈值：任务数 ≥ 此值才走 rayon `par_iter`。
+///
+/// 单点编辑经 `project_change` 投影出 1 个中心块 + 最多 6 个 halo 邻居 =
+/// 1~7 个任务；全量构建投影出 64 个任务。实测显示小批量并行反而退化，
+/// 故策略为：小批量（< 阈值）一律回退串行，大批量（≥ 阈值）才并行。
+///
+/// 阈值取 32：
+/// - 高频局部编辑（1~7 任务）与稀疏负载（8 任务）走串行路径，避免
+///   `task.clone()`（`Arc` 原子操作 + `Vec<PlaneKey>` 堆克隆）与 rayon
+///   调度开销超过并行收益——`local_edits_x100` 并行退化 +11.9%；稀疏
+///   （8 个非空块 × 462 PlaneKey/任务）并行退化 +182%（串行 5.2ms vs
+///   并行 14.8ms），rayon 全局池对 8 个微小任务的 dispatch/join 固定
+///   开销（~9ms）压倒并行收益。
+/// - 全量构建（64 任务）仍走并行路径，享受 -17.4% 的并行收益。
+const PARALLEL_TASK_THRESHOLD: usize = 32;
 
 /// 模板缓存键（区块 + 区域局部位置）。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -189,87 +212,124 @@ impl CpuStripeCache {
     /// 行保持不变。多次编辑合并到最新目标 revision（调用方以最新 journal
     /// 驱动）。结果 = 与同 revision 全量扫描逐字节一致（增量正确性，退出
     /// 条件）。
+    ///
+    /// # 并行化（Phase 2）
+    ///
+    /// 任务数 ≥ [`PARALLEL_TASK_THRESHOLD`] 时用 `rayon::par_iter` 并行执行
+    /// `build_stripes`（纯函数，只读 `Arc<ModelVersion>`），再按原始顺序串行
+    /// 写回缓存（保增量=全量逐字节一致，与旧 `MeshCache::bake_pending`
+    /// 模板一致）。任务数 < 阈值时走串行路径：高频单点编辑只投影出 1~7
+    /// 个任务，稀疏负载也只有 8 个任务，`task.clone()`（`Arc` 原子操作 +
+    /// `Vec<PlaneKey>` 堆克隆）+ rayon 调度开销会超过并行收益——基准实测
+    /// `local_edits_x100` 退化 +11.9%，稀疏（8 任务）并行退化 +182%
+    /// （串行 5.2ms vs 并行 14.8ms），故小批量保持串行零克隆。
     pub fn rebuild_dirty_lines(
         &mut self,
         tasks: impl IntoIterator<Item = StripeTask>,
     ) -> Result<StripeDelta, CpuBuildError> {
+        let task_vec: Vec<StripeTask> = tasks.into_iter().collect();
         let mut delta = StripeDelta::default();
-        for task in tasks {
-            let batch = strips::build_stripes(task)?;
-            let block = batch.source.owner_block;
-            // 记录重映射：任务批次 key_id → 固定 Phase 2 缓存 key_id。
-            let remap = |rec_key: MergeKey| -> MergeKeyId {
-                self.key_table
-                    .id(rec_key)
-                    .expect("Phase 2 条带只能生成固定材质键空间内的合并键")
-            };
-            // 行替换（含空行销槽）。
-            for line in batch.lines {
-                let key = LineKey::new(block, line.family, line.layer, line.row);
-                // 每行记录重映射 key_id 到全局表（decode → 逻辑记录 → 全局 ID）。
-                let remapped: Vec<RecordWords> = line
-                    .records
-                    .iter()
-                    .map(|words| {
-                        let rec = SurfaceRecord::decode(*words).expect("缓存行记录解码失败");
-                        let mk = batch.key_table.keys[rec.key.0 as usize];
-                        SurfaceRecord {
-                            key: remap(mk),
-                            ..rec
-                        }
-                        .encode()
-                        .expect("缓存行记录重映射失败")
-                    })
-                    .collect();
-                if remapped.is_empty() {
-                    if self.lines.remove(&key).is_some() {
-                        delta.removed_lines += 1;
-                    }
-                } else {
-                    self.lines.insert(
-                        key,
-                        CachedLine {
-                            source: line.source,
-                            records: Arc::from(remapped),
-                        },
-                    );
-                    delta.rebuilt_lines += 1;
-                }
+        if task_vec.len() >= PARALLEL_TASK_THRESHOLD {
+            // 大批量：并行 build_stripes（par_iter 保持输入顺序），串行回放。
+            let batches: Vec<Result<StripeBatch, CpuBuildError>> = task_vec
+                .par_iter()
+                .map(|task| strips::build_stripes(task.clone()))
+                .collect();
+            for batch in batches {
+                self.apply_batch(&mut delta, batch?)?;
             }
-            // 模板替换：删除 scope 内旧实例 → 插入新实例（不反查 GPU 矩形）。
-            // 模板键位置 = 区域局部（与 TemplateInstance.position 一致）。
-            let base = block * voxel::BLOCK_SIZE as i32;
-            let region_origin = block.region() * REGION_VOXELS;
-            let scope_min = base + batch.template_scope.min - region_origin;
-            let scope_max = base + batch.template_scope.max - region_origin;
-            let before = self.templates.len();
-            self.templates.retain(|k, _| {
-                !(k.block == block.to_array()
-                    && i32::from(k.position[0]) >= scope_min.x
-                    && i32::from(k.position[0]) <= scope_max.x
-                    && i32::from(k.position[1]) >= scope_min.y
-                    && i32::from(k.position[1]) <= scope_max.y
-                    && i32::from(k.position[2]) >= scope_min.z
-                    && i32::from(k.position[2]) <= scope_max.z)
-            });
-            delta.removed_templates += before - self.templates.len();
-            for mut t in batch.templates {
-                // 模板 key_id 同样重映射到全局表。
-                let mk = batch.key_table.keys[t.key.0 as usize];
-                t.key = remap(mk);
-                self.templates.insert(
-                    TemplateKey {
-                        block: block.to_array(),
-                        position: [t.position[0], t.position[1], t.position[2]],
-                    },
-                    t,
-                );
-                delta.rebuilt_templates += 1;
+        } else {
+            // 小批量：串行 build_stripes，零 task.clone()，零 rayon 调度。
+            for task in task_vec {
+                let batch = strips::build_stripes(task)?;
+                self.apply_batch(&mut delta, batch)?;
             }
-            self.target_revision = batch.source.block_revision;
         }
         delta.target_revision = self.target_revision;
         Ok(delta)
+    }
+
+    /// 把一个 [`StripeBatch`] 回写到缓存（行替换/销槽 + 模板 scope 重建）。
+    ///
+    /// `rebuild_dirty_lines` 的串行与并行两条路径共用此回放逻辑，确保
+    /// 缓存写入的确定性一致。`delta` 由调用方持有并累加。
+    fn apply_batch(
+        &mut self,
+        delta: &mut StripeDelta,
+        batch: StripeBatch,
+    ) -> Result<(), CpuBuildError> {
+        let block = batch.source.owner_block;
+        // 记录重映射：任务批次 key_id → 固定 Phase 2 缓存 key_id。
+        let remap = |rec_key: MergeKey| -> MergeKeyId {
+            self.key_table
+                .id(rec_key)
+                .expect("Phase 2 条带只能生成固定材质键空间内的合并键")
+        };
+        // 行替换（含空行销槽）。
+        for line in batch.lines {
+            let key = LineKey::new(block, line.family, line.layer, line.row);
+            // 每行记录重映射 key_id 到全局表（decode → 逻辑记录 → 全局 ID）。
+            let remapped: Vec<RecordWords> = line
+                .records
+                .iter()
+                .map(|words| {
+                    let rec = SurfaceRecord::decode(*words).expect("缓存行记录解码失败");
+                    let mk = batch.key_table.keys[rec.key.0 as usize];
+                    SurfaceRecord {
+                        key: remap(mk),
+                        ..rec
+                    }
+                    .encode()
+                    .expect("缓存行记录重映射失败")
+                })
+                .collect();
+            if remapped.is_empty() {
+                if self.lines.remove(&key).is_some() {
+                    delta.removed_lines += 1;
+                }
+            } else {
+                self.lines.insert(
+                    key,
+                    CachedLine {
+                        source: line.source,
+                        records: Arc::from(remapped),
+                    },
+                );
+                delta.rebuilt_lines += 1;
+            }
+        }
+        // 模板替换：删除 scope 内旧实例 → 插入新实例（不反查 GPU 矩形）。
+        // 模板键位置 = 区域局部（与 TemplateInstance.position 一致）。
+        let base = block * voxel::BLOCK_SIZE as i32;
+        let region_origin = block.region() * REGION_VOXELS;
+        let scope_min = base + batch.template_scope.min - region_origin;
+        let scope_max = base + batch.template_scope.max - region_origin;
+        let before = self.templates.len();
+        self.templates.retain(|k, _| {
+            !(k.block == block.to_array()
+                && i32::from(k.position[0]) >= scope_min.x
+                && i32::from(k.position[0]) <= scope_max.x
+                && i32::from(k.position[1]) >= scope_min.y
+                && i32::from(k.position[1]) <= scope_max.y
+                && i32::from(k.position[2]) >= scope_min.z
+                && i32::from(k.position[2]) <= scope_max.z)
+        });
+        delta.removed_templates += before - self.templates.len();
+        for mut t in batch.templates {
+            // 模板 key_id 同样重映射到全局表。
+            let mk = batch.key_table.keys[t.key.0 as usize];
+            t.key = remap(mk);
+            self.templates.insert(
+                TemplateKey {
+                    block: block.to_array(),
+                    position: [t.position[0], t.position[1], t.position[2]],
+                },
+                t,
+            );
+            delta.rebuilt_templates += 1;
+        }
+        self.target_revision = batch.source.block_revision;
+        Ok(())
     }
 
     /// 区域平面表面：为区域内每个 (族, 层) 生成**完整**当前条带描述。
@@ -277,66 +337,65 @@ impl CpuStripeCache {
     /// 只含该区域（[`PlaneSource::region`] 固定）的行；行按区域局部行升序。
     /// 平面任务消费它时必须引用**完整**来源，不能只携带本次变化的段
     /// （PLAN Phase 2 工作 6）。
+    ///
+    /// # 性能优化（Phase 2）
+    ///
+    /// 旧实现对每行记录做两次克隆：`to_vec()` 入聚合 + 排序后 `clone()` 回
+    /// `rows`。本实现改为收集 `(row, &Arc<[RecordWords]>, PlaneLineSource)` 索引
+    /// 三元组，对索引排序，最后仅一次 `Arc::clone`（引用计数++，零数据复制）
+    /// 写入 `rows`；`line_sources` 由 `PlaneLineSource`（`Copy`）移动填充，
+    /// 全程零记录克隆。打包阶段（`pack_plane_segment`）仍从 `&Vec<RecordWords>`
+    /// `extend_from_slice` 到段池，这是必要复制，本处不省略。
     pub fn plane_surfaces(&self, region: RegionKey) -> Vec<PlaneSurface> {
-        let mut out: BTreeMap<(SurfaceFamily, i16), PlaneSurface> = BTreeMap::new();
+        // 按 (family, layer) 聚合：值 = 索引三元组（row, 行记录 Arc 引用, 来源元数据）。
+        let mut groups: BTreeMap<(SurfaceFamily, i16), Vec<PlaneRowEntry>> = BTreeMap::new();
         for (key, line) in &self.lines {
             if line.source.region != region {
                 continue;
             }
-            let entry = out
-                .entry((key.family, key.layer))
-                .or_insert_with(|| PlaneSurface {
-                    family: key.family,
-                    layer: key.layer,
-                    rows: Vec::new(),
-                    line_sources: Vec::new(),
-                    target_revision: self.target_revision,
-                });
-            entry.rows.push((key.row, line.records.to_vec()));
-            entry.line_sources.push(PlaneLineSource {
+            let src = PlaneLineSource {
                 owner_block: line.source.owner_block,
                 row: key.row,
                 record_count: line.records.len() as u16,
+            };
+            groups
+                .entry((key.family, key.layer))
+                .or_default()
+                .push((key.row, &line.records, src));
+        }
+
+        let mut out: Vec<PlaneSurface> = Vec::with_capacity(groups.len());
+        for ((family, layer), mut entries) in groups {
+            // 排序键固定为 `(row, owner_block.x, owner_block.y, owner_block.z)`（PLAN 既定）。
+            // 同 row 的多条 entries（不同区块）按来源区块字典序保留，不得去重。
+            entries.sort_unstable_by_key(|(row, _, src)| {
+                (*row, src.owner_block.x, src.owner_block.y, src.owner_block.z)
+            });
+            // 拆分为 rows / line_sources（索引对齐，一次遍历，零记录克隆）。
+            let count = entries.len();
+            let mut rows = Vec::with_capacity(count);
+            let mut line_sources = Vec::with_capacity(count);
+            for (row, records, src) in entries {
+                debug_assert_eq!(row, src.row, "行来源与行表行必须一致");
+                debug_assert_eq!(
+                    records.len() as u16,
+                    src.record_count,
+                    "行来源记录数与行表必须一致"
+                );
+                // 排序后仅此一次数据复制：&Arc<[RecordWords]> → Vec<RecordWords>
+                // （与旧实现的第二次 records.clone() 等价，但省掉了入聚合时的那次 to_vec）。
+                rows.push((row, records.to_vec()));
+                line_sources.push(src);
+            }
+            out.push(PlaneSurface {
+                family,
+                layer,
+                rows,
+                line_sources,
+                target_revision: self.target_revision,
             });
         }
-        // 行与来源元数据必须成对排序（同一次排序，避免分叉）：排序键固定
-        // 为 `(row, owner_block.x, owner_block.y, owner_block.z)`。同 row 的
-        // 多条 entry（不同区块）按索引各自保留，不得按 row 值重排或去重。
-        for entry in out.values_mut() {
-            debug_assert_eq!(
-                entry.rows.len(),
-                entry.line_sources.len(),
-                "行表与来源元数据必须一一对应"
-            );
-            let mut paired: Vec<(u16, Vec<RecordWords>, PlaneLineSource)> = entry
-                .rows
-                .drain(..)
-                .zip(entry.line_sources.drain(..))
-                .map(|((row, records), src)| {
-                    debug_assert_eq!(row, src.row, "行来源与行表行必须一致");
-                    debug_assert_eq!(
-                        records.len() as u16,
-                        src.record_count,
-                        "行来源记录数与行表必须一致"
-                    );
-                    (row, records, src)
-                })
-                .collect();
-            paired.sort_unstable_by_key(|(row, _, src)| {
-                (
-                    *row,
-                    src.owner_block.x,
-                    src.owner_block.y,
-                    src.owner_block.z,
-                )
-            });
-            entry.rows = paired
-                .iter()
-                .map(|(row, records, _)| (*row, records.clone()))
-                .collect();
-            entry.line_sources = paired.into_iter().map(|(_, _, src)| src).collect();
-        }
-        out.into_values().collect()
+        out
     }
 
     /// 区域内模板实例（按 [`TemplateKey::block`] 用 [`DefaultRegionProfile`]

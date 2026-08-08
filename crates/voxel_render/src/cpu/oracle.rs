@@ -10,7 +10,7 @@
 //! 决定；不使用 `HashMap`。
 
 use voxel::model::{RegionKey, I3};
-use voxel::surface_ir::codec::{RecordError, RecordWords, SurfaceRecord};
+use voxel::surface_ir::codec::{MergeKeyId, RecordError, RecordWords, SurfaceRecord};
 use voxel::surface_ir::family::SurfaceFamily;
 use voxel::surface_ir::merge::{merge_plane, CellConflict, MergeMode, PlaneCellError, PlaneGrid};
 use voxel::surface_ir::region::{CpuFaceGeometry, CpuRegionFace, CpuRegionSurface};
@@ -132,11 +132,14 @@ pub enum OracleError {
 /// 把单个平面来源展开为 [`PlaneGrid`]。
 ///
 /// - 按 `stripe_segments` 的输入顺序与每个 packed row-table 的顺序遍历；
-/// - 对每个已解码条带记录，沿 `[start, start+width)` 逐格
-///   [`PlaneGrid::set_cell`]；记录高度必须为 1；
+/// - 对每个已解码条带记录，沿 `[start, start+width)` 写入；整段为空走
+///   批量路径（`keys`/占用位图/来源索引段批量填充，不逐格函数调用），
+///   有占用走逐格 [`PlaneGrid::set_cell_unchecked`] 收集冲突；记录高度必须
+///   为 1；
 /// - 额外校验记录 `family/layer/row` 与 [`PlaneSource`] / packed row 一致；
-/// - 维护与 `grid.keys` 同大小的平行来源表：首写保存来源；重复写入保留
-///   首写并生成 [`OracleConflict`]，**成功返回** `ExpandedPlane`（供诊断）。
+/// - 来源平行表压缩为 `u32` 索引（指向 `plane_sources` 登记表下标，内存
+///   由每格 ~32B 缩减为 4B/格）：首写保存来源下标；重复写入保留首写并
+///   生成 [`OracleConflict`]，**成功返回** `ExpandedPlane`（供诊断）。
 pub fn expand_plane(
     arena: &StripeSourceArena<RecordWords>,
     source: &PlaneSource,
@@ -148,8 +151,13 @@ pub fn expand_plane(
         });
     }
     let mut grid = PlaneGrid::new(source.family, source.layer);
-    let mut provenance: Vec<Option<RecordProvenance>> =
-        vec![None; PlaneGrid::AXIS_LEN * PlaneGrid::AXIS_LEN];
+    // 来源索引表：与 `grid.keys` 同大小（`AXIS_LEN²`），`u32::MAX` 表示空，
+    // 非空值指向 `plane_sources` 下标。压缩为 4B/项（65536×4B = 256 KiB），
+    // 替代每格 ~32B 的 `Option<RecordProvenance>`（≈ 2 MiB/平面）。
+    let mut provenance: Vec<u32> = vec![u32::MAX; PlaneGrid::AXIS_LEN * PlaneGrid::AXIS_LEN];
+    // 本平面内实际出现过的来源（首写登记一次；同一条记录的所有格子共享
+    // 同一个下标，不逐格 push）。
+    let mut plane_sources: Vec<RecordProvenance> = Vec::new();
     let mut conflicts: Vec<OracleConflict> = Vec::new();
 
     for (segment, line_sources) in source
@@ -221,27 +229,66 @@ pub fn expand_plane(
                     row: record.row,
                     record_index,
                 };
-                for column in record.start..record.start + record.width {
-                    let index = PlaneGrid::index(record.row, column);
-                    match grid.set_cell(record.row, column, record.key) {
-                        Ok(()) => {
-                            provenance[index] = Some(attempted.clone());
+                let key = record.key;
+                if key == MergeKeyId::EMPTY {
+                    // 记录级空键防御：旧逐格 `set_cell` 在 EmptyKey 前置检查
+                    // 上拒绝；热路径批量写不逐格检查，这里以记录级同代价检查
+                    // 保留该语义，绝不静默写入空键破坏占用不变量。
+                    return Err(OracleError::CellWrite(PlaneCellError::EmptyKey));
+                }
+                // 行段范围（半开）：`decode` + `validate_bounds` 保证
+                // `start + width ≤ REGION_VOXELS`、`row < AXIS_LEN`，切片在界内。
+                let start = record.start as usize;
+                let end = start + record.width as usize;
+                let row_base = record.row as usize * PlaneGrid::AXIS_LEN;
+                let row_start = row_base + start;
+                let row_end = row_base + end;
+                if grid.keys[row_start..row_end]
+                    .iter()
+                    .all(|&cell| cell == MergeKeyId::EMPTY)
+                {
+                    // 正常路径（最常见）：整段为空，批量写入，不逐格函数调用。
+                    let current_prov_idx = plane_sources.len() as u32;
+                    plane_sources.push(attempted.clone());
+                    grid.keys[row_start..row_end].fill(key);
+                    grid.occupied.as_mut_bitslice()[row_start..row_end].fill(true);
+                    provenance[row_start..row_end].fill(current_prov_idx);
+                } else {
+                    // 冲突路径：逐格走 `set_cell_unchecked` 收集冲突，保持首写
+                    // 保留语义；本记录来源在首次成功写入时登记一次，后续格子
+                    // 复用同一下标。
+                    let mut current_prov_idx: Option<u32> = None;
+                    for column in record.start..record.start + record.width {
+                        let index = PlaneGrid::index(record.row, column);
+                        match grid.set_cell_unchecked(record.row, column, key) {
+                            Ok(()) => {
+                                let prov_idx = match current_prov_idx {
+                                    Some(idx) => idx,
+                                    None => {
+                                        let idx = plane_sources.len() as u32;
+                                        plane_sources.push(attempted.clone());
+                                        current_prov_idx = Some(idx);
+                                        idx
+                                    }
+                                };
+                                provenance[index] = prov_idx;
+                            }
+                            Err(PlaneCellError::AlreadyOccupied) => {
+                                let previous =
+                                    plane_sources[provenance[index] as usize].clone();
+                                conflicts.push(OracleConflict {
+                                    cell: CellConflict {
+                                        row: record.row,
+                                        column,
+                                        previous: grid.keys[index],
+                                        attempted: key,
+                                    },
+                                    previous,
+                                    attempted: attempted.clone(),
+                                });
+                            }
+                            Err(other) => return Err(OracleError::CellWrite(other)),
                         }
-                        Err(PlaneCellError::AlreadyOccupied) => {
-                            let previous =
-                                provenance[index].clone().expect("已占用单元必有首写来源");
-                            conflicts.push(OracleConflict {
-                                cell: CellConflict {
-                                    row: record.row,
-                                    column,
-                                    previous: grid.keys[index],
-                                    attempted: record.key,
-                                },
-                                previous,
-                                attempted: attempted.clone(),
-                            });
-                        }
-                        Err(other) => return Err(OracleError::CellWrite(other)),
                     }
                 }
             }
@@ -781,6 +828,171 @@ mod tests {
                 assert_eq!(conflicts.len(), 1, "冲突必须原样上报")
             }
             other => panic!("期望 Conflicts 错误，实际 {other:?}"),
+        }
+    }
+
+    /// 批量写入正常路径：同一平面的两条不同行记录各自首写成功（整段为空，
+    /// 走批量 `fill` 路径），无冲突；网格键与占用位图必须与逐格 `set_cell`
+    /// 参考实现完全一致，两种合并模式的输出逐矩形等价。
+    #[test]
+    fn bulk_row_write_matches_cell_by_cell_reference() {
+        let surface = PlaneSurface {
+            family: SurfaceFamily::PosY,
+            layer: 32,
+            rows: vec![
+                (0, vec![row_record(0, 0, 256, 5)]), // 全行批量
+                (7, vec![row_record(7, 64, 128, 6)]), // 中段批量
+            ],
+            line_sources: vec![
+                PlaneLineSource {
+                    owner_block: I3::new(1, 0, 0),
+                    row: 0,
+                    record_count: 1,
+                },
+                PlaneLineSource {
+                    owner_block: I3::new(2, 0, 0),
+                    row: 7,
+                    record_count: 1,
+                },
+            ],
+            target_revision: 1,
+        };
+        let mut arena = StripeSourceArena::new();
+        let region = RegionKey::encode(I3::new(0, 0, 0));
+        let source = arena.insert_plane_surface(&surface, region, 1);
+
+        let expanded = expand_plane(&arena, &source).expect("批量写入展开");
+        assert!(expanded.conflicts.is_empty(), "无重叠行段不得产生冲突");
+
+        // 逐格参考实现。
+        let mut reference = PlaneGrid::new(SurfaceFamily::PosY, 32);
+        for column in 0..256u16 {
+            reference
+                .set_cell(0, column, MergeKeyId(5))
+                .expect("首写应成功");
+        }
+        for column in 64..192u16 {
+            reference
+                .set_cell(7, column, MergeKeyId(6))
+                .expect("首写应成功");
+        }
+        assert_eq!(expanded.grid.keys, reference.keys, "批量写入必须与逐格一致");
+        assert_eq!(
+            expanded.grid.occupied.as_raw_slice(),
+            reference.occupied.as_raw_slice(),
+            "占用位图必须与逐格一致"
+        );
+        // 合并输出等价（覆盖与字段）。
+        assert_eq!(
+            merge_plane(&expanded.grid, MergeMode::CanonicalGreedy),
+            merge_plane(&reference, MergeMode::CanonicalGreedy)
+        );
+        assert_eq!(
+            merge_plane(&expanded.grid, MergeMode::RunMerge),
+            merge_plane(&reference, MergeMode::RunMerge)
+        );
+    }
+
+    /// 冲突路径：后写记录与首写记录完全重叠（整段无成功格，本记录来源
+    /// 不登记进来源表），逐格 `set_cell_unchecked` 全部收集为冲突；首写键
+    /// 保持；每个冲突的 `previous`/`attempted` 都是完整来源（段/区块/族/
+    /// 层/行/下标）。
+    #[test]
+    fn fully_overlapping_record_reports_all_cells_as_conflicts() {
+        let surface1 = PlaneSurface {
+            family: SurfaceFamily::PosY,
+            layer: 32,
+            rows: vec![(0, vec![row_record(0, 0, 4, 5)])],
+            line_sources: vec![PlaneLineSource {
+                owner_block: I3::new(1, 0, 0),
+                row: 0,
+                record_count: 1,
+            }],
+            target_revision: 1,
+        };
+        let surface2 = PlaneSurface {
+            family: SurfaceFamily::PosY,
+            layer: 32,
+            rows: vec![(0, vec![row_record(0, 0, 4, 6)])],
+            line_sources: vec![PlaneLineSource {
+                owner_block: I3::new(2, 0, 0),
+                row: 0,
+                record_count: 1,
+            }],
+            target_revision: 1,
+        };
+        let mut arena = StripeSourceArena::new();
+        let region = RegionKey::encode(I3::new(0, 0, 0));
+        let s1 = arena.insert_plane_surface(&surface1, region, 1);
+        let s2 = arena.insert_plane_surface(&surface2, region, 1);
+        let source = PlaneSource {
+            region,
+            family: SurfaceFamily::PosY,
+            layer: 32,
+            stripe_segments: vec![s1.stripe_segments[0], s2.stripe_segments[0]],
+            stripe_line_sources: vec![
+                s1.stripe_line_sources[0].clone(),
+                s2.stripe_line_sources[0].clone(),
+            ],
+            template_segments: Vec::new(),
+            target_revision: 1,
+        };
+
+        let expanded = expand_plane(&arena, &source).expect("展开应成功返回（冲突是诊断）");
+        assert_eq!(expanded.conflicts.len(), 4, "4 个重叠格必须全部上报");
+        for (i, conflict) in expanded.conflicts.iter().enumerate() {
+            let column = i as u16;
+            assert_eq!((conflict.cell.row, conflict.cell.column), (0, column));
+            assert_eq!(conflict.cell.previous, MergeKeyId(5), "首写键必须保留");
+            assert_eq!(conflict.cell.attempted, MergeKeyId(6));
+            assert_eq!(conflict.previous.segment, s1.stripe_segments[0]);
+            assert_eq!(conflict.previous.owner_block, I3::new(1, 0, 0));
+            assert_eq!(conflict.previous.family, SurfaceFamily::PosY);
+            assert_eq!(conflict.previous.layer, 32);
+            assert_eq!(conflict.previous.row, 0);
+            assert_eq!(conflict.previous.record_index, 0);
+            assert_eq!(conflict.attempted.segment, s2.stripe_segments[0]);
+            assert_eq!(conflict.attempted.owner_block, I3::new(2, 0, 0));
+            assert_eq!(conflict.attempted.family, SurfaceFamily::PosY);
+            assert_eq!(conflict.attempted.layer, 32);
+            assert_eq!(conflict.attempted.row, 0);
+            assert_eq!(conflict.attempted.record_index, 0);
+        }
+        // keys 全部保持首写；冲突段外单元保持空。
+        for column in 0..4u16 {
+            assert_eq!(
+                expanded.grid.cell(0, column),
+                Some(MergeKeyId(5)),
+                "冲突不得改写首写键"
+            );
+        }
+        assert_eq!(expanded.grid.cell(0, 4), Some(MergeKeyId::EMPTY));
+        assert_eq!(expanded.grid.cell(1, 0), Some(MergeKeyId::EMPTY));
+    }
+
+    /// 空键记录（`key == MergeKeyId::EMPTY`）在记录级防御拒绝：返回
+    /// `CellWrite(EmptyKey)`，与旧逐格 `set_cell` 的 EmptyKey 语义等价，
+    /// 不静默写入空键。
+    #[test]
+    fn empty_key_record_is_rejected() {
+        let rec = SurfaceRecord {
+            family: SurfaceFamily::PosY,
+            layer: 32,
+            row: 0,
+            start: 0,
+            width: 4,
+            height: 1,
+            key: MergeKeyId::EMPTY,
+        }
+        .encode()
+        .expect("EMPTY key 记录必须能编码");
+        let surface = base_surface(rec);
+        let mut arena = StripeSourceArena::new();
+        let region = RegionKey::encode(I3::new(0, 0, 0));
+        let source = arena.insert_plane_surface(&surface, region, 1);
+        match expand_plane(&arena, &source) {
+            Err(OracleError::CellWrite(PlaneCellError::EmptyKey)) => {}
+            other => panic!("期望 CellWrite(EmptyKey)，实际 {other:?}"),
         }
     }
 

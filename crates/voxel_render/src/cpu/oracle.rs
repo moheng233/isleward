@@ -9,6 +9,8 @@
 //! packed segment order、row-table order、record index 与 `canonicalize()`
 //! 决定；不使用 `HashMap`。
 
+use rayon::prelude::*;
+
 use voxel::model::{RegionKey, I3};
 use voxel::surface_ir::codec::{MergeKeyId, RecordError, RecordWords, SurfaceRecord};
 use voxel::surface_ir::family::SurfaceFamily;
@@ -17,6 +19,20 @@ use voxel::surface_ir::region::{CpuFaceGeometry, CpuRegionFace, CpuRegionSurface
 
 use crate::cpu::cache::{unpack_plane_segment, CpuStripeCache, PlaneSource};
 use crate::cpu::source_arena::{SegmentId, StripeSourceArena};
+
+/// 平面级并行阈值：平面数 ≥ 此值才走 rayon `par_iter`。
+///
+/// 单个 `(family, layer)` 平面的 [`expand_plane`] + [`merge_plane`] 是纯
+/// 函数（只读 `&StripeSourceArena` 与 `&PlaneSource`，无共享可变状态），
+/// 平面间互不依赖，可并行产出各自的 `Vec<CpuRegionFace>`，再按原顺序拼接
+/// （`par_iter` 保持输入顺序），最后由 `canonicalize()` 终局排序。
+///
+/// 阈值取 16：参照 Phase 2 `PARALLEL_TASK_THRESHOLD` 实测——rayon 全局池
+/// 对微小批量的 dispatch/join 固定开销（~9ms）压倒并行收益（稀疏 8 任务
+/// 并行退化 +182%）。高频局部编辑/稀疏区域只重建少数非空平面（通常
+/// < 16 平面），走串行零开销路径；全量构建一个区域有数百非空平面，走
+/// 并行路径。
+const PARALLEL_PLANE_THRESHOLD: usize = 16;
 
 /// 单个打包行记录的来源信息。
 ///
@@ -297,6 +313,89 @@ pub fn expand_plane(
     Ok(ExpandedPlane { grid, conflicts })
 }
 
+/// 大批量路径：排序后平面数 ≥ [`PARALLEL_PLANE_THRESHOLD`] 时的并行
+/// expand + merge 实现。
+///
+/// 抽为独立 `#[inline(never)]` 函数：把 rayon 调度机制代码隔离在自身
+/// 符号内，避免其内联膨胀 `build_region_surface` 并扰动该函数的代码生成
+/// 与最终二进制布局（基准 `merge_plane_run_merge` 的紧循环对函数布局
+/// 高度敏感——`voxel` 侧 `merge_plane` 未重编译、机器码逐字节相同，但
+/// 链接后绝对地址/对齐移位即可造成显著扰动）。语义与串行路径逐字节
+/// 一致：`par_iter` 保持输入顺序；错误在收集后按 `ordered` 顺序串行
+/// 回放（取第一个 `Err`），重复 plane key 前置校验已在调用前完成。
+#[inline(never)]
+fn build_plane_faces_parallel(
+    arena: &StripeSourceArena<RecordWords>,
+    ordered: &[&PlaneSource],
+    region: RegionKey,
+    mode: MergeMode,
+) -> Result<Vec<CpuRegionFace>, OracleError> {
+    // 并行 expand + merge 每个平面（par_iter 保持输入顺序），串行回放
+    // 错误与拼接（按 ordered 序取第一个 Err，与串行路径一致）。
+    let plane_faces: Vec<Result<Vec<CpuRegionFace>, OracleError>> = ordered
+        .par_iter()
+        .map(|source| {
+            let expanded = expand_plane(arena, source)?;
+            if !expanded.conflicts.is_empty() {
+                return Err(OracleError::Conflicts(expanded.conflicts));
+            }
+            let mut plane_faces: Vec<CpuRegionFace> = Vec::new();
+            for record in merge_plane(&expanded.grid, mode) {
+                plane_faces.push(CpuRegionFace {
+                    region,
+                    family: record.family,
+                    geometry: CpuFaceGeometry::FullRect(record),
+                    key: record.key,
+                });
+            }
+            Ok(plane_faces)
+        })
+        .collect();
+    let mut faces: Vec<CpuRegionFace> = Vec::new();
+    for plane_faces in plane_faces {
+        faces.extend(plane_faces?);
+    }
+    Ok(faces)
+}
+
+/// 小批量路径：排序后平面数 < [`PARALLEL_PLANE_THRESHOLD`] 时的串行
+/// expand + merge 实现。
+///
+/// 与 [`build_plane_faces_parallel`] 对称地抽为独立 `#[inline(never)]`
+/// 符号：把串行循环体隔离在自身符号内，避免其内联膨胀
+/// `build_region_surface` 并扰动该函数的代码生成与最终二进制布局（基准
+/// `merge_plane_run_merge` 的紧循环对函数布局高度敏感，见并行路径注释）。
+/// 零 rayon 调度；按 `ordered` 顺序逐平面 expand + merge，首个错误短路
+/// 返回。语义与并行路径逐字节一致：空平面数返回空 `Vec`；错误类型/值
+/// 相同（同一 `expand_plane`/`merge_plane` 与错误回放顺序）；faces 拼接
+/// 顺序完全相同（循环顺序即 `ordered` 顺序，与并行路径回放顺序一致）。
+/// 重复 plane key 前置校验已在调用前完成。
+#[inline(never)]
+fn build_plane_faces_serial(
+    arena: &StripeSourceArena<RecordWords>,
+    ordered: &[&PlaneSource],
+    region: RegionKey,
+    mode: MergeMode,
+) -> Result<Vec<CpuRegionFace>, OracleError> {
+    // 串行 expand + merge 每个平面（零 rayon 调度），首个错误短路返回。
+    let mut faces: Vec<CpuRegionFace> = Vec::new();
+    for source in ordered {
+        let expanded = expand_plane(arena, source)?;
+        if !expanded.conflicts.is_empty() {
+            return Err(OracleError::Conflicts(expanded.conflicts));
+        }
+        for record in merge_plane(&expanded.grid, mode) {
+            faces.push(CpuRegionFace {
+                region,
+                family: record.family,
+                geometry: CpuFaceGeometry::FullRect(record),
+                key: record.key,
+            });
+        }
+    }
+    Ok(faces)
+}
+
 /// 为区域构建 CPU 区域面片（PLAN §5.5 / Phase 3 T2）。
 ///
 /// - 校验每个 source：region 匹配请求、`target_revision` 匹配
@@ -309,6 +408,19 @@ pub fn expand_plane(
 /// - `key_table` 取缓存规范表；模板独立池 `templates_for_region`；完成后
 ///   `canonicalize()`；
 /// - 空 source 列表合法：返回该区域的空面片集合与区域模板。
+///
+/// # 并行化（Phase 5）
+///
+/// 两条路径各抽独立 `#[inline(never)]` 符号：平面数 ≥
+/// [`PARALLEL_PLANE_THRESHOLD`] 时走 [`build_plane_faces_parallel`]，
+/// < 阈值时走 [`build_plane_faces_serial`]，本函数主体只做校验/排序/分支
+/// 选择，不再内联任一展开循环。并行路径中各 `(family, layer)` 平面的
+/// `expand_plane` + `merge_plane` 互不依赖（纯函数，只读
+/// `&StripeSourceArena` 与 `&PlaneSource`），用 `rayon::par_iter` 并行产出
+/// 每平面的 `Vec<CpuRegionFace>`，再按原 `(family, layer)` 顺序串行拼接
+/// （`par_iter` 保持输入顺序），最后由 `canonicalize()` 终局排序。重复
+/// plane key 前置校验与平面展开错误回放保持串行，保证两条路径输出逐字节
+/// 一致。
 pub fn build_region_surface(
     cache: &CpuStripeCache,
     arena: &StripeSourceArena<RecordWords>,
@@ -337,9 +449,10 @@ pub fn build_region_surface(
     }
     let mut ordered: Vec<&PlaneSource> = sources.iter().collect();
     ordered.sort_unstable_by_key(|s| (s.family, s.layer));
-    let mut faces: Vec<CpuRegionFace> = Vec::new();
+    // 重复 plane key 前置校验：依赖前一个 source 的 key（不可并行），必须在
+    // 并行展开之前串行完成，保证两条路径对重复 key 的拒绝行为一致。
     let mut previous_key: Option<(SurfaceFamily, i16)> = None;
-    for source in ordered {
+    for source in &ordered {
         let key = (source.family, source.layer);
         if previous_key == Some(key) {
             return Err(OracleError::DuplicatePlaneKey {
@@ -348,19 +461,17 @@ pub fn build_region_surface(
             });
         }
         previous_key = Some(key);
-        let expanded = expand_plane(arena, source)?;
-        if !expanded.conflicts.is_empty() {
-            return Err(OracleError::Conflicts(expanded.conflicts));
-        }
-        for record in merge_plane(&expanded.grid, mode) {
-            faces.push(CpuRegionFace {
-                region,
-                family: record.family,
-                geometry: CpuFaceGeometry::FullRect(record),
-                key: record.key,
-            });
-        }
     }
+    let faces: Vec<CpuRegionFace> = if ordered.len() >= PARALLEL_PLANE_THRESHOLD {
+        // 大批量：并行路径抽到 `build_plane_faces_parallel`（`#[inline(never)]`
+        // 独立符号），保持本函数主体接近串行版本，隔离 rayon 机制代码对
+        // 二进制布局的扰动。
+        build_plane_faces_parallel(arena, &ordered, region, mode)?
+    } else {
+        // 小批量：串行路径独立成 `build_plane_faces_serial` 符号，与并行
+        // 路径对称，零 rayon 调度。
+        build_plane_faces_serial(arena, &ordered, region, mode)?
+    };
     let mut surface = CpuRegionSurface {
         region,
         target_revision: cache.baked_revision(),

@@ -1,27 +1,44 @@
 # STATUS — voxel_render 重构进度
 
-> 更新于 2026-08-07
-> 契约文档：[`crates/voxel_render/PLAN.md`](crates/voxel_render/PLAN.md)（分阶段实施清单 §13）
+> 更新于 2026-08-09
+> 契约文档：[`crates/voxel_render/PLAN.md`](crates/voxel_render/PLAN.md)（v2 分阶段实施清单 §15）
 
 ## 当前阶段
 
-**Phase 3 完成**（CPU 区域展开和合并 oracle）——`CanonicalGreedy` 神谕落地、CPU 区域展开与合并 oracle 发布、增量重建与全量重建逐字节一致，Phase 3 退出条件满足，GPU 实现可将其作为对照基准。
+**Phase 3 完成**（CPU 区域展开和合并 oracle）——`CanonicalGreedy` 神谕落地、CPU 区域展开与合并 oracle 发布、增量重建与全量重建逐字节一致。
+
+**计划已转向 v2**（2026-08-09）：废弃 v1 的 GPU G0-G6 平面展开/合并路线，改为“**CPU 直接矩形生成 + 自适应实体合并 + 全局调度**”。新计划见 [PLAN.md](crates/voxel_render/PLAN.md) v2，核心变化：
+
+- **跳过 GPU 平面展开/合并**：GPU 不再执行 G0-G6 compute 网格化，合并逻辑全部留在 CPU。
+- **去掉条带中间层与 PlaneGrid 展开**：CPU 编辑时直接从体素生成矩形 IR。
+- **模板实例 CPU 预展开**：不再上传 `SHAPE_TEMPLATES` 到 GPU，CPU 直接生成三角形顶点/索引。
+- **自适应合并 profile**：按空间实体大小选择 32³/64³/128³/256³，上限 256，不再全局固定。
+- **区块级 LOD**：LOD0（全分辨率）+ LOD1（降采样矩形）。
+- **延迟渲染 GBuffer**：矩形/模板输出到 GBuffer，延迟光照。
+- **全局调度器**：新增 `MeshScheduler`（网格化）与 `RenderScheduler`（渲染）手写管理器，由游戏层手动调度，双向反馈，异步网格化；不依赖 bootstarp_ecs 的 system/Resource（该 crate 后续也会重构）。
+- **多空间实体**：空岛/载具/门均为动态空间实体，每实体一个渲染单元，Transform 从 hecs World 查询（hecs 仅作 EC 存储）。
 
 ```text
-Phase 0 基线与契约冻结 ......... ✅ 完成
-Phase 1 共享形状表面和 IR ....... ✅ 完成
-Phase 2 CPU 条带/模板池/脏日志 ... ✅ 完成
-Phase 3 CPU 区域展开和合并 oracle . ✅ 完成
-Phase 4 GPU ABI/源堆/G0-G6 ....... ⬜ 未开始
-Phase 5 CanonicalGreedy 对照 ..... ⬜ 未开始
-Phase 6 构建代/活跃代/提交组 ...... ⬜ 未开始
-Phase 7 Vertex Pulling/剔除/indirect ⬜ 未开始
-Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
+Phase 0 基线与契约冻结 ......... ✅ 完成（v1）
+Phase 1 共享形状表面和 IR ....... ✅ 完成（v1）
+Phase 2 CPU 条带/模板池/脏日志 ... ✅ 完成（v1）
+Phase 3 CPU 区域展开和合并 oracle . ✅ 完成（v1，保留为全量对照）
+
+v2 新阶段（PLAN.md v2 §15）：
+Phase A 自适应 MergeProfile + CPU 直接矩形 ⬜ 未开始
+Phase B 模板 CPU 预展开 ................... ⬜ 未开始
+Phase C GPU ABI 与实体缓冲 ................ ⬜ 未开始
+Phase D 矩形 Vertex Pulling + GBuffer ..... ⬜ 未开始
+Phase E 模板三角形渲染 + GBuffer .......... ⬜ 未开始
+Phase F Compute 剔除 + Indirect ........... ⬜ 未开始
+Phase G 区块级 LOD ........................ ⬜ 未开始
+Phase H 全局调度器与多空间实体集成 ......... ⬜ 未开始
+Phase I 延迟渲染光照与优化（后续） ......... ⬜ 未开始
 ```
 
 ## 已完成
 
-### Phase 0：基线与契约冻结 ✅
+### Phase 0：基线与契约冻结 ✅（v1）
 
 **目标**：消除旧 tile 语义漂移，冻结共享坐标、版本和依赖边界。
 
@@ -47,7 +64,7 @@ Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
 - 关键换算公式（写入仓库记忆）：**瓦片坐标 =（体素 >> 5）>> TILE_SHIFT**，不是 体素/TILE_SIZE（`TILE_SIZE=128` 时 `TILE_SHIFT=2`）。
 - clippy 新 lint：`manual_is_multiple_of`（`x % N == 0` → `x.is_multiple_of(N)`，fuzz 测试两处）。
 
-### Phase 1 第二切片：四态遮挡 + 孤立几何模板 + 互补升整格 ✅
+### Phase 1 第二切片：四态遮挡 + 孤立几何模板 + 互补升整格 ✅（v1）
 
 **目标**：把遮挡判定细化为四态，用独立于数值积分的解析几何模板锁定 26 个形状的边界语义，并确定互补半格升整格的兼容规则。
 
@@ -75,7 +92,7 @@ Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
 |---|---|
 | `cargo test -p voxel --lib` | 全绿（124，含四态遮挡/模板/层偏置新增 12 个） |
 | `cargo test -p voxel --lib shape::template` | 5 passed（闭流形/外向法线/非退化/体积/空气空模板） |
-### Phase 2：CPU 条带、模板池与 RenderDirtyJournal ✅
+### Phase 2：CPU 条带、模板池与 RenderDirtyJournal ✅（v1）
 
 **目标**：让 CPU 条带成为渲染侧输入权威，发布不可变源段，并保证增量缓存与全量扫描逐字节一致。
 
@@ -103,7 +120,7 @@ Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
   - `plane_surfaces` / `pack_plane_segment` / `unpack_plane_segment`：完整平面来源描述
 - `crates/voxel_render/src/cpu/source_arena.rs`（新增）：不可变源段 + 延迟回收 + 碎片整理（旧段不被覆盖，`SubmissionId` 驱动回收）
 
-### Phase 3：CPU 区域展开和合并 oracle ✅
+### Phase 3：CPU 区域展开和合并 oracle ✅（v1）
 
 **目标**：在没有 GPU 的情况下锁定区域平面真值和两种合并规则，为 GPU 实现提供逐矩形对照基准。
 
@@ -136,15 +153,15 @@ Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
 
 PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_blocks_is_one_rect` / `block_boundary_is_not_a_rect_boundary` / `region_boundary_is_a_hard_boundary` / `incremental_region_surface_equals_full_rebuild` / `stripe_pool_and_template_pool_partition_surface_set` / `canonical_greedy_matches_cpu_oracle_rect_by_rect`。
 
-## 下一步（Phase 4）
+## 下一步（v2 Phase A）
 
-1. `crates/voxel_render/src/gpu/abi.rs`：固定 CPU/WGSL POD ABI 与 buffer usage
-2. 源堆（`gpu/source_heap.rs`）与 key 表：脏源段上传持久堆，plane task 引用完整当前段列表
-3. G0-G6 RunMerge 编排（`gpu/mesher.rs` + `gpu/workspace.rs`）：G0 清空和条带展开 → G1 统计选 `RunMerge` → G2/G3/G4 count/prefix/emit → G5/G6 族段和状态输出
-4. `expand/stats/merge_count/merge_emit/compact` WGSL（`shaders/*.wgsl`）：全部通过 naga，不用竞争式原子决定记录顺序
-5. headless 读回测试框架：naga + wgpu 读回，固定容量溢出只设置状态并拒绝提交
+1. `crates/voxel/src/consts.rs`：`RegionProfile` 泛型化，新增 `Profile1`/`Profile2`/`Profile4`/`Profile8`（32³/64³/128³/256³）
+2. `crates/voxel/src/surface_ir/codec.rs`：`SurfaceRecord` 坐标域按 profile 参数化（保留 64 位 ABI，上限 256）
+3. `crates/voxel_render/src/cpu/rect_builder.rs`【新增】：编辑 AABB → 四态遮挡 → 直接矩形生成（以 `bake.rs::scan_layer` 二维贪婪合并为参考）；读取层 `PlaneReader` 替代 `TileReader`（`SmallVec<[Option<&Slot>; 81]>` 平面预取 + 行内 halo）；合并优化（u16 键压缩、行 RLE、covered 矩形列表、平面级并行）
+4. `crates/voxel_render/src/cpu/rect_cache.rs`【新增】：按 `(MergeRegionKey, family, layer)` 缓存矩形，增量重建
+5. 删除 `cpu/strips.rs`、`cpu/cache.rs` 条带路径（保留 `journal.rs`、`source_arena.rs`）
 
-CPU oracle（`build_region_surface` + `merge_plane`）已就绪，作为 Phase 4/5 GPU 输出的覆盖等价与逐矩形对照基准。
+CPU oracle（`build_region_surface` + `merge_plane`）已就绪，作为 v2 Phase A 增量矩形的全量对照基准。
 
 ## 已知坑（勿重犯）
 

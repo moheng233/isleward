@@ -7,7 +7,9 @@
 //!
 //! buffer 上传一律走 `queue.write_buffer`（不用 `create_buffer_init`，为 C3
 //! 的 `STORAGE + COPY_DST` 用途铺垫）；读回走 staging buffer
-//! （`COPY_DST | MAP_READ`）+ `copy_buffer_to_buffer` + `map_async`。
+//! （`COPY_DST | MAP_READ`）+ `copy_*_to_buffer` + `map_async`
+//! （[`HeadlessContext::read_back`] 读 buffer，[`HeadlessContext::read_back_texture`]
+//! 读纹理，如 GBuffer 附件逐像素断言）。
 //!
 //! **无物理 GPU 降级**：`create()` 返回 `Err` 时调用方测试打印 skip 原因并
 //! `return`（环境受限，**不静默通过**、不 panic 整个测试套件）。
@@ -132,6 +134,88 @@ impl HeadlessContext {
             Ok(Ok(())) => {
                 let view = slice.get_mapped_range().map_err(ReadbackError::Range)?;
                 let bytes = view.to_vec();
+                drop(view);
+                staging.unmap();
+                Ok(bytes)
+            }
+            Ok(Err(e)) => Err(ReadbackError::Async(e)),
+            Err(_) => Err(ReadbackError::Channel),
+        }
+    }
+
+    /// 从纹理读回原始像素（staging `MAP_READ | COPY_DST` +
+    /// `copy_texture_to_buffer` + `map_async(MapMode::Read)` + `device.poll`）。
+    ///
+    /// - `size`：读回区域（本实现按单层处理，`depth_or_array_layers` 取 1）。
+    /// - `bytes_per_pixel`：单像素字节数（Rgba8Unorm=4、Rgba16Float=8、
+    ///   Depth32Float=4）。`bytes_per_row` 按 `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`
+    ///   （256）向上对齐；返回值为逐行去 padding 的紧密字节（每行
+    ///   `width * bytes_per_pixel` 字节），供逐像素断言。
+    /// - 深度纹理（Depth32Float）同路径读回：`aspect: All` 已覆盖无
+    ///   stencil 平面（本工作区深度格式均无 stencil）。
+    ///
+    /// 调用方须保证对 `texture` 的渲染/写入已随 `queue.submit` 提交；本方法
+    /// 内部仅提交 copy 到 staging 的编码器。
+    pub fn read_back_texture(
+        &self,
+        texture: &wgpu::Texture,
+        size: wgpu::Extent3d,
+        bytes_per_pixel: u64,
+    ) -> Result<Vec<u8>, ReadbackError> {
+        let bytes_per_row = size.width as u64 * bytes_per_pixel;
+        // `bytes_per_row` 必须为 `COPY_BYTES_PER_ROW_ALIGNMENT`（256）的倍数：
+        // 向上对齐（wgpu 30 的 `TexelCopyBufferLayout.bytes_per_row` 是
+        // `Option<u32>`；纹理宽度受 GPU 限制，乘积远小于 u32::MAX，`as u32` 安全）。
+        let align = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let padded_bytes_per_row = bytes_per_row.div_ceil(align) * align;
+        let buffer_size = padded_bytes_per_row * u64::from(size.height);
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("headless readback texture staging"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row as u32),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let slice = staging.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        // 等待 GPU 排空并把 map 完成回调派发到通道（无限期等待）。
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|_| ReadbackError::Poll)?;
+        match rx.recv() {
+            Ok(Ok(())) => {
+                let view = slice.get_mapped_range().map_err(ReadbackError::Range)?;
+                let mut bytes =
+                    Vec::with_capacity((bytes_per_row * size.height as u64) as usize);
+                for row in 0..size.height {
+                    let start = (row as u64 * padded_bytes_per_row) as usize;
+                    bytes.extend_from_slice(&view[start..start + bytes_per_row as usize]);
+                }
                 drop(view);
                 staging.unmap();
                 Ok(bytes)

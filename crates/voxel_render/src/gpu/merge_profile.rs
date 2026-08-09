@@ -38,6 +38,15 @@ pub fn merge_regions_for_aabb(aabb: &Aabb, profile: MergeProfile) -> Vec<I3> {
     let first = aabb.min >> splat;
     let last = aabb.max >> splat;
     let count = (last.x - first.x + 1) * (last.y - first.y + 1) * (last.z - first.z + 1);
+    // Phase C 遗留风险①：count 为 i32 三轴乘积，超大实体（每轴 > 46340 体素）
+    // 理论溢出为负值，`with_capacity(负值)` 会 panic。debug 构建下尽早捕获：
+    // 1_000_000 区域 ≈ 每轴 100 区域（Profile32 下约 3200 体素/轴）已远超正常
+    // 实体规模，超大实体应在 profile 选择层（`MergeProfile::from_aabb` 恒定
+    // Profile256）就触发更早的防御。
+    debug_assert!(
+        (0..=1_000_000).contains(&count),
+        "merge_regions_for_aabb：区域网格 {count}（first={first:?} last={last:?}）超出合理上界，疑似 i32 溢出"
+    );
     let mut regions = Vec::with_capacity(count as usize);
     for z in first.z..=last.z {
         for y in first.y..=last.y {

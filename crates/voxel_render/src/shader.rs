@@ -53,3 +53,52 @@ pub const VS_ENTRY: &str = "vs_main";
 pub const FS_ENTRY: &str = "fs_main";
 /// alpha-only 片元入口名（深度预渲染 pass 的 alpha 测试）。
 pub const FS_ALPHA_ONLY_ENTRY: &str = "fs_alpha_only";
+
+// ---------------------------------------------------------------------------
+// Phase D 切片 D1：矩形 Vertex Pulling 着色器（rect_pull.wgsl）
+// ---------------------------------------------------------------------------
+
+/// 矩形 Vertex Pulling 着色器源（`src/shaders/rect_pull.wgsl`），编译时嵌入。
+///
+/// Phase D 切片 D1：**无顶点缓冲**，`@builtin(instance_index)` 定位
+/// `voxel::surface_ir::RecordWords` 矩形记录（8B/条，STREAM 级语义）、
+/// `@builtin(vertex_index)` 0..5 生成两个三角形；键表消费 `GpuMergeKey`
+/// （16B/条，见 `crate::gpu::entity_buffers`）。绑定布局（group 0）：
+/// binding 0 = frame uniform（沿用既有 80B 布局）、binding 1 = rects storage、
+/// binding 2 = key_table storage。输出 GBuffer 三附件：albedo（材质哈希色 +
+/// material/255）、世界法线、fract(平面内局部 UV) 确定性占位。
+pub const RECT_PULL_WGSL_SRC: &str = include_str!("shaders/rect_pull.wgsl");
+
+/// 全部 WGSL 模块（名称, 源）。naga 校验测试遍历本表；新增着色器源
+/// （include_str! 嵌入）时须同步登记。
+pub const WGSL_MODULES: &[(&str, &str)] = &[
+    ("voxel", WGSL_SRC),
+    ("rect_pull", RECT_PULL_WGSL_SRC),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // WGSL 着色器语法与语义校验（naga）
+    // -----------------------------------------------------------------------
+
+    /// 全部 WGSL 模块（[`WGSL_MODULES`]）都必须能通过 naga 的完整 WGSL 校验
+    /// （语法 + 类型 + 能力集）。新增着色器模块时在 [`WGSL_MODULES`] 登记即
+    /// 自动纳入校验。
+    #[test]
+    fn all_wgsl_modules_validate_with_naga() {
+        for &(name, src) in WGSL_MODULES {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name}: WGSL 语法错误\n{e:?}"));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}: WGSL 语义校验失败\n{e:?}"));
+        }
+    }
+}

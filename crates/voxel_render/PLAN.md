@@ -694,7 +694,7 @@ Phase H：骨架扩写为 spatial_entities_demo（多实体 + 调度器），删
 
 **退出条件**：`cargo test -p voxel_render --lib gpu::abi` 全绿；骨架数据链路断言通过。
 
-### Phase D：矩形 Vertex Pulling + GBuffer
+### Phase D：矩形 Vertex Pulling + GBuffer ✅（2026-08-09 完成）
 
 **目的**：矩形渲染管线输出到 GBuffer；落地【最小矩形 demo】作为 GPU 管线首个可视化对照。
 

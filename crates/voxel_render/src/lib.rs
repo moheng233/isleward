@@ -70,24 +70,5 @@ pub use cache::{BakeMode, BakeSummary, MeshCache};
 pub use encode::{BYTES_PER_QUAD, FaceWord, VertexWord, WORDS_PER_QUAD, quad_index_buffer};
 pub use mesh_types::{Aabb, FaceRect, MAX_MESHES, TileMesh};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // -----------------------------------------------------------------------
-    // WGSL 着色器语法与语义校验（naga）
-    // -----------------------------------------------------------------------
-
-    /// 三个着色器入口（顶点 + textured 片元 + alpha-only 片元）都必须能通过
-    /// naga 的完整 WGSL 校验（语法 + 类型 + 能力集）。
-    #[test]
-    fn wgsl_shaders_parse_and_validate() {
-        let src = shader::WGSL_SRC;
-        let module = naga::front::wgsl::parse_str(src).expect("WGSL 语法错误");
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        );
-        validator.validate(&module).expect("WGSL 语义校验失败");
-    }
-}
+// 注：WGSL 的 naga 校验测试在 `shader` 模块（[`shader::tests`]）内，
+// 遍历 [`shader::WGSL_MODULES`] 覆盖全部着色器源。

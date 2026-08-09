@@ -7,7 +7,9 @@
 
 **Phase A 完成**（自适应 MergeProfile + CPU 直接矩形）——`RegionProfile` 泛型化（Profile1/2/4/8）落地、编辑驱动直接矩形生成与增量缓存（rect_builder/rect_cache）发布、条带路径删除、增量矩形与全量 oracle 逐字节一致。
 
-**Phase B/C 完成**（2026-08-09）：Phase B 模板 CPU 预展开（`cpu::template_mesh`）与 Phase C GPU ABI 与实体缓冲（`gpu::{abi, merge_profile, entity_buffers}` + 无 surface headless 测试基建）均已实现并通过结算验收，v2 实施已推进到 Phase D（矩形 Vertex Pulling + GBuffer）。
+**Phase B/C 完成**（2026-08-09）：Phase B 模板 CPU 预展开（`cpu::template_mesh`）与 Phase C GPU ABI 与实体缓冲（`gpu::{abi, merge_profile, entity_buffers}` + 无 surface headless 测试基建）均已实现并通过结算验收。
+
+**Phase D 完成**（2026-08-09）：矩形 Vertex Pulling + GBuffer（`shaders/rect_pull.wgsl` / `gpu::{gbuffer, draw_rect}` / `examples/rect_demo`）已实现并通过结算验收（见下「已完成」），v2 实施已推进到 Phase E（模板三角形渲染 + GBuffer）。
 
 **计划已转向 v2**（2026-08-09）：废弃 v1 的 GPU G0-G6 平面展开/合并路线，改为“**CPU 直接矩形生成 + 自适应实体合并 + 全局调度**”。新计划见 [PLAN.md](crates/voxel_render/PLAN.md) v2，核心变化：
 
@@ -30,7 +32,7 @@ v2 新阶段（PLAN.md v2 §15）：
 Phase A 自适应 MergeProfile + CPU 直接矩形 ✅ 完成
 Phase B 模板 CPU 预展开 ................... ✅ 完成
 Phase C GPU ABI 与实体缓冲 ................ ✅ 完成
-Phase D 矩形 Vertex Pulling + GBuffer ..... ⬜ 未开始
+Phase D 矩形 Vertex Pulling + GBuffer ..... ✅ 完成
 Phase E 模板三角形渲染 + GBuffer .......... ⬜ 未开始
 Phase F Compute 剔除 + Indirect ........... ⬜ 未开始
 Phase G 区块级 LOD ........................ ⬜ 未开始
@@ -218,14 +220,42 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 - ② `commit_building` 单调性只比 target_revision、不校验 source_id 一致性（注释已声明为调用方职责）
 - ③ size 0 STORAGE buffer 绑定仅 llvmpipe 下验证过
 
-## 下一步（v2 Phase D）
+### Phase D：矩形 Vertex Pulling + GBuffer ✅（v2）
 
-1. `crates/voxel_render/src/shaders/rect_pull.wgsl`【新增】：族参数常量表 + 矩形 Vertex Pulling 解码 → GBuffer
-2. `crates/voxel_render/src/gpu/draw_rect.rs`【新增】：矩形渲染管线，每实体/每区域 draw
-3. `crates/voxel_render/src/gpu/gbuffer.rs`【新增】：GBuffer 创建/绑定/清除
-4. `crates/voxel_render/examples/rect_demo.rs`【新增，骨架前置最小 demo】：单空间实体、仅矩形（完整方块墙面等）、无模板/无剔除/无调度器；数据走 `journal → rect_cache → region_surface → GpuEntityBuffers → rect_pull`，与 `bootstarp_demo` 同场景对照画面正确性，承接 Phase C 豁免的骨架数据链路断言
+**目标**：矩形渲染管线输出到 GBuffer，落地【最小矩形 demo】作为 GPU 管线首个可视化对照，并承接 Phase C 结算豁免的骨架数据链路断言。
 
-退出条件：`cargo test -p voxel_render --lib gpu::draw_rect` 全绿；naga 校验通过；`rect_demo` 可运行且矩形渲染正确。
+落点：
+
+- `crates/voxel_render/src/shaders/rect_pull.wgsl`【新增】：族参数常量表（14 族，含 flip 绕序位）+ 64 位 `RecordWords` 位段解码 + `GpuMergeKey` 键表消费 + 无顶点缓冲 6 顶点/实例 → GBuffer 三附件（albedo 材质哈希色 / 世界法线 / aux）
+- `crates/voxel_render/src/gpu/gbuffer.rs`【新增】：GBuffer 三附件（A=Rgba8Unorm / B=Rgba16Float / C=Rgba8Unorm）+ Depth32Float 反向深度；usage=RENDER_ATTACHMENT|COPY_SRC|TEXTURE_BINDING（color 纹理，TEXTURE_BINDING 供 resolve 采样）；resize / attachments 辅助
+- `crates/voxel_render/src/gpu/draw_rect.rs`【新增】：`RectDrawPipeline`（无顶点缓冲、front_face=Cw + cull_mode=Some(Back)、反向深度 Greater）+ `create_frame_uniform_buffer` / `create_bind_group` / `draw`；7 个 headless 测试（GBuffer 读回逐像素断言四角/法线/材质、六族绕序实测、退化记录、空实体、NDC 纯数学断言、cull 诊断）
+- `crates/voxel_render/src/shader.rs`：`RECT_PULL_WGSL_SRC` + `WGSL_MODULES` + `all_wgsl_modules_validate_with_naga`（覆盖 voxel.wgsl + rect_pull.wgsl）；lib.rs 旧单文件校验删除
+- `crates/voxel_render/src/gpu/test_support/headless.rs`：`read_back_texture`（256B 对齐 padded → 去 padding 紧密字节）
+- `crates/voxel_render/src/gpu/merge_profile.rs`：Phase C 遗留风险① `debug_assert`（count i32 溢出防御）
+- `crates/voxel_render/examples/rect_demo.rs`【新增，骨架前置最小矩形 demo】：单 merge 区域 Profile256（山丘 + 6 树 + 玻璃 + 远距塔）；数据走 `journal → rect_cache → region_surface → GpuEntityBuffers → GBuffer pass → resolve pass → surface`；启动时 v1 全量 + v2 增量两条「与全量 oracle 逐字节一致」断言，承接 Phase C 结算豁免的骨架数据链路断言
+
+**绕序裁决**：`FAMILY_PARAMS` flip 表 {1,2,5}（PosX/NegY/PosZ），经逐族 NDC 手算 + 六族实测双重确认；flip 与正负方向**非一一对应**（族 2 NegY flip=1、族 3 PosY flip=0），只认逐族 NDC 手算裁决，禁止按 is_pos 推断。
+
+**测试/验证**：
+
+| 项 | 结果 |
+|---|---|
+| `cargo test -p voxel --all-targets` | 176 全绿（3 ignored 性能基准） |
+| `cargo test -p voxel_render --lib` | 96 全绿 |
+| `cargo test -p voxel_render --all-targets` | 含 perf 4 全绿 |
+| `cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` | 零告警 |
+| `cargo test -p voxel_render --lib gpu::draw_rect` | 7 测试真实执行（llvmpipe，无 skip） |
+| naga 校验 | `all_wgsl_modules_validate_with_naga` 通过（voxel + rect_pull） |
+| `rect_demo` | 可运行（启动日志两条件断言 + GPU 上传 12442 矩形/5 键；timeout 退出 124 属正常） |
+
+**遗留缺口**（Phase F 随行补齐）：layer 位段非 1 值、wm1=0（1 体素宽）、key_id 非零、depth 附件读回；附件 C 断言较弱（仅 alpha==255，fract UV 语义属后续）。
+
+## 下一步（v2 Phase E）
+
+1. `crates/voxel_render/src/shaders/template_mesh.wgsl`【新增】：模板三角形顶点/索引 → GBuffer
+2. `crates/voxel_render/src/gpu/draw_template.rs`【新增】：模板 VBO/IBO 渲染管线
+
+退出条件：`cargo test -p voxel_render --lib gpu::draw_template` 全绿。
 
 ## 已知坑（勿重犯）
 
@@ -254,3 +284,6 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 - **headless device**：`Instance::new_without_display_handle()` + `request_adapter(compatible_surface: None)`；storage/compute/indirect 是 wgpu 核心能力，无需额外 feature
 - **`RecordWords` 已直接派生 bytemuck::Pod**（voxel 依赖 bytemuck）；不要再为其新增薄包装
 - **`merge_regions_for_aabb` 的 count 为 i32 三轴乘积**：超大实体理论溢出 → `with_capacity` 负值 panic；Phase D 加 `debug_assert`
+- **rect_pull 绕序 flip 与正负方向非一一对应**：flip 位表 {1,2,5}（PosX/NegY/PosZ）只认逐族 NDC 手算裁决，禁止按 is_pos 推断（族 2 NegY flip=1、族 3 PosY flip=0）
+- **wgpu 30 clip 深度域为 [0,1]**（Vulkan 风格）：正交/透视投影必须用反向深度域（near→1、far→0），直接用 glam `opengl::orthographic` 的 [-1,1] 域会整面裁剪
+- **GBuffer color 纹理被 resolve pass 采样须加 TEXTURE_BINDING usage**：仅 RENDER_ATTACHMENT|COPY_SRC 时 resolve 采样绑定会报 usage 错误

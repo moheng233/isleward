@@ -152,7 +152,9 @@ pub struct TemplateSurface {
 ///   规范序），掩码位从 6 起。
 ///
 /// `visible_face_mask` 的位 0..=5 对应轴面覆盖（互补半格 / 半格面可见时
-/// 置位），位 6.. 对应非轴面簇。
+/// 置位），位 6.. 对应非轴面簇。`[Self::triangle_mask_bits]` 提供与模板
+/// 三角形平行同序的逐三角形掩码位，供下游（voxel_render 模板预展开）按
+/// `visible_face_mask` 逐三角形过滤。
 #[derive(Clone, Debug)]
 pub struct ShapeFaces {
     /// 形状（空气/保留形状为空面清单）。
@@ -161,6 +163,11 @@ pub struct ShapeFaces {
     pub axis: [Vec<TemplateTriangle>; 6],
     /// 非轴面簇（45 度斜面，稳定排序）。
     pub non_axis: Vec<TemplateSurface>,
+    /// 与 [`SHAPE_TEMPLATES`] 的 `triangles` 平行同序同长的掩码表：第 i 项 =
+    /// 第 i 个模板三角形所属面/簇的掩码位——轴面三角形为 `1 << axis_idx`
+    /// （位 0..=5），非轴面三角形为所在簇 [`TemplateSurface::mask_bit`]
+    /// （位 6..）。每个三角形**恰好一个**掩码位（分类无漏分、簇互不重叠）。
+    pub triangle_mask_bits: Vec<u16>,
 }
 
 impl ShapeFaces {
@@ -197,6 +204,7 @@ fn build_shape_faces() -> [ShapeFaces; MAX_SHAPES] {
             shape: Shape::Air,
             axis: std::array::from_fn(|_| Vec::new()),
             non_axis: Vec::new(),
+            triangle_mask_bits: Vec::new(),
         });
     }
     out.try_into().expect("形状面清单数量正确")
@@ -207,35 +215,58 @@ fn classify_faces(shape: Shape, tpl: &ShapeTemplate) -> ShapeFaces {
     let mut axis: [Vec<TemplateTriangle>; 6] = std::array::from_fn(|_| Vec::new());
     let mut slopes: [Vec<TemplateTriangle>; 8] = std::array::from_fn(|_| Vec::new());
     let mut other: Vec<TemplateTriangle> = Vec::new();
+    // 与 `tpl.triangles` 平行同序的桶号：0..=5 轴面桶，6..=13 斜面桶，14 =
+    // 防御桶。非轴面桶的簇掩码在下方 id 分配后换算（桶 6..=13 → 簇序 0..=7，
+    // 桶 14 → 防御簇序 8）。
+    let mut buckets: Vec<u8> = Vec::with_capacity(tpl.triangles.len());
     for tri in &tpl.triangles {
         let n = tri.normal();
         if let Some(idx) = axis_face_index(n) {
             axis[idx].push(*tri);
+            buckets.push(idx as u8);
         } else if let Some(idx) = slope_face_index(n) {
             slopes[idx].push(*tri);
+            buckets.push((idx + 6) as u8);
         } else {
             // 防御分支：意外法线方向独立成簇（本形状系统不应触达）。
             other.push(*tri);
+            buckets.push(14);
         }
     }
     // 非轴面簇：8 个斜面族序 + 防御簇。
     let mut non_axis: Vec<TemplateSurface> = Vec::new();
     let mut next_id: u16 = 6;
-    for tris in slopes.iter().chain([&other]) {
+    // 桶 → 簇掩码位（下标 0..=7 = 斜面桶，8 = 防御桶；空桶恒为 0）。
+    let mut bucket_mask = [0u16; 9];
+    for (i, tris) in slopes.iter().chain([&other]).enumerate() {
         if tris.is_empty() {
             continue;
         }
         let normal = mean_normal(tris);
+        bucket_mask[i] = 1u16 << next_id;
         non_axis.push(TemplateSurface {
             id: next_id,
-            mask_bit: 1u16 << next_id,
+            mask_bit: bucket_mask[i],
             normal,
             triangles: tris.clone(),
         });
         next_id += 1;
         assert!(next_id < 16, "{} 非轴面簇超过 10 个（掩码位溢出）", shape.name());
     }
-    ShapeFaces { shape, axis, non_axis }
+    // 与模板三角形平行同序同长的掩码表：轴面三角形 `1 << axis_idx`，
+    // 非轴面三角形 = 所在簇 `mask_bit`（分类保证每个三角形恰好一个掩码位）。
+    let triangle_mask_bits: Vec<u16> = buckets
+        .into_iter()
+        .map(|b| {
+            if b < 6 {
+                1u16 << b
+            } else {
+                bucket_mask[(b - 6) as usize]
+            }
+        })
+        .collect();
+    debug_assert_eq!(triangle_mask_bits.len(), tpl.triangles.len());
+    ShapeFaces { shape, axis, non_axis, triangle_mask_bits }
 }
 
 /// 法线 → 轴面下标（0=NEG_X, 1=POS_X, 2=NEG_Y, 3=POS_Y, 4=NEG_Z, 5=POS_Z）。
@@ -601,6 +632,126 @@ mod tests {
                 assert_eq!(fa.id, fb.id, "{} 非轴面 id 不稳定", s.name());
                 assert_eq!(fa.mask_bit, fb.mask_bit, "{} 非轴面掩码不稳定", s.name());
             }
+        }
+    }
+
+    /// `triangle_mask_bits` 与模板三角形平行同序同长：每个形状掩码表长度 ==
+    /// 模板三角形数；每个掩码位非 0 且是位 0..=15 内的单个置位。空气/保留
+    /// 形状模板为空 ⇒ 掩码表亦为空。
+    #[test]
+    fn triangle_mask_bits_parallel_to_templates() {
+        for s in Shape::solids() {
+            let faces = &SHAPE_FACES[s as usize];
+            let tpl = &SHAPE_TEMPLATES[s as usize];
+            assert_eq!(
+                faces.triangle_mask_bits.len(),
+                tpl.triangles.len(),
+                "{} 掩码表与模板三角形不同长",
+                s.name()
+            );
+            for (i, &m) in faces.triangle_mask_bits.iter().enumerate() {
+                assert!(m != 0, "{} 三角形 {i} 掩码位为 0", s.name());
+                assert!(m.is_power_of_two(), "{} 三角形 {i} 掩码 {m} 非单一位", s.name());
+                // 位 0..=15（u16 内任意非零单位天然满足，显式标注语义边界）。
+                assert!(m.trailing_zeros() < 16, "{} 三角形 {i} 掩码位 {m} 越出位 0..=15", s.name());
+            }
+        }
+        // 空气/保留形状：模板为空 ⇒ 掩码表亦为空。
+        assert!(SHAPE_FACES[Shape::Air as usize].triangle_mask_bits.is_empty());
+        for i in SHAPE_COUNT..MAX_SHAPES {
+            assert!(
+                SHAPE_FACES[i].triangle_mask_bits.is_empty(),
+                "保留区 {i} 掩码表应为空"
+            );
+        }
+    }
+
+    /// 逐三角形核对：掩码位与轴面桶/非轴面簇的分类归属一致——轴面三角形
+    /// 掩码位 ∈ 0..=5 且该三角形确在对应 `axis[k]` 中；非轴面三角形掩码位
+    /// ∈ 6.. 且该三角形确在 `mask_bit` 匹配的簇中；位 0..=5 与位 6.. 不混用
+    /// （桶/簇三角形数与掩码计数一致）。
+    #[test]
+    fn triangle_mask_bits_match_axis_and_cluster_classification() {
+        for s in Shape::solids() {
+            let faces = &SHAPE_FACES[s as usize];
+            let tpl = &SHAPE_TEMPLATES[s as usize];
+            for (i, (tri, &m)) in tpl.triangles.iter().zip(&faces.triangle_mask_bits).enumerate() {
+                let bit = m.trailing_zeros();
+                if bit < 6 {
+                    // 轴面三角形：掩码位 0..=5，且该三角形在对应 axis[bit] 桶中。
+                    assert!(
+                        faces.axis[bit as usize].contains(tri),
+                        "{} 三角形 {i} 掩码位 {bit} 但不在 axis[{bit}] 中",
+                        s.name()
+                    );
+                } else {
+                    // 非轴面三角形：掩码位 ≥ 6，且该三角形在 mask_bit == m 的簇中。
+                    let surf = faces
+                        .non_axis
+                        .iter()
+                        .find(|f| f.mask_bit == m)
+                        .unwrap_or_else(|| panic!("{} 三角形 {i} 掩码位 {bit} 无对应簇", s.name()));
+                    assert!(
+                        surf.triangles.contains(tri),
+                        "{} 三角形 {i} 掩码位 {bit} 但不在簇 {} 中",
+                        s.name(),
+                        surf.id
+                    );
+                }
+            }
+            // 计数一致性（位 0..=5 与位 6.. 不混用）：掩码 == 1<<k 的三角形数
+            // == axis[k] 桶长；掩码 == 簇 mask_bit 的三角形数 == 簇三角形数。
+            let mut axis_count = [0usize; 6];
+            for &m in &faces.triangle_mask_bits {
+                if m.trailing_zeros() < 6 {
+                    axis_count[m.trailing_zeros() as usize] += 1;
+                }
+            }
+            for (k, tris) in faces.axis.iter().enumerate() {
+                assert_eq!(
+                    axis_count[k],
+                    tris.len(),
+                    "{} 轴面 {k} 掩码计数与桶长不一致",
+                    s.name()
+                );
+            }
+            for surf in &faces.non_axis {
+                let n = faces
+                    .triangle_mask_bits
+                    .iter()
+                    .filter(|&&m| m == surf.mask_bit)
+                    .count();
+                assert_eq!(
+                    n,
+                    surf.triangles.len(),
+                    "{} 簇 {} 掩码计数与簇三角形数不一致",
+                    s.name(),
+                    surf.id
+                );
+            }
+        }
+    }
+
+    /// `triangle_mask_bits` 确定性：重复调用 `classify_faces` 重建掩码表逐字节
+    /// 一致，且与静态 `SHAPE_FACES` 实例一致。
+    #[test]
+    fn triangle_mask_bits_are_deterministic() {
+        for s in Shape::solids() {
+            let tpl = &SHAPE_TEMPLATES[s as usize];
+            let a = classify_faces(s, tpl);
+            let b = classify_faces(s, tpl);
+            assert_eq!(
+                a.triangle_mask_bits,
+                b.triangle_mask_bits,
+                "{} 掩码表重建不稳定",
+                s.name()
+            );
+            assert_eq!(
+                a.triangle_mask_bits,
+                SHAPE_FACES[s as usize].triangle_mask_bits,
+                "{} 掩码表与 SHAPE_FACES 静态实例不一致",
+                s.name()
+            );
         }
     }
 

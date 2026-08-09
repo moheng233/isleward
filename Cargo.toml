@@ -13,12 +13,12 @@ edition = "2024"
 [workspace.dependencies]
 hecs = "0.11"
 glam = "0.33"
-rapier3d = { version = "0.34", features = ["parallel", "simd-nightly"] }
+rapier3d = { version = "0.35.1", features = ["parallel", "bytemuck"] }
 rayon = "1.12"
-smallvec = { version = "1.13", features = ["union", "const_generics"] }
+smallvec = { version = "1.15.2", features = ["union", "const_generics"] }
 wgpu = "30"
 winit = "0.30"
-simba = { version = "0.10.1", features = ["portable_simd"] }
+simba = { version = "0.10.2", features = ["portable_simd"] }
 
 [dependencies]
 hecs.workspace = true

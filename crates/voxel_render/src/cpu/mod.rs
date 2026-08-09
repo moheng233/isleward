@@ -29,6 +29,7 @@ pub mod oracle;
 pub mod rect_builder;
 pub mod rect_cache;
 pub mod source_arena;
+pub mod template_mesh;
 
 pub use journal::{
     build_render_dirty_journal, BlockDependency, BuildToken, CommitGroup, CommitGroupId, PlaneKey,
@@ -43,3 +44,4 @@ pub use rect_cache::{CachedRectPlane, CpuRectCache, RectDelta};
 pub use source_arena::{
     CompactReport, ImmutableSegment, SegmentId, StripeSourceArena, SubmissionId,
 };
+pub use template_mesh::{build_template_mesh, CpuTemplateMesh, TemplateVertex};

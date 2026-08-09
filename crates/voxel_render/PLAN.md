@@ -608,6 +608,26 @@ Compute/上传只能写 `building`。提交 pass 只在以下条件全部成立�
 
 以下阶段严格按顺序推进。每阶段都必须先通过“退出条件”，再进入下一阶段。
 
+### 15.0 迁移策略：骨架前置（skeleton-first）
+
+为避免 C/D/E/F 五个 GPU 阶段在无可视化验证的情况下憋到 Phase H 一次性重写，本计划采用**骨架前置**路线：从 Phase C 起，把 demo 的 CPU 数据生产与 GPU 渲染逐步切到新链路，让每一步都有可渲染的对照物，尽早暴露 ABI/解码错误。最终 Phase H 的 `spatial_entities_demo` 是这条骨架线的收官与扩写，而非另起炉灶。
+
+```text
+Phase C 完成时：demo 骨架先把 CPU 数据生产从 MeshCache::bake 切到
+  journal → rect_cache → region_surface（矩形 dump 断言验证，尚无 GPU 管线）
+Phase D 完成时：接 rect_pull.wgsl Vertex Pulling →【最小矩形 demo】（单实体、
+  仅矩形、无模板/剔除/调度），与旧 bootstarp_demo 同场景对照画面正确性
+Phase E 完成时：补模板三角形 → 视觉 parity（斜坡/半格/斜面可显示）
+Phase F 完成时：补 compute 剔除 + indirect → 目标渲染形态
+Phase H：骨架扩写为 spatial_entities_demo（多实体 + 调度器），删除旧代码
+```
+
+约束：
+
+- 骨架 demo 复用 `bootstarp_render` 宿主（窗口/帧循环/输入），v1 的 `BucketGpu`/`BlockGpu` 每瓦片 buffer 管理不进骨架，直接以 Phase C 的 `GpuEntityBuffers` 为准。
+- 骨架 demo 只消费新 `cpu`/`gpu` 公共 API，不回退调用 v1 的 `bake`/`cache`/`encode`/`mesh_types`。
+- 每个骨架阶段都必须能通过对应阶段的退出条件测试；可视化对照为附加冒烟，不替代 headless 断言（§16.3）。
+
 ### Phase A：自适应 MergeProfile 与 CPU 直接矩形
 
 **目的**：泛型化 RegionProfile，实现编辑驱动直接矩形生成与增量缓存。
@@ -673,27 +693,31 @@ Compute/上传只能写 `building`。提交 pass 只在以下条件全部成立�
 
 **测试**：POD 大小/对齐断言；buffer 上传/读回正确。
 
-**退出条件**：`cargo test -p voxel_render --lib gpu::abi` 全绿。
+**骨架前置（§15.0）**：本阶段完成后，demo 骨架把 CPU 数据生产从 `MeshCache::bake` 切到 `journal → rect_cache → region_surface`；尚无 GPU 绘制管线，先把矩形/模板 dump 出做断言验证（数量、键表、坐标域正确）。骨架不复用 v1 的 `BucketGpu`/`BlockGpu`，buffer 管理直接以 `GpuEntityBuffers` 为准。
+
+**退出条件**：`cargo test -p voxel_render --lib gpu::abi` 全绿；骨架数据链路断言通过。
 
 ### Phase D：矩形 Vertex Pulling + GBuffer
 
-**目的**：矩形渲染管线输出到 GBuffer。
+**目的**：矩形渲染管线输出到 GBuffer；落地【最小矩形 demo】作为 GPU 管线首个可视化对照。
 
 **修改落点**：
 
 - `crates/voxel_render/src/shaders/rect_pull.wgsl`【新增】
 - `crates/voxel_render/src/gpu/draw_rect.rs`【新增】
 - `crates/voxel_render/src/gpu/gbuffer.rs`【新增】
+- `crates/voxel_render/examples/rect_demo.rs`【新增，骨架前置最小 demo】
 
 **具体工作**：
 
 1. 族参数常量表 + 矩形解码 → GBuffer 输出。
 2. 矩形渲染管线，每实体/每区域 draw。
 3. GBuffer 创建/绑定/清除。
+4. 【骨架前置】`rect_demo.rs`：单空间实体、仅矩形（完整方块墙面等）、无模板/无剔除/无调度器；数据走 `journal → rect_cache → region_surface → GpuEntityBuffers → rect_pull`，与旧 `bootstarp_demo` 同场景对照画面正确性。它是 Phase H `spatial_entities_demo` 的前身骨架，后续阶段在其上增量补模板/剔除/调度，不重复建设。
 
-**测试**：headless 读回 GBuffer，矩形四角/法线/材质正确。
+**测试**：headless 读回 GBuffer，矩形四角/法线/材质正确；`rect_demo` 与 `bootstarp_demo` 同场景矩形区域像素一致（冒烟）。
 
-**退出条件**：`cargo test -p voxel_render --lib gpu::draw_rect` 全绿；naga 校验通过。
+**退出条件**：`cargo test -p voxel_render --lib gpu::draw_rect` 全绿；naga 校验通过；`rect_demo` 可运行且矩形渲染正确。
 
 ### Phase E：模板三角形渲染 + GBuffer
 
@@ -771,8 +795,8 @@ Compute/上传只能写 `building`。提交 pass 只在以下条件全部成立�
 2. RenderScheduler（手写管理器：`entity_cull`/`lod_select`/`gpu_upload`/`draw_submit` 方法，游戏层手动调用）。
 3. 双向反馈通道。
 4. 实体注册/注销/编辑通知 API；预留装饰管线钩子。
-5. 多实体 Demo（空岛/载具/门，支持编辑/移动）。
-6. 删除旧模块：`bake.rs`、`cache.rs`（旧 MeshCache）、`encode.rs`、`mesh_types.rs`、`cpu/strips.rs`、`cpu/cache.rs` 条带路径。
+5. 多实体 Demo（空岛/载具/门，支持编辑/移动）：在 Phase D 的 `rect_demo` 骨架上扩写为 `spatial_entities_demo`，接入 MeshScheduler/RenderScheduler 双向反馈与多实体管理，**不另起炉灶**。
+6. 删除旧模块：`bake.rs`、`cache.rs`（旧 MeshCache）、`encode.rs`、`mesh_types.rs`、`cpu/strips.rs`、`cpu/cache.rs` 条带路径；同时删除 v1 示例 `bootstarp_demo.rs` 与纯 CPU 的 `model_demo.rs`（其神谕自检角色由 `cpu` 链路测试承接）。
 7. 更新 `lib.rs` re-export 与文档。
 
 **测试**：多实体渲染正确；异步网格化不阻塞帧；反馈影响优先级；编辑/移动/LOD 切换正常；性能达标。

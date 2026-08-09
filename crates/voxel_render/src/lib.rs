@@ -59,6 +59,7 @@ pub mod bake;
 pub mod cache;
 pub mod cpu;
 pub mod encode;
+pub mod gpu;
 pub mod mesh_types;
 pub mod shader;
 pub mod tables;

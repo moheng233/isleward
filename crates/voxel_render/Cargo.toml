@@ -14,6 +14,9 @@ bytemuck = { version = "1", features = ["derive"] }
 [dev-dependencies]
 # WGSL 校验测试用（shader 模块内嵌 WGSL 的语法/语义验证）。
 naga = { version = "30", features = ["wgsl-in"] }
+# headless GPU 测试基建（gpu::test_support）：驱动 request_adapter/request_device async。
+# bootstarp_render 有传递依赖，但 Rust 不消费传递依赖，需在此直接声明。
+pollster = "1"
 # 统计驱动微基准（Phase 0 基准护栏：`cargo bench -p voxel_render --bench surface_ir`）。
 criterion = "0.8"
 # bootstarp_demo 示例：bootstarp（winit 0.30 + wgpu 30），egui 提供 HUD。

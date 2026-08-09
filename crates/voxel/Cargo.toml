@@ -7,6 +7,7 @@ edition.workspace = true
 simba.workspace = true
 glam.workspace = true
 bitvec = "1.1.1"
+bytemuck = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 benchmark = "0.8.0"

@@ -12,6 +12,8 @@
 //! 64 字节，**每一行自动落在缓存线边界上**——任何沿行方向的 SIMD 加载都是
 //! 对齐的、单缓存线的、无撕裂的。这个性质由分配纪律一次性锁死，不靠运行时检查。
 
+use crate::model::{Aabb, I3, StorageKind};
+
 /// 存储区块每轴体素数（区块边长）。
 ///
 /// 所有跨 crate 的区块坐标换算都应使用该常量，而不是散落的 `32`。
@@ -128,8 +130,8 @@ const _: () = assert!(<Profile8 as RegionProfile>::BLOCKS_AXIS == STORAGE_REGION
 /// `Profile64 ↔ Profile2`、`Profile128 ↔ Profile4`、`Profile256 ↔ Profile8`
 /// （见 [`MergeProfile::profile_of_region`]）。
 ///
-/// `from_aabb`（按实体 AABB 选择 profile）属 Phase C `gpu/merge_profile.rs`，
-/// 本阶段不提供。
+/// [`MergeProfile::from_aabb`]（按实体 AABB 选择 profile）在本 crate 提供
+/// 规则语义；渲染侧 `voxel_render::gpu::merge_profile` 为调用入口。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MergeProfile {
     /// 32³ 合并区域（每轴 1 个存储区块）。
@@ -206,6 +208,36 @@ impl MergeProfile {
             MergeProfile::Profile64 => RegionProfileConsts::of::<Profile2>(),
             MergeProfile::Profile128 => RegionProfileConsts::of::<Profile4>(),
             MergeProfile::Profile256 => RegionProfileConsts::of::<Profile8>(),
+        }
+    }
+
+    /// 按实体内容 AABB 选择合并区域 profile（PLAN §1.2 决策 4 / §4.1）。
+    ///
+    /// 实体级、**内容无关**：不看密度/材质，只取最大轴跨度（边界含，即
+    /// `aabb.span() + 1`），选能容纳它的最小 profile：
+    ///
+    /// | 最大轴体素数 | profile |
+    /// |---|---|
+    /// | ≤ 32 | [`MergeProfile::Profile32`] |
+    /// | ≤ 64 | [`MergeProfile::Profile64`] |
+    /// | ≤ 128 | [`MergeProfile::Profile128`] |
+    /// | > 128 | [`MergeProfile::Profile256`] |
+    ///
+    /// `storage_kind` 参与决策但当前不降级：`Slab`（稀疏/小体积存储）与
+    /// `RegionTable` 走同一 span 规则；跨度超过 256 仍返回
+    /// [`MergeProfile::Profile256`]，多区域拆分由渲染侧
+    /// `voxel_render::gpu::merge_regions_for_aabb` 负责。
+    #[inline]
+    pub fn from_aabb(aabb: Aabb, storage_kind: StorageKind) -> Self {
+        // Phase C 第一切片：Slab/RegionTable 同规则（Slab 的稀疏降级留给后续
+        // 切片）；显式消费参数以把决策点固定在签名上。
+        let _ = storage_kind;
+        let max_extent = (aabb.span() + I3::ONE).max_element();
+        match max_extent {
+            0..=32 => Self::Profile32,
+            33..=64 => Self::Profile64,
+            65..=128 => Self::Profile128,
+            _ => Self::Profile256,
         }
     }
 }
@@ -366,5 +398,93 @@ mod tests {
             assert!(voxels <= 256, "区域域不得超过编码位段上界 256");
             assert_eq!(blocks.trailing_zeros(), region_shift);
         }
+    }
+
+    /// [`MergeProfile::from_aabb`] 按最大轴跨度（边界含）选能容纳的最小
+    /// profile：32/64/128 为临界值，>128 全部归 Profile256（含超 256 的
+    /// 巨型实体，多区域拆分由渲染侧负责）。Slab/RegionTable 同规则。
+    #[test]
+    fn from_aabb_selects_minimal_profile_by_extent() {
+        let cases = [
+            // (轴跨度 = max - min + 1, 期望 profile)
+            (1, MergeProfile::Profile32),
+            (32, MergeProfile::Profile32),
+            (33, MergeProfile::Profile64),
+            (64, MergeProfile::Profile64),
+            (65, MergeProfile::Profile128),
+            (128, MergeProfile::Profile128),
+            (129, MergeProfile::Profile256),
+            (256, MergeProfile::Profile256),
+            (257, MergeProfile::Profile256),
+        ];
+        for &(extent, expected) in &cases {
+            let aabb = Aabb {
+                min: I3::ZERO,
+                max: I3::new(extent - 1, 0, 0),
+            };
+            assert_eq!(
+                MergeProfile::from_aabb(aabb, StorageKind::Slab),
+                expected,
+                "Slab extent {extent}"
+            );
+            assert_eq!(
+                MergeProfile::from_aabb(aabb, StorageKind::RegionTable),
+                expected,
+                "RegionTable extent {extent}"
+            );
+        }
+    }
+
+    /// 负坐标 Aabb 不改变选择规则：span 只依赖 `max - min`，选择对平移不变。
+    #[test]
+    fn from_aabb_is_translation_invariant() {
+        let origin = Aabb {
+            min: I3::ZERO,
+            max: I3::new(63, 7, 3),
+        };
+        let shifted = Aabb {
+            min: I3::new(-1000, 3, -50),
+            max: I3::new(-937, 10, -47),
+        };
+        // 两盒跨度均为 (64, 8, 4) → Profile64。
+        assert_eq!(
+            MergeProfile::from_aabb(origin, StorageKind::RegionTable),
+            MergeProfile::Profile64
+        );
+        assert_eq!(
+            MergeProfile::from_aabb(shifted, StorageKind::RegionTable),
+            MergeProfile::Profile64
+        );
+    }
+
+    /// 选出的 profile 能容纳实体（voxels_axis ≥ 各轴跨度 ≤ 256 时）；跨度
+    /// 超 256 属巨型实体，仍返回 Profile256（多区域拆分由渲染侧
+    /// `merge_regions_for_aabb` 负责，不要求单个区域容纳）。空盒不 panic
+    /// （空盒 span + 1 = (0,0,0) → Profile32）。
+    #[test]
+    fn from_aabb_picks_containing_profile_for_arbitrary_aabb() {
+        for &(min, max) in &[
+            (I3::new(-100, 5, -300), I3::new(80, 90, 400)),
+            (I3::new(-512, -512, -512), I3::new(-1, -1, -1)),
+            (I3::new(1, 1, 1), I3::new(1, 1, 1)),
+        ] {
+            let aabb = Aabb { min, max };
+            let profile = MergeProfile::from_aabb(aabb, StorageKind::Slab);
+            let extent = aabb.span() + I3::ONE;
+            let max_extent = extent.x.max(extent.y).max(extent.z);
+            if max_extent <= 256 {
+                assert!(
+                    profile.voxels_axis() as i32 >= max_extent,
+                    "profile {profile:?} voxels_axis {} < 跨度 {max_extent}",
+                    profile.voxels_axis()
+                );
+            } else {
+                assert_eq!(profile, MergeProfile::Profile256, "超 256 仍 Profile256");
+            }
+        }
+        assert_eq!(
+            MergeProfile::from_aabb(Aabb::EMPTY, StorageKind::Slab),
+            MergeProfile::Profile32
+        );
     }
 }

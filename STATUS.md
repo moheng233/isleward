@@ -7,6 +7,8 @@
 
 **Phase A 完成**（自适应 MergeProfile + CPU 直接矩形）——`RegionProfile` 泛型化（Profile1/2/4/8）落地、编辑驱动直接矩形生成与增量缓存（rect_builder/rect_cache）发布、条带路径删除、增量矩形与全量 oracle 逐字节一致。
 
+**Phase B/C 完成**（2026-08-09）：Phase B 模板 CPU 预展开（`cpu::template_mesh`）与 Phase C GPU ABI 与实体缓冲（`gpu::{abi, merge_profile, entity_buffers}` + 无 surface headless 测试基建）均已实现并通过结算验收，v2 实施已推进到 Phase D（矩形 Vertex Pulling + GBuffer）。
+
 **计划已转向 v2**（2026-08-09）：废弃 v1 的 GPU G0-G6 平面展开/合并路线，改为“**CPU 直接矩形生成 + 自适应实体合并 + 全局调度**”。新计划见 [PLAN.md](crates/voxel_render/PLAN.md) v2，核心变化：
 
 - **跳过 GPU 平面展开/合并**：GPU 不再执行 G0-G6 compute 网格化，合并逻辑全部留在 CPU。
@@ -26,8 +28,8 @@ Phase 3 CPU 区域展开和合并 oracle . ✅ 完成（v1，保留为全量对�
 
 v2 新阶段（PLAN.md v2 §15）：
 Phase A 自适应 MergeProfile + CPU 直接矩形 ✅ 完成
-Phase B 模板 CPU 预展开 ................... ⬜ 未开始
-Phase C GPU ABI 与实体缓冲 ................ ⬜ 未开始
+Phase B 模板 CPU 预展开 ................... ✅ 完成
+Phase C GPU ABI 与实体缓冲 ................ ✅ 完成
 Phase D 矩形 Vertex Pulling + GBuffer ..... ⬜ 未开始
 Phase E 模板三角形渲染 + GBuffer .......... ⬜ 未开始
 Phase F Compute 剔除 + Indirect ........... ⬜ 未开始
@@ -176,13 +178,54 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 
 ⚠ profile32 oracle(416µs) 远快于 rebuild_full(28.8ms)、incremental/profile256 单版本 3.6ms 偏高——两者语义/性能矛盾待诊断（见下一步）。
 
-## 下一步（v2 Phase B）
+### Phase B：模板 CPU 预展开 ✅（v2）
 
-1. `crates/voxel/src/shape/template.rs`：补三角形法线/UV/簇位标注
-2. `crates/voxel_render/src/cpu/template_mesh.rs`【新增】：`TemplateInstance` → `CpuTemplateMesh`（顶点/索引，`visible_face_mask` 过滤）
-3. 测试：模板三角形与神谕几何一致、法线外向、无退化
+**目标**：模板实例 CPU 预展开为三角形顶点/索引，不再上传 `SHAPE_TEMPLATES` 到 GPU 做解析重建。
 
-退出条件：`cargo test -p voxel_render --lib cpu::template_mesh` 全绿。
+落点：
+
+- `crates/voxel_render/src/cpu/template_mesh.rs`【新增】：`build_template_mesh(&[TemplateInstance]) -> CpuTemplateMesh`
+  - 几何来源：`SHAPE_TEMPLATES[shape]`（权威三角形）+ `SHAPE_FACES[shape].triangle_mask_bits`（平行同序同长过滤标注），发射 ⟺ `mask_bit & visible_face_mask != 0`
+  - 顶点数组 `[f32;3]`/`[f32;2]`；UV = 确定性切向投影（按法线绝对值主轴 x→y→z tie-break）；material = `key.0 as u8`
+  - 索引紧凑重编号
+- `crates/voxel_render/src/cpu/mod.rs`：导出 `{CpuTemplateMesh, TemplateVertex, build_template_mesh}`
+
+**测试/验证**：`cargo test -p voxel_render --lib cpu::template_mesh` 10 测试全绿；lib 65 全绿；clippy 零告警。
+
+### Phase C：GPU ABI 与实体缓冲 ✅（v2）
+
+**目标**：锁定 GPU 侧 POD ABI 与每实体 GPU 缓冲（矩形/模板/key 表），打通 CPU 数据上传/读回链路。
+
+落点：
+
+- `crates/voxel_render/src/gpu/merge_profile.rs`【新增】：`select_profile` 薄封装 voxel `MergeProfile::from_aabb` + `merge_regions_for_aabb`——体素 >> (BLOCK_SHIFT+region_shift)，负坐标算术右移 floor，区域并集恰好覆盖 AABB
+- `crates/voxel_render/src/gpu/abi.rs`【新增】：`GpuTemplateVertex` 36B / `EntityTransformUniform` 80B / `DrawIndirectArgs` 16B 三 POD，编译期 const 断言 + 运行期测试双份锁 size/align/offset
+- `crates/voxel_render/src/gpu/entity_buffers.rs`【新增】：`GpuEntityBuffers` 四缓冲
+  - rect STORAGE+COPY_DST 8B/条、模板 VBO VERTEX+COPY_DST 36B/顶点、IBO INDEX+COPY_DST、key 表 STORAGE+COPY_DST 16B/键 `GpuMergeKey`
+  - `EntityRenderState` active/building 双缓冲 + `commit_building`：`BuildToken` source_id/dependency_revision/build_epoch 逐字段比对 + target_revision 单调性防御，拒绝保留原 active/building
+  - `RetiredQueue` SubmissionId 延迟回收，真实 submission 驱动留 Phase D/F
+- `crates/voxel_render/src/gpu/test_support/headless.rs`【新增】（`#[cfg(test)]` 无 surface headless device 基建；无 GPU 环境 `eprintln` skip 原因后 return，不静默通过）
+- voxel 侧：`MergeProfile::from_aabb`（最大轴跨度+1 分档 32/64/128/256，>128 一律 256；超 256 巨型实体多区域拆分归渲染侧）
+- **RecordWords 去薄包装**（用户决策）：`RecordWords` 直接派生 `bytemuck::Pod/Zeroable`（voxel 正式依赖 bytemuck，定位为零成本序列化依赖、非渲染依赖，「零渲染依赖」纪律保持）；删除 `GpuRecordWords` 薄包装及 From impl；`GpuEntityBuffers::build` 的 rects 参数直接 `&[RecordWords]`，消除转换拷贝；PLAN.md §3.2/§9.1/Phase C 第 1 条三处契约同步
+
+**测试/验证**：`cargo test -p voxel_render --lib gpu::abi` 3 passed（退出条件）；gpu 模块 20 passed 全部真实执行（本环境 llvmpipe/lavapipe 软渲染可用，6 个真实 device 测试无跳过，含 write_buffer→compute→map_async 完整字节链路逐字断言）；`cargo test -p voxel -p voxel_render --all-targets` voxel 176 + voxel_render 85 + perf 4 全绿（3 ignored 为预置 SIMD 性能基准）；`cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` 零告警。
+
+**结算说明**：骨架数据链路（demo 切 `journal → rect_cache → region_surface` 的 dump 断言）由策划裁定划入 Phase D rect_demo 范围，Phase C 结算豁免。
+
+**遗留风险**（不阻断，Phase D 关注）：
+
+- ① `merge_regions_for_aabb` 的 count 为 i32 三轴乘积，超大实体理论溢出 → `with_capacity` 负值 panic，建议 Phase D 加 `debug_assert`
+- ② `commit_building` 单调性只比 target_revision、不校验 source_id 一致性（注释已声明为调用方职责）
+- ③ size 0 STORAGE buffer 绑定仅 llvmpipe 下验证过
+
+## 下一步（v2 Phase D）
+
+1. `crates/voxel_render/src/shaders/rect_pull.wgsl`【新增】：族参数常量表 + 矩形 Vertex Pulling 解码 → GBuffer
+2. `crates/voxel_render/src/gpu/draw_rect.rs`【新增】：矩形渲染管线，每实体/每区域 draw
+3. `crates/voxel_render/src/gpu/gbuffer.rs`【新增】：GBuffer 创建/绑定/清除
+4. `crates/voxel_render/examples/rect_demo.rs`【新增，骨架前置最小 demo】：单空间实体、仅矩形（完整方块墙面等）、无模板/无剔除/无调度器；数据走 `journal → rect_cache → region_surface → GpuEntityBuffers → rect_pull`，与 `bootstarp_demo` 同场景对照画面正确性，承接 Phase C 豁免的骨架数据链路断言
+
+退出条件：`cargo test -p voxel_render --lib gpu::draw_rect` 全绿；naga 校验通过；`rect_demo` 可运行且矩形渲染正确。
 
 ## 已知坑（勿重犯）
 
@@ -204,3 +247,10 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 - **Rust 默认类型参数仅对类型位置生效**：表达式路径（`PlaneGrid::new`/`PlaneGrid::AXIS_LEN`）必须显式 `PlaneGrid::<P>` 或经类型别名
 - **`PlaneReader` 切向原点数组必须按坐标轴下标存放**（`[origin[0], origin[1], origin[2]]`）：禁止按 (u,v,n) 顺序写入——轴置换会让特定法线族误读邻居区块原点、平面被误判为空（Phase A 实测 X 法线族中招）
 - **键表簿记字段（如 `CachedRectPlane.source_revision`）不属于一致性指纹**：增量==全量断言只比较几何内容/key_table/target_revision
+- **Rust 2024 edition 闭包绑定模式变更**：`filter(|(_, &m)| ...)` 报 "reference pattern not allowed when implicitly borrowing"，须 `.iter().copied().enumerate()` 后 `filter(|&(_, m)| ...)`
+- **`TemplateInstance.template_id` 为 u16 而 shape 为 u8**：测试 helper 构造须 `template_id: shape as u16`
+- **glam 多版本并存（0.30/0.31/0.32/0.33.3）**：测试中 `use glam::Vec3` 与 voxel 返回类型一致可用；正式代码不写 glam 类型注解
+- **Rust 不消费传递依赖**：pollster 虽是 bootstarp_render 传递依赖，dev-dependencies 仍须直接声明
+- **headless device**：`Instance::new_without_display_handle()` + `request_adapter(compatible_surface: None)`；storage/compute/indirect 是 wgpu 核心能力，无需额外 feature
+- **`RecordWords` 已直接派生 bytemuck::Pod**（voxel 依赖 bytemuck）；不要再为其新增薄包装
+- **`merge_regions_for_aabb` 的 count 为 i32 三轴乘积**：超大实体理论溢出 → `with_capacity` 负值 panic；Phase D 加 `debug_assert`

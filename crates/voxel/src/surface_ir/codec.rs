@@ -132,16 +132,15 @@ impl KeyTable {
     }
 }
 
-/// 64 位记录的物理两个字布局（CPU↔GPU 通用 POD）。
+/// 64 位记录的物理两个字布局（CPU↔GPU 共享 POD）。
 ///
-/// 不派生 `bytemuck::Pod`/`Zeroable`——`voxel` crate 保持**零渲染依赖**
-/// （PLAN §3.1 surface_ir 不依赖 wgpu/rayon/serde/网络）。
-/// `voxel_render` 侧如需 `bytemuck::Pod` 可用
-/// `bytemuck::Pod::zeroed()` + `copy_from_slice` 包一层，或在该 crate 内
-/// 定义薄包装 `GpuRecordWords { lo: u32, hi: u32 }` 并派生 derive——本类型
-/// 只保证 `#[repr(C)]` + 字段顺序，使 `from_bytes`/`to_bytes` 字节一致。
+/// 直接派生 `bytemuck::Pod`/`Zeroable`：`RecordWords` 是 CPU↔GPU 共享的
+/// POD，上传/读回直接用 `bytemuck::cast_slice`/`bytes_of`，无需渲染侧
+/// 薄包装或转换拷贝。bytemuck 是零成本序列化依赖（非渲染依赖，与
+/// wgpu/rayon 不同类），voxel 保持**零渲染依赖**纪律不变（PLAN §3.1
+/// surface_ir 不依赖 wgpu/rayon/serde/网络）。
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RecordWords {
     /// 低 32 位。
     pub lo: u32,
@@ -414,6 +413,7 @@ impl RecordWords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytemuck::Zeroable;
 
     fn sample_key() -> MergeKey {
         MergeKey {
@@ -468,6 +468,27 @@ mod tests {
     fn record_words_size_is_eight_bytes() {
         assert_eq!(std::mem::size_of::<RecordWords>(), 8);
         assert_eq!(std::mem::size_of::<[RecordWords; 4]>(), 32);
+    }
+
+    /// `bytemuck::Pod` 字节级往返：`bytes_of` → `from_bytes` 无损，且
+    /// 字节序假设（小端）与 `Zeroable::zeroed()` 一并锁定。
+    #[test]
+    fn record_words_bytemuck_bytes_roundtrip() {
+        let words = RecordWords {
+            lo: 0xDEAD_BEEF,
+            hi: 0x0123_4567,
+        };
+        let bytes = bytemuck::bytes_of(&words);
+        assert_eq!(
+            bytes,
+            [0xEF, 0xBE, 0xAD, 0xDE, 0x67, 0x45, 0x23, 0x01]
+        );
+        let back: RecordWords = *bytemuck::from_bytes(bytes);
+        assert_eq!(back, words);
+        assert_eq!(
+            RecordWords::zeroed(),
+            RecordWords { lo: 0, hi: 0 }
+        );
     }
 
     /// Profile256（默认路径）的 256 边界 roundtrip：起点/行列/宽高/层边界。

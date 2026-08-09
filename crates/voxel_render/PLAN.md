@@ -130,7 +130,7 @@ crates/voxel_render/src/
 │   └── source_arena.rs     # 保留 SubmissionId，用于 GPU buffer 回收
 ├── gpu/
 │   ├── mod.rs
-│   ├── abi.rs              # 【新增】POD ABI（GpuRecordWords、GpuTemplateVertex、EntityTransformUniform、DrawIndirectArgs）
+│   ├── abi.rs              # 【新增】POD ABI（RecordWords 复用 voxel::surface_ir、GpuTemplateVertex、EntityTransformUniform、DrawIndirectArgs）
 │   ├── entity_buffers.rs   # 【新增】每实体矩形/模板/key 表 buffer 管理
 │   ├── merge_profile.rs    # 【新增】按实体 AABB 选择 profile，计算区域划分
 │   ├── gbuffer.rs          # 【新增】GBuffer 创建/绑定/清除
@@ -428,12 +428,9 @@ GPU 每实体一个模板 VBO/IBO，直接 `draw_indexed` 或并入 GBuffer 管�
 GPU ABI 只使用标量和 `[u32; N]`/`[f32; N]`，避免 `vec3` 对齐差异：
 
 ```rust
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct GpuRecordWords {
-    pub lo: u32,
-    pub hi: u32,
-}
+// 矩形记录 64 位位段：直接复用 voxel::surface_ir::RecordWords（已派生
+// bytemuck::Pod/Zeroable），渲染侧不再定义 GpuRecordWords 薄包装。
+pub struct RecordWords { pub lo: u32, pub hi: u32 } // voxel::surface_ir，已派生 Pod
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -687,7 +684,7 @@ Phase H：骨架扩写为 spatial_entities_demo（多实体 + 调度器），删
 
 **具体工作**：
 
-1. POD 定义（`GpuRecordWords`、`GpuTemplateVertex`、`EntityTransformUniform`、`DrawIndirectArgs`）。
+1. POD 定义（`RecordWords` 复用 voxel、`GpuTemplateVertex`、`EntityTransformUniform`、`DrawIndirectArgs`）。
 2. 每实体矩形/模板/key 表 buffer 创建/更新/回收。
 3. 按实体 AABB 选择 profile，计算区域划分。
 

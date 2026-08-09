@@ -19,7 +19,7 @@
 use core::hash::{BuildHasherDefault, Hasher};
 use std::collections::HashMap;
 
-use crate::{BLOCK_SIZE, DefaultRegionProfile, RegionProfile, STORAGE_REGION_BLOCKS_AXIS, STORAGE_REGION_SHIFT};
+use crate::{BLOCK_SIZE, STORAGE_REGION_BLOCKS_AXIS, STORAGE_REGION_SHIFT};
 
 pub use glam::IVec3 as I3;
 
@@ -45,7 +45,9 @@ pub trait I3Ops {
 impl I3Ops for I3 {
     #[inline]
     fn block(self) -> Self {
-        self >> Self::splat(<DefaultRegionProfile as RegionProfile>::BLOCK_SHIFT as i32)
+        // 区块尺寸固定为 32³，与渲染 profile 无关（各 profile 的 BLOCK_SHIFT
+        // 恒为 5，见 consts 编译期断言）。
+        self >> Self::splat(crate::BLOCK_SHIFT as i32)
     }
 
     #[inline]
@@ -296,6 +298,44 @@ mod tests {
                 block & I3::splat(<Profile as RegionProfile>::BLOCKS_AXIS as i32 - 1),
                 "区块 {block:?} 的默认 profile 区域内偏移不一致"
             );
+        }
+    }
+
+    /// 四个渲染 profile（32³/64³/128³/256³）的编译期常量断言。
+    #[test]
+    fn all_region_profiles_have_expected_constants() {
+        use crate::{Profile1, Profile2, Profile4, Profile8, RegionProfile};
+
+        assert_eq!(<Profile1 as RegionProfile>::BLOCKS_AXIS, 1);
+        assert_eq!(<Profile1 as RegionProfile>::VOXELS_AXIS, 32);
+        assert_eq!(<Profile1 as RegionProfile>::BLOCK_SHIFT, 5);
+        assert_eq!(<Profile1 as RegionProfile>::REGION_SHIFT, 0);
+
+        assert_eq!(<Profile2 as RegionProfile>::BLOCKS_AXIS, 2);
+        assert_eq!(<Profile2 as RegionProfile>::VOXELS_AXIS, 64);
+        assert_eq!(<Profile2 as RegionProfile>::BLOCK_SHIFT, 5);
+        assert_eq!(<Profile2 as RegionProfile>::REGION_SHIFT, 1);
+
+        assert_eq!(<Profile4 as RegionProfile>::BLOCKS_AXIS, 4);
+        assert_eq!(<Profile4 as RegionProfile>::VOXELS_AXIS, 128);
+        assert_eq!(<Profile4 as RegionProfile>::BLOCK_SHIFT, 5);
+        assert_eq!(<Profile4 as RegionProfile>::REGION_SHIFT, 2);
+
+        assert_eq!(<Profile8 as RegionProfile>::BLOCKS_AXIS, 8);
+        assert_eq!(<Profile8 as RegionProfile>::VOXELS_AXIS, 256);
+        assert_eq!(<Profile8 as RegionProfile>::BLOCK_SHIFT, 5);
+        assert_eq!(<Profile8 as RegionProfile>::REGION_SHIFT, 3);
+
+        // 区块换算与 profile 无关：任何 profile 的 BLOCK_SHIFT 都等于
+        // crate::BLOCK_SHIFT（= 5），block() 用 crate::BLOCK_SHIFT 而非
+        // 绑定默认 profile。
+        for shift in [
+            <Profile1 as RegionProfile>::BLOCK_SHIFT,
+            <Profile2 as RegionProfile>::BLOCK_SHIFT,
+            <Profile4 as RegionProfile>::BLOCK_SHIFT,
+            <Profile8 as RegionProfile>::BLOCK_SHIFT,
+        ] {
+            assert_eq!(shift, crate::BLOCK_SHIFT);
         }
     }
 

@@ -33,18 +33,63 @@ pub const SIZE: usize = BLOCK_SIZE;
 ///
 /// 区域不是存储层的动态配置：它定义条带和矩形 IR 的最大局部坐标范围。
 /// `voxel` 只提供 profile 契约，不依赖任何渲染或 GPU 类型。
+///
+/// 四个固定 profile 对应四种区域尺寸（32³/64³/128³/256³，PLAN §4.1）：
+///
+/// | profile | 每轴区块 | 每轴体素 | REGION_SHIFT |
+/// |---|---|---|---|
+/// | [`Profile1`] | 1 | 32 | 0 |
+/// | [`Profile2`] | 2 | 64 | 1 |
+/// | [`Profile4`] | 4 | 128 | 2 |
+/// | [`Profile8`] | 8 | 256 | 3 |
+///
+/// 仅 [`Profile8`]（默认）与存储层 [`RegionKey`](crate::model::RegionKey) 的
+/// 区域尺寸恒等（[`STORAGE_REGION_BLOCKS_AXIS`]）。
 pub trait RegionProfile {
     /// 每轴包含的 32^3 存储区块数。
     const BLOCKS_AXIS: usize;
     /// 每轴区域局部体素数。
     const VOXELS_AXIS: usize;
-    /// 体素坐标到区块坐标的算术右移量。
+    /// 体素坐标到区块坐标的算术右移量（恒为 [`BLOCK_SHIFT`]，与 profile 无关）。
     const BLOCK_SHIFT: u32;
     /// 区块坐标到区域坐标的算术右移量。
     const REGION_SHIFT: u32;
 }
 
-/// 首个固定区域 profile：每轴 8 个区块，即 256^3 体素。
+/// 32³ 区域 profile：每轴 1 个存储区块。
+#[derive(Clone, Copy, Debug)]
+pub enum Profile1 {}
+
+impl RegionProfile for Profile1 {
+    const BLOCKS_AXIS: usize = 1;
+    const VOXELS_AXIS: usize = BLOCK_SIZE * Self::BLOCKS_AXIS;
+    const BLOCK_SHIFT: u32 = BLOCK_SHIFT;
+    const REGION_SHIFT: u32 = Self::BLOCKS_AXIS.trailing_zeros();
+}
+
+/// 64³ 区域 profile：每轴 2 个存储区块。
+#[derive(Clone, Copy, Debug)]
+pub enum Profile2 {}
+
+impl RegionProfile for Profile2 {
+    const BLOCKS_AXIS: usize = 2;
+    const VOXELS_AXIS: usize = BLOCK_SIZE * Self::BLOCKS_AXIS;
+    const BLOCK_SHIFT: u32 = BLOCK_SHIFT;
+    const REGION_SHIFT: u32 = Self::BLOCKS_AXIS.trailing_zeros();
+}
+
+/// 128³ 区域 profile：每轴 4 个存储区块。
+#[derive(Clone, Copy, Debug)]
+pub enum Profile4 {}
+
+impl RegionProfile for Profile4 {
+    const BLOCKS_AXIS: usize = 4;
+    const VOXELS_AXIS: usize = BLOCK_SIZE * Self::BLOCKS_AXIS;
+    const BLOCK_SHIFT: u32 = BLOCK_SHIFT;
+    const REGION_SHIFT: u32 = Self::BLOCKS_AXIS.trailing_zeros();
+}
+
+/// 最大固定区域 profile：每轴 8 个区块，即 256³ 体素。
 #[derive(Clone, Copy, Debug)]
 pub enum Profile8 {}
 
@@ -58,9 +103,112 @@ impl RegionProfile for Profile8 {
 /// 当前默认渲染区域 profile。
 pub type DefaultRegionProfile = Profile8;
 
-const _: () = assert!(<Profile8 as RegionProfile>::VOXELS_AXIS <= 256);
+// 每个 profile 的编译期不变量：区域域 ≤ 编码位段上界 256、区块边长 2 的幂、
+// 区域域 = 区块边长 × 存储区块尺寸。
+const _: () = assert!(<Profile1 as RegionProfile>::VOXELS_AXIS == BLOCK_SIZE * <Profile1 as RegionProfile>::BLOCKS_AXIS);
+const _: () = assert!(<Profile1 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
+const _: () = assert!(<Profile1 as RegionProfile>::VOXELS_AXIS <= 256);
+const _: () = assert!(<Profile2 as RegionProfile>::VOXELS_AXIS == BLOCK_SIZE * <Profile2 as RegionProfile>::BLOCKS_AXIS);
+const _: () = assert!(<Profile2 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
+const _: () = assert!(<Profile2 as RegionProfile>::VOXELS_AXIS <= 256);
+const _: () = assert!(<Profile4 as RegionProfile>::VOXELS_AXIS == BLOCK_SIZE * <Profile4 as RegionProfile>::BLOCKS_AXIS);
+const _: () = assert!(<Profile4 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
+const _: () = assert!(<Profile4 as RegionProfile>::VOXELS_AXIS <= 256);
+const _: () = assert!(<Profile8 as RegionProfile>::VOXELS_AXIS == BLOCK_SIZE * <Profile8 as RegionProfile>::BLOCKS_AXIS);
 const _: () = assert!(<Profile8 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
+const _: () = assert!(<Profile8 as RegionProfile>::VOXELS_AXIS <= 256);
+// 存储层契约：仅默认 profile（= 存储层 RegionKey 区域尺寸）与
+// STORAGE_REGION_BLOCKS_AXIS 恒等；Profile1/2/4 的 BLOCKS_AXIS 为 1/2/4。
 const _: () = assert!(<Profile8 as RegionProfile>::BLOCKS_AXIS == STORAGE_REGION_BLOCKS_AXIS);
+
+/// 运行期区域 profile：按空间实体大小选择的合并区域尺寸（PLAN §4.1）。
+///
+/// 存储区块固定为 32³；渲染合并区域通过本枚举选择 32³/64³/128³/256³。
+/// 与编译期 [`RegionProfile`] 的对应关系：`Profile32 ↔ Profile1`、
+/// `Profile64 ↔ Profile2`、`Profile128 ↔ Profile4`、`Profile256 ↔ Profile8`
+/// （见 [`MergeProfile::profile_of_region`]）。
+///
+/// `from_aabb`（按实体 AABB 选择 profile）属 Phase C `gpu/merge_profile.rs`，
+/// 本阶段不提供。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MergeProfile {
+    /// 32³ 合并区域（每轴 1 个存储区块）。
+    Profile32,
+    /// 64³ 合并区域（每轴 2 个存储区块）。
+    Profile64,
+    /// 128³ 合并区域（每轴 4 个存储区块）。
+    Profile128,
+    /// 256³ 合并区域（每轴 8 个存储区块；默认，与存储层 RegionKey 对齐）。
+    Profile256,
+}
+
+/// 运行期 profile 对应的编译期 [`RegionProfile`] 关联常量集合。
+///
+/// [`MergeProfile`] 是运行期枚举；Rust 不允许函数返回异构的 profile
+/// **类型**，因此 [`MergeProfile::profile_of_region`] 以 `match` 把运行期
+/// 变体映射为对应编译期 profile 的关联常量值（等价于在各分支内读取
+/// `<ProfileN as RegionProfile>::VOXELS_AXIS` 等常量）。需要真正的编译期
+/// 类型分派（`P` 静态已知）时，请对 [`MergeProfile`] 做 `match` 并在分支
+/// 内直接使用对应 profile 的关联常量。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RegionProfileConsts {
+    /// 每轴包含的 32³ 存储区块数。
+    pub blocks_axis: usize,
+    /// 每轴区域局部体素数。
+    pub voxels_axis: usize,
+    /// 体素坐标到区块坐标的算术右移量。
+    pub block_shift: u32,
+    /// 区块坐标到区域坐标的算术右移量。
+    pub region_shift: u32,
+}
+
+impl RegionProfileConsts {
+    /// 从编译期 [`RegionProfile`] 类型读取关联常量。
+    #[inline]
+    pub const fn of<P: RegionProfile>() -> Self {
+        Self {
+            blocks_axis: P::BLOCKS_AXIS,
+            voxels_axis: P::VOXELS_AXIS,
+            block_shift: P::BLOCK_SHIFT,
+            region_shift: P::REGION_SHIFT,
+        }
+    }
+}
+
+impl MergeProfile {
+    /// 运行期 profile 对应的区域边长（每轴体素数）。
+    #[inline]
+    pub const fn voxels_axis(self) -> u16 {
+        self.profile_of_region().voxels_axis as u16
+    }
+
+    /// 运行期 profile 对应的每轴存储区块数。
+    #[inline]
+    pub const fn blocks_axis(self) -> u16 {
+        self.profile_of_region().blocks_axis as u16
+    }
+
+    /// 区块坐标到区域坐标的算术右移量（`log2(blocks_axis)`）。
+    #[inline]
+    pub const fn region_shift(self) -> u32 {
+        self.profile_of_region().region_shift
+    }
+
+    /// 运行期 profile → 对应编译期 [`RegionProfile`] 类型常量（match 分派）。
+    ///
+    /// 直接以 `match` 返回对应 profile 的关联常量集合（PLAN §4.1：
+    /// "match 返回对应 RegionProfile 类型常量"）；各分支等价于
+    /// `RegionProfileConsts::of::<ProfileN>()`。
+    #[inline]
+    pub const fn profile_of_region(self) -> RegionProfileConsts {
+        match self {
+            MergeProfile::Profile32 => RegionProfileConsts::of::<Profile1>(),
+            MergeProfile::Profile64 => RegionProfileConsts::of::<Profile2>(),
+            MergeProfile::Profile128 => RegionProfileConsts::of::<Profile4>(),
+            MergeProfile::Profile256 => RegionProfileConsts::of::<Profile8>(),
+        }
+    }
+}
 /// 每行体素数（也是每平面行数）。
 pub const ROW_LEN: usize = SIZE;
 /// 每平面行数。
@@ -158,4 +306,65 @@ pub const fn row_plane(row: usize) -> usize {
 #[inline]
 pub const fn row_in_plane(row: usize) -> usize {
     row % ROWS_PER_PLANE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`MergeProfile`] 各变体的运行期常量与编译期 profile 关联常量一致。
+    #[test]
+    fn merge_profile_constants_match_region_profiles() {
+        assert_eq!(MergeProfile::Profile32.voxels_axis(), 32);
+        assert_eq!(MergeProfile::Profile32.blocks_axis(), 1);
+        assert_eq!(MergeProfile::Profile32.region_shift(), 0);
+        assert_eq!(MergeProfile::Profile64.voxels_axis(), 64);
+        assert_eq!(MergeProfile::Profile64.blocks_axis(), 2);
+        assert_eq!(MergeProfile::Profile64.region_shift(), 1);
+        assert_eq!(MergeProfile::Profile128.voxels_axis(), 128);
+        assert_eq!(MergeProfile::Profile128.blocks_axis(), 4);
+        assert_eq!(MergeProfile::Profile128.region_shift(), 2);
+        assert_eq!(MergeProfile::Profile256.voxels_axis(), 256);
+        assert_eq!(MergeProfile::Profile256.blocks_axis(), 8);
+        assert_eq!(MergeProfile::Profile256.region_shift(), 3);
+
+        // 运行期分派返回对应编译期 profile 的关联常量。
+        assert_eq!(
+            MergeProfile::Profile32.profile_of_region(),
+            RegionProfileConsts::of::<Profile1>()
+        );
+        assert_eq!(
+            MergeProfile::Profile64.profile_of_region(),
+            RegionProfileConsts::of::<Profile2>()
+        );
+        assert_eq!(
+            MergeProfile::Profile128.profile_of_region(),
+            RegionProfileConsts::of::<Profile4>()
+        );
+        assert_eq!(
+            MergeProfile::Profile256.profile_of_region(),
+            RegionProfileConsts::of::<Profile8>()
+        );
+
+        // 编译期常量与存储层约定。
+        assert_eq!(<Profile8 as RegionProfile>::VOXELS_AXIS, 256);
+        assert_eq!(<Profile8 as RegionProfile>::BLOCKS_AXIS, STORAGE_REGION_BLOCKS_AXIS);
+        assert_eq!(<Profile8 as RegionProfile>::REGION_SHIFT, STORAGE_REGION_SHIFT);
+    }
+
+    /// 四个 profile 的编译期常量组合（区块边长 × 存储区块尺寸 = 区域边长）。
+    #[test]
+    fn all_profiles_have_power_of_two_axis_counts() {
+        for (blocks, voxels, region_shift) in [
+            (1usize, 32usize, 0u32),
+            (2, 64, 1),
+            (4, 128, 2),
+            (8, 256, 3),
+        ] {
+            assert!(blocks.is_power_of_two());
+            assert_eq!(blocks * BLOCK_SIZE, voxels);
+            assert!(voxels <= 256, "区域域不得超过编码位段上界 256");
+            assert_eq!(blocks.trailing_zeros(), region_shift);
+        }
+    }
 }

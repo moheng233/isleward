@@ -20,8 +20,9 @@ use crate::surface_ir::codec::{MergeKey, MergeKeyId};
 
 /// 模板实例（半格/角形/不可连续化面）。
 ///
-/// 位置是**区域局部体素坐标**，范围 `0..REGION_VOXELS`（区域 profile 由调用
-/// 方约束；本结构不内嵌 profile，避免渲染语义渗入 `voxel` 的存储层）。
+/// 位置是**区域局部体素坐标**，范围 `0..profile.voxels_axis()`（区域 profile
+/// 由调用方约束；本结构不内嵌 profile，避免渲染语义渗入 `voxel` 的存储层；
+/// 四个 profile 下上界为 32/64/128/256，u16 坐标 ABI 不变）。
 /// `visible_face_mask` 由形状模板与邻接覆盖关系共同决定。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TemplateInstance {

@@ -4139,6 +4139,7 @@ dependencies = [
  "image",
  "naga",
  "rayon",
+ "smallvec",
  "voxel",
  "wgpu",
 ]

@@ -17,7 +17,7 @@
 //! 中拒绝。族对 `Row`/`Column` 的含义由 [`PlaneMapping::u_axis`]/
 //! [`PlaneMapping::v_axis`] 给出，不能由调用方自行约定。
 
-use crate::consts::{AXIS_X, AXIS_Y, AXIS_Z, DefaultRegionProfile, RegionProfile};
+use crate::consts::{AXIS_X, AXIS_Y, AXIS_Z, DefaultRegionProfile, MergeProfile, RegionProfile};
 
 /// 14 个表面族。族编号是规范顺序的一部分，不依赖枚举排列。
 ///
@@ -57,7 +57,10 @@ pub enum SurfaceFamily {
     SlopeDownYNeg = 13,
 }
 
-/// 当前默认区域 profile 的每轴体素数（层合法上界）。
+/// 最大区域域（256³）的每轴体素数：`FAMILY_MAPPINGS` 静态表按该最大域定义
+/// 层范围（`layer_max = REGION_VOXELS`）。按 profile 的收窄在
+/// [`PlaneMapping::layer_max_in`] / [`PlaneMapping::valid_layer_in`] 中判定，
+/// 不在此表内做 profile 分支。
 const REGION_VOXELS: i16 = <DefaultRegionProfile as RegionProfile>::VOXELS_AXIS as i16;
 
 // 表面族总数（轴向 6 + 斜面 8）。
@@ -68,7 +71,9 @@ pub const SURFACE_FAMILY_COUNT: usize = 14;
 /// - `normal_axis`：法线轴（0=X、1=Y、2=Z）。
 /// - `u_axis` / `v_axis`：平面内切向轴（贪婪合并矩形的行/列方向）。
 /// - `layer_bias`：族相关偏置，把斜面方程常数映射为有符号 `layer_code`。
-/// - `layer_min` / `layer_max`：合法层闭区间（族相关）。
+/// - `layer_min` / `layer_max`：合法层闭区间（族相关）。`layer_max` 按
+///   **最大区域域（256³）**定义；具体 profile 下的上界用
+///   [`PlaneMapping::layer_max_in`] 收窄。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PlaneMapping {
     /// 法线轴（0/1/2）。
@@ -81,8 +86,25 @@ pub struct PlaneMapping {
     pub layer_bias: i16,
     /// 合法层最小值（含，族相关）。
     pub layer_min: i16,
-    /// 合法层最大值（含，族相关）。
+    /// 合法层最大值（含，族相关；最大区域域 256³ 下的上界）。
     pub layer_max: i16,
+}
+
+impl PlaneMapping {
+    /// 该族在给定区域边长下的合法层闭区间上界（`layer_max` 收窄到
+    /// `voxels_axis`；轴向面正方向面层可落到该上界）。
+    #[inline]
+    pub fn layer_max_in(self, voxels_axis: i16) -> i16 {
+        self.layer_max.min(voxels_axis)
+    }
+
+    /// 层是否在该族于给定区域边长下的合法闭区间内（轴向族层 ∈
+    /// `[layer_min, voxels_axis]`，斜面族同理按 `layer_min`/`layer_max`
+    /// 收窄到 `voxels_axis`）。
+    #[inline]
+    pub fn valid_layer_in(self, layer: i16, voxels_axis: i16) -> bool {
+        layer >= self.layer_min && layer <= self.layer_max_in(voxels_axis)
+    }
 }
 
 /// 平面单元坐标（层 + 平面内 row/column）。
@@ -108,9 +130,11 @@ pub struct PlaneCell {
 pub trait SurfaceFamilyInfo {
     /// 本族的固定映射。
     fn mapping(self) -> PlaneMapping;
-    /// 把体素坐标投影到平面单元（体素不在该族平面上时返回 `None`）。
-    fn project(self, voxel: [i32; 3]) -> Option<PlaneCell>;
-    /// 层是否在该族合法范围内。
+    /// 把体素坐标投影到平面单元（体素不在该族平面上、或平面内坐标/层
+    /// 超出 `profile` 区域域时返回 `None`）。
+    fn project(self, voxel: [i32; 3], profile: MergeProfile) -> Option<PlaneCell>;
+    /// 层是否在该族合法范围内（按**最大区域域** 256³ 判定；profile 收窄见
+    /// [`PlaneMapping::valid_layer_in`]）。
     fn valid_layer(self, layer: i16) -> bool;
 }
 
@@ -152,8 +176,13 @@ impl SurfaceFamily {
 ///
 /// 轴向面：`normal_axis` = 法线轴，`u`/`v` = 另两轴的法线无关切向，层偏置 0，
 /// 层范围 `[0, REGION_VOXELS]`（正方向面层可落到 REGION_VOXELS，对应体素上缘）。
-/// 斜面族：层偏置为族相关常量，层范围目前按 `REGION_VOXELS` 量级给出；精确斜面
-/// 层映射在 Phase 1 续期由模板几何决定，不在此表内固化数学公式。
+/// 斜面族：层偏置为族相关常量，层范围目前按最大域 `REGION_VOXELS`（256³）
+/// 量级给出；精确斜面层映射在 Phase 1 续期由模板几何决定，不在此表内固化
+/// 数学公式。
+///
+/// `layer_max` 语义 = **最大区域域（256³）下的上界**；按 profile 的收窄在
+/// [`PlaneMapping::valid_layer_in`]（轴向族层 ∈ `[layer_min, voxels_axis]`，
+/// 斜面族同理按其 `layer_min`/`layer_max` 收窄到 `voxels_axis`）判定。
 ///
 /// 注意：层范围是**区域级体素层**，不是区块内层（区块内层见 [`crate::consts::BLOCK_SIZE`]）。
 pub const FAMILY_MAPPINGS: [PlaneMapping; SURFACE_FAMILY_COUNT] = [
@@ -285,37 +314,33 @@ impl SurfaceFamilyInfo for SurfaceFamily {
         FAMILY_MAPPINGS[self as usize]
     }
 
-    fn project(self, voxel: [i32; 3]) -> Option<PlaneCell> {
+    fn project(self, voxel: [i32; 3], profile: MergeProfile) -> Option<PlaneCell> {
         let m = self.mapping();
-        let layer = match m.normal_axis as usize {
-            0 => {
-                let n_axis = m.normal_axis as usize;
-                let v = voxel[n_axis] as i16;
-                self.encode_axis_layer(v).ok()?
-            }
-            1 => {
-                let n_axis = m.normal_axis as usize;
-                let v = voxel[n_axis] as i16;
-                self.encode_axis_layer(v).ok()?
-            }
-            2 => {
-                let n_axis = m.normal_axis as usize;
-                let v = voxel[n_axis] as i16;
-                self.encode_axis_layer(v).ok()?
-            }
-            _ => return None,
-        };
+        let axis = profile.voxels_axis() as i32;
+        // 体素坐标必须落在 profile 区域内（半开 `[0, voxels_axis)`）。平面内
+        // 切向坐标（u/v）与法线轴坐标都须在域内；法线轴坐标的域检查先于层
+        // 编码——面层域 `[0, voxels_axis]` 是体素域 `[0, voxels_axis)` 的扩展
+        // （正方向面层 = 体素层 + 1，上缘层 `voxels_axis` 合法），不能替代
+        // 体素坐标自身的域校验。
+        let u = voxel[m.u_axis as usize];
+        let v = voxel[m.v_axis as usize];
+        let n = voxel[m.normal_axis as usize];
+        if u < 0 || u >= axis || v < 0 || v >= axis || n < 0 || n >= axis {
+            return None;
+        }
+        let layer = self.encode_axis_layer(n as i16, axis as i16).ok()?;
         Some(PlaneCell {
             layer,
-            row: voxel[m.u_axis as usize] as u16,
-            column: voxel[m.v_axis as usize] as u16,
+            row: u as u16,
+            column: v as u16,
         })
     }
 
     #[inline]
     fn valid_layer(self, layer: i16) -> bool {
-        let m = self.mapping();
-        layer >= m.layer_min && layer <= m.layer_max
+        // 静态表按最大域（REGION_VOXELS）定义；profile 收窄见
+        // [`PlaneMapping::valid_layer_in`]。
+        self.mapping().valid_layer_in(layer, REGION_VOXELS)
     }
 }
 
@@ -323,15 +348,20 @@ impl SurfaceFamily {
     /// 轴向面：把体素层常数编码为合法 layer（正方向面 +1）。
     ///
     /// 斜面族目前直接返回体素层（Phase 1 续期由模板几何决定精确偏置）。
-    /// 返回 `Err` 表示层超出族合法范围。
+    /// 层合法性按给定区域边长（`voxels_axis`）判定。返回 `Err` 表示层超出
+    /// 族在该区域边长下的合法范围。
     #[inline]
-    fn encode_axis_layer(self, voxel_layer: i16) -> Result<i16, RecordLayerError> {
+    fn encode_axis_layer(
+        self,
+        voxel_layer: i16,
+        voxels_axis: i16,
+    ) -> Result<i16, RecordLayerError> {
         let m = self.mapping();
         let layer = match self {
             Self::PosX | Self::PosY | Self::PosZ => voxel_layer + 1,
             _ => voxel_layer,
         };
-        if !(m.layer_min..=m.layer_max).contains(&layer) {
+        if !m.valid_layer_in(layer, voxels_axis) {
             return Err(RecordLayerError::OutOfRange);
         }
         Ok(layer)
@@ -386,13 +416,15 @@ mod tests {
 
     #[test]
     fn pos_face_layer_is_voxel_plus_one() {
+        use crate::consts::MergeProfile;
+        let profile = MergeProfile::Profile256;
         // +X 面：体素层 0 → 面层 1（落在体素上缘）。
-        let cell = SurfaceFamily::PosX.project([0, 5, 7]).unwrap();
+        let cell = SurfaceFamily::PosX.project([0, 5, 7], profile).unwrap();
         assert_eq!(cell.layer, 1);
         assert_eq!(cell.row, 5);
         assert_eq!(cell.column, 7);
         // -X 面：体素层 0 → 面层 0。
-        let cell = SurfaceFamily::NegX.project([0, 5, 7]).unwrap();
+        let cell = SurfaceFamily::NegX.project([0, 5, 7], profile).unwrap();
         assert_eq!(cell.layer, 0);
     }
 
@@ -402,5 +434,82 @@ mod tests {
         assert!(!SurfaceFamily::PosZ.valid_layer(REGION_VOXELS + 1));
         // 负层被拒。
         assert!(!SurfaceFamily::NegX.valid_layer(-1));
+    }
+
+    /// 层域按 profile 收窄：轴向族层 ∈ [layer_min, voxels_axis]，斜面族同理；
+    /// 负层在所有 profile 下均拒绝。
+    #[test]
+    fn layer_domain_narrows_by_profile() {
+        use crate::consts::MergeProfile;
+        for f in 0..SURFACE_FAMILY_COUNT as u8 {
+            let family = SurfaceFamily::from_u8(f).unwrap();
+            let m = family.mapping();
+            for profile in [
+                MergeProfile::Profile32,
+                MergeProfile::Profile64,
+                MergeProfile::Profile128,
+                MergeProfile::Profile256,
+            ] {
+                let axis = profile.voxels_axis() as i16;
+                let max = m.layer_max_in(axis);
+                // 下界含（轴向族 0；斜面族按表）。
+                assert!(
+                    m.valid_layer_in(m.layer_min, axis),
+                    "{family:?}@{profile:?} 下界层应合法"
+                );
+                // 上界 = layer_max 收窄到 axis。
+                assert!(
+                    m.valid_layer_in(max, axis),
+                    "{family:?}@{profile:?} 上界层应合法"
+                );
+                // 超上界拒绝。
+                assert!(
+                    !m.valid_layer_in(max + 1, axis),
+                    "{family:?}@{profile:?} 超上界应拒绝"
+                );
+                // 负层拒绝。
+                assert!(
+                    !m.valid_layer_in(m.layer_min - 1, axis),
+                    "{family:?}@{profile:?} 负层应拒绝"
+                );
+                // 各 profile 下同一最大域层常量一致。
+                assert_eq!(family.mapping().layer_max, REGION_VOXELS);
+            }
+            // 最大域（256）下 valid_layer 与 valid_layer_in 一致。
+            assert!(family.valid_layer(m.layer_min));
+            assert!(family.valid_layer(m.layer_max));
+            assert!(!family.valid_layer(m.layer_min - 1));
+        }
+    }
+
+    /// `project` 按 profile 拒绝平面外坐标：平面内坐标/法线层超出区域域 →
+    /// `None`。
+    #[test]
+    fn project_rejects_out_of_domain_coordinates() {
+        use crate::consts::MergeProfile;
+        // PosX：u=Y、v=Z；Profile32 下平面内坐标 ≥ 32 拒绝。
+        assert!(SurfaceFamily::PosX
+            .project([0, 32, 0], MergeProfile::Profile32)
+            .is_none());
+        assert!(SurfaceFamily::PosX
+            .project([0, 0, 32], MergeProfile::Profile32)
+            .is_none());
+        // 平面内负坐标拒绝。
+        assert!(SurfaceFamily::PosX
+            .project([0, -1, 0], MergeProfile::Profile32)
+            .is_none());
+        // 法线轴体素坐标越域：体素层 32 越出 voxel 域 `[0, 32)`。+X 面会
+        // 编码为面层 33 > 32；-X 面编码为面层 32 恰在面层域上界（32 == 32），
+        // 但体素坐标本身已越域，同样拒绝。
+        assert!(SurfaceFamily::PosX
+            .project([32, 0, 0], MergeProfile::Profile32)
+            .is_none());
+        assert!(SurfaceFamily::NegX
+            .project([32, 0, 0], MergeProfile::Profile32)
+            .is_none());
+        // Profile256 下同坐标在域内。
+        assert!(SurfaceFamily::PosX
+            .project([0, 32, 0], MergeProfile::Profile256)
+            .is_some());
     }
 }

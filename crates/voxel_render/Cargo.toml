@@ -7,6 +7,7 @@ description = "体素网格化引擎：直接消费 voxel::VoxelModel 快照，�
 [dependencies]
 voxel = { path = "../voxel" }
 rayon.workspace = true
+smallvec.workspace = true
 wgpu.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 

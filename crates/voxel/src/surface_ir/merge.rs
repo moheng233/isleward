@@ -1,8 +1,8 @@
 //! 平面合并：CPU 区域面片 oracle 的共享核心（PLAN §8）。
 //!
-//! 本模块实现固定渲染区域的单平面工作区 [`PlaneGrid`] 与两种合并规则
-//! （[`MergeMode::RunMerge`]、[`MergeMode::CanonicalGreedy`]），输出
-//! 可直接编码的 [`SurfaceRecord`] 序列，供 `voxel_render` 的 CPU oracle
+//! 本模块实现按编译期区域 profile 参数化的单平面工作区 [`PlaneGrid<P>`] 与
+//! 两种合并规则（[`MergeMode::RunMerge`]、[`MergeMode::CanonicalGreedy`]），
+//! 输出可直接编码的 [`SurfaceRecord`] 序列，供 `voxel_render` 的 CPU oracle
 //! 与 GPU 逐矩形对照消费。
 //!
 //! 依赖边界：只使用 `voxel` 现有模块、标准库与 bitvec；**不依赖**
@@ -10,7 +10,8 @@
 //!
 //! 确定性纪律：所有扫描固定为 `row -> column` 顺序，不引入 `HashMap`
 //! 迭代顺序；[`MergeKeyId::EMPTY`] 表示空单元。区域边长从
-//! [`RegionProfile`] 常量推导，禁止硬编码 256 或位移量。
+//! [`RegionProfile`]（`PlaneGrid<P>` 的类型参数 `P`）常量推导，禁止硬编码
+//! 256 或位移量。
 //!
 //! Phase 4 性能实现（仅 `CanonicalGreedy`）：覆盖位图用 u64 行掩码（宽度
 //! `trailing_zeros` 一次算跨度、覆盖按 word 批量置位，无 unsafe），锚点
@@ -24,11 +25,12 @@ use crate::consts::{DefaultRegionProfile, RegionProfile};
 use crate::surface_ir::codec::{MergeKeyId, SurfaceRecord};
 use crate::surface_ir::family::SurfaceFamily;
 
-/// 当前默认区域 profile 的每轴体素数（平面边长）。
+/// 最大/默认区域 profile 的每轴体素数（平面边长）。
 ///
-/// 由 [`RegionProfile`] 推导（PLAN §8.1 的 `REGION_VOXELS`），**禁止**
-/// 硬编码 256。编码位段只支持 1..=256（`width_minus_one`/`height_minus_one`
-/// 各 8 位），编译期断言锁定。
+/// 由 [`DefaultRegionProfile`] 推导（= 256³），语义为**最大/默认区域域**
+/// （64 位位段上界 256），供 journal/oracle 过渡期使用；**禁止**在需要按
+/// 当前 profile 参数化的路径上硬编码它——那里应使用 `PlaneGrid<P>::AXIS_LEN`
+/// 或 `P::VOXELS_AXIS`。
 pub const REGION_VOXELS: usize = <DefaultRegionProfile as RegionProfile>::VOXELS_AXIS;
 
 const _: () = assert!(
@@ -38,10 +40,13 @@ const _: () = assert!(
 // Phase 4 `canonical_greedy` 的隐藏对齐假设，编译期锁定：
 // `covered_row`/`set_span`/`covered_free_span`/`covered_skip_span` 把每行
 // 覆盖位图按整 u64 word 切片（`row * words_per_row`），要求行掩码恰好占
-// 整数个字。这条断言在 profile 变更时于编译期而非运行期暴露破坏。
+// 整数个字。该性质对任意边长都成立（`words_per_row = div_ceil(n, 64)`，
+// 行间不共享 word）；32 对齐是比 64 更宽的保险——32/64/128/256 均为
+// 32 的倍数且 32 ≤ 64 时每行恰 1 个 word，故从 64 放宽到 32（PLAN §4.1
+// 新增 Profile1=32³ 后原 64 断言会误伤）。
 const _: () = assert!(
-    REGION_VOXELS.is_multiple_of(64),
-    "u64 行掩码对齐：AXIS_LEN 必须是 64 的倍数（covered 行掩码按整 word 切行）"
+    REGION_VOXELS.is_multiple_of(32),
+    "u64 行掩码对齐：AXIS_LEN 必须是 32 的倍数（covered 行掩码按整 word 切行）"
 );
 
 /// 平面单元写入错误。
@@ -68,19 +73,25 @@ pub struct CellConflict {
     pub attempted: MergeKeyId,
 }
 
-/// 固定渲染区域的单平面工作区（PLAN §8.1）。
+/// 按编译期区域 profile 参数化的单平面工作区（PLAN §8.1）。
 ///
+/// - `P`：区域 profile 类型（[`RegionProfile`]），决定平面边长
+///   `AXIS_LEN = P::VOXELS_AXIS`（32/64/128/256）。
 /// - `family` / `layer`：本平面所属表面族与层。
-/// - `keys`：行主序 `REGION_VOXELS²` 个单元的 [`MergeKeyId`]，空单元为
+/// - `keys`：行主序 `AXIS_LEN²` 个单元的 [`MergeKeyId`]，空单元为
 ///   [`MergeKeyId::EMPTY`]。
 /// - `occupied`：来源占用位图（与 `keys != EMPTY` 一一对应）。
 /// - `conflict_count`：重复写入次数；`conflicts()` 给出每次冲突详情。
 ///
 /// 用法：`clear()` 清空工作区 → `set_cell` 逐单元展开 → `merge_plane`
 /// 合并。重复写入返回 [`PlaneCellError::AlreadyOccupied`]，保留首次写入，
-/// **不**后写覆盖。
+/// **不**后写覆盖。类型参数默认 [`DefaultRegionProfile`]（= 256³），但该
+/// 默认仅对**类型位置**生效；表达式路径（如 `PlaneGrid::new(..)`、
+/// `PlaneGrid::AXIS_LEN`）无法省略类型参数，必须显式标注
+/// （`PlaneGrid::<P>::new(..)`）或经由类型别名
+/// （`type Grid = PlaneGrid<DefaultRegionProfile>`）。
 #[derive(Clone, Debug)]
-pub struct PlaneGrid {
+pub struct PlaneGrid<P: RegionProfile = DefaultRegionProfile> {
     /// 表面族。
     pub family: SurfaceFamily,
     /// 族相关有符号层。
@@ -93,11 +104,13 @@ pub struct PlaneGrid {
     pub conflict_count: u32,
     /// 重复写入详情（按发生顺序；首写保持不变）。
     conflicts: Vec<CellConflict>,
+    /// 类型参数见证（`P` 不直接出现在字段中）。
+    _marker: core::marker::PhantomData<P>,
 }
 
-impl PlaneGrid {
-    /// 平面边长（每轴体素数），由 [`REGION_VOXELS`] 推导。
-    pub const AXIS_LEN: usize = REGION_VOXELS;
+impl<P: RegionProfile> PlaneGrid<P> {
+    /// 平面边长（每轴体素数），由 `P::VOXELS_AXIS` 推导。
+    pub const AXIS_LEN: usize = P::VOXELS_AXIS;
 
     /// 新建空平面工作区（keys 全 [`MergeKeyId::EMPTY`]）。
     pub fn new(family: SurfaceFamily, layer: i16) -> Self {
@@ -109,6 +122,7 @@ impl PlaneGrid {
             occupied: BitVec::<u64, Lsb0>::repeat(false, n * n),
             conflict_count: 0,
             conflicts: Vec::new(),
+            _marker: core::marker::PhantomData,
         }
     }
 
@@ -214,10 +228,10 @@ pub enum MergeMode {
 
 /// 按指定模式合并平面，输出规范顺序的 [`SurfaceRecord`] 列表。
 ///
-/// 记录满足编码约束（`width`/`height` 1..=256、半开区间不越界）；空平面
-/// 返回空列表。`CanonicalGreedy` 输出顺序 = 锚点发现顺序（`row -> column`
-/// 升序）；`RunMerge` 输出按 `(row, start)` 升序。
-pub fn merge_plane(grid: &PlaneGrid, mode: MergeMode) -> Vec<SurfaceRecord> {
+/// 记录满足编码约束（`width`/`height` 1..=`P::VOXELS_AXIS`、半开区间不越界）；
+/// 空平面返回空列表。`CanonicalGreedy` 输出顺序 = 锚点发现顺序（`row -> column`
+/// 升序）；`RunMerge` 输出按 `(row, start)` 升序。`P` 决定区域边长。
+pub fn merge_plane<P: RegionProfile>(grid: &PlaneGrid<P>, mode: MergeMode) -> Vec<SurfaceRecord> {
     match mode {
         MergeMode::CanonicalGreedy => canonical_greedy(grid),
         MergeMode::RunMerge => run_merge(grid),
@@ -240,8 +254,8 @@ pub fn merge_plane(grid: &PlaneGrid, mode: MergeMode) -> Vec<SurfaceRecord> {
 /// （连续大矩形）下固定开销（O(n²/64) 位图重建 / O(n²) 预计算）超出稀疏
 /// 跳空收益，已移除；高度探测回归逐行扫描——连续大矩形下一次到顶，每行
 /// O(width) 判 keys 连续，与旧实现一致。
-fn canonical_greedy(grid: &PlaneGrid) -> Vec<SurfaceRecord> {
-    let n = PlaneGrid::AXIS_LEN;
+fn canonical_greedy<P: RegionProfile>(grid: &PlaneGrid<P>) -> Vec<SurfaceRecord> {
+    let n = P::VOXELS_AXIS;
     let words_per_row = n.div_ceil(64);
     // 覆盖位图（行存 u64，每行 `words_per_row` 字；位 (r,c) = covered[r*wpr+c/64] 位 c%64）。
     let mut covered: Vec<u64> = vec![0; n * words_per_row];
@@ -424,8 +438,8 @@ fn set_span(row_words: &mut [u64], column: usize, width: usize) {
 /// [`MergeMode::RunMerge`]：先做行内相同 key 的极大连续段，再把相邻行中
 /// `start/width/key/family/layer` 完全相同的段纵向合并；输出稳定确定
 /// （PLAN §8.2）。
-fn run_merge(grid: &PlaneGrid) -> Vec<SurfaceRecord> {
-    let n = PlaneGrid::AXIS_LEN;
+fn run_merge<P: RegionProfile>(grid: &PlaneGrid<P>) -> Vec<SurfaceRecord> {
+    let n = P::VOXELS_AXIS;
     // 1. 每行按 u 顺序生成极大连续段 (row, start, width, key)。
     let mut segments: Vec<(u16, u16, u16, MergeKeyId)> = Vec::new();
     for row in 0..n {
@@ -480,33 +494,43 @@ fn run_merge(grid: &PlaneGrid) -> Vec<SurfaceRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consts::{MergeProfile, Profile1, Profile2, Profile4, Profile8};
     use crate::surface_ir::codec::RecordWords;
 
-    const AXIS: usize = PlaneGrid::AXIS_LEN;
+    /// 测试模块统一的默认 profile 平面别名：表达式路径（`new`/`AXIS_LEN`）
+    /// 不享受默认类型参数，统一经此别名使用 `DefaultRegionProfile`。
+    type Grid = PlaneGrid<DefaultRegionProfile>;
+
+    const AXIS: usize = Grid::AXIS_LEN;
 
     fn key(id: u16) -> MergeKeyId {
         MergeKeyId(id)
     }
 
-    fn fill(grid: &mut PlaneGrid, cells: &[(u16, u16, MergeKeyId)]) {
+    fn fill<P: RegionProfile>(grid: &mut PlaneGrid<P>, cells: &[(u16, u16, MergeKeyId)]) {
         for &(row, column, k) in cells {
             grid.set_cell(row, column, k).expect("测试单元应可写入");
         }
     }
 
-    /// 把记录栅格化回行主序键数组；同时校验每条记录可编码、不越界、无重叠。
-    fn rasterize(records: &[SurfaceRecord]) -> Vec<MergeKeyId> {
-        let mut keys = vec![MergeKeyId::EMPTY; AXIS * AXIS];
+    /// 把记录栅格化回 `axis` 边长的主序键数组；同时校验每条记录按 `profile`
+    /// 可编码、不越界、无重叠。
+    fn rasterize(
+        records: &[SurfaceRecord],
+        axis: usize,
+        profile: MergeProfile,
+    ) -> Vec<MergeKeyId> {
+        let mut keys = vec![MergeKeyId::EMPTY; axis * axis];
         for record in records {
-            record.encode().expect("记录必须可编码");
+            record.encode(profile).expect("记录必须可编码");
             assert!(
-                record.start as usize + record.width as usize <= AXIS
-                    && record.row as usize + record.height as usize <= AXIS,
+                record.start as usize + record.width as usize <= axis
+                    && record.row as usize + record.height as usize <= axis,
                 "矩形越出区域: {record:?}"
             );
             for row in record.row..record.row + record.height {
                 for column in record.start..record.start + record.width {
-                    let index = row as usize * AXIS + column as usize;
+                    let index = row as usize * axis + column as usize;
                     assert_eq!(keys[index], MergeKeyId::EMPTY, "矩形重叠: {record:?}");
                     keys[index] = record.key;
                 }
@@ -516,8 +540,17 @@ mod tests {
     }
 
     /// 断言合并输出精确覆盖网格（覆盖与字段等价）。
-    fn assert_coverage_matches(grid: &PlaneGrid, records: &[SurfaceRecord]) {
-        assert_eq!(rasterize(records), grid.keys, "合并输出必须精确覆盖网格");
+    fn assert_coverage_matches<P: RegionProfile>(
+        grid: &PlaneGrid<P>,
+        records: &[SurfaceRecord],
+        profile: MergeProfile,
+    ) {
+        let axis = P::VOXELS_AXIS;
+        assert_eq!(
+            rasterize(records, axis, profile),
+            grid.keys,
+            "合并输出必须精确覆盖网格"
+        );
     }
 
     /// 3x3 多键图案（左上角）：
@@ -528,7 +561,7 @@ mod tests {
     /// A A B
     /// ```
     fn sample_grid() -> PlaneGrid {
-        let mut grid = PlaneGrid::new(SurfaceFamily::PosX, 2);
+        let mut grid = Grid::new(SurfaceFamily::PosX, 2);
         let a = key(1);
         let b = key(2);
         fill(
@@ -551,18 +584,23 @@ mod tests {
     #[test]
     fn plane_dimension_comes_from_profile() {
         assert_eq!(
-            PlaneGrid::AXIS_LEN,
+            Grid::AXIS_LEN,
             <DefaultRegionProfile as RegionProfile>::VOXELS_AXIS,
             "平面边长必须来自 profile 常量，禁止硬编码"
         );
-        assert_eq!(REGION_VOXELS, PlaneGrid::AXIS_LEN);
-        assert!((1..=256).contains(&PlaneGrid::AXIS_LEN));
-        assert!(PlaneGrid::AXIS_LEN as u16 <= 256, "编码位段上界 256");
+        assert_eq!(REGION_VOXELS, Grid::AXIS_LEN);
+        assert!((1..=256).contains(&Grid::AXIS_LEN));
+        assert!(Grid::AXIS_LEN as u16 <= 256, "编码位段上界 256");
+        // 各 profile 的平面边长均来自 P::VOXELS_AXIS（32³/64³/128³/256³）。
+        assert_eq!(PlaneGrid::<Profile1>::AXIS_LEN, 32);
+        assert_eq!(PlaneGrid::<Profile2>::AXIS_LEN, 64);
+        assert_eq!(PlaneGrid::<Profile4>::AXIS_LEN, 128);
+        assert_eq!(PlaneGrid::<Profile8>::AXIS_LEN, 256);
     }
 
     #[test]
     fn full_plane_canonical_is_single_region_rect() {
-        let mut grid = PlaneGrid::new(SurfaceFamily::PosY, 0);
+        let mut grid = Grid::new(SurfaceFamily::PosY, 0);
         let k = key(3);
         for row in 0..AXIS as u16 {
             for column in 0..AXIS as u16 {
@@ -577,12 +615,13 @@ mod tests {
         assert_eq!((r.row, r.start), (0, 0));
         assert_eq!((r.width, r.height), (AXIS as u16, AXIS as u16));
         assert_eq!(r.key, k);
-        r.encode().expect("满平面矩形必须可编码");
+        r.encode(MergeProfile::Profile256)
+            .expect("满平面矩形必须可编码");
     }
 
     #[test]
     fn full_plane_run_merge_is_single_region_rect() {
-        let mut grid = PlaneGrid::new(SurfaceFamily::NegZ, 5);
+        let mut grid = Grid::new(SurfaceFamily::NegZ, 5);
         let k = key(7);
         for row in 0..AXIS as u16 {
             for column in 0..AXIS as u16 {
@@ -594,12 +633,13 @@ mod tests {
         let r = records[0];
         assert_eq!((r.width, r.height), (AXIS as u16, AXIS as u16));
         assert_eq!(r.key, k);
-        r.encode().expect("满平面矩形必须可编码");
+        r.encode(MergeProfile::Profile256)
+            .expect("满平面矩形必须可编码");
     }
 
     #[test]
     fn empty_plane_yields_no_records() {
-        let grid = PlaneGrid::new(SurfaceFamily::NegZ, 5);
+        let grid = Grid::new(SurfaceFamily::NegZ, 5);
         assert!(merge_plane(&grid, MergeMode::CanonicalGreedy).is_empty());
         assert!(merge_plane(&grid, MergeMode::RunMerge).is_empty());
     }
@@ -661,7 +701,7 @@ mod tests {
     #[test]
     fn run_merge_merges_identical_adjacent_row_segments() {
         // 垂直条纹：每行 (r, 0, 2, A) / (r, 2, 1, B)，纵向完全同段应合并。
-        let mut grid = PlaneGrid::new(SurfaceFamily::PosZ, 0);
+        let mut grid = Grid::new(SurfaceFamily::PosZ, 0);
         let a = key(1);
         let b = key(2);
         for row in 0..4 {
@@ -693,8 +733,8 @@ mod tests {
         let grid = sample_grid();
         let canonical = merge_plane(&grid, MergeMode::CanonicalGreedy);
         let runs = merge_plane(&grid, MergeMode::RunMerge);
-        assert_coverage_matches(&grid, &canonical);
-        assert_coverage_matches(&grid, &runs);
+        assert_coverage_matches(&grid, &canonical, MergeProfile::Profile256);
+        assert_coverage_matches(&grid, &runs, MergeProfile::Profile256);
         for r in canonical.iter().chain(runs.iter()) {
             assert_eq!(r.family, SurfaceFamily::PosX);
             assert_eq!(r.layer, 2);
@@ -708,15 +748,15 @@ mod tests {
         let grid = sample_grid();
         let canonical = merge_plane(&grid, MergeMode::CanonicalGreedy);
         let runs = merge_plane(&grid, MergeMode::RunMerge);
-        assert_coverage_matches(&grid, &canonical);
-        assert_coverage_matches(&grid, &runs);
+        assert_coverage_matches(&grid, &canonical, MergeProfile::Profile256);
+        assert_coverage_matches(&grid, &runs, MergeProfile::Profile256);
         assert_eq!(canonical.len(), 5);
         assert_eq!(runs.len(), 6);
     }
 
     #[test]
     fn duplicate_write_keeps_first_and_diagnoses() {
-        let mut grid = PlaneGrid::new(SurfaceFamily::PosZ, 3);
+        let mut grid = Grid::new(SurfaceFamily::PosZ, 3);
         let first = key(10);
         let second = key(11);
         grid.set_cell(4, 7, first).expect("首次写入应成功");
@@ -741,7 +781,7 @@ mod tests {
 
     #[test]
     fn clear_resets_workspace_and_conflicts() {
-        let mut grid = PlaneGrid::new(SurfaceFamily::PosY, 0);
+        let mut grid = Grid::new(SurfaceFamily::PosY, 0);
         grid.set_cell(0, 0, key(1)).expect("首次写入应成功");
         grid.set_cell(1, 1, key(2)).expect("首次写入应成功");
         let _ = grid.set_cell(0, 0, key(3)); // 记录一次冲突
@@ -758,7 +798,7 @@ mod tests {
 
     #[test]
     fn set_cell_rejects_out_of_bounds_and_empty_key() {
-        let mut grid = PlaneGrid::new(SurfaceFamily::PosY, 0);
+        let mut grid = Grid::new(SurfaceFamily::PosY, 0);
         assert_eq!(
             grid.set_cell(AXIS as u16, 0, key(1)).unwrap_err(),
             PlaneCellError::OutOfBounds
@@ -782,8 +822,8 @@ mod tests {
     /// 成功、重复写入保留首写并记录相同冲突。
     #[test]
     fn set_cell_unchecked_agrees_with_set_cell_on_valid_input() {
-        let mut via_checked = PlaneGrid::new(SurfaceFamily::PosY, 1);
-        let mut via_unchecked = PlaneGrid::new(SurfaceFamily::PosY, 1);
+        let mut via_checked = Grid::new(SurfaceFamily::PosY, 1);
+        let mut via_unchecked = Grid::new(SurfaceFamily::PosY, 1);
         let k = key(9);
         for row in 0..AXIS as u16 {
             for column in 0..AXIS as u16 {
@@ -803,8 +843,8 @@ mod tests {
         // 重复写入：两条路径都返回 AlreadyOccupied、保留首写、冲突详情一致。
         let first = key(10);
         let second = key(11);
-        let mut g_checked = PlaneGrid::new(SurfaceFamily::PosY, 1);
-        let mut g_unchecked = PlaneGrid::new(SurfaceFamily::PosY, 1);
+        let mut g_checked = Grid::new(SurfaceFamily::PosY, 1);
+        let mut g_unchecked = Grid::new(SurfaceFamily::PosY, 1);
         g_checked.set_cell(2, 3, first).expect("首写应成功");
         g_unchecked
             .set_cell_unchecked(2, 3, first)
@@ -830,7 +870,7 @@ mod tests {
         let bytes = |mode| -> Vec<RecordWords> {
             merge_plane(&grid, mode)
                 .into_iter()
-                .map(|r| r.encode().expect("记录必须可编码"))
+                .map(|r| r.encode(MergeProfile::Profile256).expect("记录必须可编码"))
                 .collect()
         };
         assert_eq!(
@@ -867,8 +907,8 @@ mod tests {
 
     /// Phase 4 之前的逐格 `canonical_greedy` 参照实现（测试基准）。优化版
     /// 必须与它在任意网格上产生完全相同的记录序列。
-    fn naive_canonical_greedy(grid: &PlaneGrid) -> Vec<SurfaceRecord> {
-        let n = PlaneGrid::AXIS_LEN;
+    fn naive_canonical_greedy<P: RegionProfile>(grid: &PlaneGrid<P>) -> Vec<SurfaceRecord> {
+        let n = P::VOXELS_AXIS;
         let mut records = Vec::new();
         let mut covered = BitVec::<u64, Lsb0>::repeat(false, n * n);
         for row in 0..n {
@@ -924,10 +964,16 @@ mod tests {
 
     /// 确定性随机填充：每格以千分之 `filled_per_mille` 概率写入从
     /// `key_count` 个键中随机选的键（每格至多写一次，无冲突）。
-    fn fill_random(grid: &mut PlaneGrid, filled_per_mille: u32, key_count: u64, seed: &mut u64) {
+    fn fill_random<P: RegionProfile>(
+        grid: &mut PlaneGrid<P>,
+        filled_per_mille: u32,
+        key_count: u64,
+        seed: &mut u64,
+    ) {
         assert!(filled_per_mille <= 1000 && key_count >= 1);
-        for row in 0..AXIS as u16 {
-            for column in 0..AXIS as u16 {
+        let axis = P::VOXELS_AXIS as u16;
+        for row in 0..axis {
+            for column in 0..axis {
                 if lcg(seed) % 1000 < filled_per_mille as u64 {
                     let k = MergeKeyId((lcg(seed) % key_count) as u16);
                     grid.set_cell(row, column, k).expect("随机填充应可写入");
@@ -943,7 +989,7 @@ mod tests {
     fn sparse_anchor_skip_matches_naive_and_is_ordered() {
         let mut seed = 0x5EED_CAFE_u64;
         for _ in 0..4 {
-            let mut grid = PlaneGrid::new(SurfaceFamily::PosX, 7);
+            let mut grid = Grid::new(SurfaceFamily::PosX, 7);
             // 千分之 3 填充 → 绝大多数区域全空，跳空段路径被大量触发。
             fill_random(&mut grid, 3, 3, &mut seed);
             let optimized = merge_plane(&grid, MergeMode::CanonicalGreedy);
@@ -952,7 +998,7 @@ mod tests {
                 naive_canonical_greedy(&grid),
                 "稀疏网格输出必须与逐格参照完全一致"
             );
-            assert_coverage_matches(&grid, &optimized);
+            assert_coverage_matches(&grid, &optimized, MergeProfile::Profile256);
             // 锚点发现顺序 = (row, start) 升序。
             for pair in optimized.windows(2) {
                 assert_ne!(
@@ -963,7 +1009,7 @@ mod tests {
             }
         }
         // 全空平面：keys 全 EMPTY → 锚点循环整行跳空，无记录。
-        let empty = PlaneGrid::new(SurfaceFamily::PosX, 7);
+        let empty = Grid::new(SurfaceFamily::PosX, 7);
         assert!(merge_plane(&empty, MergeMode::CanonicalGreedy).is_empty());
     }
 
@@ -971,7 +1017,7 @@ mod tests {
     /// 矩形可以跨 word 生长、覆盖标记跨 word 置位后后续锚点不受影响。
     #[test]
     fn word_boundary_width_and_cover_are_correct() {
-        let mut grid = PlaneGrid::new(SurfaceFamily::PosY, 0);
+        let mut grid = Grid::new(SurfaceFamily::PosY, 0);
         let a = key(1);
         let b = key(2);
         // 行 0..3 列 62..67 全 A（宽度 5，横跨 word 62/63 → 64..66）。
@@ -990,9 +1036,9 @@ mod tests {
             naive_canonical_greedy(&grid),
             "跨 word 网格输出必须与逐格参照完全一致"
         );
-        assert_coverage_matches(&grid, &optimized);
+        assert_coverage_matches(&grid, &optimized, MergeProfile::Profile256);
         // 满平面 + 棋盘图案同样跨 word：宽度/高度扫描与覆盖标记跨 word 正确。
-        let mut full = PlaneGrid::new(SurfaceFamily::PosY, 0);
+        let mut full = Grid::new(SurfaceFamily::PosY, 0);
         for row in 0..AXIS as u16 {
             for column in 0..AXIS as u16 {
                 full.set_cell(row, column, key(3)).expect("写入应成功");
@@ -1002,7 +1048,7 @@ mod tests {
             merge_plane(&full, MergeMode::CanonicalGreedy),
             naive_canonical_greedy(&full)
         );
-        let mut chess = PlaneGrid::new(SurfaceFamily::PosX, 1);
+        let mut chess = Grid::new(SurfaceFamily::PosX, 1);
         for row in 0..AXIS as u16 {
             for column in 0..AXIS as u16 {
                 chess
@@ -1022,7 +1068,7 @@ mod tests {
     #[test]
     fn height_probe_matches_naive() {
         // 每列一个 key（纵向条纹）：锚点 (0, col) 宽度 1、高度 = AXIS。
-        let mut grid = PlaneGrid::new(SurfaceFamily::PosZ, 0);
+        let mut grid = Grid::new(SurfaceFamily::PosZ, 0);
         for row in 0..AXIS as u16 {
             for column in 0..AXIS as u16 {
                 grid.set_cell(row, column, key((column % 3) + 1))
@@ -1038,11 +1084,11 @@ mod tests {
             assert_eq!(r.start, col);
             assert_eq!(r.height, AXIS as u16, "纵向连续 key 应一次探到区域底");
         }
-        assert_coverage_matches(&grid, &records);
+        assert_coverage_matches(&grid, &records, MergeProfile::Profile256);
 
         // 高度必须停在已覆盖行：行 0..2 列 0..2 = A（矩形高 3），行 3 列 0
         // 仍是 A（key 连续）但行 3 列 1..2 是 b → key_limit 停在高 3。
-        let mut grid = PlaneGrid::new(SurfaceFamily::PosY, 0);
+        let mut grid = Grid::new(SurfaceFamily::PosY, 0);
         let a = key(1);
         let b = key(2);
         for row in 0..3 {
@@ -1061,7 +1107,7 @@ mod tests {
             (0, 0, 3, 3),
             "A 矩形必须停在行 3（跳跃表 + covered 联立）"
         );
-        assert_coverage_matches(&grid, &records);
+        assert_coverage_matches(&grid, &records, MergeProfile::Profile256);
     }
 
     /// 优化版与逐格参照在代表性图案与随机网格上完全一致（字节级等价）。
@@ -1076,7 +1122,7 @@ mod tests {
         // 随机网格：多种密度与键数（含近空、近满、单键满平面）。
         let mut seed = 0xC0FFEE_u64;
         for (density, key_count) in [(1, 3), (7, 5), (200, 7), (800, 4), (1000, 1)] {
-            let mut grid = PlaneGrid::new(SurfaceFamily::PosY, 4);
+            let mut grid = Grid::new(SurfaceFamily::PosY, 4);
             fill_random(&mut grid, density, key_count, &mut seed);
             let optimized = merge_plane(&grid, MergeMode::CanonicalGreedy);
             assert_eq!(
@@ -1084,7 +1130,47 @@ mod tests {
                 naive_canonical_greedy(&grid),
                 "随机网格（千分密度 {density}、{key_count} 键）必须与逐格参照完全一致"
             );
-            assert_coverage_matches(&grid, &optimized);
+            assert_coverage_matches(&grid, &optimized, MergeProfile::Profile256);
         }
+    }
+
+    /// `PlaneGrid<Profile1>`（32×32）合并 smoke：与逐格参照一致、覆盖精确、
+    /// 记录可按 Profile32 编码；越界写入被拒（AXIS_LEN = 32）。
+    #[test]
+    fn profile1_grid_merge_smoke() {
+        let mut grid = PlaneGrid::<Profile1>::new(SurfaceFamily::PosX, 1);
+        assert_eq!(PlaneGrid::<Profile1>::AXIS_LEN, 32);
+        let a = key(1);
+        let b = key(2);
+        // 左上 8×8 全 A。
+        for row in 0..8u16 {
+            for column in 0..8u16 {
+                grid.set_cell(row, column, a).expect("写入应成功");
+            }
+        }
+        // 右下 4×4 全 B。
+        for row in 24..28u16 {
+            for column in 24..28u16 {
+                grid.set_cell(row, column, b).expect("写入应成功");
+            }
+        }
+        for mode in [MergeMode::CanonicalGreedy, MergeMode::RunMerge] {
+            let records = merge_plane(&grid, mode);
+            assert_eq!(
+                records,
+                naive_canonical_greedy(&grid),
+                "32×32 网格输出必须与逐格参照完全一致"
+            );
+            assert_coverage_matches(&grid, &records, MergeProfile::Profile32);
+        }
+        // 越界（AXIS_LEN=32）写入被拒。
+        assert_eq!(
+            grid.set_cell(32, 0, a).unwrap_err(),
+            PlaneCellError::OutOfBounds
+        );
+        assert_eq!(
+            grid.set_cell(0, 32, a).unwrap_err(),
+            PlaneCellError::OutOfBounds
+        );
     }
 }

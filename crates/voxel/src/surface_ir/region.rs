@@ -10,6 +10,7 @@
 //! （PLAN §5.4，见 [`TemplateInstance::sort_key`]）。两条排序规则都不依赖
 //! `HashMap` 迭代顺序，结果确定可复现。
 
+use crate::consts::MergeProfile;
 use crate::model::RegionKey;
 use crate::surface_ir::codec::{KeyTable, MergeKeyId, SurfaceRecord};
 use crate::surface_ir::family::{SurfaceFamily, SurfaceFamilyInfo};
@@ -69,10 +70,12 @@ impl CpuRegionSurface {
     ///   （[`Self::face_sort_key`]）；
     /// - `templates` 按 [`TemplateInstance::sort_key`] 升序。
     ///
+    /// `profile` 决定模板位置投影的坐标域（[`SurfaceFamilyInfo::project`]）。
     /// 使用 `sort_unstable` 族（确定性算法，无 `HashMap` 迭代顺序参与，
     /// 与 [`crate::surface_ir::codec::KeyTable`] 的规范化先例一致）。
-    pub fn canonicalize(&mut self) {
-        self.faces.sort_unstable_by_key(Self::face_sort_key);
+    pub fn canonicalize(&mut self, profile: MergeProfile) {
+        self.faces
+            .sort_unstable_by_key(|f| Self::face_sort_key(f, profile));
         self.templates.sort_unstable_by_key(|t| t.sort_key());
     }
 
@@ -81,19 +84,25 @@ impl CpuRegionSurface {
     /// `FullRect` 几何取内嵌记录自身字段；`Template` 几何把区域局部体素
     /// [`TemplateInstance::position`] 经 [`SurfaceFamilyInfo::project`] 投影
     /// 到族平面，用返回的平面单元参与同一排序域（`layer/row/start` 对应
-    /// `cell.layer/cell.row/cell.column`）。`project` 对全部 14 族在层合法时
-    /// 必返回 `Some`，而模板位置约束为 `0..REGION_VOXELS`，因此合法输入
-    /// 永不触发兜底分支；兜底仅防御越界/未知族数据，回退为固定大键保证
-    /// 排序仍确定。
-    fn face_sort_key(face: &CpuRegionFace) -> (SurfaceFamily, i16, u16, u16, MergeKeyId) {
+    /// `cell.layer/cell.row/cell.column`）。`profile` 决定投影坐标域。投影
+    /// 对全部 14 族在层与平面内坐标合法时必返回 `Some`，而模板位置约束为
+    /// `0..profile.voxels_axis()`，因此合法输入永不触发兜底分支；兜底仅
+    /// 防御越界/未知族数据，回退为固定大键保证排序仍确定。
+    fn face_sort_key(
+        face: &CpuRegionFace,
+        profile: MergeProfile,
+    ) -> (SurfaceFamily, i16, u16, u16, MergeKeyId) {
         match &face.geometry {
             CpuFaceGeometry::FullRect(rec) => (rec.family, rec.layer, rec.row, rec.start, rec.key),
             CpuFaceGeometry::Template(t) => {
-                let projected = face.family.project([
-                    i32::from(t.position[0]),
-                    i32::from(t.position[1]),
-                    i32::from(t.position[2]),
-                ]);
+                let projected = face.family.project(
+                    [
+                        i32::from(t.position[0]),
+                        i32::from(t.position[1]),
+                        i32::from(t.position[2]),
+                    ],
+                    profile,
+                );
                 debug_assert!(
                     projected.is_some(),
                     "模板位置无法投影到族平面：family={face:?}，position={:?}",
@@ -208,7 +217,7 @@ mod tests {
             ],
             templates: Vec::new(),
         };
-        surface.canonicalize();
+        surface.canonicalize(MergeProfile::Profile256);
 
         // 期望顺序（按上面的排序键推演）。
         let expected: Vec<MergeKeyId> = vec![
@@ -223,7 +232,8 @@ mod tests {
         assert_eq!(actual, expected, "canonicalize 后应呈 §5.3 规范升序");
         assert!(
             surface.faces.windows(2).all(|w| {
-                CpuRegionSurface::face_sort_key(&w[0]) <= CpuRegionSurface::face_sort_key(&w[1])
+                CpuRegionSurface::face_sort_key(&w[0], MergeProfile::Profile256)
+                    <= CpuRegionSurface::face_sort_key(&w[1], MergeProfile::Profile256)
             }),
             "相邻面片排序键应升序"
         );
@@ -235,7 +245,7 @@ mod tests {
             faces: shuffled,
             ..surface.clone()
         };
-        surface2.canonicalize();
+        surface2.canonicalize(MergeProfile::Profile256);
         assert_eq!(surface.faces, surface2.faces, "排序结果应与输入排列无关");
     }
 
@@ -262,7 +272,7 @@ mod tests {
             faces: Vec::new(),
             templates: vec![t4, t1, t3, t2],
         };
-        surface.canonicalize();
+        surface.canonicalize(MergeProfile::Profile256);
 
         let keys: Vec<_> = surface.templates.iter().map(|t| t.sort_key()).collect();
         assert!(keys.windows(2).all(|w| w[0] <= w[1]), "模板排序键应升序");

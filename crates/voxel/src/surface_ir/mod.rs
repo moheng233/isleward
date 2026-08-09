@@ -26,11 +26,13 @@
 //!
 //! ## 平面合并（Phase 3）
 //!
-//! [`merge`] 提供固定渲染区域的共享合并核心：`PlaneGrid` 工作区、
-//! `RunMerge` 与 `CanonicalGreedy` 两种合并模式，输出可编码的
+//! [`merge`] 提供按编译期区域 profile（[`crate::RegionProfile`]，32³/64³/
+//! 128³/256³）参数化的共享合并核心：`PlaneGrid<P>` 工作区、`RunMerge` 与
+//! `CanonicalGreedy` 两种合并模式，输出可编码的
 //! [`SurfaceRecord`]。扫描固定为 `row -> column`，区域边长由
 //! [`RegionProfile`] 推导；来源占用位图用 `bitvec::BitVec<u64, Lsb0>`
-//! 表达，不依赖 GPU。
+//! 表达，不依赖 GPU。运行期 profile 选择用 [`crate::MergeProfile`]（PLAN
+//! §4.1），`SurfaceRecord` 编解码按其区域域校验。
 
 pub mod codec;
 pub mod family;

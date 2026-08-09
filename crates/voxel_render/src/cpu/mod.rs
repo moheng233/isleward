@@ -1,45 +1,45 @@
-//! CPU 条带管线：把 [`voxel::ModelVersion`] 不可变快照变成区块条带/模板 IR。
+//! CPU 矩形管线：把 [`voxel::ModelVersion`] 不可变快照变成区域矩形/模板 IR。
 //!
 //! ```text
 //! voxel::ChangeJournal（体素级变更）
 //!         │  build_render_dirty_journal
 //!         ▼
 //! RenderDirtyJournal（面粒度任务 + 光晕依赖 + 提交组）
-//!         │  journal_to_tasks
+//!         │  CpuRectCache::rebuild_journal（增量；空日志/缓存 → 全量重建）
 //!         ▼
-//! StripeTask（只读快照 + 区块 + 精确范围）
-//!         │  build_stripes（遮挡判定 -> 面分类 -> 行内 RLE）
+//! RectBuildTask（只读快照 + 区块 + 精确范围 + 受影响平面）
+//!         │  build_rects（四态遮挡 -> 键矩阵 -> 贪婪合并 -> 批次键表）
 //!         ▼
-//! StripeBatch（StripeLine 扫描线 + 模板实例 + 规范 KeyTable）
-//!         │  CpuStripeCache::rebuild_dirty_lines
+//! RectBuildBatch（RectPlaneOutput 矩形 + 模板候选 + 规范 KeyTable）
+//!         │  按 RectPlaneKey 替换/销槽 + 全量键表重映射
 //!         ▼
-//! CpuStripeCache（区块/扫描线索引缓存）
-//!         │  plane_surfaces -> StripeSourceArena::insert_plane_surface
+//! CpuRectCache（平面级矩形缓存）
+//!         │  region_surface（canonicalize 后输出；与 oracle 全量逐字节对照）
 //!         ▼
-//! PlaneSource（引用完整平面当前条带的不可变段；GPU 上传输入）
+//! CpuRegionSurface（区域面片：FullRect 面 + 模板池）
 //! ```
 //!
-//! 本模块只依赖 `voxel` 共享逻辑层，不依赖 `wgpu`（PLAN §3.2 依赖边界）。
+//! [`crate::cpu::oracle::build_region_surface`] 是「全量快照 → 区域面片」的
+//! 对照基准（v2 Phase A T3 迁移：v1 条带路径 `strips.rs`/`cache.rs` 已删除，
+//! oracle 消费 rect 链路）。本模块只依赖 `voxel` 共享逻辑层，不依赖 `wgpu`
+//! （PLAN §3.2 依赖边界）。
 
-pub mod cache;
 pub mod journal;
 pub mod oracle;
+pub mod rect_builder;
+pub mod rect_cache;
 pub mod source_arena;
-pub mod strips;
 
-pub use cache::{
-    full_stripe_tasks, journal_to_tasks, CachedLine, CpuStripeCache, LineKey, PlaneLineSource,
-    PlaneSource, PlaneSurface, StripeDelta, TemplateKey,
-};
 pub use journal::{
     build_render_dirty_journal, BlockDependency, BuildToken, CommitGroup, CommitGroupId, PlaneKey,
     RenderChange, RenderDirtyJournal, ALL_SURFACE_FAMILIES, AXIAL_FAMILIES, REGION_VOXELS,
 };
-pub use oracle::{
-    build_region_surface, expand_plane, ExpandedPlane, OracleConflict, OracleError,
-    RecordProvenance,
+pub use oracle::{build_region_surface, OracleError};
+pub use rect_builder::{
+    build_rects, PlaneRect, RectBuildBatch, RectBuildError, RectBuildTask, RectPlaneKey,
+    RectPlaneOutput,
 };
+pub use rect_cache::{CachedRectPlane, CpuRectCache, RectDelta};
 pub use source_arena::{
     CompactReport, ImmutableSegment, SegmentId, StripeSourceArena, SubmissionId,
 };
-pub use strips::{build_stripes, CpuBuildError, StripeBatch, StripeLine, StripeSource, StripeTask};

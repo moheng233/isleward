@@ -5,7 +5,7 @@
 
 ## 当前阶段
 
-**Phase 3 完成**（CPU 区域展开和合并 oracle）——`CanonicalGreedy` 神谕落地、CPU 区域展开与合并 oracle 发布、增量重建与全量重建逐字节一致。
+**Phase A 完成**（自适应 MergeProfile + CPU 直接矩形）——`RegionProfile` 泛型化（Profile1/2/4/8）落地、编辑驱动直接矩形生成与增量缓存（rect_builder/rect_cache）发布、条带路径删除、增量矩形与全量 oracle 逐字节一致。
 
 **计划已转向 v2**（2026-08-09）：废弃 v1 的 GPU G0-G6 平面展开/合并路线，改为“**CPU 直接矩形生成 + 自适应实体合并 + 全局调度**”。新计划见 [PLAN.md](crates/voxel_render/PLAN.md) v2，核心变化：
 
@@ -25,7 +25,7 @@ Phase 2 CPU 条带/模板池/脏日志 ... ✅ 完成（v1）
 Phase 3 CPU 区域展开和合并 oracle . ✅ 完成（v1，保留为全量对照）
 
 v2 新阶段（PLAN.md v2 §15）：
-Phase A 自适应 MergeProfile + CPU 直接矩形 ⬜ 未开始
+Phase A 自适应 MergeProfile + CPU 直接矩形 ✅ 完成
 Phase B 模板 CPU 预展开 ................... ⬜ 未开始
 Phase C GPU ABI 与实体缓冲 ................ ⬜ 未开始
 Phase D 矩形 Vertex Pulling + GBuffer ..... ⬜ 未开始
@@ -153,15 +153,36 @@ Phase I 延迟渲染光照与优化（后续） ......... ⬜ 未开始
 
 PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_blocks_is_one_rect` / `block_boundary_is_not_a_rect_boundary` / `region_boundary_is_a_hard_boundary` / `incremental_region_surface_equals_full_rebuild` / `stripe_pool_and_template_pool_partition_surface_set` / `canonical_greedy_matches_cpu_oracle_rect_by_rect`。
 
-## 下一步（v2 Phase A）
+### Phase A：自适应 MergeProfile 与 CPU 直接矩形 ✅（v2）
 
-1. `crates/voxel/src/consts.rs`：`RegionProfile` 泛型化，新增 `Profile1`/`Profile2`/`Profile4`/`Profile8`（32³/64³/128³/256³）
-2. `crates/voxel/src/surface_ir/codec.rs`：`SurfaceRecord` 坐标域按 profile 参数化（保留 64 位 ABI，上限 256）
-3. `crates/voxel_render/src/cpu/rect_builder.rs`【新增】：编辑 AABB → 四态遮挡 → 直接矩形生成（以 `bake.rs::scan_layer` 二维贪婪合并为参考）；读取层 `PlaneReader` 替代 `TileReader`（`SmallVec<[Option<&Slot>; 81]>` 平面预取 + 行内 halo）；合并优化（u16 键压缩、行 RLE、covered 矩形列表、平面级并行）
-4. `crates/voxel_render/src/cpu/rect_cache.rs`【新增】：按 `(MergeRegionKey, family, layer)` 缓存矩形，增量重建
-5. 删除 `cpu/strips.rs`、`cpu/cache.rs` 条带路径（保留 `journal.rs`、`source_arena.rs`）
+**目标**：泛型化 RegionProfile + 编辑驱动直接矩形生成与增量缓存 + 删除条带路径。
 
-CPU oracle（`build_region_surface` + `merge_plane`）已就绪，作为 v2 Phase A 增量矩形的全量对照基准。
+落点：
+
+- `crates/voxel/src/consts.rs`：Profile1/2/4/8（32³/64³/128³/256³）+ `MergeProfile` 运行期枚举（`voxels_axis`/`blocks_axis`/`region_shift`/`profile_of_region`）；编译期断言按 profile 自不变式（`VOXELS_AXIS == BLOCK_SIZE * BLOCKS_AXIS`、2 的幂、≤256），存储区域恒等断言仅 Profile8
+- `crates/voxel/src/surface_ir/codec.rs`：`SurfaceRecord::encode/decode(profile)` 按 profile 校验上界（64 位位段 ABI 不变）；`RecordError::ProfileMismatch`；层编码按 `valid_layer_in` 收窄
+- `crates/voxel/src/surface_ir/family.rs`：`PlaneMapping::valid_layer_in`/`SurfaceFamilyInfo::project(voxel, profile)`；project 补法线轴体素域检查（修复负方向面越域体素被放行的缺陷）
+- `crates/voxel/src/surface_ir/merge.rs`：`PlaneGrid<P: RegionProfile>` 泛型化；u64 掩码对齐断言 64→32（Profile1 兼容）
+- `crates/voxel/src/surface_ir/region.rs`：`canonicalize(profile)`
+- `crates/voxel_render/src/cpu/rect_builder.rs`【新增】：`RectBuildTask`/`build_rects`；`PlaneReader`（SmallVec 81 槽栈上平面预取 + 行 halo + `plane_summary` 空段跳过）；u16 键矩阵 + 行 RLE + 二维贪婪（输出顺序对齐 `CanonicalGreedy` 锚点 row→column）+ covered 矩形列表 + 平面级 rayon 并行；四态遮挡分流（None+Full→整格、Full→跳过、Partial/Complementary→互补判定/模板、Half/非轴面→模板）
+- `crates/voxel_render/src/cpu/rect_cache.rs`【新增】：`RectPlaneKey{merge_region: [i32;3], family, layer}` BTreeMap 平面缓存；`rebuild_journal`（full_rebuild 清空全量 / 增量按平面替换销槽）；键表「先还原 MergeKey→canonicalize→重编码全局 ID→入库」；BuildToken 四元组全匹配才提交；region_surface 结算输出 `canonicalize(profile)`
+- 删除 `cpu/strips.rs`、`cpu/cache.rs` 条带路径；`cpu/oracle.rs` 迁移为 rect 链路全量构建器（`build_region_surface(snapshot, profile, merge_region, mode)`，仅 CanonicalGreedy）；benches/surface_ir.rs 与 tests/perf_determinism.rs 重写为 rect 链路
+
+**测试/验证**：`cargo test -p voxel --all-targets` 169 全绿；`cargo test -p voxel_render --all-targets` 55 lib + 4 集成全绿；clippy 双 crate 零告警。关键验收：增量矩形 == 全量 oracle 逐字节一致（Profile256/64/32 三档，source_revision 属簿记不入指纹）。
+
+**基准**（2026-08-09）：
+
+| `cargo bench -p voxel_render --bench surface_ir` | full_generation/profile256: journal 1.56ms / rebuild_full 81.9ms / region_surface 3.65µs / oracle 81.6ms；profile32: journal 1.55ms / rebuild_full 28.8ms / oracle 416µs；sparse 场景 profile256 rebuild_full 15.3ms vs oracle 15.2ms |
+
+⚠ profile32 oracle(416µs) 远快于 rebuild_full(28.8ms)、incremental/profile256 单版本 3.6ms 偏高——两者语义/性能矛盾待诊断（见下一步）。
+
+## 下一步（v2 Phase B）
+
+1. `crates/voxel/src/shape/template.rs`：补三角形法线/UV/簇位标注
+2. `crates/voxel_render/src/cpu/template_mesh.rs`【新增】：`TemplateInstance` → `CpuTemplateMesh`（顶点/索引，`visible_face_mask` 过滤）
+3. 测试：模板三角形与神谕几何一致、法线外向、无退化
+
+退出条件：`cargo test -p voxel_render --lib cpu::template_mesh` 全绿。
 
 ## 已知坑（勿重犯）
 
@@ -178,3 +199,8 @@ CPU oracle（`build_region_surface` + `merge_plane`）已就绪，作为 v2 Phas
 - **`plane_surfaces` 的行表与 sidecar 必须成对同键排序**（`(row, owner_block.x, owner_block.y, owner_block.z)`）：不得行表与来源各自排序（分叉）或按 row 去重——同 row 跨区块多条是常态
 - **`CanonicalGreedy` 锚点顺序 = row→column 扫描发现顺序**：输出顺序不得依赖 `HashMap` 迭代，否则同一网格多次构建输出不稳定
 - **负区域**：`RegionKey` 偏置编码支持负坐标，但 IR 层仍是区域局部 `[0, 256]`；`templates_for_region` 用 `REGION_SHIFT` 算术右移（负区块 floor）推导，不得借用存储层 `I3Ops::region()`
+- **glam `I3`（IVec3）无 `Ord`**：BTreeMap 键须用 `[i32; 3]`（如 `RectPlaneKey.merge_region`），不得给外部类型加 impl
+- **smallvec 栈上数组容量 >64**（如 81/258）：需 workspace 声明 `const_generics` feature，否则 `[T; N]: Array` 不满足
+- **Rust 默认类型参数仅对类型位置生效**：表达式路径（`PlaneGrid::new`/`PlaneGrid::AXIS_LEN`）必须显式 `PlaneGrid::<P>` 或经类型别名
+- **`PlaneReader` 切向原点数组必须按坐标轴下标存放**（`[origin[0], origin[1], origin[2]]`）：禁止按 (u,v,n) 顺序写入——轴置换会让特定法线族误读邻居区块原点、平面被误判为空（Phase A 实测 X 法线族中招）
+- **键表簿记字段（如 `CachedRectPlane.source_revision`）不属于一致性指纹**：增量==全量断言只比较几何内容/key_table/target_revision

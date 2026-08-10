@@ -7,11 +7,13 @@
 //! （[`gbuffer`]，PLAN §9.3）与矩形 Vertex Pulling 管线
 //! （[`draw_rect`]：消费 `GpuEntityBuffers` → GBuffer，PLAN §3.2/§9.3）；
 //! Phase E 加入模板三角形渲染管线（[`draw_template`]：消费模板 VBO/IBO →
-//! 同一 GBuffer，与 rect 路径同着色语义）。`cull` 等随后续阶段加入
-//! （PLAN §3.2）。[`test_support`]（仅测试编译）提供跨子模块共享的 headless
-//! device 基建。
+//! 同一 GBuffer，与 rect 路径同着色语义）；Phase F 加入矩形级 Compute 剔除
+//! 与间接绘制参数生成（[`cull`]：视锥/背面/渲染类剔除 + `DrawIndirectArgs`，
+//! 消费方 [`draw_rect::RectDrawPipeline::draw_indirect`]，PLAN §9.3）。
+//! [`test_support`]（仅测试编译）提供跨子模块共享的 headless device 基建。
 
 pub mod abi;
+pub mod cull;
 pub mod draw_rect;
 pub mod draw_template;
 pub mod entity_buffers;
@@ -21,6 +23,7 @@ pub mod merge_profile;
 #[cfg(test)]
 mod test_support;
 
+pub use cull::{RectCullFrame, RectCullPipeline};
 pub use draw_rect::RectDrawPipeline;
 pub use draw_template::TemplateDrawPipeline;
 pub use entity_buffers::{

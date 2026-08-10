@@ -55,10 +55,13 @@
 //! 逐字节对照，v1/v2 各跑一轮全量对照；断言失败即 panic，经主线程
 //! join + `resume_unwind` 传导——**不削弱、不跳步、不加 feature 门控**。
 //!
-//! 渲染为双 pass：
-//!   1. GBuffer pass：矩形 `RectDrawPipeline` 无顶点缓冲 Vertex Pulling +
-//!      模板 `TemplateDrawPipeline` 三角形（VBO/IBO）写三附件（albedo 材质
-//!      哈希色 / 世界法线 / aux）+ 反向深度（Greater + clear 0）；
+//! 渲染为三 pass（Phase F 起）：
+//!   0. compute cull pass：`RectCullPipeline` 逐区域 dispatch（视锥/背面/
+//!      渲染类剔除），产出该区域可见矩形列表 + `DrawIndirectArgs`；
+//!   1. GBuffer pass：矩形 `RectDrawPipeline` 无顶点缓冲 Vertex Pulling，
+//!      改用 `draw_indirect` 消费该区域 indirect args（模板
+//!      `TemplateDrawPipeline` 三角形 VBO/IBO 路径不变），写三附件（albedo
+//!      材质哈希色 / 世界法线 / aux）+ 反向深度（Greater + clear 0）；
 //!   2. resolve pass：程序化全屏三角形采样 GBuffer A 输出到 surface
 //!      （Phase D 最小 demo 不做纹理采样，片元即材质哈希色）。
 //!
@@ -91,7 +94,8 @@ use voxel_render::cpu::{
     CpuRectCache, CpuTemplateMesh, TemplateVertex,
 };
 use voxel_render::gpu::{
-    merge_regions_for_aabb, GBuffer, GpuEntityBuffers, RectDrawPipeline, TemplateDrawPipeline,
+    merge_regions_for_aabb, GBuffer, GpuEntityBuffers, RectCullFrame, RectCullPipeline,
+    RectDrawPipeline, TemplateDrawPipeline,
 };
 
 fn main() -> GameResult {
@@ -672,17 +676,28 @@ struct RegionEntry {
     entity: GpuEntityBuffers,
     /// 该区域独立 frame uniform（draw 逐帧写入平移后的 view_proj）。
     frame_buf: wgpu::Buffer,
-    /// 该区域矩形 bind group（frame + rects + key_table 三项布局）。
+    /// 该区域矩形 bind group（frame + rects + key_table + visible_ids 四项
+    /// 布局；visible_ids 为 cull 产出的可见列表，indirect 经其实例重映射）。
     bind_group: wgpu::BindGroup,
     /// 该区域模板 bind group（frame + key_table 两项布局；模板与矩形共享同一
     /// frame_buf，但 bind group 布局不同，必须各自建）。
     template_bind_group: wgpu::BindGroup,
+    /// 该区域剔除帧缓冲（visible_ids + indirect args + params uniform；Phase F）。
+    /// 空区域（`entity.rect_count == 0`）为 `None`——cull 绑定 size-0 storage
+    /// buffer 属 wgpu 校验非法（见 `cull.rs`），渲染侧跳过该区域，与 direct
+    /// 路径对空实体的行为一致。
+    cull_frame: Option<RectCullFrame>,
+    /// 该区域 cull bind group（frame + rects + key_table + cull frame；空区域
+    /// 为 `None`）。
+    cull_bind_group: Option<wgpu::BindGroup>,
 }
 
 struct RectState {
     // GPU 管线（设备级资源，跨区域共享）
     pipeline: RectDrawPipeline,
     template_pipeline: TemplateDrawPipeline,
+    /// 矩形级 compute 剔除管线（Phase F：视锥/背面/渲染类剔除 → indirect args）。
+    cull_pipeline: RectCullPipeline,
     /// 每 merge 区域一项，按烘焙到达顺序入列（worker 按网格行序发送；
     /// draw 按 vec 顺序逐区域提交即呈现行序渐进铺开）。
     regions: Vec<RegionEntry>,
@@ -733,6 +748,7 @@ impl RectState {
 
         let pipeline = RectDrawPipeline::new(device);
         let template_pipeline = TemplateDrawPipeline::new(device);
+        let cull_pipeline = RectCullPipeline::new(device);
 
         // ---- GBuffer + resolve ----
         let (w, h) = ctx.gfx.drawable_size();
@@ -776,6 +792,7 @@ impl RectState {
         RectState {
             pipeline,
             template_pipeline,
+            cull_pipeline,
             regions: Vec::new(),
             rx,
             bake_handle: Some(bake_handle),
@@ -867,7 +884,36 @@ impl RectState {
                     );
                     let frame_buf =
                         RectDrawPipeline::create_frame_uniform_buffer(device, [[0.0; 4]; 4], [0.0; 4]);
-                    let bind_group = self.pipeline.create_bind_group(device, &frame_buf, &entity);
+                    // Phase F：该区域剔除帧（非空区域才建——cull 绑定 size-0
+                    // storage buffer 属 wgpu 校验非法；空区域由渲染侧跳过，
+                    // 与 direct 路径对空实体的行为一致）。rect_count 在区域
+                    // 生命周期内不变（v2 热替换重建本帧），创建时一次性上传
+                    // params，每帧渲染仅 dispatch。
+                    let (cull_frame, cull_bind_group) = if entity.rect_count > 0 {
+                        let mut frame =
+                            RectCullPipeline::create_frame_buffers(device, entity.rect_count);
+                        frame.set_rect_count(queue, entity.rect_count);
+                        let bind_group = self
+                            .cull_pipeline
+                            .create_bind_group(device, &frame_buf, &entity, &frame);
+                        (Some(frame), Some(bind_group))
+                    } else {
+                        (None, None)
+                    };
+                    // 矩形 draw bind group：非空区域消费该区域 cull 产出的
+                    // visible_buffer（Phase F 遗留缺口①修复：indirect 经
+                    // visible_ids 实例重映射，只绘制可见矩形，与可见集合是否
+                    // 前缀无关）；空区域用恒等占位 buffer（该区域本就不绘制，
+                    // 仅需绑定合法）。visible_buffer 容量 == rect_count，
+                    // indirect 的 instance_count ≤ rect_count 永不越界。
+                    let identity_visible =
+                        RectDrawPipeline::create_identity_visible_buffer(device, queue, 0);
+                    let visible_ids = match &cull_frame {
+                        Some(frame) => &frame.visible_buffer,
+                        None => &identity_visible,
+                    };
+                    let bind_group =
+                        self.pipeline.create_bind_group(device, &frame_buf, &entity, visible_ids);
                     // 模板与矩形共享同一 frame_buf（区域原点平移已合入），但
                     // bind group 布局不同（模板 = frame + key_table 两项），
                     // 须经模板管线各自的布局单独建。
@@ -889,6 +935,8 @@ impl RectState {
                             entry.frame_buf = frame_buf;
                             entry.bind_group = bind_group;
                             entry.template_bind_group = template_bind_group;
+                            entry.cull_frame = cull_frame;
+                            entry.cull_bind_group = cull_bind_group;
                         } else {
                             // 防御：v1 缺失的 region 按新增处理。
                             self.regions.push(RegionEntry {
@@ -898,6 +946,8 @@ impl RectState {
                                 frame_buf,
                                 bind_group,
                                 template_bind_group,
+                                cull_frame,
+                                cull_bind_group,
                             });
                         }
                     } else {
@@ -908,6 +958,8 @@ impl RectState {
                             frame_buf,
                             bind_group,
                             template_bind_group,
+                            cull_frame,
+                            cull_bind_group,
                         });
                         self.bake_arrived = done_count;
                     }
@@ -998,12 +1050,16 @@ impl EventHandler for RectState {
         // view_proj（clip = view_proj · T(region_origin) · pos_local =
         // view_proj · pos_world），`rect_pull.wgsl` 无需 per-region transform。
         // 区域原点世界偏移由 worker 烘焙时算好并随 `Region` 消息携带。
+        // camera_pos 传**区域局部**相机位置（eye - origin）：cull 的背面剔除
+        // （camera_pos - aabb_center）与 AABB 视锥测试同在区域局部空间
+        // （view_proj 已含 origin 平移）；rect_pull/模板不消费 camera_pos，
+        // 无兼容影响。
         for entry in &self.regions {
             let origin = entry.origin;
             let view_proj_region = view_proj * glam::Mat4::from_translation(origin);
             let mut frame_data = [0.0f32; 20];
             frame_data[..16].copy_from_slice(&view_proj_region.to_cols_array());
-            frame_data[16..19].copy_from_slice(&eye.to_array());
+            frame_data[16..19].copy_from_slice(&(eye - origin).to_array());
             ctx.gfx
                 .queue
                 .write_buffer(&entry.frame_buf, 0, bytemuck::cast_slice(&frame_data));
@@ -1015,6 +1071,22 @@ impl EventHandler for RectState {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rect demo encoder"),
             });
+
+        // ---- pass 0：compute 剔除（逐区域 dispatch，产出可见列表 + indirect args）----
+        // cull 与 GBuffer 共享同一 frame_buf（上一循环已写入最新 view_proj/
+        // camera_pos），同 encoder 提交顺序保证 GPU 侧先剔除后绘制。
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rect cull pass"),
+                timestamp_writes: None,
+            });
+            for entry in &self.regions {
+                if let Some(cg) = &entry.cull_bind_group {
+                    self.cull_pipeline
+                        .run(&mut pass, cg, entry.entity.rect_count);
+                }
+            }
+        }
 
         // ---- pass 1：GBuffer（矩形 Vertex Pulling 写三附件 + 反向深度）----
         {
@@ -1028,10 +1100,18 @@ impl EventHandler for RectState {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            // 逐区域提交：每区域自己的 bind group（区域平移后的 frame uniform +
-            // 该区域 rects/key_table）。
+            // 逐区域提交：矩形改用该区域 cull 产出的 indirect args（Phase F：
+            // 只绘制可见矩形；instance_count==0 时空操作）。模板三角形仍直接
+            // draw（模板无 cull，预展开三角形已在 CPU 侧保证非退化）。
             for entry in &self.regions {
-                self.pipeline.draw(&mut pass, &entry.bind_group, &entry.entity);
+                if let Some(cull_frame) = &entry.cull_frame {
+                    self.pipeline.draw_indirect(
+                        &mut pass,
+                        &entry.bind_group,
+                        &cull_frame.indirect_buffer,
+                        0,
+                    );
+                }
             }
             // 模板三角形（斜坡/半格/角形）与矩形共享同一 GBuffer pass 与深度缓冲，
             // 深度天然排序（反向深度 Greater）；复用同一 frame_buf（区域原点

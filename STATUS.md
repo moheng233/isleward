@@ -1,6 +1,6 @@
 # STATUS — voxel_render 重构进度
 
-> 更新于 2026-08-09
+> 更新于 2026-08-10
 > 契约文档：[`crates/voxel_render/PLAN.md`](crates/voxel_render/PLAN.md)（v2 分阶段实施清单 §15）
 
 ## 当前阶段
@@ -12,6 +12,8 @@
 **Phase D 完成**（2026-08-09）：矩形 Vertex Pulling + GBuffer（`shaders/rect_pull.wgsl` / `gpu::{gbuffer, draw_rect}` / `examples/rect_demo`）已实现并通过结算验收（见下「已完成」），v2 实施已推进到 Phase E（模板三角形渲染 + GBuffer）。
 
 **Phase E 完成**（2026-08-10）：模板三角形渲染 + GBuffer（`shaders/template_mesh.wgsl` / `gpu/draw_template.rs`）已实现并通过结算验收（见下「已完成」）。关键裁决：**模板绕序 `front_face: Ccw`**（与 rect 路径 `Cw` 独立共存）——`SHAPE_TEMPLATES` 右手定则外向三角形在 NDC 恒为 CCW（全 26 shape 204 三角形实证），rect 顶点序为匹配 Cw 手工设计（flip 表），两条独立 RenderPipeline 各自匹配自身顶点序来源。v2 实施已推进到 Phase F（Compute 剔除 + Indirect）。
+
+**Phase F 完成**（2026-08-10）：Compute 剔除 + Indirect（`shaders/cull.wgsl` / `gpu/cull.rs` / `gpu/draw_rect.rs::draw_indirect`）已实现并通过结算验收（见下「已完成」）；`rect_demo` 已接入剔除链路（compute pass 逐区域 dispatch → GBuffer 矩形 `draw_indirect`，模板路径不变）。v2 实施已推进到 Phase G（区块级 LOD）。
 
 **计划已转向 v2**（2026-08-09）：废弃 v1 的 GPU G0-G6 平面展开/合并路线，改为“**CPU 直接矩形生成 + 自适应实体合并 + 全局调度**”。新计划见 [PLAN.md](crates/voxel_render/PLAN.md) v2，核心变化：
 
@@ -36,7 +38,7 @@ Phase B 模板 CPU 预展开 ................... ✅ 完成
 Phase C GPU ABI 与实体缓冲 ................ ✅ 完成
 Phase D 矩形 Vertex Pulling + GBuffer ..... ✅ 完成
 Phase E 模板三角形渲染 + GBuffer .......... ✅ 完成
-Phase F Compute 剔除 + Indirect ........... ⬜ 未开始
+Phase F Compute 剔除 + Indirect ........... ✅ 完成
 Phase G 区块级 LOD ........................ ⬜ 未开始
 Phase H 全局调度器与多空间实体集成 ......... ⬜ 未开始
 Phase I 延迟渲染光照与优化（后续） ......... ⬜ 未开始
@@ -279,13 +281,46 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 
 **退出条件**：`cargo test -p voxel_render --lib gpu::draw_template` 全绿 ✅。
 
-## 下一步（v2 Phase F）
+### Phase F：Compute 剔除 + Indirect ✅（v2）
 
-1. `crates/voxel_render/src/gpu/cull.rs`【新增】：矩形 AABB 计算、视锥/背面/渲染类剔除 compute。
-2. `crates/voxel_render/src/shaders/cull.wgsl`【新增】：visible 列表 + indirect args 生成。
-3. `crates/voxel_render/src/gpu/draw_rect.rs`：接 indirect draw。
+**目标**：矩形级 Compute 剔除（视锥 + 背面 + 渲染类 Blend 剔除 + family>5/reserved≠0 退化防御）→ visible 列表 + `DrawIndirectArgs`，GBuffer 矩形绘制改用 `draw_indirect`；`rect_demo` 渲染主循环接入剔除链路。
 
-退出条件：`cargo test -p voxel_render --lib gpu::cull` 全绿。
+落点：
+
+- `crates/voxel_render/src/shaders/cull.wgsl`【新增】：五条剔除规则 + `visible_ids`（紧凑可见列表）+ `DrawIndirectArgs`（vertex_count=6 / instance_count=可见数）生成；位段解码与族参数表与 rect_pull.wgsl 逐字一致（禁止分叉）。dispatch 恒 (1,1,1) 单 workgroup 256 线程步进。
+- `crates/voxel_render/src/gpu/cull.rs`【新增】：`RectCullPipeline`（new / create_frame_buffers / create_bind_group / run / set_rect_count）+ `RectCullFrame`（visible_buffer / indirect_buffer / params_buffer）；indirect_buffer usage 含 `INDIRECT`。15 个 headless 测试（含端到端 `indirect_draw_matches_direct_draw`：cull+indirect 与 direct 的 GBuffer A/B/C 逐像素一致 + depth 附件读回断言）。
+- `crates/voxel_render/src/gpu/draw_rect.rs`：`draw_indirect`（读 `DrawIndirectArgs` 提交，与 direct `draw` 独立；空实体 instance_count=0 空操作）。
+- `crates/voxel_render/src/gpu/mod.rs` / `shader.rs`：`pub mod cull` + 导出 + `CULL_WGSL_SRC` 登记（naga 校验自动覆盖）。
+- `crates/voxel_render/examples/rect_demo.rs`：渲染主循环接入——每 merge 区域一套 `RectCullFrame`（区域创建时构建 + `set_rect_count` 一次性上传；v2 热替换重建），新增 compute cull pass（逐区域 dispatch）→ GBuffer pass 矩形改 `draw_indirect`（消费该区域 indirect buffer），模板三角形路径不变；`frame_buf` 的 camera_pos 改传**区域局部**相机位置（eye - origin，与区域局部 AABB 同空间，背面剔除正确；rect_pull/模板不消费 camera_pos，无兼容影响）。空区域（rect_count==0）不建 cull 帧（size-0 storage 绑定非法），渲染侧跳过。
+
+**测试/验证**：
+
+| 项 | 结果 |
+|---|---|
+| `cargo test -p voxel_render --lib gpu::cull` | 15 全绿（真实执行 llvmpipe，无 skip）：五规则各场景 + 随机场景 CPU 参考对照 + 空实体 + >256 步进 + 端到端 indirect==direct |
+| `cargo test -p voxel_render --lib shader` | naga 校验通过（voxel + rect_pull + template_mesh + cull） |
+| `cargo build -p voxel_render --example rect_demo` | 通过 |
+| `rect_demo` 冒烟（timeout 30） | 可启动渲染、v1/v2 骨架断言通过、无 panic/validation error（退出 124 属正常） |
+| `cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` | 零告警 |
+
+**遗留缺口**（Phase G/H 随行补齐）：
+
+- **indirect 路径尚未消费 `visible_ids`**：`rect_pull.wgsl` 的 `vs_main` 以 `instance_index` 直接索引 `rects[]`，`draw_indirect` 只消费 `indirect_args.instance_count`——可见集合为**连续前缀**时与 direct 逐像素一致（端到端测试已证），非前缀（中间矩形被剔除）时绘制错位。消费方接入（rect_pull 增 visible_ids 绑定 + 实例重映射）或跨区域合并统一编排（Phase H 调度器）时落地。
+- `depth` 附件读回仅在设备支持 `DEPTH_TEXTURE_AND_BUFFER_COPIES` 时断言（llvmpipe 软件后端降级跳过，color 断言不受影响）。
+
+**退出条件**：`cargo test -p voxel_render --lib gpu::cull` 全绿 ✅。
+
+## 下一步（v2 Phase G）
+
+1. `crates/voxel_render/src/cpu/lod.rs`【新增】：降采样体素、LOD 矩形生成。
+2. `crates/voxel_render/src/gpu/lod.rs`【新增】：按距离/屏幕面积选择 LOD，hysteresis。
+
+退出条件：`cargo test -p voxel_render --lib lod` 全绿。
+
+> **注意（与 Phase F 无关的既有失败）**：全量测试 `cpu::rect_builder::tests::ramps_emit_templates_and_complementary_upgrades`
+> 失败——提交 `c45ddd9`「斜面水平法线归属唯一轴面平面」（方案 B）落地后，4b 互补升整格测试未同步（该测试仍只
+> 构建 PosY 平面、却期望其中含 RampUpXPos 归属 FACE_POS_X 的模板）。建议 Phase G 前单独派任务修复（改测试场景或
+> 调整断言语义，交由策划决策）。
 
 ## 已知坑（勿重犯）
 

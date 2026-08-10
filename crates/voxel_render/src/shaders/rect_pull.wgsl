@@ -4,12 +4,17 @@
 // 直接消费 voxel::surface_ir 的 64 位矩形记录（RecordWords，8B/条）与规范
 // 合并键表（GpuMergeKey，16B/条），**无顶点缓冲**：
 //   - @builtin(vertex_index)   0..5，每矩形两个三角形（6 顶点）
-//   - @builtin(instance_index) 定位 rects[instance]
+//   - @builtin(instance_index) 经 visible_ids 重映射定位矩形
+//     （Phase F 遗留缺口①修复）：第 i 个绘制实例消费
+//     rects[visible_ids[i]]——indirect 路径（draw_indirect 消费 cull 产出的
+//     DrawIndirectArgs）可见集合不必是连续前缀，被剔除矩形不会错位。
+//     direct 路径传恒等列表（visible_ids[i] == i）退化为原语义。
 //
 // 绑定布局（group 0，与既有 voxel.wgsl 的 group 0 槽位约定兼容）：
 //   binding 0  var<uniform> frame            帧 uniform（沿用，80B）
 //   binding 1  var<storage, read> rects      矩形记录序列（8B/条）
 //   binding 2  var<storage, read> key_table  合并键表序列（16B/条）
+//   binding 3  var<storage, read> visible_ids 实例→矩形下标重映射表（4B/条）
 //
 // GBuffer 三附件（Phase D 无延迟光照，片元做程序化 albedo）：
 //   @location(0) albedo = 材质哈希色.rgb + material/255.a
@@ -48,6 +53,10 @@ struct GpuMergeKey {
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> rects: array<RecordWords>;
 @group(0) @binding(2) var<storage, read> key_table: array<GpuMergeKey>;
+// 实例→矩形下标重映射表：`rects[visible_ids[instance_index]]`。length 须 ≥
+// 实际绘制实例数（indirect 路径 = indirect_args.instance_count ≤ 容量；
+// direct 路径 = rect_count，恒等列表）。
+@group(0) @binding(3) var<storage, read> visible_ids: array<u32>;
 
 // ----------------------------------------------------------------------------
 // 族参数表（14 族，与 family.rs FAMILY_MAPPINGS 同步）
@@ -170,7 +179,11 @@ fn vs_main(
     out.local_uv = vec4f(0.0, 0.0, 0.0, 0.0);
     out.material = 0.0;
 
-    let rec = rects[ii];
+    // 实例重映射（Phase F 遗留缺口①修复）：第 ii 个实例消费
+    // rects[visible_ids[ii]]。indirect 路径的 visible_ids 由 cull 填充，
+    // 可见集合非前缀时实例序与矩形序解耦——被剔除矩形不再错位；
+    // direct 路径传恒等列表（visible_ids[ii] == ii）。
+    let rec = rects[visible_ids[ii]];
 
     // --- 位段解码（LSB 偏移，codec.rs 权威） ---
     let family = rec.lo & 0xFu;

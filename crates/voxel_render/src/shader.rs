@@ -84,12 +84,29 @@ pub const RECT_PULL_WGSL_SRC: &str = include_str!("shaders/rect_pull.wgsl");
 /// material/255）、世界法线、fract(切向投影 UV) 确定性占位。
 pub const TEMPLATE_MESH_WGSL_SRC: &str = include_str!("shaders/template_mesh.wgsl");
 
+// ---------------------------------------------------------------------------
+// Phase F：矩形级 Compute 剔除着色器（cull.wgsl）
+// ---------------------------------------------------------------------------
+
+/// 矩形级 Compute 剔除着色器源（`src/shaders/cull.wgsl`），编译时嵌入。
+///
+/// Phase F：消费 `RecordWords` 矩形记录 + `GpuMergeKey` 键表 + 帧 uniform
+/// （80B），做矩形级剔除（视锥 + 背面 + 渲染类 Blend 剔除 + family>5/
+/// reserved≠0 退化防御），产出紧凑可见列表（`visible_ids`）与间接绘制参数
+/// （[`crate::gpu::abi::DrawIndirectArgs`]）。绑定布局（group 0）：binding 0 =
+/// frame uniform、binding 1 = rects storage（read）、binding 2 = key_table
+/// storage（read）、binding 3 = visible_ids storage（read_write）、binding 4 =
+/// indirect_args storage（read_write）、binding 5 = params uniform（rect_count）。
+/// 位段解码与族参数表与 rect_pull.wgsl 逐字一致（禁止分叉）。
+pub const CULL_WGSL_SRC: &str = include_str!("shaders/cull.wgsl");
+
 /// 全部 WGSL 模块（名称, 源）。naga 校验测试遍历本表；新增着色器源
 /// （include_str! 嵌入）时须同步登记。
 pub const WGSL_MODULES: &[(&str, &str)] = &[
     ("voxel", WGSL_SRC),
     ("rect_pull", RECT_PULL_WGSL_SRC),
     ("template_mesh", TEMPLATE_MESH_WGSL_SRC),
+    ("cull", CULL_WGSL_SRC),
 ];
 
 #[cfg(test)]

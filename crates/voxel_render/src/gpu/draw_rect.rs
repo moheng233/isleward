@@ -10,6 +10,8 @@
 //!   binding 0 = frame uniform（80B：view_proj mat4x4 + camera_pos vec4，VS+FS）
 //!   binding 1 = rects storage（read-only，VS）
 //!   binding 2 = key_table storage（read-only，VS）
+//!   binding 3 = visible_ids storage（read-only，VS，实例重映射：
+//!               `rects[visible_ids[instance_index]]`；Phase F 遗留缺口①修复）
 //!
 //! 深度约定沿用 GBuffer：反向深度（`CompareFunction::Greater` + clear 0.0）。
 //! 绕序裁决（策划已定）：`front_face: FrontFace::Cw` + `cull_mode: Some(Face::Back)`，
@@ -55,8 +57,10 @@ impl RectDrawPipeline {
             source: wgpu::ShaderSource::Wgsl(RECT_PULL_WGSL_SRC.into()),
         });
 
-        // group0 固定布局：binding0 = frame uniform（VS+FS）、
-        // binding1/2 = rects/key_table storage（read-only，VERTEX 阶段）。
+        // group0 固定布局：binding0 = frame uniform（VS+FS）、binding1/2 =
+        // rects/key_table storage、binding3 = visible_ids storage（均 read-only，
+        // VERTEX 阶段）。binding3 为 Phase F 遗留缺口①修复：indirect 路径经
+        // `visible_ids[instance_index]` 实例重映射，消费方必须提供合法索引。
         // 显式声明（而非 `pipeline.get_bind_group_layout(0)`）以便帧级 bind
         // group 复用同一布局对象。
         let bind_group_layout =
@@ -85,6 +89,16 @@ impl RectDrawPipeline {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
                         visibility: wgpu::ShaderStages::VERTEX,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -194,12 +208,21 @@ impl RectDrawPipeline {
     }
 
     /// 创建帧级 bind group：binding0 = frame uniform、binding1 = rects、
-    /// binding2 = key_table（后两者来自 [`GpuEntityBuffers`]）。
+    /// binding2 = key_table（后两者来自 [`GpuEntityBuffers`]）、binding3 =
+    /// visible_ids（实例重映射表）。
+    ///
+    /// `visible_ids` 为实例→矩形下标映射：第 `i` 个绘制实例消费
+    /// `rects[visible_ids[i]]`（`visible_ids` 长度须 ≥ 实际绘制实例数）。
+    /// direct 路径传恒等列表（[`RectDrawPipeline::create_identity_visible_buffer`]，
+    /// `visible_ids[i] == i`）；indirect 路径传 cull 产出的
+    /// [`crate::gpu::cull::RectCullFrame::visible_buffer`]（Phase F 遗留缺口①
+    /// 修复：非前缀可见集合不再错位）。
     pub fn create_bind_group(
         &self,
         device: &wgpu::Device,
         frame_buf: &wgpu::Buffer,
         entity: &GpuEntityBuffers,
+        visible_ids: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rect_pull frame bind group"),
@@ -217,11 +240,45 @@ impl RectDrawPipeline {
                     binding: 2,
                     resource: entity.key_table_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: visible_ids.as_entire_binding(),
+                },
             ],
         })
     }
 
+    /// 创建恒等可见列表缓冲（`visible_ids[i] = i`，`STORAGE | COPY_DST`）。
+    ///
+    /// direct 路径（[`RectDrawPipeline::draw`] 按 `rect_count` 画全部矩形）
+    /// 与测试消费恒等映射；尺寸按 `max(1)` 创建（与 cull 的 visible_buffer
+    /// 同约定，规避 size 0 storage 绑定问题）。内容已上传（`queue.write_buffer`），
+    /// 可直接绑定；调用方持有 buffer 直至 bind group 不再使用。
+    pub fn create_identity_visible_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rect_count: u32,
+    ) -> wgpu::Buffer {
+        let ids: Vec<u32> = (0..rect_count).collect();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rect identity visible ids"),
+            size: rect_count.max(1) as u64 * std::mem::size_of::<u32>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if !ids.is_empty() {
+            queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&ids));
+        }
+        buffer
+    }
+
     /// 提交矩形绘制：每矩形 6 顶点（`0..6`）× `entity.rect_count` 实例。
+    ///
+    /// direct 路径：`bind_group` 的 visible_ids 须为**恒等列表**（
+    /// [`RectDrawPipeline::create_identity_visible_buffer`]，`visible_ids[i] == i`），
+    /// 实例序与矩形序一一对应；indirect 可见性由
+    /// [`RectDrawPipeline::draw_indirect`] 的 args 决定，本方法不消费
+    /// visible_ids 的排列语义（仍要求绑定合法）。
     ///
     /// `rect_count == 0`（空实体）时直接跳过（不 set pipeline / 不 draw，
     /// 无副作用）。调用方须已在 `pass` 上设置 GBuffer color/depth 附件。
@@ -237,6 +294,29 @@ impl RectDrawPipeline {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..6, 0..entity.rect_count);
+    }
+
+    /// 提交间接矩形绘制：从 `indirect_buffer`（偏移 `offset` 处）读取
+    /// [`crate::gpu::abi::DrawIndirectArgs`]（`{vertex_count=6, instance_count,
+    /// first_vertex, first_instance}`）——通常由 Phase F 的 compute 剔除管线
+    /// （[`crate::gpu::cull::RectCullPipeline`]）生成。
+    ///
+    /// `indirect_buffer` usage 必须含 `INDIRECT`（[`crate::gpu::cull::RectCullFrame::indirect_buffer`]
+    /// 已保证）。`offset` 为 args 在 buffer 内的字节偏移（单 args 传 0）。
+    ///
+    /// 与 [`RectDrawPipeline::draw`]（direct 路径）独立：本方法不检查
+    /// `entity.rect_count`，可见性完全由 args 决定——空实体时
+    /// `instance_count == 0` 的 args 绘制为空操作，无需调用方短路。
+    pub fn draw_indirect<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        bind_group: &'a wgpu::BindGroup,
+        indirect_buffer: &'a wgpu::Buffer,
+        offset: u64,
+    ) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw_indirect(indirect_buffer, offset);
     }
 }
 
@@ -307,6 +387,23 @@ mod tests {
             .collect()
     }
 
+    /// direct 路径的 bind group 便捷组装：恒等可见列表（`visible_ids[i]=i`）
+    /// 一次性创建后交给 [`RectDrawPipeline::create_bind_group`]。direct `draw`
+    /// 按 `entity.rect_count` 画全部矩形，恒等映射即「实例序 == 矩形序」。
+    fn create_direct_bind_group(
+        ctx: &HeadlessContext,
+        pipeline: &RectDrawPipeline,
+        frame_buf: &wgpu::Buffer,
+        entity: &GpuEntityBuffers,
+    ) -> wgpu::BindGroup {
+        let visible = RectDrawPipeline::create_identity_visible_buffer(
+            &ctx.device,
+            &ctx.queue,
+            entity.rect_count,
+        );
+        pipeline.create_bind_group(&ctx.device, frame_buf, entity, &visible)
+    }
+
     /// 渲染一帧：clear → `pipeline.draw` → submit（读回断言前调用）。
     fn render_rects(
         ctx: &HeadlessContext,
@@ -314,8 +411,7 @@ mod tests {
         pipeline: &RectDrawPipeline,
         bind_group: &wgpu::BindGroup,
         entity: &GpuEntityBuffers,
-    ) {
-        let mut encoder = ctx
+    ) {        let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
@@ -543,7 +639,7 @@ mod tests {
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
         let frame_buf =
             RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
-        let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity);
+        let bind_group = create_direct_bind_group(&ctx, &pipeline, &frame_buf, &entity);
 
         let gb = GBuffer::new(&ctx.device, 64, 64);
         render_rects(&ctx, &gb, &pipeline, &bind_group, &entity);
@@ -623,7 +719,7 @@ mod tests {
             let mut counts = [0usize; 2];
             for (idx, cull_mode) in [None, Some(wgpu::Face::Back)].iter().enumerate() {
                 let pipeline = RectDrawPipeline::with_cull_mode(&ctx.device, *cull_mode);
-                let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity);
+                let bind_group = create_direct_bind_group(&ctx, &pipeline, &frame_buf, &entity);
                 let gb = GBuffer::new(&ctx.device, 64, 64);
                 render_rects(&ctx, &gb, &pipeline, &bind_group, &entity);
                 let size = gb.size();
@@ -679,7 +775,7 @@ mod tests {
             let (view_proj, camera_pos) = family_view_proj(family);
             let frame_buf =
                 RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
-            let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity);
+            let bind_group = create_direct_bind_group(&ctx, &pipeline, &frame_buf, &entity);
             let gb = GBuffer::new(&ctx.device, 64, 64);
             render_rects(&ctx, &gb, &pipeline, &bind_group, &entity);
 
@@ -740,7 +836,7 @@ mod tests {
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
         let frame_buf =
             RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
-        let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity);
+        let bind_group = create_direct_bind_group(&ctx, &pipeline, &frame_buf, &entity);
 
         let gb = GBuffer::new(&ctx.device, 64, 64);
         render_rects(&ctx, &gb, &pipeline, &bind_group, &entity);
@@ -814,7 +910,7 @@ mod tests {
             let entity = build_entity_words(&ctx, words);
             let frame_buf =
                 RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
-            let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity);
+            let bind_group = create_direct_bind_group(&ctx, &pipeline, &frame_buf, &entity);
             let gb = GBuffer::new(&ctx.device, 64, 64);
             render_rects(&ctx, &gb, &pipeline, &bind_group, &entity);
 
@@ -866,6 +962,10 @@ mod tests {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
+                    resource: dummy.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
                     resource: dummy.as_entire_binding(),
                 },
             ],

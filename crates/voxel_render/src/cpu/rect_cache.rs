@@ -330,6 +330,14 @@ impl CpuRectCache {
     /// 按 `template_id → z → y → x → key` 排序（[`CpuRegionSurface::canonicalize`]）。
     /// `region` 字段编码 `merge_region`（渲染合并区域坐标；`Profile256` 下与
     /// 存储层 `RegionKey` 一致）。
+    ///
+    /// **区域局部键表**：返回的 [`CpuRegionSurface::key_table`] 不是缓存全局
+    /// 键表原样克隆，而是本区域 faces/templates **实际引用**的键经
+    /// [`KeyTable::canonicalize`] 得到的区域局部规范键表（与
+    /// [`crate::cpu::oracle::build_region_surface`] 的批次局部键表同源同构），
+    /// faces/templates 中的 `key` 引用同步重映射到该局部索引空间
+    /// （[`remap_surface_keys`]）。空区域（无 faces/templates）返回空键表，
+    /// 与 oracle 对空区域的产出一致。
     pub fn region_surface(&self, merge_region: I3) -> CpuRegionSurface {
         let mut faces = Vec::new();
         let mut templates = Vec::new();
@@ -347,15 +355,66 @@ impl CpuRectCache {
             }
             templates.extend(plane.templates.iter().copied());
         }
+        // 收集本区域 faces/templates 引用的全部键（当前处于缓存全局键表
+        // 空间；先还原为 MergeKey）。
+        let mut region_keys: Vec<MergeKey> = Vec::with_capacity(faces.len() + templates.len());
+        for face in &faces {
+            region_keys.push(
+                *self
+                    .key_table
+                    .keys
+                    .get(face.key.0 as usize)
+                    .expect("面片键必须处于全局键表空间"),
+            );
+        }
+        for t in &templates {
+            region_keys.push(
+                *self
+                    .key_table
+                    .keys
+                    .get(t.key.0 as usize)
+                    .expect("模板键必须处于全局键表空间"),
+            );
+        }
+        // 区域局部规范键表（排序去重按下标，ID 分配确定性与全局路径同源）。
+        let local_table = KeyTable::canonicalize(region_keys);
+        // 重映射 faces/templates 的 key 引用到区域局部索引空间。
+        remap_surface_keys(&mut faces, &mut templates, &self.key_table, &local_table);
         let mut surface = CpuRegionSurface {
             region: RegionKey::encode(merge_region),
             target_revision: self.target_revision,
-            key_table: self.key_table.clone(),
+            key_table: local_table,
             faces,
             templates,
         };
         surface.canonicalize(self.profile);
         surface
+    }
+}
+
+/// 把区域面片/模板的键从缓存全局键表空间重映射到区域局部键表空间。
+///
+/// 调用契约（先还原、再重编码，与 [`reencode_records`] 同构）：
+/// `global.keys[id]` 还原为 [`MergeKey`]，再经 `local.id(mk)` 重编码为
+/// 区域局部 ID。`CpuRegionFace.key` 与 `FullRect` 内嵌记录
+/// [`SurfaceRecord::key`] 是两处冗余存储，必须同步重映射并保持相等
+/// （[`CpuRegionFace`] 不变量：构造方维持声明字段与内嵌记录一致）。
+fn remap_surface_keys(
+    faces: &mut [CpuRegionFace],
+    templates: &mut [TemplateInstance],
+    global: &KeyTable,
+    local: &KeyTable,
+) {
+    for f in faces {
+        let mk = global.keys[f.key.0 as usize];
+        f.key = local.id(mk).expect("键必在区域局部规范表内");
+        if let CpuFaceGeometry::FullRect(rec) = &mut f.geometry {
+            rec.key = f.key;
+        }
+    }
+    for t in templates {
+        let mk = global.keys[t.key.0 as usize];
+        t.key = local.id(mk).expect("键必在区域局部规范表内");
     }
 }
 

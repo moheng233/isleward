@@ -460,6 +460,222 @@ mod tests {
         );
     }
 
+    /// 构造跨两个相邻 merge 区域、材质集**不相交**的模型（每档 profile
+    /// 坐标域适配）：区域 (0,0,0) 只用材质 {1,2}（双材质墙 + 斜坡模板），
+    /// 区域 (1,0,0) 只用材质 {5,7}（双材质墙 + 斜坡模板）。两区域键集
+    /// 不相交 → 缓存全局键表 4 键，而各区域局部键表仅含自身材质（2 键）。
+    fn build_disjoint_material_scene(model: &mut VoxelModel, profile: MergeProfile) {
+        let blocks_axis = profile.blocks_axis() as i32;
+        let voxels_axis = profile.voxels_axis() as i32;
+        let block_size = voxel::BLOCK_SIZE as i32;
+        let mut e = model.begin_edit();
+        // 区域 (0,0,0)：材质 {1,2}（双材质墙 + 斜坡模板）。
+        e.fill(
+            I3::new(0, 0, 0),
+            I3::new(voxels_axis / 2 - 1, 0, voxels_axis - 1),
+            sym(1, 1),
+        )
+        .unwrap();
+        e.fill(
+            I3::new(voxels_axis / 2, 0, 0),
+            I3::new(voxels_axis - 1, 0, voxels_axis - 1),
+            sym(1, 2),
+        )
+        .unwrap();
+        e.set(I3::new(4, 2, 4), sym(2, 1)).unwrap();
+        e.set(I3::new(5, 2, 4), sym(1, 1)).unwrap();
+        // 区域 (1,0,0)：材质 {5,7}（双材质墙 + 斜坡模板）。
+        let sx = blocks_axis * block_size;
+        e.fill(
+            I3::new(sx, 0, 0),
+            I3::new(sx + voxels_axis / 2 - 1, 0, voxels_axis - 1),
+            sym(1, 5),
+        )
+        .unwrap();
+        e.fill(
+            I3::new(sx + voxels_axis / 2, 0, 0),
+            I3::new(sx + voxels_axis - 1, 0, voxels_axis - 1),
+            sym(1, 7),
+        )
+        .unwrap();
+        e.set(I3::new(sx + 4, 2, 4), sym(2, 5)).unwrap();
+        e.set(I3::new(sx + 5, 2, 4), sym(1, 5)).unwrap();
+        e.publish();
+    }
+
+    /// `region_surface` 键表作用域回归（多区域 + 材质集不相交）：返回的
+    /// `CpuRegionSurface.key_table` 必须是本区域 faces/templates 实际引用
+    /// 键的 canonicalize 区域局部表，而非缓存全局键表原样克隆。
+    ///
+    /// 区域 (0,0,0) 只用材质 {1,2}、区域 (1,0,0) 只用材质 {5,7}（不相交）。
+    /// 缓存全局键表含 4 键，但每个区域局部键表只含 2 键；逐区域与 oracle
+    /// 全量（`build_region_surface`，批次局部键表语义）逐字节对照，并断言
+    /// 局部键表互不相等、键数/材质集符合各自区域、faces/templates 的 key
+    /// 引用全部重映射且在局部表内合法。空区域 (2,0,0) 与 oracle 一致返回
+    /// 空键表。
+    #[test]
+    fn region_surface_uses_region_local_key_table() {
+        for profile in [
+            MergeProfile::Profile256,
+            MergeProfile::Profile128,
+            MergeProfile::Profile64,
+        ] {
+            let mut model = VoxelModel::empty();
+            build_disjoint_material_scene(&mut model, profile);
+            let snapshot = model.snapshot();
+            let journal = build_render_dirty_journal(&model, None, Arc::clone(&snapshot), 1);
+            let mut cache = CpuRectCache::new(profile);
+            cache.rebuild_journal(&journal, &snapshot).expect("全量重建");
+
+            // 全局键表 = 4 键（{1,2,5,7}，两区域材质集不相交）。
+            assert_eq!(
+                cache.key_table.keys.len(),
+                4,
+                "profile {profile:?}：全局键表应含 4 个键"
+            );
+
+            // 逐区域：region_surface 必须与 oracle 全量逐字节一致（含键表）。
+            let regions = [I3::new(0, 0, 0), I3::new(1, 0, 0)];
+            let surfaces: Vec<CpuRegionSurface> = regions
+                .iter()
+                .map(|&r| {
+                    let s = cache.region_surface(r);
+                    let o = oracle_for(&snapshot, profile, r);
+                    assert_eq!(
+                        s, o,
+                        "profile {profile:?} 区域 {r:?}：region_surface 必须与 oracle 全量逐字节一致（含区域局部键表）"
+                    );
+                    s
+                })
+                .collect();
+
+            // 各区域局部键表互不相等，键数符合各自材质集。
+            assert_ne!(
+                surfaces[0].key_table, surfaces[1].key_table,
+                "profile {profile:?}：不相交材质集的区域局部键表必须互不相同"
+            );
+            assert_eq!(
+                surfaces[0].key_table.keys.len(),
+                2,
+                "profile {profile:?}：区域 A 材质集 {{1,2}} 局部键表应为 2 键"
+            );
+            assert_eq!(
+                surfaces[1].key_table.keys.len(),
+                2,
+                "profile {profile:?}：区域 B 材质集 {{5,7}} 局部键表应为 2 键"
+            );
+            assert!(
+                surfaces[0]
+                    .key_table
+                    .keys
+                    .iter()
+                    .all(|k| k.material == 1 || k.material == 2),
+                "profile {profile:?}：区域 A 局部键表必须只含材质 {{1,2}}"
+            );
+            assert!(
+                surfaces[1]
+                    .key_table
+                    .keys
+                    .iter()
+                    .all(|k| k.material == 5 || k.material == 7),
+                "profile {profile:?}：区域 B 局部键表必须只含材质 {{5,7}}"
+            );
+
+            // faces/templates 的 key 引用必须重映射且在各自局部键表内合法，
+            // 声明 key 与 FullRect 内嵌记录 key 保持相等。
+            for s in &surfaces {
+                for f in &s.faces {
+                    assert!(
+                        (f.key.0 as usize) < s.key_table.len(),
+                        "面片键越出区域局部键表"
+                    );
+                    if let CpuFaceGeometry::FullRect(rec) = &f.geometry {
+                        assert_eq!(f.key, rec.key, "面片声明 key 必须与内嵌记录 key 相等");
+                    }
+                }
+                for t in &s.templates {
+                    assert!(
+                        (t.key.0 as usize) < s.key_table.len(),
+                        "模板键越出区域局部键表"
+                    );
+                }
+            }
+
+            // 空区域 (2,0,0)：与 oracle 一致返回空面片 + 空键表。
+            let empty = cache.region_surface(I3::new(2, 0, 0));
+            let empty_oracle = oracle_for(&snapshot, profile, I3::new(2, 0, 0));
+            assert_eq!(empty, empty_oracle, "空区域必须与 oracle 一致（空键表）");
+            assert!(
+                empty.key_table.keys.is_empty() && empty.faces.is_empty(),
+                "空区域键表与面片必须为空"
+            );
+        }
+    }
+
+    /// 多区域不相交材质集 + 增量路径：单格编辑落在区域 (1,0,0) 内（材质 5
+    /// → 6）→ rebuild_journal 增量 → 逐区域与 oracle 全量逐字节对照（含
+    /// 区域局部键表）。编辑引入新键后区域 B 局部键表 {5,6,7}（3 键），
+    /// 区域 A 不受影响仍为 {1,2}（2 键）。
+    #[test]
+    fn region_surface_local_key_table_after_incremental_edit() {
+        for profile in [
+            MergeProfile::Profile256,
+            MergeProfile::Profile128,
+            MergeProfile::Profile64,
+        ] {
+            let mut model = VoxelModel::empty();
+            build_disjoint_material_scene(&mut model, profile);
+            let v0 = model.snapshot();
+            let journal0 = build_render_dirty_journal(&model, None, Arc::clone(&v0), 1);
+            let mut cache = CpuRectCache::new(profile);
+            cache.rebuild_journal(&journal0, &v0).expect("初始全量重建");
+
+            // 单格编辑：区域 (1,0,0) 内把一格材质 5 改为材质 6。
+            {
+                let mut e = model.begin_edit();
+                let sx = (profile.blocks_axis() as i32) * voxel::BLOCK_SIZE as i32;
+                e.set(I3::new(sx + 10, 0, 10), sym(1, 6)).unwrap();
+                e.publish();
+            }
+            let v1 = model.snapshot();
+            let journal1 = build_render_dirty_journal(&model, Some(&v0), Arc::clone(&v1), 1);
+            cache.rebuild_journal(&journal1, &v1).expect("增量重建");
+
+            // 逐区域与 oracle 全量对照（增量路径键表重映射必须与全量一致）。
+            for region_arr in [[0, 0, 0], [1, 0, 0]] {
+                let r = I3::from_array(region_arr);
+                let surface_inc = cache.region_surface(r);
+                let surface_full = oracle_for(&v1, profile, r);
+                assert_eq!(
+                    surface_inc, surface_full,
+                    "profile {profile:?} 区域 {region_arr:?}：增量后 region_surface 必须与 oracle 全量逐字节一致"
+                );
+            }
+
+            // 编辑引入材质 6 → 区域 B 局部键表 = {5,6,7}（3 键）；区域 A 不变。
+            let surface_a = cache.region_surface(I3::new(0, 0, 0));
+            let surface_b = cache.region_surface(I3::new(1, 0, 0));
+            assert_eq!(
+                surface_a.key_table.keys.len(),
+                2,
+                "profile {profile:?}：区域 A 键表应保持 {{1,2}} 2 键"
+            );
+            assert_eq!(
+                surface_b.key_table.keys.len(),
+                3,
+                "profile {profile:?}：区域 B 增量后键表应含 {{5,6,7}} 3 键"
+            );
+            assert!(
+                surface_b
+                    .key_table
+                    .keys
+                    .iter()
+                    .all(|k| [5, 6, 7].contains(&k.material)),
+                "profile {profile:?}：区域 B 键表必须只含材质 {{5,6,7}}"
+            );
+        }
+    }
+
     /// 多材质平面与 `PlaneGrid::<DefaultRegionProfile>` +
     /// `merge_plane(CanonicalGreedy)` 神谕逐矩形一致（集合、顺序、宽高、key）。
     #[test]

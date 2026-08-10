@@ -1,4 +1,4 @@
-//! rect_demo.rs —— Phase D 切片 D4：骨架前置最小矩形 demo。
+//! rect_demo.rs —— Phase D 切片 D4：骨架前置最小矩形 demo（异步烘焙版）。
 //!
 //! 消费 v2 新架构链路：
 //!
@@ -7,14 +7,52 @@
 //!     → GpuEntityBuffers → rect_pull（Vertex Pulling）→ GBuffer → resolve
 //! ```
 //!
-//! 渲染 bootstarp_demo 场景的**矩形可见子集**（山丘 + 6 棵树 + 远距高塔 +
-//! 玻璃；斜坡模板面在 Phase D 最小 demo 无模板渲染，属既定行为）。场景范围
-//! 收窄到单 merge 区域（Profile256 下 x/y/z ∈ [0, 128]），区域局部坐标即
-//! 世界坐标，`rect_pull.wgsl` 无需 per-region transform。
+//! 启动烘焙为**异步**：worker 线程执行全部 CPU 烘焙（场景构建 + 骨架数据
+//! 链路断言 + 逐区域编码），主线程在事件循环中经 `std::sync::mpsc` 通道
+//! 逐区域收取结果，在收到时创建 GPU 资源并即时加入渲染（**逐区域渐进显示**）。
+//! 这是 wgpu 30 线程限制下的唯一分工：`wgpu::Device/Queue/Buffer/BindGroup`
+//! 不可 move 进 worker 线程（bootstarp_render `#[cfg(not(target_thread_local))]`
+//! 门控），故 worker 只做纯 CPU 计算，所有 GPU 对象只在主线程创建。
 //!
-//! 启动时先落地 Phase C 结算豁免的「骨架数据链路断言」（PLAN §15 Phase D）：
-//! 增量 rect_cache 结算与全量 oracle（`cpu::oracle::build_region_surface`）
-//! 逐字节对照，断言通过才进入渲染循环。
+//! ```text
+//!                    worker 线程（bake_worker）
+//!   build_world → profile → TERRAIN 契约断言 → v1 全量 journal/rebuild
+//!      → [Meta] → v1 逐区域 region_surface → encode → [Region{replace:false}]
+//!      → v2 单格编辑 → 增量 journal/rebuild → 全量 oracle 断言
+//!      → 逐区域编码 diff → [Region{replace:true}]（内容变化区域）→ [Done]
+//!                              │ mpsc（tx → rx）
+//!                    ▼
+//!   主线程（RectState::update 先 drain）：
+//!      [Meta] → scene_center/scene_radius/region_total 派生 + 标题进度；
+//!      [Region] → frame uniform + GpuEntityBuffers::build + bind group
+//!                 → 即时入渲染（v1 首推 / v2 按 region 坐标原位替换）；
+//!      [Done] → 标题恢复；断开且未 Done → join + resume_unwind 传导 panic。
+//!      （worker 断言失败直接 panic，不静默吞掉；主线程 join 后
+//!        `std::panic::resume_unwind` 重新抛出。）
+//! ```
+//!
+//! 渲染 bootstarp_demo 场景的**矩形可见子集**（山丘 + 6 棵树 + 远距高塔 +
+//! 玻璃；斜坡模板面在 Phase D 最小 demo 无模板渲染，属既定行为）。场景覆盖
+//! **多个 merge 区域**（TERRAIN=256 下区块循环 `0..=TERRAIN/32` 覆盖
+//! x/y ∈ [0, 288)，Profile256 划分 4 区域），**逐区域**构建独立实体：
+//!
+//! ```text
+//! 每区域：region_surface → 编码区域局部矩形 → GpuEntityBuffers
+//!     → 该区域独立 frame uniform + bind group → draw 逐区域提交
+//! ```
+//!
+//! 坐标链路（世界定位）：`rect_pull.wgsl` 解码 `SurfaceRecord` 得到的是
+//! **区域局部坐标**（相对区域原点 `region × voxels_axis`，见 rect_builder /
+//! codec.rs），本 demo 在渲染时把**区域原点平移合入每区域的 view_proj**
+//! （`view_proj · T(region_origin) · pos_local = view_proj · pos_world`，见
+//! `RectState::draw` 区域偏移注释），因此 `rect_pull.wgsl` 保持区域局部
+//! 坐标解码不变、无需 per-region transform。区域原点世界偏移由 worker 在
+//! 烘焙时算好（`region × voxels_axis`）并随 `Region` 消息携带。
+//!
+//! 骨架数据链路断言（PLAN §15 Phase D 落地）在 worker 线程执行：增量
+//! rect_cache 结算与全量 oracle（`cpu::oracle::build_region_surface`）
+//! 逐字节对照，v1/v2 各跑一轮全量对照；断言失败即 panic，经主线程
+//! join + `resume_unwind` 传导——**不削弱、不跳步、不加 feature 门控**。
 //!
 //! 渲染为双 pass：
 //!   1. GBuffer pass：`RectDrawPipeline` 无顶点缓冲 Vertex Pulling 写三附件
@@ -22,10 +60,15 @@
 //!   2. resolve pass：程序化全屏三角形采样 GBuffer A 输出到 surface
 //!      （Phase D 最小 demo 不做纹理采样，片元即材质哈希色）。
 //!
+//! 启动表现：窗口立即可见（标题带「烘焙中…」后缀）→ Meta 到达后标题显示
+//! 区域进度 → v1 各区域到达即渲染（逐区域渐进铺开）→ v2 受影响区域热替换
+//! → Done 后标题恢复完整。
+//!
 //! 运行：`cargo run -p voxel_render --example rect_demo`
 //!
 //! 操作：LMB 捕获鼠标 → WASD 移动、Space/Shift 升降、鼠标视角；Esc 释放。
 
+use std::sync::mpsc;
 use std::sync::Arc;
 
 use bootstarp_render::event;
@@ -35,15 +78,15 @@ use bootstarp_render::winit::window::CursorGrabMode;
 use bootstarp_render::{Context, ContextBuilder, EventHandler, GameResult, WindowMode};
 use glam::Vec3;
 use glam::camera::rh::view::look_at_mat4;
-use voxel::surface_ir::codec::RecordWords;
+use voxel::surface_ir::codec::{KeyTable, RecordWords};
 use voxel::surface_ir::merge::MergeMode;
-use voxel::surface_ir::region::CpuFaceGeometry;
+use voxel::surface_ir::region::{CpuFaceGeometry, CpuRegionSurface};
 use voxel::{
     Chunk, I3, MergeProfile, ModelVersion, Shape, StorageKind, Symbol, VoxelModel,
 };
 use voxel_render::cpu::{
     build_region_surface, build_render_dirty_journal, build_template_mesh, BuildToken,
-    CpuRectCache,
+    CpuRectCache, CpuTemplateMesh, TemplateVertex,
 };
 use voxel_render::gpu::{merge_regions_for_aabb, GBuffer, GpuEntityBuffers, RectDrawPipeline};
 
@@ -52,7 +95,7 @@ fn main() -> GameResult {
         .window_mode(
             WindowMode::default()
                 .dimensions(1024.0, 768.0)
-                .title("rect_demo（v2 骨架：journal → rect_cache → rect_pull → GBuffer）"),
+                .title("rect_demo（烘焙中…）"),
         )
         .build()?;
     event::run(conf, event_loop, RectState::new)
@@ -81,10 +124,17 @@ const MAT_LEAVES: u8 = 7;
 // 场景构建（VoxelModel；范围 [0, TERRAIN]² 单 merge 区域）
 // ---------------------------------------------------------------------------
 
-/// 地形范围：区块循环 `0..=TERRAIN/32`（TERRAIN=128 → bx/by ∈ 0..=4），
-/// 实际覆盖 x,y ∈ [0, 160)（跨度 160 → Profile256，全部落在区域 (0,0,0)，
-/// 区域局部坐标 == 世界坐标）。
-const TERRAIN: i32 = 256;
+/// 地形范围：区块循环 `0..=TERRAIN/32`（**含端点**），实际覆盖
+/// x/y ∈ [0, (TERRAIN/32 + 1)*32)。
+/// - TERRAIN=256 → bx/by ∈ 0..=8 → x/y ∈ [0, 288)（Profile256 下跨区域），
+///   merge 区域网格为 (0,0,0)/(1,0,0)/(0,1,0)/(1,1,0) 共 4 个——多区域场景，
+///   逐区域实体 + 区域原点平移定位（见 `RectState::new` / `RectState::draw`）。
+/// - TERRAIN=128 → bx/by ∈ 0..=4 → x/y ∈ [0, 160)，单 merge 区域 (0,0,0)
+///   （区域原点即世界原点）——单区域回归路径。
+///
+/// `build_scene_and_verify` 以运行期断言锁定该语义（场景实际 AABB 的 x/y
+/// 跨度必须与 `[0, (TERRAIN/32+1)*32)` 一致），防止注释与实现漂移。
+const TERRAIN: i32 = 2048;
 
 /// 平滑山丘高度（2..=10，与 bootstarp_demo 同一正弦叠加）。
 fn hill_height(x: i32, y: i32) -> i32 {
@@ -222,10 +272,71 @@ fn assert_skeleton_data_link(cache: &CpuRectCache, snapshot: &Arc<ModelVersion>,
     println!("[{label}] 骨架数据链路断言通过：{n} 个 merge 区域与全量 oracle 逐字节一致");
 }
 
-/// 构建场景并执行骨架数据链路断言（v1 全量 + v2 增量两轮）。
+// ---------------------------------------------------------------------------
+// 异步烘焙：worker 线程（场景构建 + 骨架断言 + 逐区域编码）
+// ---------------------------------------------------------------------------
+
+/// worker → 主线程的烘焙消息（仅携带 CPU 数据；GPU 对象只在主线程创建）。
+enum BakeMsg {
+    /// 场景构建完成：aabb（远平面派生）、merge 区域总数（标题进度）。
+    Meta {
+        aabb_min: I3,
+        aabb_max: I3,
+        region_total: usize,
+    },
+    /// 一个 merge 区域烘焙完成（区域局部矩形 + 键表 + 区域原点世界偏移 +
+    /// token）。
+    ///
+    /// `replace=false` 表示 v1 首次（新增）；`replace=true` 表示 v2 受影响
+    /// 区域重发（主线程按 `region` 坐标原位替换实体）。
+    Region {
+        region: I3,
+        origin: glam::Vec3,
+        rects: Vec<RecordWords>,
+        template_vertices: Vec<TemplateVertex>,
+        template_indices: Vec<u32>,
+        key_table: KeyTable,
+        token: BuildToken,
+        replace: bool,
+        /// 已产出区域数（含本条），供标题进度。
+        done_count: usize,
+    },
+    /// 全部烘焙完成（v1 全区域 + v2 受影响区域均已发出）。
+    Done,
+}
+
+/// 编码区域全部 FullRect 面片为 64 位矩形记录（模板面不参与矩形编码）。
+fn encode_full_rects(surface: &CpuRegionSurface, profile: MergeProfile) -> Vec<RecordWords> {
+    surface
+        .faces
+        .iter()
+        .filter_map(|f| match &f.geometry {
+            CpuFaceGeometry::FullRect(rec) => {
+                Some((*rec).encode(profile).expect("区域记录必须可编码"))
+            }
+            CpuFaceGeometry::Template(_) => None,
+        })
+        .collect()
+}
+
+/// worker 本地留存 v1 已发送副本（供 v2 编码 diff 判定受影响区域）。
+struct V1RegionCoded {
+    rects: Vec<RecordWords>,
+    template: CpuTemplateMesh,
+    key_table: KeyTable,
+}
+
+/// worker 线程入口：在后台执行全部 CPU 烘焙（场景构建 + 骨架数据链路断言 +
+/// 逐区域编码），结果经 `tx` 发送给主线程。
 ///
-/// 返回（最终快照、缓存、profile、提交 token）供渲染侧结算 GPU 数据。
-fn build_scene_and_verify() -> (Arc<ModelVersion>, CpuRectCache, MergeProfile, BuildToken) {
+/// wgpu 30 线程限制：`wgpu::Device/Queue/Buffer/BindGroup` 不可 move 进
+/// worker 线程，故本函数只做纯 CPU 计算，不创建任何 GPU 对象（GPU 资源由
+/// 主线程在收到消息时创建）。
+///
+/// 断言语义与同步版一致（不削弱、不跳步、不加 feature 门控）：TERRAIN 契约
+/// 断言、v1/v2 两轮「与全量 oracle 逐字节一致」全量对照；任何失败直接
+/// panic!（不 catch），由主线程 `join` + `resume_unwind` 传导。
+fn bake_worker(tx: mpsc::Sender<BakeMsg>) {
     let mut model = build_world();
 
     let profile = {
@@ -234,7 +345,28 @@ fn build_scene_and_verify() -> (Arc<ModelVersion>, CpuRectCache, MergeProfile, B
     };
     println!("场景构建完成：profile={profile:?}，aabb={:?}", model.aabb());
 
-    // v1：全量 journal → 全量重建 → 与全量 oracle 对照。
+    // TERRAIN 语义契约（与常量注释一致，防止漂移）：区块循环 `0..=TERRAIN/32`
+    // （含端点）覆盖 x/y ∈ [0, (TERRAIN/32+1)*32)，min.x/min.y == 0。z 上界
+    // 由树冠决定，不断言具体值；min.z 为地形底层（z ≥ 1）。
+    {
+        let aabb = model.aabb().expect("场景必有内容");
+        let covered = (TERRAIN / 32 + 1) * 32;
+        assert_eq!(aabb.min.x, 0, "地形应从 x=0 起始（TERRAIN 注释契约）");
+        assert_eq!(aabb.min.y, 0, "地形应从 y=0 起始（TERRAIN 注释契约）");
+        assert_eq!(
+            aabb.max.x,
+            covered - 1,
+            "地形 x 跨度必须覆盖末区块（TERRAIN 注释契约）：区块循环 0..=TERRAIN/32 含端点"
+        );
+        assert_eq!(
+            aabb.max.y,
+            covered - 1,
+            "地形 y 跨度必须覆盖末区块（TERRAIN 注释契约）：区块循环 0..=TERRAIN/32 含端点"
+        );
+        assert!(aabb.max.z >= 1, "地形 z ≥ 1（山丘底层），AABB 高度异常");
+    }
+
+    // v1：全量 journal → 全量重建 → 与全量 oracle 对照（全量断言一次）。
     let snap1 = model.snapshot();
     let journal1 = build_render_dirty_journal(&model, None, snap1.clone(), 1);
     let mut cache = CpuRectCache::new(profile);
@@ -242,6 +374,54 @@ fn build_scene_and_verify() -> (Arc<ModelVersion>, CpuRectCache, MergeProfile, B
         .rebuild_journal(&journal1, &snap1)
         .expect("v1 全量重建必须成功");
     assert_skeleton_data_link(&cache, &snap1, "v1 全量");
+
+    // Meta：aabb + merge 区域总数（主线程据此派生远平面/标题进度）。
+    let aabb1 = snap1.aabb().expect("场景必有内容");
+    let regions = merge_regions_for_aabb(&aabb1, profile);
+    let region_total = regions.len();
+    tx.send(BakeMsg::Meta {
+        aabb_min: aabb1.min,
+        aabb_max: aabb1.max,
+        region_total,
+    })
+    .expect("Meta 发送失败（主线程已关闭）");
+
+    // v1 逐区域编码发送（replace=false；token = journal1.token）。
+    let voxels_axis = profile.voxels_axis() as f32;
+    let mut v1_coded: Vec<(I3, V1RegionCoded)> = Vec::with_capacity(region_total);
+    for (idx, region) in regions.iter().copied().enumerate() {
+        let surface = cache.region_surface(region);
+        let rects = encode_full_rects(&surface, profile);
+        let template = build_template_mesh(&surface.templates);
+        let key_table = surface.key_table.clone();
+        tx.send(BakeMsg::Region {
+            region,
+            origin: region.as_vec3() * voxels_axis,
+            rects: rects.clone(),
+            template_vertices: template.vertices.clone(),
+            template_indices: template.indices.clone(),
+            key_table: key_table.clone(),
+            token: journal1.token,
+            replace: false,
+            done_count: idx + 1,
+        })
+        .expect("v1 Region 发送失败（主线程已关闭）");
+        println!(
+            "[v1] merge 区域 {region:?}：{} 矩形 / {} 模板顶点 / {} 模板索引 / {} 键",
+            rects.len(),
+            template.vertices.len(),
+            template.indices.len(),
+            key_table.len()
+        );
+        v1_coded.push((
+            region,
+            V1RegionCoded {
+                rects,
+                template,
+                key_table,
+            },
+        ));
+    }
 
     // v2：单格编辑 → 直接前驱 journal（精确 local_aabb）→ 增量重建 → 对照。
     {
@@ -260,9 +440,52 @@ fn build_scene_and_verify() -> (Arc<ModelVersion>, CpuRectCache, MergeProfile, B
         "v2 增量重建：{} 平面重建 / {} 矩形 / {} 模板",
         delta.rebuilt_planes, delta.rect_count, delta.template_count
     );
+    // v2 后对全部区域再跑一轮全量 oracle 断言（cache 与 snap2 已是 v2 态）。
     assert_skeleton_data_link(&cache, &snap2, "v2 增量");
 
-    (snap2, cache, profile, journal2.token)
+    // v2 受影响区域：编码 diff —— 重算全部区域，与 v1 已发送副本逐字节比较
+    // （rects / template / key_table），内容变化（或 v1 中不存在，防御新增）
+    // 的区域重发 `Region{replace:true}`（token = journal2.token）。
+    let aabb2 = snap2.aabb().expect("场景必有内容");
+    let regions2 = merge_regions_for_aabb(&aabb2, profile);
+    let mut changed_regions = 0usize;
+    for (idx, region) in regions2.iter().copied().enumerate() {
+        let surface = cache.region_surface(region);
+        let rects = encode_full_rects(&surface, profile);
+        let template = build_template_mesh(&surface.templates);
+        let key_table = surface.key_table.clone();
+        let changed = match v1_coded.iter().find(|(r, _)| *r == region) {
+            Some((_, prev)) => {
+                prev.rects != rects || prev.template != template || prev.key_table != key_table
+            }
+            None => true,
+        };
+        if changed {
+            changed_regions += 1;
+            tx.send(BakeMsg::Region {
+                region,
+                origin: region.as_vec3() * voxels_axis,
+                rects: rects.clone(),
+                template_vertices: template.vertices.clone(),
+                template_indices: template.indices.clone(),
+                key_table: key_table.clone(),
+                token: journal2.token,
+                replace: true,
+                done_count: idx + 1,
+            })
+            .expect("v2 Region 发送失败（主线程已关闭）");
+            println!(
+                "[v2] merge 区域 {region:?} 内容变化，重发：{} 矩形 / {} 模板顶点 / {} 键",
+                rects.len(),
+                template.vertices.len(),
+                key_table.len()
+            );
+        }
+    }
+    println!("v2 受影响区域：{changed_regions} 个（编码 diff）");
+
+    tx.send(BakeMsg::Done)
+        .expect("Done 发送失败（主线程已关闭）");
 }
 
 // ---------------------------------------------------------------------------
@@ -416,12 +639,37 @@ fn reverse_z_perspective(fov_y: f32, aspect: f32, far: f32, near: f32) -> glam::
 // bootstarp 状态
 // ---------------------------------------------------------------------------
 
-struct RectState {
-    // GPU 管线与实体数据（单 merge 区域单实体）
-    pipeline: RectDrawPipeline,
+/// 一个 merge 区域的渲染实体（主线程收到 `BakeMsg::Region` 后构建）。
+struct RegionEntry {
+    /// merge 区域坐标（v2 热替换按此定位）。
+    region: I3,
+    /// 区域原点世界偏移（`region × voxels_axis`，烘焙时算好随消息携带）。
+    origin: Vec3,
+    /// 该区域实体（矩形/模板/键表缓冲）。
     entity: GpuEntityBuffers,
-    bind_group: wgpu::BindGroup,
+    /// 该区域独立 frame uniform（draw 逐帧写入平移后的 view_proj）。
     frame_buf: wgpu::Buffer,
+    /// 该区域 bind group。
+    bind_group: wgpu::BindGroup,
+}
+
+struct RectState {
+    // GPU 管线（设备级资源，跨区域共享）
+    pipeline: RectDrawPipeline,
+    /// 每 merge 区域一项，按烘焙到达顺序入列（worker 按网格行序发送；
+    /// draw 按 vec 顺序逐区域提交即呈现行序渐进铺开）。
+    regions: Vec<RegionEntry>,
+    // 异步烘焙（worker 线程 → mpsc → 主线程）
+    /// 烘焙结果接收端。
+    rx: mpsc::Receiver<BakeMsg>,
+    /// worker 线程句柄（Done 后 join 一次；panic 经 resume_unwind 传导）。
+    bake_handle: Option<std::thread::JoinHandle<()>>,
+    /// 是否已收到 `BakeMsg::Done`（Done 后通道断开属正常，不误判为 panic）。
+    bake_done: bool,
+    /// 已产出区域数（v1 到达数；标题进度分子）。
+    bake_arrived: usize,
+    /// merge 区域总数（`Meta` 到达后可知）。
+    region_total: usize,
     // GBuffer + resolve（双 pass）
     gb: GBuffer,
     resolve_pipeline: wgpu::RenderPipeline,
@@ -433,7 +681,9 @@ struct RectState {
     cam_yaw: f32,
     cam_pitch: f32,
     captured: bool,
-    /// 场景中心（new 时由模型 AABB 算出），用于初始机位与远平面。
+    /// 场景中心（`Meta` 到达后由内容 AABB 算出），仅用于远平面自适应——
+    /// 不作机位基准（AABB 中心随 TERRAIN 外移且对离群内容敏感）。Meta 未
+    /// 到达时用默认值。
     scene_center: Vec3,
     /// 场景包围球半径，用于远平面自适应。
     scene_radius: f32,
@@ -442,49 +692,19 @@ struct RectState {
 impl RectState {
     fn new(ctx: &mut Context) -> RectState {
         let device = &ctx.gfx.device;
-        let queue = &ctx.gfx.queue;
 
-        // ---- 场景 + 骨架数据链路断言（失败即 panic，不进入渲染）----
-        let (snapshot, cache, profile, token) = build_scene_and_verify();
+        // ---- 异步烘焙：spawn worker 线程（窗口创建前同步路径只能立即返回，
+        // 全部 CPU 烘焙移入后台线程）----
+        // wgpu 30 线程限制：Device/Queue/Buffer/BindGroup 不可 move 进
+        // worker 线程，故 worker 只做纯 CPU 计算，GPU 对象全部在主线程经
+        // mpsc 收到消息后创建。
+        let (tx, rx) = mpsc::channel();
+        let bake_handle = std::thread::Builder::new()
+            .name("rect_demo bake".to_string())
+            .spawn(move || bake_worker(tx))
+            .expect("烘焙 worker 线程启动失败");
 
-        // ---- GPU 数据：缓存结算 → 编码 → GpuEntityBuffers ----
-        let aabb = snapshot.aabb().expect("场景必有内容");
-        let regions = merge_regions_for_aabb(&aabb, profile);
-        assert_eq!(regions.len(), 1, "Phase D 最小 demo 应为单 merge 区域");
-        let region = regions[0];
-        let surface = cache.region_surface(region);
-        let rects: Vec<RecordWords> = surface
-            .faces
-            .iter()
-            .filter_map(|f| match &f.geometry {
-                CpuFaceGeometry::FullRect(rec) => {
-                    Some((*rec).encode(profile).expect("区域记录必须可编码"))
-                }
-                CpuFaceGeometry::Template(_) => None,
-            })
-            .collect();
-        let template = build_template_mesh(&surface.templates);
-        let entity = GpuEntityBuffers::build(
-            device,
-            queue,
-            &rects,
-            &template,
-            &surface.key_table,
-            token,
-        );
-        println!(
-            "GPU 上传：{} 矩形 / {} 模板顶点 / {} 模板索引 / {} 键",
-            rects.len(),
-            template.vertices.len(),
-            template.indices.len(),
-            surface.key_table.len()
-        );
-
-        // ---- 管线与绑定（frame_buf 内容每帧 write_buffer 更新）----
         let pipeline = RectDrawPipeline::new(device);
-        let frame_buf =
-            RectDrawPipeline::create_frame_uniform_buffer(device, [[0.0; 4]; 4], [0.0; 4]);
-        let bind_group = pipeline.create_bind_group(device, &frame_buf, &entity);
 
         // ---- GBuffer + resolve ----
         let (w, h) = ctx.gfx.drawable_size();
@@ -505,22 +725,21 @@ impl RectState {
             create_resolve_bind_group(device, &resolve_pipeline, gb.color_views()[0], &sampler);
 
         // ---- 相机（坐标系放大 CAMERA_SCALE 倍，同 bootstarp_demo）----
-        let (mut scene_center, mut scene_radius, mut cam_pos) = (Vec3::ZERO, 10.0f32, Vec3::ZERO);
-        if let Some(aabb) = snapshot.aabb() {
-            scene_center = Vec3::new(
-                (aabb.min.x + aabb.max.x) as f32 * 0.5,
-                (aabb.min.y + aabb.max.y) as f32 * 0.5,
-                (aabb.min.z + aabb.max.z) as f32 * 0.5,
-            ) * CAMERA_SCALE;
-            let d = Vec3::new(
-                (aabb.max.x - aabb.min.x) as f32,
-                (aabb.max.y - aabb.min.y) as f32,
-                (aabb.max.z - aabb.min.z) as f32,
-            ) * CAMERA_SCALE;
-            scene_radius = d.length() * 0.5;
-            // 初始机位：场景中心上空 16 方块（体素）× CAMERA_SCALE。
-            cam_pos = scene_center + Vec3::new(0.0, 0.0, 16.0 * CAMERA_SCALE);
-        }
+        // scene_center/scene_radius 由 `Meta` 消息的 AABB 派生（见
+        // `drain_bake_messages`），仅服务远平面自适应（`RectState::draw` 的
+        // far 计算），**不作机位基准**：AABB 中心随 TERRAIN 线性外移且对
+        // 离群内容敏感（大场景下被拉到空旷区上空）。Meta 未到达前用默认值。
+        let (scene_center, scene_radius) = (Vec3::ZERO, 10.0f32);
+        // 初始机位锚定固定视觉主体（树群 + 远距塔所在的原点侧区域），与
+        // TERRAIN 解耦：站位 (72,-56,44) 体素，注视 (80,64,10) 体素
+        // （树群中心略偏 +x，让右侧高塔 (125,8) 保持入镜）；yaw/pitch 由
+        // 站位→注视向量反推，调机位只改这两个常量。
+        const CAM_EYE_VOXELS: Vec3 = Vec3::new(72.0, -56.0, 44.0);
+        const CAM_TARGET_VOXELS: Vec3 = Vec3::new(80.0, 64.0, 10.0);
+        let cam_pos = CAM_EYE_VOXELS * CAMERA_SCALE;
+        let look = (CAM_TARGET_VOXELS - CAM_EYE_VOXELS).normalize();
+        let cam_yaw = look.y.atan2(look.x);
+        let cam_pitch = look.z.asin();
 
         let (w, h) = ctx.gfx.drawable_size();
         let (w, h) = (w.max(1.0) as u32, h.max(1.0) as u32);
@@ -528,17 +747,20 @@ impl RectState {
 
         RectState {
             pipeline,
-            entity,
-            bind_group,
-            frame_buf,
+            regions: Vec::new(),
+            rx,
+            bake_handle: Some(bake_handle),
+            bake_done: false,
+            bake_arrived: 0,
+            region_total: 0,
             gb,
             resolve_pipeline,
             resolve_bind_group,
             sampler,
             aspect,
             cam_pos,
-            cam_yaw: std::f32::consts::PI,
-            cam_pitch: -0.35,
+            cam_yaw,
+            cam_pitch,
             captured: false,
             scene_center,
             scene_radius,
@@ -551,10 +773,143 @@ impl RectState {
         let (sp, cp) = self.cam_pitch.sin_cos();
         Vec3::new(cy * cp, sy * cp, sp)
     }
+
+    /// 收取烘焙结果（每帧在 WASD 逻辑前调用）。
+    ///
+    /// - `Meta`：派生 scene_center/scene_radius/region_total，更新标题进度；
+    /// - `Region{replace:false}`：创建 GPU 资源（frame uniform + 实体 +
+    ///   bind group）并入列（**逐区域渐进显示**）；
+    /// - `Region{replace:true}`：按 region 坐标原位替换（v2 热替换）；
+    /// - `Done`：标记完成，标题恢复正常；
+    /// - 通道断开且未收到 Done：join worker，若 panic 则 `resume_unwind`
+    ///   传导（worker 断言失败不静默吞掉）。
+    fn drain_bake_messages(&mut self, ctx: &mut Context) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(BakeMsg::Meta {
+                    aabb_min,
+                    aabb_max,
+                    region_total,
+                }) => {
+                    self.region_total = region_total;
+                    // 远平面派生（逻辑同原 new 末尾的 AABB 派生代码）。
+                    self.scene_center = Vec3::new(
+                        (aabb_min.x + aabb_max.x) as f32 * 0.5,
+                        (aabb_min.y + aabb_max.y) as f32 * 0.5,
+                        (aabb_min.z + aabb_max.z) as f32 * 0.5,
+                    ) * CAMERA_SCALE;
+                    let d = Vec3::new(
+                        (aabb_max.x - aabb_min.x) as f32,
+                        (aabb_max.y - aabb_min.y) as f32,
+                        (aabb_max.z - aabb_min.z) as f32,
+                    ) * CAMERA_SCALE;
+                    self.scene_radius = d.length() * 0.5;
+                    if !self.bake_done {
+                        ctx.gfx.window.set_title(&format!(
+                            "rect_demo 烘焙中 {}/{}",
+                            self.bake_arrived, self.region_total
+                        ));
+                    }
+                }
+                Ok(BakeMsg::Region {
+                    region,
+                    origin,
+                    rects,
+                    template_vertices,
+                    template_indices,
+                    key_table,
+                    token,
+                    replace,
+                    done_count,
+                }) => {
+                    let device = &ctx.gfx.device;
+                    let queue = &ctx.gfx.queue;
+                    let template = CpuTemplateMesh {
+                        vertices: template_vertices,
+                        indices: template_indices,
+                    };
+                    let entity = GpuEntityBuffers::build(
+                        device,
+                        queue,
+                        &rects,
+                        &template,
+                        &key_table,
+                        token,
+                    );
+                    let frame_buf =
+                        RectDrawPipeline::create_frame_uniform_buffer(device, [[0.0; 4]; 4], [0.0; 4]);
+                    let bind_group = self.pipeline.create_bind_group(device, &frame_buf, &entity);
+                    println!(
+                        "GPU 上传（merge 区域 {region:?}）：{} 矩形 / {} 模板顶点 / {} 模板索引 / {} 键",
+                        rects.len(),
+                        template.vertices.len(),
+                        template.indices.len(),
+                        key_table.len()
+                    );
+                    if replace {
+                        // v2 受影响区域：按 region 坐标原位替换。
+                        if let Some(entry) = self.regions.iter_mut().find(|e| e.region == region) {
+                            entry.origin = origin;
+                            entry.entity = entity;
+                            entry.frame_buf = frame_buf;
+                            entry.bind_group = bind_group;
+                        } else {
+                            // 防御：v1 缺失的 region 按新增处理。
+                            self.regions.push(RegionEntry {
+                                region,
+                                origin,
+                                entity,
+                                frame_buf,
+                                bind_group,
+                            });
+                        }
+                    } else {
+                        self.regions.push(RegionEntry {
+                            region,
+                            origin,
+                            entity,
+                            frame_buf,
+                            bind_group,
+                        });
+                        self.bake_arrived = done_count;
+                    }
+                    if !self.bake_done {
+                        ctx.gfx.window.set_title(&format!(
+                            "rect_demo 烘焙中 {}/{}",
+                            self.bake_arrived, self.region_total
+                        ));
+                    }
+                }
+                Ok(BakeMsg::Done) => {
+                    self.bake_done = true;
+                    ctx.gfx.window.set_title(
+                        "rect_demo（v2 骨架：journal → rect_cache → rect_pull → GBuffer）",
+                    );
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // 通道断开：worker 已退出。Done 前断开即异常（panic），
+                    // join 并 resume_unwind 传导；Done 后断开属正常。
+                    if !self.bake_done
+                        && let Some(handle) = self.bake_handle.take()
+                    {
+                        match handle.join() {
+                            Ok(()) => {}
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl EventHandler for RectState {
     fn update(&mut self, ctx: &mut Context) -> GameResult {
+        // 先收取烘焙结果（WASD 逻辑之前）：区域到达即建 GPU 资源入渲染。
+        self.drain_bake_messages(ctx);
+
         // 第一人称 WASD 移动：仅在已捕获鼠标时响应。
         if self.captured {
             let pressed = |code: KeyCode| ctx.keyboard.is_key_down(code);
@@ -601,12 +956,20 @@ impl EventHandler for RectState {
         let view_proj = proj * view;
 
         // frame uniform：列主序 mat4x4 + camera_pos（80B，与 rect_pull.wgsl 一致）。
-        let mut frame_data = [0.0f32; 20];
-        frame_data[..16].copy_from_slice(&view_proj.to_cols_array());
-        frame_data[16..19].copy_from_slice(&eye.to_array());
-        ctx.gfx
-            .queue
-            .write_buffer(&self.frame_buf, 0, bytemuck::cast_slice(&frame_data));
+        // 区域世界定位：矩形编码为区域局部坐标，每区域把区域原点平移合入
+        // view_proj（clip = view_proj · T(region_origin) · pos_local =
+        // view_proj · pos_world），`rect_pull.wgsl` 无需 per-region transform。
+        // 区域原点世界偏移由 worker 烘焙时算好并随 `Region` 消息携带。
+        for entry in &self.regions {
+            let origin = entry.origin;
+            let view_proj_region = view_proj * glam::Mat4::from_translation(origin);
+            let mut frame_data = [0.0f32; 20];
+            frame_data[..16].copy_from_slice(&view_proj_region.to_cols_array());
+            frame_data[16..19].copy_from_slice(&eye.to_array());
+            ctx.gfx
+                .queue
+                .write_buffer(&entry.frame_buf, 0, bytemuck::cast_slice(&frame_data));
+        }
 
         let mut enc = ctx
             .gfx
@@ -627,8 +990,11 @@ impl EventHandler for RectState {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            self.pipeline
-                .draw(&mut pass, &self.bind_group, &self.entity);
+            // 逐区域提交：每区域自己的 bind group（区域平移后的 frame uniform +
+            // 该区域 rects/key_table）。
+            for entry in &self.regions {
+                self.pipeline.draw(&mut pass, &entry.bind_group, &entry.entity);
+            }
         }
 
         // ---- pass 2：resolve（全屏三角形采样 GBuffer A → surface）----

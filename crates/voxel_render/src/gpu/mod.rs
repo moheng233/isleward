@@ -5,12 +5,15 @@
 //! （[`entity_buffers`]：矩形/模板 VBO/IBO/key 表四缓冲 + active/building
 //! 双缓冲 + [`BuildToken`] 交换）；Phase D 已加入延迟渲染 GBuffer
 //! （[`gbuffer`]，PLAN §9.3）与矩形 Vertex Pulling 管线
-//! （[`draw_rect`]：消费 `GpuEntityBuffers` → GBuffer，PLAN §3.2/§9.3）。
-//! `cull` 等随后续阶段加入（PLAN §3.2）。[`test_support`]（仅测试编译）
-//! 提供跨子模块共享的 headless device 基建。
+//! （[`draw_rect`]：消费 `GpuEntityBuffers` → GBuffer，PLAN §3.2/§9.3）；
+//! Phase E 加入模板三角形渲染管线（[`draw_template`]：消费模板 VBO/IBO →
+//! 同一 GBuffer，与 rect 路径同着色语义）。`cull` 等随后续阶段加入
+//! （PLAN §3.2）。[`test_support`]（仅测试编译）提供跨子模块共享的 headless
+//! device 基建。
 
 pub mod abi;
 pub mod draw_rect;
+pub mod draw_template;
 pub mod entity_buffers;
 pub mod gbuffer;
 pub mod merge_profile;
@@ -19,6 +22,7 @@ pub mod merge_profile;
 mod test_support;
 
 pub use draw_rect::RectDrawPipeline;
+pub use draw_template::TemplateDrawPipeline;
 pub use entity_buffers::{
     CommitError, EntityRenderState, EntityRenderStateKind, GpuEntityBuffers, LodLevel,
     RetiredQueue, TokenField,

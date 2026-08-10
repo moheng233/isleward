@@ -69,11 +69,27 @@ pub const FS_ALPHA_ONLY_ENTRY: &str = "fs_alpha_only";
 /// material/255）、世界法线、fract(平面内局部 UV) 确定性占位。
 pub const RECT_PULL_WGSL_SRC: &str = include_str!("shaders/rect_pull.wgsl");
 
+// ---------------------------------------------------------------------------
+// Phase E：模板三角形渲染着色器（template_mesh.wgsl）
+// ---------------------------------------------------------------------------
+
+/// 模板三角形着色器源（`src/shaders/template_mesh.wgsl`），编译时嵌入。
+///
+/// Phase E：**顶点缓冲 + 索引缓冲**绘制 CPU 预展开的模板网格（
+/// [`crate::gpu::abi::GpuTemplateVertex`] 36B/顶点 + u32 索引），与 rect
+/// 路径同一份 GBuffer 三附件语义。绑定布局（group 0）：binding 0 = frame
+/// uniform（沿用既有 80B 布局）、binding 1 = key_table storage；顶点 material
+/// 是 key 表下标，VS 查表得真实材质号（与 rect_pull.wgsl 的
+/// `key_table[key_id].packed_low & 0xFF` 同构）。输出 albedo（材质哈希色 +
+/// material/255）、世界法线、fract(切向投影 UV) 确定性占位。
+pub const TEMPLATE_MESH_WGSL_SRC: &str = include_str!("shaders/template_mesh.wgsl");
+
 /// 全部 WGSL 模块（名称, 源）。naga 校验测试遍历本表；新增着色器源
 /// （include_str! 嵌入）时须同步登记。
 pub const WGSL_MODULES: &[(&str, &str)] = &[
     ("voxel", WGSL_SRC),
     ("rect_pull", RECT_PULL_WGSL_SRC),
+    ("template_mesh", TEMPLATE_MESH_WGSL_SRC),
 ];
 
 #[cfg(test)]

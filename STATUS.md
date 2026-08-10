@@ -11,6 +11,8 @@
 
 **Phase D 完成**（2026-08-09）：矩形 Vertex Pulling + GBuffer（`shaders/rect_pull.wgsl` / `gpu::{gbuffer, draw_rect}` / `examples/rect_demo`）已实现并通过结算验收（见下「已完成」），v2 实施已推进到 Phase E（模板三角形渲染 + GBuffer）。
 
+**Phase E 完成**（2026-08-10）：模板三角形渲染 + GBuffer（`shaders/template_mesh.wgsl` / `gpu/draw_template.rs`）已实现并通过结算验收（见下「已完成」）。关键裁决：**模板绕序 `front_face: Ccw`**（与 rect 路径 `Cw` 独立共存）——`SHAPE_TEMPLATES` 右手定则外向三角形在 NDC 恒为 CCW（全 26 shape 204 三角形实证），rect 顶点序为匹配 Cw 手工设计（flip 表），两条独立 RenderPipeline 各自匹配自身顶点序来源。v2 实施已推进到 Phase F（Compute 剔除 + Indirect）。
+
 **计划已转向 v2**（2026-08-09）：废弃 v1 的 GPU G0-G6 平面展开/合并路线，改为“**CPU 直接矩形生成 + 自适应实体合并 + 全局调度**”。新计划见 [PLAN.md](crates/voxel_render/PLAN.md) v2，核心变化：
 
 - **跳过 GPU 平面展开/合并**：GPU 不再执行 G0-G6 compute 网格化，合并逻辑全部留在 CPU。
@@ -33,7 +35,7 @@ Phase A 自适应 MergeProfile + CPU 直接矩形 ✅ 完成
 Phase B 模板 CPU 预展开 ................... ✅ 完成
 Phase C GPU ABI 与实体缓冲 ................ ✅ 完成
 Phase D 矩形 Vertex Pulling + GBuffer ..... ✅ 完成
-Phase E 模板三角形渲染 + GBuffer .......... ⬜ 未开始
+Phase E 模板三角形渲染 + GBuffer .......... ✅ 完成
 Phase F Compute 剔除 + Indirect ........... ⬜ 未开始
 Phase G 区块级 LOD ........................ ⬜ 未开始
 Phase H 全局调度器与多空间实体集成 ......... ⬜ 未开始
@@ -250,12 +252,40 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 
 **遗留缺口**（Phase F 随行补齐）：layer 位段非 1 值、wm1=0（1 体素宽）、key_id 非零、depth 附件读回；附件 C 断言较弱（仅 alpha==255，fract UV 语义属后续）。
 
-## 下一步（v2 Phase E）
+### Phase E：模板三角形渲染 + GBuffer ✅（v2）
 
-1. `crates/voxel_render/src/shaders/template_mesh.wgsl`【新增】：模板三角形顶点/索引 → GBuffer
-2. `crates/voxel_render/src/gpu/draw_template.rs`【新增】：模板 VBO/IBO 渲染管线
+**目标**：把 Phase B 预展开的模板三角形（VBO/IBO）渲染到 Phase D 的同一 GBuffer，落地模板渲染管线。
 
-退出条件：`cargo test -p voxel_render --lib gpu::draw_template` 全绿。
+落点：
+
+- `crates/voxel_render/src/shaders/template_mesh.wgsl`【新增】：顶点缓冲（槽 0，`GpuTemplateVertex` 36B：position/normal/uv/material）+ key 表（`GpuMergeKey`）→ GBuffer 三附件。顶点 material 作 key 表下标查真实材质号（`key_table[material].packed_low & 0xFF`，与 rect 路径同构）；albedo=材质哈希色+material/255、normal=世界法线 f16、aux=fract(切向投影 UV)。无 discard 防御（CPU 预展开已保证非退化）。
+- `crates/voxel_render/src/gpu/draw_template.rs`【新增】：`TemplateDrawPipeline`（1 顶点缓冲 stride 36 + u32 IBO，TriangleList，反向深度 Greater，三 color target）+ `create_frame_uniform_buffer`/`create_bind_group`/`draw`；`template_index_count==0` 空安全直接 return（不 set size-0 VBO/IBO）。7 个 headless 测试。
+- `crates/voxel_render/src/shader.rs`：`TEMPLATE_MESH_WGSL_SRC` + 登记 `WGSL_MODULES`（naga 校验自动覆盖）。
+- `crates/voxel_render/src/gpu/mod.rs`：`pub mod draw_template` + 导出 `TemplateDrawPipeline`。
+
+**绕序裁决（本阶段关键，勿重犯）**：管线 `front_face: Ccw` + `cull_mode: Back`——`SHAPE_TEMPLATES` 全部边界三角形经 `push_tri_oriented` 右手定则外向（voxel 侧 `shape_template_has_outward_normals` 锁定），跨方向/全 26 shape 204 三角形在「法线侧取景+反向深度正交」下 NDC 2D 叉积恒 > 0（CCW 正面）。**与 rect 路径的 `Cw` 不矛盾**：两条独立 RenderPipeline，rect 顶点序为匹配 Cw 手工设计（FAMILY_PARAMS flip 表 {1,2,5}），模板顶点序是右手定则外向几何不变量。渲染侧不得翻转顶点序适配剔除（会破坏外向法线/体积累积符号/闭流形定向）。`with_cull_mode` 仍接受 `Cw` 供诊断对比。
+
+**材质语义**：顶点 `material` = `MergeKeyId` 低 8 位（Phase B 固定键空间契约：id==材质号），shader 经 key 表查回真实材质号，与 rect 路径 `key_table[key_id]` 对齐，消除「顶点 material 直接当颜色」的脆弱性。
+
+**测试/验证**：
+
+| 项 | 结果 |
+|---|---|
+| `cargo test -p voxel_render --lib gpu::draw_template` | 6 全绿（真实执行 llvmpipe，无 skip）：f16 转换自检、RampUpYPos 斜坡 GBuffer 逐像素（哈希色/斜法线 f16/aux alpha）、Full PosY 位 mask 过滤全屏覆盖 + 零掩码空实体、三 shape 绕序诊断（Back==None 计数）、空模板 no-op、多实例共享 key 表 |
+| `cargo test -p voxel_render --lib shader` | naga 校验通过（voxel + rect_pull + template_mesh） |
+| `cargo test -p voxel --all-targets` | 176 全绿（3 ignored 性能基准） |
+| `cargo test -p voxel_render --all-targets` | 104 lib + 4 perf 全绿 |
+| `cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` | 零告警 |
+
+**退出条件**：`cargo test -p voxel_render --lib gpu::draw_template` 全绿 ✅。
+
+## 下一步（v2 Phase F）
+
+1. `crates/voxel_render/src/gpu/cull.rs`【新增】：矩形 AABB 计算、视锥/背面/渲染类剔除 compute。
+2. `crates/voxel_render/src/shaders/cull.wgsl`【新增】：visible 列表 + indirect args 生成。
+3. `crates/voxel_render/src/gpu/draw_rect.rs`：接 indirect draw。
+
+退出条件：`cargo test -p voxel_render --lib gpu::cull` 全绿。
 
 ## 已知坑（勿重犯）
 
@@ -285,5 +315,6 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 - **`RecordWords` 已直接派生 bytemuck::Pod**（voxel 依赖 bytemuck）；不要再为其新增薄包装
 - **`merge_regions_for_aabb` 的 count 为 i32 三轴乘积**：超大实体理论溢出 → `with_capacity` 负值 panic；Phase D 加 `debug_assert`
 - **rect_pull 绕序 flip 与正负方向非一一对应**：flip 位表 {1,2,5}（PosX/NegY/PosZ）只认逐族 NDC 手算裁决，禁止按 is_pos 推断（族 2 NegY flip=1、族 3 PosY flip=0）
+- **模板绕序 `front_face: Ccw`，与 rect 路径 `Cw` 独立共存**：`SHAPE_TEMPLATES` 右手定则外向三角形在「法线侧取景+反向深度正交」下 NDC 2D 叉积恒 > 0（CCW 正面，全 26 shape 204 三角形实证）。两条独立 RenderPipeline 各自匹配自身顶点序来源（rect 顶点序手工设计匹配 Cw，模板顶点序是几何不变量）。禁止在渲染侧翻转模板顶点序适配剔除（破坏外向法线/体积符号/闭流形定向）。
 - **wgpu 30 clip 深度域为 [0,1]**（Vulkan 风格）：正交/透视投影必须用反向深度域（near→1、far→0），直接用 glam `opengl::orthographic` 的 [-1,1] 域会整面裁剪
 - **GBuffer color 纹理被 resolve pass 采样须加 TEXTURE_BINDING usage**：仅 RENDER_ATTACHMENT|COPY_SRC 时 resolve 采样绑定会报 usage 错误

@@ -31,8 +31,9 @@
 //!        `std::panic::resume_unwind` 重新抛出。）
 //! ```
 //!
-//! 渲染 bootstarp_demo 场景的**矩形可见子集**（山丘 + 6 棵树 + 远距高塔 +
-//! 玻璃；斜坡模板面在 Phase D 最小 demo 无模板渲染，属既定行为）。场景覆盖
+//! 渲染 bootstarp_demo 场景的**可见子集**（山丘 + 6 棵树 + 远距高塔 + 玻璃
+//! 的矩形，以及斜坡/角形的模板三角形——Phase E 起模板管线接入，视觉 parity）。
+//! 场景覆盖
 //! **多个 merge 区域**（TERRAIN=256 下区块循环 `0..=TERRAIN/32` 覆盖
 //! x/y ∈ [0, 288)，Profile256 划分 4 区域），**逐区域**构建独立实体：
 //!
@@ -55,8 +56,9 @@
 //! join + `resume_unwind` 传导——**不削弱、不跳步、不加 feature 门控**。
 //!
 //! 渲染为双 pass：
-//!   1. GBuffer pass：`RectDrawPipeline` 无顶点缓冲 Vertex Pulling 写三附件
-//!      （albedo 材质哈希色 / 世界法线 / aux）+ 反向深度（Greater + clear 0）；
+//!   1. GBuffer pass：矩形 `RectDrawPipeline` 无顶点缓冲 Vertex Pulling +
+//!      模板 `TemplateDrawPipeline` 三角形（VBO/IBO）写三附件（albedo 材质
+//!      哈希色 / 世界法线 / aux）+ 反向深度（Greater + clear 0）；
 //!   2. resolve pass：程序化全屏三角形采样 GBuffer A 输出到 surface
 //!      （Phase D 最小 demo 不做纹理采样，片元即材质哈希色）。
 //!
@@ -88,7 +90,9 @@ use voxel_render::cpu::{
     build_region_surface, build_render_dirty_journal, build_template_mesh, BuildToken,
     CpuRectCache, CpuTemplateMesh, TemplateVertex,
 };
-use voxel_render::gpu::{merge_regions_for_aabb, GBuffer, GpuEntityBuffers, RectDrawPipeline};
+use voxel_render::gpu::{
+    merge_regions_for_aabb, GBuffer, GpuEntityBuffers, RectDrawPipeline, TemplateDrawPipeline,
+};
 
 fn main() -> GameResult {
     let (conf, event_loop) = ContextBuilder::new("rect_demo", "isleward")
@@ -101,9 +105,7 @@ fn main() -> GameResult {
     event::run(conf, event_loop, RectState::new)
 }
 
-/// 相机放置缩放：方块视觉尺寸缩小 8 倍（同 bootstarp_demo：矩形/模板保持
-/// 体素坐标，相机坐标系 × 8）。
-const CAMERA_SCALE: f32 = 8.0;
+const CAMERA_SCALE: f32 = 1.0;
 
 // ---------------------------------------------------------------------------
 // 材质号（与 bootstarp_demo 一致；rect_pull 片元 = 材质哈希色，无纹理数组）
@@ -119,6 +121,8 @@ const MAT_GLASS: u8 = 3;
 const MAT_LOG: u8 = 5;
 /// 树叶（Full 方块，树冠）。
 const MAT_LEAVES: u8 = 7;
+/// 斜坡/角形模板面（Phase E 模板渲染视觉 parity；模板三角形片元色）。
+const MAT_RAMP: u8 = 8;
 
 // ---------------------------------------------------------------------------
 // 场景构建（VoxelModel；范围 [0, TERRAIN]² 单 merge 区域）
@@ -134,7 +138,7 @@ const MAT_LEAVES: u8 = 7;
 ///
 /// `build_scene_and_verify` 以运行期断言锁定该语义（场景实际 AABB 的 x/y
 /// 跨度必须与 `[0, (TERRAIN/32+1)*32)` 一致），防止注释与实现漂移。
-const TERRAIN: i32 = 2048;
+const TERRAIN: i32 = 128;
 
 /// 平滑山丘高度（2..=10，与 bootstarp_demo 同一正弦叠加）。
 fn hill_height(x: i32, y: i32) -> i32 {
@@ -239,6 +243,25 @@ fn build_world() -> VoxelModel {
         for z in 1..=12 {
             let _ = e.set(I3::new(125, 8, z), sym(Shape::Full, MAT_STONE));
         }
+
+        // ---- Phase E 模板渲染视觉 parity：斜坡/角形模板几何集群 ----
+        // 放在树群附近、相机初始视野中央（注视 (80,64,10) 稍下方）的开阔地表：
+        // 每个模板体素坐在地形表面上一层（z = hill_height+1，底面与泥土顶面
+        // 无缝贴合，斜边/顶面朝上可见），互不重叠、不与树重叠；worker 烘焙按
+        // shape 产出模板网格（VBO/IBO），主线程 TemplateDrawPipeline 绘制，
+        // 验证斜坡/角形在 demo 中真实可见。
+        let _ = e.set(
+            I3::new(76, 56, hill_height(76, 56) + 1),
+            sym(Shape::RampUpYPos, MAT_RAMP),
+        );
+        let _ = e.set(
+            I3::new(80, 56, hill_height(80, 56) + 1),
+            sym(Shape::RampUpXPos, MAT_RAMP),
+        );
+        let _ = e.set(
+            I3::new(76, 60, hill_height(76, 60) + 1),
+            sym(Shape::OuterCornerUpXPosYPos, MAT_RAMP),
+        );
 
         e.publish();
     }
@@ -649,13 +672,17 @@ struct RegionEntry {
     entity: GpuEntityBuffers,
     /// 该区域独立 frame uniform（draw 逐帧写入平移后的 view_proj）。
     frame_buf: wgpu::Buffer,
-    /// 该区域 bind group。
+    /// 该区域矩形 bind group（frame + rects + key_table 三项布局）。
     bind_group: wgpu::BindGroup,
+    /// 该区域模板 bind group（frame + key_table 两项布局；模板与矩形共享同一
+    /// frame_buf，但 bind group 布局不同，必须各自建）。
+    template_bind_group: wgpu::BindGroup,
 }
 
 struct RectState {
     // GPU 管线（设备级资源，跨区域共享）
     pipeline: RectDrawPipeline,
+    template_pipeline: TemplateDrawPipeline,
     /// 每 merge 区域一项，按烘焙到达顺序入列（worker 按网格行序发送；
     /// draw 按 vec 顺序逐区域提交即呈现行序渐进铺开）。
     regions: Vec<RegionEntry>,
@@ -705,6 +732,7 @@ impl RectState {
             .expect("烘焙 worker 线程启动失败");
 
         let pipeline = RectDrawPipeline::new(device);
+        let template_pipeline = TemplateDrawPipeline::new(device);
 
         // ---- GBuffer + resolve ----
         let (w, h) = ctx.gfx.drawable_size();
@@ -747,6 +775,7 @@ impl RectState {
 
         RectState {
             pipeline,
+            template_pipeline,
             regions: Vec::new(),
             rx,
             bake_handle: Some(bake_handle),
@@ -839,6 +868,12 @@ impl RectState {
                     let frame_buf =
                         RectDrawPipeline::create_frame_uniform_buffer(device, [[0.0; 4]; 4], [0.0; 4]);
                     let bind_group = self.pipeline.create_bind_group(device, &frame_buf, &entity);
+                    // 模板与矩形共享同一 frame_buf（区域原点平移已合入），但
+                    // bind group 布局不同（模板 = frame + key_table 两项），
+                    // 须经模板管线各自的布局单独建。
+                    let template_bind_group = self
+                        .template_pipeline
+                        .create_bind_group(device, &frame_buf, &entity);
                     println!(
                         "GPU 上传（merge 区域 {region:?}）：{} 矩形 / {} 模板顶点 / {} 模板索引 / {} 键",
                         rects.len(),
@@ -853,6 +888,7 @@ impl RectState {
                             entry.entity = entity;
                             entry.frame_buf = frame_buf;
                             entry.bind_group = bind_group;
+                            entry.template_bind_group = template_bind_group;
                         } else {
                             // 防御：v1 缺失的 region 按新增处理。
                             self.regions.push(RegionEntry {
@@ -861,6 +897,7 @@ impl RectState {
                                 entity,
                                 frame_buf,
                                 bind_group,
+                                template_bind_group,
                             });
                         }
                     } else {
@@ -870,6 +907,7 @@ impl RectState {
                             entity,
                             frame_buf,
                             bind_group,
+                            template_bind_group,
                         });
                         self.bake_arrived = done_count;
                     }
@@ -994,6 +1032,13 @@ impl EventHandler for RectState {
             // 该区域 rects/key_table）。
             for entry in &self.regions {
                 self.pipeline.draw(&mut pass, &entry.bind_group, &entry.entity);
+            }
+            // 模板三角形（斜坡/半格/角形）与矩形共享同一 GBuffer pass 与深度缓冲，
+            // 深度天然排序（反向深度 Greater）；复用同一 frame_buf（区域原点
+            // 平移已合入 view_proj）。
+            for entry in &self.regions {
+                self.template_pipeline
+                    .draw(&mut pass, &entry.template_bind_group, &entry.entity);
             }
         }
 

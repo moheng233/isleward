@@ -220,6 +220,29 @@ fn normal_dir_for(family: SurfaceFamily) -> I3 {
     }
 }
 
+/// 斜面簇的水平法线归属轴面位（`FACE_NEG_X..FACE_POS_Y`），无归属返回 `None`。
+///
+/// 方案 B：斜面簇只在其**水平法线分量指向的那个轴面平面**发射一次，消除
+/// 「6 个轴面平面各自 OR `non_axis_mask` 导致的同 pos 跨平面重复发射」
+/// （共面三角形 z-fight → 满屏沙纹）。归属规则：取簇法线的水平分量
+/// （`nx`/`ny`），绝对值大的轴为主轴，符号定正负向，映射到 `FACE_NEG_X/POS_X/
+/// NEG_Y/POS_Y`；垂直分量（z）不产生归属——斜坡的顶/底面由各平面半格位
+/// 正常处理。水平两分量均 ≈0（纯垂直斜面，本形状系统不存在）时返回 `None`
+/// （防御：不发射）。
+#[inline]
+fn slope_owner_face_bit(nx: f32, ny: f32) -> Option<u8> {
+    use voxel::{FACE_NEG_X, FACE_NEG_Y, FACE_POS_X, FACE_POS_Y};
+    let (ax, ay) = (nx.abs(), ny.abs());
+    const EPS: f32 = 1e-3;
+    if ax >= ay && ax > EPS {
+        Some(if nx > 0.0 { FACE_POS_X } else { FACE_NEG_X })
+    } else if ay > EPS {
+        Some(if ny > 0.0 { FACE_POS_Y } else { FACE_NEG_Y })
+    } else {
+        None
+    }
+}
+
 /// journal 平面键 → merge profile 平面键（设计决策 5：层坐标换算）。
 ///
 /// - `merge_region = block >> profile.region_shift()`
@@ -593,11 +616,16 @@ fn scan_plane_keys(
                     (AxisCoverage::None, _) => {}
                 }
             }
-            // 非轴面（斜面/角形）模板簇位：Phase 2 孤立可见过渡。
-            let non_axis = faces.non_axis_mask();
-            if non_axis != 0 {
-                mask |= non_axis;
-                cell_key.get_or_insert_with(|| merge_key(c));
+            // 非轴面（斜面/角形）模板簇位：方案 B —— 逐簇按其水平法线归属，
+            // 只在归属轴面平面发射该簇（其余平面不 OR），消除同 pos 跨平面
+            // 重复发射导致的共面 z-fight。当前平面的轴面位 == 簇归属位时才
+            // OR 该簇的 mask_bit。
+            let current_face_bit = face_bit_for(family);
+            for surf in &faces.non_axis {
+                if slope_owner_face_bit(surf.normal.x, surf.normal.y) == Some(current_face_bit) {
+                    mask |= surf.mask_bit;
+                    cell_key.get_or_insert_with(|| merge_key(c));
+                }
             }
             if mask != 0 {
                 let mut pos = [0u16; 3];

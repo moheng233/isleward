@@ -23,6 +23,14 @@
 //! 几何不变量（Ccw 即承认该纪律）。**不得**在渲染侧翻转顶点序适配剔除——
 //! 若某 shape 在 Back 下正面被误剔除，由
 //! [`six_template_shapes_cull_diagnostic`] 实测定位并停下报告。
+//!
+//! 线框调试变体（[`TemplateDrawPipeline::wireframe`]）：同一 shader module /
+//! bind group layout / 顶点布局，`PolygonMode::Line` + `cull_mode: None` +
+//! `fs_wireframe` 入口（附件 A = 亮品红、B/C = 零），`depth_write_enabled:
+//! false` + `depth_compare: GreaterEqual`（无 bias，深度裁决定稿与矩形线框
+//! 统一，见 [`TemplateDrawPipeline::create_pipeline`]）叠加在填充 pass 之上
+//! （`LoadOp::Load`）：线框与填充共面（同深度），`GreaterEqual` 使相等深度
+//! 通过——三角形对角线（真实几何边）在叠加视图里全部保留。
 
 use crate::gpu::entity_buffers::GpuEntityBuffers;
 use crate::gpu::gbuffer::{
@@ -36,6 +44,15 @@ use crate::shader::TEMPLATE_MESH_WGSL_SRC;
 /// 每帧用 [`TemplateDrawPipeline::create_frame_uniform_buffer`] +
 /// [`TemplateDrawPipeline::create_bind_group`] 组装绑定，再在 GBuffer pass
 /// 中 [`TemplateDrawPipeline::draw`] 提交。
+///
+/// 两个变体共享同一 shader module / bind group layout / 顶点布局 / draw
+/// 路径：
+/// - 填充（[`TemplateDrawPipeline::new`]）：`vs_main`/`fs_main`，TriangleList，
+///   CCW 正面 + Back 剔除，深度写开启；
+/// - 线框（[`TemplateDrawPipeline::wireframe`]）：`PolygonMode::Line` +
+///   `cull_mode: None` + `fs_wireframe`（附件 A 亮品红），深度只读（写关闭）
+///   + 无 bias（`GreaterEqual` 定稿），叠加在填充 pass 之上供调试观察
+///     三角形网格。
 pub struct TemplateDrawPipeline {
     /// 渲染管线（`vs_main`/`fs_main`，TriangleList，CW 正面 + Back 剔除）。
     pipeline: wgpu::RenderPipeline,
@@ -49,24 +66,72 @@ impl TemplateDrawPipeline {
     /// 管线状态：1 个顶点缓冲（[`GpuTemplateVertex`] 布局，stride 36）+ 1 个
     /// 索引缓冲（u32）、单采样（无 MSAA）、`front_face: Ccw` +
     /// `cull_mode: Some(Back)`、深度反向（`GBUFFER_FORMAT_DEPTH` + `Greater` +
-    /// write 开启）、三 color target（`GBUFFER_FORMAT_A/B/C`）。
+    /// write 开启）、三 color target（`GBUFFER_FORMAT_A/B/C`）、填充光栅化
+    /// （`PolygonMode::Fill` + `fs_main`）。线框调试用
+    /// [`TemplateDrawPipeline::wireframe`]。
     pub fn new(device: &wgpu::Device) -> Self {
         Self::with_cull_mode(device, Some(wgpu::Face::Back))
     }
 
-    /// 以指定 `cull_mode` 创建管线（生产路径固定 `Some(Back)`，仅测试诊断
-    /// 用 `None` 对比）。其余管线状态与 [`TemplateDrawPipeline::new`] 一致。
+    /// 以指定 `cull_mode` 创建**填充**管线（生产路径固定 `Some(Back)`，仅测试
+    /// 诊断用 `None` 对比）。其余管线状态与 [`TemplateDrawPipeline::new`] 一致
+    /// （`PolygonMode::Fill` + 深度写开启 + `fs_main`）。
     pub fn with_cull_mode(device: &wgpu::Device, cull_mode: Option<wgpu::Face>) -> Self {
-        Self::create_pipeline(device, cull_mode, wgpu::FrontFace::Ccw)
+        Self::create_pipeline(
+            device,
+            cull_mode,
+            wgpu::FrontFace::Ccw,
+            wgpu::PolygonMode::Fill,
+            true,
+            "fs_main",
+            wgpu::DepthBiasState::default(),
+        )
     }
 
-    /// 管线创建（`front_face` 参数化；生产入口 [`TemplateDrawPipeline::new`] /
-    /// [`TemplateDrawPipeline::with_cull_mode`] 固定 `Ccw`——模板右手定则外向
-    /// 在 NDC 恒为 CCW，见模块头绕序裁决；诊断测试可传 `Cw` 对比）。
+    /// 创建**线框调试**变体：同一 shader module / bind group layout / 顶点
+    /// 布局 / draw 路径，差异仅在管线状态：
+    /// - `polygon_mode: Line` + `cull_mode: None`（线框不看正背面；front_face
+    ///   在 `cull_mode: None` 下不影响光栅化结果，保留 `Ccw` 几何不变量）；
+    /// - fragment 入口 `fs_wireframe`（附件 A = 亮品红、B/C = 零）；
+    /// - `depth_write_enabled: false` + `depth_compare: GreaterEqual`（无
+    ///   bias，`DepthBiasState::default()`）：叠加 pass（`LoadOp::Load`）只读
+    ///   填充 pass 已写入的实体深度；线框与填充共面（同深度），`GreaterEqual`
+    ///   使相等深度通过——三角形对角线（真实几何边）在叠加视图里全部保留
+    ///   （深度裁决定稿，与矩形线框统一，见 `create_pipeline` 的 line 分支）。
+    pub fn wireframe(device: &wgpu::Device) -> Self {
+        // 深度裁决（定稿）：无 bias + `depth_compare: GreaterEqual`（与矩形
+        // 线框统一）。线框叠加 pass 与填充 pass 共面（同深度），无 bias 下
+        // `GreaterEqual` 使相等深度通过——边/对角线全部保留，depth bias
+        // 不再需要。
+        Self::create_pipeline(
+            device,
+            None,
+            wgpu::FrontFace::Ccw,
+            wgpu::PolygonMode::Line,
+            false,
+            "fs_wireframe",
+            wgpu::DepthBiasState::default(),
+        )
+    }
+
+    /// 管线创建（`front_face`/`polygon_mode`/`depth_write_enabled`/fragment
+    /// 入口/`depth_bias` 参数化）。生产入口 [`TemplateDrawPipeline::new`] /
+    /// [`TemplateDrawPipeline::with_cull_mode`] 固定填充态（`Ccw` + `Fill` +
+    /// 深度写开启 + `fs_main`）；[`TemplateDrawPipeline::wireframe`] 传线框态
+    /// （`Ccw` + `Line` + 深度写关闭 + `fs_wireframe` + 无 bias，`GreaterEqual`
+    /// 定稿）。
+    ///
+    /// `front_face`：模板右手定则外向在 NDC 恒为 CCW，见模块头绕序裁决；
+    /// 诊断测试可传 `Cw` 对比。
+    #[allow(clippy::too_many_arguments)]
     fn create_pipeline(
         device: &wgpu::Device,
         cull_mode: Option<wgpu::Face>,
         front_face: wgpu::FrontFace,
+        polygon_mode: wgpu::PolygonMode,
+        depth_write_enabled: bool,
+        fragment_entry: &'static str,
+        depth_bias: wgpu::DepthBiasState,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("template_mesh shader"),
@@ -153,20 +218,28 @@ impl TemplateDrawPipeline {
                 front_face,
                 cull_mode,
                 unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
+                polygon_mode,
                 conservative: false,
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: GBUFFER_FORMAT_DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_write_enabled: Some(depth_write_enabled),
+                // 深度裁决（定稿，与矩形线框统一）：line 模式叠加 pass 与
+                // 填充 pass 共面（同深度），用 `GreaterEqual` 使相等深度通过
+                // （边/对角线全部保留）；填充 pass 保持严格 `Greater`（反向
+                // 深度叠层语义）。无 bias。
+                depth_compare: Some(if polygon_mode == wgpu::PolygonMode::Line {
+                    wgpu::CompareFunction::GreaterEqual
+                } else {
+                    wgpu::CompareFunction::Greater
+                }),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: depth_bias,
             }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(fragment_entry),
                 compilation_options: Default::default(),
                 targets: &[
                     Some(wgpu::ColorTargetState {
@@ -494,6 +567,57 @@ mod tests {
             let depth_attachment = gb.depth_attachment();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("template_mesh test pass"),
+                color_attachments: &color_attachments,
+                depth_stencil_attachment: Some(depth_attachment),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pipeline.draw(&mut pass, bind_group, entity);
+        }
+        ctx.queue.submit([encoder.finish()]);
+    }
+
+    /// 线框叠加 pass：附件 A/B/C 与深度全部 `LoadOp::Load`（保留填充 pass
+    /// 结果与深度），线框管线（深度只读 + 无 bias，`GreaterEqual`）叠加绘制
+    /// 边像素。
+    ///
+    /// 与 [`render_templates`] 的 clear 语义互补：本辅助不得 clear，否则填充
+    /// 结果被抹掉；深度也必须 Load——线框 `depth_compare: GreaterEqual` 读
+    /// 实体深度做遮挡。
+    fn render_wireframe_overlay(
+        ctx: &HeadlessContext,
+        gb: &GBuffer,
+        pipeline: &TemplateDrawPipeline,
+        bind_group: &wgpu::BindGroup,
+        entity: &GpuEntityBuffers,
+    ) {
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let color_attachments: [Option<wgpu::RenderPassColorAttachment<'_>>; 3] =
+                std::array::from_fn(|i| {
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: gb.color_views()[i],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })
+                });
+            let depth_attachment = wgpu::RenderPassDepthStencilAttachment {
+                view: gb.depth_view(),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("template_mesh wireframe overlay pass"),
                 color_attachments: &color_attachments,
                 depth_stencil_attachment: Some(depth_attachment),
                 occlusion_query_set: None,
@@ -844,6 +968,148 @@ mod tests {
         assert!(
             xs.len() >= 3,
             "两实例应产生 x 坐标互异的两处像素区（实例相距 16 体素 = 32 像素）：{xs:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 线框调试变体：填充 pass 上叠加 PolygonMode::Line 边像素
+    // -----------------------------------------------------------------------
+
+    /// 线框叠加端到端：RampUpYPos（shape=4）单实例从 +Y 正上方近距俯视，
+    /// 斜坡顶面（1×1，世界 x,z ∈ [8,9]²）投影恰好全屏 64×64。先填充 pass
+    /// （clear → 材质 2 哈希色 + 深度写），再线框 pass（`LoadOp::Load` 叠加
+    /// 附件 A/B/C 与深度，`PolygonMode::Line` + `cull_mode: None` +
+    /// `fs_wireframe` 亮品红）。
+    ///
+    /// 断言：
+    /// - 附件 A 每个非 clear 像素 ∈ {品红边, 材质色填充}（叠加正确性：线框
+    ///   只画边，不污染三角形内部）；
+    /// - 品红像素非空（边可见）且材质色像素非空（内部保留填充色）；
+    /// - 品红像素的 x/y 覆盖范围 ≥ 40 像素（64 像素屏中横跨大半）——顶面
+    ///   quad 被两条三角形对角线分割，对角线贯穿屏幕中部；若 `GreaterEqual`
+    ///   深度裁决失效（同一几何的边被严格比较淘汰），品红只剩屏幕边缘的
+    ///   轮廓边像素，该断言即失败。这是"对角线全部保留"的实证。
+    #[test]
+    fn template_wireframe_overlay_shows_edges() {
+        let Some(ctx) = headless_or_skip() else {
+            return;
+        };
+        // 近距相机：视线垂直向下（-Y），ortho 覆盖世界 ±0.5 绕 (8.5, 9, 8.5)
+        // ——斜坡顶面投影恰为全屏 64×64（同 full_block 测试的取景约定）。
+        let eye = glam::Vec3::new(8.5, 40.0, 8.5);
+        let view = glam::camera::rh::view::look_at_mat4(
+            eye,
+            glam::Vec3::new(8.5, 9.0, 8.5),
+            glam::Vec3::Z,
+        );
+        let proj = reverse_z_ortho(-0.5, 0.5, -0.5, 0.5, 0.1, 100.0);
+        let view_proj = (proj * view).to_cols_array_2d();
+        let camera_pos = [8.5, 9.0, 8.5, 1.0];
+
+        let instances = [template_instance(Shape::RampUpYPos as u8, u16::MAX, [8, 8, 8], 0)];
+        let entity = build_template_entity(&ctx, &instances, 2);
+        assert!(entity.template_index_count > 0, "RampUpYPos 全掩码必须发射三角形");
+
+        let fill_pipeline = TemplateDrawPipeline::new(&ctx.device);
+        let wire_pipeline = TemplateDrawPipeline::wireframe(&ctx.device);
+        let frame_buf =
+            TemplateDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let fill_bind = fill_pipeline.create_bind_group(&ctx.device, &frame_buf, &entity);
+        let wire_bind = wire_pipeline.create_bind_group(&ctx.device, &frame_buf, &entity);
+        let gb = GBuffer::new(&ctx.device, 64, 64);
+
+        // pass 1：填充（clear）；pass 2：线框叠加（LoadOp::Load）。
+        render_templates(&ctx, &gb, &fill_pipeline, &fill_bind, &entity);
+        render_wireframe_overlay(&ctx, &gb, &wire_pipeline, &wire_bind, &entity);
+
+        let size = gb.size();
+        let a = ctx
+            .read_back_texture(gb.color_textures()[0], size, 4)
+            .expect("读回附件 A 必须成功");
+        let [r, g, b] = hash_rgb(2);
+        let fill_px = [r, g, b, 2];
+        let magenta = [255u8, 0, 255, 255];
+        let clear = [0u8, 0, 0, 255];
+
+        let mut edge = 0usize;
+        let mut interior = 0usize;
+        // 品红像素 x/y 覆盖范围（对角线横跨证明）。
+        let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
+        let (mut min_y, mut max_y) = (i32::MAX, i32::MIN);
+        for y in 0..size.height {
+            for x in 0..size.width {
+                let idx = (y * size.width + x) as usize;
+                let px = &a[idx * 4..idx * 4 + 4];
+                if *px == magenta {
+                    edge += 1;
+                    min_x = min_x.min(x as i32);
+                    max_x = max_x.max(x as i32);
+                    min_y = min_y.min(y as i32);
+                    max_y = max_y.max(y as i32);
+                } else if *px == fill_px {
+                    interior += 1;
+                } else {
+                    assert_eq!(
+                        px,
+                        &clear,
+                        "非 clear 像素 ({x},{y}) 必须是品红边或材质 2 填充色：{px:?}"
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "[template-wireframe] 品红边 {} 像素（x 覆盖 [{min_x},{max_x}]、y 覆盖 \
+             [{min_y},{max_y}]），填充内部 {} 像素",
+            edge, interior
+        );
+        assert!(edge > 0, "线框叠加必须有品红边像素");
+        assert!(interior > 0, "三角形内部必须保留材质 2 填充色");
+        assert!(
+            max_x - min_x >= 40 && max_y - min_y >= 40,
+            "品红边必须横跨大半屏幕（对角线贯穿）：x 覆盖 [{min_x},{max_x}]、y 覆盖 \
+             [{min_y},{max_y}]——若失败，GreaterEqual 深度裁决可能未生效（同几何边 \
+             被严格比较淘汰）"
+        );
+    }
+
+    /// 空模板线框 draw 空安全：`template_index_count == 0` 时线框管线复用
+    /// [`TemplateDrawPipeline::draw`] 的 early return（不 set size-0 VBO/IBO、
+    /// 不提交绘制），叠加在已填充的附件上 no-op——品红边与填充内部都不变。
+    ///
+    /// fixture 约定（同 [`draw_with_zero_template_is_noop`]）：线框 pass 用
+    /// `LoadOp::Load` 读附件，**必须先做一次 clear pass**（`render_templates`
+    /// 的 clear 语义 + 空模板 fill 本身就是 no-op）再叠加——否则 `Load` 读
+    /// 到从未 clear 的附件初始内容（garbage），断言失去确定性。
+    #[test]
+    fn wireframe_draw_with_zero_template_is_noop() {
+        let Some(ctx) = headless_or_skip() else {
+            return;
+        };
+        let empty_entity = build_template_entity(&ctx, &[], 2);
+        assert_eq!(empty_entity.template_index_count, 0, "空输入必须产生空模板");
+
+        let fill_pipeline = TemplateDrawPipeline::new(&ctx.device);
+        let wire_pipeline = TemplateDrawPipeline::wireframe(&ctx.device);
+        let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
+        let frame_buf =
+            TemplateDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let fill_bind = fill_pipeline.create_bind_group(&ctx.device, &frame_buf, &empty_entity);
+        let wire_bind = wire_pipeline.create_bind_group(&ctx.device, &frame_buf, &empty_entity);
+        let gb = GBuffer::new(&ctx.device, 64, 64);
+
+        // pass 1（clear）：空模板 fill draw no-op，但附件 A/B/C 与深度被 clear；
+        // pass 2（Load）：空线框 draw 必须 no-op，附件 A 保持 clear 值。
+        render_templates(&ctx, &gb, &fill_pipeline, &fill_bind, &empty_entity);
+        render_wireframe_overlay(&ctx, &gb, &wire_pipeline, &wire_bind, &empty_entity);
+        let a = ctx
+            .read_back_texture(gb.color_textures()[0], gb.size(), 4)
+            .expect("读回附件 A 必须成功");
+        assert!(
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 255]),
+            "空模板线框绘制必须 no-op（附件 A 保持 clear）"
         );
     }
 }

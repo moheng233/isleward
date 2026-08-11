@@ -65,13 +65,21 @@
 //!   2. resolve pass：程序化全屏三角形采样 GBuffer A 输出到 surface
 //!      （Phase D 最小 demo 不做纹理采样，片元即材质哈希色）。
 //!
+//! 可选线框叠加 pass（GBuffer 与 resolve 之间）：仅 L 键开启
+//! （`RectState::wireframe`）时插入。矩形 `RectDrawPipeline::wireframe`
+//! （亮黄）+ 模板 `TemplateDrawPipeline::wireframe`（亮品红）以
+//! `PolygonMode::Line` 重绘，三附件与深度 `LoadOp::Load` 保留填充 pass
+//! 结果（深度只读 + `GreaterEqual`，与填充共面同深度）；关闭时零开销
+//! （不建 pass 不画）。
+//!
 //! 启动表现：窗口立即可见（标题带「烘焙中…」后缀）→ Meta 到达后标题显示
 //! 区域进度 → v1 各区域到达即渲染（逐区域渐进铺开）→ v2 受影响区域热替换
 //! → Done 后标题恢复完整。
 //!
 //! 运行：`cargo run -p voxel_render --example rect_demo`
 //!
-//! 操作：LMB 捕获鼠标 → WASD 移动、Space/Shift 升降、鼠标视角；Esc 释放。
+//! 操作：LMB 捕获鼠标 → WASD 移动、Space/Shift 升降、鼠标视角；L 切换
+//! 线框叠加显示；Esc 释放。
 
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -695,7 +703,13 @@ struct RegionEntry {
 struct RectState {
     // GPU 管线（设备级资源，跨区域共享）
     pipeline: RectDrawPipeline,
+    /// 矩形线框调试管线（`PolygonMode::Line` + 深度只读 + `fs_wireframe`
+    /// 亮黄；`GreaterEqual` 与填充共面同深度，L 键叠加 pass 用）。
+    wire_rect_pipeline: RectDrawPipeline,
     template_pipeline: TemplateDrawPipeline,
+    /// 模板线框调试管线（`PolygonMode::Line` + 深度只读 + `fs_wireframe`
+    /// 亮品红；与矩形线框同一叠加 pass）。
+    wire_template_pipeline: TemplateDrawPipeline,
     /// 矩形级 compute 剔除管线（Phase F：视锥/背面/渲染类剔除 → indirect args）。
     cull_pipeline: RectCullPipeline,
     /// 每 merge 区域一项，按烘焙到达顺序入列（worker 按网格行序发送；
@@ -723,6 +737,8 @@ struct RectState {
     cam_yaw: f32,
     cam_pitch: f32,
     captured: bool,
+    /// 线框叠加开关（L 键切换；false 时零开销——不建叠加 pass 不画）。
+    wireframe: bool,
     /// 场景中心（`Meta` 到达后由内容 AABB 算出），仅用于远平面自适应——
     /// 不作机位基准（AABB 中心随 TERRAIN 外移且对离群内容敏感）。Meta 未
     /// 到达时用默认值。
@@ -747,7 +763,9 @@ impl RectState {
             .expect("烘焙 worker 线程启动失败");
 
         let pipeline = RectDrawPipeline::new(device);
+        let wire_rect_pipeline = RectDrawPipeline::wireframe(device);
         let template_pipeline = TemplateDrawPipeline::new(device);
+        let wire_template_pipeline = TemplateDrawPipeline::wireframe(device);
         let cull_pipeline = RectCullPipeline::new(device);
 
         // ---- GBuffer + resolve ----
@@ -791,7 +809,9 @@ impl RectState {
 
         RectState {
             pipeline,
+            wire_rect_pipeline,
             template_pipeline,
+            wire_template_pipeline,
             cull_pipeline,
             regions: Vec::new(),
             rx,
@@ -808,6 +828,7 @@ impl RectState {
             cam_yaw,
             cam_pitch,
             captured: false,
+            wireframe: false,
             scene_center,
             scene_radius,
         }
@@ -1122,6 +1143,61 @@ impl EventHandler for RectState {
             }
         }
 
+        // ---- pass 1.5：线框叠加（可选，仅 L 键开启时执行）----
+        // 线框管线 `PolygonMode::Line` + 深度只读（`depth_write_enabled:
+        // false`）+ `GreaterEqual`：与填充 pass 共面（同深度），相等深度
+        // 通过即全部真实几何边保留。三附件与深度均 `LoadOp::Load` 保留
+        // 填充 pass 结果（gbuffer.rs 仅提供 Clear 变体，此处手动构造
+        // Load 附件）；矩形 wire 与模板 wire 复用填充管线同一 bind group
+        // （bind group layout 一致），零额外 GPU 资源。
+        if self.wireframe {
+            let color_attachments: [Option<wgpu::RenderPassColorAttachment<'_>>; 3] =
+                std::array::from_fn(|i| {
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: self.gb.color_views()[i],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })
+                });
+            let depth_attachment = wgpu::RenderPassDepthStencilAttachment {
+                view: self.gb.depth_view(),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rect wireframe overlay pass"),
+                color_attachments: &color_attachments,
+                depth_stencil_attachment: Some(depth_attachment),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            // 逐区域矩形线框：与填充 pass 同循环结构、同 cull indirect args（被
+            // 剔除矩形经 visible_ids 实例重映射自然不画线框）。
+            for entry in &self.regions {
+                if let Some(cull_frame) = &entry.cull_frame {
+                    self.wire_rect_pipeline.draw_indirect(
+                        &mut pass,
+                        &entry.bind_group,
+                        &cull_frame.indirect_buffer,
+                        0,
+                    );
+                }
+            }
+            // 逐区域模板线框：同填充 pass 直接 draw（模板无 cull）。
+            for entry in &self.regions {
+                self.wire_template_pipeline
+                    .draw(&mut pass, &entry.template_bind_group, &entry.entity);
+            }
+        }
+
         // ---- pass 2：resolve（全屏三角形采样 GBuffer A → surface）----
         let frame = ctx.gfx.acquire_frame()?;
         {
@@ -1170,13 +1246,21 @@ impl EventHandler for RectState {
         Ok(())
     }
 
-    /// Esc 释放鼠标捕获。
+    /// L 切换线框叠加显示；Esc 释放鼠标捕获。
     fn key_down_event(
         &mut self,
         ctx: &mut Context,
         input: KeyEvent,
         _repeated: bool,
     ) -> GameResult {
+        // L 键：切换线框叠加（wireframe=true 时在 GBuffer 与 resolve 之间
+        // 插入叠加 pass，矩形亮黄 + 模板亮品红；false 时零开销）。
+        if let Key::Character(c) = &input.logical_key
+            && c.eq_ignore_ascii_case("l")
+        {
+            self.wireframe = !self.wireframe;
+            return Ok(());
+        }
         if let Key::Named(NamedKey::Escape) = &input.logical_key
             && self.captured
         {

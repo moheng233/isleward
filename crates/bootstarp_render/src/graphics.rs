@@ -43,10 +43,31 @@ impl GraphicsContext {
             .await
             .map_err(WgpuError::from)?;
 
+        // 线框调试显示依赖 `Features::POLYGON_MODE_LINE`（wgpu 30 native-only
+        // feature）。先探测再条件请求：支持则把该 feature 加入 required_features；
+        // 不支持则明确失败（不静默退回无 feature 设备，否则线框 pass 会在运行时
+        // 触发 validation error，更难排查）。探测基于 `adapter.features()` 支持
+        // 列表，不改 `Conf`、不加运行时开关。
+        let supported_features = adapter.features();
+        let required_features =
+            if supported_features.contains(wgpu::Features::POLYGON_MODE_LINE) {
+                wgpu::Features::default() | wgpu::Features::POLYGON_MODE_LINE
+            } else {
+                let info = adapter.get_info();
+                return Err(WgpuError::UnsupportedFeature {
+                    feature: "POLYGON_MODE_LINE",
+                    adapter_info: format!(
+                        "{} (backend: {:?}, device_type: {:?})",
+                        info.name, info.backend, info.device_type
+                    ),
+                }
+                .into());
+            };
+
         // wgpu 30: request_device 只接受 DeviceDescriptor，不再有第二个 trace 参数
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                required_features: wgpu::Features::default(),
+                required_features,
                 required_limits: wgpu::Limits::default(),
                 label: None,
                 memory_hints: Default::default(),

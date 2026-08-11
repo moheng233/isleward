@@ -44,6 +44,17 @@ pub enum WgpuError {
     /// 请求设备失败
     #[error("{0}")]
     RequestDevice(#[from] wgpu::RequestDeviceError),
+    /// 适配器不支持所需 wgpu 特性（如线框调试显示的 `POLYGON_MODE_LINE`）。
+    ///
+    /// 携带缺失特性名与适配器描述（名称/驱动/后端），供上层直接展示
+    /// （特性不可满足时明确失败，不静默降级退回无 feature 设备）。
+    #[error("adapter does not support required feature `{feature}`: {adapter_info}")]
+    UnsupportedFeature {
+        /// 缺失的 wgpu 特性名（如 `POLYGON_MODE_LINE`）。
+        feature: &'static str,
+        /// 适配器描述（`name (backend: .., device_type: ..)`）。
+        adapter_info: String,
+    },
     /// 获取当前表面纹理超时
     #[error("surface acquire timed out")]
     SurfaceTimeout,

@@ -1798,12 +1798,15 @@ mod tests {
     /// Phase F 遗留缺口①回归：**非前缀**可见集合下 indirect draw 必须按
     /// `visible_ids` 重映射绘制，不得以 `instance_index` 直接索引 `rects[]`。
     ///
-    /// 场景（PosY 相机俯视，可视 x/z∈[0,32]）构造**中间可见、两端剔除**：
-    ///   r0 = PosY 16×16（屏幕 x∈[0,32) y∈[0,32)），key=Blend → cull 按渲染
-    ///     类剔除；但 rect_pull 无渲染类防御，光栅化路径**会**写像素（修复
-    ///     前错位绘制的理想探针）。
-    ///   r1 = PosY 16×16（屏幕 x∈[32,64) y∈[0,32)），key=Opaque → 可见。
-    ///   r2 = PosY 16×16（屏幕 x∈[0,32) y∈[32,64)），key=Blend → cull 剔除。
+    /// 场景（PosY 相机俯视，可视 x/z∈[0,32]）构造**中间可见、两端剔除**；
+    /// 屏幕归属（row→x、start→y 正比，1 体素=2 像素，见 family.rs 投影裁决）：
+    ///   r0 = PosY 16×16（row=0, start=0 → 屏幕 x∈[0,32) y∈[0,32)），key=Blend
+    ///     → cull 按渲染类剔除；但 rect_pull 无渲染类防御，光栅化路径**会**
+    ///     写像素（修复前错位绘制的理想探针）。
+    ///   r1 = PosY 16×16（row=0, start=16 → 屏幕 x∈[0,32) y∈[32,64)），key=Opaque
+    ///     → 可见。
+    ///   r2 = PosY 16×16（row=16, start=0 → 屏幕 x∈[32,64) y∈[0,32)），key=Blend
+    ///     → cull 剔除。
     /// cull 产出 visible_ids=[1]、args={6,1,0,0}——可见集合 {1} 非前缀。
     ///
     /// 断言：indirect draw 后附件 A 只有 r1 区域（material=2 哈希色 + alpha=2）
@@ -1884,50 +1887,18 @@ mod tests {
 
         // 附件 A 逐像素断言：只有 r1 区域被写（material=2 哈希色 + alpha=2），
         // r0/r2 及全屏其余为 clear（r0/r2 被 cull 剔除，不得有任何像素）。
+        // 屏幕归属（row→x、start→y 正比）：r1 起点 (row=0, start=16) →
+        // 屏幕 x∈[0,32)、y∈[32,64)。
         let size = gb.size();
         let a = ctx
             .read_back_texture(gb.color_textures()[0], size, 4)
             .expect("读回附件 A 必须成功");
-        // TEMP DEBUG
-        {
-            let nonzero: Vec<(u32, u32, [u8; 4])> = a
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .filter(|(_, px)| **px != [0, 0, 0, 255])
-                .map(|(i, px)| {
-                    (
-                        (i as u32) % size.width,
-                        (i as u32) / size.width,
-                        *px,
-                    )
-                })
-                .take(16)
-                .collect();
-            eprintln!("[debug] visible_ids buffer readback: {ids:?}");
-            eprintln!("[debug] 附件A 前 16 个非零像素 (x, y, px): {nonzero:?}");
-            eprintln!(
-                "[debug] 非零像素总数: {}",
-                a.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .filter(|px| **px != [0, 0, 0, 255])
-                    .count()
-            );
-            let rect_bytes = ctx
-                .read_back(&entity.rect_buffer, words.len() as u64 * 8)
-                .expect("读回 rects buffer");
-            let rect_words_back: &[RecordWords] = bytemuck::cast_slice(&rect_bytes);
-            eprintln!("[debug] words 上传: {:?}", words);
-            eprintln!("[debug] rects buffer 读回: {:?}", rect_words_back);
-        }
         let [r, g, b] = hash_rgb(2);
         let mut r1_count = 0usize;
         for y in 0..size.height {
             for x in 0..size.width {
                 let px = &a[(y * size.width + x) as usize * 4..][..4];
-                let in_r1 = (32..64).contains(&x) && (0..32).contains(&y);
+                let in_r1 = (0..32).contains(&x) && (32..64).contains(&y);
                 if in_r1 {
                     r1_count += 1;
                     assert_eq!(

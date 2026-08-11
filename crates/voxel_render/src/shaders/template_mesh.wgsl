@@ -102,3 +102,22 @@ fn fs_main(in: VsOut) -> GBufferOut {
     out.aux = vec4f(fract(in.uv), 0.0, 1.0);
     return out;
 }
+
+// ----------------------------------------------------------------------------
+// 线框调试入口（TemplateDrawPipeline::wireframe）
+// ----------------------------------------------------------------------------
+
+// 模板三角形线框：`PolygonMode::Line` + `cull_mode: None` 下仅光栅化边像素，
+// 所有三角形边（含半格对角线）全保留。附件 A 输出固定亮品红（与 draw_rect
+// 矩形线框的亮黄区分），附件 B/C 写占位零。线框管线 `depth_write_enabled:
+// false` + `depth_compare: Greater` 叠加在填充 pass 之上（带正 depth bias，
+// 见 draw_template.rs：同一几何的边像素深度略增，不被严格 Greater 淘汰）。
+// VsOut 的 normal/uv 插值数据本入口不消费（调试纯色输出）。
+@fragment
+fn fs_wireframe(in: VsOut) -> GBufferOut {
+    var out: GBufferOut;
+    out.albedo = vec4f(1.0, 0.0, 1.0, 1.0);
+    out.normal = vec4f(0.0);
+    out.aux = vec4f(0.0);
+    return out;
+}

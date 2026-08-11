@@ -2,8 +2,10 @@
 //!
 //! 无 surface 的 wgpu 实例：`Instance::new_without_display_handle()` →
 //! `request_adapter`（不带 `compatible_surface`）→ `request_device`
-//! （`Features::default()`，与 bootstarp_render 一致；storage/compute/indirect
-//! 均为核心特性，无需额外 feature）。async 由 `pollster::block_on` 驱动。
+//! （`Features::default() | POLYGON_MODE_LINE`，与 bootstarp_render 一致：
+//! 线框调试显示依赖该 native-only feature，先探测 `adapter.features()` 再
+//! 条件请求；storage/compute/indirect 均为核心特性，无需额外 feature）。
+//! async 由 `pollster::block_on` 驱动。
 //!
 //! buffer 上传一律走 `queue.write_buffer`（不用 `create_buffer_init`，为 C3
 //! 的 `STORAGE + COPY_DST` 用途铺垫）；读回走 staging buffer
@@ -17,12 +19,15 @@
 use std::sync::mpsc;
 
 /// Headless 设备创建错误（无可用 GPU 环境的降级信号）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum HeadlessError {
     /// `request_adapter` 失败（无可用适配器，如无 GPU 的 CI/容器）。
     Adapter,
     /// `request_device` 失败（设备/特性不可满足）。
     Device,
+    /// 适配器不支持所需特性（如线框调试显示的 `POLYGON_MODE_LINE`）；携带
+    /// 缺失特性与适配器信息（名称/后端），调用方打印后按环境受限 skip。
+    UnsupportedFeature(String),
 }
 
 /// 读回错误。
@@ -74,9 +79,24 @@ impl HeadlessContext {
                 })
                 .await
                 .map_err(|_| HeadlessError::Adapter)?;
+
+            // 线框调试显示依赖 `Features::POLYGON_MODE_LINE`（wgpu 30
+            // native-only feature）。与 bootstarp_render 的 `GraphicsContext::new`
+            // 同构：先探测 `adapter.features()` 支持列表，支持则条件请求；不支持
+            // 走既有 `Err` 路径（调用方打印 skip 原因，环境受限不静默通过）。
+            let supported_features = adapter.features();
+            if !supported_features.contains(wgpu::Features::POLYGON_MODE_LINE) {
+                let info = adapter.get_info();
+                return Err(HeadlessError::UnsupportedFeature(format!(
+                    "POLYGON_MODE_LINE not supported (adapter: {}, backend: {:?}, device_type: {:?})",
+                    info.name, info.backend, info.device_type
+                )));
+            }
+
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
-                    required_features: wgpu::Features::default(),
+                    required_features: wgpu::Features::default()
+                        | wgpu::Features::POLYGON_MODE_LINE,
                     required_limits: wgpu::Limits::default(),
                     label: None,
                     memory_hints: Default::default(),

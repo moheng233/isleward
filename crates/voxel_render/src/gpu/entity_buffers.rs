@@ -5,7 +5,7 @@
 //!
 //! | 字段 | 用途 | 内容 |
 //! |---|---|---|
-//! | [`GpuEntityBuffers::rect_buffer`] | `STORAGE + COPY_DST` | 矩形记录（[`RecordWords`]，8B/条） |
+//! | [`GpuEntityBuffers::rect_buffer`] | `STORAGE + COPY_DST + COPY_SRC` | 矩形记录（[`RecordWords`]，8B/条） |
 //! | [`GpuEntityBuffers::template_vbo`] | `VERTEX + COPY_DST` | 模板顶点（[`GpuTemplateVertex`]，36B/顶点） |
 //! | [`GpuEntityBuffers::template_ibo`] | `INDEX + COPY_DST` | 三角形索引（`u32`） |
 //! | [`GpuEntityBuffers::key_table_buffer`] | `STORAGE + COPY_DST` | 合并键表（[`GpuMergeKey`]，16B/键） |
@@ -14,7 +14,8 @@
 //! `CpuRegionSurface.faces` 的 `SurfaceRecord::encode(profile)` 转换而来、
 //! 模板为 [`CpuTemplateMesh`]、key 表为 [`KeyTable`]），上传统一走
 //! `queue.write_buffer`（**不用** `create_buffer_init`，满足 `STORAGE +
-//! COPY_DST` 用途约定）。
+//! COPY_DST + COPY_SRC` 用途约定；`rect_buffer` 的 `COPY_SRC` 供测试
+//! 读回断言——矩形记录是最小 8B POD，无替代读回路径）。
 //!
 //! ## 双缓冲与提交（PLAN §13.1/§13.3）
 //!
@@ -94,7 +95,9 @@ const _: () = {
 /// active/building 双缓冲在 [`EntityRenderState`] 中流转。
 #[derive(Debug)]
 pub struct GpuEntityBuffers {
-    /// 矩形记录缓冲（`STORAGE + COPY_DST`；`rect_count` 条 × 8B）。
+    /// 矩形记录缓冲（`STORAGE + COPY_DST + COPY_SRC`；`rect_count` 条 × 8B）。
+    /// `COPY_SRC` 供 headless 测试读回断言（见 cull.rs 的
+    /// `indirect_draw_remaps_to_visible_ids_non_prefix` 回归场景）。
     pub rect_buffer: wgpu::Buffer,
     /// 模板顶点缓冲（`VERTEX + COPY_DST`；[`GpuTemplateVertex`] 序列）。
     pub template_vbo: wgpu::Buffer,
@@ -138,7 +141,9 @@ impl GpuEntityBuffers {
             device,
             queue,
             "entity rect records",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             bytemuck::cast_slice(rects),
         );
         let gpu_vertices = gpu_template_vertices(&template.vertices);
@@ -563,7 +568,9 @@ mod tests {
         assert_eq!(bufs.rect_buffer.size(), 3 * 8);
         assert_eq!(
             bufs.rect_buffer.usage(),
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC
         );
         assert_eq!(bufs.template_vbo.size(), 3 * 36);
         assert_eq!(

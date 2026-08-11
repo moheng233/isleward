@@ -259,3 +259,30 @@ fn fs_main(in: VsOut) -> GBufferOut {
     out.aux = vec4f(fract(in.local_uv.xy), 0.0, 1.0);
     return out;
 }
+
+// ----------------------------------------------------------------------------
+// 矩形线框调试入口（RectDrawPipeline::wireframe）
+// ----------------------------------------------------------------------------
+
+// 矩形线框：`PolygonMode::Line` + `cull_mode: None` 下仅光栅化边像素，所有
+// 三角形边（含矩形对角线）全保留。附件 A 输出固定亮黄（与 draw_template
+// 模板线框的品红区分），附件 B/C 写占位零。线框管线 `depth_write_enabled:
+// false` + `depth_compare: GreaterEqual`（无 bias，深度裁决定稿，见
+// draw_rect.rs）叠加在填充 pass 之上：线框与填充共面（同深度），
+// `GreaterEqual` 使相等深度通过——矩形边与对角线（真实几何边）在叠加视图
+// 里全部保留。被剔除矩形经 binding3 visible_ids 实例重映射天然不进入本入口
+// （indirect 路径只对可见 id 发实例）。VsOut 的 normal/uv 插值数据本入口
+// 不消费（调试纯色输出）。
+@fragment
+fn fs_wireframe(in: VsOut) -> GBufferOut {
+    // 与 fs_main 双保险一致：退化顶点（valid==0，w=0 裁剪外）的片元直接
+    // discard，不产出线框像素（防御性；正常矩形 valid==1 不受影响）。
+    if in.valid < 0.5 {
+        discard;
+    }
+    var out: GBufferOut;
+    out.albedo = vec4f(1.0, 1.0, 0.0, 1.0);
+    out.normal = vec4f(0.0);
+    out.aux = vec4f(0.0);
+    return out;
+}

@@ -351,7 +351,9 @@ fn ramps_emit_templates_and_complementary_upgrades() {
     assert_eq!(shapes.len(), 8, "8 个斜坡形状都应产生模板实例");
 
     // 4b：同区块互补（RampUpXPos + RampDownXNeg，材质一致）→ 升整格。
-    // 接触面为 +Y 面（轴位 = FACE_POS_Y = 1<<3）。
+    // 接触面为 +Y 面（轴位 = FACE_POS_Y = 1<<3）。方案 B：斜面簇归属其
+    // 水平法线主轴平面（RampUpXPos → PosX，RampDownXNeg → NegX），不在
+    // PosY 平面发射——升整格后 PosY 平面完全由 rect 承载，无残留模板。
     let mut model = VoxelModel::empty();
     {
         let mut e = model.begin_edit();
@@ -361,23 +363,41 @@ fn ramps_emit_templates_and_complementary_upgrades() {
     }
     let snapshot = model.snapshot();
     let mut task = full_block_task(&snapshot, MergeProfile::Profile256, I3::ZERO, 1);
-    task.affected_planes = vec![PlaneKey {
-        family: SurfaceFamily::PosY,
-        layer: 11,
-    }];
+    task.affected_planes = vec![
+        PlaneKey {
+            family: SurfaceFamily::PosY,
+            layer: 11,
+        },
+        PlaneKey {
+            family: SurfaceFamily::PosX,
+            layer: 11,
+        },
+    ];
     let batch = build_rects(task).expect("升整格构建");
-    let plane = &batch.planes[0];
-    let up = plane
+    // 互补升整格不变式（PosY@11）：升整格面完全由 rect 承载。
+    let plane_y = find_plane(&batch, SurfaceFamily::PosY, 11);
+    let up = plane_y
         .rects
         .iter()
         .find(|r| r.row == 10 && r.start == 10)
         .expect("同区块互补应升整格为完整格面矩形");
     assert_eq!((up.width, up.height), (1, 1), "升整格矩形应为 1×1");
-    let up_tpl = plane
+    assert!(
+        !plane_y.templates.iter().any(|t| t.position == [10, 10, 10]),
+        "升整格后 PosY 平面不应残留 RampUpXPos 模板（斜面簇归属水平法线主轴平面）"
+    );
+    // 斜面归属（PosX@11）：RampUpXPos 斜面簇在此平面发射。
+    let plane_x = find_plane(&batch, SurfaceFamily::PosX, 11);
+    let up_tpl = plane_x
         .templates
         .iter()
         .find(|t| t.position == [10, 10, 10])
-        .expect("升整格侧的斜坡仍应有非轴面模板");
+        .expect("RampUpXPos 斜面簇应归属 PosX 平面");
+    assert_ne!(
+        up_tpl.visible_face_mask & (1u16 << 6),
+        0,
+        "RampUpXPos 非轴面簇位（1<<6）应在 PosX 平面模板中置位"
+    );
     assert_eq!(
         up_tpl.visible_face_mask & (1u16 << 3),
         0,

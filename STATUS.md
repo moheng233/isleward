@@ -1,6 +1,6 @@
 # STATUS — voxel_render 重构进度
 
-> 更新于 2026-08-10
+> 更新于 2026-08-11
 > 契约文档：[`crates/voxel_render/PLAN.md`](crates/voxel_render/PLAN.md)（v2 分阶段实施清单 §15）
 
 ## 当前阶段
@@ -14,6 +14,8 @@
 **Phase E 完成**（2026-08-10）：模板三角形渲染 + GBuffer（`shaders/template_mesh.wgsl` / `gpu/draw_template.rs`）已实现并通过结算验收（见下「已完成」）。关键裁决：**模板绕序 `front_face: Ccw`**（与 rect 路径 `Cw` 独立共存）——`SHAPE_TEMPLATES` 右手定则外向三角形在 NDC 恒为 CCW（全 26 shape 204 三角形实证），rect 顶点序为匹配 Cw 手工设计（flip 表），两条独立 RenderPipeline 各自匹配自身顶点序来源。v2 实施已推进到 Phase F（Compute 剔除 + Indirect）。
 
 **Phase F 完成**（2026-08-10）：Compute 剔除 + Indirect（`shaders/cull.wgsl` / `gpu/cull.rs` / `gpu/draw_rect.rs::draw_indirect`）已实现并通过结算验收（见下「已完成」）；`rect_demo` 已接入剔除链路（compute pass 逐区域 dispatch → GBuffer 矩形 `draw_indirect`，模板路径不变）。v2 实施已推进到 Phase G（区块级 LOD）。
+
+**Phase G 完成**（2026-08-11）：区块级 LOD——`cpu/lod.rs` 降采样生成（2×2×2 膨胀占据 + 首非空气材质 + boxify 全 Full）+ `gpu/lod.rs` LodSelector/hysteresis + LOD1 2× 缩放 headless 集成（view_proj·T(origin)·S(2.0) 与 LOD0 同位置命中），验收通过（见下「已完成」）。v2 实施已推进到 Phase H（全局调度器与多空间实体集成）。
 
 **计划已转向 v2**（2026-08-09）：废弃 v1 的 GPU G0-G6 平面展开/合并路线，改为“**CPU 直接矩形生成 + 自适应实体合并 + 全局调度**”。新计划见 [PLAN.md](crates/voxel_render/PLAN.md) v2，核心变化：
 
@@ -39,7 +41,7 @@ Phase C GPU ABI 与实体缓冲 ................ ✅ 完成
 Phase D 矩形 Vertex Pulling + GBuffer ..... ✅ 完成
 Phase E 模板三角形渲染 + GBuffer .......... ✅ 完成
 Phase F Compute 剔除 + Indirect ........... ✅ 完成
-Phase G 区块级 LOD ........................ ⬜ 未开始
+Phase G 区块级 LOD ........................ ✅ 完成
 Phase H 全局调度器与多空间实体集成 ......... ⬜ 未开始
 Phase I 延迟渲染光照与优化（后续） ......... ⬜ 未开始
 ```
@@ -310,17 +312,47 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 
 **退出条件**：`cargo test -p voxel_render --lib gpu::cull` 全绿 ✅。
 
-## 下一步（v2 Phase G）
+### Phase G：区块级 LOD ✅（v2）
 
-1. `crates/voxel_render/src/cpu/lod.rs`【新增】：降采样体素、LOD 矩形生成。
-2. `crates/voxel_render/src/gpu/lod.rs`【新增】：按距离/屏幕面积选择 LOD，hysteresis。
+**目标**：LOD0（全分辨率）+ LOD1（降采样矩形）双级生成与选择，落地区块级 LOD；T0 一并修复既有失败 `cpu::rect_builder::tests::ramps_emit_templates_and_complementary_upgrades`。
 
-退出条件：`cargo test -p voxel_render --lib lod` 全绿。
+落点：
 
-> **注意（与 Phase F 无关的既有失败）**：全量测试 `cpu::rect_builder::tests::ramps_emit_templates_and_complementary_upgrades`
-> 失败——提交 `c45ddd9`「斜面水平法线归属唯一轴面平面」（方案 B）落地后，4b 互补升整格测试未同步（该测试仍只
-> 构建 PosY 平面、却期望其中含 RampUpXPos 归属 FACE_POS_X 的模板）。建议 Phase G 前单独派任务修复（改测试场景或
-> 调整断言语义，交由策划决策）。
+- **T0（前置修复）**：`cpu::rect_builder::tests` 按策划决策 c45ddd9 方案 B 语义更新测试 4b 段匹配（斜面簇归属水平法线主轴平面：RampUpXPos→PosX、RampDownXNeg→NegX）——PosY@11 保留升整格 1×1 rect 断言、改为断言无 [10,10,10] 模板；新增 PosX@11 断言存在归属模板（簇位 1<<6 置位、+Y 半格位 1<<3 为零）。只改测试，未回滚语义。
+- **T1**：`crates/voxel_render/src/cpu/lod.rs`【新增】+ `cpu/lod/tests.rs` + `cpu/mod.rs` 导出
+  - API：`lod1_profile`（256→128 / 128→64 / 64→32 / 32→32 不降级）、`downsample_model_2x`、`build_lod1_region_surface`
+  - 语义：2×2×2 膨胀占据（≥1 非空气即占据，**禁止多数票**；遍历 z 最慢 x 最快取首非空气材质）、形状 boxify 为 Full（shape=1，模板自然为空）、目标区块经 `Chunk::from_fn` + `set_block` 整块写入（空块跳过）、LOD1 与 LOD0 同坐标域（`merge_region` 恒等，区域原点 = merge_region × 半档 voxels_axis，恰为 LOD0 内容缩放 ½，无平移）。7 测试
+- **T2**：`crates/voxel_render/src/gpu/lod.rs`【新增】+ `gpu/lod/tests.rs` + `gpu/mod.rs` 导出
+  - `LodSelector{enter_lod1, exit_lod1}` + `new(enter, ratio)`（`DEFAULT_HYSTERESIS_RATIO=1.5`，exit=enter/ratio，参数非法 panic）+ `select_instant`（distance>enter → Lod1）+ `select(current, distance)`（带宽 [exit,enter] 内保持当前级）+ helper `region_center`/`distance`；复用既有 `gpu::entity_buffers::LodLevel`。距离度量（屏幕面积）留 Phase H
+  - headless 集成测试：LOD1 经 CPU 侧 `view_proj·T(origin)·S(2.0)` 缩放 + camera_pos 同空间缩放 2× 绘制，与 LOD0 同位置命中（覆盖掩码双向断言 TOL=3px、盒内 albedo 逐像素相等、法线 f16 位模式 (0,1,0)、中心深度 |Δ|<1e-3，llvmpipe 真实执行含 depth 断言）。7 测试（2 should_panic）
+
+**测试/验证**：
+
+| 项 | 结果 |
+|---|---|
+| `cargo test -p voxel_render --lib lod` | 14 passed; 0 failed（退出条件 ✅） |
+| `cargo test -p voxel --all-targets` | 176 passed; 0 failed; 3 ignored（既有性能基准） |
+| `cargo test -p voxel_render --all-targets` | lib 139 + perf 4 全绿 |
+| `cargo clippy -p voxel --all-targets -- -D warnings` / `cargo clippy -p voxel_render --all-targets -- -D warnings` | 零告警 |
+
+**退出条件**：`cargo test -p voxel_render --lib lod` 全绿 ✅。
+
+**遗留缺口**（Phase H 随行补齐）：
+
+- 非零 merge_region 无端到端集成（Phase H 多区域场景覆盖）
+- Profile32 [16,32) 区块域界外恒空气仅隐式覆盖
+- 屏幕面积度量留 Phase H
+- `EntityTransformUniform`/`profile_scale` 死代码 Phase H 统一处理
+- `rect_demo` 未接线 LOD（Phase H）
+
+## 下一步（v2 Phase H）
+
+1. `crates/voxel_render/src/scheduler/{mesh,render,feedback,mod}.rs`【新增】：MeshScheduler（`mesh_intake`/`mesh_dispatch`/`mesh_finalize`）与 RenderScheduler（`entity_cull`/`lod_select`/`gpu_upload`/`draw_submit`）手写管理器，游戏层手动调度；双向反馈通道；异步网格化不阻塞帧；不依赖 bootstarp_ecs 的 system/Resource。
+2. `crates/voxel_render/src/entity_renderer.rs`【新增】：实体注册/注销/编辑通知 API；预留装饰管线钩子。
+3. `crates/voxel_render/examples/spatial_entities_demo.rs`【新增】：在 `rect_demo` 骨架上扩写为多实体 demo（空岛/载具/门，支持编辑/移动），接入 MeshScheduler/RenderScheduler 双向反馈与多实体管理，**不另起炉灶**。
+4. 删除旧模块：`bake.rs`、`cache.rs`（旧 MeshCache）、`encode.rs`、`mesh_types.rs`；同时删除 v1 示例 `bootstarp_demo.rs` 与纯 CPU 的 `model_demo.rs`（其神谕自检角色由 `cpu` 链路测试承接）；更新 `lib.rs` re-export 与文档。
+
+退出条件：新 demo 渲染与预期一致（无缺失面/裂缝）；旧 API 不再存在；`cargo test -p voxel -p voxel_render --all-targets` 与 `cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` 全绿。
 
 ## 已知坑（勿重犯）
 
@@ -353,3 +385,5 @@ PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_bl
 - **模板绕序 `front_face: Ccw`，与 rect 路径 `Cw` 独立共存**：`SHAPE_TEMPLATES` 右手定则外向三角形在「法线侧取景+反向深度正交」下 NDC 2D 叉积恒 > 0（CCW 正面，全 26 shape 204 三角形实证）。两条独立 RenderPipeline 各自匹配自身顶点序来源（rect 顶点序手工设计匹配 Cw，模板顶点序是几何不变量）。禁止在渲染侧翻转模板顶点序适配剔除（破坏外向法线/体积符号/闭流形定向）。
 - **wgpu 30 clip 深度域为 [0,1]**（Vulkan 风格）：正交/透视投影必须用反向深度域（near→1、far→0），直接用 glam `opengl::orthographic` 的 [-1,1] 域会整面裁剪
 - **GBuffer color 纹理被 resolve pass 采样须加 TEXTURE_BINDING usage**：仅 RENDER_ATTACHMENT|COPY_SRC 时 resolve 采样绑定会报 usage 错误
+- **断言守卫**：掩码越界断言必须按「被测掩码为真」守卫（`if m1[i]` 才断言 `m0_dilated[i]`），否则对背景像素误报（Phase G 集成测试实测踩坑）
+- **对称场景陷阱**：渲染等价性集成测试必须用非对称场景（偏角盒+视外元素），对称场景会掩盖缩放/平移/镜像错误

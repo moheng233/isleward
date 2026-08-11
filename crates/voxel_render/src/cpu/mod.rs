@@ -25,6 +25,7 @@
 //! （PLAN §3.2 依赖边界）。
 
 pub mod journal;
+pub mod lod;
 pub mod oracle;
 pub mod rect_builder;
 pub mod rect_cache;
@@ -35,6 +36,7 @@ pub use journal::{
     build_render_dirty_journal, BlockDependency, BuildToken, CommitGroup, CommitGroupId, PlaneKey,
     RenderChange, RenderDirtyJournal, ALL_SURFACE_FAMILIES, AXIAL_FAMILIES, REGION_VOXELS,
 };
+pub use lod::{build_lod1_region_surface, downsample_model_2x, lod1_profile};
 pub use oracle::{build_region_surface, OracleError};
 pub use rect_builder::{
     build_rects, PlaneRect, RectBuildBatch, RectBuildError, RectBuildTask, RectPlaneKey,

@@ -1017,6 +1017,26 @@ impl RectState {
 }
 
 impl EventHandler for RectState {
+    fn on_error(
+        &mut self,
+        _ctx: &mut Context,
+        origin: bootstarp_render::ErrorOrigin,
+        error: bootstarp_render::BootError,
+    ) -> bool {
+        if origin == bootstarp_render::ErrorOrigin::Draw
+            && matches!(
+                error,
+                bootstarp_render::BootError::Wgpu(
+                    bootstarp_render::error::WgpuError::SurfaceOccluded
+                )
+            )
+        {
+            return false;
+        }
+        eprintln!("rect_demo {origin} failed: {error:?}");
+        true
+    }
+
     fn update(&mut self, ctx: &mut Context) -> GameResult {
         // 先收取烘焙结果（WASD 逻辑之前）：区域到达即建 GPU 资源入渲染。
         self.drain_bake_messages(ctx);

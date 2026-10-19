@@ -31,6 +31,7 @@
 struct FrameUniforms {
     view_proj: mat4x4f,
     camera_pos: vec4f, // .w 保留给任意调试用途
+    local_to_world: mat4x4f,
 };
 
 // GPU 合并键（GpuMergeKey）：16B/键，打包见 gpu/entity_buffers.rs。
@@ -84,8 +85,8 @@ fn vs_main(
     @location(3) material: u32,
 ) -> VsOut {
     var out: VsOut;
-    out.clip_pos = frame.view_proj * vec4f(position, 1.0);
-    out.normal = normal;
+    out.clip_pos = frame.view_proj * frame.local_to_world * vec4f(position, 1.0);
+    out.normal = normalize((frame.local_to_world * vec4f(normal, 0.0)).xyz);
     out.uv = uv;
     // 顶点 material 是 key 表下标；查表得真实材质号（packed_low 低 8 位）。
     out.material = f32(key_table[material].packed_low & 0xFFu);

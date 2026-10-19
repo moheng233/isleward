@@ -450,6 +450,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "glam 0.33.3",
  "image",
  "log",
  "pollster",
@@ -1639,10 +1640,13 @@ dependencies = [
 name = "isleward"
 version = "0.1.0"
 dependencies = [
+ "bootstarp_render",
  "glam 0.33.3",
  "hecs",
  "rapier3d",
  "rayon",
+ "voxel",
+ "voxel_render",
  "wgpu",
  "winit",
 ]

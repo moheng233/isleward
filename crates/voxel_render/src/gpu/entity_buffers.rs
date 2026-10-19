@@ -450,7 +450,7 @@ mod tests {
                 position: [i as f32, i as f32 * 0.5, 1.0],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.25, 0.75],
-                material: (i % 256) as u8,
+                material: (i % 65536) as u16,
             })
             .collect();
         let indices = (0..vertex_count).map(|i| i as u32).collect();

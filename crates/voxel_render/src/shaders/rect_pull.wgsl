@@ -33,6 +33,7 @@
 struct FrameUniforms {
     view_proj: mat4x4f,
     camera_pos: vec4f, // .w 保留给任意调试用途
+    local_to_world: mat4x4f,
 };
 
 // 64 位表面记录（voxel::surface_ir::RecordWords）：8B POD，小端，位段 LSB 偏移。
@@ -233,8 +234,8 @@ fn vs_main(
 
     let normal_sign = select(-1.0, 1.0, is_pos == 1u);
 
-    out.clip_pos = frame.view_proj * vec4f(pos, 1.0);
-    out.normal = vec4f(axis_vec(normal_axis) * normal_sign, 0.0);
+    out.clip_pos = frame.view_proj * frame.local_to_world * vec4f(pos, 1.0);
+    out.normal = vec4f(normalize((frame.local_to_world * vec4f(axis_vec(normal_axis) * normal_sign, 0.0)).xyz), 0.0);
     out.local_uv = vec4f(
         f32(u0) + f32(corner.x) * f32(width),
         f32(v0) + f32(corner.y) * f32(height),

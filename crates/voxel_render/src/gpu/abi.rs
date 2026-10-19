@@ -10,7 +10,7 @@
 //! |---|---|---|---|
 //! | [`RecordWords`]（`voxel::surface_ir`） | 8 | 4 | 矩形记录 64 位位段的两个 `u32` |
 //! | [`GpuTemplateVertex`] | 36 | 4 | 模板网格顶点（位置/法线/UV/材质） |
-//! | [`EntityTransformUniform`] | 80 | 4 | 实体变换 + profile 缩放 uniform |
+//! | [`DrawUniform`] | 144 | 4 | 视图投影、相机与局部到世界矩阵 |
 //! | [`DrawIndirectArgs`] | 16 | 4 | `draw_indirect` 契约四字段 |
 //!
 //! 布局由编译期断言（[`std::mem::size_of`]/[`std::mem::align_of`]/
@@ -34,7 +34,7 @@ pub struct GpuTemplateVertex {
     pub normal: [f32; 3],
     /// 切向投影 UV。
     pub uv: [f32; 2],
-    /// 材质号（`MergeKeyId` 低 8 位，零扩展）。
+    /// 完整合并键表索引（零扩展）。
     pub material: u32,
 }
 
@@ -50,17 +50,13 @@ impl From<&TemplateVertex> for GpuTemplateVertex {
     }
 }
 
-/// 实体变换 uniform：变换矩阵 + profile 缩放。
-///
-/// `transform` 为实体（区域）变换矩阵；`profile_scale` 为区域边长缩放
-/// （`[voxels_axis, voxels_axis, voxels_axis, 1]` 形式的 vec4，未用分量填 0）。
+/// 列主序绘制矩阵；局部到世界仅支持刚体与正的统一单位换算。
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct EntityTransformUniform {
-    /// 变换矩阵（行主序，4×4 f32）。
-    pub transform: [[f32; 4]; 4],
-    /// profile 缩放（vec4）。
-    pub profile_scale: [f32; 4],
+pub struct DrawUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub camera_pos: [f32; 4],
+    pub local_to_world: [[f32; 4]; 4],
 }
 
 /// 间接绘制参数（`draw_indirect` 契约四字段，wgpu 30 无现成缓存结构）。
@@ -99,10 +95,11 @@ const _: () = {
     assert!(std::mem::offset_of!(GpuTemplateVertex, uv) == 24);
     assert!(std::mem::offset_of!(GpuTemplateVertex, material) == 32);
 
-    assert!(std::mem::size_of::<EntityTransformUniform>() == 80);
-    assert!(std::mem::align_of::<EntityTransformUniform>() == 4);
-    assert!(std::mem::offset_of!(EntityTransformUniform, transform) == 0);
-    assert!(std::mem::offset_of!(EntityTransformUniform, profile_scale) == 64);
+    assert!(std::mem::size_of::<DrawUniform>() == 144);
+    assert!(std::mem::align_of::<DrawUniform>() == 4);
+    assert!(std::mem::offset_of!(DrawUniform, view_proj) == 0);
+    assert!(std::mem::offset_of!(DrawUniform, camera_pos) == 64);
+    assert!(std::mem::offset_of!(DrawUniform, local_to_world) == 80);
 
     assert!(std::mem::size_of::<DrawIndirectArgs>() == 16);
     assert!(std::mem::align_of::<DrawIndirectArgs>() == 4);
@@ -136,13 +133,11 @@ mod tests {
         assert_eq!(std::mem::offset_of!(GpuTemplateVertex, uv), 24);
         assert_eq!(std::mem::offset_of!(GpuTemplateVertex, material), 32);
 
-        assert_eq!(std::mem::size_of::<EntityTransformUniform>(), 80);
-        assert_eq!(std::mem::align_of::<EntityTransformUniform>(), 4);
-        assert_eq!(std::mem::offset_of!(EntityTransformUniform, transform), 0);
-        assert_eq!(
-            std::mem::offset_of!(EntityTransformUniform, profile_scale),
-            64
-        );
+        assert_eq!(std::mem::size_of::<DrawUniform>(), 144);
+        assert_eq!(std::mem::align_of::<DrawUniform>(), 4);
+        assert_eq!(std::mem::offset_of!(DrawUniform, view_proj), 0);
+        assert_eq!(std::mem::offset_of!(DrawUniform, camera_pos), 64);
+        assert_eq!(std::mem::offset_of!(DrawUniform, local_to_world), 80);
 
         assert_eq!(std::mem::size_of::<DrawIndirectArgs>(), 16);
         assert_eq!(std::mem::align_of::<DrawIndirectArgs>(), 4);

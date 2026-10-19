@@ -58,6 +58,7 @@ impl std::fmt::Debug for ReadbackError {
 
 /// Headless 设备上下文：只有 device + queue，无 surface。
 pub struct HeadlessContext {
+    pub info: wgpu::AdapterInfo,
     /// wgpu 设备。
     pub device: wgpu::Device,
     /// 命令队列（上传/提交用）。
@@ -105,7 +106,7 @@ impl HeadlessContext {
                 })
                 .await
                 .map_err(|_| HeadlessError::Device)?;
-            Ok(Self { device, queue })
+            Ok(Self { device, queue, info: adapter.get_info() })
         })
     }
 

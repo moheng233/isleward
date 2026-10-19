@@ -21,6 +21,9 @@ winit = "0.30"
 simba = { version = "0.10.2", features = ["portable_simd"] }
 
 [dependencies]
+bootstarp_render = { path = "crates/bootstarp_render", default-features = false }
+voxel = { path = "crates/voxel" }
+voxel_render = { path = "crates/voxel_render" }
 hecs.workspace = true
 glam.workspace = true
 rapier3d.workspace = true

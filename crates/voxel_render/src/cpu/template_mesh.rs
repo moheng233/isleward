@@ -26,8 +26,7 @@
 //!   主轴选择切向平面，把 {0,1}³ 顶点投影到该轴的另两个坐标，单位立方体内
 //!   天然 [0,1]。只锁定"同输入同输出"确定性，不锁定具体数值约定（后续
 //!   `MergeKey.uv_mode/uv_flags` 落地后再参数化）。
-//! - `material`：`instance.key.0 as u8`（低 8 位截断；当前材质号 ≤255 无
-//!   信息损失，与 PLAN §8.2 `material: u8` 一致）。
+//! - `material`：完整的合并键表索引，不截断为材质号。
 //!
 //! ## 确定性
 //!
@@ -46,8 +45,8 @@ pub struct TemplateVertex {
     pub normal: [f32; 3],
     /// 切向投影 UV（Phase B 默认约定，[0,1]）。
     pub uv: [f32; 2],
-    /// 材质号（`MergeKeyId` 低 8 位）。
-    pub material: u8,
+    /// 完整合并键表索引。
+    pub material: u16,
 }
 
 /// 模板实例序列预展开的三角形网格。
@@ -90,7 +89,7 @@ pub fn build_template_mesh(instances: &[TemplateInstance]) -> CpuTemplateMesh {
                     position: [position[0] + v.x, position[1] + v.y, position[2] + v.z],
                     normal: [normal.x, normal.y, normal.z],
                     uv: uvs[j],
-                    material: inst.key.0 as u8,
+                    material: inst.key.0,
                 });
             }
             let base = tri_base as u32;
@@ -353,13 +352,13 @@ mod tests {
     }
 
     #[test]
-    fn material_is_key_low_byte() {
-        let keys = [0u16, 1, 0x12, 0xFF, 0x1234, u16::MAX];
+    fn material_preserves_full_key_index() {
+        let keys = [0u16, 1, 0x12, 255, 256, 300, 0x1234, 0x1334, u16::MAX];
         for &key in &keys {
             let mesh = build_template_mesh(&[instance(Shape::Full as u8, 0b111111, [1, 1, 1], key)]);
             assert!(!mesh.vertices.is_empty(), "key {key:#06x} 不应为空");
             for v in &mesh.vertices {
-                assert_eq!(v.material, key as u8, "key {key:#06x} 低 8 位");
+                assert_eq!(v.material, key, "key {key:#06x} 必须无损");
             }
         }
     }

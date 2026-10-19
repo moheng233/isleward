@@ -5,6 +5,8 @@ edition.workspace = true
 description = "体素网格化引擎：直接消费 voxel::VoxelModel 快照，复用 voxel 形状系统做面可见判定，区块级版本化增量烘焙"
 
 [dependencies]
+bootstarp_render = { path = "../bootstarp_render", default-features = false }
+glam.workspace = true
 voxel = { path = "../voxel" }
 rayon.workspace = true
 smallvec.workspace = true

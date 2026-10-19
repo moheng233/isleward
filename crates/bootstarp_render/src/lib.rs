@@ -40,6 +40,7 @@ pub mod error;
 pub mod event;
 pub mod graphics;
 pub mod input;
+pub mod scene;
 pub mod time;
 // egui 集成（feature = "egui"）：egui-winit 输入桥接 + egui-wgpu 渲染
 #[cfg(feature = "egui")]

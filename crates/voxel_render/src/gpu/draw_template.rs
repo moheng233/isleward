@@ -8,7 +8,7 @@
 //! 同一份 GBuffer、同一着色语义。
 //!
 //! 绑定布局（group 0，与 template_mesh.wgsl 一致）：
-//!   binding 0 = frame uniform（80B：view_proj mat4x4 + camera_pos vec4，VS+FS）
+//!   binding 0 = DrawUniform（144B，列主序视图投影与实例矩阵，VS+FS）
 //!   binding 1 = key_table storage（read-only，VERTEX 阶段）
 //!
 //! 深度约定沿用 GBuffer：反向深度（`CompareFunction::Greater` + clear 0.0）。
@@ -269,7 +269,7 @@ impl TemplateDrawPipeline {
         }
     }
 
-    /// 创建帧 uniform 缓冲（`UNIFORM | COPY_DST`，80B）。
+    /// 创建恒等实例的绘制 uniform（`UNIFORM | COPY_DST`，144B）。
     ///
     /// 与 [`crate::gpu::draw_rect::RectDrawPipeline::create_frame_uniform_buffer`]
     /// 同实现：`view_proj` 为**列主序** `[[f32; 4]; 4]`（glam 的
@@ -282,25 +282,7 @@ impl TemplateDrawPipeline {
         view_proj: [[f32; 4]; 4],
         camera_pos: [f32; 4],
     ) -> wgpu::Buffer {
-        let mut data = [0.0f32; 20];
-        for (col, values) in view_proj.iter().enumerate() {
-            data[4 * col..4 * col + 4].copy_from_slice(values);
-        }
-        data[16..20].copy_from_slice(&camera_pos);
-
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("template frame uniform"),
-            size: (data.len() * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
-        buffer
-            .slice(..)
-            .get_mapped_range_mut()
-            .expect("新建 uniform 缓冲的映射必须可用")
-            .copy_from_slice(bytemuck::cast_slice(&data));
-        buffer.unmap();
-        buffer
+        crate::gpu::RectDrawPipeline::create_frame_uniform_buffer(device, view_proj, camera_pos)
     }
 
     /// 创建帧级 bind group：binding0 = frame uniform、binding1 = key_table
@@ -531,7 +513,7 @@ mod tests {
     /// 构建模板实体：`build_template_mesh` 展开 + `KeyTable::canonicalize`
     /// （material=key_material，id=0）+ `GpuEntityBuffers::build`（rects 空）。
     ///
-    /// 顶点 material = 实例 key 低 8 位（此处恒为 0）→ shader 经 key_table[0]
+    /// 顶点 material = 完整实例 key（此处恒为 0）→ shader 经 key_table[0]
     /// 查回真实材质号 `key_material`（Phase B 固定键空间契约）。
     fn build_template_entity(
         ctx: &HeadlessContext,

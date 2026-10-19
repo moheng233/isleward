@@ -1,12 +1,21 @@
 # voxel_render 重构实施计划 v2
 
-> 状态：架构实施计划
+> 状态：旧原型迁移参考，不是当前架构入口。当前唯一架构与阶段验收见根 DESIGN.md / STATUS.md。
 >
 > 版本：v2（2026-08-09），替代 v1（GPU G0-G6 平面展开/合并路线）。
 >
 > 目标：把当前“CPU 在 render tile 内直接二维贪婪、GPU 按 tile 直接绘制”的实现，重构为“**CPU 直接矩形生成 + 自适应实体合并 + 全局调度**”的架构：编辑时直接从体素生成矩形 IR，模板实例 CPU 预展开为三角形，GPU 只做 Vertex Pulling 矩形绘制、预展开模板三角形绘制、compute 剔除 + indirect、GBuffer 输出。
 >
-> 本文是后续实现的工作契约。每个阶段都规定了文件落点、数据结构、控制流、测试和进入下一阶段的门槛。
+> 本文保留旧原型的数据结构与迁移背景，不再约束新运行时；本文旧阶段编号不等于根 STATUS 的 D1–D5。
+
+## D1 当前入口（2026-10-19）
+
+- `bootstarp_render::scene` 管理通用场景身份、generation、刚体位姿和边界，不反向依赖 voxel。
+- `voxel_render::scene` 提供 `CellCoord`、`GridVertex`、不可变 `ContentRequest`、Cell-local 边界和 CPU 几何仓库，初期 Profile32 与 Brick 一一对应；内容更新暂按实体完整构建，不宣称已实现 D2 有界调度。
+- `gpu::scene::SceneRenderer` 按几何句柄持有上传适配和逐 Cell uniform，使用 CPU 实体/Cell 两级剔除、普通 draw。该缓存与所属 RenderWorld 配对，句柄不是跨世界身份。
+- 矩形/模板共享实际 144 字节 `DrawUniform`：列主序 view_proj、camera_pos、local_to_world；旧未使用的 `EntityTransformUniform` 已删除。模板顶点的 material 字段为完整 u16 键索引，GPU 零扩展为 u32 查表。
+- 游戏层 `isleward::demo` 持有模型与绝对模拟时间脚本，`demo_host` 手动提取、构建、绘制。运行 `cargo run -p isleward --example d1_demo`；重放与设备实测记录见根 STATUS §2.4。
+- 仍未完成 D2 调度/几何语义、D3 共享页/预算上传/真实完成回收、D4 LOD 和 D5 透明/端到端验收，不将旧阶段原型标为这些阶段完成。
 
 ## 1. 目标与已冻结决策
 

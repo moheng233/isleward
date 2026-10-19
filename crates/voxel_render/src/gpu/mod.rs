@@ -22,6 +22,7 @@ pub mod entity_buffers;
 pub mod gbuffer;
 pub mod lod;
 pub mod merge_profile;
+pub mod scene;
 
 #[cfg(test)]
 mod test_support;

@@ -1,8 +1,13 @@
 //! # voxel_render
 //!
+//! D1 运行入口为 [`scene`] 和 [`gpu::scene`]：独立 Cell 身份、不可变内容需求、
+//! 米制局部几何、实体/Cell CPU 剔除及句柄引用式 GPU 几何缓存。
+//! 游戏层通过显式提取与手动构建驱动；位姿更新不重建内容。
+//! 以下旧烘焙接口说明仅作迁移参考，当前契约见仓库根 DESIGN / STATUS。
+//!
 //! 体素网格化引擎：直接消费 [`voxel::VoxelModel`] 的不可变快照
 //! （[`voxel::ModelVersion`]），产出**区块级 mesh 并支持脏区块增量烘焙**。
-//! 纯 Rust、零渲染/ECS/异步依赖的数据-in-数据-out 库。
+//! CPU 构建不持有 Device/Queue 或可变游戏状态；GPU 适配单独位于 [`gpu`]。
 //!
 //! ## 架构（两层：区块烘焙 + 版本化缓存）
 //!
@@ -61,6 +66,7 @@ pub mod cpu;
 pub mod encode;
 pub mod gpu;
 pub mod mesh_types;
+pub mod scene;
 pub mod shader;
 pub mod tables;
 pub mod uniforms;

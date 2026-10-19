@@ -9,6 +9,7 @@ use crate::error::{BootError, WgpuError};
 ///
 /// 所有 GPU 资源的中央管理器。
 pub struct GraphicsContext {
+    pub adapter_info: wgpu::AdapterInfo,
     /// 窗口句柄（Arc 共享）
     pub window: Arc<Window>,
     /// wgpu 设备
@@ -118,6 +119,7 @@ impl GraphicsContext {
         surface.configure(&device, &config);
 
         Ok(Self {
+            adapter_info: adapter.get_info(),
             window,
             device,
             queue,

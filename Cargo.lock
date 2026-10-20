@@ -461,6 +461,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bootstarp_tasks"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1641,6 +1648,7 @@ name = "isleward"
 version = "0.1.0"
 dependencies = [
  "bootstarp_render",
+ "bootstarp_tasks",
  "glam 0.33.3",
  "hecs",
  "rapier3d",
@@ -4141,6 +4149,7 @@ name = "voxel_render"
 version = "0.1.0"
 dependencies = [
  "bootstarp_render",
+ "bootstarp_tasks",
  "bytemuck",
  "criterion",
  "glam 0.33.3",

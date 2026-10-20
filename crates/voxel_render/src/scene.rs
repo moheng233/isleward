@@ -4,17 +4,35 @@ use bootstarp_render::scene::{
     Bounds, Frustum, GeometryHandle, LogicalEntityId, RenderHandle, RigidPose, Scene, SceneError,
 };
 use glam::{DMat4, DVec3, IVec3};
-use voxel::surface_ir::{
-    codec::{KeyTable, RecordWords},
-    merge::MergeMode,
-    region::CpuFaceGeometry,
-};
-use voxel::{MergeProfile, ModelVersion};
+use voxel::ModelVersion;
+use voxel::surface_ir::codec::{KeyTable, RecordWords};
 
-use crate::cpu::{CpuTemplateMesh, build_region_surface, build_template_mesh};
+use crate::cpu::CpuTemplateMesh;
+
+mod artifact;
+mod input;
+mod kernel;
+mod publication;
+mod scheduler;
+pub use artifact::{
+    ArtifactIdentity, ArtifactMemory, BoundarySamples, GeometryCluster, MaterialGroup,
+    MeshArtifact, build_mesh_artifact,
+};
+pub use input::{
+    BuildConfig, CellBuildInput, CellContentDependency, CellDependencies, CellInputBatch,
+    CellInvalidation, CellInvalidationCursor, ContentBaseline, FullInvalidationReason,
+    InterfaceRule, MaterialBuildRules, SnapshotRetention, invalidated_cells,
+};
+pub use kernel::{BuildCancellation, CellBuildPlan, CellMesher, KernelStats, ScratchMemory};
+pub use publication::{CellCommitGroup, CommitGroupId, FACE_OFFSETS};
+pub use scheduler::{
+    BudgetBlocked, BudgetKind, BuildPriority, CellDemand, CellTaskKey, CompletedCell,
+    MeshScheduler, SchedulerLimits, SchedulerStats, TaskBuildMetrics,
+    WorkerFailure,
+};
 
 pub const METERS_PER_VOXEL: f64 = 0.125;
-pub const CELL_EDGE: i32 = 32;
+pub const CELL_EDGE: i32 = voxel::BLOCK_SIZE as i32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridVertex(pub DVec3);
@@ -38,11 +56,13 @@ impl CellCoord {
 }
 
 #[derive(Clone)]
+/// D1 synchronous whole-entity adapter; `cells` includes all current/previous Cells.
+/// `inputs.cells()` is the independently projected D2 invalidation subset.
 pub struct ContentRequest {
     pub entity: RenderHandle,
     pub revision: u64,
-    pub snapshot: Arc<ModelVersion>,
     pub cells: Vec<CellCoord>,
+    pub inputs: CellInputBatch,
 }
 
 pub struct CellMesh {
@@ -57,8 +77,142 @@ pub struct CellMesh {
 pub struct EntityGeometry {
     pub entity: RenderHandle,
     pub revision: u64,
-    pub cells: Vec<CellMesh>,
+    pub config: BuildConfig,
+    pub cells: Vec<Arc<MeshArtifact>>,
     pub bounds: Option<Bounds>,
+}
+
+/// Complete ordered results for exactly the invalidated Cells, including empties.
+/// Metadata retains the extraction baseline, but not the model snapshot.
+#[derive(Clone)]
+pub struct CellBatchTarget {
+    pub entity: RenderHandle,
+    pub revision: u64,
+    pub config: BuildConfig,
+    pub baseline: Option<ContentBaseline>,
+    pub cells: Vec<CellCoord>,
+}
+
+impl From<&CellInputBatch> for CellBatchTarget {
+    fn from(inputs: &CellInputBatch) -> Self {
+        Self {
+            entity: inputs.entity(),
+            revision: inputs.revision(),
+            config: inputs.config(),
+            baseline: inputs.baseline(),
+            cells: inputs.cells().to_vec(),
+        }
+    }
+}
+
+pub struct CellArtifactBatch {
+    entity: RenderHandle,
+    revision: u64,
+    config: BuildConfig,
+    baseline: Option<ContentBaseline>,
+    cells: Vec<CellCoord>,
+    artifacts: Vec<Arc<MeshArtifact>>,
+}
+
+impl CellArtifactBatch {
+    pub fn entity(&self) -> RenderHandle {
+        self.entity
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn config(&self) -> BuildConfig {
+        self.config
+    }
+    pub fn cells(&self) -> &[CellCoord] {
+        &self.cells
+    }
+    pub fn artifacts(&self) -> &[Arc<MeshArtifact>] {
+        &self.artifacts
+    }
+    pub fn owned_metadata_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.cells.capacity() * std::mem::size_of::<CellCoord>()
+            + self.artifacts.capacity() * std::mem::size_of::<Arc<MeshArtifact>>()
+    }
+
+    pub fn from_artifacts(
+        inputs: CellInputBatch,
+        artifacts: Vec<Arc<MeshArtifact>>,
+    ) -> Result<Self, VoxelSceneError> {
+        if artifacts.len() != inputs.cells().len()
+            || artifacts
+                .iter()
+                .zip(inputs.inputs())
+                .any(|(artifact, input)| artifact.dependencies() != input.dependencies())
+        {
+            return Err(VoxelSceneError::InvalidArtifact);
+        }
+        Ok(Self {
+            entity: inputs.entity(),
+            revision: inputs.revision(),
+            config: inputs.config(),
+            baseline: inputs.baseline(),
+            cells: inputs.cells().to_vec(),
+            artifacts,
+        })
+    }
+
+    pub fn from_target(
+        target: CellBatchTarget,
+        artifacts: Vec<Arc<MeshArtifact>>,
+    ) -> Result<Self, VoxelSceneError> {
+        target.config.validate()?;
+        if target
+            .cells
+            .windows(2)
+            .any(|pair| pair[0].0.to_array() >= pair[1].0.to_array())
+            || artifacts.len() != target.cells.len()
+            || artifacts
+                .iter()
+                .zip(&target.cells)
+                .any(|(artifact, &cell)| {
+                    let dependency = |cell| CellContentDependency {
+                        cell,
+                        revision: target.revision,
+                    };
+                    artifact.dependencies()
+                        != &CellDependencies {
+                            entity: target.entity,
+                            center: dependency(cell),
+                            halo: [
+                                IVec3::X,
+                                -IVec3::X,
+                                IVec3::Y,
+                                -IVec3::Y,
+                                IVec3::Z,
+                                -IVec3::Z,
+                            ]
+                            .map(|offset| dependency(CellCoord(cell.0 + offset))),
+                            config: target.config,
+                        }
+                })
+        {
+            return Err(VoxelSceneError::InvalidArtifact);
+        }
+        Ok(Self {
+            entity: target.entity,
+            revision: target.revision,
+            config: target.config,
+            baseline: target.baseline,
+            cells: target.cells,
+            artifacts,
+        })
+    }
+}
+
+pub fn build_cell_artifacts(inputs: &CellInputBatch) -> Result<CellArtifactBatch, VoxelSceneError> {
+    let mut mesher = CellMesher::default();
+    let artifacts = inputs
+        .inputs()
+        .map(|input| mesher.build(&input).map(Arc::new))
+        .collect::<Result<_, _>>()?;
+    CellArtifactBatch::from_artifacts(inputs.clone(), artifacts)
 }
 
 #[derive(Debug)]
@@ -66,8 +220,22 @@ pub enum VoxelSceneError {
     Scene(SceneError),
     Build(crate::cpu::oracle::OracleError),
     SnapshotRevision,
+    EditHistoryMissing,
+    UnsupportedConfiguration,
+    ConfigurationMismatch,
     GeometryCapacity,
+    Cancelled,
+    AllocationFailed,
+    BudgetBlocked(BudgetBlocked),
+    WorkerFailed(WorkerFailure),
+    TaskFailed(bootstarp_tasks::TaskError),
+    BuildTimeout,
     Encoding(String),
+    InvalidArtifact,
+    IncompatibleBoundary,
+    IncompatibleContent,
+    UnsupportedMaterialInterface,
+    BaselineMismatch,
 }
 
 impl From<SceneError> for VoxelSceneError {
@@ -77,110 +245,149 @@ impl From<SceneError> for VoxelSceneError {
 }
 
 pub fn build_content(request: &ContentRequest) -> Result<EntityGeometry, VoxelSceneError> {
-    if request.revision != request.snapshot.version() {
+    if request.revision != request.inputs.revision() || request.entity != request.inputs.entity() {
         return Err(VoxelSceneError::SnapshotRevision);
     }
+    request.inputs.config().validate()?;
     let mut cells = Vec::new();
     let mut bounds: Option<Bounds> = None;
     for &cell in &request.cells {
-        let surface = build_region_surface(
-            &request.snapshot,
-            MergeProfile::Profile32,
-            cell.0,
-            MergeMode::CanonicalGreedy,
-        )
-        .map_err(VoxelSceneError::Build)?;
-        let rects: Vec<_> = surface
-            .faces
-            .iter()
-            .filter_map(|face| match &face.geometry {
-                CpuFaceGeometry::FullRect(rect) => Some(rect.encode(MergeProfile::Profile32)),
-                CpuFaceGeometry::Template(_) => None,
-            })
-            .collect::<Result<_, _>>()
-            .map_err(|error| VoxelSceneError::Encoding(format!("{error:?}")))?;
-        let mut templates = surface.templates.clone();
-        for face in &surface.faces {
-            if let CpuFaceGeometry::Template(template) = &face.geometry {
-                templates.push(*template);
-            }
-        }
-        templates.sort_by_key(|template| template.sort_key());
-        templates.dedup();
-        let template = build_template_mesh(&templates);
-        if rects.is_empty() && template.vertices.is_empty() {
+        let input = request.inputs.input(cell);
+        let artifact = Arc::new(build_mesh_artifact(&input)?);
+        if artifact.is_empty() {
             continue;
         }
-        let mut local_min = DVec3::splat(f64::INFINITY);
-        let mut local_max = DVec3::splat(f64::NEG_INFINITY);
-        let mut include = |point: DVec3| {
-            local_min = local_min.min(point);
-            local_max = local_max.max(point);
-        };
-        for face in &surface.faces {
-            let CpuFaceGeometry::FullRect(rect) = &face.geometry else {
-                continue;
-            };
-            let family = rect.family as u8;
-            let normal = usize::from(family / 2);
-            let tangents = match normal {
-                0 => [1, 2],
-                1 => [0, 2],
-                _ => [0, 1],
-            };
-            for corner in 0..4 {
-                let mut point = DVec3::ZERO;
-                point[normal] = f64::from(rect.layer);
-                point[tangents[0]] = f64::from(rect.start)
-                    + if corner & 1 != 0 {
-                        f64::from(rect.width)
-                    } else {
-                        0.0
-                    };
-                point[tangents[1]] = f64::from(rect.row)
-                    + if corner & 2 != 0 {
-                        f64::from(rect.height)
-                    } else {
-                        0.0
-                    };
-                include(GridVertex(point).meters());
-            }
-        }
-        for vertex in &template.vertices {
-            include(GridVertex(DVec3::from_array(vertex.position.map(f64::from))).meters());
-        }
-        let local_bounds = Bounds::new(local_min, local_max)?;
+        let local = artifact.bounds().ok_or(VoxelSceneError::InvalidArtifact)?;
         let entity_bounds = Bounds::new(
-            local_min + cell.origin_meters(),
-            local_max + cell.origin_meters(),
+            local.min + cell.origin_meters(),
+            local.max + cell.origin_meters(),
         )?;
         bounds = Some(bounds.map_or(entity_bounds, |existing| existing.union(entity_bounds)));
-        cells.push(CellMesh {
-            cell,
-            rects,
-            template,
-            keys: surface.key_table,
-            local_bounds,
-        });
+        cells.push(artifact);
     }
     Ok(EntityGeometry {
         entity: request.entity,
         revision: request.revision,
+        config: request.inputs.config(),
         cells,
         bounds,
     })
 }
 
+pub struct SceneMetadataLimits {
+    pub cells_per_entity: usize,
+    pub page_watermarks: usize,
+}
+
+impl Default for SceneMetadataLimits {
+    fn default() -> Self {
+        Self { cells_per_entity: 4096, page_watermarks: 4096 }
+    }
+}
+
 #[derive(Default)]
 pub struct VoxelScene {
     pub instances: Scene,
+    pub progressive_loading: bool,
+    pub metadata_limits: SceneMetadataLimits,
     geometries: HashMap<GeometryHandle, EntityGeometry>,
     next_geometry: u64,
+    build_config: BuildConfig,
+    committed_cells: HashMap<(RenderHandle, CellCoord), Arc<MeshArtifact>>,
+    loaded_empty_cells: HashMap<(RenderHandle, CellCoord), Arc<MeshArtifact>>,
+    page_watermarks: HashMap<(RenderHandle, CellCoord), ContentBaseline>,
 }
 
 impl VoxelScene {
+    pub fn build_cells(
+        &mut self,
+        inputs: &CellInputBatch,
+    ) -> Result<CellArtifactBatch, VoxelSceneError> {
+        self.validate_cell_target(
+            inputs.entity(),
+            inputs.revision(),
+            inputs.config(),
+            inputs.baseline(),
+        )?;
+        self.instances.record_build(inputs.entity())?;
+        build_cell_artifacts(inputs)
+    }
+
+    fn validate_cell_target(
+        &self,
+        entity: RenderHandle,
+        revision: u64,
+        config: BuildConfig,
+        expected_baseline: Option<ContentBaseline>,
+    ) -> Result<(), VoxelSceneError> {
+        let instance = self.instances.get(entity)?;
+        if config != self.build_config {
+            return Err(VoxelSceneError::ConfigurationMismatch);
+        }
+        if instance.revision != revision {
+            return Err(SceneError::RevisionRegression.into());
+        }
+        let active = instance
+            .geometry
+            .and_then(|handle| self.geometries.get(&handle));
+        let baseline = active.map(|geometry| ContentBaseline {
+            entity: geometry.entity,
+            revision: geometry.revision,
+            config: geometry.config,
+        });
+        if baseline != expected_baseline {
+            return Err(VoxelSceneError::BaselineMismatch);
+        }
+        Ok(())
+    }
+
+    /// Strict synchronous adapter validation, not D2.5 compatibility coordination.
+    pub fn accept_cells(&self, batch: &CellArtifactBatch) -> Result<(), VoxelSceneError> {
+        self.validate_cell_target(batch.entity, batch.revision, batch.config, batch.baseline)?;
+        Ok(())
+    }
+
+    pub fn publish_cells(
+        &mut self,
+        batch: CellArtifactBatch,
+    ) -> Result<GeometryHandle, VoxelSceneError> {
+        self.accept_cells(&batch)?;
+        let entity = batch.entity;
+        let old = self.instances.get(entity)?.geometry;
+        let mut cells = old
+            .and_then(|handle| self.geometries.get(&handle))
+            .map_or_else(Vec::new, |geometry| geometry.cells.clone());
+        cells.retain(|cell| !batch.cells.contains(&cell.cell));
+        cells.extend(
+            batch
+                .artifacts
+                .into_iter()
+                .filter(|artifact| !artifact.is_empty()),
+        );
+        cells.sort_by_key(|cell| cell.cell.0.to_array());
+        let mut bounds: Option<Bounds> = None;
+        for cell in &cells {
+            let local = cell.bounds().ok_or(VoxelSceneError::InvalidArtifact)?;
+            let entity_bounds = Bounds::new(
+                local.min + cell.cell.origin_meters(),
+                local.max + cell.cell.origin_meters(),
+            )?;
+            bounds = Some(bounds.map_or(entity_bounds, |existing| existing.union(entity_bounds)));
+        }
+        self.publish_geometry(EntityGeometry {
+            entity,
+            revision: batch.revision,
+            config: batch.config,
+            cells,
+            bounds,
+        })
+    }
+
     pub fn build(&mut self, request: &ContentRequest) -> Result<EntityGeometry, VoxelSceneError> {
         let instance = self.instances.get(request.entity)?;
+        if request.inputs.config() != self.build_config {
+            return Err(VoxelSceneError::ConfigurationMismatch);
+        }
         if instance.revision != request.revision {
             return Err(SceneError::RevisionRegression.into());
         }
@@ -207,27 +414,218 @@ impl VoxelScene {
             .get(entity)?
             .geometry
             .and_then(|handle| self.geometries.get(&handle));
-        if active.is_some_and(|geometry| geometry.revision == revision) {
+        if active.is_some_and(|geometry| {
+            geometry.revision == revision && geometry.config == self.build_config
+        }) {
             return Ok(None);
         }
         let mut cells = active.map_or_else(Vec::new, |geometry| {
             geometry.cells.iter().map(|cell| cell.cell).collect()
         });
+        let reason = match active {
+            None => FullInvalidationReason::Initial,
+            Some(geometry) if geometry.config != self.build_config => {
+                FullInvalidationReason::ConfigurationChanged
+            }
+            Some(_) => FullInvalidationReason::HistoryMissing,
+        };
         snapshot.for_each_block(|coordinate, _| cells.push(CellCoord(coordinate)));
         cells.sort_by_key(|coordinate| coordinate.0.to_array());
         cells.dedup();
         Ok(Some(ContentRequest {
             entity,
             revision,
-            snapshot,
+            inputs: CellInputBatch::from_snapshot(
+                entity,
+                snapshot,
+                &cells,
+                self.build_config,
+                CellInvalidation::Full(reason),
+            ),
             cells,
         }))
     }
+    pub fn set_build_config(&mut self, config: BuildConfig) -> Result<(), VoxelSceneError> {
+        config.validate()?;
+        self.build_config = config;
+        Ok(())
+    }
+
+    pub fn cell_input_batch(
+        &mut self,
+        entity: RenderHandle,
+        model: &voxel::VoxelModel,
+    ) -> Result<CellInputBatch, VoxelSceneError> {
+        self.cell_input_batch_bounded(entity, model, 512)
+    }
+
+    pub fn cell_input_batch_bounded(
+        &mut self,
+        entity: RenderHandle,
+        model: &voxel::VoxelModel,
+        limit: usize,
+    ) -> Result<CellInputBatch, VoxelSceneError> {
+        self.instances.update_content(entity, model.version())?;
+        let active = self
+            .instances
+            .get(entity)?
+            .geometry
+            .and_then(|handle| self.geometries.get(&handle));
+        let baseline = active.map(|geometry| ContentBaseline {
+            entity,
+            revision: geometry.revision,
+            config: geometry.config,
+        });
+        CellInputBatch::capture_bounded(
+            entity,
+            model,
+            baseline,
+            active
+                .into_iter()
+                .flat_map(|geometry| geometry.cells.iter().map(|cell| cell.cell))
+                .chain(
+                    self.committed_cells
+                        .keys()
+                        .filter_map(|&(owner, cell)| (owner == entity).then_some(cell)),
+                ),
+            self.build_config,
+            limit,
+        )
+    }
+
+    pub fn cell_edit_input(
+        &mut self,
+        entity: RenderHandle,
+        model: &voxel::VoxelModel,
+        source_revision: u64,
+        limit: usize,
+    ) -> Result<CellInputBatch, VoxelSceneError> {
+        self.instances.update_content(entity, model.version())?;
+        CellInputBatch::capture_edit(
+            entity,
+            model,
+            source_revision,
+            self.build_config,
+            limit,
+            |cell| self.active_cell(entity, cell)
+                .map(|artifact| (artifact.boundary().clone(), artifact.identity().config)),
+            self.progressive_loading,
+        )
+    }
+
+    pub fn cell_input_page(
+        &mut self,
+        entity: RenderHandle,
+        model: &voxel::VoxelModel,
+        cursor: Option<CellInvalidationCursor>,
+        limit: usize,
+    ) -> Result<CellInputBatch, VoxelSceneError> {
+        self.instances.update_content(entity, model.version())?;
+        let active = self
+            .instances
+            .get(entity)?
+            .geometry
+            .and_then(|handle| self.geometry(handle));
+        let baseline = active.map(|geometry| ContentBaseline {
+            entity,
+            revision: geometry.revision,
+            config: geometry.config,
+        });
+        let mut cursor = cursor
+            .filter(|cursor| cursor.matches(entity, model.version(), self.build_config))
+            .unwrap_or_else(|| {
+                CellInvalidationCursor::new(entity, model, baseline, self.build_config)
+            });
+        cursor.refresh(model);
+        CellInputBatch::capture_page(
+            model,
+            cursor,
+            active
+                .into_iter()
+                .flat_map(|geometry| geometry.cells.iter().map(|cell| cell.cell))
+                .chain(
+                    self.committed_cells
+                        .keys()
+                        .filter_map(|&(owner, cell)| (owner == entity).then_some(cell)),
+                )
+                .chain(
+                    self.page_watermarks
+                        .keys()
+                        .filter_map(|&(owner, cell)| (owner == entity).then_some(cell)),
+                ),
+            limit,
+            |cell| {
+                self.active_cell(entity, cell)
+                    .map(|artifact| (artifact.boundary().clone(), artifact.identity().config))
+            },
+            |cell| {
+                self.page_watermarks
+                    .get(&(entity, cell))
+                    .is_some_and(|stamp| {
+                        stamp.revision >= model.version() && stamp.config == self.build_config
+                    })
+            },
+            self.progressive_loading,
+        )
+    }
+
+    /// D1 whole-entity adapter. D2 consumers should use `cell_input_batch` directly.
+    pub fn content_request_from_model(
+        &mut self,
+        entity: RenderHandle,
+        model: &voxel::VoxelModel,
+    ) -> Result<Option<ContentRequest>, VoxelSceneError> {
+        let mut request = self.content_request(entity, model.snapshot())?;
+        if let Some(request) = &mut request {
+            request.inputs = self.cell_input_batch(entity, model)?;
+        }
+        Ok(request)
+    }
+
+    /// D1 full-entity adapter; every Cell must be from this exact revision/config.
+    /// Incremental callers must use `publish_cells` to preserve unaffected Cells.
     pub fn publish(&mut self, geometry: EntityGeometry) -> Result<GeometryHandle, VoxelSceneError> {
+        let mut cells = std::collections::HashSet::new();
+        let mut bounds: Option<Bounds> = None;
+        for artifact in &geometry.cells {
+            let identity = artifact.identity();
+            if identity.entity != geometry.entity
+                || identity.revision != geometry.revision
+                || identity.config != geometry.config
+                || !cells.insert(identity.cell)
+            {
+                return Err(VoxelSceneError::InvalidArtifact);
+            }
+            let local = artifact.bounds().ok_or(VoxelSceneError::InvalidArtifact)?;
+            let origin = identity.cell.origin_meters();
+            let entity_bounds = Bounds::new(local.min + origin, local.max + origin)?;
+            bounds = Some(bounds.map_or(entity_bounds, |existing| existing.union(entity_bounds)));
+        }
+        if bounds != geometry.bounds {
+            return Err(VoxelSceneError::InvalidArtifact);
+        }
+        self.publish_geometry(geometry)
+    }
+
+    fn publish_geometry(
+        &mut self,
+        geometry: EntityGeometry,
+    ) -> Result<GeometryHandle, VoxelSceneError> {
         let instance = self.instances.get(geometry.entity)?;
+        if geometry.config != self.build_config {
+            return Err(VoxelSceneError::ConfigurationMismatch);
+        }
         if instance.revision != geometry.revision {
             return Err(SceneError::RevisionRegression.into());
         }
+        self.install_geometry(geometry)
+    }
+
+    fn install_geometry(
+        &mut self,
+        geometry: EntityGeometry,
+    ) -> Result<GeometryHandle, VoxelSceneError> {
+        let instance = self.instances.get(geometry.entity)?;
         let old = instance.geometry;
         let generation = self
             .next_geometry
@@ -239,7 +637,7 @@ impl VoxelScene {
         };
         self.instances.publish_geometry(
             geometry.entity,
-            geometry.revision,
+            instance.revision,
             Some(handle),
             geometry.bounds,
         )?;
@@ -257,6 +655,12 @@ impl VoxelScene {
         if let Some(handle) = self.instances.remove(entity)?.geometry {
             self.geometries.remove(&handle);
         }
+        self.committed_cells
+            .retain(|(owner, _), _| *owner != entity);
+        self.loaded_empty_cells
+            .retain(|(owner, _), _| *owner != entity);
+        self.page_watermarks
+            .retain(|(owner, _), _| *owner != entity);
         Ok(())
     }
     pub fn visible_cells(
@@ -304,6 +708,69 @@ mod tests {
     use super::*;
     use glam::DQuat;
     use voxel::{Symbol, VoxelModel};
+
+    #[test]
+    fn configuration_and_generation_changes_reject_frozen_old_results() {
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        edit.set(IVec3::splat(5), Symbol::new(1, 1)).unwrap();
+        edit.publish();
+        let mut scene = VoxelScene::default();
+        let entity = scene
+            .register(LogicalEntityId(1), RigidPose::default())
+            .unwrap();
+        let initial = scene
+            .content_request_from_model(entity, &model)
+            .unwrap()
+            .unwrap();
+        let initial_revision = initial.revision;
+        let geometry = scene.build(&initial).unwrap();
+        scene.publish(geometry).unwrap();
+        let stale = scene.build(&initial).unwrap();
+        let config = BuildConfig {
+            shape_revision: 1,
+            ..BuildConfig::default()
+        };
+        scene.set_build_config(config).unwrap();
+        assert!(matches!(
+            scene.build(&initial),
+            Err(VoxelSceneError::ConfigurationMismatch)
+        ));
+        assert!(matches!(
+            scene.publish(stale),
+            Err(VoxelSceneError::ConfigurationMismatch)
+        ));
+        let changed = scene
+            .content_request_from_model(entity, &model)
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.revision, initial_revision);
+        assert_eq!(
+            changed.inputs.invalidation(),
+            &CellInvalidation::Full(FullInvalidationReason::ConfigurationChanged)
+        );
+        let geometry = scene.build(&changed).unwrap();
+        scene.publish(geometry).unwrap();
+        assert!(
+            scene
+                .content_request_from_model(entity, &model)
+                .unwrap()
+                .is_none()
+        );
+        scene.remove(entity).unwrap();
+        let replacement = scene
+            .register(LogicalEntityId(1), RigidPose::default())
+            .unwrap();
+        assert_eq!(replacement.slot, entity.slot);
+        assert_ne!(replacement.generation, entity.generation);
+        assert!(scene.build(&changed).is_err());
+        assert!(scene.publish(build_content(&changed).unwrap()).is_err());
+        let batch = scene.cell_input_batch(replacement, &model).unwrap();
+        assert_eq!(
+            batch.inputs().next().unwrap().dependencies().entity,
+            replacement
+        );
+    }
 
     #[test]
     fn scale_negative_cells_and_motion_preserve_geometry() {
@@ -393,10 +860,16 @@ mod tests {
         edit.publish();
         let mut scene = VoxelScene::default();
         for identity in 0..3 {
-            let pose = RigidPose::new(if identity == 2 { DVec3::X * METERS_PER_VOXEL } else { DVec3::ZERO }, DQuat::IDENTITY).unwrap();
-            let entity = scene
-                .register(LogicalEntityId(identity), pose)
-                .unwrap();
+            let pose = RigidPose::new(
+                if identity == 2 {
+                    DVec3::X * METERS_PER_VOXEL
+                } else {
+                    DVec3::ZERO
+                },
+                DQuat::IDENTITY,
+            )
+            .unwrap();
+            let entity = scene.register(LogicalEntityId(identity), pose).unwrap();
             let request = scene
                 .content_request(entity, model.snapshot())
                 .unwrap()
@@ -445,26 +918,50 @@ mod tests {
         edit.set(IVec3::ZERO, Symbol::new(1, 1)).unwrap();
         edit.publish();
         let mut scene = VoxelScene::default();
-        let entity = scene.register(LogicalEntityId(1), RigidPose::default()).unwrap();
-        let initial = scene.content_request(entity, model.snapshot()).unwrap().unwrap();
+        let entity = scene
+            .register(LogicalEntityId(1), RigidPose::default())
+            .unwrap();
+        let initial = scene
+            .content_request(entity, model.snapshot())
+            .unwrap()
+            .unwrap();
         let geometry = scene.build(&initial).unwrap();
         let original_handle = scene.publish(geometry).unwrap();
         let late_result = scene.build(&initial).unwrap();
         let mut edit = model.begin_edit();
         edit.set(IVec3::new(32, 0, 0), Symbol::new(1, 2)).unwrap();
         edit.publish();
-        let current = scene.content_request(entity, model.snapshot()).unwrap().unwrap();
-        assert_eq!(current.cells, vec![CellCoord(IVec3::ZERO), CellCoord(IVec3::X)]);
+        let current = scene
+            .content_request(entity, model.snapshot())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current.cells,
+            vec![CellCoord(IVec3::ZERO), CellCoord(IVec3::X)]
+        );
         assert!(scene.publish(late_result).is_err());
-        assert_eq!(scene.instances.get(entity).unwrap().geometry, Some(original_handle));
+        assert_eq!(
+            scene.instances.get(entity).unwrap().geometry,
+            Some(original_handle)
+        );
         assert!(scene.geometry(original_handle).is_some());
-        assert!(scene.content_request(entity, model.snapshot()).unwrap().is_some());
+        assert!(
+            scene
+                .content_request(entity, model.snapshot())
+                .unwrap()
+                .is_some()
+        );
         let geometry = scene.build(&current).unwrap();
         let replacement = scene.publish(geometry).unwrap();
         assert_ne!(replacement, original_handle);
         assert!(scene.geometry(original_handle).is_none());
         assert_eq!(scene.instances.handle(LogicalEntityId(1)), Some(entity));
         assert_eq!(scene.instances.get(entity).unwrap().metrics.builds, 3);
-        assert!(scene.content_request(entity, model.snapshot()).unwrap().is_none());
+        assert!(
+            scene
+                .content_request(entity, model.snapshot())
+                .unwrap()
+                .is_none()
+        );
     }
 }

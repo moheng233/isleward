@@ -499,6 +499,23 @@ impl VoxelModel {
         acc.dedup();
         Some(DirtyBlocks { inner: acc.into_iter() })
     }
+
+    pub fn any_dirty_between(
+        &self,
+        from: u64,
+        to: &ModelVersion,
+        mut predicate: impl FnMut(I3) -> bool,
+    ) -> Option<bool> {
+        if from >= to.version() {
+            return Some(false);
+        }
+        if from.saturating_add(1) < self.log.oldest()? {
+            return None;
+        }
+        Some(self.log.entries.iter()
+            .filter(|(revision, _)| *revision > from && *revision <= to.version())
+            .any(|(_, dirty)| dirty.iter().any(&mut predicate)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -512,6 +529,23 @@ mod tests {
     use crate::Chunk;
     use crate::EditError;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn dirty_predicate_streams_history_and_reports_missing_range() {
+        let mut model = VoxelModel::with_history_capacity(1);
+        let mut edit = model.begin_edit();
+        edit.set(I3::ZERO, Symbol::new(1, 1)).unwrap();
+        edit.publish();
+        let first = model.version();
+        let mut edit = model.begin_edit();
+        edit.set(I3::new(64, 0, 0), Symbol::new(1, 1)).unwrap();
+        edit.publish();
+        let snapshot = model.snapshot();
+        assert_eq!(model.any_dirty_between(first, &snapshot, |cell| cell == I3::new(2, 0, 0)), Some(true));
+        assert_eq!(model.any_dirty_between(first, &snapshot, |cell| cell == I3::ZERO), Some(false));
+        assert_eq!(model.any_dirty_between(0, &snapshot, |_| false), None);
+        assert_eq!(model.any_dirty_between(snapshot.version(), &snapshot, |_| true), Some(false));
+    }
 
     /// 确定性 LCG（与 dense 层测试同款）。
     struct Lcg(u32);

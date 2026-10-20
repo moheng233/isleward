@@ -1,12 +1,12 @@
 # STATUS — 最小渲染 DEMO 实施进度
 
-> 更新：2026-10-19。
+> 更新：2026-10-20。
 > 唯一目标架构入口：[DESIGN.md](DESIGN.md)。
-> 当前优先目标：完成 DESIGN §10.1 最小渲染 DEMO。专项过程见 §2.2；D1 已实现并完成下述功能验收，D2–D5 待实施，不能以 D1 通过替代完整 DEMO 验收。
+> 当前优先目标：完成 DESIGN §10.1 最小渲染 DEMO。专项过程见 §2.2；D1 已完成下述功能验收，D2.1–D2.5 的 CPU 输入、构建、冻结提交与背压已实现，本轮补齐分页和截止策略；D3–D5 待实施，不能以局部阶段通过替代完整 DEMO 验收。
 
 ## 1. 当前判断
 
-项目已建立 D1 多实体 LOD0 运行入口：游戏层模型与运动脚本、受控不可变提取、带 generation 的渲染身份、米制刚体变换、实体/Cell 边界、CPU 两级剔除与矩形/模板 GPU 绘制。已有体素快照、局部变更描述及旧原型继续作为迁移材料；尚无完整的有界重建、预算上传、共享几何驻留和 Forward+ 多光源运行时。
+项目已建立 D1 多实体 LOD0 运行入口，以及 D2 的一致局部输入、精确几何内核、有界重建、分页进展与冻结提交组。已有体素快照、局部变更描述及旧原型继续作为迁移材料；尚无 D3 的预算上传/共享几何驻留、完整 LOD/透明闭环和 Forward+ 多光源运行时。
 
 当前按 D1–D5 推进 DEMO，长期游戏架构与研究目标统一见 DESIGN，不在本文重复维护另一套路线。已有原型用于迁移和回归对照，不要求保留旧 ABI 或所有权模型。
 
@@ -17,7 +17,7 @@
 | 存储 | 32³、稀疏模型、Uniform、COW 与版本日志 | 统一 Brick 表示、容量升级、事务成本和快照预算 |
 | 形状 | 几何模板、邻接与四态遮挡 | 独立参考验证，明确材质界面语义 |
 | 网格 | 区域平面重建、贪婪矩形、模板展开 | 位掩码快路径、异形差集、Cell 合并、稳定键和几何簇 |
-| 调度 | 示例后台工作线程 | 请求合并、背压、取消、依赖校验、销毁处理 |
+| 调度 | D2 有界真实 worker、背压/取消、冻结组与分页、帧截止策略已接宿主 | 后续接通 D3 上传/驻留和 D4 需求反馈，测量帧时间与峰值内存 |
 | GPU 资源 | 整组创建上传、代际状态结构 | 共享页、容量复用、上传预算与真实提交回收 |
 | 可见性 | 区域矩形 compute 剔除与 indirect 原型 | GPU 场景表、簇剔除/LOD、两阶段 Hi-Z、多视图间接绘制 |
 | 光照 | GBuffer 哈希色与 resolve | 三维 cluster 光源列表、PBR、阴影与 HDR 前向着色 |
@@ -27,7 +27,7 @@
 | 游戏级分层 | 旧方案与部分基础 crate 可供迁移核对，未按新契约验收 | LogicWorld/RenderWorld、统一权威入口、按需网络、手动 tick/帧调度 |
 | 装饰/部件 | 不属于本 DEMO 实施与验收范围 | 长期契约见 DESIGN §2.1，后续另行实现 |
 
-仍待修复的原型风险：非零区域 LOD 读写坐标不一致；旧增量重建有重复平面任务和全局键重编码。D1 已修复模板键索引截断，并接通矩形/模板实例变换与世界法线，均有回归测试。D1 采用 Profile32 的独立 Cell 完整构建和 Cell 局部键表，不消费旧增量缓存；D2 仍须完成有界调度和内核迁移，不能据此宣称旧路径问题均已解决。
+仍待修复的原型风险：非零区域 LOD 读写坐标不一致；旧增量重建有重复平面任务和全局键重编码。D1 已修复模板键索引截断，并接通矩形/模板实例变换与世界法线。D2 新路径采用独立 Cell、局部键、唯一有向平面内核和有界调度，不消费旧增量缓存；这些修复不代表旧原型路径也已改写。
 
 旧性能数字不作为新架构基线：已有 rebuild_full 和单区域 oracle 的工作量不一致，需要统一测量范围。
 
@@ -52,7 +52,7 @@
 | 阶段 | 状态 | 实施内容 | 阶段通过条件 |
 |---|---|---|---|
 | D1 多实体与空间契约 | 已实现，功能验收通过 | 实体注册/删除、generation、Cell-local/Entity-local/World/View、刚体位姿与局部几何分离；固定场景、相机及路线 | 生命周期/空间/内容测试、GPU 法线与覆盖读回、固定路线及实际窗口恢复通过；质量门禁和平台限制见 §2.4 |
-| D2 Cell 与有界构建 | 待开始 | 初期 Cell 与 Brick 一一对应且类型独立；一致 Cell+halo 快照、稳定键、版本化完整 MeshArtifact（含空产物）；请求合并、优先级、防饥饿、背压、取消及依赖校验 | 乱序完成、连续编辑、删除到空及 ID 复用不发布失效结果；持续编辑仍有单调进展，停止后收敛；边界不兼容时提交组原子切换，超时只提权与诊断 |
+| D2 Cell 与有界构建 | D2.1–D2.5 CPU 路径已实现，支持负载与验证边界见下文 | 一致 Cell+halo、完整产物及精确差集；有界 worker、冻结输入、最小边界提交组、接收/发布双校验、有界分页及本帧/延后策略 | 乱序、持续编辑、空删除及 ID 复用回归；跨页边界原子切换；固定预算 513 Cell 构建/删除收敛；GPU 上传后校验实际接入留 D3 |
 | D3 GPU 驻留闭环 | 待开始 | 通用渲染层共享几何页与容量复用；按字节/时间预算分批上传；active/building、generation 句柄、在途表与帧资源隔离、完成信号驱动延迟回收 | 未完成上传不可 active；替换时旧代持续显示；上传中卸载及反复加载/销毁不泄漏，不复用 GPU 在途范围；active/building/retired 总驻留有界 |
 | D4 LOD 与流式闭环 | 待开始 | 先修复非零/负区域读写坐标；定义几何误差与屏幕误差选择，接入 hysteresis、粗级优先、缺失级回退及需求反馈；实现并验证同级/混合级边界方案 | 不同尺寸实体选择合理；阈值往返稳定；薄结构/孔洞误差有记录；边界以独立几何参考验证，不以膨胀占据或截图代替；相机停止后收敛到期望 LOD |
 | D5 透明与端到端验收 | 待开始 | 接通材质分类、透明界面规则、按视图深度排序和明确 alpha 约定；加入透明测试组、逐实体/Cell 指标、固定路线及压力回归 | 不相交、多层、相交透明结果符合排序/近似契约；相机漫游与实体运动期间无后台构建/上传导致的永久空洞；生命周期、收敛与资源预算测试通过并有实测记录 |
@@ -88,7 +88,15 @@ D1 的数据与变换测试覆盖单格/Brick 米制尺寸、负坐标、实体�
 
 当前采用同步受控提取，不引入消息队列；注册/删除为立即执行的显式操作，不会被位姿覆盖。内容请求携带实体 slot/generation、revision、不可变快照和 Cell 身份；未发布需求可重试，晚到旧 revision 或已删除 generation 的结果不能发布。几何替换不改变实例身份。`builds` 在实际 CPU 构建入口计数，发布不伪造构建次数。内容变化目前完整重建该实体的 LOD0 Cell，构建与 GPU 预算、增量调度和完成信号回收留给 D2/D3。
 
-**可重复场景**：seed 为 `0x5eed`；5 个实体共 33 个非空表面 Cell，包含 8³ 稠密小实体、40×12×8 稠密/15% 稀疏实体、单格斜坡和接触/重叠运动组合，局部内容跨正负 Cell。场景参数及初始位姿由 `scene_specs()` 唯一定义。运动按绝对模拟时间求值；固定重放步长 1/60 s，窗口重放时间按成功呈现次数推进，不被 surface 重试改变。相机无碰撞，垂直 FOV 70°、速度 4 m/s、近面 0.025 m、远面 512 m；零尺寸暂停绘制，恢复时重建目标和投影，失焦清输入。`R` 切换重放/自由相机，左键捕获，WASD 移动、Space/左 Shift 升降、鼠标转向，Esc 释放。
+**原 D1 回归夹具**：seed 为 `0x5eed`；5 个实体共 33 个非空表面 Cell，包含 8³ 稠密小实体、40×12×8 稠密/15% 稀疏实体、单格斜坡和接触/重叠运动组合，局部内容跨正负 Cell。参数由 `scene_specs()` 定义，保留 `Demo::new` 供测试使用，不再是窗口默认场景。
+
+**当前默认场景（2026-10-20）**：`src/demo/island.rs` 生成静止空岛和四架独立飞行载具，宿主使用 `Demo::new_island`。seed 为 `0x5eed`，体素仍为 0.125 m，不使用实体缩放。空岛声明包围尺度 512×384×120 格（64×48×15 m），包含分层岩体、土层、草地、停机坪、标线和三棵树；该尺寸是生成包络而非精确占据边界。载具声明包围尺度 72×96×24 格（9×12×3 m），包含机身、机翼、座舱、尾翼及双发动机。四条椭圆航线半轴分别为 (20,13)、(23,15)、(26,17)、(29,19) m，角速度分别为 0.10、0.118、0.136、0.154 rad/s，基准高度分别为 9、11.5、14、16.5 m，并有 ±1 m 起伏；机头跟随切线，运动按绝对模拟时间求值，不改变内容版本。
+
+相机初始相对位置约 (38.98,-54.50,33) m，朝向 (0,0,3) m，复播以 0.035 rad/s 环绕。自由相机无碰撞，速度 14 m/s，垂直 FOV 70°、近面 0.025 m、远面 512 m；默认逻辑窗口 1280×800。固定重放步长 1/60 s，窗口重放按成功呈现次数推进；零尺寸暂停，恢复时重建目标和投影，失焦清输入。`R` 切换重放/自由相机，左键捕获，WASD 移动、Space/左 Shift 升降、鼠标转向，Esc 释放。展示层使用固定色板、世界法线定向光和天空背景，不代表 PBR、阴影、透明座舱或尾焰粒子已完成。
+
+**空岛实际验证**：十亿米原点 headless 和窗口各复播 120 帧通过；494 个 Cell 构建任务全部完成，最终空岛 360 个非空 Cell、每架载具 24 个，共 456 个。首次构建允许阻塞等待，未提高既有硬预算；空岛 `builds=13` 为分页构建入口计数，四架载具各 1 次，复播后均不增加，空岛保持静止、各载具 120 次位姿更新，构建占用归零。Apple M4 / Metal、debug、初始物理视口 2560×1600、scale factor 2，几何上传共 5 次，resize/零尺寸/最小化恢复检查通过。用户提供的原生窗口截图确认地表、停机坪、树和四架载具可辨认；俯视取景遮挡大部分悬垂岩体，不能据此宣称侧面轮廓已视觉验收。系统截图命令因显示器捕获不可用而失败，未新增离屏截图工具；Vulkan、优化性能和物理 RSS 未测。新增测试覆盖三种视口全岛包络取景、远原点相机复播确定性、载具航向及运动不改内容版本。
+
+**面边框调试**：`L` 按键切换表面线框叠加，忽略按键重复事件，默认关闭；矩形为黄色，异形三角形为品红。显示实际三角形边（含矩形对角线），不是逐体素网格或仅轮廓描边。复用已有几何与深度，仅首次开启创建调试管线，不重建、不重新上传模型；填充完成后叠加全部可见 Cell，隐藏面受深度遮挡。GPU 读回回归覆盖两种几何路径的开/关往返、关闭后原图逐字节恢复和上传计数不变；`--window-check` 在第 20 帧开启、第 60 帧关闭。当前 64×48 m 空岛仍属功能场景，不作为大型空岛规模验收。
 
 ```text
 cargo run -p isleward --example d1_demo
@@ -102,17 +110,104 @@ cargo run --release -p isleward --example d1_demo -- --headless --frames 600 --f
 
 | 子任务 | 实施内容 | 产物与检查 |
 |---|---|---|
-| D2.1 Cell 与一致输入 | Cell 初期对应一个 Brick，接口不固化尺寸；从 ChangeSet 投影失效 Cell；捕获同一版本的中心和 halo，记录生命周期、内容及配置依赖 | Cell/构建输入类型；跨界编辑失效完整；构建期间不查询变化中的邻居；历史缺失明确全量失效 |
-| D2.2 完整几何产物 | 定义 MeshArtifact 的身份、LOD、版本、局部边界、材质分组、矩形/三角形及簇描述；空产物正式删除旧几何 | 稳定属性身份与编码；修复模板键截断；新增键不迫使无关 Cell 重编码；完整轴向面只在 Cell 内合并 |
-| D2.3 内核迁移与参考 | 使用可见面位图、稠密合并键及 worker 独占 scratch；复用正确的模板几何，补齐异形部分遮挡差集和材质界面规则 | 消除重复平面任务；穷举形状/方向，以独立面积、覆盖和绕序参考验证，不只与同内核 oracle 对照 |
-| D2.4 调度与背压 | 按实体/Cell/LOD 合并期望状态；分别限制排队、在途数、快照、scratch 和结果字节；结合可见性、紧迫度和等待时间派发 | 队列满时保留脏需求并推迟，不无限排队；worker 在明确取消点退出；持续可见负载下不可见任务仍有进展 |
-| D2.5 批次与发布校验 | 接收结果和正式发布前均校验；区分不兼容结果与允许滞后的兼容旧版本；跨边界建立最小提交组，冻结一致在建批次 | 生命周期/配置不符必拒绝；版本不倒退；新编辑合并下一批；超时只提权诊断，不拆组，不突破预算 |
+| D2.1 Cell 与一致输入（已实现） | 独立 Cell 类型，边长从当前 Brick 配置派生；ChangeJournal 精确边界投影/跨版本块日志保守六面失效；固定同版本中心与 halo，记录 generation/内容/配置依赖 | `CellInputBatch` / `CellBuildInput`；正负跨界、快照隔离、历史缺失全量及 generation/config 回归通过；真实快照驻留计量待 D2.4 补齐，不以估算冒充硬预算 |
+| D2.2 完整几何产物（已实现） | 不可变纯 CPU MeshArtifact，完整身份/依赖、Cell-local 边界、材质分组、矩形/展开模板三角形及保守簇；空产物正式删除旧几何 | 稳定 MergeKey / Cell 局部 u16 编码、>255 模板键、Cell 合并硬边界、保留未失效 Cell、旧结果拒绝及 GPU 删除读回通过；材质输入显式，旧内核/GPU 对未支持类别明确拒绝 |
+| D2.3 内核迁移与参考（已实现） | 可见面位图、稠密局部键、worker 独占 scratch；整数接触平面 arrangement 精确多边形差集/三角化、复用非轴模板与材质界面所有权 | 192 个唯一有向平面遍历；全形状对/六方向/正负跨 Cell 独立解析面积、覆盖、非重叠与绕序验证通过；统计/实际 scratch capacity 接口已提供，不宣称硬预算 |
+| D2.4 调度与背压（已实现） | 按实体 generation/Cell/LOD 合并期望状态；独立排队/在途/局部输入/scratch/结果字节与槽准入；可见性、紧迫度与等待年龄排序，接真实 worker 和手动宿主 | 队满保留脏需求；可取消预扫描/采样/平面/组装/原地排序；结果租约背压、超大任务 BudgetBlocked、防饥饿及停止编辑收敛回归通过；正式兼容发布留 D2.5 |
+| D2.5 批次与发布校验（CPU 已实现） | 冻结同版本中心/halo，按新旧边界输出建立有向依赖及强连通原子组；接收和发布前重验 | generation/配置不符必拒绝；版本单调；兼容边界可独立切换，互相依赖整组切换；等待起点保留，超时仅提权；实际上传闭环留 D3 |
 
 **职责与交接**：voxel 维护内容和形状语义，mesh 负责纯 CPU 构建，scheduler 负责需求、预算和完成队列，提交协调保留组成员及依赖。D3 消费完整产物与组身份，并在上传后回调发布校验；CPU 构建完成不等于 active。提交组从建批开始计时，跨构建和上传保持同一身份。
 
+以下 D2.1–D2.4 进展与验证保留各小节原始交付状态；旧内核与 CPU 材质拒绝限制已由 D2.3 取代，旧同步适配与提交组缺口已由本页 D2.5 当前状态取代。旧同步输入仍保留整个模型，不能与调度器的局部输入计量混用。
+
+**D2.1 实际进展（2026-10-20）**：`voxel_render::scene::CellInputBatch::capture` 捕获纯 CPU 的同版本模型快照，中心与六面 halo（含空气）使用保守模型 revision；记录实体 slot/generation、形状/几何材质/界面/构建版本、LOD 与合并配置。相邻版本用精确 AABB，跨多版本用块日志保守投影；历史缺失显式 `Full(HistoryMissing)` 并枚举当前与旧 Cell。游戏提取接入历史入口，但 D1 的 `ContentRequest.cells`/`build_content` 仍是整实体同步适配，D2 消费 `inputs.cells()`/`inputs()`，尚无 Cell 部分发布或调度。`retention()` 标明实际持有整个共享模型、提供去重身份且实测字节为 `None`；稠密符号负载估算不是驻留上界，D2.4 硬预算仍须补完整存储计量或有界提取。模块交接见 `crates/voxel_render/PLAN.md` 的 D2.1 节。
+
+**D2.1 实际验证**：`cargo test -p voxel_render --lib scene::input::tests -- --nocapture` 7 项通过；`cargo test -p voxel_render --lib scene:: -- --nocapture` 12 项通过（含 Apple M4 / Metal GPU 场景回归）。`cargo test -p voxel_render -p isleward --all-targets` 通过：151/2 项库测试、4 项确定性集成测试、基准测试模式及示例目标。`cargo run -p isleward --example d1_demo -- --headless --frames 120 --far-origin` 通过，模拟 2 秒、5 实体各构建 1 次/位姿更新 120 次、3960 可见 Cell 样本，明确 `gpu=not_run`。`cargo clippy -p voxel_render -p isleward --lib --no-deps -- -D warnings` 通过；同命令改 `--all-targets` 被未改动的 `bake.rs:665 needless_range_loop` 与 `gpu/scene.rs:221 chunks_exact_to_as_chunks` 阻断，非严格 all-targets 检查仅报这两项及根 manifest 的既有未使用依赖，无新增代码告警。未重新执行全库 fmt 或包含依赖的严格 clippy；已知存储层阻断仍见 §2.4，不屏蔽也不顺带清理。
+
+**D2.2 实际进展（2026-10-20）**：`scene::build_mesh_artifact(&CellBuildInput)` 返回私有字段、只读访问的 `MeshArtifact`，记录完整 generation/Cell/LOD0/revision/config 和中心/halo 依赖；结果不保留模型快照或 GPU 对象。`MeshArtifact::from_mesh` 是 D2.3 内核接入点，验证 Cell-local 米制边界、编码、完整键索引、规范键表及几何范围；稳定 `MergeKey` 身份与每 Cell 压缩索引分离。材质分类表和界面选择按值捕获在 `BuildConfig.materials` 中；旧内核仅支持显式 OpaqueShapeCoverage，非 Opaque/MaterialBoundaries 返回错误，不伪装实现差集或透明界面。每个非空属性组输出一个保守 Cell-bounded 簇及完整矩形/三角形范围，尚无实测簇尺寸/空间细分策略。
+
+`build_cell_artifacts` / `CellArtifactBatch::from_artifacts` 保证失效列表中每个 Cell 都有完整结果，包括空产物；batch 保留基线元数据，不持有快照。`VoxelScene::build_cells` / `accept_cells` / `publish_cells` 实现严格同步适配，在接收和发布检查生命周期、目标版本、配置及提取基线，保留未失效 Cell 的同一 `Arc<MeshArtifact>`，空产物删除旧 Cell 并更新边界。旧 `ContentRequest.cells` 与 `build_content`/`publish` 仍是全量兼容入口，不能传失效子集冒充全量；全量发布补逐 Cell 身份/版本/唯一性/聚合边界验证。Demo 已改用 Cell batch；实例仍只引用几何句柄，通用 render 未引入 voxel 依赖。GPU 适配消费产物矩形/模板与局部键表，尚不支持的 Masked/Blend 分组明确拒绝；当前替换仍整实体重新上传，局部驻留与预算属于 D3。
+
+**D2.2 计量与后续边界**：`ArtifactMemory.payload_bytes` 根据实际数组长度/元素布局计量，`owned_capacity_bytes` 根据实际 Vec capacity 加结构大小计量；batch 单独提供 `owned_metadata_bytes()`。共享产物按 Arc 身份去重，Arc 头、allocator 对齐/开销、scratch 不在这些数字内，`measured_allocator_bytes=None`，不能当物理驻留上界。D2.4 仍须处理输入整个共享模型快照、结果和瞬态 scratch 的真实保守计量。当前严格最新 revision 的同步适配不是 D2.5 的兼容旧结果、持续编辑进展或边界提交组协议。
+
+**D2.2 实际验证**：新增 6 项 artifact 测试，覆盖空产物、未变 Cell 字节/Arc 保留、稳定键、301 个模板键、三 Cell 合并边界、分组/簇/字节完整性、无快照保留、畸形产物与旧结果拒绝。首轮 5/6 通过，查明 `ModelEdit::fill` 为闭区间后保留原 `(0..=64, 0..=2, 0..=2)` 输入，修正为验证三 Cell 及中间无端面的真实预期，最终 6/6 通过。`cargo test -p voxel_render --lib scene:: -- --nocapture` 最终 18 项通过；`cargo test -p voxel_render -p isleward --all-targets` 157/2 项库测试、4 项集成测试、基准测试模式及示例目标通过。GPU 在 Apple M4 / Metal、64×64、debug、POLYGON_MODE_LINE 下验证旋转覆盖/法线、空产物清除旧像素及 Blend 上传前拒绝。远原点 120 帧 headless 命令通过，5 实体各 builds=1/pose_updates=120、33 Cell、3960 可见样本，`gpu=not_run`。库级严格 no-deps clippy 通过；all-targets 严格检查只剩原 `bake.rs:665` 和现在 `gpu/scene.rs:225` 两处旧测试告警（及 manifest 既有未使用依赖提示），本节新增 lint 已修复。新增文件 rustfmt check 与 `git diff --check` 通过；既有文件只格式化改动区域，未重跑全库 fmt 或包含依赖的严格 clippy。未进行 Vulkan、窗口交互或性能/峰值内存验收；D2.3–D2.5 均未提前完成。
+
+**D2.3 实际进展（2026-10-20）**：`scene::CellMesher` 替换新 Cell 路径的旧区域内核，worker 独占可复用 scratch；从唯一 `CellBuildInput` 的同版本中心/六面 halo 读取 38,912 个 Symbol，不读取棱角邻居。稠密完整属性键压缩索引与 u32 行可见位图驱动 Cell 内 CanonicalGreedy，固定 6×32=192 个唯一有向平面遍历、196,608 次接触检查，消除旧区域路径的重复平面枚举。完整轴面才进入矩形合并，绝不跨 Cell；非轴面复用现有精确模板三角形/UV/法线，部分轴面输出差集三角形，经 `MeshArtifact::from_mesh` 进入完整分组/边界/保守簇。旧 CPU 原型仍保留作迁移参考，未宣称其所有路径均已改写。
+
+接触差集基于现有固定形状的精确几何：轴面边界只沿方形边缘和两条对角线，使用二倍整数角点及中心构建四个 1/4 面三角形的平面 arrangement；模板多边形在此 arrangement 上表示为四位集合，集合差后发射分片，包含交叉半面产生的 1/4 差集。它是真正的精确多边形差集/三角化，不是整格遮挡、boxify 或采样近似；输出坐标只有精确可表示的 0、1/2、1。形状几何来自仓库现有解析模板派生 LazyLock 表，不新增依赖或仓库外离线数据；未来扩展形状顶点/边界时必须扩展表示并重跑独立参考，不能将此专用表示宣称为任意多边形库。
+
+材质规则均消费 `BuildConfig.materials` 按值快照。`OpaqueShapeCoverage` 对不同 Opaque 材质也消除接触重叠；`MaterialBoundaries` 的不同 Opaque 材质界面由 ID 较小方单侧拥有，同材质相消。两规则下，Opaque 遮挡 Masked/Blend 重叠，Opaque 自身不被它们遮挡；Masked/Masked、Masked/Blend 未知 alpha 覆盖，保留双向表面；同材质 Blend 消除重叠，不同 Blend 由较小材质 ID 单侧拥有。未覆盖部分总保留。CPU 不再返回旧材质不支持错误，GPU 对 Masked/Blend 仍明确拒绝，实际透明/Masked 深度和双向表面绘制属于 D5，未冒充已完成。
+
+**D2.3 独立正确性证据**：新增 7 项测试。26×26 形状对穷举六方向、接触双方，另将全形状对置于六方向正/负 Cell 共享边界逐侧构建。期望面积来自独立解析高度场、测试专用半平面裁剪和容斥，不依赖生产四位掩码；采样验证覆盖次数，三角形求交验证无正面积重叠，叉积验证绕序/法线；25 种孤立实体形状另验解析体积和内外占据。三材质类别组合、同/异材质、两规则、六方向正/负跨界均覆盖，使用 Full/Ramp/InnerCorner 几何夹具；邻接表只作附加检查。既有 301 模板键、未改 Cell 同 Arc/字节、新 key 局部性、空删除、产物分组/簇/边界和 GPU 回归继续通过。存储单 Brick 现有 32 种 Symbol 上限使单 Cell 的 512 种 Symbol 原测试输入不可表示；已保留原输入并显式验证第 33 种存储准入 TableFull，未更改存储或声称此高基数输入构建成功。另以 512 实例/32 种 Symbol 检查 worker 复用，高位键由既有 301 键产物回归检查。
+
+**D2.3 给 D2.4 的接口**：worker 持有一个 `CellMesher`，调用 `build(&mut self, &CellBuildInput)`，产物拥有独立数组，不借用 scratch/快照；`build_cell_artifacts` 已在批次内复用 worker。`stats()` 提供最近一次确定性工作量，`scratch_memory()` 计结构内联大小及三个 Vec 的实际 capacity×元素布局。512 实例夹具实际得到 full_faces=1,024、difference_triangles=2,048、non_axis_triangles=1,024、rectangles=1,024；scratch=222,224 B（inline 2,304 + samples 78,608 + dense_keys 131,072 + keys 10,240），重复构建/空构建保持容量且无残留结果。这是当前真实请求容量，不是物理分配/峰值上界；输出 Vec、产物组装/排序临时分配、共享形状表、Arc/allocator 开销及整个输入快照另计，`measured_allocator_bytes=None`。没有实现硬预算、取消、队列或 D2.5 边界协调，不能将容量数字或快照稠密估计当准入上界。
+
+**D2.3 实际验证命令与结果**：
+
+| 命令 | 结果 |
+|---|---|////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+| `cargo test -p voxel_render --lib scene::kernel::tests -- --nocapture` | 前 6 项最终通过；新增跨界穷举用 `scene::kernel::tests::exhaustive_shape_pairs_across` 单独通过；最终以下 scene 命令包含全部 7 项 |
+| `cargo test -p voxel_render --lib scene:: -- --nocapture` | 最终 25/25 通过；含 Apple M4 / Metal、64×64、debug、POLYGON_MODE_LINE 的覆盖/法线、空删除及非 Opaque 上传拒绝读回 |
+| `cargo test -p bootstarp_render -p voxel -p voxel_render -p isleward --all-targets` | 4 / 176 / 164 / 2 项库测试通过，体素库原有 3 项性能测试 ignored；4 项确定性集成测试及所有基准测试模式/示例目标通过，不当作性能基线 |
+| `cargo run -p isleward --example d1_demo -- --headless --frames 120 --far-origin` | 通过：10⁹ m 远原点、2 s、5 实体各 builds=1/pose_updates=120/content_updates=1、33 Cell、3960 可见样本；gpu=not_run |
+| `cargo clippy -p voxel_render -p isleward --lib --no-deps -- -D warnings` | 最终通过 |
+| `cargo clippy -p voxel_render -p isleward --all-targets --no-deps -- -D warnings` | 本节新增 lint 修复后，只剩未改动的 bake.rs:665 needless_range_loop 与 gpu/scene.rs:225 chunks_exact_to_as_chunks；manifest 另有既有 hecs/rapier3d 未使用依赖提示 |
+| `cargo clippy -p voxel_render -p isleward --lib -- -D warnings` | 被未改动的 voxel/block/dense/slots.rs:60 needless_range_loop 和 bootstarp_render 的 wgpu Send 递归深度诊断阻断；不屏蔽/不顺带修复 |
+| `cargo doc -p voxel_render --no-deps` | 成功生成；44 条既有旧原型文档告警，新接口链接无诊断 |
+
+新增文件定向 rustfmt 与最终 diff/编辑器检查见 session 交接。未进行 Vulkan、窗口重放、正式性能/物理峰值内存或持续编辑调度验收。D2.3 只实现正确 Cell 内核和可重复计量入口，不标记 D2 整体、D2.4–D2.5 或 D3–D5 完成。
+
 **验收门槛**：用可控完成顺序测试连续编辑、乱序、邻居变化、配置变化、销毁/复用及删除到空；人为限制队列和结果容量验证无漏脏、无死锁。检查共享边界的几何覆盖、旧代整组保留、持续编辑单调进展及停止后收敛。逐任务记录构建耗时、依赖拒绝原因、快照/结果/scratch 字节、组等待与防饥饿进展。
 
-**实施前待定**：预算初值、优先级权重、告警阈值、簇大小和具体差集/三角化实现须有测量或独立验证；采用新依赖前完成仓库要求的三方验证。D4 接入前，可见性反馈先使用 D1 的 CPU 结果；屏幕误差排序待 D4 提供统一误差定义。
+**D2.4 实际进展（2026-10-20）**：`scene::MeshScheduler` 是显式 `desire/tick/poll/take_ready/acknowledge` 管理器，不是任务图。需求表只保存最新元数据，键含完整 RenderHandle、Cell 和 LOD；`remove_cell/remove_entity` 撤销需求并取消旧工作。排队键数和在途数分别限制，队满只推迟，不丢脏；同配置连续编辑不取消旧在途任务。排序为等待 tick 年龄加有限可见性/紧迫度奖励（32/最多31），稳定键打破平局；旧工作交付后可单调 acknowledge，最新需求继续脏。不可见任务在每 tick 新增可见高紧迫度任务的可控完成测试中至迟第65次派发获得进展。
+
+本节后续保留 D2.4 原始交付时的计量和测试记录；其中同步整批宿主、D2.5 尚未接入及初期限制的描述由下方 D2.5 当前实现取代。
+
+独立收尾复核发现并修复了失败重试饥饿：捕获/输入计划/线程创建失败，以及 worker 断开或构建失败后，重置该需求的等待年龄，保留脏需求和失败诊断；不能让永远失败的旧需求凭历史年龄垄断单槽队列。新增回归先复现失败，再以原命令验证修复。panic/断开回归升级为真实线程退出、poll/join、额度释放与可重试验证，没有忽略故障测试。
+
+`CellBuildInput::capture_local/into_local/symbol_at` 提供同版本只读局部输入：34³ 固定 Symbol 数组，中心和六面共38,912次有效采样，棱角填空气、不读取。调度器先准入78,624 B（数组78,608 + Arc计数16），才调用捕获；worker 不保留整个模型，原同步 batch/输入仍允许模型快照，不能拿其估算进入调度器。捕获临时借用游戏当前源快照，游戏源模型本身不归构建预算；固定局部复制的宿主栈临时空间也不计入堆字节，未声称 RSS 上界。
+
+`CellBuildPlan::for_input` 从冻结局部输入无堆预扫描，保守计算未合并完整面数、准确差集/非轴三角数与原始键数；准入 scratch 与结果字节/结果槽后才创建 worker 和几何数组。数组一次精确 reserve，键压缩/矩形/三角排序使用可取消无堆 heapsort，组装无旧三角复制临时数组。每任务 worker 独占 mesher；结束后释放 scratch，而非假设跨任务缓存容量归零。高输出异形棋盘实测：计划 scratch539,664 B、result16,843,792 B，实际 scratch539,664 B、结果owned capacity12,059,940 B（结果Arc计数另16 B），容量均不超过准入。单任务超总预算保留脏并报告 `BudgetBlocked`，目标或预算更新可重试；暂时被其他任务/结果占用的额度释放后自动重试。
+
+取消边界：worker 开始、worker 复核预扫描每行、采样每行、稠密键处理每行、每个有向平面、产物验证/分组和 heapsort 内部均检查取消。宿主首次局部捕获与 `for_input` 预扫描同步执行、没有可中断 token，只保证每 Cell 固定规模，不保证 tick 的毫秒时限；撤销/配置变化从后续 worker 检查点生效。零 queue/inflight/result_slots 和1字节输入/scratch/result预算均显式阻塞，不丢脏；恢复limit后可完成，零槽及输入超限时不会调用捕获。
+
+预算计量是请求分配布局，不是 allocator/RSS：scratch含 mesher内联、samples/dense_keys/raw keys；结果含 MeshArtifact、输出Vec容量、键表/组/簇及结果Arc计数。固定共享只读形状表在 scheduler创建时初始化，独立于任务预算；需求/队列/通道/线程控制块等元数据随活需求与数量上限有界，不计入上述几何字节。每在途worker另请求2MiB线程栈；宿主提取的固定数组栈副本、排序调用栈、allocator rounding/metadata、系统线程开销、运行时异常诊断和源模型/RSS不在堆预算内。`measured_allocator_bytes=None` 保持真实，不承诺进程物理内存上界。运行时调低limit不强制撤销已有所有权，只限制后续准入，已有占用随完成/释放回落。
+
+默认硬准入值为 desired_cells=4096、queued=8、in_flight=2、snapshot=157,248 B、scratch=4,194,304 B、result=67,108,864 B、result_slots=4；每 worker 另请求 2,097,152 B 栈。宿主 building 与冻结局部输入分别另限 67,108,864 B。queue/inflight/desired 按槽数量限制，不是独立元数据字节预算；调用方须撤销失效生命周期。不能将这些几何请求布局预算相加当成进程总内存上界，也没有完成 RSS 测量。
+
+`CompletedCell` 持有结果租约，离开完成队列仍占字节/槽；`artifact()`只借用，drop自动归还，`transfer()`是显式接收侧所有权/计量转移，不是内存释放。每任务附等待tick、构建ns、输入/scratch/结果预留和真实结果容量。worker完成通道每任务仅1槽，派发前预留结果容量，故worker不等待宿主腾完成队列；panic/断开/取消释放输入、scratch、结果预留，在途不永久占用。实测dev Cranelift不能在此恢复panic，同一个真实注入用例切LLVM后通过；仅 `.cargo/config.toml` 为 voxel_render添加包级LLVM dev覆盖，其余后端配置保留。OOM/进程abort不提供可恢复保证。
+
+游戏 `Demo::schedule/tick_builds` 与窗口/无窗口手动宿主消费真实worker。初始 `build` 是带deadline/阻塞诊断的显式排空便利入口，正常帧只tick；CPU可见Cell盒反馈优先级。宿主building仓库另限64MiB，按真实结果容量（含Arc计数）在transfer前准入，再收齐无快照 `CellBatchTarget` 的完整结果，接收与发布沿现有严格同步batch校验。整批等待不会扣住scheduler结果槽。首次发布前删除、正式空删除、仅位姿不重建以及数量上限均为1的33Cell真实宿主收敛已验证。该严格同步适配不替代D2.5：持续编辑下已证明的是构建结果单调交付；兼容旧结果正式可见、冻结边界批次/提交组和跨上传双校验仍须D2.5实现，不能据此宣称完整D2。
+
+**D2.4 收尾实际验证**：`cargo test -p voxel_render --lib scene::scheduler::tests -- --nocapture` 13项通过；之后扩展原超限测试验证零槽并单独重跑通过。最终 `cargo test -p voxel_render -p isleward --all-targets` 通过：178/4项库测试、4项确定性集成、全部基准测试模式与示例；包含D2.3完整独立几何/材质参考及Metal GPU回归。另单独重跑渲染库178项、游戏库4项均通过。渲染库全目标运行65.46s、集成15.81s，仅为debug测试时长，不是性能基线。`cargo run -p isleward --example d1_demo -- --headless --frames 120 --far-origin`：33派发/33完成、dirty/queue/inflight/输入/scratch/结果/building占用均0、5实体各builds1/pose_updates120、3960可见样本、gpu=not_run。`cargo clippy -p voxel_render -p isleward --lib --no-deps -- -D warnings`通过；同命令改`--all-targets`仍只被旧bake.rs:665和gpu/scene.rs:225测试lint阻断，未屏蔽/修改。四个新增模块定向rustfmt和编辑器诊断通过。默认`git diff --check`报告原有CRLF配置中新增LLVM覆盖块三行的行尾告警；保留原格式，`git -c core.whitespace=cr-at-eol diff --check`通过，不混称默认检查成功。前agent记录的四crate全目标4/176/177/3为历史，本轮未重跑voxel/bootstarp_render全部目标；含依赖严格clippy的旧阻断也未重跑。未做Vulkan、窗口交互、优化性能、物理峰值内存或D2.5提交协调验收。
+
+**D2.5 当前实现与本轮修复（2026-10-20）**：旧 `accept_cells/publish_cells` 仍是严格同步适配；真实宿主改走 `validate_frozen_result`、`CellCommitGroup::from_frozen`、`accept_commit_group/publish_commit_group`。同组中心/halo 来源一致，不将旧结果重标为新 revision；按实际几何覆盖、材质所有权及配置计算有向边界依赖，强连通成员原子切换，单向依赖按顺序提交。发布时再验生命周期、配置、逐 Cell/整轮水位和当前邻居输出。持续编辑保留已冻结页面与组身份，后续输入进入下一页/轮；超时仅提权，不拆组、不扩大硬预算。CPU 已发布不等于 GPU active，实际上传完成后的重验接入仍属于 D3。
+
+**帧截止与预算策略（前台隔离后）**：`Demo::update_builds` 接受 `BuildDeadline::ThisFrame/Deferred`。ThisFrame 同步构建并发布传入请求的 Cell，不再调用全局 `build` 排空所有背景实体与后续分页。交互编辑使用 `Demo::apply_edit(entity, source_revision)`：调用方在编辑前保存模型版本，发布编辑后通过 `VoxelScene::cell_edit_input` 投影本次失效 Cell 并扩展必要边界依赖；返回的 `CellBatchTarget` 描述已完成的 CPU 提交集合。历史缺失返回 `EditHistoryMissing`，不静默改为本帧全实体重建。前台使用独立 `ForegroundLimits`（512 Cell、64 MiB 局部输入、4 MiB 单任务 scratch、64 MiB 批次结果请求布局），不依赖背景队列、在途或结果槽；超限返回 `BudgetBlocked`，不自动转为 Deferred，不提高硬上限。布局预算不等于全快照保留量或 RSS。
+
+Deferred 仍默认每次帧更新最多派发 2 个完整任务、发布 2 个原子组；`Demo::build` 保留为离线显式排空工具。窗口首次加载和正常更新均使用 Deferred。前台复用同一网格内核及冻结提交校验，较旧后台结果不能覆盖较新的前台 Cell；分页续页现保留 `pending.next`，避免前台更新后后台漏掉新版本追赶。主线程采样、边界查询及发布仍有开销，不承诺毫秒时限或当帧 GPU 可见验收。
+
+**前后台重构阶段一验证**：`cargo test -p voxel_render -p isleward --all-targets` 通过游戏库 23 项、渲染库 187 项、确定性集成 4 项，基准测试模式与示例目标成功；随后新增跨实体容量隔离回归，`cargo test -p isleward --lib foreground_` 4 项全部通过。覆盖同实体背景加载未完成时局部前台更新、无关实体背景全部额度为零时前台删除、共享边界原子更新及旧结果拒绝、历史淘汰明确失败。保留 1 字节硬预算失败与恢复断言；最终分页收敛使用显式离线 `build` 验证，不再要求 ThisFrame 排空背景。`cargo clippy -p isleward --lib --no-deps -- -D warnings` 和改动文件编辑器诊断通过。
+
+**全局任务调度器（取代体素私有 Rayon 池）**：新增仅依赖已有 Rayon 的 `bootstarp_tasks`。游戏 `Demo` 持有唯一 `TaskScheduler`，向 `MeshScheduler` 注入可克隆 `TaskExecutor`；网格层不再创建池、拥有线程或决定线程数。默认全局 4 个 worker、后台最多 2 个在执行、1024 个未回收任务槽，其中后台最多 512 个。结果句柄持有期间仍占槽，任务与句柄均释放后归还；任意 payload 字节及接收侧内存仍由领域所有者预算，不以槽数冒充 RSS 上界。每 worker 请求 2 MiB 栈，报告以独立 `tasks` 行计量全局常驻资源。
+
+`Logic/Render/Background` 共用一个池；逻辑/渲染优先于仍在全局待派发队列中的后台任务，同级 FIFO 派发，但不保证 Rayon 上实际开始或完成顺序，也不抢占运行中的任务。已接收的任务由完成事件自主续派发，无需帧 tick。窗口及无窗口岛屿宿主将飞行姿态计算提交 Logic 任务组；前台网格批次提交 Render 任务组；后台 Cell 构建使用 Background。任务只接受复制的参数或冻结输入，宿主等待自己的组后提交 World/几何，不等待全局后台排空。当前前台批次在一个任务内逐 Cell 构建，保持单任务 scratch 预算。全局容量不足显式报错；后台 `GlobalTasks` 阻塞保留 dirty，可在容量释放后重试。
+
+任务组失败时仍等待组内其余任务，丢弃组会请求取消；排队取消立即退队，运行中协作取消。宿主专属 `TaskScheduler` 关闭时拒绝新任务、取消排队工作、通知并等待运行中工作；忽略取消的任务仍可能延迟关闭。池内阻塞 join 返回 `WorkerWait`，不允许占住 worker 等待自身队列。MeshScheduler 撤销/销毁同时传播取消至全局队列，关闭一个领域调度器不会关闭共享服务。panic 恢复需要 unwind；新 crate 与 voxel_render 均使用包级 LLVM dev 后端，进程 abort/OOM 不可恢复。
+
+**共享执行器验证**：既有 Rayon 选型已核对官方 ThreadPool/ThreadPoolBuilder 文档、FAQ/调度 RFC 与本地测试。全局调度测试覆盖后台执行及任务槽满载时刻任务可执行、队列无需 tick 连续完成、组内 panic 后汇合、结果背压、取消/关闭额度归还以及池内阻塞拒绝。网格调度回归增加全局容量拒绝、暂停后台队列的安全销毁与共享服务存活。宿主回归真实占满全局后台执行额度后完成前台编辑，并比较任务组姿态与串行计算的一致性。本轮 `cargo test -p bootstarp_tasks -p voxel_render -p isleward --all-targets` 通过：任务库 6 项、渲染库 190 项、游戏库 24 项、确定性集成 4 项，全部基准测试模式和示例目标成功；严格库级 `cargo clippy -p bootstarp_tasks -p voxel_render -p isleward --lib --no-deps -- -D warnings`、编辑器诊断及 CRLF-aware 差异检查通过。只格式化新增任务 crate，未重排既有未提交代码；未重跑历史上有无关阻断的严格 all-targets lint。
+
+**本轮尚未完成**：全局服务已自主执行其接收的队列，但体素候选发现、几何预算准入和将后续 Cell 提交给全局服务仍依赖宿主 tick；几何结果租约归还尚不自主触发领域准入。尚无摄像机距离优先的跨页空间发现；单 Cell 发布仍重建实体列表；GPU 已按 Cell 缓存但没有背景上传预算。前台入口尚未接鼠标体素编辑交互，宿主也尚未拆成独立逻辑刻线程与渲染线程。不能将本节共享任务基础设施视为整个前后台架构或大空岛稳定帧率验收通过；本轮未测窗口编辑到可见延迟、Vulkan、优化帧耗时或 RSS。
+
+**有界分页与硬阻塞**：`cell_input_page` 真正消费 `CellInvalidationCursor`，每页最多扫描 32 个初始坐标，再扩展与旧表示不兼容或配置不同的必要六面邻居，宿主同时冻结的 Cell 总数仍不超过 512。页边界不拆原子组，单组/闭包超过 512 或冻结内存硬限制时显式阻塞并保留旧代。页面结束以轻量完成水位替代空产物墓碑，整轮结束才推进实体 revision/config；删除、旧结果和 slot 复用仍受水位/generation 校验。连续编辑保持扫描位置，组内仍同版本，整轮只推进起始 revision 的保守水位；位置之前的新编辑由下一轮处理。页面完成水位全局最多 4096 项，每实体非空 Cell 最多 4096，瞬时空产物墓碑全局最多 512；这是当前支持容量，不是每帧软配额。超出硬容量需显式诊断、拆分工作/数据或释放资源，不能靠卡顿无限分配。
+
+**准入饥饿修复**：`park_oversized` 只撤回没有在途/held 结果的绝对超限需求。宿主 pending 保留冻结输入、脏状态、组身份与阻塞原因，释放有限 desired 槽给其他可构建 Cell；预算恢复后重试，不删除待处理内容。Deferred 的可恢复预算错误记录为 `budget_blocked`，继续 tick/绘制旧代。固定 300,000 B scratch、单 desired/queue/inflight 的原复现中，539,664 B 的大 Cell 不再挡住 211,994 B 的小 Cell，恢复硬预算后全部收敛。
+
+**本轮实际验证**：`cargo test -p voxel_render -p isleward --lib` 通过 187/16 项；含 Metal GPU 场景读回和独立形状/材质参考。新增回归覆盖零软配额 Deferred 延后而 ThisFrame 阻塞完成、硬限制不自动提升、513 Cell 不删减输入的单槽分页构建及全量删除、34 Cell 跨页接触链原子提交/配置切换，以及 65 Cell 持续编辑且历史容量为 1 时后续页面不饥饿、停止后收敛。严格库级 no-deps Clippy 通过；分页捕获接口冗余参数告警已修复。后续全目标/宿主验证见本轮收尾记录，不将历史命令当成本轮证据。未测 Vulkan、物理 RSS 峰值、优化性能与 GPU 上传预算。
+
+**本轮最终收尾验证**：增加部分配置迁移仍保留旧整轮基线的回归后，`cargo test -p voxel_render -p isleward --all-targets` 最终通过：渲染库 187、游戏库 17、确定性集成 4 项，基准测试模式及全部示例目标成功。`cargo clippy -p voxel_render -p isleward --lib --no-deps -- -D warnings` 与 CRLF-aware diff check 通过；所有目标编译只报根 manifest 既有 hecs/rapier3d 未使用依赖警告。headless 远原点 120 帧：33 派发/完成、5 实体各 builds=1/pose_updates=120、3960 可见样本，队列/在途/几何预算占用归零，明确 gpu=not_run。窗口 `--replay --frames 120 --window-check --far-origin` 在 Apple M4/Metal、debug、POLYGON_MODE_LINE 下通过，2048×1536 → 1280×960 → 0×0 暂停 → 1600×1200 恢复、scale_factor=2，最终 uploads=5/visible_cells=33，blocked=None。未重跑包含依赖的严格 Clippy 或严格 all-targets lint（既有阻断见历史记录），未测 Vulkan、RSS/优化性能、跨显示器 DPI 和 GPU 上传预算。
+
+**实施前待定**：预算初值、优先级权重、告警阈值和簇大小须有测量；当前固定形状的差集/三角化已由 D2.3 独立验证，扩展形状必须重验。采用新依赖前完成仓库要求的三方验证。D4 接入前，可见性反馈先使用 D1 的 CPU 结果；屏幕误差排序待 D4 提供统一误差定义。
 
 #### D3 GPU 驻留闭环：详细计划
 
@@ -210,4 +305,4 @@ cargo bench -p voxel_render --bench surface_ir
 
 本次 D1 已执行的完整测试、定向测试与质量门禁结果见 §2.4。`cargo bench -p voxel_render --bench surface_ir` 的正式性能测量未运行；测试模式成功不当作性能基线。
 
-根 DESIGN 定义目标架构，根 STATUS 记录当前 DEMO 的真实进度；更新阶段状态时同步对应模块文档。模块旧计划仅作原型迁移参考，不能覆盖根架构。D1 已实现，D2–D5 状态不变，装饰管线仍不属于 DEMO；§2.3 的默认后端临时许可保留。
+根 DESIGN 定义目标架构，根 STATUS 记录当前 DEMO 的真实进度；更新阶段状态时同步对应模块文档。模块旧计划仅作原型迁移参考，不能覆盖根架构。D1 与 D2.1–D2.4 已实现，D2.5 及 D3–D5 未完成，装饰管线仍不属于 DEMO；§2.3 的默认后端临时许可保留。

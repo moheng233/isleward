@@ -1,0 +1,7 @@
+[package]
+name = "bootstarp_tasks"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rayon.workspace = true

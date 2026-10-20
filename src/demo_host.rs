@@ -13,7 +13,7 @@ use voxel_render::{
     scene::VoxelSceneError,
 };
 
-use crate::demo::{CAMERA_SPEED_MPS, Camera, DEFAULT_SEED, Demo, TICK_SECONDS};
+use crate::demo::{BuildDeadline, Camera, DEFAULT_SEED, Demo, TICK_SECONDS, island};
 
 fn scene_error(error: VoxelSceneError) -> BootError {
     BootError::Generic(format!("D1 scene: {error:?}"))
@@ -76,23 +76,26 @@ pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
         },
         options.replay
     );
-    let mut demo = Demo::new(DEFAULT_SEED, origin).map_err(scene_error)?;
+    println!(
+        "scene=floating_island island_envelope_meters=512x384x15 aircraft=4 camera_speed_mps={}",
+        island::CRUISE_SPEED_MPS
+    );
+    let mut demo = Demo::new_island(DEFAULT_SEED, origin).map_err(scene_error)?;
     let requests = demo.extract().map_err(scene_error)?;
-    demo.build(&requests).map_err(scene_error)?;
+    demo.update_builds(&requests, None, BuildDeadline::Deferred)
+        .map_err(scene_error)?;
     println!("initial\n{}", demo.report());
     if options.headless {
-        let mut camera = Camera::new(origin);
+        let mut camera = island::camera(origin);
         let mut visible_samples = 0;
         for tick in 1..=options.frames.unwrap_or(600) {
             let time = tick as f64 * TICK_SECONDS;
-            demo.logic.evaluate(time);
+            island::evaluate_scheduled(&mut demo.logic, &demo.tasks.executor(), time)
+                .map_err(|error| scene_error(VoxelSceneError::TaskFailed(error)))?;
             let requests = demo.extract().map_err(scene_error)?;
-            if !requests.is_empty() {
-                return Err(BootError::Generic(
-                    "pose-only replay requested a rebuild".into(),
-                ));
-            }
-            camera.replay(origin, time);
+            island::replay_camera(&mut camera, origin, time);
+            demo.update_builds(&requests, Some(&camera), BuildDeadline::Deferred).map_err(scene_error)?;
+            std::thread::yield_now();
             for &handle in &demo.handles {
                 visible_samples += demo
                     .render
@@ -114,8 +117,8 @@ pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
     let (configuration, event_loop) = ContextBuilder::new("d1_demo", "isleward")
         .window_mode(
             WindowMode::default()
-                .dimensions(1024.0, 768.0)
-                .title("D1 | multi-entity LOD0"),
+                .dimensions(1280.0, 800.0)
+                .title("Isleward | airborne archipelago"),
         )
         .build()?;
     event::run(configuration, event_loop, move |ctx| {
@@ -135,12 +138,43 @@ impl Resolve {
             source: wgpu::ShaderSource::Wgsl(
                 r#"
 @group(0) @binding(0) var albedo: texture_2d<f32>;
+@group(0) @binding(1) var normals: texture_2d<f32>;
+fn palette(material: u32, fallback: vec3f) -> vec3f {
+    switch material {
+        case 20u: { return vec3f(0.19, 0.43, 0.13); }
+        case 21u: { return vec3f(0.31, 0.36, 0.40); }
+        case 22u: { return vec3f(0.27, 0.16, 0.08); }
+        case 23u: { return vec3f(0.17, 0.22, 0.26); }
+        case 24u: { return vec3f(0.85, 0.17, 0.09); }
+        case 25u: { return vec3f(0.06, 0.41, 0.61); }
+        case 26u: { return vec3f(0.90, 0.65, 0.07); }
+        case 27u: { return vec3f(0.67, 0.75, 0.77); }
+        case 28u: { return vec3f(0.96, 0.85, 0.30); }
+        case 29u: { return vec3f(0.07, 0.28, 0.11); }
+        case 30u: { return vec3f(0.08, 0.60, 0.73); }
+        case 31u: { return vec3f(1.0, 0.45, 0.08); }
+        default: { return fallback; }
+    }
+}
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
     return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
 }
 @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
-    return vec4f(textureLoad(albedo, vec2i(pixel.xy), 0).rgb, 1.0);
+    let coordinate = vec2i(pixel.xy);
+    let sample = textureLoad(albedo, coordinate, 0);
+    let normal = textureLoad(normals, coordinate, 0).xyz;
+    if dot(normal, normal) < 0.1 {
+        if any(sample.rgb != vec3f(0.0)) {
+            return vec4f(sample.rgb, 1.0);
+        }
+        let height = pixel.y / f32(textureDimensions(albedo).y);
+        return vec4f(mix(vec3f(0.22, 0.48, 0.67), vec3f(0.75, 0.86, 0.87), height), 1.0);
+    }
+    let material = u32(round(sample.a * 255.0));
+    let color = palette(material, sample.rgb);
+    let light = 0.42 + 0.58 * max(dot(normalize(normal), normalize(vec3f(-0.4, -0.6, 1.0))), 0.0);
+    return vec4f(color * light, 1.0);
 }
 "#
                 .into(),
@@ -182,10 +216,16 @@ impl Resolve {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("D1 resolve"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(target.color_views()[0]),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(target.color_views()[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(target.color_views()[1]),
+                },
+            ],
         })
     }
     fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
@@ -227,7 +267,7 @@ struct DemoHost {
 impl DemoHost {
     fn new(ctx: &mut Context, demo: Demo, options: RunOptions) -> Self {
         let size = ctx.gfx.window.inner_size();
-        let mut camera = Camera::new(demo.logic.origin);
+        let mut camera = island::camera(demo.logic.origin);
         camera.resize(size.width, size.height);
         let target = GBuffer::new(&ctx.gfx.device, size.width, size.height);
         let resolve = Resolve::new(&ctx.gfx.device, ctx.gfx.surface_format, &target);
@@ -264,6 +304,7 @@ impl EventHandler for DemoHost {
     fn update(&mut self, ctx: &mut Context) -> GameResult {
         if self.options.window_check {
             if self.window_check_step == 0 && self.frames >= 20 {
+                self.renderer.set_wireframe(&ctx.gfx.device, true);
                 let _ = ctx.gfx.window.request_inner_size(
                     bootstarp_render::winit::dpi::LogicalSize::new(640.0, 480.0),
                 );
@@ -283,6 +324,7 @@ impl EventHandler for DemoHost {
                 });
                 self.window_check_step = 2;
             } else if self.window_check_step == 2 && self.frames >= 60 {
+                self.renderer.set_wireframe(&ctx.gfx.device, false);
                 assert!(self.camera.view_projection().is_some());
                 assert_eq!(self.target.size().width, self.camera.width);
                 assert_eq!(self.target.size().height, self.camera.height);
@@ -301,11 +343,14 @@ impl EventHandler for DemoHost {
         } else {
             ctx.time.total.as_secs_f64()
         };
-        self.demo.logic.evaluate(time);
+        island::evaluate_scheduled(&mut self.demo.logic, &self.demo.tasks.executor(), time)
+            .map_err(|error| scene_error(VoxelSceneError::TaskFailed(error)))?;
         let requests = self.demo.extract().map_err(scene_error)?;
-        self.demo.build(&requests).map_err(scene_error)?;
+        self.demo
+            .update_builds(&requests, Some(&self.camera), BuildDeadline::Deferred)
+            .map_err(scene_error)?;
         if self.options.replay {
-            self.camera.replay(self.demo.logic.origin, time);
+            island::replay_camera(&mut self.camera, self.demo.logic.origin, time);
         } else if self.captured {
             let down = |key| {
                 if ctx.keyboard.is_key_down(key) {
@@ -321,12 +366,12 @@ impl EventHandler for DemoHost {
                 + DVec3::Z * (down(KeyCode::Space) - down(KeyCode::ShiftLeft));
             if direction.length_squared() > 0.0 {
                 self.camera.position +=
-                    direction.normalize() * CAMERA_SPEED_MPS * ctx.time.delta.as_secs_f64();
+                    direction.normalize() * island::CRUISE_SPEED_MPS * ctx.time.delta.as_secs_f64();
             }
         }
         if self.ticks.is_multiple_of(60) {
             ctx.gfx.window.set_title(&format!(
-                "D1 | entities={} cells={} uploads={} time={time:.2}s",
+                "Isleward | island + 4 aircraft | entities={} cells={} uploads={} time={time:.2}s",
                 self.demo.handles.len(),
                 self.renderer.visible_cells,
                 self.renderer.uploads
@@ -381,10 +426,11 @@ impl EventHandler for DemoHost {
                 ));
             }
             println!(
-                "final\n{}frames={} uploads={} visible_cells={}",
+                "final\n{}frames={} uploads={} uploaded_cells={} visible_cells={}",
                 self.demo.report(),
                 self.frames,
                 self.renderer.uploads,
+                self.renderer.uploaded_cells,
                 self.renderer.visible_cells
             );
             ctx.request_quit();
@@ -437,6 +483,11 @@ impl EventHandler for DemoHost {
         }
         match input.physical_key {
             PhysicalKey::Code(KeyCode::Escape) => self.release_mouse(ctx)?,
+            PhysicalKey::Code(KeyCode::KeyL) => {
+                self.renderer
+                    .set_wireframe(&ctx.gfx.device, !self.renderer.wireframe_enabled());
+                println!("wireframe={}", self.renderer.wireframe_enabled());
+            }
             PhysicalKey::Code(KeyCode::KeyR) => {
                 self.options.replay = !self.options.replay;
                 self.release_mouse(ctx)?;

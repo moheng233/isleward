@@ -3,6 +3,20 @@
 //! D1 运行入口为 [`scene`] 和 [`gpu::scene`]：独立 Cell 身份、不可变内容需求、
 //! 米制局部几何、实体/Cell CPU 剔除及句柄引用式 GPU 几何缓存。
 //! 游戏层通过显式提取与手动构建驱动；位姿更新不重建内容。
+//! D2.1 的 [`scene::CellInputBatch`] 从模型日志投影有限失效 Cell，
+//! [`scene::CellBuildInput`] 固定中心/六面 halo 的同版本不可变快照及配置依赖。
+//! D2.2 的 [`scene::MeshArtifact`] 提供不可变完整 Cell 产物、稳定属性键、
+//! 材质分组和簇；[`scene::VoxelScene::publish_cells`] 保留未失效 Cell，空产物删除旧几何。
+//! D2.3 的 [`scene::CellMesher`] 以独占 scratch 构建可见面位图、Cell 内矩形和
+//! 精确接触平面差集；[`scene::KernelStats`] / [`scene::ScratchMemory`] 提供工作量和容量口径。
+//! D2.4 的 [`scene::MeshScheduler`] 按 generation/Cell/LOD 合并需求，准入固定局部输入、
+//! scratch 和结果请求布局，支持可取消真实 worker 与结果租约；不宣称 RSS 上界。
+//! 宿主显式 tick，接收端按预算接管结果。绝对超限需求可停放回宿主，不能独占调度槽。
+//! D2.5 的 [`scene::CellCommitGroup`] 冻结一致输入，按边界输出兼容性协调原子提交，
+//! 接收与发布时重验 generation、配置和版本水位；超时仅提权，不拆组。
+//! [`scene::VoxelScene::cell_input_page`] 按有界页面推进，跨页扩展必要边界依赖，
+//! 整轮完成才推进实体基线；游戏宿主区分本帧阻塞就绪与软预算跨帧推进。
+//! 内存布局硬准入与帧工作量软预算分离；GPU 上传/驻留的预算闭环仍属于 D3。
 //! 以下旧烘焙接口说明仅作迁移参考，当前契约见仓库根 DESIGN / STATUS。
 //!
 //! 体素网格化引擎：直接消费 [`voxel::VoxelModel`] 的不可变快照

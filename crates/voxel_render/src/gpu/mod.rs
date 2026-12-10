@@ -24,6 +24,7 @@ pub mod gbuffer;
 pub mod lod;
 pub mod merge_profile;
 pub mod scene;
+pub mod tree64;
 
 #[cfg(test)]
 mod test_support;

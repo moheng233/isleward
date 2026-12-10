@@ -19,47 +19,31 @@ fn scene_error(error: VoxelSceneError) -> BootError {
     BootError::Generic(format!("D1 scene: {error:?}"))
 }
 
-#[derive(Debug, Default)]
-struct RunOptions {
-    replay: bool,
-    headless: bool,
-    frames: Option<u64>,
-    far_origin: bool,
-    window_check: bool,
+fn print_configuration(demo: &Demo) {
+    let limits = demo.scheduler.limits();
+    println!(
+        "configuration loading_mode={:?} metadata_hard_budget_bytes={} scheduler_cpu_hard_budgets={limits:?} queue_slot_limit={} result_slot_limit={} phase_soft_budget={:?} host_hard_limits={:?} source_model_lease_bytes=None rss_hard_upper_bound=not_claimed",
+        demo.loading_policy(),
+        demo.metadata_limit,
+        limits.queued,
+        limits.result_slots,
+        demo.phase_budget,
+        demo.host_budget_limits()
+    );
 }
 
+mod gpu_bench;
+mod gpu_bench_readback;
+mod headless;
+mod metrics;
+mod options;
+use options::{CameraMode, RunOptions};
+
 pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
-    let mut options = RunOptions::default();
-    let mut arguments = arguments.peekable();
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--replay" => options.replay = true,
-            "--headless" => {
-                options.headless = true;
-                options.replay = true;
-            }
-            "--far-origin" => options.far_origin = true,
-            "--window-check" => options.window_check = true,
-            "--frames" => {
-                options.frames = Some(
-                    arguments
-                        .next()
-                        .ok_or_else(|| {
-                            BootError::Config("--frames requires a positive count".into())
-                        })?
-                        .parse()
-                        .map_err(|_| BootError::Config("invalid --frames count".into()))?,
-                );
-                if options.frames == Some(0) {
-                    return Err(BootError::Config("--frames must be positive".into()));
-                }
-            }
-            _ => {
-                return Err(BootError::Config(format!(
-                    "unknown D1 argument: {argument}"
-                )));
-            }
-        }
+    let options = RunOptions::parse(arguments)?;
+    if options.help {
+        println!("{}", options::HELP);
+        return Ok(());
     }
     let origin = if options.far_origin {
         DVec3::new(1e9, -1e9, 1e9)
@@ -80,40 +64,25 @@ pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
         "scene=floating_island island_envelope_meters=512x384x15 aircraft=4 camera_speed_mps={}",
         island::CRUISE_SPEED_MPS
     );
-    let mut demo = Demo::new_island(DEFAULT_SEED, origin).map_err(scene_error)?;
-    let requests = demo.extract().map_err(scene_error)?;
-    demo.update_builds(&requests, None, BuildDeadline::Deferred)
-        .map_err(scene_error)?;
-    println!("initial\n{}", demo.report());
     if options.headless {
-        let mut camera = island::camera(origin);
-        let mut visible_samples = 0;
-        for tick in 1..=options.frames.unwrap_or(600) {
-            let time = tick as f64 * TICK_SECONDS;
-            island::evaluate_scheduled(&mut demo.logic, &demo.tasks.executor(), time)
-                .map_err(|error| scene_error(VoxelSceneError::TaskFailed(error)))?;
-            let requests = demo.extract().map_err(scene_error)?;
-            island::replay_camera(&mut camera, origin, time);
-            demo.update_builds(&requests, Some(&camera), BuildDeadline::Deferred).map_err(scene_error)?;
-            std::thread::yield_now();
-            for &handle in &demo.handles {
-                visible_samples += demo
-                    .render
-                    .visible_cells(
-                        handle,
-                        camera.position,
-                        camera.view_projection().expect("nonzero replay viewport"),
-                    )
-                    .map_err(scene_error)?
-                    .len();
-            }
-        }
-        println!(
-            "final\n{}visible_cell_samples={visible_samples} gpu=not_run",
-            demo.report()
-        );
-        return Ok(());
+        return headless::run(&options, origin);
     }
+    if let Some(gpu) = options.gpu {
+        return gpu_bench::run(gpu, origin);
+    }
+    let mut demo = Demo::new_island(DEFAULT_SEED, origin).map_err(scene_error)?;
+    // Match DemoHost::new's island default before a real window viewport exists.
+    let camera = island::camera(origin);
+    let requests = demo
+        .extract_with_camera(Some(&camera))
+        .map_err(scene_error)?;
+    demo.update_builds(&requests, Some(&camera), BuildDeadline::Deferred)
+        .map_err(scene_error)?;
+    println!(
+        "initial camera_priority=requested camera_priority_ordering=not_runtime_verified diagnostics={:?}\n{}",
+        demo.diagnostics(),
+        demo.report()
+    );
     let (configuration, event_loop) = ContextBuilder::new("d1_demo", "isleward")
         .window_mode(
             WindowMode::default()
@@ -229,6 +198,14 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
         })
     }
     fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+        self.draw_timed(encoder, output, None);
+    }
+    fn draw_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("D1 resolve"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -242,7 +219,7 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
             })],
             depth_stencil_attachment: None,
             occlusion_query_set: None,
-            timestamp_writes: None,
+            timestamp_writes,
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
@@ -262,10 +239,12 @@ struct DemoHost {
     frames: u64,
     captured: bool,
     window_check_step: u8,
+    last_progress: std::time::Instant,
 }
 
 impl DemoHost {
     fn new(ctx: &mut Context, demo: Demo, options: RunOptions) -> Self {
+        print_configuration(&demo);
         let size = ctx.gfx.window.inner_size();
         let mut camera = island::camera(demo.logic.origin);
         camera.resize(size.width, size.height);
@@ -290,6 +269,7 @@ impl DemoHost {
             frames: 0,
             captured: false,
             window_check_step: 0,
+            last_progress: std::time::Instant::now(),
         }
     }
     fn release_mouse(&mut self, ctx: &Context) -> GameResult {
@@ -345,10 +325,6 @@ impl EventHandler for DemoHost {
         };
         island::evaluate_scheduled(&mut self.demo.logic, &self.demo.tasks.executor(), time)
             .map_err(|error| scene_error(VoxelSceneError::TaskFailed(error)))?;
-        let requests = self.demo.extract().map_err(scene_error)?;
-        self.demo
-            .update_builds(&requests, Some(&self.camera), BuildDeadline::Deferred)
-            .map_err(scene_error)?;
         if self.options.replay {
             island::replay_camera(&mut self.camera, self.demo.logic.origin, time);
         } else if self.captured {
@@ -369,7 +345,21 @@ impl EventHandler for DemoHost {
                     direction.normalize() * island::CRUISE_SPEED_MPS * ctx.time.delta.as_secs_f64();
             }
         }
-        if self.ticks.is_multiple_of(60) {
+        let requests = self
+            .demo
+            .extract_with_camera(Some(&self.camera))
+            .map_err(scene_error)?;
+        self.demo
+            .update_builds(&requests, Some(&self.camera), BuildDeadline::Deferred)
+            .map_err(scene_error)?;
+        if self.last_progress.elapsed() >= std::time::Duration::from_secs(1) {
+            println!(
+                "window_progress ticks={} diagnostics={:?} scheduler_stats={:?}",
+                self.ticks,
+                self.demo.diagnostics(),
+                self.demo.scheduler.stats()
+            );
+            self.last_progress = std::time::Instant::now();
             ctx.gfx.window.set_title(&format!(
                 "Isleward | island + 4 aircraft | entities={} cells={} uploads={} time={time:.2}s",
                 self.demo.handles.len(),
@@ -413,6 +403,7 @@ impl EventHandler for DemoHost {
         self.renderer.draw(&mut encoder, &self.target);
         self.resolve.draw(&mut encoder, frame.view());
         ctx.gfx.queue.submit([encoder.finish()]);
+        self.renderer.after_submit(&ctx.gfx.queue);
         frame.present();
         self.frames += 1;
         if self
@@ -425,6 +416,11 @@ impl EventHandler for DemoHost {
                     "window check did not complete; use --frames >= 61".into(),
                 ));
             }
+            println!(
+                "window_final diagnostics={:?} scheduler_stats={:?}",
+                self.demo.diagnostics(),
+                self.demo.scheduler.stats()
+            );
             println!(
                 "final\n{}frames={} uploads={} uploaded_cells={} visible_cells={}",
                 self.demo.report(),

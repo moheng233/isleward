@@ -493,15 +493,7 @@ impl<'a> PlaneReader<'a> {
             return Symbol::AIR;
         }
         let idx = base + bu as usize * self.blocks_axis as usize + bv as usize;
-        let slot = self.slots[idx];
-        let local = world.in_block();
-        match slot {
-            None | Some(Slot::Empty) => Symbol::AIR,
-            Some(Slot::Uniform(s)) => *s,
-            Some(Slot::Chunk(c)) => {
-                c.symbol(local.x as usize, local.y as usize, local.z as usize)
-            }
-        }
+        self.slots[idx].map_or(Symbol::AIR, |slot| slot.read(world.in_block()))
     }
 
     /// 整行符号切片 + 左右端点（`u ∈ [-1, voxels_axis]`，两端点为区域外

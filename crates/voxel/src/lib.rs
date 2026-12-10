@@ -109,4 +109,4 @@ pub use block::dense::{BodyStorage, Chunk, ChunkEdit, ChunkHeader, EditError, Em
 pub use consts::*;
 pub use model::{Aabb, BlockChange, ChangeJournal, I3, ModelEdit, ModelVersion, RegionKey, Slot, StorageKind, VoxelModel};
 pub use shape::{Shape, ShapeAdjacency, ShapeFaces, ShapeInfo, ShapeTemplate, TemplateSurface, TemplateTriangle, ADJACENCY, SHAPES, SHAPE_COUNT, SHAPE_FACES, SHAPE_TEMPLATES};
-pub use symbol::Symbol;
+pub use symbol::{FullSymbol, Symbol};

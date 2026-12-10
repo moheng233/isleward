@@ -1,4 +1,4 @@
-//! 槽位三态：**空**（空气，不实例化区块）· **均匀**（整个 32³ 为单一符号，
+//! 槽位三态：**空**（空气，不实例化区块）· **均匀**（整个 32³ 为同一完整方块符号，
 //! 只存 16 位符号）· **区块引用**（`Arc<Chunk>` 不可变快照）。
 //!
 //! 设计报告 §3.1 的内存纪律：Uniform 标签把"大面积同材质舱壁、山体腹地"
@@ -8,26 +8,44 @@
 
 use std::sync::Arc;
 
-use crate::consts::{row_index, SIZE, VOXELS};
-use crate::model::coord::{Aabb, I3};
-use crate::symbol::Symbol;
 use crate::Chunk;
+use crate::consts::{SIZE, VOXELS, row_index};
+use crate::model::coord::{Aabb, I3};
+use crate::symbol::{FullSymbol, Symbol};
 
 /// 槽位三态。
 ///
-/// 不变量：`Uniform(s)` ⇒ `!s.is_air()`（整块空气即 `Empty`）；
+/// 不变量：`Uniform(s)` ⇒ 完整方块且所有符号位相同；同一斜面填满仍是 `Chunk`。
 /// `Chunk(c)` ⇒ `!c.is_empty()`（空块不以对象形态存在，销槽在发布时完成）。
 #[derive(Clone)]
 pub enum Slot {
     /// 空气：不实例化区块，只占槽位本身。
     Empty,
-    /// 整个 32³ 是同一非空气符号（16 字节条目）。
-    Uniform(Symbol),
+    /// 整个 32³ 是同一完整方块符号（16 字节条目）。
+    Uniform(FullSymbol),
     /// 已发布的不可变区块快照。
     Chunk(Arc<Chunk>),
 }
 
 impl Slot {
+    /// Conservative requested bytes pinned by this slot's shared Chunk lease.
+    /// Includes Arc counters, the Chunk value, and its complete internal heap.
+    /// Empty/Uniform have no heap. Shared Chunks may be charged repeatedly; callers
+    /// may deduplicate leases by `chunk_lease_identity`. This is not allocator RSS.
+    pub fn retained_chunk_bytes(&self) -> usize {
+        match self {
+            Self::Chunk(chunk) => chunk.requested_owned_bytes() + 2 * core::mem::size_of::<usize>(),
+            _ => 0,
+        }
+    }
+
+    pub fn chunk_lease_identity(&self) -> Option<usize> {
+        match self {
+            Self::Chunk(chunk) => Some(Arc::as_ptr(chunk) as usize),
+            _ => None,
+        }
+    }
+
     /// 是否空槽（空气）。
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -49,7 +67,7 @@ impl Slot {
     pub fn read(&self, l: I3) -> Symbol {
         match self {
             Slot::Empty => Symbol::AIR,
-            Slot::Uniform(u) => *u,
+            Slot::Uniform(u) => u.symbol(),
             Slot::Chunk(c) => c.symbol(l.x as usize, l.y as usize, l.z as usize),
         }
     }
@@ -131,6 +149,21 @@ mod tests {
     use crate::Chunk;
 
     #[test]
+    fn chunk_lease_counts_all_owned_allocations_and_shares_identity() {
+        let chunk = Arc::new(Chunk::empty());
+        let expected = chunk.requested_owned_bytes() + 2 * core::mem::size_of::<usize>();
+        assert!(expected > crate::consts::BODY_BYTES);
+        let first = Slot::Chunk(Arc::clone(&chunk));
+        let second = first.clone();
+        assert_eq!(first.retained_chunk_bytes(), expected);
+        assert_eq!(second.retained_chunk_bytes(), expected);
+        assert_eq!(first.chunk_lease_identity(), second.chunk_lease_identity());
+        assert_eq!(Slot::Empty.retained_chunk_bytes(), 0);
+        assert_eq!(Slot::Uniform(FullSymbol::with_material(1)).retained_chunk_bytes(), 0);
+        assert!(Slot::Empty.chunk_lease_identity().is_none());
+    }
+
+    #[test]
     fn empty_slot_reads_air() {
         let s = Slot::Empty;
         assert!(s.is_empty());
@@ -140,11 +173,11 @@ mod tests {
 
     #[test]
     fn uniform_slot_reads_constant() {
-        let s = Slot::Uniform(Symbol::new(3, 7));
+        let s = Slot::Uniform(FullSymbol::with_material(7));
         assert!(!s.is_empty());
         assert_eq!(s.occupied_voxels(), VOXELS as u32);
         for l in [I3::new(0, 0, 0), I3::new(31, 31, 31), I3::new(17, 3, 9)] {
-            assert_eq!(s.read(l), Symbol::new(3, 7));
+            assert_eq!(s.read(l), Symbol::new(1, 7));
         }
         // 整块 AABB。
         assert_eq!(
@@ -171,14 +204,16 @@ mod tests {
         let b = I3::new(0, 0, 0);
         assert_eq!(s.block_aabb(b), Aabb::point(I3::new(5, 6, 7)));
         // 负区块坐标同样正确（base = b*32）。
-        let s2 = Slot::Chunk(Arc::new(Chunk::from_fn(|x, y, z| {
-            if x == 0 && y == 0 && z == 0 {
-                Symbol::new(1, 1)
-            } else {
-                Symbol::AIR
-            }
-        })
-        .unwrap()));
+        let s2 = Slot::Chunk(Arc::new(
+            Chunk::from_fn(|x, y, z| {
+                if x == 0 && y == 0 && z == 0 {
+                    Symbol::new(1, 1)
+                } else {
+                    Symbol::AIR
+                }
+            })
+            .unwrap(),
+        ));
         assert_eq!(
             s2.block_aabb(I3::new(-1, -1, -1)),
             Aabb::point(I3::new(-32, -32, -32))

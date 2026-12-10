@@ -56,13 +56,10 @@ impl SymbolTable {
     /// 符号 → 槽位编号。
     #[inline]
     pub fn slot_of(&self, sym: Symbol) -> Option<u8> {
-        let s = sym.0;
-        for i in 0..self.len() {
-            if self.entries[i].0 == s {
-                return Some(i as u8);
-            }
-        }
-        None
+        self.entries[..self.len()]
+            .iter()
+            .position(|&(raw, _)| raw == sym.0)
+            .map(|i| i as u8)
     }
 
     /// 槽位 → 符号（越界返回 `None`）。

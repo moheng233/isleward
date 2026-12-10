@@ -578,7 +578,7 @@ mod tests {
                     for z in 0..32 {
                         for y in 0..32 {
                             for x in 0..32 {
-                                truth.insert((bx + x, by + y, bz + z), *u);
+                                truth.insert((bx + x, by + y, bz + z), u.symbol());
                             }
                         }
                     }
@@ -636,7 +636,7 @@ mod tests {
                         for y in 0..32 {
                             for x in 0..32 {
                                 let p = (bx + x, by + y, bz + z);
-                                assert_eq!(truth.get(&p).copied(), Some(*u), "uniform 体素 {p:?} 与神谕不一致");
+                                assert_eq!(truth.get(&p).copied(), Some(u.symbol()), "uniform 体素 {p:?} 与神谕不一致");
                                 seen.insert(p);
                             }
                         }
@@ -827,12 +827,13 @@ mod tests {
         // 整块均匀填充（Uniform 产生路径）。
         {
             let mut e = m.begin_edit();
-            e.set_block_uniform(I3::new(0, 0, 0), sym(3, 7)).unwrap();
+            e.set_block_uniform(I3::new(0, 0, 0), sym(1, 7)).unwrap();
             e.publish();
         }
         assert_eq!(m.occupied_blocks(), 1);
         assert_eq!(m.occupied_voxels(), 32 * 32 * 32);
-        assert_eq!(m.symbol_at(I3::new(31, 31, 31)), sym(3, 7));
+        assert_eq!(m.symbol_at(I3::new(31, 31, 31)), sym(1, 7));
+        assert!(matches!(m.snapshot().block_slot(I3::ZERO), Some(Slot::Uniform(_))));
 
         // 升态：编辑均匀块中的一个体素 → 物化为 Chunk，其余保持。
         {
@@ -841,8 +842,8 @@ mod tests {
             e.publish();
         }
         assert_eq!(m.symbol_at(I3::new(5, 5, 5)), sym(1, 1));
-        assert_eq!(m.symbol_at(I3::new(6, 5, 5)), sym(3, 7));
-        assert_eq!(m.symbol_at(I3::new(31, 31, 31)), sym(3, 7));
+        assert_eq!(m.symbol_at(I3::new(6, 5, 5)), sym(1, 7));
+        assert_eq!(m.symbol_at(I3::new(31, 31, 31)), sym(1, 7));
         assert_eq!(m.occupied_blocks(), 1);
         assert_eq!(m.occupied_voxels(), 32 * 32 * 32);
 
@@ -853,7 +854,7 @@ mod tests {
             e.publish();
         }
         assert_eq!(m.symbol_at(I3::new(5, 5, 5)), Symbol::AIR);
-        assert_eq!(m.symbol_at(I3::new(6, 5, 5)), sym(3, 7));
+        assert_eq!(m.symbol_at(I3::new(6, 5, 5)), sym(1, 7));
         assert_eq!(m.occupied_voxels(), 32 * 32 * 32 - 1);
 
         // 整块清空（uniform 槽 → Empty 销槽）。
@@ -1174,6 +1175,28 @@ mod tests {
             e.publish();
         }
         assert_eq!(m.version(), v);
+    }
+
+    #[test]
+    fn fill_whole_ramp_stays_allocated_and_preserves_shape() {
+        let mut m = VoxelModel::empty();
+        let s = sym(3, 7);
+        let mut e = m.begin_edit();
+        e.fill(I3::ZERO, I3::splat(31), s).unwrap();
+        e.publish();
+        let before = m.snapshot();
+        assert!(matches!(before.block_slot(I3::ZERO), Some(Slot::Chunk(_))));
+        assert_eq!(before.occupied_voxels(), 32 * 32 * 32);
+        assert_eq!(before.symbol_at(I3::splat(31)), s);
+        let mut e = m.begin_edit();
+        e.fill(I3::ZERO, I3::splat(31), s).unwrap();
+        e.publish();
+        assert_eq!(before.version(), m.version());
+        let mut e = m.begin_edit();
+        e.set(I3::ZERO, Symbol::AIR).unwrap();
+        e.publish();
+        assert_eq!(before.symbol_at(I3::ZERO), s);
+        assert_eq!(m.symbol_at(I3::ZERO), Symbol::AIR);
     }
 
     #[test]
@@ -1743,4 +1766,3 @@ mod tests {
         assert!(m.occupied_blocks() > 0);
     }
 }
-

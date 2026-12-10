@@ -23,7 +23,7 @@ use crate::model::regions::RegionTable;
 use crate::model::slot::{chunk_aabb, Slot};
 use crate::model::slab::{Slab, MAX_SLAB_LOG2};
 use crate::model::{BlockChange, ChangeJournal, DirtySet, ModelHeader, ModelVersion, Storage, VoxelModel};
-use crate::symbol::Symbol;
+use crate::symbol::{FullSymbol, Symbol};
 use crate::{BLOCK_SIZE, Chunk, ChunkEdit, EditError};
 
 /// 均匀区块构造：整个 32³ 为单一符号（单符号永不触发 `TableFull`）。
@@ -363,7 +363,7 @@ fn write_slot(
         }
         Slot::Uniform(u) => {
             // 升态：物化为均匀块后编辑（Uniform → Chunk 与事务同结算）。
-            let mut edit = uniform_chunk(*u).begin_edit();
+            let mut edit = uniform_chunk(u.symbol()).begin_edit();
             edit.set(l.x as usize, l.y as usize, l.z as usize, sym)?;
             let new = edit.publish();
             *slot = if new.is_empty() {
@@ -430,10 +430,10 @@ fn fill_slot(
             }
         }
         // 重叠部分本来就是同符号 → 无操作。
-        Slot::Uniform(u) if *u == sym => {}
+        Slot::Uniform(u) if u.symbol() == sym => {}
         Slot::Uniform(u) => {
             // 升态：物化为均匀块后编辑（Uniform → Chunk 与事务同结算）。
-            let mut edit = uniform_chunk(*u).begin_edit();
+            let mut edit = uniform_chunk(u.symbol()).begin_edit();
             if let Some((mn, mx)) = write_range(&mut edit, lmin, lmax, sym)? {
                 let new = edit.publish();
                 *slot = if new.is_empty() {
@@ -609,7 +609,8 @@ impl<'m> ModelEdit<'m> {
         }
     }
 
-    /// 整块均匀填充：槽位 → `Uniform(sym)`，覆盖该块全部 32768 体素。
+    /// 用同一符号覆盖全部 32768 格。仅完整方块折叠为 `Uniform`；
+    /// 斜面等非完整形状保留实际符号，并物化为 `Chunk`。
     ///
     /// 这是 Uniform 槽位的产生路径（商超地基、同材质舱壁等大平面的快速
     /// 构造）；空气符号即整块清空（等价 [`ModelEdit::clear_block`]）。
@@ -618,9 +619,19 @@ impl<'m> ModelEdit<'m> {
             return self.clear_block(b);
         }
         let key = pack3(b.x, b.y, b.z);
+        let Some(full) = FullSymbol::new(sym) else {
+            // 整块填一种斜面不受旧块调色板是否已满影响。重填相同内容也不换版。
+            if !self.work.ledger.edited.contains_key(&key)
+                && self.slot_visible(b).is_some_and(|s| matches!(s, Slot::Chunk(c)
+                    if c.slot_of(sym).is_some_and(|i| usize::from(c.slots().count_of(i)) == crate::VOXELS)))
+            {
+                return Ok(());
+            }
+            return self.set_block(b, uniform_chunk(sym));
+        };
         // 已是目标均匀槽且本事务未编辑过该块 → 无操作。
         if !self.work.ledger.edited.contains_key(&key)
-            && self.slot_visible(b).is_some_and(|s| matches!(s, Slot::Uniform(u) if *u == sym))
+            && self.slot_visible(b).is_some_and(|s| matches!(s, Slot::Uniform(u) if *u == full))
         {
             return Ok(());
         }
@@ -630,7 +641,7 @@ impl<'m> ModelEdit<'m> {
         self.work.ledger.dirty.insert(key);
         self.ensure_contains(b);
         self.work.with_slot(&self.base, b, |slot| {
-            *slot = Slot::Uniform(sym);
+            *slot = Slot::Uniform(full);
         });
         note_block(&mut self.work.ledger, b, false);
         Ok(())
@@ -726,8 +737,8 @@ impl<'m> ModelEdit<'m> {
     ///
     /// 这是批量构造工具（地基、舱壁、实心盒等大平面的快速成型）：
     ///
-    /// - **整块覆盖**（重叠 = 整个 32³）→ `Uniform` 槽位快路径（O(1)/块，
-    ///   与 [`ModelEdit::set_block_uniform`] 同语义）；
+    /// - **整块覆盖**（重叠 = 整个 32³）→ 完整方块用 `Uniform` 快路径，
+    ///   其他非空气符号物化为 `Chunk`（见 [`ModelEdit::set_block_uniform`]）；
     /// - **部分覆盖** → 物化槽位后按块批量编辑（每块每事务至多一次 COW
     ///   复制，与 `set` 相同簿记）；已有同符号体素跳过；
     /// - `sym` 为空气等价于**清除该范围**；

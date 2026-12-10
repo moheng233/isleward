@@ -62,6 +62,17 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// Requested owned layout, not RSS: the Chunk value and both boxed allocations.
+    /// All metadata members are inline fixed-capacity arrays (no hidden heap storage).
+    /// Arc counters, when applicable, belong to the caller's source lease.
+    pub const MAX_REQUESTED_OWNED_BYTES: usize = core::mem::size_of::<Self>()
+        + core::mem::size_of::<ChunkMeta>()
+        + core::mem::size_of::<BodyStorage>();
+
+    pub const fn requested_owned_bytes(&self) -> usize {
+        Self::MAX_REQUESTED_OWNED_BYTES
+    }
+
     /// 全空气区块（版本 0、占用 0、索引全空）。
     pub fn empty() -> Self {
         let slots = SymbolTable::new();

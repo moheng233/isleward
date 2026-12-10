@@ -4,12 +4,34 @@
 //! 得到物理查询和渲染查询所需的全部信息。
 
 use crate::consts::SYMBOL_AIR;
+use crate::shape::Shape;
 
 /// 一个体素的完整身份。**零号符号恒为空气**（[`Symbol::AIR`]），
 /// 这让"整行/整平面是否为空"退化为"该段字节是否全零"，可用单条宽比较完成。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct Symbol(pub u16);
+
+/// 可作为均质实心区域值的符号。保留完整 `u16` 身份，不查询材质的光学属性。
+/// 私有字段防止安全调用方把空气、斜面或保留形状塞进均质槽。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(transparent)]
+pub struct FullSymbol(Symbol);
+
+impl FullSymbol {
+    pub const fn new(symbol: Symbol) -> Option<Self> {
+        if symbol.shape() == Shape::Full.as_u8() { Some(Self(symbol)) } else { None }
+    }
+
+    pub const fn with_material(material: u8) -> Self {
+        Self(Symbol::new(Shape::Full.as_u8(), material))
+    }
+
+    #[inline]
+    pub const fn symbol(self) -> Symbol {
+        self.0
+    }
+}
 
 impl Symbol {
     /// 空气符号（恒等于 0）。
@@ -68,6 +90,15 @@ mod tests {
         assert_eq!(Symbol::AIR, Symbol(0));
         assert!(Symbol::AIR.is_air());
         assert_eq!(Symbol::default(), Symbol::AIR);
+    }
+
+    #[test]
+    fn full_symbol_checks_shape_and_preserves_all_symbol_bits() {
+        for bits in 0..=u16::MAX {
+            let s = Symbol(bits);
+            assert_eq!(FullSymbol::new(s).map(FullSymbol::symbol),
+                (s.shape() == Shape::Full.as_u8()).then_some(s));
+        }
     }
 
     #[test]

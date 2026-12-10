@@ -197,7 +197,7 @@ mod tests {
     use crate::model::slot::Slot;
     use crate::model::Storage;
     use crate::model::slab::Slab;
-    use crate::symbol::Symbol;
+    use crate::symbol::FullSymbol;
 
     #[test]
     fn region_slot_index_row_major() {
@@ -212,8 +212,8 @@ mod tests {
     fn region_recount_and_empty() {
         let mut r = Region::empty();
         assert_eq!(r.occupied, 0);
-        *r.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
-        *r.slot_mut(I3::new(7, 7, 7)) = Slot::Uniform(Symbol::new(2, 2));
+        *r.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
+        *r.slot_mut(I3::new(7, 7, 7)) = Slot::Uniform(FullSymbol::with_material(2));
         assert_eq!(r.recount(), 2);
         // 清空 → 0（折叠判定）。
         *r.slot_mut(I3::new(0, 0, 0)) = Slot::Empty;
@@ -230,7 +230,7 @@ mod tests {
     fn lazy_region_clone_from_base() {
         // base：区域 (0,0,0) 有两个槽。
         let mut base_region = Region::empty();
-        *base_region.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
+        *base_region.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
         let mut base_rt = RegionTable::from_storage(&Storage::Slab(Slab::empty()));
         base_rt.regions.insert(RegionKey::encode(I3::ZERO), Arc::new(base_region));
         base_rt.occupied_blocks = 1;
@@ -259,11 +259,11 @@ mod tests {
         // base：区域 A 有 2 槽、区域 B 有 1 槽；总数 3。
         let mut base_rt = RegionTable::from_storage(&Storage::Slab(Slab::empty()));
         let mut a = Region::empty();
-        *a.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
-        *a.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
+        *a.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
+        *a.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
         a.occupied = 2;
         let mut b = Region::empty();
-        *b.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(Symbol::new(2, 2));
+        *b.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(FullSymbol::with_material(2));
         b.occupied = 1;
         base_rt.regions.insert(RegionKey::encode(I3::ZERO), Arc::new(a));
         base_rt.regions.insert(RegionKey::encode(I3::new(1, 0, 0)), Arc::new(b));
@@ -282,7 +282,7 @@ mod tests {
         let rk_b = RegionKey::encode(I3::new(1, 0, 0));
         {
             let r = work.region_mut(rk_b, &base);
-            *r.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(Symbol::new(2, 2));
+            *r.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(FullSymbol::with_material(2));
         }
         work.merge_base(&base);
         work.consolidate();
@@ -297,8 +297,8 @@ mod tests {
         let mut rt = RegionTable::from_storage(&Storage::Slab(Slab::empty()));
         let rk = RegionKey::encode(I3::ZERO);
         let mut region = Region::empty();
-        *region.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
-        *region.slot_mut(I3::new(5, 3, 2)) = Slot::Uniform(Symbol::new(2, 2));
+        *region.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
+        *region.slot_mut(I3::new(5, 3, 2)) = Slot::Uniform(FullSymbol::with_material(2));
         region.occupied = 2;
         rt.regions.insert(rk, Arc::new(region));
         let storage = Storage::RegionTable(rt);

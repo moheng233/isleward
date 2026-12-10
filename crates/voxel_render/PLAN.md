@@ -1,14 +1,77 @@
-# voxel_render 重构实施计划 v2
+# voxel_render — 正式渲染目标的迁移计划
 
-> 状态：旧原型迁移参考，不是当前架构入口。当前唯一架构与阶段验收见根 DESIGN.md / STATUS.md。
->
+> **2026-12-10。** 渲染规范以 [RENDERING](<../../RENDERING.md>) 为准；[DESIGN](<../../DESIGN.md>) 定义游戏与逻辑权威边界，[STATUS](<../../STATUS.md>) 记录项目进度及实测。本文说明本模块先交付什么，以及旧网格路径如何作为对照。
+
+<a id="m1-slice"></a>
+
+## M1 首个切片：用 64-Tree 绘出单实体，与 MeshCell 逐像素核对
+
+**状态：首绘已实现，树对独立几何通过；原三方严格门禁未通过。** [GPU 诊断切片](src/gpu/tree64/mod.rs)从有界 Node/Brick Arena 读取数据；代理盒只界定待求交区间，输出实表面深度。本机 M4 / MoltenVK 两次独立冻结回放中，9 视角、33,557 像素的 B/R 均零差；原网格 A0 与 B、R 各有 144 个不同像素，其中有无法同时满足两侧深度阈值的实测反例。[门槛、退出码、原始坐标与原因](../../reports/storage16-tree-m1-20261209/REPORT.md)。以下是原验收要求，并未放宽。
+
+1. **锁定比较输入。** A（CPU MeshCell 参考）和 B（GPU 树前端）使用同一实体的同一份不可变体素快照与材质表版本、同一刚体位姿、相机、Reverse-Z 投影和采样中心。A、B 分开渲染，以独立解析求交结果核对两者。
+2. **让 B 独立产生命中。** 建立实体局部 Sector 根，将 64-Tree 节点与 Brick 载荷写入各自有容量上限的 Arena；先用 `4³` 叶覆盖空、均质、混合内容。光栅化 Brick-Proxy，沿盒内有界射线做 DDA，并对非完整方块做解析求交。输出可读回的命中／未命中、命中点 Reverse-Z 深度、实体局部面、MaterialID 及同一坐标系的表面法线。溢出、漏画或不支持的输入须显式报告，不静默换回 A。
+3. **逐像素验收。** 对照方块、斜面、内外转角、负坐标和跨 Brick 边界的固定视角，包含近平面切盒、相机在盒内。记录快照标识、设备／后端和视口；先约定平深度与共享边的归属、深度和法线角容差。覆盖、命中面或材质不一致，或命中深度、法线超差，均记为失败，保存差异计数和像素位置。分别记录静态与编辑时的 Node/Brick 字节高水位，不用已有几何页容量代替树的占用。
+
+切片可用单队列、不透明、单实体隔离正确性，但不替代[完整 M1](<../../RENDERING.md#m1>) 的轻量 RDG（瞬态别名及 `--force-single-queue`）、常驻线程与双遍 HZB、保守深度、远景 64-bit `atomicMax`、统一 64-bit V-Buffer 与 Tile 分桶。[M2](<../../RENDERING.md#m2>) 仅有网格整组编辑／驻留机制可复用，尚无树根切换与装饰合流验收；[M3](<../../RENDERING.md#m3>) 尚无主路径验收。两张桌面目标卡的性能均待实测。
+
+**下一轮研发只做[实体内首交 HDDA 的四视图对照](HDDA_EXPERIMENT.md)。** 在同一动态回放上分离遍历方式与逐视图剔除，优先核对已知覆盖差异，再决定是否继续投入无网格主前端。MeshCell 仍为产品默认；此实验不取消上面的 M1 原验收。
+
+## 历史归档：网格基线与 v2 计划
+
+从此至文末保留 D 系列与 v2（Phase A–I）的设计、原始实测和失败记录。**D3 GPU 驻留不是正式 M3；旧 CPU Greedy、G-Buffer、Forward+ 与手工 Pass 是当时实现或设想，均非与正式架构并列的产品路线。** [网格编辑基线](<../../reports/foreground-edit-vulkan-20261208/REPORT.md>) 的 `N+2` 观测和版本／像素校验可用于后续延迟对照，无需先定位该延迟才开始 M1 首切片。
+
+## D3 首步：GPU 驻留与本机 Vulkan（2026-12-08）
+
+当前 [SceneRenderer](src/gpu/scene.rs) 使用[共享几何页](src/gpu/arena.rs)、[预算分片上传](src/gpu/scene/upload.rs)与[按真实完成切换和回收](src/gpu/scene/residency.rs)。17,684 个几何 Cell 在 Apple M4 / MoltenVK 下全部驻留，GPU 改色经过版本和像素双重核验。主路仍是 LOD0、不透明、逐 Cell draw；跨实体拆合事务、整机 VRAM 预算和桌面独显认证不在本轮范围。[本机结果与复跑协议](<../../reports/gpu-residency-vulkan-20261208/REPORT.md>)。
+
+## 第二轮独立最终复验（2026-10-21）
+
+本轮唯一测试/benchmark/docs写者冻结新compiled源码/config与新binary后严格串行复验：Clippy及指定release runtime24/sceneCPU107（scheduler32/kernel8）/public9/root54/GPU1全部通过；GPU1实际Apple M4/Metal64×64，固定build=debug文案以Cargo --release为准。新产物SHA-256 `497e35be38019b94d03273bb97e6435bdda5f8ee2dc9985a1f3f9c446b591235`，不是首轮binary。见 [第二轮自包含报告](<../../reports/acceptance-20261021-recheck/REPORT.md>)。
+
+首轮在Scene512MiB容量阻断的 [失败报告](<../../reports/acceptance-20261021-final/REPORT.md>) 及整目录原样保留。owner随后只在 [input_view](<src/scene/input_view.rs>) 用Arc<ActiveBoundary>代替MeshArtifact持有，page共享且不重复计payload；[staging](<src/scene/publication/staging.rs>) 原artifact循环累计boundary bytes供O(1)预付；[artifact](<src/scene/artifact.rs>) 仅cfgtest辅助。25mesh测试geometry26,259,614B/boundary21,744B/retained69,536B且最后0，不能当大岛估计。本轮未改生产、budget、fixture或Git、未workspacefmt。
+
+真实fixture仍4096×3072×120vox/512×384×15m、岛20,742+4×24=20,838非空block；宿主cell/page/empty既有65,536，通用Scene defaultempty4096。Scene512MiB、scheduler snapshot16MiB/scratch4MiB/result64MiB未变。stationary120ticks smoke exit0但未收敛；stationary/moving/far-origin moving各在41.309197/41.142145/41.186300s首次CPU收敛并稳定2.001049/2.002355/2.011912s，全部exit0；附加unpaced首次28.189930s+稳定2.000218s通过。最终geometry17,684cells不是20,838blocks，发布groups20,838；完整运行终态scheduler/host/runtime工作均0，无周期预算阻断观测，不证明采样间从无backpressure。
+
+五阶段loading/stable/overall p50/p95/p99/max、main wall/worker累计、quota/highwater/blocked/taskterminal、stdout/stderr/time与RSS/footprint分列表见 [新报告](<../../reports/acceptance-20261021-recheck/REPORT.md>)；全系统ps核验受限、1Hz RSS unavailable，未手动重试绕过。normal COUNT1/epochCOUNT8/Model bytesNone不等于RSS。camera源码/单测证据与runtime not_runtime_verified分开，moving通过不是逐priority轨迹证明。CPU atomic≠D3 GPU upload/active；Metal≠Vulkan，不宣称GPU大岛性能。
+
+## 首轮统一验收历史（2026-10-21，失败原样保留）
+
+以下为边界轻量化前首轮历史结果，不覆盖上方新源码复验。
+
+冻结源码、严格串行 release 复验：runtime24、scene CPU105（scheduler32/kernel8）、public publication_integrity9、完整根 lib54（Demo46+host6+island/root2），均通过；严格库级 no-deps clippy、release 示例构建、diff check exit0。GPU场景1项真跑 Apple M4/Metal，未 skip，不代表 Vulkan 或 GPU 性能。
+
+真实 fixture4096×3072×120vox / 512×384×15m +4载具，runtime 确认岛20742非空block、总20838。120ticks smoke exit0但未收敛；完整 stationary/60Hz/timeout120/stable2 在 Scene 原512MiB CPU请求容量下 `ResultBytes required537208188 > limit536870912`，120秒仍未收敛、exit1，**最终统一验收不通过**。Scene默认empty4096，但冻结大岛宿主既有cell/page/empty覆盖均65536；本轮全部hard limits未改，未缩小fixture。moving/far-origin/unpaced按语义阻断未执行。
+
+完整五阶段loading/stable/overall表、main wall vs worker累计、首次CPU可见、真peak RSS及最小复现见 [统一验收报告](../../reports/acceptance-20261021-final/REPORT.md)；保留首个 [失败stdout](../../reports/acceptance-20261021-final/converge-stationary.stdout.log) / [time与错误](../../reports/acceptance-20261021-final/converge-stationary.time-stderr.log)。input view owner保守重计属于Scene requested capacity，不是RSS；源ModelVersion normal COUNT1/epoch COUNT8 bytes=None不是字节硬界。`extract`是blocking compatibility，正常runtime `extract_with_camera`走BG；同config旧frozen revision单调发布合同不变。moving排序仅源码/单测证据，未获runtime验收；headless无GPU，tick不是GPU帧，D3 upload/active协议未完成。
+
+[本轮逐处机械lint修正](../../reports/acceptance-20261021-final/MECHANICAL_CHANGES.md)与[冻结指纹](../../reports/acceptance-20261021-final/source-freeze.json)完整记录；没有语义重写、自动扩额或依赖新增。
+
+## 历史重构快照（2026-10-20，未运行集成验收）
+
+以下“本轮”“当前”“待测”均指2026-10-20的历史文档快照，不覆盖上方2026-10-21结果。
+
+本轮只修正文档，不构建、不测试、不修改代码或 Git 提交。基于 `fix/voxel-demo-scheduling` / `c120cc7` 的多个成员仍在并行实现；下列源码接口是实现中状态，不是发布或测量结论。
+
+- 当前 [岛屿生成器](../../src/demo/island.rs) 是 **4096×3072×120 格 / 512×384×15 m、4 载具**；旧 512×384×120 格 / 64×48×15 m 场景及 360 Cell、builds=13、120 帧 494 任务完成、首次允许阻塞均只属于旧小岛夹具。用户 20,742 非空 block 仍待独立大岛运行确认，不能写成实测。
+- [输入模块](src/scene/input.rs) 已有七 slot 冻结及 slot/Chunk 保守持有计量；[调度器](src/scene/scheduler.rs) 已有后台 prepare/localize/plan 和完成通知推进。旧主线程固定数组复制、同步计划或必须逐帧续派发描述是历史快照，当前行为和开销待集成后测量。
+- [产物模块](src/scene/artifact.rs) 已出现 Uniform/Runs/dense 精确中心/halo 平面；目标是保留反事实接触响应，不是只存哈希或双侧当前 output。Full/Full 与 Air/Air 当前双侧输出同为空，换 Air 邻居后响应不同，不能以 output 相同丢掉中心信息。
+- [场景层](src/scene.rs) 当前默认 Cell、页水位、empty Cell 数量限额均为 4096，`LoadingMode` 包含 `Progressive` 和 strict `ClosedGroups`，CPU 请求容量默认 512 MiB；[大岛宿主](../../src/demo.rs) 将 Cell/页水位覆盖为 65,536。新增 empty/模式字段与宿主接入仍需统一核对，不凭旧限额或当前接口存在宣称通过；请求容量不是 allocator/RSS。
+- [CPU 发布层](src/scene/publication.rs)、[CellStore](src/scene/publication/store.rs) 和 [配置 staging](src/scene/publication/staging.rs) 正在重构。目标按根 DESIGN §4.3.1：同 config 冻结批次保证完成、总等待从建批计量并分层、新 config 独立 epoch 分批暂存后完整原子切换，双份预算不足旧代不动。strict 超大原子组显式阻塞，不能静默拆分；Progressive 未知邻居策略与 strict 保证必须分开报告。
+- **D2.5 不是完全未做**：已有 CPU 冻结组/接收发布双校验和历史局部回归；本轮新存储/压缩/加载模式/staging 待集成。**D3 仍未完成**：CPU publication 不等于整组 GPU 分批上传完成、上传后重验、GPU active 原子切换或真实完成回收。
+- [窗口宿主](../../src/demo_host.rs) 初始和逐帧均 Deferred；新 [options](../../src/demo_host/options.rs)、[metrics](../../src/demo_host/metrics.rs)、[headless](../../src/demo_host/headless.rs) 已新增 wall-time 收敛/稳定观察与可选 pacing，仍待集成运行。旧固定 tick 加 yield_now 没有 wall pacing/收敛判据，不是大岛收敛或帧率证据；headless 无 GPU，tick 不是 GPU 帧，RSS 是采样值。
+- 当前大岛 **收敛、帧耗时、内存验收尚未完成**。后续稳定代码后统一串行 release 实测，字段与已存在参数的待执行命令见根 STATUS §3.1；不编造参数或数字。Darwin 27/arm64、历史 M4/Metal 仅开发验证，最终产品仅桌面 Vulkan，Vulkan 尚未验收。
+
+以下 D1–D2.5 小节保留各次交付历史，其中“尚未完成”均是当时快照；当前范围以上文和根 STATUS 为准。§1 起的 v2 阶段、GBuffer/自适应跨 Cell 合并/实体 buffer 等只作旧原型材料，不覆盖根 DESIGN 的新契约。
+
+## 旧 v2 背景（历史目标，非当前实现状态）
+
 > 版本：v2（2026-08-09），替代 v1（GPU G0-G6 平面展开/合并路线）。
 >
 > 目标：把当前“CPU 在 render tile 内直接二维贪婪、GPU 按 tile 直接绘制”的实现，重构为“**CPU 直接矩形生成 + 自适应实体合并 + 全局调度**”的架构：编辑时直接从体素生成矩形 IR，模板实例 CPU 预展开为三角形，GPU 只做 Vertex Pulling 矩形绘制、预展开模板三角形绘制、compute 剔除 + indirect、GBuffer 输出。
 >
 > 本文保留旧原型的数据结构与迁移背景，不再约束新运行时；本文旧阶段编号不等于根 STATUS 的 D1–D5。
 
-## D1 当前入口（2026-10-19）
+## D1 历史入口（2026-10-19）
 
 - `bootstarp_render::scene` 管理通用场景身份、generation、刚体位姿和边界，不反向依赖 voxel。
 - `voxel_render::scene` 提供 `CellCoord`、`GridVertex`、不可变 `ContentRequest`、Cell-local 边界和 CPU 几何仓库，初期 Profile32 与 Brick 一一对应；内容更新暂按实体完整构建，不宣称已实现 D2 有界调度。
@@ -69,11 +132,11 @@
 - `CellBatchTarget`仅保存entity/revision/config/baseline/有序Cell集合；`from_target`由target revision推导中心+六面依赖并要求完全相等，不能表达兼容的混合revision。`take_ready/acknowledge`不是兼容性证明；`accept_cells/publish_cells`仍严格最新revision及baseline双校验。D2.5须扩展接收描述符与每Cell active/building状态，并在Demo pending/接收/发布处组建受影响共享边界的最小提交组；不能将旧结果重包装为新revision，或超时后强行分组发布。D2.5仍未完成。
 - 本轮实际重跑：调度13项通过，后续零槽扩展窄测试通过；最终`cargo test -p voxel_render -p isleward --all-targets`库178/4、确定性集成4项、所有基准测试模式和示例通过。D2.3独立精确几何/材质及Apple M4/Metal参考保持通过。headless远原点120帧33/33且所有构建额度归零；库级严格no-deps clippy通过，全目标严格仅旧bake:665/gpu::scene:225阻断。四新增模块rustfmt与编辑器诊断通过；完整命令/首次复现记录见session交接。无新依赖/agent/commit，未测物理峰值/优化性能/Vulkan/窗口交互/提交组。
 
-## D2.5 当前入口与背压修复（2026-10-20）
+## D2.5 CPU 交付入口与背压修复（历史快照，2026-10-20）
 
 - `CellCommitGroup::from_frozen`、`validate_frozen_result` 和 `accept_commit_group/publish_commit_group` 已接真实宿主：同组输入冻结，边界输出与材质所有权决定有向依赖和强连通原子组；接收/发布重验 generation、配置与版本水位。超时只提权，保留旧组。CPU 发布不等于 GPU active，实际上传后重验交接仍待 D3。
 - `VoxelScene::cell_input_page` 使用续页游标，每页扫描最多 32 个初始坐标，并扩展必要的跨页邻居；最多同时冻结 512 Cell。页不是提交边界。持续编辑不重启扫描，页面同版本，整轮完成只推进扫描开始时的保守水位，之后再追赶新编辑。配置迁移期间保留旧整轮基线；完成页以轻量水位释放空产物墓碑，逐 Cell 水位继续拒绝旧结果。
-- 当前硬容量：scheduler 默认 desired=4096、queue=8、inflight=2、result_slots=4，几何字节沿 D2.4；宿主 frozen/building 各 64 MiB，页完成水位全局 4096 项，每实体 active 非空 Cell 4096，瞬时空墓碑全局 512。单闭包/原子组超过硬容量要明确阻塞，不拆组或自动提高上限。全模型快照只在受控提取侧短暂持有，worker 仍只拿局部冻结输入；布局计量不是 RSS。
+- 该交付快照的硬容量：scheduler 默认 desired=4096、queue=8、inflight=2、result_slots=4，几何字节沿 D2.4；宿主 frozen/building 各 64 MiB，页完成水位全局 4096 项，每实体 active 非空 Cell 4096，瞬时空墓碑全局 512。单闭包/原子组超过硬容量要明确阻塞，不拆组或自动提高上限。全模型快照只在受控提取侧短暂持有，worker 仍只拿局部冻结输入；布局计量不是 RSS。
 - `MeshScheduler::park_oversized` 将绝对超限但无在途/held 结果的需求交回宿主 pending，保留脏状态和原组等待起点，使有限 desired 槽让给可构建 Cell；硬预算恢复后重试。宿主不再把可恢复预算阻塞当正常帧失败。
 - `Demo::update_builds(requests, camera, BuildDeadline)` 是帧入口。ThisFrame 将传入 Cell 的冻结批次提交全局 `Render` 任务组，等待本组后发布，不排空背景；`Demo::apply_edit(entity, source_revision)` 投影局部编辑及必要边界闭包，历史缺失显式返回 `EditHistoryMissing`。前台几何预算独立于背景额度，硬超限不自动转为 Deferred。`Demo::build` 仅为显式离线排空工具。运行时持有共享 `bootstarp_tasks::TaskScheduler`，逻辑/渲染/后台共用 Rayon 池；MeshScheduler 只接收执行句柄，不拥有 worker。全局任务完成会自主续派发，但 Deferred 的领域准入仍每帧最多 2 任务、发布 2 原子组，几何额度释放后自主准入、摄像机距离优先及增量发布尚未完成；D3 上传预算与实际 GPU active 仍待接入。这不是毫秒时限承诺。
 - 新增宿主回归：300,000 B scratch/单 desired 槽的大任务不阻塞小任务；零帧配额与本帧必须就绪；513 Cell 固定页/单槽完整构建及删除；34 Cell 跨页接触链及配置切换；65 Cell 连续编辑/历史淘汰期间后续页进展。完整命令与当前限制以根 STATUS 为准，旧小节结果只作历史记录。

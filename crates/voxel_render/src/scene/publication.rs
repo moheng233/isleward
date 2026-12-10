@@ -1,5 +1,12 @@
-//! CPU publication protocol. A commit retains its identity across a future GPU
-//! upload; upload completion must call publish_commit_group, which revalidates.
+mod store;
+pub use store::CellStore;
+mod staging;
+pub(super) use staging::StagingEpoch;
+pub use staging::{StagingEpochId, StagingStatus, StagingDiscoveryWork, PreparedStagingDiscovery,
+    StagingPrepareWork, PreparedEpochCommit, StagingRetirementWork};
+pub(crate) use store::EntityCellMap;
+
+// CPU publication protocol. Upload completion must revalidate.
 
 use std::sync::Arc;
 
@@ -53,6 +60,11 @@ impl CellCommitGroup {
         })
     }
 
+    /// Verifies artifacts against clones of the exact captured inputs, whether
+    /// still Frozen or converted to Local by a worker. Recapturing equal samples
+    /// is deliberately not equivalent: use `new` for the conservative legacy
+    /// model/boundary-validation path. The private token certifies input origin,
+    /// not geometry coverage, which remains the kernel's responsibility.
     pub fn from_frozen(
         id: CommitGroupId,
         target: CellBatchTarget,
@@ -67,10 +79,7 @@ impl CellCommitGroup {
                 .artifacts()
                 .get(index)
                 .ok_or(VoxelSceneError::InvalidArtifact)?;
-            if !input.is_local()
-                || input.dependencies() != artifact.dependencies()
-                || &BoundarySamples::capture(input) != artifact.boundary()
-            {
+            if !artifact.matches_input(input) {
                 return Err(VoxelSceneError::InvalidArtifact);
             }
             count += 1;
@@ -111,16 +120,18 @@ impl CellCommitGroup {
 
 impl VoxelScene {
     pub fn active_cell(&self, entity: RenderHandle, cell: CellCoord) -> Option<&Arc<MeshArtifact>> {
-        self.committed_cells.get(&(entity, cell)).or_else(|| self.loaded_empty_cells.get(&(entity, cell))).or_else(|| {
-            self.instances
-                .get(entity)
-                .ok()?
-                .geometry
-                .and_then(|handle| self.geometry(handle))?
-                .cells
-                .iter()
-                .find(|artifact| artifact.identity().cell == cell)
-        })
+        self.committed_cells
+            .get(&(entity, cell))
+            .or_else(|| self.loaded_empty_cells.get(&(entity, cell)))
+            .or_else(|| {
+                self.instances
+                    .get(entity)
+                    .ok()?
+                    .geometry
+                    .and_then(|handle| self.geometry(handle))?
+                    .cells
+                    .lookup(cell)
+            })
     }
 
     fn validate_cell_stamp(
@@ -176,7 +187,7 @@ impl VoxelScene {
         model: &VoxelModel,
     ) -> Result<(), VoxelSceneError> {
         self.validate_cell_stamp(input.dependencies(), artifact, model)?;
-        if !input.is_local() || &BoundarySamples::capture(input) != artifact.boundary() {
+        if !artifact.matches_input(input) {
             return Err(VoxelSceneError::InvalidArtifact);
         }
         Ok(())
@@ -214,6 +225,11 @@ impl VoxelScene {
         group: &CellCommitGroup,
         model: &VoxelModel,
     ) -> Result<(), VoxelSceneError> {
+        let members: std::collections::BTreeMap<_, _> = group
+            .artifacts()
+            .iter()
+            .map(|artifact| (artifact.cell.0.to_array(), artifact))
+            .collect();
         for artifact in group.artifacts() {
             if group.frozen {
                 self.validate_cell_stamp(artifact.dependencies(), artifact, model)?;
@@ -222,12 +238,11 @@ impl VoxelScene {
             }
             for (face, offset) in FACE_OFFSETS.iter().enumerate() {
                 let neighbor_cell = CellCoord(artifact.cell.0 + *offset);
-                let neighbor = group
-                    .artifacts()
-                    .iter()
-                    .find(|candidate| candidate.cell == neighbor_cell)
+                let neighbor = members
+                    .get(&neighbor_cell.0.to_array())
+                    .copied()
                     .or_else(|| self.active_cell(group.id.entity, neighbor_cell));
-                if self.progressive_loading && neighbor.is_none() {
+                if self.is_progressive_loading() && neighbor.is_none() {
                     continue;
                 }
                 if neighbor.is_some_and(|neighbor| {
@@ -256,89 +271,193 @@ impl VoxelScene {
             .get(entity)?
             .geometry
             .and_then(|handle| self.geometry(handle));
-        let retained = previous.map_or(0, |geometry| {
-            geometry
-                .cells
-                .iter()
-                .filter(|artifact| !group.cells().contains(&artifact.cell))
-                .count()
-        });
-        let required_cells = retained
-            + group
-                .artifacts()
-                .iter()
-                .filter(|artifact| !artifact.is_empty())
-                .count();
-        let required_tombstones = self
-            .committed_cells
-            .keys()
-            .filter(|&&(owner, cell)| owner != entity || !group.cells().contains(&cell))
-            .count()
-            + group
-                .artifacts()
-                .iter()
-                .filter(|artifact| artifact.is_empty())
-                .count();
-        let cell_limit = self.metadata_limits.cells_per_entity;
-        if required_cells > cell_limit || required_tombstones > 512 {
-            return Err(VoxelSceneError::BudgetBlocked(super::BudgetBlocked {
-                kind: super::BudgetKind::Metadata,
-                required: if required_cells > cell_limit {
-                    required_cells
-                } else {
-                    required_tombstones
-                },
-                limit: if required_cells > cell_limit { cell_limit } else { 512 },
-            }));
-        }
         let revision = previous.map_or(0, |geometry| geometry.revision);
-        let mut cells = Vec::with_capacity(required_cells);
-        if let Some(previous) = previous {
-            cells.extend(
-                previous
-                    .cells
-                    .iter()
-                    .filter(|artifact| !group.cells().contains(&artifact.cell))
-                    .cloned(),
-            );
+        // No mixed-config active geometry. Configuration changes use staging epochs.
+        if previous.is_some_and(|geometry| geometry.config != group.batch.config()) {
+            return Err(VoxelSceneError::ConfigurationMismatch);
         }
-        cells.extend(
-            group
-                .artifacts()
-                .iter()
-                .filter(|artifact| !artifact.is_empty())
-                .cloned(),
-        );
-        cells.sort_by_key(|artifact| artifact.cell.0.to_array());
-        let mut bounds = None;
-        for artifact in &cells {
-            let local = artifact.bounds().ok_or(VoxelSceneError::InvalidArtifact)?;
-            let origin = artifact.cell.origin_meters();
-            let cell_bounds =
-                bootstarp_render::scene::Bounds::new(local.min + origin, local.max + origin)?;
-            bounds = Some(
-                bounds.map_or(cell_bounds, |existing: bootstarp_render::scene::Bounds| {
-                    existing.union(cell_bounds)
-                }),
-            );
-        }
-        let config = previous.map_or(group.batch.config(), |geometry| geometry.config);
-        let handle = self.install_geometry(EntityGeometry {
+        self.apply_cell_delta(
             entity,
             revision,
-            config,
-            cells,
-            bounds,
-        })?;
-        for artifact in group.batch.artifacts {
-            self.loaded_empty_cells.remove(&(entity, artifact.cell));
+            group.batch.config(),
+            group.batch.artifacts,
+        )
+    }
+
+    pub fn is_progressive_loading(&self) -> bool {
+        self.progressive_loading || self.loading_mode == super::LoadingMode::Progressive
+    }
+
+    // HashMap capacity is retained on deletion. Charge a conservative per-slot
+    // allowance (payload + control/alignment), including spare buckets.
+    fn empty_slot_bytes() -> usize {
+        2 * (std::mem::size_of::<((RenderHandle, CellCoord), Arc<MeshArtifact>)>() + 16)
+    }
+    fn watermark_slot_bytes() -> usize {
+        2 * (std::mem::size_of::<((RenderHandle, CellCoord), super::ContentBaseline)>() + 16)
+    }
+    pub(super) fn hash_growth_bytes(capacity: usize, needed: usize, slot_bytes: usize) -> usize {
+        if needed <= capacity {
+            0
+        } else {
+            // Rust's table grows by powers of two; 4x needed also covers the
+            // minimum allocation and load factor. This is an admission upper bound.
+            needed
+                .saturating_mul(4)
+                .saturating_sub(capacity)
+                .saturating_mul(slot_bytes)
+        }
+    }
+    pub fn cpu_owned_bytes(&self) -> usize {
+        self.active_cpu_bytes
+            + self.empty_cpu_bytes
+            + (self.committed_cells.capacity() + self.loaded_empty_cells.capacity())
+                * Self::empty_slot_bytes()
+            + self.page_watermarks.capacity() * Self::watermark_slot_bytes()
+            + self.staging.capacity()
+                * 2
+                * (std::mem::size_of::<(RenderHandle, StagingEpoch)>() + 16)
+            + self.staging_inflight_cpu_bytes()
+            + self.input_ledger.load(std::sync::atomic::Ordering::Acquire)
+            + self.input_roots.capacity() * Self::input_slot_bytes()
+            // Shared empty-root counter and global prepaid counter Arcs
+            // (requested layouts, including conservative padding).
+            + 8 * std::mem::size_of::<usize>()
+    }
+
+    pub(super) fn check_cpu_budget(&self, required: usize) -> Result<(), VoxelSceneError> {
+        if required > self.cpu_budget_bytes {
+            return Err(VoxelSceneError::BudgetBlocked(super::BudgetBlocked {
+                kind: super::BudgetKind::ResultBytes,
+                required,
+                limit: self.cpu_budget_bytes,
+            }));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_cell_delta(
+        &mut self,
+        entity: RenderHandle,
+        revision: u64,
+        config: super::BuildConfig,
+        artifacts: Vec<Arc<MeshArtifact>>,
+    ) -> Result<GeometryHandle, VoxelSceneError> {
+        let instance = self.instances.get(entity)?;
+        let instance_revision = instance.revision;
+        let handle = instance.geometry;
+        let previous = handle.and_then(|handle| self.geometry(handle));
+        if previous.is_some_and(|geometry| geometry.config != config) {
+            return Err(VoxelSceneError::ConfigurationMismatch);
+        }
+        let mut count = previous.map_or(0, |geometry| geometry.cells.len());
+        let mut required = self.cpu_owned_bytes();
+        let mut tombstones = self.committed_cells.len() + self.loaded_empty_cells.len();
+        let mut new_committed = 0usize;
+        for artifact in &artifacts {
+            if artifact.identity().entity != entity || artifact.identity().config != config {
+                return Err(VoxelSceneError::InvalidArtifact);
+            }
+            if let Some(previous) = previous.and_then(|g| g.cells.lookup(artifact.cell)) {
+                count -= 1;
+                required = required.saturating_sub(previous.memory().owned_capacity_bytes);
+            }
+            if let Some(old) = self.committed_cells.get(&(entity, artifact.cell)) {
+                tombstones -= 1;
+                required = required.saturating_sub(old.memory().owned_capacity_bytes);
+            }
+            if let Some(old) = self.loaded_empty_cells.get(&(entity, artifact.cell)) {
+                tombstones -= 1;
+                required = required.saturating_sub(old.memory().owned_capacity_bytes);
+            }
             if artifact.is_empty() {
+                tombstones += 1;
+                new_committed += usize::from(!self.committed_cells.contains_key(&(entity, artifact.cell)));
+            } else {
+                count += 1;
+                let local = artifact.bounds().ok_or(VoxelSceneError::InvalidArtifact)?;
+                bootstarp_render::scene::Bounds::new(
+                    local.min + artifact.cell.origin_meters(),
+                    local.max + artifact.cell.origin_meters(),
+                )?;
+            }
+            required = required.saturating_add(artifact.memory().owned_capacity_bytes);
+        }
+        let old_count = previous.map_or(0, |g| g.cells.len());
+        required = required
+            .saturating_sub(previous.map_or(0, |_| CellStore::metadata_bytes_for(old_count)))
+            .saturating_add(CellStore::metadata_bytes_for(count))
+            .saturating_add(self.committed_cells.growth_bytes(entity, new_committed, Self::empty_slot_bytes()));
+        if handle.is_none() {
+            required += std::mem::size_of::<CellStore>();
+        }
+        if count > self.metadata_limits.cells_per_entity
+            || tombstones > self.metadata_limits.empty_cells
+        {
+            return Err(VoxelSceneError::BudgetBlocked(super::BudgetBlocked {
+                kind: super::BudgetKind::Metadata,
+                required: if count > self.metadata_limits.cells_per_entity {
+                    count
+                } else {
+                    tombstones
+                },
+                limit: if count > self.metadata_limits.cells_per_entity {
+                    self.metadata_limits.cells_per_entity
+                } else {
+                    self.metadata_limits.empty_cells
+                },
+            }));
+        }
+        self.check_cpu_budget(required)?;
+        let before_root = self.cpu_owned_bytes();
+        let input_root = self.input_delta_root(entity, &artifacts)?;
+        self.check_cpu_budget(required.saturating_add(self.cpu_owned_bytes().saturating_sub(before_root))
+            .saturating_add(self.input_outer_growth(entity)))?;
+        // All fallible validation/budget checks precede mutation.
+        let handle = if let Some(handle) = handle {
+            handle
+        } else {
+            self.install_geometry(EntityGeometry {
+                entity,
+                revision,
+                config,
+                cells: CellStore::default(),
+                bounds: None,
+            })?
+        };
+        let geometry = self
+            .geometries
+            .get_mut(&handle)
+            .expect("validated geometry");
+        let old_bytes = geometry.cells.owned_capacity_bytes();
+        for artifact in &artifacts {
+            geometry.cells.insert(Arc::clone(artifact));
+        }
+        geometry.bounds = geometry.cells.bounds();
+        geometry.revision = revision;
+        geometry.config = config;
+        self.active_cpu_bytes =
+            self.active_cpu_bytes - old_bytes + geometry.cells.owned_capacity_bytes();
+        self.instances
+            .publish_geometry(entity, instance_revision, Some(handle), geometry.bounds)
+            .expect("prevalidated instance");
+        for artifact in artifacts {
+            for old in [
+                self.loaded_empty_cells.remove(&(entity, artifact.cell)),
+                self.committed_cells.remove(&(entity, artifact.cell)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.empty_cpu_bytes -= old.memory().owned_capacity_bytes;
+            }
+            if artifact.is_empty() {
+                self.empty_cpu_bytes += artifact.memory().owned_capacity_bytes;
                 self.committed_cells
                     .insert((entity, artifact.cell), artifact);
-            } else {
-                self.committed_cells.remove(&(entity, artifact.cell));
             }
         }
+        self.input_roots.insert(entity, input_root);
         Ok(handle)
     }
 
@@ -371,6 +490,26 @@ impl VoxelScene {
                 limit: self.metadata_limits.page_watermarks,
             }));
         }
+        let moved_empty = target
+            .cells
+            .iter()
+            .filter(|&&cell| self.committed_cells.contains_key(&(target.entity, cell)))
+            .count();
+        let input_root = self.input_page_root(target, cursor.is_done().then_some(cursor.epoch_revision()))?;
+        let moved_empty = if cursor.is_done() {
+            let instance = self.instances.get(target.entity)?;
+            if cursor.epoch_revision() > instance.revision || target.config != self.build_config
+                || instance.geometry.and_then(|h| self.geometry(h)).is_some_and(|g| g.revision > cursor.epoch_revision()) {
+                return Err(SceneError::RevisionRegression.into());
+            }
+            self.committed_cells.entity_len(target.entity)
+        } else { moved_empty };
+        self.check_cpu_budget(
+            self.cpu_owned_bytes()
+                .saturating_add(self.input_outer_growth(target.entity))
+                .saturating_add(self.page_watermarks.growth_bytes(target.entity, additional, Self::watermark_slot_bytes()))
+                .saturating_add(self.loaded_empty_cells.growth_bytes(target.entity, moved_empty, Self::empty_slot_bytes())),
+        )?;
         for &cell in &target.cells {
             self.page_watermarks.insert(
                 (target.entity, cell),
@@ -380,10 +519,9 @@ impl VoxelScene {
                     config: target.config,
                 },
             );
-            if let Some(artifact) = self.committed_cells.remove(&(target.entity, cell))
-                && self.progressive_loading
-            {
-                self.loaded_empty_cells.insert((target.entity, cell), artifact);
+            if let Some(artifact) = self.committed_cells.remove(&(target.entity, cell)) {
+                self.loaded_empty_cells
+                    .insert((target.entity, cell), artifact);
             }
         }
         if cursor.is_done() {
@@ -391,10 +529,11 @@ impl VoxelScene {
             completed.cells.clear();
             completed.revision = cursor.epoch_revision();
             self.finish_cell_epoch(&completed)?;
-            self.page_watermarks.retain(|(owner, _), stamp| {
-                *owner != target.entity || stamp.revision > cursor.epoch_revision()
+            self.page_watermarks.retain_entity(target.entity, |_, stamp| {
+                stamp.revision > cursor.epoch_revision()
             });
         }
+        self.input_roots.insert(target.entity, input_root);
         Ok(())
     }
 
@@ -418,12 +557,23 @@ impl VoxelScene {
                 entity,
                 revision,
                 config: target.config,
-                cells: Vec::new(),
+                cells: CellStore::default(),
                 bounds: None,
             })?;
             return Ok(());
         }
         let geometry = instance.geometry.ok_or(VoxelSceneError::InvalidArtifact)?;
+        let completed: Vec<_> = self
+            .committed_cells
+            .entity_iter(entity)
+            .filter_map(|(&(_, cell), artifact)| {
+                (artifact.identity().revision <= revision).then_some(cell)
+            })
+            .collect();
+        self.check_cpu_budget(
+            self.cpu_owned_bytes()
+                .saturating_add(self.loaded_empty_cells.growth_bytes(entity, completed.len(), Self::empty_slot_bytes())),
+        )?;
         let geometry = self
             .geometries
             .get_mut(&geometry)
@@ -433,9 +583,14 @@ impl VoxelScene {
         }
         geometry.revision = revision;
         geometry.config = target.config;
-        self.committed_cells.retain(|(owner, _), artifact| {
-            *owner != entity || artifact.identity().revision > revision
-        });
+        // Empty output can be an occluded solid Cell, never substitute AIR.
+        for cell in completed {
+            let artifact = self
+                .committed_cells
+                .remove(&(entity, cell))
+                .expect("selected entry");
+            self.loaded_empty_cells.insert((entity, cell), artifact);
+        }
         Ok(())
     }
 }
@@ -484,6 +639,161 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn delta_keeps_handle_unmodified_arcs_and_shrinks_bounds_atomically() {
+        let mut scene = VoxelScene::default();
+        let entity = scene.register(LogicalEntityId(90), pose()).unwrap();
+        let mut model = VoxelModel::empty();
+        write(&mut model, IVec3::splat(5), voxel::Symbol::new(1, 1));
+        write(&mut model, IVec3::new(69, 5, 5), voxel::Symbol::new(1, 1));
+        let input = scene.cell_input_batch(entity, &model).unwrap();
+        let handle = scene
+            .publish_commit_group(group(&input, 1), &model)
+            .unwrap();
+        scene
+            .finish_cell_epoch(&CellBatchTarget::from(&input))
+            .unwrap();
+        let kept = Arc::clone(
+            scene
+                .active_cell(entity, CellCoord(IVec3::new(2, 0, 0)))
+                .unwrap(),
+        );
+        let old_bounds = scene.geometry(handle).unwrap().bounds;
+        let old_bytes = scene.cpu_owned_bytes();
+        write(&mut model, IVec3::splat(5), voxel::Symbol::AIR);
+        let input = scene.cell_input_batch(entity, &model).unwrap();
+        scene.cpu_budget_bytes = 0;
+        assert!(matches!(
+            scene.publish_commit_group(group(&input, 2), &model),
+            Err(VoxelSceneError::BudgetBlocked(_))
+        ));
+        assert_eq!(scene.geometry(handle).unwrap().bounds, old_bounds);
+        assert_eq!(scene.geometry(handle).unwrap().cells.len(), 2);
+        assert_eq!(scene.cpu_owned_bytes(), old_bytes);
+        scene.cpu_budget_bytes = usize::MAX;
+        let same = scene
+            .publish_commit_group(group(&input, 2), &model)
+            .unwrap();
+        assert_eq!(same, handle);
+        assert_eq!(scene.geometry(handle).unwrap().cells.len(), 1);
+        assert!(Arc::ptr_eq(
+            &kept,
+            scene
+                .geometry(handle)
+                .unwrap()
+                .cells
+                .lookup(kept.cell)
+                .unwrap()
+        ));
+        assert_eq!(
+            scene.geometry(handle).unwrap().bounds,
+            Some(
+                bootstarp_render::scene::Bounds::new(
+                    kept.local_bounds.min + kept.cell.origin_meters(),
+                    kept.local_bounds.max + kept.cell.origin_meters()
+                )
+                .unwrap()
+            )
+        );
+        assert!(scene.geometry(handle).unwrap().bounds.unwrap().min.x > old_bounds.unwrap().min.x);
+    }
+
+    #[test]
+    fn occluded_solid_empty_artifact_keeps_exact_boundary_after_epoch_finish() {
+        let mut scene = VoxelScene::default();
+        let entity = scene.register(LogicalEntityId(91), pose()).unwrap();
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        edit.fill(IVec3::splat(-1), IVec3::splat(32), voxel::Symbol::new(1, 1))
+            .unwrap();
+        edit.publish();
+        scene
+            .instances
+            .update_content(entity, model.version())
+            .unwrap();
+        let cell = CellCoord(IVec3::ZERO);
+        let input = CellInputBatch::from_snapshot(
+            entity,
+            model.snapshot(),
+            &[cell],
+            Default::default(),
+            super::super::CellInvalidation::Cells(vec![cell]),
+        );
+        let ready = group(&input, 1);
+        assert!(ready.artifacts()[0].is_empty());
+        assert!(!ready.artifacts()[0].boundary().halo_is_air(0));
+        scene.publish_commit_group(ready, &model).unwrap();
+        scene
+            .finish_cell_epoch(&CellBatchTarget::from(&input))
+            .unwrap();
+        let active = scene.active_cell(entity, cell).unwrap();
+        assert!(active.is_empty());
+        assert!(!active.boundary().halo_is_air(0));
+        assert!(
+            !active
+                .boundary()
+                .output_matches_neighbor(None, 0, Default::default())
+        );
+        assert_eq!(scene.empty_cpu_bytes, active.memory().owned_capacity_bytes);
+    }
+
+    #[test]
+    fn frozen_origin_accepts_local_worker_but_not_recapture_or_wrong_stamps() {
+        let mut scene = VoxelScene::default();
+        let entity = scene.register(LogicalEntityId(118), pose()).unwrap();
+        let mut model = VoxelModel::empty();
+        write(&mut model, IVec3::splat(5), voxel::Symbol::new(1, 1));
+        let epoch = scene.begin_staging_epoch(entity, &model).unwrap();
+        let batch = scene.staging_input_page(epoch, &model, 1).unwrap();
+        let frozen: Vec<_> = batch.inputs().map(|input| input.into_frozen()).collect();
+        assert!(frozen[0].is_frozen());
+        let local = frozen[0].clone().into_local();
+        let artifact = Arc::new(build_mesh_artifact(&local).unwrap());
+        scene
+            .validate_frozen_result(&frozen[0], &artifact, &model)
+            .unwrap();
+        scene
+            .validate_frozen_result(&local, &artifact, &model)
+            .unwrap();
+        let id = CommitGroupId {
+            entity,
+            sequence: 118,
+        };
+        let make = |target, inputs: Vec<super::super::CellBuildInput>| {
+            CellCommitGroup::from_frozen(id, target, vec![Arc::clone(&artifact)], inputs.iter())
+        };
+        let recaptured: Vec<_> = batch.inputs().map(|input| input.into_frozen()).collect();
+        assert!(matches!(
+            scene.validate_frozen_result(&recaptured[0], &artifact, &model),
+            Err(VoxelSceneError::InvalidArtifact)
+        ));
+        assert!(make(CellBatchTarget::from(&batch), recaptured).is_err());
+        let mut wrong_cell = CellBatchTarget::from(&batch);
+        wrong_cell.cells[0] = CellCoord(IVec3::X);
+        assert!(make(wrong_cell, frozen.clone()).is_err());
+        let mut wrong_config = CellBatchTarget::from(&batch);
+        wrong_config.config.revision += 1;
+        assert!(make(wrong_config, frozen.clone()).is_err());
+        let mut wrong_revision = CellBatchTarget::from(&batch);
+        wrong_revision.revision += 1;
+        assert!(make(wrong_revision, frozen.clone()).is_err());
+        let ready = make(CellBatchTarget::from(&batch), frozen.clone()).unwrap();
+        scene.stage_commit_group(epoch, ready, &model).unwrap();
+        let handle = scene.finish_staging_epoch(epoch, &model).unwrap();
+        assert!(Arc::ptr_eq(
+            &scene.geometry(handle).unwrap().cells[0],
+            &artifact
+        ));
+        // The same verified origin still cannot cross a model/epoch revision.
+        let epoch = scene.begin_staging_epoch(entity, &model).unwrap();
+        let ready = make(CellBatchTarget::from(&batch), frozen).unwrap();
+        write(&mut model, IVec3::splat(6), voxel::Symbol::new(1, 2));
+        assert!(matches!(
+            scene.stage_commit_group(epoch, ready, &model),
+            Err(VoxelSceneError::SnapshotRevision)
+        ));
     }
 
     #[test]
@@ -607,7 +917,7 @@ mod tests {
 
     #[test]
     fn changed_shared_boundary_requires_both_members_and_rejects_deleted_lifecycle() {
-        let mut scene = VoxelScene::default();
+        let mut scene = VoxelScene { loading_mode: super::super::LoadingMode::ClosedGroups, ..VoxelScene::default() };
         let entity = scene.register(LogicalEntityId(2), pose()).unwrap();
         let mut model = VoxelModel::empty();
         write(&mut model, IVec3::new(31, 5, 5), voxel::Symbol::new(1, 1));

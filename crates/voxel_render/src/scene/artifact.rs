@@ -7,6 +7,7 @@ use bootstarp_render::scene::{Bounds, RenderHandle};
 use std::{
     mem::size_of,
     ops::{Deref, Range},
+    sync::Arc,
 };
 pub use voxel::surface_ir::codec::MergeKey;
 use voxel::surface_ir::codec::SurfaceRecord;
@@ -39,7 +40,8 @@ pub struct GeometryCluster {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// CPU payload and requested owned capacity, not a physical allocation upper bound.
-/// Arc headers, allocator rounding and transient worker scratch are excluded.
+/// Includes requested Arc header/token layout; allocator rounding and transient
+/// worker scratch are excluded.
 pub struct ArtifactMemory {
     pub payload_bytes: usize,
     pub owned_capacity_bytes: usize,
@@ -50,6 +52,7 @@ pub struct ArtifactMemory {
 pub struct MeshArtifact {
     identity: ArtifactIdentity,
     dependencies: CellDependencies,
+    provenance: Arc<()>,
     boundary: BoundarySamples,
     mesh: CellMesh,
     groups: Vec<MaterialGroup>,
@@ -57,18 +60,177 @@ pub struct MeshArtifact {
 }
 
 const FACE_SAMPLES: usize = (super::CELL_EDGE * super::CELL_EDGE) as usize;
+const _: () = {
+    assert!(std::mem::align_of::<voxel::Symbol>() <= std::mem::align_of::<usize>());
+    assert!(std::mem::align_of::<(u16, voxel::Symbol)>() <= std::mem::align_of::<usize>());
+};
+
+/// Exact planes, never contact-output hashes: counterfactual contacts need symbols.
+#[derive(Clone, PartialEq, Eq)]
+enum BoundaryPlane {
+    Uniform(voxel::Symbol),
+    Palette {
+        symbols: std::sync::Arc<[voxel::Symbol]>,
+        indices: std::sync::Arc<[u8]>,
+        bits: u8,
+    },
+    Runs(std::sync::Arc<[(u16, voxel::Symbol)]>),
+    Dense(std::sync::Arc<[voxel::Symbol]>),
+}
+
+impl BoundaryPlane {
+    #[cfg(test)]
+    fn encode(values: &[voxel::Symbol]) -> Self {
+        Self::encode_controlled(values, &super::BuildCancellation::default()).unwrap()
+    }
+
+    fn encode_controlled(
+        values: &[voxel::Symbol],
+        cancellation: &super::BuildCancellation,
+    ) -> Result<Self, VoxelSceneError> {
+        // First pass uses only a fixed stack palette and counts runs. No growing
+        // Vec is built speculatively: the selected encoding allocates exact length.
+        let mut palette = [voxel::Symbol::AIR; 16];
+        let mut palette_len = 0;
+        let mut palette_overflow = false;
+        let mut run_count = 0;
+        for (index, &value) in values.iter().enumerate() {
+            if index % super::CELL_EDGE as usize == 0 {
+                cancellation.check()?;
+            }
+            if index == 0 || values[index - 1] != value {
+                run_count += 1;
+            }
+            if !palette_overflow && !palette[..palette_len].contains(&value) {
+                if palette_len == palette.len() {
+                    palette_overflow = true;
+                } else {
+                    palette[palette_len] = value;
+                    palette_len += 1;
+                }
+            }
+        }
+        if run_count == 1 {
+            return Ok(Self::Uniform(values[0]));
+        }
+        let run_bytes = run_count * size_of::<(u16, voxel::Symbol)>();
+        let dense_bytes = std::mem::size_of_val(values);
+        if !palette_overflow {
+            let bits = match palette_len {
+                2 => 1,
+                3..=4 => 2,
+                _ => 4,
+            };
+            let index_bytes = values.len() * usize::from(bits) / 8;
+            let palette_bytes = palette_len * size_of::<voxel::Symbol>() + index_bytes;
+            if palette_bytes < run_bytes && palette_bytes < dense_bytes {
+                let mut indices = vec![0u8; index_bytes];
+                for (index, value) in values.iter().enumerate() {
+                    if index % super::CELL_EDGE as usize == 0 {
+                        cancellation.check()?;
+                    }
+                    let code = palette[..palette_len]
+                        .iter()
+                        .position(|entry| entry == value)
+                        .expect("counted palette") as u8;
+                    let offset = index * usize::from(bits);
+                    indices[offset / 8] |= code << (offset % 8);
+                }
+                cancellation.check()?;
+                return Ok(Self::Palette {
+                    symbols: palette[..palette_len].into(),
+                    indices: indices.into(),
+                    bits,
+                });
+            }
+        }
+        if run_bytes < dense_bytes {
+            let mut runs = vec![(0, voxel::Symbol::AIR); run_count];
+            let mut run = 0;
+            for (index, &value) in values.iter().enumerate() {
+                if index % super::CELL_EDGE as usize == 0 {
+                    cancellation.check()?;
+                }
+                if index != 0 && values[index - 1] != value {
+                    run += 1;
+                }
+                runs[run] = ((index + 1) as u16, value);
+            }
+            cancellation.check()?;
+            Ok(Self::Runs(runs.into()))
+        } else {
+            cancellation.check()?;
+            Ok(Self::Dense(values.into()))
+        }
+    }
+
+    fn at(&self, index: usize) -> voxel::Symbol {
+        match self {
+            Self::Uniform(value) => *value,
+            Self::Palette {
+                symbols,
+                indices,
+                bits,
+            } => {
+                let offset = index * usize::from(*bits);
+                symbols[usize::from((indices[offset / 8] >> (offset % 8)) & ((1 << bits) - 1))]
+            }
+            Self::Runs(runs) => runs[runs.partition_point(|(end, _)| usize::from(*end) <= index)].1,
+            Self::Dense(values) => values[index],
+        }
+    }
+    fn heap_bytes(&self) -> usize {
+        // Arc slices have exact requested capacity; Arc headers/allocator rounding excluded.
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Palette {
+                symbols, indices, ..
+            } => std::mem::size_of_val(symbols.as_ref()) + indices.len(),
+            Self::Runs(runs) => std::mem::size_of_val(runs.as_ref()),
+            Self::Dense(values) => std::mem::size_of_val(values.as_ref()),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct BoundarySamples {
-    center: [[voxel::Symbol; FACE_SAMPLES]; 6],
-    halo: [[voxel::Symbol; FACE_SAMPLES]; 6],
+    center: [BoundaryPlane; 6],
+    halo: [BoundaryPlane; 6],
 }
 
 impl BoundarySamples {
+    /// Dense fallback bounds all retained plane backing; Arc headers excluded.
+    pub const MAX_BACKING_BYTES: usize = 12 * FACE_SAMPLES * size_of::<voxel::Symbol>();
+    /// Requested Arc slice header layout: strong/weak counters. All backing
+    /// element alignments are <= usize alignment (asserted below), so no padding.
+    /// Allocator rounding/RSS are deliberately not part of requested-layout bounds.
+    pub const ARC_HEADER_BYTES: usize = 2 * size_of::<usize>();
+    /// At most two Arc slices (palette + indices) per plane, twelve planes.
+    pub const MAX_ARC_HEADERS_BYTES: usize = 24 * Self::ARC_HEADER_BYTES;
+    pub const MAX_RETAINED_BYTES: usize = Self::MAX_BACKING_BYTES + Self::MAX_ARC_HEADERS_BYTES;
+    /// Additional temporary heap above MAX_RETAINED_BYTES while capturing.
+    /// First-pass counters/palette and sampled planes are stack-only. Only the
+    /// chosen encoding allocates, each Vec at exact final length without growth.
+    /// Its backing is <= one dense plane P. Vec -> Arc may overlap old/new
+    /// backing, bounded by 2P plus two Arc headers (palette has two slices).
+    /// This intentionally also charges the new Arc here and in retained bytes.
+    pub const CAPTURE_WORKSPACE_BYTES: usize =
+        2 * FACE_SAMPLES * size_of::<voxel::Symbol>() + 2 * Self::ARC_HEADER_BYTES;
+
     pub fn capture(input: &CellBuildInput) -> Self {
-        Self::capture_source(input.dependencies().center.cell, |position| {
-            input.symbol_at(position)
-        })
+        Self::capture_controlled(input, &super::BuildCancellation::default())
+            .expect("uncancelled boundary capture")
+    }
+
+    pub fn capture_controlled(
+        input: &CellBuildInput,
+        cancellation: &super::BuildCancellation,
+    ) -> Result<Self, VoxelSceneError> {
+        Self::capture_source_controlled(
+            input.dependencies().center.cell,
+            |position| input.symbol_at(position),
+            cancellation,
+        )
     }
 
     pub fn capture_snapshot(cell: CellCoord, snapshot: &voxel::ModelVersion) -> Self {
@@ -77,14 +239,27 @@ impl BoundarySamples {
 
     fn capture_source(
         cell: CellCoord,
-        mut symbol_at: impl FnMut(glam::IVec3) -> voxel::Symbol,
+        symbol_at: impl FnMut(glam::IVec3) -> voxel::Symbol,
     ) -> Self {
+        Self::capture_source_controlled(cell, symbol_at, &super::BuildCancellation::default())
+            .expect("uncancelled boundary capture")
+    }
+
+    fn capture_source_controlled(
+        cell: CellCoord,
+        mut symbol_at: impl FnMut(glam::IVec3) -> voxel::Symbol,
+        cancellation: &super::BuildCancellation,
+    ) -> Result<Self, VoxelSceneError> {
+        cancellation.check()?;
         let mut samples = Self {
-            center: [[voxel::Symbol::AIR; FACE_SAMPLES]; 6],
-            halo: [[voxel::Symbol::AIR; FACE_SAMPLES]; 6],
+            center: std::array::from_fn(|_| BoundaryPlane::Uniform(voxel::Symbol::AIR)),
+            halo: std::array::from_fn(|_| BoundaryPlane::Uniform(voxel::Symbol::AIR)),
         };
         let origin = cell.0 * super::CELL_EDGE;
         for face in 0..6 {
+            cancellation.check()?;
+            let mut center = [voxel::Symbol::AIR; FACE_SAMPLES];
+            let mut halo = [voxel::Symbol::AIR; FACE_SAMPLES];
             let axis = face / 2;
             let tangents = match axis {
                 0 => [1, 2],
@@ -93,16 +268,22 @@ impl BoundarySamples {
             };
             let positive = face % 2 == 0;
             for index in 0..FACE_SAMPLES {
+                if index % super::CELL_EDGE as usize == 0 {
+                    cancellation.check()?;
+                }
                 let mut position = origin;
                 position[axis] += if positive { super::CELL_EDGE - 1 } else { 0 };
                 position[tangents[0]] += index as i32 % super::CELL_EDGE;
                 position[tangents[1]] += index as i32 / super::CELL_EDGE;
-                samples.center[face][index] = symbol_at(position);
+                center[index] = symbol_at(position);
                 position[axis] += if positive { 1 } else { -1 };
-                samples.halo[face][index] = symbol_at(position);
+                halo[index] = symbol_at(position);
             }
+            samples.center[face] = BoundaryPlane::encode_controlled(&center, cancellation)?;
+            samples.halo[face] = BoundaryPlane::encode_controlled(&halo, cancellation)?;
         }
-        samples
+        cancellation.check()?;
+        Ok(samples)
     }
 
     pub fn same_face(&self, other: &Self, face: usize) -> bool {
@@ -119,32 +300,43 @@ impl BoundarySamples {
         face: usize,
         rules: super::MaterialBuildRules,
     ) -> bool {
+        // Exact full-symbol cross equality is a sufficient proof for BOTH
+        // counterfactual outputs. No output hash or material approximation.
+        if neighbor.is_some_and(|samples| self.matches_neighbor(samples, face)) {
+            return true;
+        }
         (0..FACE_SAMPLES).all(|index| {
-            let own = self.center[face][index];
+            let own = self.center[face].at(index);
             let adjacent = neighbor.map_or(voxel::Symbol::AIR, |samples| {
-                samples.center[face ^ 1][index]
+                samples.center[face ^ 1].at(index)
             });
             let output = super::kernel::contact_output;
-            output(own, self.halo[face][index], face, rules) == output(own, adjacent, face, rules)
+            output(own, self.halo[face].at(index), face, rules)
+                == output(own, adjacent, face, rules)
                 && neighbor.is_none_or(|samples| {
-                    output(adjacent, samples.halo[face ^ 1][index], face ^ 1, rules)
+                    output(adjacent, samples.halo[face ^ 1].at(index), face ^ 1, rules)
                         == output(adjacent, own, face ^ 1, rules)
                 })
         })
     }
 
     pub fn same_output(&self, other: &Self, rules: super::MaterialBuildRules) -> bool {
+        // Raw center+halo equality proves identical output without evaluating
+        // every contact. Unequal samples still require the full computation.
+        if self == other {
+            return true;
+        }
         (0..6).all(|face| {
             (0..FACE_SAMPLES).all(|index| {
                 let output = super::kernel::contact_output;
                 output(
-                    self.center[face][index],
-                    self.halo[face][index],
+                    self.center[face].at(index),
+                    self.halo[face].at(index),
                     face,
                     rules,
                 ) == output(
-                    other.center[face][index],
-                    other.halo[face][index],
+                    other.center[face].at(index),
+                    other.halo[face].at(index),
                     face,
                     rules,
                 )
@@ -153,9 +345,31 @@ impl BoundarySamples {
     }
 
     pub fn halo_is_air(&self, face: usize) -> bool {
-        self.halo[face]
+        (0..FACE_SAMPLES).all(|index| self.halo[face].at(index) == voxel::Symbol::AIR)
+    }
+    /// Requested heap capacity, conservatively charged per owner even when shared.
+    pub fn owned_heap_bytes(&self) -> usize {
+        self.center
             .iter()
-            .all(|symbol| *symbol == voxel::Symbol::AIR)
+            .chain(&self.halo)
+            .map(BoundaryPlane::heap_bytes)
+            .sum()
+    }
+
+    /// Requested retained heap layout, including Arc headers. Shared slices are
+    /// charged per owner conservatively, matching artifact admission accounting.
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.owned_heap_bytes()
+            + self
+                .center
+                .iter()
+                .chain(&self.halo)
+                .map(|plane| match plane {
+                    BoundaryPlane::Uniform(_) => 0,
+                    BoundaryPlane::Palette { .. } => 2 * Self::ARC_HEADER_BYTES,
+                    BoundaryPlane::Runs(_) | BoundaryPlane::Dense(_) => Self::ARC_HEADER_BYTES,
+                })
+                .sum::<usize>()
     }
 }
 
@@ -167,12 +381,27 @@ impl Deref for MeshArtifact {
 }
 
 impl MeshArtifact {
+    /// Requested Arc<()> token layout; conservatively charged also by input
+    /// owners. The token retains neither source samples nor a model snapshot.
+    pub const PROVENANCE_RETAINED_BYTES: usize = super::input::INPUT_PROVENANCE_RETAINED_BYTES;
+
+    pub(super) fn matches_input(&self, input: &CellBuildInput) -> bool {
+        Arc::ptr_eq(&self.provenance, input.provenance())
+            && self.dependencies == *input.dependencies()
+    }
+
     /// D2.3 kernel boundary: complete Cell-local geometry, no global key indices.
     /// Geometry semantics/coverage are the kernel's responsibility; encoding,
     /// bounds, material classification and ranges are checked before acceptance.
     pub fn from_mesh(input: &CellBuildInput, mesh: CellMesh) -> Result<Self, VoxelSceneError> {
         assemble(input, mesh)
     }
+    /// Inflate only spare geometry capacity for ownership/accounting regressions.
+    #[cfg(test)]
+    pub(super) fn reserve_test_geometry(&mut self, indices: usize) {
+        self.mesh.template.indices.reserve_exact(indices);
+    }
+
     pub fn identity(&self) -> &ArtifactIdentity {
         &self.identity
     }
@@ -206,6 +435,8 @@ impl MeshArtifact {
             + self.groups.len() * size_of::<MaterialGroup>()
             + self.clusters.len() * size_of::<GeometryCluster>();
         let owned_capacity_bytes = size_of::<Self>()
+            + self.boundary.retained_heap_bytes()
+            + Self::PROVENANCE_RETAINED_BYTES
             + mesh.rects.capacity() * size_of::<voxel::surface_ir::codec::RecordWords>()
             + mesh.template.vertices.capacity()
                 * size_of::<crate::cpu::template_mesh::TemplateVertex>()
@@ -236,7 +467,20 @@ fn assemble(input: &CellBuildInput, mesh: CellMesh) -> Result<MeshArtifact, Voxe
 
 pub(super) fn assemble_controlled(
     input: &CellBuildInput,
+    mesh: CellMesh,
+    cancellation: &super::kernel::BuildCancellation,
+) -> Result<MeshArtifact, VoxelSceneError> {
+    let boundary = BoundarySamples::capture_controlled(input, cancellation)?;
+    assemble_prepared_controlled(input, mesh, boundary, cancellation)
+}
+
+/// Consumes the exact boundary captured by the kernel's prepared-input pass.
+/// Trusted internal caller must provide this input's boundary; geometry semantics
+/// remain the kernel's responsibility. This path never samples the input again.
+pub(super) fn assemble_prepared_controlled(
+    input: &CellBuildInput,
     mut mesh: CellMesh,
+    boundary: BoundarySamples,
     cancellation: &super::kernel::BuildCancellation,
 ) -> Result<MeshArtifact, VoxelSceneError> {
     cancellation.check()?;
@@ -402,7 +646,8 @@ pub(super) fn assemble_controlled(
             config: dependencies.config,
         },
         dependencies,
-        boundary: BoundarySamples::capture(input),
+        provenance: Arc::clone(input.provenance()),
+        boundary,
         mesh,
         groups,
         clusters,
@@ -417,6 +662,171 @@ mod tests {
     use glam::{DVec3, IVec3};
     use std::sync::Arc;
     use voxel::{Symbol, VoxelModel};
+
+    #[test]
+    fn compressed_planes_round_trip_share_and_charge_dense_fallback() {
+        let uniform = [Symbol::new(1, 7); FACE_SAMPLES];
+        let plane = BoundaryPlane::encode(&uniform);
+        assert!(matches!(plane, BoundaryPlane::Uniform(_)));
+        assert_eq!(plane.heap_bytes(), 0);
+        let mut runs = uniform;
+        runs[513..].fill(Symbol::AIR);
+        let plane = BoundaryPlane::encode(&runs);
+        assert!(matches!(plane, BoundaryPlane::Runs(_)));
+        assert!((0..FACE_SAMPLES).all(|index| plane.at(index) == runs[index]));
+        if let (BoundaryPlane::Runs(left), BoundaryPlane::Runs(right)) = (&plane, plane.clone()) {
+            assert!(Arc::ptr_eq(left, &right));
+        } else {
+            panic!("expected shared runs");
+        }
+        let alternating =
+            std::array::from_fn::<_, FACE_SAMPLES, _>(|index| Symbol::new(1, (index % 2) as u8));
+        let palette = BoundaryPlane::encode(&alternating);
+        assert!(matches!(palette, BoundaryPlane::Palette { .. }));
+        assert!((0..FACE_SAMPLES).all(|index| palette.at(index) == alternating[index]));
+        assert!(palette.heap_bytes() < 256);
+        let dense = std::array::from_fn::<_, FACE_SAMPLES, _>(|index| {
+            Symbol::new((index % 255 + 1) as u8, (index / 255) as u8)
+        });
+        let plane = BoundaryPlane::encode(&dense);
+        assert!(matches!(plane, BoundaryPlane::Dense(_)));
+        assert!((0..FACE_SAMPLES).all(|index| plane.at(index) == dense[index]));
+        assert_eq!(plane.heap_bytes(), FACE_SAMPLES * size_of::<Symbol>());
+        let all_dense = BoundarySamples {
+            center: std::array::from_fn(|_| plane.clone()),
+            halo: std::array::from_fn(|_| plane.clone()),
+        };
+        assert_eq!(
+            all_dense.owned_heap_bytes(),
+            BoundarySamples::MAX_BACKING_BYTES
+        );
+        let air = BoundarySamples::capture_source(CellCoord(IVec3::ZERO), |_| Symbol::AIR);
+        assert_eq!(air.owned_heap_bytes(), 0);
+        assert!(size_of::<BoundarySamples>() < 1024);
+    }
+
+    #[test]
+    fn controlled_capture_and_all_encodings_cancel_inside_loops_with_bounded_layout() {
+        let cancellation = super::super::BuildCancellation::after_checks(4);
+        let mut reads = 0;
+        let result = BoundarySamples::capture_source_controlled(
+            CellCoord(IVec3::ZERO),
+            |_| {
+                reads += 1;
+                Symbol::AIR
+            },
+            &cancellation,
+        );
+        assert!(matches!(result, Err(VoxelSceneError::Cancelled)));
+        assert_eq!(reads, 2 * super::super::CELL_EDGE as usize);
+        let uniform = [Symbol::new(1, 7); FACE_SAMPLES];
+        let mut runs = uniform;
+        runs[513..].fill(Symbol::AIR);
+        let palette = std::array::from_fn(|index| Symbol::new(1, (index % 2) as u8));
+        let dense =
+            std::array::from_fn(|index| Symbol::new((index % 255 + 1) as u8, (index / 255) as u8));
+        for values in [&uniform, &runs, &palette, &dense] {
+            assert!(matches!(
+                BoundaryPlane::encode_controlled(
+                    values,
+                    &super::super::BuildCancellation::after_checks(2)
+                ),
+                Err(VoxelSceneError::Cancelled)
+            ));
+            // Non-uniform encodings also check the second encoding pass (or the
+            // direct dense conversion checkpoint) after all 32 first-pass rows.
+            if values != &uniform {
+                assert!(matches!(
+                    BoundaryPlane::encode_controlled(
+                        values,
+                        &super::super::BuildCancellation::after_checks(33)
+                    ),
+                    Err(VoxelSceneError::Cancelled)
+                ));
+            }
+            let plane = BoundaryPlane::encode(values);
+            let samples = BoundarySamples {
+                center: std::array::from_fn(|_| plane.clone()),
+                halo: std::array::from_fn(|_| plane.clone()),
+            };
+            assert!(samples.owned_heap_bytes() <= BoundarySamples::MAX_BACKING_BYTES);
+            assert!(samples.retained_heap_bytes() <= BoundarySamples::MAX_RETAINED_BYTES);
+            // The only transient buffers are a chosen encoding's exact-length
+            // Vec and its Arc copy; both individually fit a dense plane.
+            assert!(
+                2 * plane.heap_bytes() + 2 * BoundarySamples::ARC_HEADER_BYTES
+                    <= BoundarySamples::CAPTURE_WORKSPACE_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_local_artifact_provenance_is_exact_and_releases_without_model() {
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        edit.set(IVec3::splat(5), Symbol::new(1, 1)).unwrap();
+        edit.publish();
+        let entity = RenderHandle {
+            slot: 19,
+            generation: 2,
+        };
+        let batch =
+            super::super::CellInputBatch::capture(entity, &model, None, &[], Default::default())
+                .unwrap();
+        let source = batch.inputs().next().unwrap();
+        let snapshot = Arc::clone(source.snapshot());
+        let frozen = source.clone().into_frozen();
+        let local = frozen.clone().into_local();
+        let token = Arc::downgrade(frozen.provenance());
+        let model_owners = Arc::strong_count(&snapshot);
+        let mut artifact = build_mesh_artifact(&local).unwrap();
+        assert_eq!(Arc::strong_count(&snapshot), model_owners);
+        assert!(artifact.matches_input(&frozen));
+        assert!(artifact.matches_input(&local));
+        let recaptured = source.clone();
+        let other_capture = batch.inputs().next().unwrap().into_frozen();
+        assert_eq!(other_capture.dependencies(), frozen.dependencies());
+        assert!(!artifact.matches_input(&other_capture));
+        let original = artifact.dependencies.clone();
+        artifact.dependencies.center.cell = CellCoord(IVec3::X);
+        assert!(!artifact.matches_input(&frozen));
+        artifact.dependencies = original.clone();
+        artifact.dependencies.config.revision += 1;
+        assert!(!artifact.matches_input(&frozen));
+        artifact.dependencies = original.clone();
+        artifact.dependencies.center.revision += 1;
+        assert!(!artifact.matches_input(&frozen));
+        artifact.dependencies = original;
+        let references = Arc::strong_count(local.provenance());
+        assert!(matches!(
+            assemble_controlled(
+                &local,
+                build_cell_mesh(&local).unwrap(),
+                &super::super::BuildCancellation::after_checks(4)
+            ),
+            Err(VoxelSceneError::Cancelled)
+        ));
+        assert_eq!(Arc::strong_count(local.provenance()), references);
+        drop((source, recaptured, frozen, local, batch, other_capture));
+        assert_eq!(Arc::strong_count(&snapshot), 2); // model and test only
+        assert_eq!(token.strong_count(), 1); // artifact token, no source lease
+        drop(artifact);
+        assert!(token.upgrade().is_none());
+    }
+
+    #[test]
+    fn equal_current_output_is_not_counterfactual_compatibility_or_air() {
+        let solid = BoundarySamples::capture_source(CellCoord(IVec3::ZERO), |_| Symbol::new(1, 1));
+        let air = BoundarySamples::capture_source(CellCoord(IVec3::ZERO), |_| Symbol::AIR);
+        let rules = super::super::MaterialBuildRules::default();
+        assert!(solid.same_output(&air, rules)); // both currently have no contacts
+        assert!(!solid.matches_neighbor(&air, 0));
+        assert!(!solid.output_matches_neighbor(Some(&air), 0, rules));
+        assert!(!solid.output_matches_neighbor(None, 0, rules));
+        assert!(!solid.halo_is_air(0));
+        assert!(solid.output_matches_neighbor(Some(&solid), 0, rules));
+        assert_eq!(solid.owned_heap_bytes(), 0);
+    }
 
     #[test]
     fn partial_publish_preserves_bytes_stable_keys_identity_and_removes_empty() {

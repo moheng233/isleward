@@ -662,12 +662,12 @@ mod tests {
 
     /// 每方向 rect 互不重叠 + layer 有序（贪婪合并不变量）。
     fn assert_index_sane(mesh: &TileMesh) {
-        for d in 0..6 {
-            for w in mesh.index[d].windows(2) {
+        for (d, indices) in mesh.index.iter().enumerate() {
+            for w in indices.windows(2) {
                 assert!(w[0].layer <= w[1].layer, "方向 {d} layer 未按升序");
             }
-            for (i, a) in mesh.index[d].iter().enumerate() {
-                for b in &mesh.index[d][i + 1..] {
+            for (i, a) in indices.iter().enumerate() {
+                for b in &indices[i + 1..] {
                     if a.layer != b.layer {
                         continue;
                     }

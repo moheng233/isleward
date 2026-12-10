@@ -11,6 +11,9 @@ use crate::cpu::CpuTemplateMesh;
 
 mod artifact;
 mod input;
+mod input_view;
+mod view_index;
+pub use input_view::CellInputView;
 mod kernel;
 mod publication;
 mod scheduler;
@@ -20,15 +23,19 @@ pub use artifact::{
 };
 pub use input::{
     BuildConfig, CellBuildInput, CellContentDependency, CellDependencies, CellInputBatch,
-    CellInvalidation, CellInvalidationCursor, ContentBaseline, FullInvalidationReason,
-    InterfaceRule, MaterialBuildRules, SnapshotRetention, invalidated_cells,
+    CellInvalidation, CellInvalidationCursor, CellPriority, ContentBaseline,
+    DEFAULT_DISCOVERY_METADATA_BYTES, FullInvalidationReason, InterfaceRule, MaterialBuildRules,
+    SnapshotRetention, invalidated_cells,
 };
 pub use kernel::{BuildCancellation, CellBuildPlan, CellMesher, KernelStats, ScratchMemory};
-pub use publication::{CellCommitGroup, CommitGroupId, FACE_OFFSETS};
+pub use publication::{
+    CellCommitGroup, CellStore, CommitGroupId, FACE_OFFSETS, StagingEpochId, StagingStatus,
+    StagingDiscoveryWork, PreparedStagingDiscovery, StagingPrepareWork, PreparedEpochCommit,
+    StagingRetirementWork,
+};
 pub use scheduler::{
     BudgetBlocked, BudgetKind, BuildPriority, CellDemand, CellTaskKey, CompletedCell,
-    MeshScheduler, SchedulerLimits, SchedulerStats, TaskBuildMetrics,
-    WorkerFailure,
+    MeshScheduler, SchedulerLimits, SchedulerStats, TaskBuildMetrics, WorkerFailure,
 };
 
 pub const METERS_PER_VOXEL: f64 = 0.125;
@@ -78,7 +85,7 @@ pub struct EntityGeometry {
     pub entity: RenderHandle,
     pub revision: u64,
     pub config: BuildConfig,
-    pub cells: Vec<Arc<MeshArtifact>>,
+    pub cells: CellStore,
     pub bounds: Option<Bounds>,
 }
 
@@ -236,6 +243,9 @@ pub enum VoxelSceneError {
     IncompatibleContent,
     UnsupportedMaterialInterface,
     BaselineMismatch,
+    StaleStagingEpoch,
+    IncompleteStagingEpoch,
+    GpuPollFailed(wgpu::PollError),
 }
 
 impl From<SceneError> for VoxelSceneError {
@@ -269,7 +279,7 @@ pub fn build_content(request: &ContentRequest) -> Result<EntityGeometry, VoxelSc
         entity: request.entity,
         revision: request.revision,
         config: request.inputs.config(),
-        cells,
+        cells: cells.into_iter().collect(),
         bounds,
     })
 }
@@ -277,25 +287,78 @@ pub fn build_content(request: &ContentRequest) -> Result<EntityGeometry, VoxelSc
 pub struct SceneMetadataLimits {
     pub cells_per_entity: usize,
     pub page_watermarks: usize,
+    pub empty_cells: usize,
 }
 
 impl Default for SceneMetadataLimits {
     fn default() -> Self {
-        Self { cells_per_entity: 4096, page_watermarks: 4096 }
+        Self {
+            cells_per_entity: 4096,
+            page_watermarks: 4096,
+            empty_cells: 4096,
+        }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoadingMode {
+    /// Unknown neighbors do not force an unbounded initial closure.
+    #[default]
+    Progressive,
+    /// Publish only contact-compatible closed groups; hosts must handle blocking.
+    ClosedGroups,
+}
+
 pub struct VoxelScene {
     pub instances: Scene,
+    /// Legacy override: true selects Progressive. Prefer loading_mode.
     pub progressive_loading: bool,
+    pub loading_mode: LoadingMode,
+    /// Requested owned CPU capacity, not allocator RSS; never silently raised.
+    pub cpu_budget_bytes: usize,
+    active_cpu_bytes: usize,
+    empty_cpu_bytes: usize,
     pub metadata_limits: SceneMetadataLimits,
     geometries: HashMap<GeometryHandle, EntityGeometry>,
     next_geometry: u64,
     build_config: BuildConfig,
-    committed_cells: HashMap<(RenderHandle, CellCoord), Arc<MeshArtifact>>,
-    loaded_empty_cells: HashMap<(RenderHandle, CellCoord), Arc<MeshArtifact>>,
-    page_watermarks: HashMap<(RenderHandle, CellCoord), ContentBaseline>,
+    committed_cells: publication::EntityCellMap<Arc<MeshArtifact>>,
+    loaded_empty_cells: publication::EntityCellMap<Arc<MeshArtifact>>,
+    page_watermarks: publication::EntityCellMap<ContentBaseline>,
+    input_roots: HashMap<RenderHandle, input_view::InputRoot>,
+    empty_input_root: input_view::InputRoot,
+    input_ledger: Arc<std::sync::atomic::AtomicUsize>,
+    staging_ledger: Arc<std::sync::atomic::AtomicUsize>,
+    staging_lifecycle: u64,
+    staging: HashMap<RenderHandle, publication::StagingEpoch>,
+    next_staging_epoch: u64,
+}
+
+impl Default for VoxelScene {
+    fn default() -> Self {
+        Self {
+            instances: Scene::default(),
+            progressive_loading: false,
+            loading_mode: LoadingMode::default(),
+            cpu_budget_bytes: 512 * 1024 * 1024,
+            active_cpu_bytes: 0,
+            empty_cpu_bytes: 0,
+            metadata_limits: SceneMetadataLimits::default(),
+            geometries: HashMap::new(),
+            next_geometry: 0,
+            build_config: BuildConfig::default(),
+            committed_cells: publication::EntityCellMap::new(),
+            loaded_empty_cells: publication::EntityCellMap::new(),
+            page_watermarks: publication::EntityCellMap::new(),
+            input_roots: HashMap::new(),
+            empty_input_root: input_view::InputRoot::default(),
+            input_ledger: Arc::default(),
+            staging_ledger: Arc::default(),
+            staging_lifecycle: 0,
+            staging: HashMap::new(),
+            next_staging_epoch: 0,
+        }
+    }
 }
 
 impl VoxelScene {
@@ -352,35 +415,7 @@ impl VoxelScene {
         batch: CellArtifactBatch,
     ) -> Result<GeometryHandle, VoxelSceneError> {
         self.accept_cells(&batch)?;
-        let entity = batch.entity;
-        let old = self.instances.get(entity)?.geometry;
-        let mut cells = old
-            .and_then(|handle| self.geometries.get(&handle))
-            .map_or_else(Vec::new, |geometry| geometry.cells.clone());
-        cells.retain(|cell| !batch.cells.contains(&cell.cell));
-        cells.extend(
-            batch
-                .artifacts
-                .into_iter()
-                .filter(|artifact| !artifact.is_empty()),
-        );
-        cells.sort_by_key(|cell| cell.cell.0.to_array());
-        let mut bounds: Option<Bounds> = None;
-        for cell in &cells {
-            let local = cell.bounds().ok_or(VoxelSceneError::InvalidArtifact)?;
-            let entity_bounds = Bounds::new(
-                local.min + cell.cell.origin_meters(),
-                local.max + cell.cell.origin_meters(),
-            )?;
-            bounds = Some(bounds.map_or(entity_bounds, |existing| existing.union(entity_bounds)));
-        }
-        self.publish_geometry(EntityGeometry {
-            entity,
-            revision: batch.revision,
-            config: batch.config,
-            cells,
-            bounds,
-        })
+        self.apply_cell_delta(batch.entity, batch.revision, batch.config, batch.artifacts)
     }
 
     pub fn build(&mut self, request: &ContentRequest) -> Result<EntityGeometry, VoxelSceneError> {
@@ -445,8 +480,20 @@ impl VoxelScene {
             cells,
         }))
     }
+    pub fn build_config(&self) -> BuildConfig {
+        self.build_config
+    }
+
+    pub(crate) fn render_config_epoch(&self) -> u64 {
+        self.staging_lifecycle
+    }
+
     pub fn set_build_config(&mut self, config: BuildConfig) -> Result<(), VoxelSceneError> {
         config.validate()?;
+        if self.build_config != config {
+            self.staging_lifecycle = self.staging_lifecycle.checked_add(1)
+                .ok_or(VoxelSceneError::GeometryCapacity)?;
+        }
         self.build_config = config;
         Ok(())
     }
@@ -485,8 +532,8 @@ impl VoxelScene {
                 .flat_map(|geometry| geometry.cells.iter().map(|cell| cell.cell))
                 .chain(
                     self.committed_cells
-                        .keys()
-                        .filter_map(|&(owner, cell)| (owner == entity).then_some(cell)),
+                        .entity_iter(entity)
+                        .map(|(&(_, cell), _)| cell),
                 ),
             self.build_config,
             limit,
@@ -507,9 +554,11 @@ impl VoxelScene {
             source_revision,
             self.build_config,
             limit,
-            |cell| self.active_cell(entity, cell)
-                .map(|artifact| (artifact.boundary().clone(), artifact.identity().config)),
-            self.progressive_loading,
+            |cell| {
+                self.active_cell(entity, cell)
+                    .map(|artifact| (artifact.boundary().clone(), artifact.identity().config))
+            },
+            self.is_progressive_loading(),
         )
     }
 
@@ -545,13 +594,13 @@ impl VoxelScene {
                 .flat_map(|geometry| geometry.cells.iter().map(|cell| cell.cell))
                 .chain(
                     self.committed_cells
-                        .keys()
-                        .filter_map(|&(owner, cell)| (owner == entity).then_some(cell)),
+                        .entity_iter(entity)
+                        .map(|(&(_, cell), _)| cell),
                 )
                 .chain(
                     self.page_watermarks
-                        .keys()
-                        .filter_map(|&(owner, cell)| (owner == entity).then_some(cell)),
+                        .entity_iter(entity)
+                        .map(|(&(_, cell), _)| cell),
                 ),
             limit,
             |cell| {
@@ -565,7 +614,7 @@ impl VoxelScene {
                         stamp.revision >= model.version() && stamp.config == self.build_config
                     })
             },
-            self.progressive_loading,
+            self.is_progressive_loading(),
         )
     }
 
@@ -627,6 +676,18 @@ impl VoxelScene {
     ) -> Result<GeometryHandle, VoxelSceneError> {
         let instance = self.instances.get(geometry.entity)?;
         let old = instance.geometry;
+        let old_bytes = old
+            .and_then(|handle| self.geometry(handle))
+            .map_or(0, |g| g.cells.owned_capacity_bytes());
+        let required = self
+            .cpu_owned_bytes()
+            .saturating_sub(old_bytes)
+            .saturating_add(geometry.cells.owned_capacity_bytes());
+        self.check_cpu_budget(required)?;
+        let input_root = self.input_geometry_root(&geometry)?;
+        // The root lease is already charged; admit geometry plus that lease.
+        self.check_cpu_budget(self.cpu_owned_bytes().saturating_sub(old_bytes)
+            .saturating_add(geometry.cells.owned_capacity_bytes()).saturating_add(self.input_outer_growth(geometry.entity)))?;
         let generation = self
             .next_geometry
             .checked_add(1)
@@ -642,6 +703,9 @@ impl VoxelScene {
             geometry.bounds,
         )?;
         self.next_geometry = generation;
+        self.active_cpu_bytes =
+            self.active_cpu_bytes - old_bytes + geometry.cells.owned_capacity_bytes();
+        self.input_roots.insert(geometry.entity, input_root);
         self.geometries.insert(handle, geometry);
         if let Some(old) = old {
             self.geometries.remove(&old);
@@ -651,16 +715,10 @@ impl VoxelScene {
     pub fn geometry(&self, handle: GeometryHandle) -> Option<&EntityGeometry> {
         self.geometries.get(&handle)
     }
+    /// Explicitly BLOCKING removal adapter. Interactive hosts should detach
+    /// with `remove_work` and execute its retirement on their worker runtime.
     pub fn remove(&mut self, entity: RenderHandle) -> Result<(), VoxelSceneError> {
-        if let Some(handle) = self.instances.remove(entity)?.geometry {
-            self.geometries.remove(&handle);
-        }
-        self.committed_cells
-            .retain(|(owner, _), _| *owner != entity);
-        self.loaded_empty_cells
-            .retain(|(owner, _), _| *owner != entity);
-        self.page_watermarks
-            .retain(|(owner, _), _| *owner != entity);
+        self.remove_work(entity)?.run();
         Ok(())
     }
     pub fn visible_cells(

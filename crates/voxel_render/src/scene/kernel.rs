@@ -27,26 +27,40 @@ const VOLUME: usize = EDGE * EDGE * EDGE;
 const _: () = assert!(EDGE == 32);
 
 #[derive(Clone, Default)]
-pub struct BuildCancellation(
-    Arc<AtomicBool>,
-    #[cfg(test)] Option<Arc<std::sync::atomic::AtomicUsize>>,
-);
+pub struct BuildCancellation {
+    cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    remaining: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    runtime: Option<bootstarp_tasks::Cancellation>,
+}
 
 impl BuildCancellation {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Combine domain invalidation with runtime shutdown without a watcher task.
+    pub fn with_runtime(&self, runtime: bootstarp_tasks::Cancellation) -> Self {
+        let mut combined = self.clone();
+        combined.runtime = Some(runtime);
+        combined
     }
 
     pub fn check(&self) -> Result<(), VoxelSceneError> {
         #[cfg(test)]
         if self
-            .1
+            .remaining
             .as_ref()
             .is_some_and(|remaining| remaining.fetch_sub(1, Ordering::AcqRel) <= 1)
         {
             self.cancel();
         }
-        if self.0.load(Ordering::Acquire) {
+        if self.cancelled.load(Ordering::Acquire)
+            || self
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.is_cancelled())
+        {
             Err(VoxelSceneError::Cancelled)
         } else {
             Ok(())
@@ -55,22 +69,24 @@ impl BuildCancellation {
 
     #[cfg(test)]
     pub(super) fn after_checks(checks: usize) -> Self {
-        Self(
-            Arc::default(),
-            Some(Arc::new(std::sync::atomic::AtomicUsize::new(checks))),
-        )
+        Self {
+            remaining: Some(Arc::new(std::sync::atomic::AtomicUsize::new(checks))),
+            ..Self::default()
+        }
     }
 }
 
 /// Bounds on requested heap layouts, not allocator overhead or physical RSS.
 /// Output arrays are reserved once; no geometric Vec growth is permitted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CellBuildPlan {
     pub scratch_bytes: usize,
     pub result_bytes: usize,
     pub rectangles: usize,
     pub triangles: usize,
     pub raw_keys: usize,
+    provenance: Arc<()>,
+    planned_bounds: [usize; 5],
 }
 
 impl CellBuildPlan {
@@ -78,7 +94,9 @@ impl CellBuildPlan {
         Self::for_input_controlled(input, None)
     }
 
-    fn for_input_controlled(
+    /// Cancellable planning performs no per-cell heap allocation. The returned
+    /// plan must be used with this immutable input; build never scans it again.
+    pub fn for_input_controlled(
         input: &CellBuildInput,
         cancellation: Option<&BuildCancellation>,
     ) -> Result<Self, VoxelSceneError> {
@@ -127,11 +145,18 @@ impl CellBuildPlan {
             }
         }
         let keys = raw_keys.min(usize::from(u16::MAX));
-        let scratch_bytes = std::mem::size_of::<CellMesher>()
+        // Standalone build_bounded captures boundary during assembly. Prepared
+        // builds reuse their boundary; retaining this small workspace charge is
+        // conservative for both paths, separate from retained result backing.
+        let boundary_workspace = super::BoundarySamples::CAPTURE_WORKSPACE_BYTES;
+        let scratch_bytes = boundary_workspace
+            + std::mem::size_of::<CellMesher>()
             + PADDED.pow(3) * std::mem::size_of::<Symbol>()
             + VOLUME * std::mem::size_of::<[u16; 2]>()
             + raw_keys * std::mem::size_of::<MergeKey>();
         let result_bytes = std::mem::size_of::<MeshArtifact>()
+            + MeshArtifact::PROVENANCE_RETAINED_BYTES
+            + super::BoundarySamples::MAX_RETAINED_BYTES
             + 2 * std::mem::size_of::<usize>()
             + rectangles * std::mem::size_of::<voxel::surface_ir::codec::RecordWords>()
             + triangles * 3 * (std::mem::size_of::<TemplateVertex>() + std::mem::size_of::<u32>())
@@ -145,6 +170,8 @@ impl CellBuildPlan {
             rectangles,
             triangles,
             raw_keys,
+            provenance: input.provenance().clone(),
+            planned_bounds: [scratch_bytes, result_bytes, rectangles, triangles, raw_keys],
         })
     }
 }
@@ -234,17 +261,48 @@ impl CellMesher {
     pub fn build_bounded(
         &mut self,
         input: &CellBuildInput,
-        plan: CellBuildPlan,
+        plan: &CellBuildPlan,
         cancellation: &BuildCancellation,
     ) -> Result<MeshArtifact, VoxelSceneError> {
+        let mesh = self.mesh_bounded(input, plan, cancellation)?;
+        super::artifact::assemble_controlled(input, mesh, cancellation)
+    }
+
+    /// Worker prepared path: consumes its cached exact boundary, never recaptures.
+    pub(super) fn build_prepared_bounded(
+        &mut self,
+        input: &CellBuildInput,
+        plan: &CellBuildPlan,
+        boundary: super::BoundarySamples,
+        cancellation: &BuildCancellation,
+    ) -> Result<MeshArtifact, VoxelSceneError> {
+        let mesh = self.mesh_bounded(input, plan, cancellation)?;
+        super::artifact::assemble_prepared_controlled(input, mesh, boundary, cancellation)
+    }
+
+    fn mesh_bounded(
+        &mut self,
+        input: &CellBuildInput,
+        plan: &CellBuildPlan,
+        cancellation: &BuildCancellation,
+    ) -> Result<CellMesh, VoxelSceneError> {
         cancellation.check()?;
+        // Planning is a separate, cancellable admission stage. Replanning here
+        // both doubles the symbol scan and invalidates preparation accounting.
         if self.keys.capacity() > plan.raw_keys
-            || CellBuildPlan::for_input_controlled(input, Some(cancellation))? != plan
+            || !Arc::ptr_eq(&plan.provenance, input.provenance())
+            || plan.planned_bounds
+                != [
+                    plan.scratch_bytes,
+                    plan.result_bytes,
+                    plan.rectangles,
+                    plan.triangles,
+                    plan.raw_keys,
+                ]
         {
             return Err(VoxelSceneError::InvalidArtifact);
         }
-        let mesh = self.mesh_controlled(input, Some(plan), cancellation)?;
-        super::artifact::assemble_controlled(input, mesh, cancellation)
+        self.mesh_controlled(input, Some(plan), cancellation)
     }
 
     pub(super) fn mesh(&mut self, input: &CellBuildInput) -> Result<CellMesh, VoxelSceneError> {
@@ -254,7 +312,7 @@ impl CellMesher {
     fn mesh_controlled(
         &mut self,
         input: &CellBuildInput,
-        plan: Option<CellBuildPlan>,
+        plan: Option<&CellBuildPlan>,
         cancellation: &BuildCancellation,
     ) -> Result<CellMesh, VoxelSceneError> {
         input.dependencies().config.validate()?;

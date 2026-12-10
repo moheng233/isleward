@@ -77,6 +77,7 @@ impl RectDrawPipeline {
             true,
             "fs_main",
             wgpu::DepthBiasState::default(),
+            false,
         )
     }
 
@@ -105,6 +106,31 @@ impl RectDrawPipeline {
             false,
             "fs_wireframe",
             wgpu::DepthBiasState::default(),
+            false,
+        )
+    }
+
+    pub(crate) fn new_direct(device: &wgpu::Device) -> Self {
+        Self::create_pipeline(
+            device,
+            Some(wgpu::Face::Back),
+            wgpu::PolygonMode::Fill,
+            true,
+            "fs_main",
+            wgpu::DepthBiasState::default(),
+            true,
+        )
+    }
+
+    pub(crate) fn wireframe_direct(device: &wgpu::Device) -> Self {
+        Self::create_pipeline(
+            device,
+            None,
+            wgpu::PolygonMode::Line,
+            false,
+            "fs_wireframe",
+            wgpu::DepthBiasState::default(),
+            true,
         )
     }
 
@@ -124,64 +150,61 @@ impl RectDrawPipeline {
         depth_write_enabled: bool,
         fragment_entry: &'static str,
         depth_bias: wgpu::DepthBiasState,
+        direct: bool,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rect_pull shader"),
             source: wgpu::ShaderSource::Wgsl(RECT_PULL_WGSL_SRC.into()),
         });
 
-        // group0 固定布局：binding0 = frame uniform（VS+FS）、binding1/2 =
-        // rects/key_table storage、binding3 = visible_ids storage（均 read-only，
-        // VERTEX 阶段）。binding3 为 Phase F 遗留缺口①修复：indirect 路径经
-        // `visible_ids[instance_index]` 实例重映射，消费方必须提供合法索引。
-        // 显式声明（而非 `pipeline.get_bind_group_layout(0)`）以便帧级 bind
-        // group 复用同一布局对象。
-        let bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("rect_pull group0"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
+        // 直绘页路径只绑定 uniform、rects 和 keys；兼容路径的第四绑定保留
+        // visible_ids[instance_index]，供 legacy 直绘或 indirect 剔除消费。
+        let entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ];
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rect_pull group0"),
+            entries: if direct { &entries[..3] } else { &entries },
+        });
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rect_pull layout"),
@@ -194,7 +217,7 @@ impl RectDrawPipeline {
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some(if direct { "vs_direct" } else { "vs_main" }),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
@@ -335,6 +358,34 @@ impl RectDrawPipeline {
         })
     }
 
+    /// For the direct pipeline, the bounded storage ranges make shader indices Cell-local.
+    pub(crate) fn create_direct_range_bind_group(
+        &self,
+        device: &wgpu::Device,
+        uniform: wgpu::BufferBinding<'_>,
+        rects: wgpu::BufferBinding<'_>,
+        keys: wgpu::BufferBinding<'_>,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rect_pull direct page ranges"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(uniform),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(rects),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(keys),
+                },
+            ],
+        })
+    }
+
     /// 创建恒等可见列表缓冲（`visible_ids[i] = i`，`STORAGE | COPY_DST`）。
     ///
     /// direct 路径（[`RectDrawPipeline::draw`] 按 `rect_count` 画全部矩形）
@@ -375,12 +426,21 @@ impl RectDrawPipeline {
         bind_group: &'a wgpu::BindGroup,
         entity: &'a GpuEntityBuffers,
     ) {
-        if entity.rect_count == 0 {
+        self.draw_count(pass, bind_group, entity.rect_count);
+    }
+
+    pub(crate) fn draw_count<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        bind_group: &'a wgpu::BindGroup,
+        rect_count: u32,
+    ) {
+        if rect_count == 0 {
             return;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..6, 0..entity.rect_count);
+        pass.draw(0..6, 0..rect_count);
     }
 
     /// 提交间接矩形绘制：从 `indirect_buffer`（偏移 `offset` 处）读取
@@ -980,6 +1040,77 @@ mod tests {
             c.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
             "附件 C alpha 必须全为 255（aux 写入标记）"
         );
+    }
+
+    #[test]
+    fn direct_page_draw_uses_cell_local_rect_and_key_indices() {
+        use crate::gpu::arena::{GeometryArena, GeometrySizes, GeometryStream};
+        use crate::gpu::entity_buffers::GpuMergeKey;
+
+        let Some(ctx) = headless_or_skip() else {
+            return;
+        };
+        let mut arena = GeometryArena::new(&ctx.device, 1, 2 * 1024 * 1024);
+        let sizes = GeometrySizes {
+            rects: 8,
+            keys: 16,
+            ..Default::default()
+        };
+        let previous = arena.reserve_sizes(&ctx.device, sizes).unwrap();
+        let current = arena.reserve_sizes(&ctx.device, sizes).unwrap();
+        assert_eq!(previous.page_id(), current.page_id());
+        for (allocation, material, width) in [(&previous, 3, 8), (&current, 2, 32)] {
+            let rect = rects_words(&[SurfaceRecord {
+                family: SurfaceFamily::PosY,
+                layer: 1,
+                row: 0,
+                start: 0,
+                width,
+                height: 32,
+                key: MergeKeyId(0),
+            }]);
+            arena.write(
+                &ctx.queue,
+                allocation,
+                GeometryStream::Rects,
+                0,
+                bytemuck::cast_slice(&rect),
+            );
+            let key = GpuMergeKey::from_merge_key(sample_key(material));
+            arena.write(
+                &ctx.queue,
+                allocation,
+                GeometryStream::Keys,
+                0,
+                bytemuck::bytes_of(&key),
+            );
+        }
+        let pipeline = RectDrawPipeline::new_direct(&ctx.device);
+        let (view_proj, camera) = family_view_proj(SurfaceFamily::PosY);
+        let uniform = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera);
+        let bind = pipeline.create_direct_range_bind_group(
+            &ctx.device,
+            uniform.as_entire_buffer_binding(),
+            arena.binding(&current, GeometryStream::Rects).unwrap(),
+            arena.binding(&current, GeometryStream::Keys).unwrap(),
+        );
+        let gb = GBuffer::new(&ctx.device, 8, 8);
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        {
+            let colors = gb.color_attachments(wgpu::Color::BLACK);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &colors,
+                depth_stencil_attachment: Some(gb.depth_attachment()),
+                ..Default::default()
+            });
+            pipeline.draw_count(&mut pass, &bind, 1);
+        }
+        ctx.queue.submit([encoder.finish()]);
+        let pixels = ctx
+            .read_back_texture(gb.color_textures()[0], gb.size(), 4)
+            .unwrap();
+        let [r, g, b] = hash_rgb(2);
+        assert!(pixels.as_chunks::<4>().0.iter().all(|px| *px == [r, g, b, 2]));
     }
 
     // -----------------------------------------------------------------------

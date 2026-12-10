@@ -293,17 +293,30 @@ impl TemplateDrawPipeline {
         frame_buf: &wgpu::Buffer,
         entity: &GpuEntityBuffers,
     ) -> wgpu::BindGroup {
+        self.create_range_bind_group(
+            device,
+            frame_buf.as_entire_buffer_binding(),
+            entity.key_table_buffer.as_entire_buffer_binding(),
+        )
+    }
+
+    pub(crate) fn create_range_bind_group(
+        &self,
+        device: &wgpu::Device,
+        uniform: wgpu::BufferBinding<'_>,
+        keys: wgpu::BufferBinding<'_>,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("template_mesh frame bind group"),
             layout: &self.bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: frame_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(uniform),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: entity.key_table_buffer.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(keys),
                 },
             ],
         })
@@ -324,11 +337,32 @@ impl TemplateDrawPipeline {
         if entity.template_index_count == 0 {
             return;
         }
+        self.draw_ranges(
+            pass,
+            bind_group,
+            entity.template_vbo.slice(..),
+            entity.template_ibo.slice(..),
+            entity.template_index_count,
+        );
+    }
+
+    pub(crate) fn draw_ranges<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        bind_group: &'a wgpu::BindGroup,
+        vbo: wgpu::BufferSlice<'a>,
+        ibo: wgpu::BufferSlice<'a>,
+        index_count: u32,
+    ) {
+        if index_count == 0 {
+            return;
+        }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        pass.set_vertex_buffer(0, entity.template_vbo.slice(..));
-        pass.set_index_buffer(entity.template_ibo.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..entity.template_index_count, 0, 0..1);
+        // Slices start at the Cell's own vertex/index zero; its indices need no rebasing.
+        pass.set_vertex_buffer(0, vbo);
+        pass.set_index_buffer(ibo, wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..index_count, 0, 0..1);
     }
 }
 

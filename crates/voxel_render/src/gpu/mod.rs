@@ -15,6 +15,7 @@
 //! [`test_support`]（仅测试编译）提供跨子模块共享的 headless device 基建。
 
 pub mod abi;
+pub(crate) mod arena;
 pub mod cull;
 pub mod draw_rect;
 pub mod draw_template;

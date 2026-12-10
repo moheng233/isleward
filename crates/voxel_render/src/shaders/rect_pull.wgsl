@@ -8,7 +8,7 @@
 //     （Phase F 遗留缺口①修复）：第 i 个绘制实例消费
 //     rects[visible_ids[i]]——indirect 路径（draw_indirect 消费 cull 产出的
 //     DrawIndirectArgs）可见集合不必是连续前缀，被剔除矩形不会错位。
-//     direct 路径传恒等列表（visible_ids[i] == i）退化为原语义。
+//     兼容 direct 路径仍可传恒等列表；共享几何页由 vs_direct 直接索引。
 //
 // 绑定布局（group 0，与既有 voxel.wgsl 的 group 0 槽位约定兼容）：
 //   binding 0  var<uniform> frame            帧 uniform（沿用，80B）
@@ -175,16 +175,24 @@ fn vs_main(
     @builtin(vertex_index) vi: u32,
     @builtin(instance_index) ii: u32,
 ) -> VsOut {
+    return rect_vertex(vi, visible_ids[ii]);
+}
+
+@vertex
+fn vs_direct(
+    @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) ii: u32,
+) -> VsOut {
+    return rect_vertex(vi, ii);
+}
+
+fn rect_vertex(vi: u32, rect_index: u32) -> VsOut {
     var out: VsOut;
     out.normal = vec4f(0.0, 0.0, 0.0, 0.0);
     out.local_uv = vec4f(0.0, 0.0, 0.0, 0.0);
     out.material = 0.0;
 
-    // 实例重映射（Phase F 遗留缺口①修复）：第 ii 个实例消费
-    // rects[visible_ids[ii]]。indirect 路径的 visible_ids 由 cull 填充，
-    // 可见集合非前缀时实例序与矩形序解耦——被剔除矩形不再错位；
-    // direct 路径传恒等列表（visible_ids[ii] == ii）。
-    let rec = rects[visible_ids[ii]];
+    let rec = rects[rect_index];
 
     // --- 位段解码（LSB 偏移，codec.rs 权威） ---
     let family = rec.lo & 0xFu;

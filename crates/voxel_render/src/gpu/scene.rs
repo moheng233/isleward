@@ -1,52 +1,154 @@
-use std::collections::{HashMap, HashSet};
+//! Budgeted GPU residency and scene draw submission.
 
-use bootstarp_render::scene::RenderHandle;
+mod residency;
+#[cfg(test)]
+mod tests;
+mod upload;
+
+use std::collections::HashSet;
+
+use bootstarp_render::scene::{Frustum, RenderHandle, RigidPose};
 use glam::{DMat4, DVec3, Mat4, Vec3};
 
-use super::{GBuffer, GpuEntityBuffers, RectDrawPipeline, TemplateDrawPipeline};
-use crate::{
-    cpu::BuildToken,
-    scene::{CellCoord, MeshArtifact, METERS_PER_VOXEL, VoxelScene, VoxelSceneError},
-};
+use self::residency::{FrameEntity, Residency, UNIFORM_BYTES, entity_key};
+use super::{GBuffer, RectDrawPipeline, TemplateDrawPipeline, arena::GeometryStream};
+use crate::scene::{CellCoord, METERS_PER_VOXEL, VoxelScene, VoxelSceneError};
 
-struct GpuCell {
-    source: std::sync::Arc<MeshArtifact>,
-    buffers: GpuEntityBuffers,
-    uniform: wgpu::Buffer,
-    rect_bind: wgpu::BindGroup,
-    template_bind: wgpu::BindGroup,
-    visible: bool,
+/// Hard geometry upload/capacity limits. Camera/instance uniforms are a
+/// separate draw stream and their bytes are exposed independently in stats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidencyLimits {
+    pub upload_bytes_per_frame: u64,
+    pub max_arena_pages: usize,
+    pub max_arena_bytes: u64,
 }
 
+impl Default for ResidencyLimits {
+    fn default() -> Self {
+        Self {
+            upload_bytes_per_frame: 4 * 1024 * 1024,
+            max_arena_pages: 128,
+            max_arena_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResidencyStats {
+    /// Actual `queue.write_buffer` geometry bytes enqueued by this prepare.
+    /// These bytes are not draw-ready until their submission has completed.
+    pub uploaded_bytes_this_frame: u64,
+    pub uniform_bytes_this_frame: u64,
+    /// Requested aligned arena ranges by owning state; no double-counting of reused Cells.
+    pub active_bytes: u64,
+    pub building_bytes: u64,
+    pub retired_bytes: u64,
+    /// Backing buffer capacity including all free space, not physical VRAM usage.
+    pub arena_bytes: u64,
+    pub arena_pages: usize,
+    pub arena_page_creations: u64,
+    /// Active and retired per-Cell uniforms; no uniforms are allocated while building.
+    pub resident_uniform_bytes: u64,
+    /// Supplied live entities whose current CPU publication is not active on GPU.
+    pub pending_entities: usize,
+    /// Subset of pending entities with a delta blocked by geometry limits/allocation.
+    pub blocked_entities: usize,
+    pub active_cells: usize,
+    pub visible_cells: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidencyBlockReason {
+    Capacity,
+    TooLarge,
+    DeviceAllocation,
+    InvalidSizes,
+    UploadBudgetTooSmall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidencyBlock {
+    pub cell: CellCoord,
+    pub reason: ResidencyBlockReason,
+}
+
+/// Pair this cache with one scene, device and queue. Handles are local to a scene.
+/// Each successful frame follows `prepare → draw (optional) → queue.submit →
+/// after_submit`. Do not submit command buffers encoded using this renderer
+/// after the corresponding `after_submit` or after a later `prepare`.
 pub struct SceneRenderer {
     rect: RectDrawPipeline,
     template: TemplateDrawPipeline,
     wireframe: Option<(RectDrawPipeline, TemplateDrawPipeline)>,
     wireframe_enabled: bool,
-    geometries: HashMap<(RenderHandle, CellCoord), GpuCell>,
+    limits: ResidencyLimits,
+    residency: Residency,
+    draw_list: Vec<(usize, RenderHandle, CellCoord)>,
+    draw_cells: HashSet<(RenderHandle, CellCoord)>,
+    uniform_view: Option<(DVec3, DMat4)>,
+    uniform_view_generation: u64,
+    stats: ResidencyStats,
+    /// Cumulative cells enabled by completed non-reused uploads.
     pub uploaded_cells: u64,
+    /// Cumulative entity/delta activations that needed actual geometry uploads.
     pub uploads: u64,
     pub visible_cells: usize,
 }
 
 impl SceneRenderer {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::with_limits(device, ResidencyLimits::default())
+    }
+
+    pub fn with_limits(device: &wgpu::Device, limits: ResidencyLimits) -> Self {
         Self {
-            rect: RectDrawPipeline::new(device),
+            rect: RectDrawPipeline::new_direct(device),
             template: TemplateDrawPipeline::new(device),
             wireframe: None,
             wireframe_enabled: false,
-            geometries: HashMap::new(),
+            limits,
+            residency: Residency::new(device, limits),
+            draw_list: Vec::new(),
+            draw_cells: HashSet::new(),
+            uniform_view: None,
+            uniform_view_generation: 0,
+            stats: ResidencyStats::default(),
             uploaded_cells: 0,
             uploads: 0,
             visible_cells: 0,
         }
     }
 
+    pub fn stats(&self) -> ResidencyStats {
+        self.stats
+    }
+
+    /// Most recent failed allocation for the entity, cleared when its delta
+    /// is admitted or the entity unloads. Distinguishes capacity pressure from
+    /// configuration, ABI and device failures.
+    pub fn last_block(&self, entity: RenderHandle) -> Option<ResidencyBlock> {
+        self.residency.last_block(entity)
+    }
+
+    pub fn active_cell_revision(&self, entity: RenderHandle, cell: CellCoord) -> Option<u64> {
+        Some(
+            self.residency
+                .active
+                .get(&entity)?
+                .cells
+                .get(&cell)?
+                .revision,
+        )
+    }
+
+    pub fn cell_is_visible(&self, entity: RenderHandle, cell: CellCoord) -> bool {
+        self.draw_cells.contains(&(entity, cell))
+    }
+
     pub fn set_wireframe(&mut self, device: &wgpu::Device, enabled: bool) {
         if enabled && self.wireframe.is_none() {
             self.wireframe = Some((
-                RectDrawPipeline::wireframe(device),
+                RectDrawPipeline::wireframe_direct(device),
                 TemplateDrawPipeline::wireframe(device),
             ));
         }
@@ -57,6 +159,10 @@ impl SceneRenderer {
         self.wireframe_enabled
     }
 
+    /// Prepare a frame, enqueueing at most `upload_bytes_per_frame` geometry
+    /// bytes. Non-blocking: draws can continue to use a previous complete
+    /// publication, including its own bounds, until the replacement is ready.
+    /// Passing no entity (or a dead generation) unloads its old GPU snapshot.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -66,95 +172,144 @@ impl SceneRenderer {
         camera: DVec3,
         view_projection: DMat4,
     ) -> Result<(), VoxelSceneError> {
-        let mut active = HashSet::new();
+        self.draw_list.clear();
+        self.draw_cells.clear();
         self.visible_cells = 0;
-        for &entity in entities {
-            let instance = scene.instances.get(entity)?;
-            let Some(handle) = instance.geometry else {
+        self.stats.visible_cells = 0;
+        self.stats.uploaded_bytes_this_frame = 0;
+        self.stats.uniform_bytes_this_frame = 0;
+        let mut frames: Vec<_> = entities
+            .iter()
+            .copied()
+            .filter_map(|entity| {
+                let instance = scene.instances.get(entity).ok()?;
+                let handle = instance.geometry?;
+                scene
+                    .geometry(handle)
+                    .map(|geometry| FrameEntity::new(entity, instance.pose, handle, geometry))
+            })
+            .collect();
+        frames.sort_unstable_by_key(|frame| entity_key(frame.handle));
+        frames.dedup_by_key(|frame| frame.handle);
+
+        let epoch = scene.render_config_epoch();
+        let result = self.residency.prepare(
+            device,
+            queue,
+            &self.rect,
+            &self.template,
+            &frames,
+            epoch,
+            scene.build_config(),
+            self.limits.upload_bytes_per_frame,
+        );
+        let (active_bytes, building_bytes, retired_bytes, retired_uniforms) =
+            self.residency.bytes();
+        let active_cells = self
+            .residency
+            .active
+            .values()
+            .map(|active| active.cells.len())
+            .sum::<usize>();
+        let (pending_entities, blocked_entities) = self.residency.counts(&frames, epoch);
+        self.stats = ResidencyStats {
+            active_bytes,
+            building_bytes,
+            retired_bytes,
+            arena_bytes: self.residency.arena.page_bytes(),
+            arena_pages: self.residency.arena.page_count(),
+            arena_page_creations: self.residency.arena.page_creations(),
+            resident_uniform_bytes: active_cells as u64 * UNIFORM_BYTES + retired_uniforms,
+            pending_entities,
+            blocked_entities,
+            active_cells,
+            ..ResidencyStats::default()
+        };
+        let (uploaded_bytes, cells, batches) = result?;
+        self.uploaded_cells += cells;
+        self.uploads += batches;
+        self.stats.uploaded_bytes_this_frame = uploaded_bytes;
+
+        let uniform_view = (camera, view_projection);
+        if self.uniform_view != Some(uniform_view) {
+            self.uniform_view = Some(uniform_view);
+            self.uniform_view_generation = self
+                .uniform_view_generation
+                .checked_add(1)
+                .expect("view generation exhausted");
+        }
+        let frustum = Frustum::from_view_projection(view_projection);
+        let view = view_projection.as_mat4().to_cols_array_2d();
+        for frame in frames {
+            let Some(active) = self.residency.active.get_mut(&frame.handle) else {
                 continue;
             };
-            let geometry = scene
-                .geometry(handle)
-                .expect("active geometry must be resident on CPU");
-            if geometry.cells.iter().any(|cell| {
-                cell.material_groups().iter().any(|group| {
-                    group.key.render_class != voxel::surface_ir::codec::RenderClass::Opaque
-                })
-            }) {
-                return Err(VoxelSceneError::UnsupportedMaterialInterface);
+            let generation =
+                active.observe_uniform_inputs(self.uniform_view_generation, frame.pose);
+            let relative_pose =
+                RigidPose::new(frame.pose.translation() - camera, frame.pose.rotation())?;
+            if !active
+                .bounds
+                .is_some_and(|bounds| frustum.intersects(bounds.transformed(relative_pose)))
+            {
+                continue;
             }
-            let visible: HashSet<_> = scene.visible_cells(entity, camera, view_projection)?.into_iter().collect();
-            self.visible_cells += visible.len();
-            let mut uploaded = false;
-            for (index, cell) in geometry.cells.iter().enumerate() {
-                let key = (entity, cell.cell);
-                active.insert(key);
-                if self.geometries.get(&key).is_none_or(|gpu| !std::sync::Arc::ptr_eq(&gpu.source, cell)) {
-                        let buffers = GpuEntityBuffers::build(
-                            device,
-                            queue,
-                            &cell.rects,
-                            &cell.template,
-                            &cell.keys,
-                            BuildToken {
-                                source_id: u64::from(entity.slot),
-                                target_revision: geometry.revision,
-                                dependency_revision: entity.generation,
-                                build_epoch: handle.generation,
-                            },
-                        );
-                        let uniform = RectDrawPipeline::create_frame_uniform_buffer(
-                            device,
-                            Mat4::IDENTITY.to_cols_array_2d(),
-                            [0.0; 4],
-                        );
-                        let visible = RectDrawPipeline::create_identity_visible_buffer(
-                            device,
-                            queue,
-                            buffers.rect_count,
-                        );
-                        let rect_bind = self
-                            .rect
-                            .create_bind_group(device, &uniform, &buffers, &visible);
-                        let template_bind =
-                            self.template.create_bind_group(device, &uniform, &buffers);
-                        let gpu = GpuCell {
-                            source: std::sync::Arc::clone(cell),
-                            buffers,
-                            uniform,
-                            rect_bind,
-                            template_bind,
-                            visible: false,
-                        };
-                        self.geometries.insert(key, gpu);
-                        self.uploaded_cells += 1;
-                        uploaded = true;
-                }
-                let gpu = self.geometries.get_mut(&key).unwrap();
-                gpu.visible = visible.contains(&index);
-                if !gpu.visible {
+            for (&coord, cell) in &mut active.cells {
+                let cell_pose = RigidPose::new(
+                    relative_pose.transform_point(coord.origin_meters()),
+                    relative_pose.rotation(),
+                )?;
+                if !frustum.intersects(cell.local_bounds.transformed(cell_pose)) {
                     continue;
                 }
-                let matrix = instance
-                    .pose
-                    .relative_matrix(camera, cell.cell.origin_meters())
-                    * Mat4::from_scale(Vec3::splat(METERS_PER_VOXEL as f32));
-                let data = RectDrawPipeline::instance_uniform_data(
-                    view_projection.as_mat4().to_cols_array_2d(),
-                    [0.0; 4],
-                    matrix.to_cols_array_2d(),
-                );
-                queue.write_buffer(&gpu.uniform, 0, bytemuck::cast_slice(&data));
-            }
-            if uploaded {
-                self.uploads += 1;
+                // Each cell records the last values actually written, not the
+                // last frame in which its entity was visible. Culled cells can
+                // lag until next used; new allocations start uninitialized.
+                if cell.uniform_generation != generation {
+                    let matrix = frame.pose.relative_matrix(camera, coord.origin_meters())
+                        * Mat4::from_scale(Vec3::splat(METERS_PER_VOXEL as f32));
+                    let data = RectDrawPipeline::instance_uniform_data(
+                        view,
+                        [0.0; 4],
+                        matrix.to_cols_array_2d(),
+                    );
+                    queue.write_buffer(&cell.uniform, 0, bytemuck::cast_slice(&data));
+                    cell.uniform_generation = generation;
+                    self.stats.uniform_bytes_this_frame += UNIFORM_BYTES;
+                }
+                self.draw_list
+                    .push((cell.allocation.page_id(), frame.handle, coord));
+                self.draw_cells.insert((frame.handle, coord));
             }
         }
-        self.geometries.retain(|handle, _| active.contains(handle));
+        self.draw_list
+            .sort_unstable_by_key(|&(page, handle, coord)| {
+                (page, entity_key(handle), coord.0.to_array())
+            });
+        self.visible_cells = self.draw_list.len();
+        self.stats.visible_cells = self.visible_cells;
         Ok(())
     }
 
+    /// Call immediately after submitting this frame with the same queue (a
+    /// submit with no command buffers also flushes `queue.write_buffer`). This
+    /// registers real completion for final uploads and retired draw ranges.
+    /// Without the hook, pending uploads cannot activate and retired ranges
+    /// are deliberately not reused. The next prepare uses non-blocking poll.
+    pub fn after_submit(&mut self, queue: &wgpu::Queue) {
+        self.residency.after_submit(queue);
+    }
+
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &GBuffer) {
+        self.draw_timed(encoder, target, None);
+    }
+
+    pub fn draw_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &GBuffer,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let colors = target.color_attachments(wgpu::Color::BLACK);
         let depth = target.depth_attachment();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -162,244 +317,40 @@ impl SceneRenderer {
             color_attachments: &colors,
             depth_stencil_attachment: Some(depth),
             occlusion_query_set: None,
-            timestamp_writes: None,
+            timestamp_writes: timestamps,
             multiview_mask: None,
         });
-        let mut handles: Vec<_> = self.geometries.keys().copied().collect();
-        handles.sort_by_key(|(entity, cell)| (entity.slot, entity.generation, cell.0.to_array()));
-        for &handle in &handles {
-            let cell = &self.geometries[&handle];
-                if !cell.visible {
-                    continue;
-                }
-                self.rect.draw(&mut pass, &cell.rect_bind, &cell.buffers);
-                self.template
-                    .draw(&mut pass, &cell.template_bind, &cell.buffers);
-        }
+        self.draw_cells(&mut pass, &self.rect, &self.template);
         if self.wireframe_enabled {
-            let (rect, template) = self.wireframe.as_ref().unwrap();
-            for handle in handles {
-                let cell = &self.geometries[&handle];
-                    if cell.visible {
-                        rect.draw(&mut pass, &cell.rect_bind, &cell.buffers);
-                        template.draw(&mut pass, &cell.template_bind, &cell.buffers);
-                    }
-            }
+            let (rect, template) = self
+                .wireframe
+                .as_ref()
+                .expect("enabled wireframe pipelines");
+            self.draw_cells(&mut pass, rect, template);
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gpu::test_support::headless::HeadlessContext;
-    use bootstarp_render::scene::{LogicalEntityId, RigidPose};
-    use glam::{DQuat, IVec3};
-    use voxel::{Shape, Symbol, VoxelModel};
-
-    #[test]
-    fn rotated_rect_and_template_world_normals_and_meter_coverage() {
-        let ctx = HeadlessContext::create().expect("D1 GPU acceptance requires a real adapter");
-        println!(
-            "D1 GPU {:?} viewport=64x64 features={:?} build=debug",
-            ctx.info,
-            ctx.device.features()
-        );
-        let mut renderer = SceneRenderer::new(&ctx.device);
-        let target = GBuffer::new(&ctx.device, 64, 64);
-        let camera = DVec3::new(1e9, -1e9, 1e9);
-        let mut scene = VoxelScene::default();
-        for shape in [Shape::Full, Shape::RampUpYPos] {
-            let mut model = VoxelModel::empty();
-            let mut edit = model.begin_edit();
-            edit.set(IVec3::new(-1, 0, 0), Symbol::new(shape as u8, 2))
-                .unwrap();
-            edit.publish();
-            let rotation = DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2);
-            let entity = scene
-                .register(
-                    LogicalEntityId(1),
-                    RigidPose::new(camera, rotation).unwrap(),
-                )
-                .unwrap();
-            let request = scene.cell_input_batch(entity, &model).unwrap();
-            let geometry = scene.build_cells(&request).unwrap();
-            if shape == Shape::RampUpYPos {
-                assert!(!geometry.artifacts()[0].template.vertices.is_empty());
+    fn draw_cells<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        rect: &'a RectDrawPipeline,
+        template: &'a TemplateDrawPipeline,
+    ) {
+        for &(_, entity, coord) in &self.draw_list {
+            let cell = &self.residency.active[&entity].cells[&coord];
+            if let Some(bind) = &cell.rect_bind {
+                rect.draw_count(pass, bind, cell.rect_count);
             }
-            scene.publish_cells(geometry).unwrap();
-            let local_view = DMat4::from_cols_array(&[
-                8.0, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.5, -0.5, 0.1, 1.0,
-            ]);
-            let view_projection = local_view * DMat4::from_quat(rotation.conjugate());
-            renderer
-                .prepare(
-                    &ctx.device,
-                    &ctx.queue,
-                    &scene,
-                    &[entity],
-                    camera,
-                    view_projection,
-                )
-                .unwrap();
-            assert_eq!(renderer.visible_cells, 1);
-            let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            renderer.draw(&mut encoder, &target);
-            ctx.queue.submit([encoder.finish()]);
-            let albedo = ctx
-                .read_back_texture(target.color_textures()[0], target.size(), 4)
-                .unwrap();
-            let normals = ctx
-                .read_back_texture(target.color_textures()[1], target.size(), 8)
-                .unwrap();
-            let pixels: Vec<_> = albedo
-                .chunks_exact(4)
-                .enumerate()
-                .filter(|(_, pixel)| *pixel != [0, 0, 0, 255])
-                .map(|(index, _)| index)
-                .collect();
-            assert_eq!(
-                pixels.len(),
-                32 * 32,
-                "one 0.125m face must cover half of each image dimension"
-            );
-            let expected = match shape {
-                Shape::Full => [0u16, 0xbc00, 0, 0],
-                _ => [0u16, 0xb9a8, 0x39a8, 0],
-            };
-            for index in pixels {
-                for (component, expected) in expected.iter().enumerate() {
-                    let offset = index * 8 + component * 2;
-                    let bits = u16::from_le_bytes([normals[offset], normals[offset + 1]]);
-                    if *expected == 0 {
-                        assert_eq!(bits & 0x7fff, 0);
-                    } else {
-                        assert_eq!(bits, *expected, "shape {shape:?}, component {component}");
-                    }
-                }
+            if let Some(bind) = &cell.template_bind {
+                let arena = &self.residency.arena;
+                let vbo = arena
+                    .slice(&cell.allocation, GeometryStream::Vertices)
+                    .expect("bound template has vertices");
+                let ibo = arena
+                    .slice(&cell.allocation, GeometryStream::Indices)
+                    .expect("bound template has indices");
+                template.draw_ranges(pass, bind, vbo, ibo, cell.index_count);
             }
-            let uploads = renderer.uploads;
-            assert!(!renderer.wireframe_enabled());
-            renderer.set_wireframe(&ctx.device, true);
-            assert!(renderer.wireframe_enabled());
-            let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            renderer.draw(&mut encoder, &target);
-            ctx.queue.submit([encoder.finish()]);
-            let outlined = ctx
-                .read_back_texture(target.color_textures()[0], target.size(), 4)
-                .unwrap();
-            assert_ne!(outlined, albedo);
-            assert!(
-                outlined
-                    .chunks_exact(4)
-                    .any(|pixel| { pixel == [255, 255, 0, 255] || pixel == [255, 0, 255, 255] })
-            );
-            renderer.set_wireframe(&ctx.device, false);
-            let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            renderer.draw(&mut encoder, &target);
-            ctx.queue.submit([encoder.finish()]);
-            let restored = ctx
-                .read_back_texture(target.color_textures()[0], target.size(), 4)
-                .unwrap();
-            assert_eq!(restored, albedo);
-            assert_eq!(renderer.uploads, uploads);
-            scene
-                .instances
-                .update_pose(entity, RigidPose::new(camera + DVec3::X, rotation).unwrap())
-                .unwrap();
-            renderer
-                .prepare(
-                    &ctx.device,
-                    &ctx.queue,
-                    &scene,
-                    &[entity],
-                    camera,
-                    view_projection,
-                )
-                .unwrap();
-            assert_eq!(renderer.uploads, uploads);
-            assert_eq!(scene.instances.get(entity).unwrap().metrics.builds, 1);
-            let mut edit = model.begin_edit();
-            edit.set(IVec3::new(-1, 0, 0), Symbol::AIR).unwrap();
-            edit.publish();
-            let inputs = scene.cell_input_batch(entity, &model).unwrap();
-            let empty = scene.build_cells(&inputs).unwrap();
-            assert!(empty.artifacts().iter().all(|artifact| artifact.is_empty()));
-            scene.publish_cells(empty).unwrap();
-            assert_eq!(scene.instances.handle(LogicalEntityId(1)), Some(entity));
-            assert!(scene.instances.get(entity).unwrap().world_bounds.is_none());
-            renderer
-                .prepare(
-                    &ctx.device,
-                    &ctx.queue,
-                    &scene,
-                    &[entity],
-                    camera,
-                    view_projection,
-                )
-                .unwrap();
-            assert_eq!(renderer.visible_cells, 0);
-            let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            renderer.draw(&mut encoder, &target);
-            ctx.queue.submit([encoder.finish()]);
-            let cleared = ctx
-                .read_back_texture(target.color_textures()[0], target.size(), 4)
-                .unwrap();
-            assert!(
-                cleared
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|pixel| *pixel == [0, 0, 0, 255])
-            );
-            scene.remove(entity).unwrap();
         }
-
-        let mut model = VoxelModel::empty();
-        let mut edit = model.begin_edit();
-        edit.set(IVec3::splat(5), Symbol::new(1, 1)).unwrap();
-        edit.publish();
-        let entity = scene
-            .register(LogicalEntityId(2), RigidPose::default())
-            .unwrap();
-        let opaque = scene.cell_input_batch(entity, &model).unwrap();
-        let opaque = scene.build_cells(&opaque).unwrap();
-        let source = &opaque.artifacts()[0];
-        let mut keys = source.keys.clone();
-        keys.keys[0].render_class = voxel::surface_ir::codec::RenderClass::Blend;
-        let mut config = crate::scene::BuildConfig::default();
-        config.materials.classes[1] = voxel::surface_ir::codec::RenderClass::Blend;
-        scene.set_build_config(config).unwrap();
-        let inputs = scene.cell_input_batch(entity, &model).unwrap();
-        let artifact = crate::scene::MeshArtifact::from_mesh(
-            &inputs.inputs().next().unwrap(),
-            crate::scene::CellMesh {
-                cell: source.cell,
-                rects: source.rects.clone(),
-                template: source.template.clone(),
-                keys,
-                local_bounds: source.local_bounds,
-            },
-        )
-        .unwrap();
-        let result = crate::scene::CellArtifactBatch::from_artifacts(
-            inputs,
-            vec![std::sync::Arc::new(artifact)],
-        )
-        .unwrap();
-        scene.publish_cells(result).unwrap();
-        let uploads = renderer.uploads;
-        assert!(matches!(
-            renderer.prepare(
-                &ctx.device,
-                &ctx.queue,
-                &scene,
-                &[entity],
-                DVec3::ZERO,
-                DMat4::IDENTITY
-            ),
-            Err(VoxelSceneError::UnsupportedMaterialInterface)
-        ));
-        assert_eq!(renderer.uploads, uploads);
     }
 }

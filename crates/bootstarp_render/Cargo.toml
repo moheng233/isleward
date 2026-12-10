@@ -21,6 +21,10 @@ egui = { git = "https://github.com/emilk/egui.git", branch = "main", default-fea
 egui-wgpu = { git = "https://github.com/emilk/egui.git", branch = "main", default-features = false, optional = true }
 egui-winit = { git = "https://github.com/emilk/egui.git", branch = "main", default-features = false, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS 上 wgpu 默认只编译 Metal；Vulkan 通过外部 loader + ICD（如 MoltenVK）。
+wgpu = { version = "30.0.0", features = ["vulkan-portability"] }
+
 [features]
 default = ["audio"]
 audio = []

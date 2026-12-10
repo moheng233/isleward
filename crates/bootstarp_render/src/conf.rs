@@ -1,5 +1,59 @@
 use std::time::Duration;
 
+/// 图形后端选择策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GraphicsBackend {
+    /// 使用 wgpu 的默认后端选择策略。
+    #[default]
+    Auto,
+    /// 只接受 Vulkan 的离散或集成 GPU，不回退至其他后端或软件适配器。
+    StrictVulkan,
+}
+
+/// GPU pass 时间戳查询策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TimestampQueries {
+    #[default]
+    Disabled,
+    /// 适配器支持时启用，否则保留该适配器。
+    IfSupported,
+    /// 设备必须支持 `TIMESTAMP_QUERY`，否则初始化失败。
+    Required,
+}
+
+/// 窗口与离屏渲染共用的图形设备选项。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphicsOptions {
+    pub backend: GraphicsBackend,
+    pub timestamp_queries: TimestampQueries,
+}
+
+impl GraphicsOptions {
+    /// 只接受实际 Vulkan GPU，不默认要求 timestamp query。
+    pub const fn strict_vulkan() -> Self {
+        Self {
+            backend: GraphicsBackend::StrictVulkan,
+            timestamp_queries: TimestampQueries::Disabled,
+        }
+    }
+
+    /// 将 render/compute pass 时间戳查询设为硬要求或关闭。
+    pub const fn with_timestamp_queries(mut self, enabled: bool) -> Self {
+        self.timestamp_queries = if enabled {
+            TimestampQueries::Required
+        } else {
+            TimestampQueries::Disabled
+        };
+        self
+    }
+
+    /// 适配器支持时启用时间戳查询；调用方可通过 `device.features()` 检查。
+    pub const fn with_optional_timestamp_queries(mut self) -> Self {
+        self.timestamp_queries = TimestampQueries::IfSupported;
+        self
+    }
+}
+
 /// 窗口模式配置。
 #[derive(Debug, Clone)]
 pub struct WindowMode {
@@ -21,6 +75,17 @@ pub struct WindowMode {
     pub max_height: f32,
     /// VSync
     pub vsync: bool,
+    /// 图形设备选项（也可用 `BOOTSTARP_GPU_BACKEND=vulkan` 和
+    /// `BOOTSTARP_GPU_TIMESTAMPS=1` 增加要求）。
+    pub graphics: GraphicsOptions,
+}
+
+impl WindowMode {
+    /// 设置图形设备选项。
+    pub fn graphics(mut self, options: GraphicsOptions) -> Self {
+        self.graphics = options;
+        self
+    }
 }
 
 impl Default for WindowMode {
@@ -36,6 +101,7 @@ impl Default for WindowMode {
             max_width: 0.0,
             max_height: 0.0,
             vsync: true,
+            graphics: GraphicsOptions::default(),
         }
     }
 }

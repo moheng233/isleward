@@ -206,18 +206,20 @@ struct App<S: EventHandler, F: FnOnce(&mut Context) -> S> {
     state: Option<S>,
     state_builder: Option<F>,
     conf: Conf,
+    // Exiting the winit loop is not evidence that device setup or a frame succeeded.
+    fatal: Option<BootError>,
 }
 
 /// 内部宏：调用事件方法并处理错误。
 macro_rules! call_event {
-    ($state:expr, $ctx:expr, $expr:expr, $origin:ident) => {
-        match $expr {
-            Err(e) => {
-                if $state.on_error($ctx, ErrorOrigin::$origin, e) {
-                    $ctx.continuing = false;
-                }
+    ($fatal:expr, $state:expr, $ctx:expr, $expr:expr, $origin:ident) => {
+        if let Err(e) = $expr {
+            let origin = ErrorOrigin::$origin;
+            let message = e.to_string();
+            if $state.on_error($ctx, origin, e) {
+                $ctx.continuing = false;
+                $fatal.get_or_insert_with(|| BootError::Generic(format!("{origin}: {message}")));
             }
-            Ok(_) => {}
         }
     };
 }
@@ -227,6 +229,7 @@ fn try_quit<S: EventHandler>(
     state: &mut S,
     ctx: &mut Context,
     event_loop: &ActiveEventLoop,
+    fatal: &mut Option<BootError>,
 ) {
     match state.quit_event(ctx) {
         Ok(true) => {
@@ -237,7 +240,9 @@ fn try_quit<S: EventHandler>(
             event_loop.exit();
         }
         Err(e) => {
+            let message = e.to_string();
             if state.on_error(ctx, ErrorOrigin::Quit, e) {
+                fatal.get_or_insert_with(|| BootError::Generic(format!("Quit: {message}")));
                 ctx.continuing = false;
                 event_loop.exit();
             }
@@ -257,6 +262,7 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             Ok(w) => Arc::new(w),
             Err(e) => {
                 log::error!("Failed to create window: {e}");
+                self.fatal = Some(BootError::Generic(format!("Failed to create window: {e}")));
                 event_loop.exit();
                 return;
             }
@@ -270,6 +276,7 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             Ok(g) => g,
             Err(e) => {
                 log::error!("Failed to create graphics context: {e}");
+                self.fatal = Some(e);
                 event_loop.exit();
                 return;
             }
@@ -279,6 +286,7 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             Ok(a) => a,
             Err(e) => {
                 log::error!("Failed to create audio context: {e}");
+                self.fatal = Some(e);
                 event_loop.exit();
                 return;
             }
@@ -318,7 +326,9 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
         event: WindowEvent,
     ) {
         // 解构以同时借用 ctx 和 state
-        let App { ctx, state, .. } = self;
+        let App {
+            ctx, state, fatal, ..
+        } = self;
         let (ctx, state) = match (ctx.as_mut(), state.as_mut()) {
             (Some(c), Some(s)) => (c, s),
             _ => return,
@@ -344,7 +354,7 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
 
         match event {
             WindowEvent::CloseRequested => {
-                try_quit(state, ctx, event_loop);
+                try_quit(state, ctx, event_loop, fatal);
             }
 
             WindowEvent::Resized(new_size) => {
@@ -355,7 +365,9 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
                 }
                 ctx.keyboard
                     .set_modifiers(winit::keyboard::ModifiersState::empty());
-                call_event!(state,
+                call_event!(
+                    fatal,
+                    state,
                     ctx,
                     state.resize_event(ctx, new_size.width as f32, new_size.height as f32),
                     Resize
@@ -363,7 +375,7 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             }
 
             WindowEvent::Focused(gained) => {
-                call_event!(state, ctx, state.focus_event(ctx, gained), Focus);
+                call_event!(fatal, state, ctx, state.focus_event(ctx, gained), Focus);
             }
 
             WindowEvent::KeyboardInput {
@@ -376,14 +388,18 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
                 }
                 match key_event.state {
                     ElementState::Pressed => {
-                        call_event!(state,
+                        call_event!(
+                            fatal,
+                            state,
                             ctx,
                             state.key_down_event(ctx, key_event.clone(), key_event.repeat),
                             KeyDown
                         );
                     }
                     ElementState::Released => {
-                        call_event!(state,
+                        call_event!(
+                            fatal,
+                            state,
                             ctx,
                             state.key_up_event(ctx, key_event.clone()),
                             KeyUp
@@ -405,14 +421,18 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
                 let (x, y) = ctx.mouse.position;
                 match btn_state {
                     ElementState::Pressed => {
-                        call_event!(state,
+                        call_event!(
+                            fatal,
+                            state,
                             ctx,
                             state.mouse_button_down_event(ctx, button, x, y),
                             MouseButtonDown
                         );
                     }
                     ElementState::Released => {
-                        call_event!(state,
+                        call_event!(
+                            fatal,
+                            state,
                             ctx,
                             state.mouse_button_up_event(ctx, button, x, y),
                             MouseButtonUp
@@ -428,7 +448,9 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
                 let dy = y - ctx.mouse.position.1;
                 ctx.mouse.set_position(x, y);
                 ctx.mouse.add_delta(dx, dy);
-                call_event!(state,
+                call_event!(
+                    fatal,
+                    state,
                     ctx,
                     state.mouse_motion_event(ctx, x, y, dx, dy),
                     MouseMotion
@@ -437,7 +459,9 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
 
             WindowEvent::CursorEntered { .. } => {
                 ctx.mouse.cursor_in_window = true;
-                call_event!(state,
+                call_event!(
+                    fatal,
+                    state,
                     ctx,
                     state.mouse_enter_or_leave(ctx, true),
                     MouseEnterOrLeave
@@ -446,7 +470,9 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
 
             WindowEvent::CursorLeft { .. } => {
                 ctx.mouse.cursor_in_window = false;
-                call_event!(state,
+                call_event!(
+                    fatal,
+                    state,
                     ctx,
                     state.mouse_enter_or_leave(ctx, false),
                     MouseEnterOrLeave
@@ -459,7 +485,9 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
                     MouseScrollDelta::PixelDelta(pos) => (pos.x as f32, pos.y as f32),
                 };
                 ctx.mouse.add_wheel(dx, dy);
-                call_event!(state,
+                call_event!(
+                    fatal,
+                    state,
                     ctx,
                     state.mouse_wheel_event(ctx, dx, dy),
                     MouseWheel
@@ -467,7 +495,9 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             }
 
             WindowEvent::Touch(touch) => {
-                call_event!(state,
+                call_event!(
+                    fatal,
+                    state,
                     ctx,
                     state.touch_event(ctx, touch.phase, touch.location.x, touch.location.y),
                     Touch
@@ -477,7 +507,7 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             WindowEvent::RedrawRequested => {
                 // 处理退出请求
                 if ctx.quit_requested {
-                    try_quit(state, ctx, event_loop);
+                    try_quit(state, ctx, event_loop, fatal);
                     if !ctx.continuing {
                         return;
                     }
@@ -490,8 +520,10 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
 
                 // 每帧更新
                 ctx.time.tick();
-                call_event!(state, ctx, state.update(ctx), Update);
-                call_event!(state, ctx, state.draw(ctx), Draw);
+                call_event!(fatal, state, ctx, state.update(ctx), Update);
+                if ctx.continuing {
+                    call_event!(fatal, state, ctx, state.draw(ctx), Draw);
+                }
 
                 // 帧结束重置状态
                 ctx.keyboard.end_frame();
@@ -508,14 +540,18 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
-        let App { ctx, state, .. } = self;
+        let App {
+            ctx, state, fatal, ..
+        } = self;
         let (ctx, state) = match (ctx.as_mut(), state.as_mut()) {
             (Some(c), Some(s)) => (c, s),
             _ => return,
         };
 
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            call_event!(state,
+            call_event!(
+                fatal,
+                state,
                 ctx,
                 state.raw_mouse_motion_event(ctx, dx, dy),
                 RawMouseMotion
@@ -556,7 +592,8 @@ where
         state: None,
         state_builder: Some(state_builder),
         conf,
+        fatal: None,
     };
     event_loop.run_app(&mut app)?;
-    Ok(())
+    app.fatal.map_or(Ok(()), Err)
 }

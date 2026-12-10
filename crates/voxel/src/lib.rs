@@ -102,6 +102,7 @@ pub mod block;
 mod consts;
 pub mod model;
 pub mod shape;
+pub mod storage16;
 pub mod surface_ir;
 mod symbol;
 

@@ -28,7 +28,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
@@ -89,12 +89,15 @@ struct Job {
     class: TaskClass,
     cancellation: Cancellation,
     run: Box<dyn FnOnce() + Send>,
+    // Keep the work's credit until runtime running accounting has been returned.
+    _lease: Arc<Lease>,
 }
 
 #[derive(Default)]
 struct State {
     queue: VecDeque<Job>,
     active: Vec<Cancellation>,
+    finishing: usize,
     background: usize,
     outstanding: usize,
     background_outstanding: usize,
@@ -106,6 +109,119 @@ struct Shared {
     limits: TaskLimits,
     state: Mutex<State>,
     idle: Condvar,
+    observers: Mutex<Vec<Weak<WakeObserver>>>,
+}
+
+#[derive(Default)]
+struct WakeState {
+    callback: Option<Arc<dyn Fn() + Send + Sync>>,
+    pending: bool,
+    scheduled: bool,
+}
+
+struct WakeObserver {
+    runtime: Weak<Shared>,
+    state: Mutex<WakeState>,
+}
+
+impl WakeObserver {
+    fn notify(self: &Arc<Self>) {
+        let mut state = self.state.lock().unwrap();
+        if state.callback.is_none() {
+            return;
+        }
+        state.pending = true;
+        if state.scheduled {
+            return;
+        }
+        state.scheduled = true;
+        drop(state);
+        self.schedule();
+    }
+
+    fn schedule(self: &Arc<Self>) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            let observer = Arc::downgrade(self);
+            runtime.pool.spawn(move || {
+                if let Some(observer) = observer.upgrade() {
+                    observer.run();
+                }
+            });
+        }
+    }
+
+    fn run(self: &Arc<Self>) {
+        let callback = {
+            let mut state = self.state.lock().unwrap();
+            state.pending = false;
+            state.callback.clone()
+        };
+        if let Some(callback) = callback {
+            // User panics must not poison runtime/observer state or kill dispatch.
+            let _ = catch_unwind(AssertUnwindSafe(|| callback()));
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.pending && state.callback.is_some() {
+            // Yield to the pool after exactly one call: never recurse or spin.
+            drop(state);
+            self.schedule();
+        } else {
+            state.scheduled = false;
+        }
+    }
+}
+
+/// RAII registration for advisory completion/capacity/closure notifications.
+///
+/// Callbacks run asynchronously on the existing runtime pool, without runtime or
+/// observer locks, and must be short and nonblocking (never wait for pool work).
+/// Calls for one registration are serialized; concurrent events are coalesced.
+/// A notification is not a reservation: retry `submit`, stopping on `Capacity`
+/// or `Closed`. Registration includes an initial notification, so registering
+/// before **or after** a failed admission cannot lose an earlier credit return.
+/// Every bounded domain job must still be submitted through the executor.
+///
+/// Dropping/closing prevents future calls; a callback already acquired by a
+/// worker may finish after close. Close never waits, including from a callback.
+/// The runtime holds only a weak reference to the registration. Prefer capturing
+/// a `WeakTaskExecutor` and weak domain owner to avoid application-owned cycles.
+/// Shutdown emits a final advisory wake; close registrations when no longer used.
+#[must_use = "keep the registration alive to receive capacity notifications"]
+pub struct CapacityWake(Arc<WakeObserver>);
+
+impl CapacityWake {
+    /// Request an advisory retry, for example after returning a domain-owned credit.
+    ///
+    /// Notifications are coalesced with runtime events and other calls to `wake`.
+    /// The callback runs asynchronously and serially on the existing runtime pool,
+    /// never inline or under runtime/observer locks. Calling this from the callback
+    /// requests a later invocation rather than recursing. This reserves no capacity
+    /// and is a no-op after `close`; an already acquired callback may still finish.
+    pub fn wake(&self) {
+        self.0.notify();
+    }
+
+    pub fn close(&self) {
+        let callback = {
+            let mut state = self.0.state.lock().unwrap();
+            state.pending = false;
+            state.callback.take()
+        };
+        if let Some(runtime) = self.0.runtime.upgrade() {
+            let observer = Arc::downgrade(&self.0);
+            runtime.observers.lock().unwrap().retain(|registered| {
+                !Weak::ptr_eq(registered, &observer) && registered.strong_count() != 0
+            });
+        }
+        // Captured objects may release leases or unregister other observers.
+        drop(callback);
+    }
+}
+
+impl Drop for CapacityWake {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 struct Lease(Arc<Shared>, TaskClass);
@@ -115,6 +231,8 @@ impl Drop for Lease {
         let mut state = self.0.state.lock().unwrap();
         state.outstanding -= 1;
         state.background_outstanding -= usize::from(self.1 == TaskClass::Background);
+        drop(state);
+        self.0.notify_capacity();
     }
 }
 
@@ -193,6 +311,16 @@ impl<Value> Drop for TaskGroup<Value> {
 #[derive(Clone)]
 pub struct TaskExecutor(Arc<Shared>);
 
+/// Non-owning executor reference suitable for continuation captures.
+#[derive(Clone)]
+pub struct WeakTaskExecutor(Weak<Shared>);
+
+impl WeakTaskExecutor {
+    pub fn upgrade(&self) -> Option<TaskExecutor> {
+        self.0.upgrade().map(TaskExecutor)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TaskStats {
     pub workers: usize,
@@ -204,6 +332,39 @@ pub struct TaskStats {
 }
 
 impl TaskExecutor {
+    pub fn downgrade(&self) -> WeakTaskExecutor {
+        WeakTaskExecutor(Arc::downgrade(&self.0))
+    }
+
+    /// Register a serialized, nonblocking continuation; see `CapacityWake`.
+    pub fn on_capacity_available(
+        &self,
+        callback: impl Fn() + Send + Sync + 'static,
+    ) -> Result<CapacityWake, TaskError> {
+        let observer = Arc::new(WakeObserver {
+            runtime: Arc::downgrade(&self.0),
+            state: Mutex::new(WakeState {
+                callback: Some(Arc::new(callback)),
+                ..WakeState::default()
+            }),
+        });
+        let state = self.0.state.lock().unwrap();
+        if state.closed {
+            return Err(TaskError::Closed);
+        }
+        self.0
+            .observers
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&observer));
+        drop(state);
+        // Insertion precedes the initial wake. A racing release either sees the
+        // observer or is covered by this wake; pending/scheduled closes the
+        // callback-return race without polling.
+        observer.notify();
+        Ok(CapacityWake(observer))
+    }
+
     pub fn group<Value>(&self, class: TaskClass) -> TaskGroup<Value> {
         TaskGroup {
             executor: self.clone(),
@@ -251,14 +412,18 @@ impl TaskExecutor {
             cancellation: cancellation.clone(),
             run: Box::new(move || {
                 let result = if task_cancellation.is_cancelled() {
-                    Err(TaskError::Cancelled)
+                    // A terminal result must not precede destruction of unused
+                    // client captures; isolate their panics just like execution.
+                    catch_unwind(AssertUnwindSafe(|| drop(task)))
+                        .map(|()| Err(TaskError::Cancelled))
+                        .unwrap_or(Err(TaskError::Panicked))
                 } else {
                     catch_unwind(AssertUnwindSafe(|| task(task_cancellation)))
                         .map_err(|_| TaskError::Panicked)
                 };
                 let _ = sender.send(result);
-                drop(task_lease);
             }),
+            _lease: task_lease,
         });
         drop(state);
         self.0.dispatch();
@@ -283,6 +448,18 @@ impl TaskExecutor {
 }
 
 impl Shared {
+    fn notify_capacity(&self) {
+        let observers = {
+            let mut observers = self.observers.lock().unwrap();
+            let live: Vec<_> = observers.iter().filter_map(Weak::upgrade).collect();
+            observers.retain(|observer| observer.strong_count() != 0);
+            live
+        };
+        for observer in observers {
+            observer.notify();
+        }
+    }
+
     fn cancel_pending(&self, cancellation: &Cancellation) {
         let mut state = self.state.lock().unwrap();
         let job = state
@@ -293,6 +470,8 @@ impl Shared {
         drop(state);
         if let Some(job) = job {
             (job.run)();
+            drop(job._lease);
+            self.notify_capacity();
         }
     }
 
@@ -325,9 +504,15 @@ impl Shared {
                     .active
                     .retain(|active| !Arc::ptr_eq(&active.0, &job.cancellation.0));
                 state.background -= usize::from(job.class == TaskClass::Background);
+                state.finishing += 1;
+                drop(state);
+                drop(job._lease);
+                let mut state = shared.state.lock().unwrap();
+                state.finishing -= 1;
                 shared.idle.notify_all();
                 drop(state);
                 shared.dispatch();
+                shared.notify_capacity();
             });
         }
     }
@@ -360,6 +545,7 @@ impl TaskScheduler {
                 limits,
                 state: Mutex::default(),
                 idle: Condvar::new(),
+                observers: Mutex::default(),
             })),
         })
     }
@@ -382,13 +568,18 @@ impl Drop for TaskScheduler {
         for job in queued {
             job.cancellation.cancel();
             (job.run)();
+            drop(job._lease);
         }
+        shared.notify_capacity();
         let mut state = shared.state.lock().unwrap();
-        while !state.active.is_empty() {
+        while !state.active.is_empty() || state.finishing != 0 {
             state = shared.idle.wait(state).unwrap();
         }
     }
 }
+
+#[cfg(test)]
+mod wake_tests;
 
 #[cfg(test)]
 mod tests {
@@ -555,6 +746,103 @@ mod tests {
             })
             .unwrap();
         assert_eq!(outer.wait().unwrap(), Err(TaskError::WorkerWait));
+    }
+
+    struct CancelledCaptureDropGate {
+        entered: mpsc::Sender<std::thread::ThreadId>,
+        release: Receiver<()>,
+        panic_on_drop: bool,
+    }
+
+    impl Drop for CancelledCaptureDropGate {
+        fn drop(&mut self) {
+            self.entered.send(std::thread::current().id()).unwrap();
+            self.release.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(!self.panic_on_drop, "injected cancelled capture drop panic");
+        }
+    }
+
+    fn assert_cancelled_capture_finishes_before_result(panic_on_drop: bool) {
+        let runtime = TaskScheduler::new(TaskLimits {
+            workers: 1,
+            background_workers: 0,
+            outstanding: 2,
+            background_outstanding: 1,
+        })
+        .unwrap();
+        let tasks = runtime.executor();
+        let (entered, dropping) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let capture = CancelledCaptureDropGate {
+            entered,
+            release: gate,
+            panic_on_drop,
+        };
+        let executed = Arc::new(AtomicBool::new(false));
+        let task_executed = executed.clone();
+        let handle = tasks
+            .submit(TaskClass::Background, move |_| {
+                task_executed.store(true, Ordering::Release);
+                drop(capture);
+            })
+            .unwrap();
+        // Remove the queued job to model dispatch followed by cancellation before
+        // the worker invokes it, without relying on worker scheduling races.
+        let job = tasks.0.state.lock().unwrap().queue.pop_front().unwrap();
+        handle.cancel();
+        let worker = std::thread::spawn(move || {
+            (job.run)();
+            drop(job._lease);
+        });
+        let worker_id = worker.thread().id();
+        let drop_thread = dropping.recv_timeout(Duration::from_secs(10));
+        let while_dropping = handle.try_take();
+        let outstanding_while_dropping = tasks.stats().outstanding;
+        // Always release and join before asserting, including on the red path.
+        let released = release.send(());
+        let joined = worker.join();
+        let terminal = handle.try_take();
+        let retained = tasks.stats();
+        drop(handle);
+        let released_credit = tasks.stats();
+        let follow_up = tasks.submit(TaskClass::Logic, |_| 42).unwrap().wait();
+        drop(runtime);
+
+        assert_eq!(drop_thread.unwrap(), worker_id);
+        assert!(released.is_ok());
+        assert_eq!(while_dropping, Ok(None));
+        assert_eq!(outstanding_while_dropping, 1);
+        assert!(
+            joined.is_ok(),
+            "capture destructor panic escaped job isolation"
+        );
+        assert_eq!(
+            terminal,
+            Err(if panic_on_drop {
+                TaskError::Panicked
+            } else {
+                TaskError::Cancelled
+            })
+        );
+        assert!(!executed.load(Ordering::Acquire));
+        assert_eq!(retained.outstanding, 1);
+        assert_eq!(retained.background_outstanding, 1);
+        assert_eq!(released_credit.outstanding, 0);
+        assert_eq!(released_credit.background_outstanding, 0);
+        assert_eq!(released_credit.queued, 0);
+        assert_eq!(released_credit.running, 0);
+        assert_eq!(follow_up, Ok(42));
+        assert_eq!(tasks.stats().outstanding, 0);
+    }
+
+    #[test]
+    fn cancelled_capture_is_dropped_before_terminal_result() {
+        assert_cancelled_capture_finishes_before_result(false);
+    }
+
+    #[test]
+    fn cancelled_capture_drop_panic_is_isolated_before_terminal_result() {
+        assert_cancelled_capture_finishes_before_result(true);
     }
 
     #[test]

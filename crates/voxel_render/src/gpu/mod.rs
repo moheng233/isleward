@@ -25,6 +25,7 @@ pub mod lod;
 pub mod merge_profile;
 pub mod scene;
 pub mod tree64;
+pub mod tree64_pool;
 
 #[cfg(test)]
 mod test_support;

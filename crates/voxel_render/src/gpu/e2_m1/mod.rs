@@ -361,6 +361,12 @@ pub struct EditRecord {
 }
 
 impl Resident {
+    /// Frame-local read-only view of the published M1/M0 pair.
+    pub(crate) fn resolve_inputs(&self) -> (&wgpu::Buffer, &wgpu::Buffer, &[wgpu::Buffer; 5], u32, StoreConfig) {
+        let (arena, micro) = self.store.resolve_buffers();
+        (arena, micro, self.tree.m1_banks(), self.keys.len() as u32, self.store.config())
+    }
+
     pub fn load(
         e: &Engine,
         source: Arc<ModelVersion>,

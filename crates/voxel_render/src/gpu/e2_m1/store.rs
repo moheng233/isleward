@@ -353,6 +353,11 @@ impl Store {
         self.config
     }
 
+    /// Read-only bindings for the E2 §③ consumer; no lifetime or ownership transfer.
+    pub(crate) fn resolve_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
+        (&self.arena, &self.micro)
+    }
+
     pub(crate) fn prepare(
         &self,
         items: &[(u32, [i32; 3])],

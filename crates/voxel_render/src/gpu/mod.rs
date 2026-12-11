@@ -20,6 +20,7 @@ pub mod chunk8_mesh;
 pub mod cull;
 pub mod draw_rect;
 pub mod e2_m1;
+pub mod e2_resolve;
 pub mod draw_template;
 pub mod entity_buffers;
 pub mod gbuffer;

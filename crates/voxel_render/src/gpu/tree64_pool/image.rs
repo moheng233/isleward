@@ -461,6 +461,7 @@ pub(super) struct Plan {
     pub fresh: Vec<Span>,
     pub dirty_bricks: usize,
     pub candidate_bricks: usize,
+    pub traced_brick_origins: Vec<IVec3>,
     roots: Option<Roots>,
 }
 
@@ -603,6 +604,14 @@ pub(super) struct Undo {
 
 impl Host {
     pub fn derive(&mut self, target: &Arc<ModelVersion>) -> Result<Option<Plan>, Error> {
+        self.derive_impl(target, false)
+    }
+
+    pub(super) fn derive_traced(&mut self, target: &Arc<ModelVersion>) -> Result<Option<Plan>, Error> {
+        self.derive_impl(target, true)
+    }
+
+    fn derive_impl(&mut self, target: &Arc<ModelVersion>, trace: bool) -> Result<Option<Plan>, Error> {
         if Arc::ptr_eq(&self.source, target) {
             return Ok(None);
         }
@@ -655,7 +664,12 @@ impl Host {
             roots,
             dirty_bricks: changes.len(),
             candidate_bricks,
+            traced_brick_origins: if trace { changes.iter().map(|c| c.at).collect() } else { Vec::new() },
         }))
+    }
+
+    pub(super) fn publication(&self) -> [u32; 4] {
+        self.roots.publication(self.source.version())
     }
 
     pub fn cancel(&mut self, plan: &mut Plan) {

@@ -89,6 +89,7 @@ pub struct Mesher {
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     lookup: wgpu::Buffer,
+    shape_slope_bound: u32,
     steps: Steps,
     marker: wgpu::ComputePipeline,
 }
@@ -237,6 +238,12 @@ impl Mesher {
             return Err(err(format!("insufficient limits for Chunk8: {caps:?}")));
         }
         let lut = lut()?;
+        // The GPU-halo path may cover up to 8,192 Chunk8 in one edit. Its
+        // capacity uses the actual immutable LUT union, not an empirical
+        // mesh count. The original CPU-halo buffer sizing stays unchanged.
+        let shape_slope_bound = 512 * lut.iter()
+            .map(|w| w[1..].iter().fold(0_u32, |mask, &x| mask | x).count_ones())
+            .max().unwrap_or_default().max(1);
         let lookup = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("E2 Chunk8 shape full-face/triangle LUT"),
             contents: bytemuck::bytes_of(&lut),
@@ -276,6 +283,7 @@ impl Mesher {
             pipeline_layout,
             shader: source,
             lookup,
+            shape_slope_bound,
             steps,
             marker,
         })
@@ -306,11 +314,50 @@ impl Mesher {
         if classes.iter().any(|&c| c >= 3) {
             return Err(err("render class must be in 0..3"));
         }
+        let (n, bytes) = self.layout_bytes(chunks.len(), witness, false)?;
+        let mut words = Vec::with_capacity(bytes.halo as usize / 4);
+        for halo in chunks {
+            let [x, y, z] = halo.node_offset();
+            words.push(x | y << 4 | z << 8);
+            for &raw in halo.raw {
+                let symbol = Symbol(raw);
+                if usize::from(symbol.shape()) >= SHAPE_COUNT
+                    || (symbol.shape() == 0 && raw != 0)
+                    || raw >> 13 != 0
+                {
+                    return Err(err(format!(
+                        "invalid raw symbol {raw:#x} in {:?}",
+                        halo.chunk
+                    )));
+                }
+                words.push(
+                    u32::from(raw) | (u32::from(classes[usize::from(symbol.material())]) << 16),
+                );
+            }
+        }
+        let input = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("E2 packed CPU halo and Chunk8-in-Node16 offset"),
+            contents: bytemuck::cast_slice(&words),
+            usage: U::STORAGE,
+        });
+        Ok(self.bind_batch(n, bytes, &input))
+    }
+
+    /// The original halo words are followed by one 16 B Node16 record per
+    /// Chunk8 for the persistence stage. The original mesh shader ignores it.
+    pub(crate) fn prepare_gpu_input(&self, chunks: usize) -> Result<(Batch, wgpu::Buffer), Error> {
+        let (n, bytes) = self.layout_bytes(chunks, false, true)?;
+        let input = storage(&self.device, "E2 GPU-filled halo and Node16 record",bytes.halo,U::COPY_SRC);
+        Ok((self.bind_batch(n,bytes,&input),input))
+    }
+
+    fn layout_bytes(&self, chunks:usize, witness:bool, gpu_input:bool) -> Result<(u32, StorageBytes),Error> {
         let caps = self.device.limits();
-        let n = u32::try_from(chunks.len()).map_err(|e| err(e.to_string()))?;
+        let n = u32::try_from(chunks).map_err(|e| err(e.to_string()))?;
+        let slope_bound = if gpu_input {self.shape_slope_bound} else {MAX_SLOPES};
         if n == 0
             || n > caps.max_compute_workgroups_per_dimension
-            || n.checked_mul(MAX_SLOPES).is_none()
+            || n.checked_mul(slope_bound).is_none()
         {
             return Err(err(format!(
                 "unsupported size {n} for one-dimensional Chunk8 dispatch"
@@ -318,13 +365,13 @@ impl Mesher {
         }
         let nw = u64::from(n);
         let bytes = StorageBytes {
-            halo: nw * (HALO_LEN as u64 + 1) * 4,
+            halo: nw * (HALO_LEN as u64 + 1 + 4 * u64::from(gpu_input)) * 4,
             lookup: self.lookup.size(),
             scratch: nw * u64::from(MAX_QUADS) * 4,
             lane_offsets: nw * u64::from(LANES) * 4,
             directory: (nw + 1) * size_of::<ChunkMeta>() as u64,
             quad_capacity: nw * u64::from(MAX_QUADS) * 4,
-            slope_capacity: nw * u64::from(MAX_SLOPES) * 4,
+            slope_capacity: nw * u64::from(slope_bound) * 4,
             digest: if witness {
                 4 * (1 + 4 * nw * u64::from(LANES))
             } else {
@@ -349,33 +396,10 @@ impl Mesher {
         {
             return Err(err(format!("storage binding exceeds {cap} B: {bytes:?}")));
         }
-        let mut words = Vec::with_capacity(bytes.halo as usize / 4);
-        for halo in chunks {
-            let [x, y, z] = halo.node_offset();
-            words.push(x | y << 4 | z << 8);
-            for &raw in halo.raw {
-                let symbol = Symbol(raw);
-                if usize::from(symbol.shape()) >= SHAPE_COUNT
-                    || (symbol.shape() == 0 && raw != 0)
-                    || raw >> 13 != 0
-                {
-                    return Err(err(format!(
-                        "invalid raw symbol {raw:#x} in {:?}",
-                        halo.chunk
-                    )));
-                }
-                words.push(
-                    u32::from(raw) | (u32::from(classes[usize::from(symbol.material())]) << 16),
-                );
-            }
-        }
-        let input = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("E2 packed CPU halo and Chunk8-in-Node16 offset"),
-                contents: bytemuck::cast_slice(&words),
-                usage: U::STORAGE,
-            });
+        Ok((n,bytes))
+    }
+
+    fn bind_batch(&self, n:u32, bytes:StorageBytes, input:&wgpu::Buffer) -> Batch {
         let dev = &self.device;
         let scratch = storage(
             dev,
@@ -414,7 +438,7 @@ impl Mesher {
             U::COPY_SRC,
         );
         let buffers = [
-            &input,
+            input,
             &self.lookup,
             &scratch,
             &lanes,
@@ -435,7 +459,7 @@ impl Mesher {
                 })
                 .collect::<Vec<_>>(),
         });
-        Ok(Batch {
+        Batch {
             device: dev.clone(),
             n,
             group,
@@ -444,7 +468,7 @@ impl Mesher {
             slopes,
             digest,
             bytes,
-        })
+        }
     }
 
     fn pass(
@@ -640,6 +664,10 @@ fn validate(meta: &[ChunkMeta], total: ChunkMeta) -> Result<(), Error> {
 }
 
 impl Batch {
+    pub(crate) fn mesh_buffers(&self) -> [&wgpu::Buffer;3] {
+        [&self.meta,&self.quads,&self.slopes]
+    }
+
     /// Verify all live diagnostic lanes, including all 2,793 shared u32 words
     /// in each workgroup. The allocation phase dispatches only group zero.
     pub fn verify_shared_poison(

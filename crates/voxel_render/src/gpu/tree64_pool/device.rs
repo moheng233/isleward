@@ -9,6 +9,9 @@ use glam::IVec3;
 use voxel::ModelVersion;
 use wgpu::util::DeviceExt;
 
+#[path = "m1_bridge.rs"]
+mod m1_bridge;
+
 use super::{
     BANKS, Error, PoolConfig, PoolUsage, RETIRE_FRAMES,
     arena::Span,

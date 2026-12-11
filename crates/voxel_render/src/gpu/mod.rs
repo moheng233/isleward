@@ -16,6 +16,7 @@
 
 pub mod abi;
 pub(crate) mod arena;
+pub mod chunk8_mesh;
 pub mod cull;
 pub mod draw_rect;
 pub mod draw_template;

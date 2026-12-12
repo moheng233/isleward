@@ -1,4 +1,7 @@
-//! E2 首测②的临时 CPU halo 路径；尚未接 tree64、生产槽发布、VS 或 Resolve。
+//! E2 Chunk8 网格生成：CPU halo 对照与 M1 tree64 GPU Gather 共用几何合并。
+
+#[doc(hidden)]
+pub mod material_summary;
 
 use bytemuck::{Pod, Zeroable};
 use std::{fmt, sync::mpsc, time::Duration};
@@ -91,6 +94,7 @@ pub struct Mesher {
     lookup: wgpu::Buffer,
     shape_slope_bound: u32,
     steps: Steps,
+    summary_emit: Option<wgpu::ComputePipeline>,
     marker: wgpu::ComputePipeline,
 }
 
@@ -221,6 +225,28 @@ impl Mesher {
         Self::new_impl(device, false)
     }
 
+    /// Only the tree64 GPU Gather path may select the alternate emit pipeline.
+    pub(super) fn new_gpu_material_summary(device: &wgpu::Device) -> Result<Self, Error> {
+        let source = material_summary::mesh_emit(SHADER).map_err(|e| err(e.to_string()))?;
+        let mut mesher = Self::new(device)?;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("E2 Chunk8 GPU material-summary emit shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        mesher.summary_emit = Some(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("E2 Chunk8 GPU material-summary emit"),
+            layout: Some(&mesher.pipeline_layout),
+            module: &module,
+            entry_point: Some("emit"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[(material_summary::EMIT_OVERRIDE, 1.0)],
+                zero_initialize_workgroup_memory: false,
+            },
+            cache: None,
+        }));
+        Ok(mesher)
+    }
+
     /// A/B diagnostic only. Some MoltenVK versions fail to compile this
     /// specialization, so run it in a separate process from the normal path.
     #[doc(hidden)]
@@ -285,6 +311,7 @@ impl Mesher {
             lookup,
             shape_slope_bound,
             steps,
+            summary_emit: None,
             marker,
         })
     }
@@ -493,7 +520,13 @@ impl Mesher {
         pass.dispatch_workgroups(workgroups, 1, 1);
     }
 
-    fn encode_steps(&self, encoder: &mut wgpu::CommandEncoder, batch: &Batch, steps: &Steps) {
+    fn encode_steps(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        batch: &Batch,
+        steps: &Steps,
+        emit: &wgpu::ComputePipeline,
+    ) {
         self.pass(
             encoder,
             batch,
@@ -514,14 +547,19 @@ impl Mesher {
             encoder,
             batch,
             "E2 Chunk8 direct emit",
-            &steps.emit,
+            emit,
             batch.n,
             None,
         );
     }
 
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, batch: &Batch) {
-        self.encode_steps(encoder, batch, &self.steps);
+        self.encode_steps(encoder, batch, &self.steps, &self.steps.emit);
+    }
+
+    pub(super) fn encode_gpu(&self, encoder: &mut wgpu::CommandEncoder, batch: &Batch) {
+        let emit = self.summary_emit.as_ref().unwrap_or(&self.steps.emit);
+        self.encode_steps(encoder, batch, &self.steps, emit);
     }
 
     pub fn diagnostic_poison(&self, seed: u32) -> Result<Poison, Error> {
@@ -565,7 +603,7 @@ impl Mesher {
             batch.n,
             None,
         );
-        self.encode_steps(enc, batch, &diagnostic.steps);
+        self.encode_steps(enc, batch, &diagnostic.steps, &diagnostic.steps.emit);
         Ok(())
     }
 

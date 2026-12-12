@@ -1,6 +1,8 @@
 //! E2 M1 experimental resident geometry for one entity and one queue.
 //! Authoritative symbols are still only in `ModelVersion`; GPU halo is transient.
 mod halo;
+#[doc(hidden)]
+pub mod material_mode;
 mod store;
 
 use std::{
@@ -19,6 +21,7 @@ use super::{
 use halo::{Gather, GatherBatch};
 use store::{Store, read_words};
 
+pub use material_mode::MaterialMode;
 pub use store::{
     CAPACITY_REJECT, INVARIANT_REJECT, MICROBLOCK_BYTES, Observation, PoolStats, SLOT_BYTES,
     SlotData, Snapshot, StoreConfig,
@@ -73,6 +76,7 @@ pub struct Engine {
     dev: wgpu::Device,
     queue: wgpu::Queue,
     mesh: Mesher,
+    material_mode: MaterialMode,
     halo: Gather,
     gather_consumer: OnceLock<wgpu::ComputePipeline>,
 }
@@ -86,11 +90,24 @@ pub struct DirectBatch {
 
 impl Engine {
     pub fn new(dev: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self> {
+        Self::new_with_material_mode(dev, queue, MaterialMode::Raw)
+    }
+
+    /// Summary mode changes only the packed high bits emitted after GPU Gather.
+    pub fn new_with_material_mode(
+        dev: &wgpu::Device,
+        queue: &wgpu::Queue,
+        material_mode: MaterialMode,
+    ) -> Result<Self> {
         Ok(Self {
             dev: dev.clone(),
             queue: queue.clone(),
             halo: Gather::new(dev).map_err(Error::invalid)?,
-            mesh: Mesher::new(dev)?,
+            mesh: match material_mode {
+                MaterialMode::Raw => Mesher::new(dev)?,
+                MaterialMode::Summary => Mesher::new_gpu_material_summary(dev)?,
+            },
+            material_mode,
             gather_consumer: OnceLock::new(),
         })
     }
@@ -141,7 +158,7 @@ impl Engine {
     }
     pub fn encode(&self, e: &mut wgpu::CommandEncoder, b: &DirectBatch) {
         self.halo.encode(e, &b.gather);
-        self.mesh.encode(e, &b.mesh);
+        self.mesh.encode_gpu(e, &b.mesh);
     }
     #[doc(hidden)]
     pub fn encode_gather(&self, e: &mut wgpu::CommandEncoder, b: &DirectBatch) {
@@ -149,7 +166,7 @@ impl Engine {
     }
     #[doc(hidden)]
     pub fn encode_mesh(&self, e: &mut wgpu::CommandEncoder, b: &DirectBatch) {
-        self.mesh.encode(e, &b.mesh);
+        self.mesh.encode_gpu(e, &b.mesh);
     }
     #[doc(hidden)]
     pub fn encode_gather_marker(&self, e: &mut wgpu::CommandEncoder, b: &DirectBatch) {
@@ -327,6 +344,7 @@ pub struct Resident {
     registry: BTreeMap<[i32; 3], u32>,
     keys: Vec<[i32; 3]>,
     classes: [u8; 256],
+    material_mode: MaterialMode,
 }
 
 pub struct EditOptions<'a> {
@@ -443,12 +461,16 @@ impl Resident {
                 registry,
                 keys,
                 classes,
+                material_mode: e.material_mode,
             },
             boot,
         ))
     }
     pub fn revision(&self) -> u64 {
         self.tree.revision()
+    }
+    pub fn material_mode(&self) -> MaterialMode {
+        self.material_mode
     }
     pub fn frame(&self) -> u64 {
         self.tree.frame()
@@ -469,6 +491,9 @@ impl Resident {
         target: Arc<ModelVersion>,
         opt: EditOptions<'_>,
     ) -> Result<Option<EditRecord>> {
+        // Reject before m1_begin can allocate or schedule retirement, even
+        // for a no-op target. One Resident never mixes packed encodings.
+        material_mode::check_edit(self.material_mode, e.material_mode).map_err(Error::invalid)?;
         let frame_before = self.tree.frame();
         if let Some((qs, i)) = opt.stamps {
             if !matches!(qs.ty(), wgpu::QueryType::Timestamp)

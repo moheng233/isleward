@@ -509,6 +509,16 @@ fn check_slots(
         let h = f.read_health(&g.queue)?;
         let t = f.read_terminal(&g.queue, key.stage)?;
         let counted = f.read_counters(&g.queue, key.stage);
+        if let Err(error) = &counted {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "R5 cross counter read failed: fixture={} arm={} stage={} group={} slot={i}: {error}",
+                key.fixture,
+                key.arm.tag(),
+                phase(key.stage),
+                key.group,
+            );
+        }
         let c = counted.as_ref().ok();
         let classified = (matches!(key.stage, Stage::Joint | Stage::PostRaster)
             && matches!(key.arm, Arm::FixedPixel | Arm::SparsePixel))

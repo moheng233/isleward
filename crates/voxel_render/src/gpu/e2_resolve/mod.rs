@@ -6,6 +6,7 @@ pub mod r2;
 pub mod r2_probe;
 pub mod r3;
 pub mod r4;
+pub mod r5;
 mod readback;
 mod sparse;
 

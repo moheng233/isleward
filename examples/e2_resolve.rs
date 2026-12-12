@@ -35,7 +35,7 @@ const HULL: PoolConfig = PoolConfig {
     brick_payload: [8 << 20; 3],
 };
 const OPAQUE: [u8; 256] = [0; 256];
-const USAGE: &str = "e2_resolve fixture | smoke | audit|slow|slow-off|r1-audit|r1-slow <dir> [case] | timed|throughput|raster|calibrate|calibrate-queryless <asc|desc> <csv> <a|b> | r1-timed|r1-throughput <asc|desc> <csv>";
+const USAGE: &str = "e2_resolve fixture | smoke|r3-smoke | audit|slow|slow-off|r1-audit|r1-slow|r3-audit|r3-slow|r3-witness <dir> [case] | timed|throughput|raster|calibrate|calibrate-queryless <asc|desc> <csv> <a|b> | r1-timed|r1-throughput|r3-timed|r3-throughput|r3-calibrate|r3-calibrate-queryless <asc|desc> <csv>";
 
 fn camera(c: fixture::Camera) -> Camera {
     Camera {
@@ -63,7 +63,7 @@ fn render(g: &OffscreenDevice, f: &Frame<'_>) -> Result<()> {
     submit(g, e)
 }
 
-fn smoke(g: &OffscreenDevice, engine: &Engine, r: &Renderer) -> Result<()> {
+fn smoke(g: &OffscreenDevice, engine: &Engine, r: &Renderer, r3: bool) -> Result<()> {
     use bootstarp_render::scene::RigidPose;
     use glam::{DQuat, DVec3, IVec3};
     use voxel::{Shape, Symbol, VoxelModel};
@@ -107,7 +107,9 @@ fn smoke(g: &OffscreenDevice, engine: &Engine, r: &Renderer) -> Result<()> {
         width: 320,
         height: 192,
     };
-    let f = r.prepare(c, [&a, &b], pose, [&e[0], &e[1]], Expansion::A, true)?;
+    let edges = [&e[0], &e[1]];
+    let expansion = if r3 { Expansion::B } else { Expansion::A };
+    let f = r.prepare(c, [&a, &b], pose, edges, expansion, true)?;
     render(g, &f)?;
     let m = f.draw_list(&g.queue)?;
     let image = f.read(&g.queue)?;
@@ -123,7 +125,7 @@ fn smoke(g: &OffscreenDevice, engine: &Engine, r: &Renderer) -> Result<()> {
         [aa.as_ref(), bb.as_ref()],
         &p,
         &image,
-        Some((Expansion::A, [&e[0], &e[1]])),
+        Some((expansion, edges)),
     )?;
     println!(
         "smoke map={} draw={:?} pixels={s:?}",
@@ -135,6 +137,9 @@ fn smoke(g: &OffscreenDevice, engine: &Engine, r: &Renderer) -> Result<()> {
             "smoke failed to cover both actual GPU entities and a slope or pixel tuple mismatch"
                 .into(),
         );
+    }
+    if r3 {
+        audit::r3_smoke(g, r, c, [&a, &b], pose, edges, &m)?;
     }
     Ok(())
 }
@@ -176,10 +181,40 @@ fn main() -> Result<()> {
     }
     if !matches!(
         a.as_slice(),
-        ["smoke"]
-            | ["audit" | "slow" | "slow-off" | "r1-audit" | "r1-slow", _]
-            | ["audit" | "slow" | "slow-off" | "r1-audit" | "r1-slow", _, _]
-            | ["r1-timed" | "r1-throughput", "asc" | "desc", _]
+        ["smoke" | "r3-smoke"]
+            | [
+                "audit"
+                    | "slow"
+                    | "slow-off"
+                    | "r1-audit"
+                    | "r1-slow"
+                    | "r3-audit"
+                    | "r3-slow"
+                    | "r3-witness",
+                _
+            ]
+            | [
+                "audit"
+                    | "slow"
+                    | "slow-off"
+                    | "r1-audit"
+                    | "r1-slow"
+                    | "r3-audit"
+                    | "r3-slow"
+                    | "r3-witness",
+                _,
+                _
+            ]
+            | [
+                "r1-timed"
+                    | "r1-throughput"
+                    | "r3-timed"
+                    | "r3-throughput"
+                    | "r3-calibrate"
+                    | "r3-calibrate-queryless",
+                "asc" | "desc",
+                _
+            ]
             | [
                 "timed" | "throughput" | "raster" | "calibrate" | "calibrate-queryless",
                 "asc" | "desc",
@@ -192,7 +227,10 @@ fn main() -> Result<()> {
     if std::env::var("BOOTSTARP_GPU_BACKEND").as_deref() != Ok("vulkan") {
         return Err("launch with scripts/run-with-vulkan.sh".into());
     }
-    let timed = matches!(a[0], "timed" | "raster" | "calibrate" | "r1-timed");
+    let timed = matches!(
+        a[0],
+        "timed" | "raster" | "calibrate" | "r1-timed" | "r3-timed" | "r3-calibrate"
+    );
     let g = OffscreenDevice::new_blocking(
         GraphicsOptions::strict_vulkan().with_timestamp_queries(timed),
     )?;
@@ -214,16 +252,29 @@ fn main() -> Result<()> {
     );
     let engine = Engine::new(&g.device, &g.queue)?;
     let r = Renderer::new(&g.device)?;
-    if a[0] == "smoke" {
-        return smoke(&g, &engine, &r);
+    if matches!(a[0], "smoke" | "r3-smoke") {
+        return smoke(&g, &engine, &r, a[0] == "r3-smoke");
     }
     let f = fixture::load()?;
     describe(&f);
     let (island, island_snapshot) = boot(&engine, f.initial[0].clone(), true)?;
     let island_edges = r.edges(&island, &island_snapshot)?;
     println!("edge table island={:?}", island_edges.stats);
-    let audit_mode = matches!(a[0], "audit" | "slow" | "slow-off" | "r1-audit" | "r1-slow");
-    let edit_audit = matches!(a[0], "audit" | "r1-audit" | "r1-slow");
+    let audit_mode = matches!(
+        a[0],
+        "audit"
+            | "slow"
+            | "slow-off"
+            | "r1-audit"
+            | "r1-slow"
+            | "r3-audit"
+            | "r3-slow"
+            | "r3-witness"
+    );
+    let edit_audit = matches!(
+        a[0],
+        "audit" | "r1-audit" | "r1-slow" | "r3-audit" | "r3-slow"
+    );
     let out = if audit_mode {
         let p = PathBuf::from(a[1]);
         std::fs::create_dir_all(&p)?;
@@ -242,8 +293,14 @@ fn main() -> Result<()> {
     if !audit_mode && a[1] == "desc" {
         order.reverse();
     }
-    if matches!(a[0], "calibrate" | "calibrate-queryless") {
+    if matches!(
+        a[0],
+        "calibrate" | "calibrate-queryless" | "r3-calibrate" | "r3-calibrate-queryless"
+    ) {
         order.retain(|c| c.id == "cabin");
+    }
+    if a[0] == "r3-witness" {
+        order.retain(|c| matches!(c.id, "far" | "graze"));
     }
     if audit_mode && a.len() == 3 {
         order.retain(|c| c.id == a[2]);
@@ -326,6 +383,11 @@ fn main() -> Result<()> {
                     r1::audit_case(&scene, out, a[0] == "r1-slow")?;
                     continue;
                 }
+                "r3-audit" | "r3-slow" => audit::r3_case(&scene, out, a[0] == "r3-slow")?,
+                "r3-witness" => {
+                    audit::r3_witness(&scene, out)?;
+                    continue;
+                }
                 "audit" => audit::static_case(&scene, out)?,
                 _ => audit::slow_case(&scene, out, a[0] == "slow-off")?,
             };
@@ -334,6 +396,8 @@ fn main() -> Result<()> {
             }
         } else if matches!(a[0], "r1-timed" | "r1-throughput") {
             r1::bench_case(&scene, timed, a[1] == "desc", log.as_mut().unwrap())?;
+        } else if a[0].starts_with("r3-") {
+            r3_bench_case(&scene, a[0], timed, a[1] == "desc", log.as_mut().unwrap())?;
         } else {
             let variant = if a[3] == "a" {
                 Expansion::A
@@ -363,11 +427,74 @@ fn main() -> Result<()> {
             println!("run end r1_sampling=complete frozen_truth_gate=not_run");
             return Ok(());
         }
+        "r3-audit" | "r3-slow" => {
+            println!("run end r3_hard_faults_B_R3={bad:?}");
+            return if bad[1] == 0 {
+                Ok(())
+            } else {
+                Err(format!("hard pixel/temporal failures B/R3: {bad:?}").into())
+            };
+        }
+        "r3-witness" => {
+            println!("run end r3_material_witness=complete formal_gate=unchanged");
+            return Ok(());
+        }
+        "r3-timed" | "r3-throughput" | "r3-calibrate" | "r3-calibrate-queryless" => {
+            println!("run end r3_sampling=complete frozen_truth_gate=not_run");
+            return Ok(());
+        }
         _ => {}
     }
     println!("run end audit_hard_faults_A_B={bad:?}");
     if bad.iter().all(|&n| n != 0) {
         return Err(format!("hard pixel/temporal failures A/B: {bad:?}").into());
+    }
+    Ok(())
+}
+
+fn r3_bench_case(
+    s: &audit::Scene<'_>,
+    command: &str,
+    timed: bool,
+    reverse: bool,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    use bench::{Phase, ReworkMode};
+    let mode = if timed {
+        ReworkMode::Timed
+    } else {
+        ReworkMode::Queryless
+    };
+    let c = camera(s.case.camera);
+    for r3 in [reverse, !reverse] {
+        let (tag, frame) = if r3 {
+            (
+                "r3",
+                s.r.prepare_r3(c, s.res, s.case.poses, s.edges, false)?,
+            )
+        } else {
+            (
+                "b-fixed",
+                s.r.prepare(c, s.res, s.case.poses, s.edges, Expansion::B, false)?,
+            )
+        };
+        if command.starts_with("r3-calibrate") {
+            bench::calibrate_rework(
+                mode,
+                &format!("{tag}/calibrate"),
+                s.case.id,
+                &frame,
+                s.g,
+                writer,
+            )?;
+        } else {
+            let phases: &[Phase] = if timed {
+                &[Phase::Compact, Phase::Raster, Phase::Resolve, Phase::Joint]
+            } else {
+                &[Phase::Resolve, Phase::Joint]
+            };
+            bench::run_rework(mode, tag, phases, s.case.id, &frame, s.g, writer)?;
+        }
     }
     Ok(())
 }

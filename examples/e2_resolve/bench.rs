@@ -446,27 +446,7 @@ pub fn run(
         }
         "throughput" => throughput("throughput", Phase::Resolve, g, frame, id, writer)?,
         "calibrate" | "calibrate-queryless" => {
-            let mut p50 = [None; 3];
-            for (i, k) in CAL_K.into_iter().enumerate() {
-                let rows = bracket(
-                    mode,
-                    g,
-                    frame,
-                    Phase::Resolve,
-                    k,
-                    (CAL_WARM, CAL_N),
-                    stamped,
-                )?;
-                p50[i] = report_bracket(writer, mode, id, &rows)?;
-            }
-            let scale = p50[1].zip(p50[2]).and_then(|(one, eight)| {
-                let ratio = eight / one;
-                ratio.is_finite().then_some(ratio)
-            });
-            println!(
-                "E2③ {mode} {id} p50_8_over_1={scale:?} meets_3x={}",
-                p50.iter().all(Option::is_some) && scale.is_some_and(|r| r >= 3.0)
-            );
+            calibrate(mode, id, frame, g, writer, stamped)?;
         }
         "raster" => {}
         _ => unreachable!("bench mode validated above"),
@@ -487,6 +467,30 @@ pub fn run(
         )?;
         report_bracket(writer, "raster", id, &rows)?;
     }
+    Ok(())
+}
+
+fn calibrate(
+    tag: &str,
+    id: &str,
+    frame: &Frame<'_>,
+    g: &OffscreenDevice,
+    writer: &mut dyn Write,
+    stamped: bool,
+) -> Result<()> {
+    let mut p50 = [None; 3];
+    for (i, k) in CAL_K.into_iter().enumerate() {
+        let rows = bracket(tag, g, frame, Phase::Resolve, k, (CAL_WARM, CAL_N), stamped)?;
+        p50[i] = report_bracket(writer, tag, id, &rows)?;
+    }
+    let scale = p50[1].zip(p50[2]).and_then(|(one, eight)| {
+        let ratio = eight / one;
+        ratio.is_finite().then_some(ratio)
+    });
+    println!(
+        "E2③ {tag} {id} p50_8_over_1={scale:?} meets_3x={}",
+        p50.iter().all(Option::is_some) && scale.is_some_and(|r| r >= 3.0)
+    );
     Ok(())
 }
 
@@ -520,6 +524,22 @@ fn prepare(
 pub enum ReworkMode {
     Timed,
     Queryless,
+}
+
+pub fn calibrate_rework(
+    mode: ReworkMode,
+    tag: &str,
+    id: &str,
+    frame: &Frame<'_>,
+    g: &OffscreenDevice,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let stamped = matches!(mode, ReworkMode::Timed);
+    prepare(tag, id, frame, g, stamped)?;
+    calibrate(tag, id, frame, g, writer, stamped)?;
+    let digest = frame.check_marker(&g.queue)?;
+    println!("E2③ {tag} {id} resolve_marker={digest:08x}");
+    Ok(())
 }
 
 /// Same sampler as the frozen experiment, but stage selection and variant tag

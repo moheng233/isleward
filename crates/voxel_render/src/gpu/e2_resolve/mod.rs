@@ -2,6 +2,7 @@
 //! `Resident` is borrowed for the complete frame, so tree and mesh publication
 //! cannot be changed through the host API while the frame is being encoded.
 mod geometry;
+pub mod r3;
 mod readback;
 mod sparse;
 
@@ -265,6 +266,22 @@ pub struct Renderer {
     marker: wgpu::ComputePipeline,
     sparse: OnceLock<sparse::Pipelines>,
     compact_markers: OnceLock<sparse::Markers>,
+    face_grid: OnceLock<std::result::Result<FaceGridPipelines, r3::ShaderDrift>>,
+}
+
+struct FaceGridPipelines {
+    draw: wgpu::RenderPipeline,
+    resolve: wgpu::ComputePipeline,
+    audit: wgpu::ComputePipeline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisibilityOutput {
+    Legacy,
+    FaceGrid,
+    // Only the small diagnostic fixture may override the shared prefix cap
+    // or write malformed words into V. Neither changes the formal paths.
+    FaceGridProbe { capacity: Option<u32> },
 }
 
 fn storage(read_only: bool) -> wgpu::BindingType {
@@ -328,7 +345,7 @@ fn pipeline_layout(
         immediate_size: 0,
     })
 }
-fn shader(dev: &wgpu::Device, label: &str, code: &'static str) -> wgpu::ShaderModule {
+fn shader(dev: &wgpu::Device, label: &str, code: &str) -> wgpu::ShaderModule {
     dev.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(code.into()),
@@ -523,7 +540,32 @@ impl Renderer {
             marker: compute(dev, &lm, &m, "end_marker"),
             sparse: OnceLock::new(),
             compact_markers: OnceLock::new(),
+            face_grid: OnceLock::new(),
         })
+    }
+
+    fn face_grid(&self) -> Result<&FaceGridPipelines> {
+        self.face_grid
+            .get_or_init(|| {
+                let src = r3::ShaderSources::from_b(DRAW, RESOLVE)?;
+                let d = &self.device;
+                let ld = pipeline_layout(d, "E2 R3 draw", &[Some(&self.draw_layout)]);
+                let lr = pipeline_layout(d, "E2 R3 resolve", &[Some(&self.resolve_layout)]);
+                let la = pipeline_layout(
+                    d,
+                    "E2 R3 audit",
+                    &[Some(&self.resolve_layout), Some(&self.source_layout)],
+                );
+                let draw = shader(d, "E2 R3 face grid raster", &src.raster);
+                let resolve = shader(d, "E2 R3 cell decode", &src.resolve);
+                Ok(FaceGridPipelines {
+                    draw: raster_pipeline(d, &ld, &draw, "vs_main", "fs_main"),
+                    resolve: compute(d, &lr, &resolve, "resolve"),
+                    audit: compute(d, &la, &resolve, "audit"),
+                })
+            })
+            .as_ref()
+            .map_err(|e| Error::new(e.to_string()))
     }
 
     pub fn edges(&self, resident: &Resident, snap: &Snapshot) -> Result<EdgeTable> {
@@ -583,6 +625,80 @@ impl Renderer {
         edges: [&EdgeTable; 2],
         options: FrameOptions,
     ) -> Result<Frame<'a>> {
+        self.prepare_output(
+            camera,
+            residents,
+            poses,
+            edges,
+            options,
+            VisibilityOutput::Legacy,
+        )
+    }
+
+    /// R3 changes only the V format and the paired Resolve. The fixed B draw
+    /// path is intentional: R1 is not a factor in this experiment.
+    pub fn prepare_r3<'a>(
+        &'a self,
+        camera: Camera,
+        residents: [&'a Resident; 2],
+        poses: [RigidPose; 2],
+        edges: [&EdgeTable; 2],
+        diagnostic: bool,
+    ) -> Result<Frame<'a>> {
+        self.prepare_output(
+            camera,
+            residents,
+            poses,
+            edges,
+            FrameOptions {
+                expansion: Expansion::B,
+                diagnostic,
+                submission: RasterSubmission::Fixed,
+            },
+            VisibilityOutput::FaceGrid,
+        )
+    }
+
+    /// Small diagnostic only: `capacity` can force the actual prefix shader
+    /// to reject a two-entity frame. With no override, one can inject V words
+    /// into a valid frame and run the same audit entry.
+    #[doc(hidden)]
+    pub fn prepare_r3_probe<'a>(
+        &'a self,
+        camera: Camera,
+        residents: [&'a Resident; 2],
+        poses: [RigidPose; 2],
+        edges: [&EdgeTable; 2],
+        capacity: Option<u32>,
+    ) -> Result<Frame<'a>> {
+        if (camera.width, camera.height) != (320, 192) {
+            return Err(Error::new(
+                "R3 probe requires the 320x192 diagnostic fixture",
+            ));
+        }
+        self.prepare_output(
+            camera,
+            residents,
+            poses,
+            edges,
+            FrameOptions {
+                expansion: Expansion::B,
+                diagnostic: true,
+                submission: RasterSubmission::Fixed,
+            },
+            VisibilityOutput::FaceGridProbe { capacity },
+        )
+    }
+
+    fn prepare_output<'a>(
+        &'a self,
+        camera: Camera,
+        residents: [&'a Resident; 2],
+        poses: [RigidPose; 2],
+        edges: [&EdgeTable; 2],
+        options: FrameOptions,
+        visibility: VisibilityOutput,
+    ) -> Result<Frame<'a>> {
         let FrameOptions {
             expansion: variant,
             diagnostic,
@@ -600,19 +716,32 @@ impl Renderer {
         {
             return Err(Error::new("frame extent out of range"));
         }
-        let total = edges
-            .iter()
-            .map(|e| e.primitive_count)
-            .sum::<usize>()
-            .max(1);
-        let cap = u32::try_from(total)
-            .ok()
-            .filter(|&n| n <= ORDINAL)
-            .ok_or_else(|| Error::new("31-bit frame ordinal exhausted"))?;
+        let total = edges.iter().try_fold(0_usize, |sum, e| {
+            sum.checked_add(e.primitive_count)
+                .ok_or_else(|| Error::new("published primitive count not representable"))
+        })?;
+        let face_grid = visibility != VisibilityOutput::Legacy;
+        let mut cap = if face_grid {
+            r3::published_capacity(total).map_err(|e| Error::new(e.to_string()))?
+        } else {
+            u32::try_from(total.max(1))
+                .ok()
+                .filter(|&n| n <= ORDINAL)
+                .ok_or_else(|| Error::new("31-bit frame ordinal exhausted"))?
+        };
+        if let VisibilityOutput::FaceGridProbe { capacity: Some(n) } = visibility {
+            if n == 0 || n >= cap {
+                return Err(Error::new(
+                    "R3 probe needs a strict positive capacity reduction",
+                ));
+            }
+            cap = n;
+        }
         let directory_size = sparse::dispatch_at(cap) + if sparse_submission { 16 } else { 0 };
         if directory_size > d.limits().max_storage_buffer_binding_size {
             return Err(Error::new("visibility map exceeds storage binding"));
         }
+        let face_grid = face_grid.then(|| self.face_grid()).transpose()?;
         let list = buffer(
             d,
             "E2 frame map and indirect arguments",
@@ -622,7 +751,12 @@ impl Renderer {
         let sparse = sparse_submission
             .then(|| sparse::Resources::new(d, self.r1(), &list, edges, cap))
             .transpose()?;
-        let vis = Target::new(d, "E2 visibility R32Uint", camera, V, T::RENDER_ATTACHMENT);
+        let vis_usage = if visibility == (VisibilityOutput::FaceGridProbe { capacity: None }) {
+            T::RENDER_ATTACHMENT | T::COPY_DST
+        } else {
+            T::RENDER_ATTACHMENT
+        };
+        let vis = Target::new(d, "E2 visibility R32Uint", camera, V, vis_usage);
         let depth = Target::new(d, "E2 Reverse-Z D32", camera, D, T::RENDER_ATTACHMENT);
         let resolved = Target::new(
             d,
@@ -749,6 +883,8 @@ impl Renderer {
             cap,
             nvert: if variant == Expansion::Off { 6 } else { 30 },
             sparse,
+            face_grid,
+            visibility,
             compact_marker: OnceLock::new(),
             _residents: PhantomData,
         })
@@ -809,6 +945,8 @@ pub struct Frame<'a> {
     cap: u32,
     nvert: u32,
     sparse: Option<sparse::Resources>,
+    face_grid: Option<&'a FaceGridPipelines>,
+    visibility: VisibilityOutput,
     compact_marker: OnceLock<wgpu::BindGroup>,
     _residents: PhantomData<&'a Resident>,
 }
@@ -886,12 +1024,10 @@ impl Frame<'_> {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let (pipeline, args) = self
-            .sparse
-            .as_ref()
-            .map_or((&self.r.draw, &self.list), |sparse| {
-                (&self.r.r1().draw, &sparse.args)
-            });
+        let fixed = self.face_grid.map_or(&self.r.draw, |p| &p.draw);
+        let (pipeline, args) = self.sparse.as_ref().map_or((fixed, &self.list), |sparse| {
+            (&self.r.r1().draw, &sparse.args)
+        });
         p.set_pipeline(pipeline);
         for (i, x) in self.entities.iter().enumerate() {
             p.set_bind_group(0, &x.draw, &[]);
@@ -920,10 +1056,11 @@ impl Frame<'_> {
 
     pub fn encode_resolve(&self, e: &mut wgpu::CommandEncoder) {
         let mut p = pass(e, "E2 §③ material Resolve only", None);
-        p.set_pipeline(if self.source_group.is_some() {
-            &self.r.audit
-        } else {
-            &self.r.resolve
+        p.set_pipeline(match (self.face_grid, self.source_group.is_some()) {
+            (None, true) => &self.r.audit,
+            (None, false) => &self.r.resolve,
+            (Some(grid), true) => &grid.audit,
+            (Some(grid), false) => &grid.resolve,
         });
         if let Some(s) = &self.source_group {
             p.set_bind_group(1, s, &[]);
@@ -975,6 +1112,46 @@ impl Frame<'_> {
     }
     pub fn draw_list(&self, q: &wgpu::Queue) -> Result<DrawList> {
         readback::list(self, q)
+    }
+    /// Read the failed header without treating a probe's expected failure as
+    /// a valid DrawList. Normal readback still requires status zero.
+    #[doc(hidden)]
+    pub fn r3_probe_failed_header(&self, q: &wgpu::Queue) -> Result<[u32; 16]> {
+        if !matches!(
+            self.visibility,
+            VisibilityOutput::FaceGridProbe { capacity: Some(_) }
+        ) {
+            return Err(Error::new("not an R3 capacity failure probe"));
+        }
+        let raw = readback::read_buffer(&self.r.device, q, &self.list, 64)?;
+        Ok(raw.try_into().expect("exact 16-word visibility header"))
+    }
+
+    /// Overwrite only the first few pixels in the explicitly writable fixture.
+    #[doc(hidden)]
+    pub fn r3_probe_write_v(&self, q: &wgpu::Queue, words: &[u32]) -> Result<()> {
+        if self.visibility != (VisibilityOutput::FaceGridProbe { capacity: None })
+            || !(1..=8).contains(&words.len())
+        {
+            return Err(Error::new(
+                "not an R3 writable V probe or invalid word count",
+            ));
+        }
+        q.write_texture(
+            self.vis.texture.as_image_copy(),
+            bytemuck::cast_slice(words),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: None,
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: words.len() as u32,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
     }
     /// Read actual draw counts and fail on preparation status; keep outside the
     /// measured window. Sparse failure is sticky across preparations of a Frame.

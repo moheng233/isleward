@@ -856,6 +856,22 @@ struct Track {
     h: truth::Hit,
     point: DVec3,
 }
+
+fn frozen_tracks(c: Camera, reference: &[Option<truth::Hit>]) -> Vec<Track> {
+    let mut track = Vec::new();
+    for y in (2..c.height - 2).step_by(13) {
+        for x in (2..c.width - 2).step_by(13) {
+            let i = (y * c.width + x) as usize;
+            let Some(h) = reference[i] else {
+                continue;
+            };
+            let world = c.eye + c.ray(x, y) * h.meters;
+            track.push(Track { h, point: world });
+        }
+    }
+    track
+}
+
 pub(super) fn slow_step(id: &str, c: Camera) -> (DVec3, f64) {
     let rd = match id {
         "far" => 174.0,
@@ -874,17 +890,7 @@ pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]
     let c = camera(s.case.camera);
     let t = truth::Scene::new(s.models(), &s.case.poses);
     let reference = full_truth(c, &t);
-    let mut track = Vec::new();
-    for y in (2..c.height - 2).step_by(13) {
-        for x in (2..c.width - 2).step_by(13) {
-            let i = (y * c.width + x) as usize;
-            let Some(h) = reference[i] else {
-                continue;
-            };
-            let world = c.eye + c.ray(x, y) * h.meters;
-            track.push(Track { h, point: world });
-        }
-    }
+    let track = frozen_tracks(c, &reference);
     let (step, rd) = slow_step(s.case.id, c);
     let d = out.join(s.case.id);
     std::fs::create_dir_all(&d)?;
@@ -1159,4 +1165,809 @@ pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]
         }
     }
     Ok(hard)
+}
+
+pub use r3_checks::{case as r3_case, material_witness as r3_witness, smoke as r3_smoke};
+
+mod r3_checks {
+    use super::*;
+    use voxel_render::gpu::e2_resolve::{DrawList, r3 as codec};
+
+    const TAGS: [&str; 2] = ["B", "R3"];
+    const PAIR_CSV: &str = "frame,x,y,b_v,r3_raw_v,r3_semantic_v,b_d32,r3_d32,b_out,r3_out,b_xyz_raw,r3_xyz_raw,encoded_xyz,f64_xyz,f64_point,expanded,near_integer,grazing,invalid,b_cell_wrong,r3_cell_wrong";
+
+    struct Capture {
+        list: DrawList,
+        image: FrameImage,
+        primitives: Vec<Primitive>,
+        repeat_diff: usize,
+        production_diff: usize,
+    }
+
+    fn prepare<'a>(s: &'a Scene<'_>, c: Camera, r3: bool, diagnostic: bool) -> Result<Frame<'a>> {
+        if r3 {
+            Ok(s.r.prepare_r3(c, s.res, s.case.poses, s.edges, diagnostic)?)
+        } else {
+            s.frame(c, Expansion::B, diagnostic)
+        }
+    }
+
+    fn capture(s: &Scene<'_>, c: Camera, r3: bool, static_frame: bool) -> Result<Capture> {
+        let f = prepare(s, c, r3, true)?;
+        render(s.g, &f)?;
+        let list = f.draw_list(&s.g.queue)?;
+        let image = f.read(&s.g.queue)?;
+        let mut repeat_diff = 0;
+        let mut production_diff = 0;
+        if static_frame {
+            for _ in 1..3 {
+                render(s.g, &f)?;
+                repeat_diff +=
+                    usize::from(list != f.draw_list(&s.g.queue)? || image != f.read(&s.g.queue)?);
+            }
+            let prod = prepare(s, c, r3, false)?;
+            render(s.g, &prod)?;
+            let check = prod.read(&s.g.queue)?;
+            production_diff = usize::from(
+                list != prod.draw_list(&s.g.queue)?
+                    || image.vis != check.vis
+                    || image.depth != check.depth
+                    || image.resolved != check.resolved,
+            );
+        }
+        let primitives = decode_map(CONFIG, s.snap, &list.header, &list.entries)?;
+        Ok(Capture {
+            list,
+            image,
+            primitives,
+            repeat_diff,
+            production_diff,
+        })
+    }
+
+    fn kind(p: Primitive) -> codec::PrimitiveKind {
+        p.quad().map_or(codec::PrimitiveKind::Slope, |q| {
+            codec::PrimitiveKind::Axis {
+                extent: [q.width as u32, q.height as u32],
+            }
+        })
+    }
+
+    fn encoded_cell(p: Primitive, uv: [u32; 2]) -> IVec3 {
+        let mut xyz = p.source();
+        if let Some(q) = p.quad() {
+            let [_, u, v] = q.axes();
+            xyz[u] += uv[0] as i32;
+            xyz[v] += uv[1] as i32;
+        }
+        xyz
+    }
+
+    fn xyz(a: [i32; 4]) -> IVec3 {
+        IVec3::new(a[0], a[1], a[2])
+    }
+
+    #[derive(Default, Debug)]
+    struct Pair {
+        table_diff: usize,
+        winner_diff: usize,
+        depth_diff: usize,
+        tuple_diff: usize,
+        invalid: usize,
+        encoded_source_diff: usize,
+        sky: usize,
+        axis: usize,
+        slopes: usize,
+        high_v: usize,
+        expanded: usize,
+        near_integer: usize,
+        grazing: usize,
+        // B only, R3 only, both, against the SAME winner's f64 plane.
+        cell_wrong: [usize; 3],
+        rows: Vec<(usize, String)>,
+    }
+    impl Pair {
+        fn join(mut self, mut b: Self) -> Self {
+            self.winner_diff += b.winner_diff;
+            self.depth_diff += b.depth_diff;
+            self.tuple_diff += b.tuple_diff;
+            self.invalid += b.invalid;
+            self.encoded_source_diff += b.encoded_source_diff;
+            self.sky += b.sky;
+            self.axis += b.axis;
+            self.slopes += b.slopes;
+            self.high_v += b.high_v;
+            self.expanded += b.expanded;
+            self.near_integer += b.near_integer;
+            self.grazing += b.grazing;
+            for i in 0..3 {
+                self.cell_wrong[i] += b.cell_wrong[i];
+            }
+            self.rows.append(&mut b.rows);
+            self
+        }
+
+        fn invariants(&self) -> usize {
+            self.table_diff
+                + self.winner_diff
+                + self.depth_diff
+                + self.invalid
+                + self.encoded_source_diff
+        }
+    }
+
+    // Raw words are borrowed here and kept alongside (not overwritten by)
+    // canonical IDs. Bad words are recorded before masking them to sky solely
+    // to keep the frozen oracle's unchecked table accesses in-range.
+    fn pair(
+        c: Camera,
+        poses: [RigidPose; 2],
+        b: &Capture,
+        r: &mut Capture,
+        frame: usize,
+        log: &mut impl Write,
+    ) -> Result<Pair> {
+        let raw_v = std::mem::take(&mut r.image.vis);
+        let raw_hash = hash(raw_v.iter().copied());
+        let baseline = &b.image;
+        let image = &r.image;
+        let table_diff = usize::from(b.list != r.list);
+        let ba = baseline.source.as_deref().ok_or("missing B audit source")?;
+        let ra = image.source.as_deref().ok_or("missing R3 audit source")?;
+        let eye = poses.map(|p| p.inverse_point(c.eye) / M);
+        let inverse = poses.map(|p| p.rotation().conjugate());
+        let mut semantic = vec![SKY; raw_v.len()];
+        let mut summary = semantic.par_iter_mut().zip(&raw_v).enumerate().fold(Pair::default, |mut a, (i, (canon, &raw))| {
+            let bv = baseline.vis[i];
+            let br = baseline.resolved[i];
+            let rr = image.resolved[i];
+            let bsrc = ba[i];
+            let rsrc = ra[i];
+            let (x, y) = pixel(i, c);
+            let canonical = codec::canonical_visibility(raw, |n| r.primitives.get(n as usize).copied().map(kind));
+            let invalid = canonical.is_err();
+            *canon = canonical.unwrap_or(SKY);
+            let winner_diff = *canon != bv;
+            let depth_diff = baseline.depth[i] != image.depth[i];
+            let tuple_diff = br != rr || bsrc != rsrc;
+            a.winner_diff += usize::from(winner_diff);
+            a.depth_diff += usize::from(depth_diff);
+            a.tuple_diff += usize::from(tuple_diff);
+            a.invalid += usize::from(invalid);
+            let mut expected = None;
+            let mut f64_xyz = None;
+            let mut f64_point = None;
+            let mut expanded = false;
+            let mut near = false;
+            let mut grazing = false;
+            let mut bw = false;
+            let mut rw = false;
+            if raw == SKY {
+                a.sky += 1;
+            } else if !invalid
+                && let codec::Visibility::Hardware { ordinal, uv } = codec::decode_visibility(raw)
+            {
+                let p = r.primitives[ordinal as usize];
+                a.axis += usize::from(!p.slope);
+                a.slopes += usize::from(p.slope);
+                a.high_v += usize::from(uv[1] >= 4);
+                expected = Some(encoded_cell(p, uv));
+                let e = p.entity as usize;
+                let ray = inverse[e] * c.ray(x, y) / M;
+                // No threshold here is an exemption; the grazing label is only
+                // an incidence diagnostic (<0.05 to the axis normal).
+                grazing = p.quad().is_some_and(|q| ray[q.axes()[0]].abs() < 0.05 * ray.length());
+                if let Some((cell, ext, boundary, at, _)) = source(p, eye[e], ray) {
+                    f64_xyz = Some(cell);
+                    f64_point = Some(at);
+                    expanded = ext;
+                    near = boundary;
+                    rw = xyz(rsrc) != cell;
+                    if !winner_diff && table_diff == 0 {
+                        bw = xyz(bsrc) != cell;
+                        match (bw, rw) {
+                            (true, false) => a.cell_wrong[0] += 1,
+                            (false, true) => a.cell_wrong[1] += 1,
+                            (true, true) => a.cell_wrong[2] += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                a.expanded += usize::from(expanded);
+                a.near_integer += usize::from(near);
+                a.grazing += usize::from(grazing);
+            }
+            let encoded_diff = expected.is_some_and(|cell| cell != xyz(rsrc));
+            a.encoded_source_diff += usize::from(encoded_diff);
+            if invalid || winner_diff || depth_diff || tuple_diff || encoded_diff || bw || rw {
+                let row = format!(
+                    "{frame},{x},{y},{bv:08x},{raw:08x},{:08x},{:08x},{:08x},{br:08x},{rr:08x},\"{bsrc:?}\",\"{rsrc:?}\",\"{expected:?}\",\"{f64_xyz:?}\",\"{f64_point:?}\",{expanded},{near},{grazing},{invalid},{bw},{rw}",
+                    *canon, baseline.depth[i], image.depth[i],
+                );
+                a.rows.push((i, row));
+            }
+            a
+        }).reduce(Pair::default, Pair::join);
+        summary.table_diff = table_diff;
+        summary.rows.sort_unstable_by_key(|&(i, _)| i);
+        for (_, row) in summary.rows.drain(..) {
+            writeln!(log, "{row}")?;
+        }
+        r.image.vis = semantic;
+        println!("r3 pair frame={frame} raw_v_hash={raw_hash:016x} {summary:?}");
+        Ok(summary)
+    }
+
+    type ColorId = (u32, u8);
+    type TruthId = (u32, IVec3, [i32; 3], u8);
+
+    fn truth_id(h: truth::Hit) -> TruthId {
+        (h.entity, h.voxel, h.normal, h.material)
+    }
+
+    fn color(id: u32) -> Option<ColorId> {
+        (id != SKY).then_some((id >> 16 & 1, id as u8))
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct History {
+        stable: [Option<Option<ColorId>>; 2],
+        sample: Option<(TruthId, [Option<ColorId>; 2])>,
+    }
+
+    #[derive(Default, Debug)]
+    struct Motion {
+        stable: [usize; 2],
+        wrong: [[usize; 2]; 2],
+        jumps: [[usize; 2]; 2],
+        stable_attr_diag: [usize; 2],
+        resampling: usize,
+        hidden: usize,
+        off: usize,
+        true_same_material: usize,
+        true_material_change: usize,
+        followed_change: [usize; 2],
+    }
+
+    impl Motion {
+        fn hard(&self, k: usize) -> usize {
+            self.wrong[k].iter().chain(&self.jumps[k]).sum()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn motion(
+        c: Camera,
+        reference: &[Option<truth::Hit>],
+        mask: &[u8],
+        tracks: &[Track],
+        prev: &mut [History],
+        images: [&FrameImage; 2],
+        frame: usize,
+        events: &mut impl Write,
+    ) -> Result<Motion> {
+        let mut a = Motion::default();
+        for (j, (probe, hist)) in tracks.iter().zip(prev).enumerate() {
+            let Some((x, y, center_depth)) = c.project(probe.point) else {
+                *hist = History::default();
+                a.off += 1;
+                continue;
+            };
+            let [x, y] = [x.round() as i32, y.round() as i32];
+            if !(0..c.width as i32).contains(&x) || !(0..c.height as i32).contains(&y) {
+                *hist = History::default();
+                a.off += 1;
+                continue;
+            }
+            let i = (y as u32 * c.width + x as u32) as usize;
+            let band = usize::from(mask[i] != 0);
+            let cols = images.map(|img| color(img.resolved[i]));
+            let actual = reference[i];
+            let stable = actual.is_some_and(|q| truth_id(q) == truth_id(probe.h));
+            let hidden = !stable
+                && actual
+                    .is_some_and(|q| q.meters < center_depth - (0.001 * M + 1e-6 * center_depth));
+            if hidden {
+                *hist = History::default();
+                a.hidden += 1;
+                continue;
+            }
+            if !stable {
+                hist.stable = [None; 2];
+                a.resampling += 1;
+            }
+            if let (Some((before, prev_cols)), Some(q)) = (hist.sample, actual) {
+                let now = truth_id(q);
+                if before != now {
+                    if before.3 == now.3 {
+                        a.true_same_material += 1;
+                    } else {
+                        a.true_material_change += 1;
+                        let followed = [0, 1].map(|p| {
+                            prev_cols[p] == Some((before.0, before.3))
+                                && cols[p] == Some((now.0, now.3))
+                        });
+                        for (n, ok) in a.followed_change.iter_mut().zip(followed) {
+                            *n += usize::from(ok);
+                        }
+                        writeln!(
+                            events,
+                            "{j},{frame},{x},{y},{band},real_change,\"{before:?}\",\"{now:?}\",\"{prev_cols:?}\",\"{cols:?}\",\"{followed:?}\""
+                        )?;
+                    }
+                }
+            }
+            hist.sample = actual.map(|q| (truth_id(q), cols));
+            if !stable {
+                continue;
+            }
+            a.stable[band] += 1;
+            let want = Some((probe.h.entity, probe.h.material));
+            for (p, tag) in TAGS.into_iter().enumerate() {
+                let got = cols[p];
+                let wrong = got != want;
+                let jump = hist.stable[p].is_some_and(|last| last != got);
+                let img = images[p];
+                let src = img.source.as_ref().unwrap()[i];
+                let norm = (img.resolved[i] >> 8) as u8;
+                a.stable_attr_diag[p] += usize::from(
+                    wrong
+                        || xyz(src) != probe.h.voxel
+                        || norm != normal_code(IVec3::from_array(probe.h.normal).signum()),
+                );
+                a.wrong[p][band] += usize::from(wrong);
+                a.jumps[p][band] += usize::from(jump);
+                if wrong || jump {
+                    let want = truth_id(probe.h);
+                    let previous = hist.stable[p];
+                    writeln!(
+                        events,
+                        "{j},{frame},{x},{y},{band},stable_{tag},\"{want:?}\",\"{src:?}\",\"{previous:?}\",\"{got:?}\",\"{wrong}/{jump}\""
+                    )?;
+                }
+                hist.stable[p] = Some(got);
+            }
+        }
+        Ok(a)
+    }
+
+    pub fn case(s: &Scene<'_>, out: &Path, slow: bool) -> Result<[usize; 2]> {
+        let c = camera(s.case.camera);
+        let oracle = truth::Scene::new(s.models(), &s.case.poses);
+        let reference = full_truth(c, &oracle);
+        let tracks = if slow {
+            frozen_tracks(c, &reference)
+        } else {
+            Vec::new()
+        };
+        let mut history = vec![History::default(); tracks.len()];
+        let (step, anchor_m) = slow_step(s.case.id, c);
+        let d = out.join(s.case.id);
+        std::fs::create_dir_all(&d)?;
+        let colors = lut(s.case.poses);
+        let lead = if slow { "slow-" } else { "" };
+        let open = |file: &str| -> Result<_> { Ok(BufWriter::new(File::create(d.join(file))?)) };
+        let mut pairs = open(&format!("{lead}pair.csv"))?;
+        writeln!(pairs, "{PAIR_CSV}")?;
+        let mut geom = [
+            open(&format!("{lead}B-f64.csv"))?,
+            open(&format!("{lead}R3-f64.csv"))?,
+        ];
+        let mut pins = [
+            open(&format!("{lead}B-pinholes.csv"))?,
+            open(&format!("{lead}R3-pinholes.csv"))?,
+        ];
+        for p in 0..2 {
+            writeln!(geom[p], "{GEOMETRY_CSV}")?;
+            writeln!(pins[p], "frame,x,y,kind,neighbors_entity,truth_entity")?;
+        }
+        let mut events = slow.then(|| open("slow-motion-events.csv")).transpose()?;
+        if let Some(e) = &mut events {
+            writeln!(
+                e,
+                "track,frame,x,y,original_band,event,before_or_f64,after_or_gpu_xyz_r3_raw,previous_colors,current_colors,followed_or_wrong_jump"
+            )?;
+        }
+        let mut motion_totals = Motion::default();
+        let mut hard = [0; 2];
+        for frame in 0..if slow { 17 } else { 1 } {
+            println!("r3 audit case={} frame={frame} slow={slow}", s.case.id);
+            let cam = Camera {
+                eye: c.eye + step * frame as f64,
+                ..c
+            };
+            let next;
+            let reference = if frame == 0 {
+                &reference
+            } else {
+                next = full_truth(cam, &oracle);
+                &next
+            };
+            let mask = contour(cam, reference);
+            let b = capture(s, cam, false, !slow)?;
+            let mut r3 = capture(s, cam, true, !slow)?;
+            let pair = pair(cam, s.case.poses, &b, &mut r3, frame, &mut pairs)?;
+            hard[1] += pair.invariants();
+            if !slow {
+                png::write(
+                    &d.join("reference.png"),
+                    c.width,
+                    c.height,
+                    3,
+                    &ref_color(reference, &colors),
+                )?;
+                png::write(&d.join("contour_mask.png"), c.width, c.height, 1, &mask)?;
+            }
+            for (k, shot) in [&b, &r3].into_iter().enumerate() {
+                let tag = TAGS[k];
+                let img = &shot.image;
+                let p = &shot.primitives;
+                let mut ck = pixel_check(
+                    cam,
+                    &s.case.poses,
+                    s.models(),
+                    p,
+                    img,
+                    Some((Expansion::B, s.edges)),
+                )?;
+                let diff = compare(
+                    cam,
+                    img,
+                    reference,
+                    &mask,
+                    &s.case.poses,
+                    p,
+                    &oracle,
+                    frame,
+                    &mut geom[k],
+                )?;
+                let holes = pinholes(
+                    cam,
+                    img,
+                    &oracle,
+                    Some(reference),
+                    Some(&mask),
+                    frame,
+                    &mut pins[k],
+                )?;
+                if !slow {
+                    let [_, h1, _, _, _, h5, ..] = shot.list.header;
+                    println!(
+                        "r3 static case={} variant={tag} published={:?} admitted={:?} map_hash={:016x} output_hash={:016x} repeat_diff={} production_diff={}",
+                        s.case.id,
+                        s.edges.map(|e| e.primitive_count),
+                        [h1, h5],
+                        hash(shot.list.entries.iter().flatten().copied()),
+                        fimg(img),
+                        shot.repeat_diff,
+                        shot.production_diff
+                    );
+                    let mut tuples = open(&format!("{tag}-tuple.txt"))?;
+                    for line in &ck.examples {
+                        writeln!(tuples, "{line}")?;
+                    }
+                    tuples.flush()?;
+                    let mut needles = open(&format!("{tag}-pin-detail.txt"))?;
+                    needle_details(cam, s, img, p, &oracle, &mut needles)?;
+                    needles.flush()?;
+                    png::write(
+                        &d.join(format!("{tag}.png")),
+                        c.width,
+                        c.height,
+                        3,
+                        &gpu_color(&img.resolved, &colors),
+                    )?;
+                    if let Some(edit) = &s.case.edit {
+                        let src = img.source.as_ref().unwrap()[(1015 * c.width + 964) as usize];
+                        let want = if edit.before {
+                            [-115, -16, 30, 161]
+                        } else {
+                            [-115, -16, 29, 97]
+                        };
+                        let actual = [src[0], src[1], src[2], src[3] & 65535];
+                        println!(
+                            "r3 edit case={} variant={tag} pixel=964,1015 expected={want:?} actual={actual:?} exact={}",
+                            s.case.id,
+                            actual == want
+                        );
+                        hard[k] += usize::from(actual != want);
+                    }
+                }
+                ck.examples.clear();
+                hard[k] += ck.bad()
+                    + diff.rejected()
+                    + holes.truth_interior
+                    + shot.repeat_diff
+                    + shot.production_diff;
+                println!(
+                    "r3 oracle case={} frame={frame} variant={tag} pixels={ck:?} f64={diff:?} pinholes={holes:?}",
+                    s.case.id
+                );
+            }
+            if let Some(e) = &mut events {
+                let m = motion(
+                    cam,
+                    reference,
+                    &mask,
+                    &tracks,
+                    &mut history,
+                    [&b.image, &r3.image],
+                    frame,
+                    e,
+                )?;
+                for k in 0..2 {
+                    hard[k] += m.hard(k);
+                    motion_totals.stable[k] += m.stable[k];
+                    motion_totals.followed_change[k] += m.followed_change[k];
+                    motion_totals.stable_attr_diag[k] += m.stable_attr_diag[k];
+                    for band in 0..2 {
+                        motion_totals.wrong[k][band] += m.wrong[k][band];
+                        motion_totals.jumps[k][band] += m.jumps[k][band];
+                    }
+                }
+                motion_totals.resampling += m.resampling;
+                motion_totals.hidden += m.hidden;
+                motion_totals.off += m.off;
+                motion_totals.true_same_material += m.true_same_material;
+                motion_totals.true_material_change += m.true_material_change;
+                println!("r3 motion case={} frame={frame} {m:?}", s.case.id);
+            }
+        }
+        pairs.flush()?;
+        for w in geom.iter_mut().chain(&mut pins).chain(&mut events) {
+            w.flush()?;
+        }
+        if slow {
+            println!(
+                "r3 slow case={} frames=17 depth_anchor={anchor_m} tracks={} {motion_totals:?} hard_B_R3={hard:?}",
+                s.case.id,
+                tracks.len()
+            );
+        } else {
+            println!("r3 static case={} hard_B_R3={hard:?}", s.case.id);
+        }
+        Ok(hard)
+    }
+
+    fn witness_plane(
+        c: Camera,
+        xy: [u32; 2],
+        p: Primitive,
+        poses: [RigidPose; 2],
+    ) -> Option<(IVec3, bool, DVec3, f64)> {
+        let pose = poses[p.entity as usize];
+        source(
+            p,
+            pose.inverse_point(c.eye) / M,
+            pose.rotation().conjugate() * c.ray(xy[0], xy[1]) / M,
+        )
+        .map(|(cell, expanded, _, hit, meters)| (cell, expanded, hit, meters))
+    }
+
+    /// Post-hoc supplement, not part of the frozen 13-px track lattice. Keep
+    /// both fixed samples and reprojected tangent boundaries on the Y=-30 plane.
+    pub fn material_witness(s: &Scene<'_>, out: &Path) -> Result<()> {
+        let seeds: &[([u32; 2], [u8; 2], usize, i32)] = match s.case.id {
+            "far" => &[([1294, 725], [3, 1], 0, 6)],
+            "graze" => &[([2386, 386], [1, 3], 0, -86), ([577, 1124], [1, 5], 2, -15)],
+            _ => return Err("no post-hoc R3 witness for this fixed case".into()),
+        };
+        let c = camera(s.case.camera);
+        let poses = s.case.poses;
+        let models = s.models();
+        let oracle = truth::Scene::new(models, &poses);
+        let colors = lut(poses);
+        let (step, _) = slow_step(s.case.id, c);
+        let folder = out.join(s.case.id);
+        std::fs::create_dir_all(&folder)?;
+        let mut csv = BufWriter::new(File::create(folder.join("material-witness.csv"))?);
+        writeln!(
+            csv,
+            "seed_x,seed_y,tangent_axis,integer_boundary,mode,frame,center_x,center_y,dx,dy,x,y,global_f64,global_m,winner_cell_f64,winner_local_tangent_f64,b_v,r3_raw_v,b_d32,r3_d32,b_out,r3_out,b_xyz,r3_xyz,reference_rgb,b_rgb,r3_rgb,occluded_anchor,b_exact,r3_exact,r3_only_visible"
+        )?;
+        let mut anchors = Vec::with_capacity(seeds.len());
+        for frame in 0..17 {
+            let cam = Camera {
+                eye: c.eye + step * frame as f64,
+                ..c
+            };
+            let b = capture(s, cam, false, false)?;
+            let r3 = capture(s, cam, true, false)?;
+            if b.list != r3.list {
+                return Err("R3 witness frame tables differ".into());
+            }
+            let imgs = [&b.image, &r3.image];
+            for (j, &(seed, want, tangent, boundary)) in seeds.iter().enumerate() {
+                if frame == 0 {
+                    let i = (seed[1] * c.width + seed[0]) as usize;
+                    let v = b.image.vis[i];
+                    let p = b
+                        .primitives
+                        .get((v & ORDINAL) as usize)
+                        .copied()
+                        .ok_or("static R3 witness winner absent")?;
+                    let (cell, expanded, mut at, _) =
+                        witness_plane(c, seed, p, poses).ok_or("static R3 witness plane absent")?;
+                    let quad = p.quad().ok_or("static R3 witness is not a quad")?;
+                    let [axis, u, _] = quad.axes();
+                    let span = if u == tangent {
+                        quad.width
+                    } else {
+                        quad.height
+                    };
+                    let r3_cell = xyz(r3.image.source.as_ref().unwrap()[i]);
+                    let delta = (r3_cell - cell).abs();
+                    if expanded
+                        || axis != 1
+                        || quad.source.y + (quad.dir & 1) as i32 != -30
+                        || !(quad.source[tangent] + 1..quad.source[tangent] + span)
+                            .contains(&boundary)
+                        || delta.x + delta.y + delta.z != 1
+                        || delta[tangent] != 1
+                        || cell[tangent].max(r3_cell[tangent]) != boundary
+                        || at[tangent].round() != f64::from(boundary)
+                        || imgs.map(|img| img.resolved[i] as u8) != want
+                        || xyz(b.image.source.as_ref().unwrap()[i]) != cell
+                    {
+                        return Err(format!("static R3 material witness {seed:?} did not reproduce axis={axis} tangent={tangent} boundary={boundary} point={at:?} delta={delta:?}").into());
+                    }
+                    at.y = -30.0;
+                    at[tangent] = f64::from(boundary);
+                    anchors.push(poses[p.entity as usize].transform_point(at * M));
+                }
+                let [sx, sy] = seed;
+                let (px, py, anchor_depth) = cam
+                    .project(anchors[j])
+                    .ok_or("R3 material witness anchor left the frustum")?;
+                for (mode, cx, cy) in [
+                    ("fixed", f64::from(sx), f64::from(sy)),
+                    ("boundary", px, py),
+                ] {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let (x, y) = (cx.round() as i32 + dx, cy.round() as i32 + dy);
+                            if !(0..c.width as i32).contains(&x)
+                                || !(0..c.height as i32).contains(&y)
+                            {
+                                return Err(
+                                    "R3 material witness neighborhood left the viewport".into()
+                                );
+                            }
+                            let (x, y) = (x as u32, y as u32);
+                            let i = (y * c.width + x) as usize;
+                            let global = oracle.trace(cam.eye, cam.ray(x, y), cam.near, cam.far);
+                            let v = imgs.map(|img| img.vis[i]);
+                            let z = imgs.map(|img| img.depth[i]);
+                            let outputs = imgs.map(|img| img.resolved[i]);
+                            let cells = imgs.map(|img| img.source.as_ref().unwrap()[i]);
+                            let canonical = codec::canonical_visibility(v[1], |n| {
+                                r3.primitives.get(n as usize).copied().map(kind)
+                            });
+                            if canonical != Ok(v[0]) || z[0] != z[1] {
+                                return Err("R3 material witness winner or D32 changed".into());
+                            }
+                            let plane = (v[0] != SKY)
+                                .then(|| {
+                                    let p = b.primitives[(v[0] & ORDINAL) as usize];
+                                    witness_plane(cam, [x, y], p, poses)
+                                })
+                                .flatten();
+                            let normal =
+                                global.map(|q| normal_code(IVec3::from_array(q.normal).signum()));
+                            let exact = [0, 1].map(|k| match global {
+                                None => outputs[k] == SKY,
+                                Some(h) => {
+                                    color(outputs[k]) == Some((h.entity, h.material))
+                                        && xyz(cells[k]) == h.voxel
+                                        && Some((outputs[k] >> 8) as u8) == normal
+                                }
+                            });
+                            let rgb = outputs.map(|r| gpu_color(&[r], &colors));
+                            let reference_rgb = ref_color(&[global], &colors);
+                            let r3_only_visible = exact[0]
+                                && rgb[0] == reference_rgb
+                                && rgb[1] != reference_rgb
+                                && global.zip(plane).is_some_and(|(h, (cell, _, _, meters))| {
+                                    cell == h.voxel
+                                        && (h.meters - meters).abs()
+                                            <= (0.001 * M + 1e-6 * h.meters)
+                                        && h.material != outputs[1] as u8
+                                });
+                            let occluded = mode == "boundary"
+                                && global.is_some_and(|h| {
+                                    h.meters < anchor_depth - (0.001 * M + 1e-6 * anchor_depth)
+                                });
+                            let global_id = global.map(truth_id);
+                            let global_m = global.map(|h| h.meters);
+                            let plane_cell = plane.map(|(cell, _, _, _)| cell);
+                            let local_tangent = plane.map(|(_, _, at, _)| at[tangent]);
+                            writeln!(
+                                csv,
+                                "{sx},{sy},{tangent},{boundary},{mode},{frame},{cx:.9},{cy:.9},{dx},{dy},{x},{y},\"{global_id:?}\",{global_m:?},\"{plane_cell:?}\",{local_tangent:?},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},\"{:?}\",\"{:?}\",\"{reference_rgb:?}\",\"{:?}\",\"{:?}\",{occluded},{},{},{r3_only_visible}",
+                                v[0],
+                                v[1],
+                                z[0],
+                                z[1],
+                                outputs[0],
+                                outputs[1],
+                                cells[0],
+                                cells[1],
+                                rgb[0],
+                                rgb[1],
+                                exact[0],
+                                exact[1]
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        csv.flush()?;
+        println!(
+            "r3 material witnesses case={} seeds={seeds:?} frames=17",
+            s.case.id
+        );
+        Ok(())
+    }
+
+    pub fn smoke(
+        g: &OffscreenDevice,
+        r: &Renderer,
+        c: Camera,
+        res: [&Resident; 2],
+        poses: [RigidPose; 2],
+        edges: [&EdgeTable; 2],
+        b: &DrawList,
+    ) -> Result<()> {
+        let f = r.prepare_r3_probe(c, res, poses, edges, None)?;
+        render(g, &f)?;
+        let list = f.draw_list(&g.queue)?;
+        if list != *b || list.header[1] == 0 || list.header[5] == 0 {
+            return Err("R3 probe must begin with the same two-entity list as B".into());
+        }
+        let watermarks = [
+            SKY,
+            codec::FRONTEND_BIT,
+            codec::FRONTEND_BIT | list.header[1],
+            0xffff_fffe,
+        ];
+        f.r3_probe_write_v(&g.queue, &watermarks)?;
+        let mut e = g.device.create_command_encoder(&Default::default());
+        f.encode_resolve(&mut e);
+        crate::submit(g, e)?;
+        let image = f.read(&g.queue)?;
+        if image.vis[..4] != watermarks
+            || image.resolved[..4] != [SKY, 0xffff_fffe, 0xffff_fffe, 0xffff_fffe]
+            || image.source.as_ref().unwrap()[..4] != [[0; 4]; 4]
+        {
+            return Err("R3 invalid frontend or background did not fail closed".into());
+        }
+        println!(
+            "r3 smoke V={watermarks:08x?} resolved={:08x?} source=zero",
+            &image.resolved[..4]
+        );
+
+        // Entity 0 fills the cap successfully. Entity 1 must flag capacity
+        // and clear both counts, not leave a renderable partial first entity.
+        let f = r.prepare_r3_probe(c, res, poses, edges, Some(list.header[1]))?;
+        render(g, &f)?;
+        let h = f.r3_probe_failed_header(&g.queue)?;
+        let img = f.read(&g.queue)?;
+        let clear = img.vis.iter().all(|&v| v == SKY)
+            && img.depth.iter().all(|&v| v == 0)
+            && img.resolved.iter().all(|&v| v == SKY)
+            && img.source.unwrap().iter().all(|&v| v == [0; 4]);
+        if h[..10] != [30, 0, 0, 0, 30, 0, 0, 0, 1, 0] || !clear {
+            return Err(
+                format!("R3 prefix overflow emitted partial work h={h:?} clear={clear}").into(),
+            );
+        }
+        println!(
+            "r3 smoke prefix_cap={} normal_count={} overflow_header={:?} clear={clear}",
+            list.header[1],
+            list.header[9],
+            &h[..10]
+        );
+        Ok(())
+    }
 }

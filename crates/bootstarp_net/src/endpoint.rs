@@ -156,7 +156,10 @@ pub struct NetServerEndpoint {
 impl NetServerEndpoint {
     /// 包装一个字节传输。
     pub fn new(transport: ServerTransport) -> Self {
-        NetServerEndpoint { transport, incoming: Vec::new() }
+        NetServerEndpoint {
+            transport,
+            incoming: Vec::new(),
+        }
     }
 
     /// 字节发送（序列化在调用方完成）。
@@ -211,7 +214,10 @@ pub struct NetClientEndpoint {
 impl NetClientEndpoint {
     /// 包装一个字节传输。
     pub fn new(transport: ClientTransport) -> Self {
-        NetClientEndpoint { transport, incoming: Vec::new() }
+        NetClientEndpoint {
+            transport,
+            incoming: Vec::new(),
+        }
     }
 
     /// 字节发送。

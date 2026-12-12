@@ -81,8 +81,8 @@
 //! 操作：LMB 捕获鼠标 → WASD 移动、Space/Shift 升降、鼠标视角；L 切换
 //! 线框叠加显示；Esc 释放。
 
-use std::sync::mpsc;
 use std::sync::Arc;
+use std::sync::mpsc;
 
 use bootstarp_render::event;
 use bootstarp_render::winit::event::{KeyEvent, MouseButton};
@@ -94,16 +94,14 @@ use glam::camera::rh::view::look_at_mat4;
 use voxel::surface_ir::codec::{KeyTable, RecordWords};
 use voxel::surface_ir::merge::MergeMode;
 use voxel::surface_ir::region::{CpuFaceGeometry, CpuRegionSurface};
-use voxel::{
-    Chunk, I3, MergeProfile, ModelVersion, Shape, StorageKind, Symbol, VoxelModel,
-};
+use voxel::{Chunk, I3, MergeProfile, ModelVersion, Shape, StorageKind, Symbol, VoxelModel};
 use voxel_render::cpu::{
-    build_region_surface, build_render_dirty_journal, build_template_mesh, BuildToken,
-    CpuRectCache, CpuTemplateMesh, TemplateVertex,
+    BuildToken, CpuRectCache, CpuTemplateMesh, TemplateVertex, build_region_surface,
+    build_render_dirty_journal, build_template_mesh,
 };
 use voxel_render::gpu::{
-    merge_regions_for_aabb, GBuffer, GpuEntityBuffers, RectCullFrame, RectCullPipeline,
-    RectDrawPipeline, TemplateDrawPipeline,
+    GBuffer, GpuEntityBuffers, RectCullFrame, RectCullPipeline, RectDrawPipeline,
+    TemplateDrawPipeline, merge_regions_for_aabb,
 };
 
 fn main() -> GameResult {
@@ -896,15 +894,13 @@ impl RectState {
                         indices: template_indices,
                     };
                     let entity = GpuEntityBuffers::build(
-                        device,
-                        queue,
-                        &rects,
-                        &template,
-                        &key_table,
-                        token,
+                        device, queue, &rects, &template, &key_table, token,
                     );
-                    let frame_buf =
-                        RectDrawPipeline::create_frame_uniform_buffer(device, [[0.0; 4]; 4], [0.0; 4]);
+                    let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(
+                        device,
+                        [[0.0; 4]; 4],
+                        [0.0; 4],
+                    );
                     // Phase F：该区域剔除帧（非空区域才建——cull 绑定 size-0
                     // storage buffer 属 wgpu 校验非法；空区域由渲染侧跳过，
                     // 与 direct 路径对空实体的行为一致）。rect_count 在区域
@@ -934,7 +930,8 @@ impl RectState {
                         None => &identity_visible,
                     };
                     let bind_group =
-                        self.pipeline.create_bind_group(device, &frame_buf, &entity, visible_ids);
+                        self.pipeline
+                            .create_bind_group(device, &frame_buf, &entity, visible_ids);
                     // 模板与矩形共享同一 frame_buf（区域原点平移已合入），但
                     // bind group 布局不同（模板 = frame + key_table 两项），
                     // 须经模板管线各自的布局单独建。
@@ -1213,8 +1210,11 @@ impl EventHandler for RectState {
             }
             // 逐区域模板线框：同填充 pass 直接 draw（模板无 cull）。
             for entry in &self.regions {
-                self.wire_template_pipeline
-                    .draw(&mut pass, &entry.template_bind_group, &entry.entity);
+                self.wire_template_pipeline.draw(
+                    &mut pass,
+                    &entry.template_bind_group,
+                    &entry.entity,
+                );
             }
         }
 

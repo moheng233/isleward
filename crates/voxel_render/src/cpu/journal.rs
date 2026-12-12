@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use voxel::model::{Aabb, I3, I3Ops, RegionKey};
-use voxel::surface_ir::family::{SurfaceFamily, SurfaceFamilyInfo, SURFACE_FAMILY_COUNT};
+use voxel::surface_ir::family::{SURFACE_FAMILY_COUNT, SurfaceFamily, SurfaceFamilyInfo};
 use voxel::{BlockChange, DefaultRegionProfile, ModelVersion, RegionProfile, VoxelModel};
 
 /// 当前区域 profile 的每轴体素数（层合法上界；IR 坐标为区域局部）。
@@ -219,8 +219,12 @@ pub fn build_render_dirty_journal(
     // target 的非空块遍历中，因此不能只靠任务列表删除它们的旧缓存行。
     let (block_changes, full_rebuild): (Vec<BlockChange>, bool) = match previous {
         None => (full_changes(&target, target_revision), true),
-        Some(prev) if prev.version() > target_revision => (full_changes(&target, target_revision), true),
-        Some(prev) if prev.version() + 1 == target_revision => (target.journal().changes.clone(), false),
+        Some(prev) if prev.version() > target_revision => {
+            (full_changes(&target, target_revision), true)
+        }
+        Some(prev) if prev.version() + 1 == target_revision => {
+            (target.journal().changes.clone(), false)
+        }
         Some(prev) => match model.dirty_blocks_between(prev.version(), &target) {
             Some(blocks) => (
                 blocks
@@ -470,14 +474,22 @@ mod tests {
         nbs.sort_unstable();
         assert_eq!(
             nbs,
-            vec![(-1, 0, 0), (0, -1, 0), (0, 0, -1), (0, 0, 1), (0, 1, 0), (1, 0, 0)]
+            vec![
+                (-1, 0, 0),
+                (0, -1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+                (0, 1, 0),
+                (1, 0, 0)
+            ]
         );
         // 光晕依赖版本 = 目标版本。
         for d in &c.halo_dependencies {
             assert_eq!(d.revision, v1.version());
         }
         // affected_planes 覆盖全部 14 族；轴向族每族 3 层（扩张后 9..11）。
-        let families: BTreeSet<SurfaceFamily> = c.affected_planes.iter().map(|p| p.family).collect();
+        let families: BTreeSet<SurfaceFamily> =
+            c.affected_planes.iter().map(|p| p.family).collect();
         assert_eq!(families.len(), SURFACE_FAMILY_COUNT);
         for f in AXIAL_FAMILIES {
             let layers: Vec<i16> = c
@@ -488,11 +500,17 @@ mod tests {
                 .collect();
             assert_eq!(layers.len(), 3, "{f:?} 应有 3 层");
             // 正方向面层 = 体素层 + 1。
-            let expect_lo = 9 + i32::from(matches!(f, SurfaceFamily::PosX | SurfaceFamily::PosY | SurfaceFamily::PosZ)) as i16;
+            let expect_lo = 9 + i32::from(matches!(
+                f,
+                SurfaceFamily::PosX | SurfaceFamily::PosY | SurfaceFamily::PosZ
+            )) as i16;
             assert_eq!(layers[0], expect_lo);
             assert_eq!(layers[2], expect_lo + 2);
         }
-        for f in ALL_SURFACE_FAMILIES.into_iter().filter(|f| !is_axial_family(*f)) {
+        for f in ALL_SURFACE_FAMILIES
+            .into_iter()
+            .filter(|f| !is_axial_family(*f))
+        {
             let layers: Vec<i16> = c
                 .affected_planes
                 .iter()
@@ -500,7 +518,10 @@ mod tests {
                 .map(|p| p.layer)
                 .collect();
             assert!(!layers.is_empty(), "{f:?} 应有保守脏层");
-            assert!(layers.iter().all(|&layer| f.valid_layer(layer)), "{f:?} 层越界");
+            assert!(
+                layers.iter().all(|&layer| f.valid_layer(layer)),
+                "{f:?} 层越界"
+            );
         }
         // 提交组：1 个区域。
         assert_eq!(journal.affected_regions.len(), 1);
@@ -610,13 +631,15 @@ mod tests {
         // 版本 2：块 (1,0,0)。
         {
             let mut e = model.begin_edit();
-            e.fill(I3::new(32, 0, 0), I3::new(63, 31, 31), sym(1, 3)).unwrap();
+            e.fill(I3::new(32, 0, 0), I3::new(63, 31, 31), sym(1, 3))
+                .unwrap();
             e.publish();
         }
         // 版本 3：块 (2,0,0)。历史 [(2,·),(3,·)]，版本 1 的脏集合被逐出。
         {
             let mut e = model.begin_edit();
-            e.fill(I3::new(64, 0, 0), I3::new(95, 31, 31), sym(1, 3)).unwrap();
+            e.fill(I3::new(64, 0, 0), I3::new(95, 31, 31), sym(1, 3))
+                .unwrap();
             e.publish();
         }
         let v3 = model.snapshot();
@@ -638,7 +661,9 @@ mod tests {
         // 至少一个变更覆盖整块（中心区块）。
         assert!(
             journal.changes.iter().any(|c| {
-                c.block == I3::ZERO && c.local_aabb.min == I3::ZERO && c.local_aabb.max == I3::splat(31)
+                c.block == I3::ZERO
+                    && c.local_aabb.min == I3::ZERO
+                    && c.local_aabb.max == I3::splat(31)
             }),
             "中心区块应为整块重建"
         );
@@ -656,7 +681,8 @@ mod tests {
         let v1 = model.snapshot();
         {
             let mut e = model.begin_edit();
-            e.fill(I3::new(32, 0, 0), I3::new(63, 31, 31), sym(1, 3)).unwrap();
+            e.fill(I3::new(32, 0, 0), I3::new(63, 31, 31), sym(1, 3))
+                .unwrap();
             e.publish();
         }
         {
@@ -679,7 +705,9 @@ mod tests {
         // 间隔多版本无精确 AABB → 整块逃逸阀（中心区块 local_aabb = 整块）。
         assert!(
             journal.changes.iter().any(|c| {
-                c.block == I3::ZERO && c.local_aabb.min == I3::ZERO && c.local_aabb.max == I3::splat(31)
+                c.block == I3::ZERO
+                    && c.local_aabb.min == I3::ZERO
+                    && c.local_aabb.max == I3::splat(31)
             }),
             "间隔多版本回退应为整块"
         );

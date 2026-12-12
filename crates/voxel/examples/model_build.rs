@@ -33,8 +33,7 @@ fn main() {
     // 2) 一次事务填充一个跨区块平台（-20..=19，跨越 32 边界 → 覆盖 2×2 区块）
     {
         let mut edit = model.begin_edit();
-        edit
-            .fill(I3::new(-20, -20, 0), I3::new(19, 19, 3), STONE)
+        edit.fill(I3::new(-20, -20, 0), I3::new(19, 19, 3), STONE)
             .expect("单符号不会 TableFull");
         edit.publish();
     }
@@ -52,7 +51,8 @@ fn main() {
     let old = model.snapshot();
     {
         let mut edit = model.begin_edit();
-        edit.set(I3::new(0, 0, 4), STONE).expect("单符号不会 TableFull");
+        edit.set(I3::new(0, 0, 4), STONE)
+            .expect("单符号不会 TableFull");
         edit.publish();
     }
     let new = model.snapshot();
@@ -74,15 +74,21 @@ fn main() {
         .dirty_blocks_between(old.version(), &new)
         .expect("版本历史未淘汰")
         .collect();
-    println!("[4] 版本 {}..{} 脏区块并集: {between:?}", old.version(), new.version());
+    println!(
+        "[4] 版本 {}..{} 脏区块并集: {between:?}",
+        old.version(),
+        new.version()
+    );
 
     // 5) 整块操作：set_block_uniform（均匀块折叠为 16 字节条目）/ clear_block（销槽）
     {
         let mut edit = model.begin_edit();
-        edit.set_block_uniform(I3::new(1, 1, 1), STONE).expect("均匀块单符号");
+        edit.set_block_uniform(I3::new(1, 1, 1), STONE)
+            .expect("均匀块单符号");
         edit.publish();
         let mut edit = model.begin_edit();
-        edit.clear_block(I3::new(1, 1, 1)).expect("清空不引入新符号");
+        edit.clear_block(I3::new(1, 1, 1))
+            .expect("清空不引入新符号");
         edit.publish();
     }
     let after = model.snapshot();
@@ -91,7 +97,11 @@ fn main() {
         after.occupied_voxels(),
         after.occupied_blocks()
     );
-    assert_eq!(after.occupied_voxels(), new.occupied_voxels(), "加一减一回到原状");
+    assert_eq!(
+        after.occupied_voxels(),
+        new.occupied_voxels(),
+        "加一减一回到原状"
+    );
 
     // 6) 坐标换算：体素 → 区块（算术右移 5）→ 区域（算术右移 3），负坐标补码正确处理
     let v = I3::new(-20, 19, 3);
@@ -106,8 +116,10 @@ fn main() {
     //    → slab 档位放不下，自动迁移区域哈希表（装箱，数据零变换）
     {
         let mut edit = model.begin_edit();
-        edit.set_block_uniform(I3::new(256_000, 0, 0), STONE).expect("均匀块单符号");
-        edit.set_block_uniform(I3::new(-256_000, 0, 0), STONE).expect("均匀块单符号");
+        edit.set_block_uniform(I3::new(256_000, 0, 0), STONE)
+            .expect("均匀块单符号");
+        edit.set_block_uniform(I3::new(-256_000, 0, 0), STONE)
+            .expect("均匀块单符号");
         edit.publish();
     }
     let huge = model.snapshot();
@@ -125,5 +137,9 @@ fn main() {
         model.symbol_at(I3::new(0, 0, 0)),
         model.symbol_at(I3::new(9999, 0, 0))
     );
-    println!("    总区块数={} 总版本号={}", model.occupied_blocks(), model.version());
+    println!(
+        "    总区块数={} 总版本号={}",
+        model.occupied_blocks(),
+        model.version()
+    );
 }

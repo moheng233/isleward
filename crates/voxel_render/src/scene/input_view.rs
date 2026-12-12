@@ -79,7 +79,8 @@ impl InputRoot {
         std::mem::size_of::<Entry>() + 4 * std::mem::size_of::<usize>()
     }
     pub(super) fn active_bytes(artifact: &MeshArtifact) -> usize {
-        std::mem::size_of::<ActiveBoundary>() + 4 * std::mem::size_of::<usize>()
+        std::mem::size_of::<ActiveBoundary>()
+            + 4 * std::mem::size_of::<usize>()
             + artifact.boundary().retained_heap_bytes()
     }
     fn active(artifact: &MeshArtifact, lease: &Arc<Lease>) -> Arc<ActiveBoundary> {
@@ -261,10 +262,7 @@ impl VoxelScene {
             .unwrap_or_else(|| self.empty_input_root.clone());
         let bytes = root.update_bytes(
             artifacts.len(),
-            artifacts
-                .iter()
-                .map(|a| InputRoot::active_bytes(a))
-                .sum(),
+            artifacts.iter().map(|a| InputRoot::active_bytes(a)).sum(),
         );
         self.check_cpu_budget(
             self.cpu_owned_bytes()
@@ -419,7 +417,10 @@ mod tests {
         edit.publish();
     }
     fn setup() -> (VoxelScene, VoxelModel, RenderHandle) {
-        let mut scene = VoxelScene { progressive_loading: true, ..VoxelScene::default() };
+        let mut scene = VoxelScene {
+            progressive_loading: true,
+            ..VoxelScene::default()
+        };
         let entity = scene
             .register(LogicalEntityId(900), RigidPose::default())
             .unwrap();
@@ -474,17 +475,27 @@ mod tests {
         // Exercise an exact nonuniform contact plane, not just zero-heap air.
         let mut edit = model.begin_edit();
         for x in 0..24 {
-            edit.set(IVec3::new(x * super::super::CELL_EDGE, 4, 4), Symbol::new(1, 2)).unwrap();
+            edit.set(
+                IVec3::new(x * super::super::CELL_EDGE, 4, 4),
+                Symbol::new(1, 2),
+            )
+            .unwrap();
         }
         edit.publish();
         let input = scene.cell_input_batch(entity, &model).unwrap();
-        let artifacts: Vec<_> = input.inputs().map(|i| {
-            let mut artifact = build_mesh_artifact(&i).unwrap();
-            artifact.reserve_test_geometry(256 * 1024);
-            Arc::new(artifact)
-        }).collect();
+        let artifacts: Vec<_> = input
+            .inputs()
+            .map(|i| {
+                let mut artifact = build_mesh_artifact(&i).unwrap();
+                artifact.reserve_test_geometry(256 * 1024);
+                Arc::new(artifact)
+            })
+            .collect();
         assert!(artifacts.len() >= 24);
-        let geometry: usize = artifacts.iter().map(|a| a.memory().owned_capacity_bytes).sum();
+        let geometry: usize = artifacts
+            .iter()
+            .map(|a| a.memory().owned_capacity_bytes)
+            .sum();
         let payload: usize = artifacts.iter().map(|a| InputRoot::active_bytes(a)).sum();
         assert!(payload > artifacts.len() * std::mem::size_of::<ActiveBoundary>());
         let weak: Vec<_> = artifacts.iter().map(Arc::downgrade).collect();
@@ -507,8 +518,15 @@ mod tests {
             scene.input_roots.insert(entity, root);
         }
         let retained = scene.input_ledger.load(Ordering::Acquire);
-        eprintln!("input memory regression: cells={} geometry={} boundary_payload={} retained={} node={} entry={}", artifacts.len(), geometry, payload, retained,
-            PersistentMap::<[i32; 3], Arc<Entry>>::node_layout_bytes(), InputRoot::entry_bytes());
+        eprintln!(
+            "input memory regression: cells={} geometry={} boundary_payload={} retained={} node={} entry={}",
+            artifacts.len(),
+            geometry,
+            payload,
+            retained,
+            PersistentMap::<[i32; 3], Arc<Entry>>::node_layout_bytes(),
+            InputRoot::entry_bytes()
+        );
         assert!(retained < geometry / 8);
         drop(artifacts);
         // These are new artifacts held ONLY by the view in the old implementation.
@@ -523,8 +541,12 @@ mod tests {
     #[test]
     fn bulk_prepaid_bound_covers_duplicate_entries_and_boundary_backing() {
         let (scene, _, entity) = setup();
-        let artifacts: Vec<_> = scene.cell_input_view(entity).unwrap().previous_cells()
-            .map(|cell| scene.active_cell(entity, cell).unwrap().clone()).collect();
+        let artifacts: Vec<_> = scene
+            .cell_input_view(entity)
+            .unwrap()
+            .previous_cells()
+            .map(|cell| scene.active_cell(entity, cell).unwrap().clone())
+            .collect();
         assert_eq!(artifacts.len(), 3);
         let artifacts: Vec<_> = artifacts.iter().chain(&artifacts).cloned().collect();
         let payload: usize = artifacts.iter().map(|a| InputRoot::active_bytes(a)).sum();

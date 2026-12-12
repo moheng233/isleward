@@ -8,7 +8,7 @@
 use super::*;
 
 use crate::cpu::journal::ALL_SURFACE_FAMILIES;
-use voxel::surface_ir::merge::{merge_plane, MergeMode, PlaneGrid};
+use voxel::surface_ir::merge::{MergeMode, PlaneGrid, merge_plane};
 use voxel::{Profile1, Profile2, Profile4, Profile8, RegionProfile, VoxelModel};
 
 /// 构建令牌（目标版本 = 快照版本）。
@@ -54,11 +54,7 @@ fn full_block_task(
 }
 
 /// 在批次中查找指定平面。
-fn find_plane(
-    batch: &RectBuildBatch,
-    family: SurfaceFamily,
-    layer: i16,
-) -> &RectPlaneOutput {
+fn find_plane(batch: &RectBuildBatch, family: SurfaceFamily, layer: i16) -> &RectPlaneOutput {
     batch
         .planes
         .iter()
@@ -86,8 +82,13 @@ fn wall_across_blocks_is_one_rect() {
     let snapshot = model.snapshot();
 
     // Profile256：-Z 面（层 0）合并为单个 256×256 矩形。
-    let batch = build_rects(full_block_task(&snapshot, MergeProfile::Profile256, I3::ZERO, 1))
-        .expect("Profile256 墙构建");
+    let batch = build_rects(full_block_task(
+        &snapshot,
+        MergeProfile::Profile256,
+        I3::ZERO,
+        1,
+    ))
+    .expect("Profile256 墙构建");
     let wall = find_plane(&batch, SurfaceFamily::NegZ, 0);
     assert_eq!(wall.rects.len(), 1, "Profile8 整面墙应合并为单个矩形");
     let r = &wall.rects[0];
@@ -132,15 +133,22 @@ fn merge_region_boundary_is_hard() {
     let mut model = VoxelModel::empty();
     {
         let mut e = model.begin_edit();
-        e.set_block_uniform(I3::new(0, 0, 0), Symbol::new(1, 5)).unwrap();
-        e.set_block_uniform(I3::new(1, 0, 0), Symbol::new(1, 5)).unwrap();
+        e.set_block_uniform(I3::new(0, 0, 0), Symbol::new(1, 5))
+            .unwrap();
+        e.set_block_uniform(I3::new(1, 0, 0), Symbol::new(1, 5))
+            .unwrap();
         e.publish();
     }
     let snapshot = model.snapshot();
 
     // Profile256：同 merge 区域内两块墙跨区块合并为一个 64×32 矩形。
-    let batch = build_rects(full_block_task(&snapshot, MergeProfile::Profile256, I3::ZERO, 1))
-        .expect("Profile256 墙构建");
+    let batch = build_rects(full_block_task(
+        &snapshot,
+        MergeProfile::Profile256,
+        I3::ZERO,
+        1,
+    ))
+    .expect("Profile256 墙构建");
     let wall = find_plane(&batch, SurfaceFamily::NegZ, 0);
     assert_eq!(wall.rects.len(), 1, "同 merge 区域应合并为单矩形");
     let r = &wall.rects[0];
@@ -219,17 +227,9 @@ fn voxel_pattern(profile: MergeProfile, x: i32, z: i32) -> u8 {
     let bx = x / BLOCK_SIZE as i32;
     let bz = z / BLOCK_SIZE as i32;
     if blocks_axis == 1 {
-        if (x < 16) == (z < 16) {
-            5
-        } else {
-            6
-        }
+        if (x < 16) == (z < 16) { 5 } else { 6 }
     } else if bx * 2 < blocks_axis {
-        if bz % 2 == 0 {
-            5
-        } else {
-            6
-        }
+        if bz % 2 == 0 { 5 } else { 6 }
     } else if (bx + bz) % 2 == 0 {
         5
     } else {
@@ -276,7 +276,11 @@ fn fill_oracle_grid<P: RegionProfile>(
     let n = P::VOXELS_AXIS as i32;
     for z in 0..n {
         for x in 0..n {
-            let id = if voxel_pattern(profile, x, z) == 5 { id5 } else { id6 };
+            let id = if voxel_pattern(profile, x, z) == 5 {
+                id5
+            } else {
+                id6
+            };
             grid.set_cell(z as u16, x as u16, id).expect("单元格写入");
         }
     }
@@ -312,7 +316,11 @@ fn assert_plane_oracle_match<P: RegionProfile>(
     fill_oracle_grid::<P>(&mut grid, profile, id5, id6);
     let expected = merge_plane::<P>(&grid, MergeMode::CanonicalGreedy);
 
-    assert_eq!(got.len(), expected.len(), "profile {profile:?}：矩形数不一致");
+    assert_eq!(
+        got.len(),
+        expected.len(),
+        "profile {profile:?}：矩形数不一致"
+    );
     for (a, b) in got.iter().zip(&expected) {
         assert_eq!(
             (a.family, a.layer, a.row, a.start, a.width, a.height, a.key),
@@ -338,8 +346,13 @@ fn ramps_emit_templates_and_complementary_upgrades() {
         e.publish();
     }
     let snapshot = model.snapshot();
-    let batch = build_rects(full_block_task(&snapshot, MergeProfile::Profile256, I3::ZERO, 1))
-        .expect("斜坡构建");
+    let batch = build_rects(full_block_task(
+        &snapshot,
+        MergeProfile::Profile256,
+        I3::ZERO,
+        1,
+    ))
+    .expect("斜坡构建");
     let mut shapes = BTreeSet::new();
     for p in &batch.planes {
         for t in &p.templates {
@@ -441,8 +454,13 @@ fn ramps_emit_templates_and_complementary_upgrades() {
 fn empty_plane_skipped() {
     let model = VoxelModel::empty();
     let snapshot = model.snapshot();
-    let batch = build_rects(full_block_task(&snapshot, MergeProfile::Profile256, I3::ZERO, 1))
-        .expect("空气模型构建");
+    let batch = build_rects(full_block_task(
+        &snapshot,
+        MergeProfile::Profile256,
+        I3::ZERO,
+        1,
+    ))
+    .expect("空气模型构建");
     assert!(!batch.planes.is_empty(), "受影响平面仍应逐一产出（空产出）");
     for p in &batch.planes {
         assert!(p.rects.is_empty(), "空气平面不应产生矩形");

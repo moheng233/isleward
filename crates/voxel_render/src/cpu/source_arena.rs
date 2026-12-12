@@ -234,7 +234,9 @@ mod tests {
             .expect("合并后 1 个存活段");
         assert_eq!(
             live_data,
-            (0..5).flat_map(|i| [i * 10, i * 10 + 1]).collect::<Vec<_>>(),
+            (0..5)
+                .flat_map(|i| [i * 10, i * 10 + 1])
+                .collect::<Vec<_>>(),
             "合并段内容 = 全部旧段按逻辑顺序拼接"
         );
         // 旧段标记回收（CPU 模拟：SubmissionId(0)），回收顺序 = 段 ID 序。

@@ -10,7 +10,7 @@
 //! （PLAN §4.1：渲染代码使用 `MergeProfile`，不得使用 `I3Ops::region()`）。
 //! 区域边界即合并硬边界（PLAN §7.2）。
 
-use voxel::{Aabb, I3, MergeProfile, StorageKind, BLOCK_SHIFT};
+use voxel::{Aabb, BLOCK_SHIFT, I3, MergeProfile, StorageKind};
 
 /// 按实体内容 AABB 选择合并 profile（渲染层入口）。
 ///
@@ -74,7 +74,10 @@ mod tests {
             select_profile(&aabb, StorageKind::Slab),
             MergeProfile::from_aabb(aabb, StorageKind::Slab)
         );
-        assert_eq!(select_profile(&aabb, StorageKind::Slab), MergeProfile::Profile128);
+        assert_eq!(
+            select_profile(&aabb, StorageKind::Slab),
+            MergeProfile::Profile128
+        );
     }
 
     /// 小实体单区域：10³ 实体在 Profile32（区域边长 32 体素）下恰为一个区域。

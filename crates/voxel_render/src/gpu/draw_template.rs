@@ -142,32 +142,31 @@ impl TemplateDrawPipeline {
         // key_table storage（read-only，VERTEX 阶段）。显式声明（而非
         // `pipeline.get_bind_group_layout(0)`）以便帧级 bind group 复用同一
         // 布局对象（同 draw_rect）。
-        let bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("template_mesh group0"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("template_mesh group0"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                ],
-            });
+                    count: None,
+                },
+            ],
+        });
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("template_mesh layout"),
@@ -369,11 +368,11 @@ impl TemplateDrawPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::template_mesh::build_template_mesh;
     use crate::cpu::BuildToken;
+    use crate::cpu::template_mesh::build_template_mesh;
     use crate::gpu::gbuffer::GBuffer;
     use crate::gpu::test_support::headless::HeadlessContext;
-    use voxel::shape::{Shape, SHAPE_FACES};
+    use voxel::shape::{SHAPE_FACES, Shape};
     use voxel::surface_ir::codec::{KeyTable, MergeKey, MergeKeyId, RenderClass};
     use voxel::surface_ir::{SurfaceFamily, TemplateInstance};
 
@@ -470,8 +469,7 @@ mod tests {
             SurfaceFamily::NegY | SurfaceFamily::PosY => glam::Vec3::Z,
             _ => glam::Vec3::Y,
         };
-        let view =
-            glam::camera::rh::view::look_at_mat4(eye, glam::Vec3::new(16.0, 16.0, 16.0), up);
+        let view = glam::camera::rh::view::look_at_mat4(eye, glam::Vec3::new(16.0, 16.0, 16.0), up);
         let proj = reverse_z_ortho(-16.0, 16.0, -16.0, 16.0, 0.1, 100.0);
         let view_proj = proj * view;
         (view_proj.to_cols_array_2d(), [16.0, 16.0, 16.0, 1.0])
@@ -647,10 +645,7 @@ mod tests {
 
     /// 读回附件 A，返回非 clear 像素的 `(x, y)` 坐标列表（clear 值 =
     /// `wgpu::Color::BLACK` → Rgba8Unorm `[0,0,0,255]`，与 draw_rect 判定一致）。
-    fn nonzero_pixels(
-        ctx: &HeadlessContext,
-        gb: &GBuffer,
-    ) -> (Vec<(u32, u32)>, Vec<u8>) {
+    fn nonzero_pixels(ctx: &HeadlessContext, gb: &GBuffer) -> (Vec<(u32, u32)>, Vec<u8>) {
         let size = gb.size();
         let a = ctx
             .read_back_texture(gb.color_textures()[0], size, 4)
@@ -678,9 +673,9 @@ mod tests {
             (-1.0, 0xBC00),
             (0.5, 0x3800),
             (std::f32::consts::FRAC_1_SQRT_2, 0x39A8), // 1/√2 最近偶舍入
-            (65504.0, 0x7BFF),                        // f16 最大正规数
-            (1e10, 0x7C00),                           // 上溢 → +inf
-            (1e-10, 0x0000),                          // 下溢 → 零
+            (65504.0, 0x7BFF),                         // f16 最大正规数
+            (1e10, 0x7C00),                            // 上溢 → +inf
+            (1e-10, 0x0000),                           // 下溢 → 零
         ];
         for (v, want) in cases {
             assert_eq!(f32_to_f16_bits(v), want, "f32 {v} 的 f16 位模式");
@@ -709,9 +704,17 @@ mod tests {
         let Some(ctx) = headless_or_skip() else {
             return;
         };
-        let instances = [template_instance(Shape::RampUpYPos as u8, u16::MAX, [8, 8, 8], 0)];
+        let instances = [template_instance(
+            Shape::RampUpYPos as u8,
+            u16::MAX,
+            [8, 8, 8],
+            0,
+        )];
         let entity = build_template_entity(&ctx, &instances, 2);
-        assert!(entity.template_index_count > 0, "RampUpYPos 全掩码必须发射三角形");
+        assert!(
+            entity.template_index_count > 0,
+            "RampUpYPos 全掩码必须发射三角形"
+        );
 
         // 权威法线：RampUpYPos 的斜坡簇（SHAPE_FACES 的非轴面簇）。单簇假设
         // 先验断言（与 RampUpXPos 的 `ramp_up_x_pos_has_half_side_walls` 同
@@ -768,7 +771,8 @@ mod tests {
                 "附件 B 像素 ({x},{y}) 必须是斜坡单位法线 f16"
             );
             assert_eq!(
-                c_tex[idx * 4 + 3], 255,
+                c_tex[idx * 4 + 3],
+                255,
                 "附件 C 像素 ({x},{y}) alpha 必须为 255（aux 写入标记）"
             );
         }
@@ -807,7 +811,11 @@ mod tests {
         // mask 只开 PosY 位：Full 的 y=1 面恰好 2 个三角形。
         let instances = [template_instance(Shape::Full as u8, 1 << 3, [8, 8, 8], 0)];
         let mesh = build_template_mesh(&instances);
-        assert_eq!(mesh.indices.len(), 6, "PosY 位应恰好发射 2 个三角形 = 6 索引");
+        assert_eq!(
+            mesh.indices.len(),
+            6,
+            "PosY 位应恰好发射 2 个三角形 = 6 索引"
+        );
         let entity = build_template_entity(&ctx, &instances, 2);
 
         let pipeline = TemplateDrawPipeline::new(&ctx.device);
@@ -823,10 +831,7 @@ mod tests {
             .read_back_texture(gb.color_textures()[0], size, 4)
             .expect("读回附件 A 必须成功");
         assert!(
-            a.as_chunks::<4>()
-                .0
-                .iter()
-                .all(|px| *px == [r, g, b, 2]),
+            a.as_chunks::<4>().0.iter().all(|px| *px == [r, g, b, 2]),
             "附件 A 必须全屏为材质 2 哈希色（顶面完整覆盖、未被 Back 剔除），前 16 字节：{:?}",
             &a[..a.len().min(16)]
         );
@@ -882,8 +887,11 @@ mod tests {
             let instances = [template_instance(shape as u8, u16::MAX, [8, 8, 8], 0)];
             let entity = build_template_entity(&ctx, &instances, 2);
             let (view_proj, camera_pos) = family_view_proj(family);
-            let frame_buf =
-                TemplateDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+            let frame_buf = TemplateDrawPipeline::create_frame_uniform_buffer(
+                &ctx.device,
+                view_proj,
+                camera_pos,
+            );
 
             let mut counts = [0usize; 2];
             for (idx, cull_mode) in [None, Some(wgpu::Face::Back)].iter().enumerate() {
@@ -931,10 +939,7 @@ mod tests {
             .read_back_texture(gb.color_textures()[0], gb.size(), 4)
             .expect("读回附件 A 必须成功");
         assert!(
-            a.as_chunks::<4>()
-                .0
-                .iter()
-                .all(|px| *px == [0, 0, 0, 255]),
+            a.as_chunks::<4>().0.iter().all(|px| *px == [0, 0, 0, 255]),
             "空模板绘制必须 no-op（附件 A 保持 clear）"
         );
     }
@@ -966,8 +971,15 @@ mod tests {
         let (nonzero, a) = nonzero_pixels(&ctx, &gb);
         // 每实例斜坡顶面 1×1 → 整数对齐下各 4 像素；保守取 >= 8 证明两实例
         // 都渲染了（单实例最多 6 像素，见下方 x 集合断言的冗余度）。
-        assert!(nonzero.len() >= 8, "两实例各至少 4 像素，实测 {}", nonzero.len());
-        eprintln!("[multi-instance] 非零像素 {} 个：{nonzero:?}", nonzero.len());
+        assert!(
+            nonzero.len() >= 8,
+            "两实例各至少 4 像素，实测 {}",
+            nonzero.len()
+        );
+        eprintln!(
+            "[multi-instance] 非零像素 {} 个：{nonzero:?}",
+            nonzero.len()
+        );
 
         let size = gb.size();
         let [r, g, b] = hash_rgb(2);
@@ -1022,9 +1034,17 @@ mod tests {
         let view_proj = (proj * view).to_cols_array_2d();
         let camera_pos = [8.5, 9.0, 8.5, 1.0];
 
-        let instances = [template_instance(Shape::RampUpYPos as u8, u16::MAX, [8, 8, 8], 0)];
+        let instances = [template_instance(
+            Shape::RampUpYPos as u8,
+            u16::MAX,
+            [8, 8, 8],
+            0,
+        )];
         let entity = build_template_entity(&ctx, &instances, 2);
-        assert!(entity.template_index_count > 0, "RampUpYPos 全掩码必须发射三角形");
+        assert!(
+            entity.template_index_count > 0,
+            "RampUpYPos 全掩码必须发射三角形"
+        );
 
         let fill_pipeline = TemplateDrawPipeline::new(&ctx.device);
         let wire_pipeline = TemplateDrawPipeline::wireframe(&ctx.device);
@@ -1066,8 +1086,7 @@ mod tests {
                     interior += 1;
                 } else {
                     assert_eq!(
-                        px,
-                        &clear,
+                        px, &clear,
                         "非 clear 像素 ({x},{y}) 必须是品红边或材质 2 填充色：{px:?}"
                     );
                 }
@@ -1121,10 +1140,7 @@ mod tests {
             .read_back_texture(gb.color_textures()[0], gb.size(), 4)
             .expect("读回附件 A 必须成功");
         assert!(
-            a.as_chunks::<4>()
-                .0
-                .iter()
-                .all(|px| *px == [0, 0, 0, 255]),
+            a.as_chunks::<4>().0.iter().all(|px| *px == [0, 0, 0, 255]),
             "空模板线框绘制必须 no-op（附件 A 保持 clear）"
         );
     }

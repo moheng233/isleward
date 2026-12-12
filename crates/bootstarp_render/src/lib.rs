@@ -47,8 +47,8 @@ pub mod scene;
 pub mod time;
 
 // 底层库重导出（保证版本与框架内部一致）
-pub use winit;
 pub use wgpu;
+pub use winit;
 
 // 核心类型重导出
 pub use audio::{AudioContext, SoundData, Source};

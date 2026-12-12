@@ -41,7 +41,7 @@ pub mod region;
 pub mod template;
 
 pub use codec::{RecordError, RecordWords, SurfaceRecord};
-pub use family::{PlaneCell, PlaneMapping, SurfaceFamily, SurfaceFamilyInfo, SURFACE_FAMILY_COUNT};
-pub use merge::{merge_plane, CellConflict, MergeMode, PlaneCellError, PlaneGrid, REGION_VOXELS};
+pub use family::{PlaneCell, PlaneMapping, SURFACE_FAMILY_COUNT, SurfaceFamily, SurfaceFamilyInfo};
+pub use merge::{CellConflict, MergeMode, PlaneCellError, PlaneGrid, REGION_VOXELS, merge_plane};
 pub use region::{CpuFaceGeometry, CpuRegionFace, CpuRegionSurface};
-pub use template::{complementary_can_upgrade, TemplateInstance};
+pub use template::{TemplateInstance, complementary_can_upgrade};

@@ -229,11 +229,7 @@ fn face_visible(a_shape: u8, f: &FaceDesc, n_shape: u8) -> bool {
 /// 面在法线轴的坐标相对体素层的偏移：+axis 面在体素层 +1 处，-axis 面在体素层处。
 #[inline]
 fn face_offset(f: &FaceDesc) -> i32 {
-    if is_pos_face(f.bit) {
-        1
-    } else {
-        0
-    }
+    if is_pos_face(f.bit) { 1 } else { 0 }
 }
 
 /// 体素 `p` 在方向 `d` 上的**合并键**：`0` = 不产面，否则 `材质号 + 1`。
@@ -379,14 +375,17 @@ pub fn rebuild_buckets(mesh: &mut TileMesh) {
             for c in &f.corners {
                 let mut pos = [0i32; 3];
                 pos[f.n_axis] = r.layer as i32;
-                pos[f.u_axis] = if c[f.u_axis] == 1 { r.u1 as i32 } else { r.u0 as i32 };
-                pos[f.v_axis] = if c[f.v_axis] == 1 { r.v1 as i32 } else { r.v0 as i32 };
-                let vw = VertexWord::encode(
-                    pos[0] as u32,
-                    pos[1] as u32,
-                    (pos[2] as u32) << 1,
-                    15,
-                );
+                pos[f.u_axis] = if c[f.u_axis] == 1 {
+                    r.u1 as i32
+                } else {
+                    r.u0 as i32
+                };
+                pos[f.v_axis] = if c[f.v_axis] == 1 {
+                    r.v1 as i32
+                } else {
+                    r.v0 as i32
+                };
+                let vw = VertexWord::encode(pos[0] as u32, pos[1] as u32, (pos[2] as u32) << 1, 15);
                 words.push(vw.0);
                 words.push(face_word.0);
                 let (fx, fy, fz) = (pos[0] as f32, pos[1] as f32, pos[2] as f32);
@@ -709,12 +708,19 @@ mod tests {
             .iter()
             .find(|r| r.normal == FaceNormal::U as u8)
             .expect("应有 Up 面");
-        assert_eq!((up_rect.u0, up_rect.u1, up_rect.v0, up_rect.v1), (0, 1, 0, 1));
+        assert_eq!(
+            (up_rect.u0, up_rect.u1, up_rect.v0, up_rect.v1),
+            (0, 1, 0, 1)
+        );
         // 顶点字 z 半格：Up 面 z=1 → 半格 2。
         let up_q = (0..mesh.quads)
             .find(|&q| FaceWord(mesh.buckets[0][q * WORDS_PER_QUAD + 1]).normal() == 4)
             .expect("应有 Up 面");
-        assert_eq!(vertex_at(&mesh.buckets[0], up_q, 2).z() >> 1, 1, "顶面 z 半格=2 → 整格 1");
+        assert_eq!(
+            vertex_at(&mesh.buckets[0], up_q, 2).z() >> 1,
+            1,
+            "顶面 z 半格=2 → 整格 1"
+        );
         assert_index_sane(&mesh);
     }
 
@@ -735,8 +741,15 @@ mod tests {
         let mesh = bake_tile(&v, I3::ZERO).unwrap();
         // 6 quad：Up(1) Down(1) 四侧(各 1)。
         assert_eq!(mesh.quads, 6);
-        let up = mesh.index[4].iter().find(|r| r.normal == FaceNormal::U as u8).unwrap();
-        assert_eq!((up.u0, up.u1, up.v0, up.v1), (0, 2, 0, 2), "Up 面 2×2 合并为 1 quad");
+        let up = mesh.index[4]
+            .iter()
+            .find(|r| r.normal == FaceNormal::U as u8)
+            .unwrap();
+        assert_eq!(
+            (up.u0, up.u1, up.v0, up.v1),
+            (0, 2, 0, 2),
+            "Up 面 2×2 合并为 1 quad"
+        );
         assert_eq!(mesh.aabb.unwrap().max, [2.0, 2.0, 1.0]);
         assert_index_sane(&mesh);
     }
@@ -754,7 +767,10 @@ mod tests {
         }
         let v = m.snapshot();
         let mesh = bake_tile(&v, I3::ZERO).unwrap();
-        let up = mesh.index[4].iter().find(|r| r.normal == FaceNormal::U as u8).unwrap();
+        let up = mesh.index[4]
+            .iter()
+            .find(|r| r.normal == FaceNormal::U as u8)
+            .unwrap();
         assert_eq!(
             (up.u0, up.u1, up.v0, up.v1),
             (0, 33, 0, 1),
@@ -793,7 +809,10 @@ mod tests {
         }
         let v = m.snapshot();
         let mesh = bake_tile(&v, I3::ZERO).unwrap();
-        assert_eq!(mesh.quads, 6, "同材质相邻面合并（共享面剔除 + 4 组 2×1 合并）");
+        assert_eq!(
+            mesh.quads, 6,
+            "同材质相邻面合并（共享面剔除 + 4 组 2×1 合并）"
+        );
         assert_index_sane(&mesh);
     }
 
@@ -812,7 +831,8 @@ mod tests {
         let mut m = VoxelModel::empty();
         {
             let mut e = m.begin_edit();
-            e.set(I3::new(0, 0, 0), sym(Shape::RampUpYNeg as u8, 1)).unwrap();
+            e.set(I3::new(0, 0, 0), sym(Shape::RampUpYNeg as u8, 1))
+                .unwrap();
             e.publish();
         }
         let v = m.snapshot();

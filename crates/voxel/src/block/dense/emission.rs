@@ -21,9 +21,9 @@
 //!
 //! 空气符号不在槽位表中：邻居为空气时 mesh 化直接发射（无需查表）。
 
-use crate::consts::*;
-use crate::shape::{ShapeAdjacency, SHAPES};
 use super::slots::SymbolTable;
+use crate::consts::*;
+use crate::shape::{SHAPES, ShapeAdjacency};
 
 /// 配对发射表（32×32×3 = 3 KiB，整表常驻 L1）。
 #[derive(Clone, PartialEq, Eq)]
@@ -121,7 +121,10 @@ mod tests {
         let m = t.get(sa, sb, AXIS_X);
         assert_eq!(m & FACE_POS_X, 0, "+X 接触面应被遮挡");
         assert_ne!(m & FACE_NEG_X, 0, "-X 面应保留");
-        assert_eq!(m & (FACE_NEG_Y | FACE_POS_Y | FACE_NEG_Z | FACE_POS_Z), 0x3C);
+        assert_eq!(
+            m & (FACE_NEG_Y | FACE_POS_Y | FACE_NEG_Z | FACE_POS_Z),
+            0x3C
+        );
 
         // 对称：b 的 -X 面被 a 遮挡（b 在 a 的 +X 侧 ⇔ a 在 b 的 -X 侧）。
         // 用 get(b, a, AXIS_X) 的 +X 位回答"b 的 -X 面是否被 a 挡"——同一接触面。

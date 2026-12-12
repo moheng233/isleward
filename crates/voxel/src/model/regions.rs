@@ -16,10 +16,10 @@
 
 use std::sync::Arc;
 
-use crate::model::coord::{new_region_map, I3, RegionKey, RegionMap};
-use crate::model::slot::Slot;
-use crate::model::Storage;
 use crate::STORAGE_REGION_BLOCKS_AXIS;
+use crate::model::Storage;
+use crate::model::coord::{I3, RegionKey, RegionMap, new_region_map};
+use crate::model::slot::Slot;
 
 /// 区域每轴区块数（8）。
 pub(crate) const REGION_BLOCKS: i32 = STORAGE_REGION_BLOCKS_AXIS as i32;
@@ -48,7 +48,9 @@ impl Region {
     /// 区域内槽位下标（`local` 须已 `& 7`）。
     #[inline]
     pub(crate) fn slot_index(local: I3) -> usize {
-        (local.x as usize) + REGION_BLOCKS as usize * ((local.y as usize) + REGION_BLOCKS as usize * (local.z as usize))
+        (local.x as usize)
+            + REGION_BLOCKS as usize
+                * ((local.y as usize) + REGION_BLOCKS as usize * (local.z as usize))
     }
 
     /// 槽位引用。
@@ -193,10 +195,10 @@ impl RegionTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::coord::Aabb;
-    use crate::model::slot::Slot;
     use crate::model::Storage;
+    use crate::model::coord::Aabb;
     use crate::model::slab::Slab;
+    use crate::model::slot::Slot;
     use crate::symbol::FullSymbol;
 
     #[test]
@@ -232,7 +234,9 @@ mod tests {
         let mut base_region = Region::empty();
         *base_region.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
         let mut base_rt = RegionTable::from_storage(&Storage::Slab(Slab::empty()));
-        base_rt.regions.insert(RegionKey::encode(I3::ZERO), Arc::new(base_region));
+        base_rt
+            .regions
+            .insert(RegionKey::encode(I3::ZERO), Arc::new(base_region));
         base_rt.occupied_blocks = 1;
         let base = Storage::RegionTable(base_rt);
 
@@ -247,7 +251,10 @@ mod tests {
         assert!(work.regions.contains_key(&rk));
         // base 未受影响。
         if let Storage::RegionTable(rt) = &base {
-            assert!(matches!(rt.region(rk).unwrap().slot(I3::new(1, 0, 0)), Slot::Uniform(_)));
+            assert!(matches!(
+                rt.region(rk).unwrap().slot(I3::new(1, 0, 0)),
+                Slot::Uniform(_)
+            ));
         }
         // 新增区域：base 无 → 空区域。
         let rk2 = RegionKey::encode(I3::new(1, 0, 0));
@@ -265,8 +272,12 @@ mod tests {
         let mut b = Region::empty();
         *b.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(FullSymbol::with_material(2));
         b.occupied = 1;
-        base_rt.regions.insert(RegionKey::encode(I3::ZERO), Arc::new(a));
-        base_rt.regions.insert(RegionKey::encode(I3::new(1, 0, 0)), Arc::new(b));
+        base_rt
+            .regions
+            .insert(RegionKey::encode(I3::ZERO), Arc::new(a));
+        base_rt
+            .regions
+            .insert(RegionKey::encode(I3::new(1, 0, 0)), Arc::new(b));
         base_rt.occupied_blocks = 3;
         let base = Storage::RegionTable(base_rt);
 
@@ -286,7 +297,11 @@ mod tests {
         }
         work.merge_base(&base);
         work.consolidate();
-        assert_eq!(work.occupied_blocks(), 2, "A 折叠（-2）、B 加一（+1）→ 3-2+1");
+        assert_eq!(
+            work.occupied_blocks(),
+            2,
+            "A 折叠（-2）、B 加一（+1）→ 3-2+1"
+        );
         assert!(!work.regions.contains_key(&rk_a), "空区域必须折叠");
         assert!(work.regions.contains_key(&rk_b));
     }
@@ -319,10 +334,13 @@ mod tests {
                 Some(a) => a.union(ba),
             });
         });
-        assert_eq!(acc, Some(Aabb {
-            min: I3::new(0, 0, 0),
-            max: I3::new(5 * 32 + 31, 3 * 32 + 31, 2 * 32 + 31),
-        }));
+        assert_eq!(
+            acc,
+            Some(Aabb {
+                min: I3::new(0, 0, 0),
+                max: I3::new(5 * 32 + 31, 3 * 32 + 31, 2 * 32 + 31),
+            })
+        );
 
         // 占位 slab 引用（防未使用警告）。
         let _ = Slab::empty();

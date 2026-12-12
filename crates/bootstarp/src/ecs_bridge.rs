@@ -135,8 +135,7 @@ impl InputSnapshot {
 /// 从 ClientWorld 拷贝渲染所需的最小数据集到 RenderWorld（§4.1：唯一同步窗口，纯数据拷贝）。
 ///
 /// 返回 `GameResult` 以便 Extract 失败时走 `on_error`。
-pub type ExtractFn =
-    Box<dyn FnMut(&mut World, &mut World, &RenderFrame) -> GameResult + Send>;
+pub type ExtractFn = Box<dyn FnMut(&mut World, &mut World, &RenderFrame) -> GameResult + Send>;
 
 /// 默认 Extract：不做任何拷贝（RenderWorld 自含渲染数据时使用）。
 fn noop_extract(_c: &mut World, _r: &mut World, _f: &RenderFrame) -> GameResult {
@@ -161,8 +160,7 @@ fn noop_extract(_c: &mut World, _r: &mut World, _f: &RenderFrame) -> GameResult 
 ///
 /// 游戏在此驱动「服务器模拟 + S2C 同步」等每帧逻辑（如 `server.tick()` → 通道下发 →
 /// 写入 ClientWorld），随后框架注入输入快照并驱动 ClientSystem。
-pub type UpdateFn<G> =
-    Box<dyn FnMut(&mut ClientApp, &mut G, &mut Context) -> GameResult + Send>;
+pub type UpdateFn<G> = Box<dyn FnMut(&mut ClientApp, &mut G, &mut Context) -> GameResult + Send>;
 
 pub struct EcsHandler<G = ()> {
     app: ClientApp,

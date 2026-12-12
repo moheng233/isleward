@@ -28,7 +28,7 @@ use std::sync::Arc;
 use voxel::surface_ir::codec::MergeKey;
 use voxel::surface_ir::{CpuFaceGeometry, CpuRegionSurface, TemplateInstance};
 use voxel::{I3, MergeProfile, Symbol, VoxelModel};
-use voxel_render::cpu::{build_render_dirty_journal, CpuRectCache, RectPlaneKey};
+use voxel_render::cpu::{CpuRectCache, RectPlaneKey, build_render_dirty_journal};
 
 /// 确定性 LCG（与 rect_cache/tests.rs 同款）。
 struct Lcg(u32);
@@ -103,7 +103,11 @@ fn cache_fingerprint(cache: &CpuRectCache, profile: MergeProfile) -> u64 {
     regions.dedup();
     let mut bytes: Vec<u8> = Vec::new();
     for r in regions {
-        surface_bytes(&cache.region_surface(I3::from_array(r)), profile, &mut bytes);
+        surface_bytes(
+            &cache.region_surface(I3::from_array(r)),
+            profile,
+            &mut bytes,
+        );
     }
     let mut hasher = DefaultHasher::new();
     hasher.write(&bytes);
@@ -144,7 +148,8 @@ fn build_full_model() -> VoxelModel {
             }
         }
         for (x, z) in [(64, 64), (128, 128), (192, 192), (40, 224), (224, 40)] {
-            e.set(I3::new(x, 4, z), Symbol::new(2, 12)).expect("set 斜坡失败");
+            e.set(I3::new(x, 4, z), Symbol::new(2, 12))
+                .expect("set 斜坡失败");
             e.set(I3::new(x + 1, 4, z), Symbol::new(1, 12))
                 .expect("set 支撑方块失败");
         }
@@ -162,10 +167,7 @@ fn same_snapshot_full_rebuild_byte_identical() {
         let model = build_full_model();
         let fp1 = full_cache_fingerprint(&model, profile, 1);
         let fp2 = full_cache_fingerprint(&model, profile, 1);
-        assert_eq!(
-            fp1, fp2,
-            "{profile:?} 两次独立全量重建的字节指纹必须一致"
-        );
+        assert_eq!(fp1, fp2, "{profile:?} 两次独立全量重建的字节指纹必须一致");
         println!("{profile:?} 字节指纹: {fp1:016x}");
     }
 }
@@ -197,9 +199,7 @@ fn incremental_equals_full_fingerprint() {
         let v1 = model.snapshot();
         let journal = build_render_dirty_journal(&model, None, Arc::clone(&v1), 1);
         let mut cache = CpuRectCache::new(profile);
-        cache
-            .rebuild_journal(&journal, &v1)
-            .expect("初始全量重建");
+        cache.rebuild_journal(&journal, &v1).expect("初始全量重建");
 
         // 多轮随机编辑：增量路径（覆盖添加/删除/材质变化）。
         let mut prev = model.snapshot();
@@ -227,9 +227,7 @@ fn incremental_equals_full_fingerprint() {
             }
             let vn = model.snapshot();
             let journal = build_render_dirty_journal(&model, Some(&prev), Arc::clone(&vn), 1);
-            cache
-                .rebuild_journal(&journal, &vn)
-                .expect("增量重建");
+            cache.rebuild_journal(&journal, &vn).expect("增量重建");
             prev = vn;
         }
 

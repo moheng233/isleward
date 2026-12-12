@@ -203,13 +203,29 @@ fn build_world() -> VoxelModel {
     // ---- 玻璃块 + 邻接石头（验证透明桶 + 与实体邻接的剔除）----
     // 新系统 Full 形状互遮：玻璃底面（贴土）被遮、与石头的接触面被遮，其余可见。
     let gh = hill_height(5, 5);
-    let _ = model_set(&mut model, I3::new(5, 5, gh + 1), sym(Shape::Full, MAT_GLASS));
-    let _ = model_set(&mut model, I3::new(6, 5, gh + 1), sym(Shape::Full, MAT_STONE));
+    let _ = model_set(
+        &mut model,
+        I3::new(5, 5, gh + 1),
+        sym(Shape::Full, MAT_GLASS),
+    );
+    let _ = model_set(
+        &mut model,
+        I3::new(6, 5, gh + 1),
+        sym(Shape::Full, MAT_STONE),
+    );
 
     // ---- 斜坡两个方向（RampUpYNeg=南低北高；RampDownYNeg=北低南高）----
     let sh = hill_height(13, 3);
-    let _ = model_set(&mut model, I3::new(13, 3, sh + 1), sym(Shape::RampUpYNeg, MAT_STONE));
-    let _ = model_set(&mut model, I3::new(15, 3, sh + 1), sym(Shape::RampDownYNeg, MAT_STONE));
+    let _ = model_set(
+        &mut model,
+        I3::new(13, 3, sh + 1),
+        sym(Shape::RampUpYNeg, MAT_STONE),
+    );
+    let _ = model_set(
+        &mut model,
+        I3::new(15, 3, sh + 1),
+        sym(Shape::RampDownYNeg, MAT_STONE),
+    );
 
     // ---- 随机几棵树 ----
     let mut rng = Rng(0x5EED);
@@ -332,14 +348,14 @@ fn texture_bytes() -> (Vec<u8>, Vec<u8>) {
     let n = (TEX_SIZE * TEX_SIZE * 4) as usize;
     let placeholder = vec![0u8; n]; // 层 0：占位（不会被采样）
     let tex1 = [
-        placeholder,                               // 层 0：占位
-        load_layer("dirt", [122, 85, 52]),         // 层 1：泥土
-        load_layer("stone", [128, 128, 132]),      // 层 2：石头
-        load_glass_layer(),                        // 层 3：玻璃（淡蓝半透明）
-        vec![0u8; n],                              // 层 4：占位（未用）
-        load_layer("oak_log", [106, 84, 50]),      // 层 5：树皮（原木）
-        vec![0u8; n],                              // 层 6：占位（未用）
-        load_leaves_layer(),                       // 层 7：树叶（镂空 + 颜色渗色）
+        placeholder,                          // 层 0：占位
+        load_layer("dirt", [122, 85, 52]),    // 层 1：泥土
+        load_layer("stone", [128, 128, 132]), // 层 2：石头
+        load_glass_layer(),                   // 层 3：玻璃（淡蓝半透明）
+        vec![0u8; n],                         // 层 4：占位（未用）
+        load_layer("oak_log", [106, 84, 50]), // 层 5：树皮（原木）
+        vec![0u8; n],                         // 层 6：占位（未用）
+        load_leaves_layer(),                  // 层 7：树叶（镂空 + 颜色渗色）
     ]
     .concat();
     // tex_array2 层 0 全透明：alpha 合成 `mix(tex1, tex2, tex2.a)` 时 albedo = tex1。
@@ -654,8 +670,9 @@ impl MainState {
         }
 
         // bind_group0 绑定真实的 frame_buf（相机每帧写入），由辅助函数一并创建。
-        let (bind_group0, frame_buf) =
-            timed("GPU 资源（纹理/mip/绑定）", || create_bind_group0(ctx));
+        let (bind_group0, frame_buf) = timed("GPU 资源（纹理/mip/绑定）", || {
+            create_bind_group0(ctx)
+        });
         let mut st = MainState {
             model,
             cache,
@@ -676,7 +693,13 @@ impl MainState {
             opaque_quads: 0,
             transp_quads: 0,
             title_fps: 0,
-            pipeline_opaque: create_pipeline(ctx, "opaque", None, None, wgpu::PrimitiveTopology::TriangleList),
+            pipeline_opaque: create_pipeline(
+                ctx,
+                "opaque",
+                None,
+                None,
+                wgpu::PrimitiveTopology::TriangleList,
+            ),
             pipeline_transp: create_pipeline(
                 ctx,
                 "transp",
@@ -689,7 +712,13 @@ impl MainState {
             frame_buf,
             msaa_color: create_msaa_color(ctx),
             msaa_depth: create_msaa_depth(ctx),
-            pipeline_opaque_wire: create_pipeline(ctx, "opaque wire", None, None, wgpu::PrimitiveTopology::LineList),
+            pipeline_opaque_wire: create_pipeline(
+                ctx,
+                "opaque wire",
+                None,
+                None,
+                wgpu::PrimitiveTopology::LineList,
+            ),
             pipeline_transp_wire: create_pipeline(
                 ctx,
                 "transp wire",
@@ -813,11 +842,7 @@ impl MainState {
                 b.tile.y as f32 * TILE_SIZE as f32,
                 b.tile.z as f32 * TILE_SIZE as f32,
             );
-            let data: [[f32; 4]; 3] = [
-                [1.0, 1.0, 1.0, 0.0],
-                [bx, by, bz, 0.0],
-                [bx, by, bz, 0.0],
-            ];
+            let data: [[f32; 4]; 3] = [[1.0, 1.0, 1.0, 0.0], [bx, by, bz, 0.0], [bx, by, bz, 0.0]];
             for slot in 0..2 {
                 let base = (i * 2 + slot) * TRANSFORM_STRIDE;
                 raw[base..base + 48].copy_from_slice(bytemuck::cast_slice(&data));
@@ -1036,10 +1061,7 @@ fn create_bind_group0(ctx: &Context) -> (wgpu::BindGroup, wgpu::Buffer) {
         usage: wgpu::BufferUsages::UNIFORM,
     });
     // 单点光源：[0]=位置（场景上方），[1]=颜色。
-    let light_source: [[f32; 4]; 2] = [
-        [0.0, 0.0, 40.0, 0.0],
-        [0.9, 0.85, 0.8, 0.0],
-    ];
+    let light_source: [[f32; 4]; 2] = [[0.0, 0.0, 40.0, 0.0], [0.9, 0.85, 0.8, 0.0]];
     let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("light_source"),
         contents: bytemuck::cast_slice(&light_source),
@@ -1406,17 +1428,16 @@ impl event::EventHandler for MainState {
 
             pass.set_bind_group(0, &self.bind_group0, &[]);
             let wire = self.wireframe;
-            let bg1 = self.bind_group1.as_ref().expect("rebuild_gpu 后必有 group1");
+            let bg1 = self
+                .bind_group1
+                .as_ref()
+                .expect("rebuild_gpu 后必有 group1");
 
             // ---- opaque 桶：全部瓦片（cull Back）----
             for blk in self.block_gpus.values() {
                 if let Some(g) = &blk.opaque {
                     let (pipe, ib, n) = if wire {
-                        (
-                            &self.pipeline_opaque_wire,
-                            &g.ib_wire,
-                            g.wire_indices,
-                        )
+                        (&self.pipeline_opaque_wire, &g.ib_wire, g.wire_indices)
                     } else {
                         (&self.pipeline_opaque, &g.ib, g.fill_indices)
                     };
@@ -1432,11 +1453,7 @@ impl event::EventHandler for MainState {
             for blk in self.block_gpus.values() {
                 if let Some(g) = &blk.transp {
                     let (pipe, ib, n) = if wire {
-                        (
-                            &self.pipeline_transp_wire,
-                            &g.ib_wire,
-                            g.wire_indices,
-                        )
+                        (&self.pipeline_transp_wire, &g.ib_wire, g.wire_indices)
                     } else {
                         (&self.pipeline_transp, &g.ib, g.fill_indices)
                     };
@@ -1632,7 +1649,9 @@ mod tests {
         rx.recv_timeout(timeout)
             .expect("no map callback for mip 1 readback")
             .expect("failed to map mip 1 readback");
-        let data = slice.get_mapped_range().expect("failed to read mip 1 bytes");
+        let data = slice
+            .get_mapped_range()
+            .expect("failed to read mip 1 bytes");
         for (layer, color) in colors.iter().enumerate() {
             let offset = layer * pitch as usize;
             assert_eq!(&data[offset..offset + 4], color, "mip 1 layer {layer}");

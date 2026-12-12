@@ -114,7 +114,9 @@ fn rotated_rect_and_template_world_normals_and_meter_coverage() {
             .read_back_texture(target.color_textures()[1], target.size(), 8)
             .unwrap();
         let pixels: Vec<_> = albedo
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(_, pixel)| **pixel != [0, 0, 0, 255])
             .map(|(index, _)| index)
@@ -153,7 +155,9 @@ fn rotated_rect_and_template_world_normals_and_meter_coverage() {
         assert_ne!(outlined, albedo);
         assert!(
             outlined
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| { *pixel == [255, 255, 0, 255] || *pixel == [255, 0, 255, 255] })
         );
         renderer.set_wireframe(&ctx.device, false);

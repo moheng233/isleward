@@ -119,9 +119,7 @@ impl EventHandler for Tri {
         let mut enc = ctx
             .gfx
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("tri"),
-            });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tri") });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tri"),
@@ -158,5 +156,5 @@ fn main() -> GameResult {
     let (conf, event_loop) = ContextBuilder::new("bootstarp_triangle", "isleward")
         .window_mode(WindowMode::default().dimensions(640.0, 480.0).title(TITLE))
         .build()?;
-    event::run(conf, event_loop, |ctx| Tri::new(ctx))
+    event::run(conf, event_loop, Tri::new)
 }

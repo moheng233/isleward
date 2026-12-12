@@ -13,21 +13,34 @@ pub(crate) trait CacheValue {
 impl CacheValue for Arc<MeshArtifact> {
     // Cache payload accounting must charge owned capacity, not only initialized bytes.
     #[allow(clippy::misnamed_getters)]
-    fn payload_bytes(&self) -> usize { self.memory().owned_capacity_bytes }
+    fn payload_bytes(&self) -> usize {
+        self.memory().owned_capacity_bytes
+    }
 }
 impl CacheValue for super::super::ContentBaseline {
-    fn payload_bytes(&self) -> usize { 0 }
+    fn payload_bytes(&self) -> usize {
+        0
+    }
 }
 pub(crate) struct EntityBucket<V> {
     entries: std::collections::HashMap<(bootstarp_render::scene::RenderHandle, CellCoord), V>,
     pub(super) payload_bytes: usize,
 }
 impl<V> Default for EntityBucket<V> {
-    fn default() -> Self { Self { entries: Default::default(), payload_bytes: 0 } }
+    fn default() -> Self {
+        Self {
+            entries: Default::default(),
+            payload_bytes: 0,
+        }
+    }
 }
 impl<V> EntityBucket<V> {
-    pub(super) fn capacity(&self) -> usize { self.entries.capacity() }
-    pub(super) fn len(&self) -> usize { self.entries.len() }
+    pub(super) fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 pub(crate) struct EntityCellMap<V> {
     buckets: std::collections::HashMap<bootstarp_render::scene::RenderHandle, EntityBucket<V>>,
@@ -35,71 +48,141 @@ pub(crate) struct EntityCellMap<V> {
     capacity: usize,
 }
 impl<V> Default for EntityCellMap<V> {
-    fn default() -> Self { Self { buckets: Default::default(), len: 0, capacity: 0 } }
+    fn default() -> Self {
+        Self {
+            buckets: Default::default(),
+            len: 0,
+            capacity: 0,
+        }
+    }
 }
 impl<V: CacheValue> EntityCellMap<V> {
-    pub(crate) fn new() -> Self { Self::default() }
-    pub(crate) fn len(&self) -> usize { self.len }
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
     #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool { self.len == 0 }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
     // Outer entries contain an owned inner table; eight slots conservatively
     // account for each outer bucket in the existing slot-byte admission model.
-    pub(crate) fn capacity(&self) -> usize { self.capacity + 8 * self.buckets.capacity() }
-    pub(crate) fn get(&self, key: &(bootstarp_render::scene::RenderHandle, CellCoord)) -> Option<&V> {
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity + 8 * self.buckets.capacity()
+    }
+    pub(crate) fn get(
+        &self,
+        key: &(bootstarp_render::scene::RenderHandle, CellCoord),
+    ) -> Option<&V> {
         self.buckets.get(&key.0)?.entries.get(key)
     }
-    pub(crate) fn contains_key(&self, key: &(bootstarp_render::scene::RenderHandle, CellCoord)) -> bool { self.get(key).is_some() }
-    pub(crate) fn insert(&mut self, key: (bootstarp_render::scene::RenderHandle, CellCoord), value: V) -> Option<V> {
+    pub(crate) fn contains_key(
+        &self,
+        key: &(bootstarp_render::scene::RenderHandle, CellCoord),
+    ) -> bool {
+        self.get(key).is_some()
+    }
+    pub(crate) fn insert(
+        &mut self,
+        key: (bootstarp_render::scene::RenderHandle, CellCoord),
+        value: V,
+    ) -> Option<V> {
         let bucket = self.buckets.entry(key.0).or_default();
         self.capacity -= bucket.capacity();
         bucket.payload_bytes += value.payload_bytes();
         let old = bucket.entries.insert(key, value);
-        if let Some(old) = &old { bucket.payload_bytes -= old.payload_bytes(); } else { self.len += 1; }
+        if let Some(old) = &old {
+            bucket.payload_bytes -= old.payload_bytes();
+        } else {
+            self.len += 1;
+        }
         self.capacity += bucket.capacity();
         old
     }
-    pub(crate) fn remove(&mut self, key: &(bootstarp_render::scene::RenderHandle, CellCoord)) -> Option<V> {
+    pub(crate) fn remove(
+        &mut self,
+        key: &(bootstarp_render::scene::RenderHandle, CellCoord),
+    ) -> Option<V> {
         let bucket = self.buckets.get_mut(&key.0)?;
         let old = bucket.entries.remove(key)?;
         bucket.payload_bytes -= old.payload_bytes();
         self.len -= 1;
         Some(old)
     }
-    pub(crate) fn entity_iter(&self, entity: bootstarp_render::scene::RenderHandle)
-        -> impl Iterator<Item = (&(bootstarp_render::scene::RenderHandle, CellCoord), &V)> {
-        self.buckets.get(&entity).into_iter().flat_map(|bucket| bucket.entries.iter())
+    pub(crate) fn entity_iter(
+        &self,
+        entity: bootstarp_render::scene::RenderHandle,
+    ) -> impl Iterator<Item = (&(bootstarp_render::scene::RenderHandle, CellCoord), &V)> {
+        self.buckets
+            .get(&entity)
+            .into_iter()
+            .flat_map(|bucket| bucket.entries.iter())
     }
-    pub(crate) fn retain_entity(&mut self, entity: bootstarp_render::scene::RenderHandle,
-        mut keep: impl FnMut(&(bootstarp_render::scene::RenderHandle, CellCoord), &mut V) -> bool) {
+    pub(crate) fn retain_entity(
+        &mut self,
+        entity: bootstarp_render::scene::RenderHandle,
+        mut keep: impl FnMut(&(bootstarp_render::scene::RenderHandle, CellCoord), &mut V) -> bool,
+    ) {
         if let Some(bucket) = self.buckets.get_mut(&entity) {
             bucket.entries.retain(|key, value| {
-                if keep(key, value) { true } else { self.len -= 1; bucket.payload_bytes -= value.payload_bytes(); false }
+                if keep(key, value) {
+                    true
+                } else {
+                    self.len -= 1;
+                    bucket.payload_bytes -= value.payload_bytes();
+                    false
+                }
             });
         }
     }
     // Global spare capacity cannot admit growth in a different entity's table.
-    pub(crate) fn growth_bytes(&self, entity: bootstarp_render::scene::RenderHandle,
-        additional: usize, slot_bytes: usize) -> usize {
-        if additional == 0 { return 0; }
+    pub(crate) fn growth_bytes(
+        &self,
+        entity: bootstarp_render::scene::RenderHandle,
+        additional: usize,
+        slot_bytes: usize,
+    ) -> usize {
+        if additional == 0 {
+            return 0;
+        }
         let bucket = self.buckets.get(&entity);
-        let inner = super::super::VoxelScene::hash_growth_bytes(bucket.map_or(0, |b| b.capacity()),
-            bucket.map_or(0, |b| b.len()).saturating_add(additional), slot_bytes);
+        let inner = super::super::VoxelScene::hash_growth_bytes(
+            bucket.map_or(0, |b| b.capacity()),
+            bucket.map_or(0, |b| b.len()).saturating_add(additional),
+            slot_bytes,
+        );
         inner.saturating_add(self.outer_growth_bytes(entity, slot_bytes))
     }
-    pub(super) fn outer_growth_bytes(&self, entity: bootstarp_render::scene::RenderHandle, slot_bytes: usize) -> usize {
-        super::super::VoxelScene::hash_growth_bytes(self.buckets.capacity(),
-            self.buckets.len() + usize::from(!self.buckets.contains_key(&entity)), 8 * slot_bytes)
+    pub(super) fn outer_growth_bytes(
+        &self,
+        entity: bootstarp_render::scene::RenderHandle,
+        slot_bytes: usize,
+    ) -> usize {
+        super::super::VoxelScene::hash_growth_bytes(
+            self.buckets.capacity(),
+            self.buckets.len() + usize::from(!self.buckets.contains_key(&entity)),
+            8 * slot_bytes,
+        )
     }
     pub(crate) fn entity_len(&self, entity: bootstarp_render::scene::RenderHandle) -> usize {
         self.buckets.get(&entity).map_or(0, |bucket| bucket.len())
     }
-    pub(super) fn take_entity(&mut self, entity: bootstarp_render::scene::RenderHandle) -> EntityBucket<V> {
+    pub(super) fn take_entity(
+        &mut self,
+        entity: bootstarp_render::scene::RenderHandle,
+    ) -> EntityBucket<V> {
         let bucket = self.buckets.remove(&entity).unwrap_or_default();
         self.len -= bucket.len();
         self.capacity -= bucket.capacity();
         bucket
     }
-    pub(super) fn put_entity(&mut self, entity: bootstarp_render::scene::RenderHandle, bucket: EntityBucket<V>) {
+    pub(super) fn put_entity(
+        &mut self,
+        entity: bootstarp_render::scene::RenderHandle,
+        bucket: EntityBucket<V>,
+    ) {
         assert!(!self.buckets.contains_key(&entity));
         self.len += bucket.len();
         self.capacity += bucket.capacity();
@@ -208,7 +291,10 @@ impl CellStore {
         self.cells.insert(key, artifact);
     }
     fn advance_publication_stamp(&mut self) {
-        self.publication_stamp = self.publication_stamp.checked_add(1).expect("CellStore publication stamp exhausted");
+        self.publication_stamp = self
+            .publication_stamp
+            .checked_add(1)
+            .expect("CellStore publication stamp exhausted");
     }
 }
 impl FromIterator<Arc<MeshArtifact>> for CellStore {
@@ -242,14 +328,20 @@ mod tests {
 
     struct Value(usize);
     impl CacheValue for Value {
-        fn payload_bytes(&self) -> usize { self.0 }
+        fn payload_bytes(&self) -> usize {
+            self.0
+        }
     }
 
     #[test]
     fn entity_buckets_admit_their_own_growth_and_detach_without_touching_others() {
         let mut scene = super::super::super::VoxelScene::default();
-        let first = scene.register(LogicalEntityId(1), RigidPose::default()).unwrap();
-        let second = scene.register(LogicalEntityId(2), RigidPose::default()).unwrap();
+        let first = scene
+            .register(LogicalEntityId(1), RigidPose::default())
+            .unwrap();
+        let second = scene
+            .register(LogicalEntityId(2), RigidPose::default())
+            .unwrap();
         let mut map = EntityCellMap::new();
         for x in 0..128 {
             map.insert((first, CellCoord(IVec3::new(x, 0, 0))), Value(10));
@@ -261,7 +353,10 @@ mod tests {
         assert_eq!(map.growth_bytes(first, 1, 64), 0);
         map.insert((second, CellCoord(IVec3::ZERO)), Value(20));
         let capacity = map.capacity();
-        map.retain_entity(second, |_, value| { assert_eq!(value.0, 20); true });
+        map.retain_entity(second, |_, value| {
+            assert_eq!(value.0, 20);
+            true
+        });
         let bucket = map.take_entity(first);
         assert_eq!(bucket.payload_bytes, 10);
         assert_eq!(bucket.len(), 1);

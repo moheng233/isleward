@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use crate::cpu::lod1_profile;
 use crate::cpu::oracle::build_region_surface;
-use crate::cpu::{build_lod1_region_surface, BuildToken, CpuTemplateMesh};
+use crate::cpu::{BuildToken, CpuTemplateMesh, build_lod1_region_surface};
 use crate::gpu::draw_rect::RectDrawPipeline;
 use crate::gpu::entity_buffers::GpuEntityBuffers;
-use crate::gpu::gbuffer::{GBuffer, GBUFFER_FORMAT_DEPTH};
+use crate::gpu::gbuffer::{GBUFFER_FORMAT_DEPTH, GBuffer};
 use crate::gpu::test_support::headless::HeadlessContext;
 use voxel::surface_ir::codec::RecordWords;
 use voxel::surface_ir::merge::MergeMode;
@@ -65,7 +65,10 @@ fn lod_selector_instant_thresholds() {
     // 纯 Rust helper 冒烟（region_center 世界坐标、distance 欧氏距离、
     // 负区域 floor 语义）。
     assert_eq!(region_center(I3::new(1, 2, 3), 256), [384.0, 640.0, 896.0]);
-    assert_eq!(region_center(I3::new(-1, 0, 0), 256), [-128.0, 128.0, 128.0]);
+    assert_eq!(
+        region_center(I3::new(-1, 0, 0), 256),
+        [-128.0, 128.0, 128.0]
+    );
     assert_eq!(distance([0.0, 0.0, 0.0], [3.0, 4.0, 0.0]), 5.0);
     assert_eq!(distance([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]), 0.0);
 }
@@ -81,7 +84,7 @@ fn lod_selector_hysteresis_no_oscillation() {
     // 序列：近→远（跨 enter）→回落带宽内→逼近 exit（切回）→带宽内回升。
     // 断言整个往复只切换 2 次。
     let seq = [
-        10.0, 50.0, 90.0, // Lod0（< enter）
+        10.0, 50.0, 90.0,  // Lod0（< enter）
         110.0, // > enter → 切 Lod1（第 1 次）
         105.0, 95.0, 85.0, 70.0, 68.0, // 带宽 (exit, enter) 内保持 Lod1
         66.0, // < exit → 切 Lod0（第 2 次）
@@ -185,7 +188,9 @@ fn encode_full_rects(surface: &CpuRegionSurface, profile: MergeProfile) -> Vec<R
         .faces
         .iter()
         .filter_map(|f| match &f.geometry {
-            CpuFaceGeometry::FullRect(rec) => Some(rec.encode(profile).expect("区域记录必须可编码")),
+            CpuFaceGeometry::FullRect(rec) => {
+                Some(rec.encode(profile).expect("区域记录必须可编码"))
+            }
             CpuFaceGeometry::Template(_) => None,
         })
         .collect()
@@ -207,7 +212,14 @@ fn build_entity(
         dependency_revision: 0,
         build_epoch: 0,
     };
-    GpuEntityBuffers::build(&ctx.device, &ctx.queue, &rects, &template, &surface.key_table, token)
+    GpuEntityBuffers::build(
+        &ctx.device,
+        &ctx.queue,
+        &rects,
+        &template,
+        &surface.key_table,
+        token,
+    )
 }
 
 /// 无 GPU 环境跳过并打印原因（headless 基建的降级约定）。
@@ -326,8 +338,7 @@ fn render_entity(
 /// 只暴露 device，需重新请求 adapter 查询）。
 fn supports_depth_texture_copy() -> bool {
     pollster::block_on(async {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 compatible_surface: None,
@@ -357,11 +368,7 @@ struct GbufferReadback {
     depth: Option<Vec<u8>>,
 }
 
-fn read_gbuffer(
-    ctx: &HeadlessContext,
-    gb: &GBuffer,
-    depth_tex: &wgpu::Texture,
-) -> GbufferReadback {
+fn read_gbuffer(ctx: &HeadlessContext, gb: &GBuffer, depth_tex: &wgpu::Texture) -> GbufferReadback {
     let size = gb.size();
     let mut a = ctx
         .read_back_texture(gb.color_textures()[0], size, 4)
@@ -473,12 +480,14 @@ fn lod1_scaled_render_matches_lod0_position() {
     let snapshot = build_scene();
     let profile = MergeProfile::Profile256;
     let merge_region = I3::ZERO;
-    let lod0 =
-        build_region_surface(&snapshot, profile, merge_region, MergeMode::CanonicalGreedy)
-            .expect("LOD0 oracle 构建必须成功");
-    let lod1 = build_lod1_region_surface(&snapshot, profile, merge_region)
-        .expect("LOD1 全量构建必须成功");
-    assert!(lod0.templates.is_empty(), "场景全 Full 形状，LOD0 模板必须为空");
+    let lod0 = build_region_surface(&snapshot, profile, merge_region, MergeMode::CanonicalGreedy)
+        .expect("LOD0 oracle 构建必须成功");
+    let lod1 =
+        build_lod1_region_surface(&snapshot, profile, merge_region).expect("LOD1 全量构建必须成功");
+    assert!(
+        lod0.templates.is_empty(),
+        "场景全 Full 形状，LOD0 模板必须为空"
+    );
     assert!(lod1.templates.is_empty(), "boxify 后 LOD1 模板必须为空");
 
     // GPU 缓冲与渲染管线。
@@ -524,9 +533,25 @@ fn lod1_scaled_render_matches_lod0_position() {
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
     // 两 pass（同一 GBuffer/深度纹理，逐 pass clear）。
-    render_entity(&ctx, &gb, &pipeline, &bind0, &entity_lod0, &depth_view, "lod0 pass");
+    render_entity(
+        &ctx,
+        &gb,
+        &pipeline,
+        &bind0,
+        &entity_lod0,
+        &depth_view,
+        "lod0 pass",
+    );
     let r0 = read_gbuffer(&ctx, &gb, &depth_tex);
-    render_entity(&ctx, &gb, &pipeline, &bind1, &entity_lod1, &depth_view, "lod1 pass");
+    render_entity(
+        &ctx,
+        &gb,
+        &pipeline,
+        &bind1,
+        &entity_lod1,
+        &depth_view,
+        "lod1 pass",
+    );
     let r1 = read_gbuffer(&ctx, &gb, &depth_tex);
 
     // --- 断言 ---
@@ -636,11 +661,10 @@ fn lod1_rect_count_smaller_than_lod0() {
     let snapshot = build_scene();
     let profile = MergeProfile::Profile256;
     let merge_region = I3::ZERO;
-    let lod0 =
-        build_region_surface(&snapshot, profile, merge_region, MergeMode::CanonicalGreedy)
-            .expect("LOD0 oracle 构建必须成功");
-    let lod1 = build_lod1_region_surface(&snapshot, profile, merge_region)
-        .expect("LOD1 全量构建必须成功");
+    let lod0 = build_region_surface(&snapshot, profile, merge_region, MergeMode::CanonicalGreedy)
+        .expect("LOD0 oracle 构建必须成功");
+    let lod1 =
+        build_lod1_region_surface(&snapshot, profile, merge_region).expect("LOD1 全量构建必须成功");
 
     let n0 = encode_full_rects(&lod0, profile).len();
     let n1 = encode_full_rects(&lod1, lod1_profile(profile)).len();

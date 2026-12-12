@@ -77,72 +77,71 @@ impl RectCullPipeline {
         //   binding 3 = visible_ids storage（read_write，COMPUTE）
         //   binding 4 = indirect_args storage（read_write，COMPUTE）
         //   binding 5 = params uniform（COMPUTE）
-        let bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("cull group0"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cull group0"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                ],
-            });
+                    count: None,
+                },
+            ],
+        });
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cull layout"),
@@ -289,13 +288,13 @@ mod tests {
     use crate::cpu::{BuildToken, CpuTemplateMesh};
     use crate::gpu::abi::DrawIndirectArgs;
     use crate::gpu::draw_rect::RectDrawPipeline;
-    use crate::gpu::gbuffer::{GBuffer, GBUFFER_FORMAT_DEPTH};
+    use crate::gpu::gbuffer::{GBUFFER_FORMAT_DEPTH, GBuffer};
     use crate::gpu::test_support::headless::HeadlessContext;
+    use voxel::MergeProfile;
+    use voxel::surface_ir::SurfaceFamily;
     use voxel::surface_ir::codec::{
         KeyTable, MergeKey, MergeKeyId, RecordWords, RenderClass, SurfaceRecord,
     };
-    use voxel::surface_ir::SurfaceFamily;
-    use voxel::MergeProfile;
 
     /// 六轴向族（cull 只处理 family ≤ 5）。
     const AXIAL_FAMILIES: [SurfaceFamily; 6] = [
@@ -337,7 +336,10 @@ mod tests {
     fn rects_words(rects: &[SurfaceRecord]) -> Vec<RecordWords> {
         rects
             .iter()
-            .map(|r| r.encode(MergeProfile::Profile256).expect("测试记录必须可编码"))
+            .map(|r| {
+                r.encode(MergeProfile::Profile256)
+                    .expect("测试记录必须可编码")
+            })
             .collect()
     }
 
@@ -559,9 +561,21 @@ mod tests {
         // 规则 5：AABB 视锥测试（保守 p-vertex）。
         for plane in planes {
             let corner_p = [
-                if plane[0] > 0.0 { aabb_max[0] } else { aabb_min[0] },
-                if plane[1] > 0.0 { aabb_max[1] } else { aabb_min[1] },
-                if plane[2] > 0.0 { aabb_max[2] } else { aabb_min[2] },
+                if plane[0] > 0.0 {
+                    aabb_max[0]
+                } else {
+                    aabb_min[0]
+                },
+                if plane[1] > 0.0 {
+                    aabb_max[1]
+                } else {
+                    aabb_min[1]
+                },
+                if plane[2] > 0.0 {
+                    aabb_max[2]
+                } else {
+                    aabb_min[2]
+                },
             ];
             if plane[0] * corner_p[0] + plane[1] * corner_p[1] + plane[2] * corner_p[2] + plane[3]
                 < 0.0
@@ -581,20 +595,20 @@ mod tests {
     ) -> Vec<u32> {
         // 与 cull.wgsl FAMILY_PARAMS 逐字一致（.x 打包 normal/u/v/is_pos）。
         const FAMILY_PARAMS: [[u32; 4]; 14] = [
-            [36, 0, 0, 0],   // 0  NegX
-            [100, 0, 1, 0],  // 1  PosX
-            [33, 0, 1, 0],   // 2  NegY
-            [97, 0, 0, 0],   // 3  PosY
-            [18, 0, 0, 0],   // 4  NegZ
-            [82, 0, 1, 0],   // 5  PosZ
-            [18, 0, 0, 0],   // 6  占位
-            [18, 0, 0, 0],   // 7  占位
-            [18, 0, 0, 0],   // 8  占位
-            [18, 0, 0, 0],   // 9  占位
-            [18, 0, 0, 0],   // 10 占位
-            [18, 0, 0, 0],   // 11 占位
-            [18, 0, 0, 0],   // 12 占位
-            [18, 0, 0, 0],   // 13 占位
+            [36, 0, 0, 0],  // 0  NegX
+            [100, 0, 1, 0], // 1  PosX
+            [33, 0, 1, 0],  // 2  NegY
+            [97, 0, 0, 0],  // 3  PosY
+            [18, 0, 0, 0],  // 4  NegZ
+            [82, 0, 1, 0],  // 5  PosZ
+            [18, 0, 0, 0],  // 6  占位
+            [18, 0, 0, 0],  // 7  占位
+            [18, 0, 0, 0],  // 8  占位
+            [18, 0, 0, 0],  // 9  占位
+            [18, 0, 0, 0],  // 10 占位
+            [18, 0, 0, 0],  // 11 占位
+            [18, 0, 0, 0],  // 12 占位
+            [18, 0, 0, 0],  // 13 占位
         ];
         let planes = frustum_planes(view_proj);
         rects
@@ -725,7 +739,11 @@ mod tests {
         // right 向量 = (-1,0,0)），故 left 平面（x_ndc < -1）拒绝**世界 x>32**、
         // right 平面（x_ndc > 1）拒绝**世界 x<0**——与直觉相反，须以手算为准。
         let cases: [(usize, &str, [f32; 4]); 6] = [
-            (0, "left（世界 x>32，视图 x_ndc<-1）", [33.0, 1.0, 16.0, 1.0]),
+            (
+                0,
+                "left（世界 x>32，视图 x_ndc<-1）",
+                [33.0, 1.0, 16.0, 1.0],
+            ),
             (1, "right（世界 x<0，视图 x_ndc>1）", [-1.0, 1.0, 16.0, 1.0]),
             (2, "bottom（世界 z<0）", [16.0, 1.0, -1.0, 1.0]),
             (3, "top（世界 z>32）", [16.0, 1.0, 64.0, 1.0]),
@@ -765,7 +783,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -811,7 +830,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -848,7 +868,8 @@ mod tests {
         let pipeline = RectCullPipeline::new(&ctx.device);
         for family in AXIAL_FAMILIES {
             let (view_proj, camera_pos) = family_view_proj(family);
-            let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+            let frame_buf =
+                RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
             let cam = [camera_pos[0], camera_pos[1], camera_pos[2]];
 
             // 正面：同族 layer=1 全屏矩形（法线朝相机）→ 保留。
@@ -955,7 +976,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -993,7 +1015,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -1037,7 +1060,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -1076,7 +1100,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -1113,7 +1138,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -1155,7 +1181,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -1251,7 +1278,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -1292,7 +1320,8 @@ mod tests {
         assert_eq!(entity.rect_count, 0);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
 
         let dummy = ctx.create_storage_buffer("cull empty dummy", &[0u8; 16]);
@@ -1370,7 +1399,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 512);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -1424,7 +1454,11 @@ mod tests {
             } else {
                 AXIAL_FAMILIES[(next(6)) as usize]
             };
-            let key = if next(6) == 0 { keys[2] } else { keys[next(2) as usize] };
+            let key = if next(6) == 0 {
+                keys[2]
+            } else {
+                keys[next(2) as usize]
+            };
             rects.push(SurfaceRecord {
                 family,
                 layer: (next(48) + 1) as i16,
@@ -1459,7 +1493,8 @@ mod tests {
         let entity = build_entity_words(&ctx, &words, &keys);
         let pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut frame = RectCullPipeline::create_frame_buffers(&ctx.device, 256);
         let bind_group = pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &frame);
 
@@ -1609,7 +1644,8 @@ mod tests {
         let draw_pipeline = RectDrawPipeline::new(&ctx.device);
         let cull_pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         // 两条路径各自的 draw bind group：direct 用恒等可见列表（画全部
         // 矩形）；indirect 用 cull 产出的 visible_buffer（实例重映射，只画
         // 可见矩形）——Phase F 遗留缺口①修复后两者语义均正确，逐像素一致。
@@ -1621,12 +1657,23 @@ mod tests {
         let direct_bind =
             draw_pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &direct_visible);
         let mut cull_frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
-        let cull_bind = cull_pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &cull_frame);
-        let indirect_bind = draw_pipeline
-            .create_bind_group(&ctx.device, &frame_buf, &entity, &cull_frame.visible_buffer);
+        let cull_bind =
+            cull_pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &cull_frame);
+        let indirect_bind = draw_pipeline.create_bind_group(
+            &ctx.device,
+            &frame_buf,
+            &entity,
+            &cull_frame.visible_buffer,
+        );
 
         // cull：可见集合 {0} + args {6,1,0,0}。
-        run_cull(&ctx, &cull_pipeline, &cull_bind, &mut cull_frame, words.len() as u32);
+        run_cull(
+            &ctx,
+            &cull_pipeline,
+            &cull_bind,
+            &mut cull_frame,
+            words.len() as u32,
+        );
         let (ids, args) = read_cull_result(&ctx, &cull_frame);
         assert_eq!(ids, vec![0], "端到端场景可见集合必须为 {{0}}：{ids:?}");
         assert_eq!(
@@ -1705,7 +1752,12 @@ mod tests {
                     timestamp_writes: None,
                     multiview_mask: None,
                 });
-                draw_pipeline.draw_indirect(&mut pass, &indirect_bind, &cull_frame.indirect_buffer, 0);
+                draw_pipeline.draw_indirect(
+                    &mut pass,
+                    &indirect_bind,
+                    &cull_frame.indirect_buffer,
+                    0,
+                );
             }
             ctx.submit([encoder.finish()]);
         }
@@ -1859,20 +1911,36 @@ mod tests {
         let draw_pipeline = RectDrawPipeline::new(&ctx.device);
         let cull_pipeline = RectCullPipeline::new(&ctx.device);
         let (view_proj, camera_pos) = family_view_proj(SurfaceFamily::PosY);
-        let frame_buf = RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
+        let frame_buf =
+            RectDrawPipeline::create_frame_uniform_buffer(&ctx.device, view_proj, camera_pos);
         let mut cull_frame = RectCullPipeline::create_frame_buffers(&ctx.device, 16);
-        let cull_bind = cull_pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &cull_frame);
+        let cull_bind =
+            cull_pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &cull_frame);
         // indirect 路径的 draw bind group：visible_ids = cull 产出的
         // visible_buffer（实例重映射的关键接线）。
-        let indirect_bind = draw_pipeline
-            .create_bind_group(&ctx.device, &frame_buf, &entity, &cull_frame.visible_buffer);
+        let indirect_bind = draw_pipeline.create_bind_group(
+            &ctx.device,
+            &frame_buf,
+            &entity,
+            &cull_frame.visible_buffer,
+        );
 
         // cull：可见集合 {1}（非前缀）+ args {6,1,0,0}。
-        run_cull(&ctx, &cull_pipeline, &cull_bind, &mut cull_frame, words.len() as u32);
+        run_cull(
+            &ctx,
+            &cull_pipeline,
+            &cull_bind,
+            &mut cull_frame,
+            words.len() as u32,
+        );
         let (ids, args) = read_cull_result(&ctx, &cull_frame);
         let mut sorted_ids = ids.clone();
         sorted_ids.sort_unstable();
-        assert_eq!(sorted_ids, vec![1], "非前缀场景可见集合必须为 {{1}}：{ids:?}");
+        assert_eq!(
+            sorted_ids,
+            vec![1],
+            "非前缀场景可见集合必须为 {{1}}：{ids:?}"
+        );
         assert_eq!(
             args,
             DrawIndirectArgs {
@@ -1884,7 +1952,13 @@ mod tests {
         );
 
         let gb = GBuffer::new(&ctx.device, 64, 64);
-        render_indirect_rects(&ctx, &gb, &draw_pipeline, &indirect_bind, &cull_frame.indirect_buffer);
+        render_indirect_rects(
+            &ctx,
+            &gb,
+            &draw_pipeline,
+            &indirect_bind,
+            &cull_frame.indirect_buffer,
+        );
 
         // 附件 A 逐像素断言：只有 r1 区域被写（material=2 哈希色 + alpha=2），
         // r0/r2 及全屏其余为 clear（r0/r2 被 cull 剔除，不得有任何像素）。

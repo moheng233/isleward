@@ -20,7 +20,11 @@ pub struct FullSymbol(Symbol);
 
 impl FullSymbol {
     pub const fn new(symbol: Symbol) -> Option<Self> {
-        if symbol.shape() == Shape::Full.as_u8() { Some(Self(symbol)) } else { None }
+        if symbol.shape() == Shape::Full.as_u8() {
+            Some(Self(symbol))
+        } else {
+            None
+        }
     }
 
     pub const fn with_material(material: u8) -> Self {
@@ -76,7 +80,12 @@ impl core::fmt::Debug for Symbol {
         if self.is_air() {
             write!(f, "Symbol(AIR)")
         } else {
-            write!(f, "Symbol(shape={}, material={})", self.shape(), self.material())
+            write!(
+                f,
+                "Symbol(shape={}, material={})",
+                self.shape(),
+                self.material()
+            )
         }
     }
 }
@@ -96,8 +105,10 @@ mod tests {
     fn full_symbol_checks_shape_and_preserves_all_symbol_bits() {
         for bits in 0..=u16::MAX {
             let s = Symbol(bits);
-            assert_eq!(FullSymbol::new(s).map(FullSymbol::symbol),
-                (s.shape() == Shape::Full.as_u8()).then_some(s));
+            assert_eq!(
+                FullSymbol::new(s).map(FullSymbol::symbol),
+                (s.shape() == Shape::Full.as_u8()).then_some(s)
+            );
         }
     }
 

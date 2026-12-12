@@ -12,8 +12,31 @@
 //! **无物理 GPU 降级**：`create()` 返回 `Err` 时调用方测试打印 skip 原因并
 //! `return`（环境受限，**不静默通过**、不 panic 整个测试套件）。
 
-use std::sync::mpsc;
 use bootstarp_render::{BootError, GraphicsOptions, OffscreenDevice};
+use std::sync::mpsc;
+
+#[derive(Debug)]
+pub(crate) struct SubmitRejected(Box<str>);
+
+impl std::fmt::Display for SubmitRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: native wgpu submission was not accepted", self.0)
+    }
+}
+
+impl std::error::Error for SubmitRejected {}
+
+/// Native paths require a real receipt before waiting, publishing or reclaiming.
+/// The WebGPU backend cannot provide these receipts.
+fn submit_native(
+    queue: &wgpu::Queue,
+    commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+    operation: &str,
+) -> Result<wgpu::SubmissionIndex, SubmitRejected> {
+    queue
+        .submit(commands)
+        .ok_or_else(|| SubmitRejected(operation.into()))
+}
 
 /// 读回错误。
 ///
@@ -21,7 +44,7 @@ use bootstarp_render::{BootError, GraphicsOptions, OffscreenDevice};
 /// 分析中被视为已读取，同时保留底层 wgpu 错误的上下文。
 pub enum ReadbackError {
     /// 读回 copy 未获提交票据。
-    Submit(crate::gpu::SubmitRejected),
+    Submit(SubmitRejected),
     /// `map_async` 失败。
     Async(wgpu::BufferAsyncError),
     /// `get_mapped_range` 失败。
@@ -57,7 +80,11 @@ impl HeadlessContext {
     /// 传回具体的设备或 feature 错误；要求真实 GPU 的验收用例不得跳过。
     pub fn create() -> Result<Self, BootError> {
         let gpu = pollster::block_on(OffscreenDevice::new(GraphicsOptions::default()))?;
-        Ok(Self { info: gpu.adapter_info, device: gpu.device, queue: gpu.queue })
+        Ok(Self {
+            info: gpu.adapter_info,
+            device: gpu.device,
+            queue: gpu.queue,
+        })
     }
 
     #[track_caller]
@@ -65,7 +92,7 @@ impl HeadlessContext {
         &self,
         commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
     ) -> wgpu::SubmissionIndex {
-        crate::gpu::submit_native(&self.queue, commands, "headless test").unwrap()
+        submit_native(&self.queue, commands, "headless test").unwrap()
     }
 
     /// 创建 `STORAGE | COPY_DST | COPY_SRC` 缓冲区并上传数据
@@ -98,12 +125,8 @@ impl HeadlessContext {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         encoder.copy_buffer_to_buffer(source, 0, &staging, 0, size);
-        let index = crate::gpu::submit_native(
-            &self.queue,
-            [encoder.finish()],
-            "headless buffer readback",
-        )
-        .map_err(ReadbackError::Submit)?;
+        let index = submit_native(&self.queue, [encoder.finish()], "headless buffer readback")
+            .map_err(ReadbackError::Submit)?;
 
         let slice = staging.slice(..);
         let (tx, rx) = mpsc::channel();
@@ -183,12 +206,8 @@ impl HeadlessContext {
             },
             size,
         );
-        let index = crate::gpu::submit_native(
-            &self.queue,
-            [encoder.finish()],
-            "headless texture readback",
-        )
-        .map_err(ReadbackError::Submit)?;
+        let index = submit_native(&self.queue, [encoder.finish()], "headless texture readback")
+            .map_err(ReadbackError::Submit)?;
 
         let slice = staging.slice(..);
         let (tx, rx) = mpsc::channel();
@@ -205,8 +224,7 @@ impl HeadlessContext {
         match rx.recv() {
             Ok(Ok(())) => {
                 let view = slice.get_mapped_range().map_err(ReadbackError::Range)?;
-                let mut bytes =
-                    Vec::with_capacity((bytes_per_row * size.height as u64) as usize);
+                let mut bytes = Vec::with_capacity((bytes_per_row * size.height as u64) as usize);
                 for row in 0..size.height {
                     let start = (row as u64 * padded_bytes_per_row) as usize;
                     bytes.extend_from_slice(&view[start..start + bytes_per_row as usize]);
@@ -319,11 +337,16 @@ mod tests {
         let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(4));
-        let submitted =
-            crate::gpu::submit_native(&ctx.queue, [enc.finish()], "mapped copy rejection");
+        let submitted = submit_native(&ctx.queue, [enc.finish()], "mapped copy rejection");
         let error = pollster::block_on(scope.pop());
-        assert!(matches!(&error, Some(wgpu::Error::Validation { .. })), "{error:?}");
-        assert!(submitted.is_err(), "a rejected copy cannot produce a ticket");
+        assert!(
+            matches!(&error, Some(wgpu::Error::Validation { .. })),
+            "{error:?}"
+        );
+        assert!(
+            submitted.is_err(),
+            "a rejected copy cannot produce a ticket"
+        );
         src.unmap();
     }
 }

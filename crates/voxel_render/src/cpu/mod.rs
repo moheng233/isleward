@@ -33,17 +33,17 @@ pub mod source_arena;
 pub mod template_mesh;
 
 pub use journal::{
-    build_render_dirty_journal, BlockDependency, BuildToken, CommitGroup, CommitGroupId, PlaneKey,
-    RenderChange, RenderDirtyJournal, ALL_SURFACE_FAMILIES, AXIAL_FAMILIES, REGION_VOXELS,
+    ALL_SURFACE_FAMILIES, AXIAL_FAMILIES, BlockDependency, BuildToken, CommitGroup, CommitGroupId,
+    PlaneKey, REGION_VOXELS, RenderChange, RenderDirtyJournal, build_render_dirty_journal,
 };
 pub use lod::{build_lod1_region_surface, downsample_model_2x, lod1_profile};
-pub use oracle::{build_region_surface, OracleError};
+pub use oracle::{OracleError, build_region_surface};
 pub use rect_builder::{
-    build_rects, PlaneRect, RectBuildBatch, RectBuildError, RectBuildTask, RectPlaneKey,
-    RectPlaneOutput,
+    PlaneRect, RectBuildBatch, RectBuildError, RectBuildTask, RectPlaneKey, RectPlaneOutput,
+    build_rects,
 };
 pub use rect_cache::{CachedRectPlane, CpuRectCache, RectDelta};
 pub use source_arena::{
     CompactReport, ImmutableSegment, SegmentId, StripeSourceArena, SubmissionId,
 };
-pub use template_mesh::{build_template_mesh, CpuTemplateMesh, TemplateVertex};
+pub use template_mesh::{CpuTemplateMesh, TemplateVertex, build_template_mesh};

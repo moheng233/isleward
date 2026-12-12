@@ -23,7 +23,9 @@
 //! 迭代顺序直接设 ID（PLAN §5.1 不可妥协点）。
 
 use crate::consts::MergeProfile;
-use crate::surface_ir::family::{PlaneMapping, SurfaceFamily, SurfaceFamilyInfo, SURFACE_FAMILY_COUNT};
+use crate::surface_ir::family::{
+    PlaneMapping, SURFACE_FAMILY_COUNT, SurfaceFamily, SurfaceFamilyInfo,
+};
 
 /// 渲染批次：决定绘制队列与透明排序走向（PLAN §5.1）。
 #[repr(u8)]
@@ -217,7 +219,14 @@ const KEY_BITS: u32 = 16;
 const RESERVED_BITS: u32 = 2;
 
 const _: () = assert!(
-    FAMILY_BITS + LAYER_BITS + ROW_BITS + START_BITS + WIDTH_BITS + HEIGHT_BITS + KEY_BITS + RESERVED_BITS
+    FAMILY_BITS
+        + LAYER_BITS
+        + ROW_BITS
+        + START_BITS
+        + WIDTH_BITS
+        + HEIGHT_BITS
+        + KEY_BITS
+        + RESERVED_BITS
         == 64,
     "位段总和必须 == 64"
 );
@@ -479,16 +488,10 @@ mod tests {
             hi: 0x0123_4567,
         };
         let bytes = bytemuck::bytes_of(&words);
-        assert_eq!(
-            bytes,
-            [0xEF, 0xBE, 0xAD, 0xDE, 0x67, 0x45, 0x23, 0x01]
-        );
+        assert_eq!(bytes, [0xEF, 0xBE, 0xAD, 0xDE, 0x67, 0x45, 0x23, 0x01]);
         let back: RecordWords = *bytemuck::from_bytes(bytes);
         assert_eq!(back, words);
-        assert_eq!(
-            RecordWords::zeroed(),
-            RecordWords { lo: 0, hi: 0 }
-        );
+        assert_eq!(RecordWords::zeroed(), RecordWords { lo: 0, hi: 0 });
     }
 
     /// Profile256（默认路径）的 256 边界 roundtrip：起点/行列/宽高/层边界。
@@ -599,10 +602,7 @@ mod tests {
                             let words = r.encode(profile).expect("域内记录编码失败");
                             let back =
                                 SurfaceRecord::decode(words, profile).expect("域内记录解码失败");
-                            assert_eq!(
-                                back, r,
-                                "{profile:?} {family:?} roundtrip 失败：{r:?}"
-                            );
+                            assert_eq!(back, r, "{profile:?} {family:?} roundtrip 失败：{r:?}");
                         }
                     }
                 }
@@ -690,7 +690,8 @@ mod tests {
                 key: MergeKeyId(0),
             },
         ] {
-            r.encode(MergeProfile::Profile256).expect("Profile256 下应合法");
+            r.encode(MergeProfile::Profile256)
+                .expect("Profile256 下应合法");
         }
         // 位段域溢出仍走旧错误：row=300 → CoordinateOverflow；width=300 →
         // ExtentOverflow。
@@ -781,7 +782,10 @@ mod tests {
             height: 1,
             key: MergeKeyId(0),
         };
-        assert_eq!(r.encode(MergeProfile::Profile256).unwrap_err(), RecordError::ZeroExtent);
+        assert_eq!(
+            r.encode(MergeProfile::Profile256).unwrap_err(),
+            RecordError::ZeroExtent
+        );
         // 高=0。
         let r = SurfaceRecord {
             family: SurfaceFamily::NegX,
@@ -792,7 +796,10 @@ mod tests {
             height: 0,
             key: MergeKeyId(0),
         };
-        assert_eq!(r.encode(MergeProfile::Profile256).unwrap_err(), RecordError::ZeroExtent);
+        assert_eq!(
+            r.encode(MergeProfile::Profile256).unwrap_err(),
+            RecordError::ZeroExtent
+        );
     }
 
     #[test]

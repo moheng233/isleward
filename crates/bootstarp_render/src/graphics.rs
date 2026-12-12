@@ -405,18 +405,10 @@ fn extract_surface_texture(
             // 建议重新 configure，但仍可用
             Ok(tex)
         }
-        wgpu::CurrentSurfaceTexture::Timeout => {
-            Err(BootError::Wgpu(WgpuError::SurfaceTimeout))
-        }
-        wgpu::CurrentSurfaceTexture::Occluded => {
-            Err(BootError::Wgpu(WgpuError::SurfaceOccluded))
-        }
-        wgpu::CurrentSurfaceTexture::Outdated => {
-            Err(BootError::Wgpu(WgpuError::SurfaceOutdated))
-        }
-        wgpu::CurrentSurfaceTexture::Lost => {
-            Err(BootError::Wgpu(WgpuError::SurfaceLost))
-        }
+        wgpu::CurrentSurfaceTexture::Timeout => Err(BootError::Wgpu(WgpuError::SurfaceTimeout)),
+        wgpu::CurrentSurfaceTexture::Occluded => Err(BootError::Wgpu(WgpuError::SurfaceOccluded)),
+        wgpu::CurrentSurfaceTexture::Outdated => Err(BootError::Wgpu(WgpuError::SurfaceOutdated)),
+        wgpu::CurrentSurfaceTexture::Lost => Err(BootError::Wgpu(WgpuError::SurfaceLost)),
         wgpu::CurrentSurfaceTexture::Validation => {
             Err(BootError::Wgpu(WgpuError::SurfaceValidation))
         }
@@ -456,7 +448,6 @@ impl std::fmt::Debug for Frame<'_> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,7 +478,11 @@ mod tests {
     fn timestamps_are_required_only_when_requested() {
         let strict = GraphicsOptions::strict_vulkan();
         assert!(required_gpu_features(strict)[1].0.is_empty());
-        assert!(required_gpu_features(strict.with_optional_timestamp_queries())[1].0.is_empty());
+        assert!(
+            required_gpu_features(strict.with_optional_timestamp_queries())[1]
+                .0
+                .is_empty()
+        );
         assert_eq!(
             required_gpu_features(strict.with_timestamp_queries(true))[1].0,
             wgpu::Features::TIMESTAMP_QUERY,

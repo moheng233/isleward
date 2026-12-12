@@ -96,8 +96,14 @@ impl ChannelRegistry {
             Direction::C2S => &mut self.c2s,
         };
         // 已注册（同类型同方向）→ 返回既有 ID。
-        if let Some(index) = slots.iter().position(|info| info.fingerprint == fingerprint) {
-            return ChannelId { index: index as u8, fingerprint };
+        if let Some(index) = slots
+            .iter()
+            .position(|info| info.fingerprint == fingerprint)
+        {
+            return ChannelId {
+                index: index as u8,
+                fingerprint,
+            };
         }
         let index = u8::try_from(slots.len()).expect("方向内通道数超过 u8::MAX");
         slots.push(ChannelInfo {
@@ -157,7 +163,10 @@ impl ChannelRegistry {
             .chain(self.c2s.iter())
             .map(|info| info.fingerprint)
             .collect();
-        remote_fps.into_iter().filter(|fp| !local_fps.contains(fp)).collect()
+        remote_fps
+            .into_iter()
+            .filter(|fp| !local_fps.contains(fp))
+            .collect()
     }
 }
 

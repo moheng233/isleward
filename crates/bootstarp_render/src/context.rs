@@ -126,12 +126,12 @@ pub(crate) fn build_window_attributes(conf: &Conf) -> winit::window::WindowAttri
     }
 
     if wm.min_width > 0.0 && wm.min_height > 0.0 {
-        attrs = attrs
-            .with_min_inner_size(winit::dpi::LogicalSize::new(wm.min_width, wm.min_height));
+        attrs =
+            attrs.with_min_inner_size(winit::dpi::LogicalSize::new(wm.min_width, wm.min_height));
     }
     if wm.max_width > 0.0 && wm.max_height > 0.0 {
-        attrs = attrs
-            .with_max_inner_size(winit::dpi::LogicalSize::new(wm.max_width, wm.max_height));
+        attrs =
+            attrs.with_max_inner_size(winit::dpi::LogicalSize::new(wm.max_width, wm.max_height));
     }
 
     attrs

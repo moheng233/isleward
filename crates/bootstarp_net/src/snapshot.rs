@@ -80,7 +80,10 @@ impl SnapshotWriter {
         let back = self.inner.inherited_back();
         let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut buffer = self.inner.buffers[back].lock().expect("快照缓冲中毒");
-        buffer.entry(component_key).or_default().insert(net_id, SnapshotData { net_id, seq, bytes });
+        buffer
+            .entry(component_key)
+            .or_default()
+            .insert(net_id, SnapshotData { net_id, seq, bytes });
     }
 
     /// 移除某实体的全部组件快照（实体离开兴趣集合/消失，`flip` 后生效）。
@@ -123,7 +126,10 @@ impl SnapshotReader {
     pub fn get(&self, component_key: u64, net_id: NetId) -> Option<SnapshotData> {
         let front = self.inner.front.load(Ordering::Acquire);
         let buffer = self.inner.buffers[front].lock().expect("快照缓冲中毒");
-        buffer.get(&component_key).and_then(|per| per.get(&net_id)).cloned()
+        buffer
+            .get(&component_key)
+            .and_then(|per| per.get(&net_id))
+            .cloned()
     }
 
     /// 读取全部组件键的最新快照（诊断/全量 drain）。
@@ -140,7 +146,12 @@ impl SnapshotReader {
 /// 创建一对连通的双缓冲快照端（writer 给网络线程，reader 给模拟线程）。
 pub fn snapshot_pair() -> (SnapshotWriter, SnapshotReader) {
     let inner = Arc::new(DoubleBuffer::new());
-    (SnapshotWriter { inner: Arc::clone(&inner) }, SnapshotReader { inner })
+    (
+        SnapshotWriter {
+            inner: Arc::clone(&inner),
+        },
+        SnapshotReader { inner },
+    )
 }
 
 #[cfg(test)]

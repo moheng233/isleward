@@ -18,11 +18,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::model::coord::{pack3, unpack3, Aabb, I3, I3Ops, RegionKey};
+use crate::model::coord::{Aabb, I3, I3Ops, RegionKey, pack3, unpack3};
 use crate::model::regions::RegionTable;
-use crate::model::slot::{chunk_aabb, Slot};
-use crate::model::slab::{Slab, MAX_SLAB_LOG2};
-use crate::model::{BlockChange, ChangeJournal, DirtySet, ModelHeader, ModelVersion, Storage, VoxelModel};
+use crate::model::slab::{MAX_SLAB_LOG2, Slab};
+use crate::model::slot::{Slot, chunk_aabb};
+use crate::model::{
+    BlockChange, ChangeJournal, DirtySet, ModelHeader, ModelVersion, Storage, VoxelModel,
+};
 use crate::symbol::{FullSymbol, Symbol};
 use crate::{BLOCK_SIZE, Chunk, ChunkEdit, EditError};
 
@@ -109,7 +111,9 @@ impl ModelWork {
         if matches!(self.storage, WorkStorage::Unstarted) {
             self.storage = match &base.storage {
                 Storage::Slab(s) => WorkStorage::Slab(Slab::from_base(s)),
-                Storage::RegionTable(_) => WorkStorage::Regions(RegionTable::from_storage(&base.storage)),
+                Storage::RegionTable(_) => {
+                    WorkStorage::Regions(RegionTable::from_storage(&base.storage))
+                }
             };
         }
     }
@@ -168,11 +172,7 @@ impl ModelWork {
                 keys.into_iter()
                     .map(|key| {
                         let b = unpack3(key);
-                        let entry = self
-                            .ledger
-                            .changed
-                            .get(&key)
-                            .expect("脏区块必有体素级簿记");
+                        let entry = self.ledger.changed.get(&key).expect("脏区块必有体素级簿记");
                         BlockChange {
                             block: b,
                             local_aabb: if entry.whole_block {
@@ -181,9 +181,7 @@ impl ModelWork {
                                     max: I3::splat(BLOCK_SIZE as i32 - 1),
                                 }
                             } else {
-                                let (mn, mx) = entry
-                                    .local
-                                    .expect("非整块脏区块必有局部变化 AABB");
+                                let (mn, mx) = entry.local.expect("非整块脏区块必有局部变化 AABB");
                                 Aabb { min: mn, max: mx }
                             },
                             block_revision: new_version,
@@ -199,7 +197,12 @@ impl ModelWork {
             WorkStorage::Slab(mut slab) => {
                 slab.rebuild_summary();
                 let storage = Storage::Slab(slab);
-                let aabb = compute_aabb(&storage, self.ledger.touched_aabb, self.ledger.cleared, base.header.aabb);
+                let aabb = compute_aabb(
+                    &storage,
+                    self.ledger.touched_aabb,
+                    self.ledger.cleared,
+                    base.header.aabb,
+                );
                 let occupied_blocks = storage.occupied_blocks();
                 (storage, occupied_blocks, aabb)
             }
@@ -209,7 +212,12 @@ impl ModelWork {
                 rt.merge_base(&base.storage);
                 rt.consolidate();
                 let storage = Storage::RegionTable(rt);
-                let aabb = compute_aabb(&storage, self.ledger.touched_aabb, self.ledger.cleared, base.header.aabb);
+                let aabb = compute_aabb(
+                    &storage,
+                    self.ledger.touched_aabb,
+                    self.ledger.cleared,
+                    base.header.aabb,
+                );
                 let occupied_blocks = storage.occupied_blocks();
                 (storage, occupied_blocks, aabb)
             }
@@ -256,11 +264,12 @@ impl ModelWork {
             1usize << new_log2[1],
             1usize << new_log2[2],
         ];
-        let new_origin = cmin - I3::new(
-            ((ext[0] as i32 - span.x) / 2).max(0),
-            ((ext[1] as i32 - span.y) / 2).max(0),
-            ((ext[2] as i32 - span.z) / 2).max(0),
-        );
+        let new_origin = cmin
+            - I3::new(
+                ((ext[0] as i32 - span.x) / 2).max(0),
+                ((ext[1] as i32 - span.y) / 2).max(0),
+                ((ext[2] as i32 - span.z) / 2).max(0),
+            );
         let old = std::mem::replace(&mut self.storage, WorkStorage::Unstarted);
         if let WorkStorage::Slab(old_slab) = old {
             self.storage = WorkStorage::Slab(old_slab.grow(new_origin, new_log2));
@@ -462,7 +471,12 @@ fn fill_slot(
 ///
 /// 已有同符号体素跳过（与 [`ChunkEdit::set`] 的 no-op 语义一致）；
 /// 返回**实际变化体素**的块内边界（`None` = 无变化），供精确 AABB 记账。
-fn write_range(edit: &mut ChunkEdit, lmin: I3, lmax: I3, sym: Symbol) -> Result<Option<(I3, I3)>, EditError> {
+fn write_range(
+    edit: &mut ChunkEdit,
+    lmin: I3,
+    lmax: I3,
+    sym: Symbol,
+) -> Result<Option<(I3, I3)>, EditError> {
     let mut changed_min: Option<I3> = None;
     let mut changed_max: Option<I3> = None;
     for z in lmin.z..=lmax.z {
@@ -515,7 +529,12 @@ fn note_range(ledger: &mut WorkLedger, b: I3, lmin: I3, lmax: I3, removed: bool)
 /// - 删除且触碰边界 → 全量重算（遍历所有非空块，罕见路径）；
 /// - base 为空但本事务移除过内容 → 全量重算（touched 是事务内全部触碰点的
 ///   并集，可能含被整体覆盖编辑的残留体素，仅合并会过度扩张）。
-fn compute_aabb(storage: &Storage, touched: Option<Aabb>, cleared: bool, base_aabb: Option<Aabb>) -> Option<Aabb> {
+fn compute_aabb(
+    storage: &Storage,
+    touched: Option<Aabb>,
+    cleared: bool,
+    base_aabb: Option<Aabb>,
+) -> Option<Aabb> {
     let touched = touched?;
     let merged = match base_aabb {
         None => touched,
@@ -600,11 +619,27 @@ impl<'m> ModelEdit<'m> {
         // 槽位（借 `work.storage`）与簿记（借 `work.ledger`）：字段级拆分。
         match &mut self.work.storage {
             WorkStorage::Unstarted => unreachable!(),
-            WorkStorage::Slab(slab) => write_slot(slab.slot_mut(b), &mut self.work.ledger, key, l, v, sym, removed),
+            WorkStorage::Slab(slab) => write_slot(
+                slab.slot_mut(b),
+                &mut self.work.ledger,
+                key,
+                l,
+                v,
+                sym,
+                removed,
+            ),
             WorkStorage::Regions(rt) => {
                 let rk = RegionKey::encode(b.region());
                 let region = rt.region_mut(rk, &self.base.storage);
-                write_slot(region.slot_mut(b.in_region()), &mut self.work.ledger, key, l, v, sym, removed)
+                write_slot(
+                    region.slot_mut(b.in_region()),
+                    &mut self.work.ledger,
+                    key,
+                    l,
+                    v,
+                    sym,
+                    removed,
+                )
             }
         }
     }
@@ -631,7 +666,9 @@ impl<'m> ModelEdit<'m> {
         };
         // 已是目标均匀槽且本事务未编辑过该块 → 无操作。
         if !self.work.ledger.edited.contains_key(&key)
-            && self.slot_visible(b).is_some_and(|s| matches!(s, Slot::Uniform(u) if *u == full))
+            && self
+                .slot_visible(b)
+                .is_some_and(|s| matches!(s, Slot::Uniform(u) if *u == full))
         {
             return Ok(());
         }
@@ -786,11 +823,27 @@ impl<'m> ModelEdit<'m> {
         // 槽位（借 `work.storage`）与簿记（借 `work.ledger`）：字段级拆分。
         match &mut self.work.storage {
             WorkStorage::Unstarted => unreachable!(),
-            WorkStorage::Slab(slab) => fill_slot(slab.slot_mut(b), &mut self.work.ledger, key, b, lmin, lmax, sym),
+            WorkStorage::Slab(slab) => fill_slot(
+                slab.slot_mut(b),
+                &mut self.work.ledger,
+                key,
+                b,
+                lmin,
+                lmax,
+                sym,
+            ),
             WorkStorage::Regions(rt) => {
                 let rk = RegionKey::encode(b.region());
                 let region = rt.region_mut(rk, &self.base.storage);
-                fill_slot(region.slot_mut(b.in_region()), &mut self.work.ledger, key, b, lmin, lmax, sym)
+                fill_slot(
+                    region.slot_mut(b.in_region()),
+                    &mut self.work.ledger,
+                    key,
+                    b,
+                    lmin,
+                    lmax,
+                    sym,
+                )
             }
         }
     }
@@ -846,7 +899,9 @@ impl<'m> ModelEdit<'m> {
                 }
             }
             WorkStorage::Regions(rt) => match rt.region(RegionKey::encode(b.region())) {
-                Some(region) => read_slot(region.slot(b.in_region()), b, l, &self.work.ledger.edited),
+                Some(region) => {
+                    read_slot(region.slot(b.in_region()), b, l, &self.work.ledger.edited)
+                }
                 None => read_base(&self.base, b, l),
             },
         }
@@ -887,7 +942,9 @@ impl<'m> ModelEdit<'m> {
         let Self { model, base, work } = self;
         if let Some(version) = work.finalize(&base) {
             // 脏区块历史随版本发布（环形缓冲，最旧条目自动淘汰）。
-            model.log.push(version.header.version, version.dirty.clone());
+            model
+                .log
+                .push(version.header.version, version.dirty.clone());
             model.current = Arc::new(version);
         }
     }

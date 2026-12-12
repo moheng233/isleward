@@ -262,8 +262,7 @@ impl<C> Schedule<C> {
         }
 
         let mut order: Vec<Box<dyn ErasedSystem<C>>> = Vec::with_capacity(n);
-        let mut configs_opt: Vec<Option<SystemConfig<C>>> =
-            configs.into_iter().map(Some).collect();
+        let mut configs_opt: Vec<Option<SystemConfig<C>>> = configs.into_iter().map(Some).collect();
         for idx in sorted {
             let cfg = configs_opt[idx].take().expect("config taken twice");
             order.push(cfg.system);
@@ -322,7 +321,10 @@ mod tests {
         }
     }
 
-    fn counter<T: 'static>(name: &'static str, log: Arc<Mutex<Vec<String>>>) -> SystemConfig<TestCtx> {
+    fn counter<T: 'static>(
+        name: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+    ) -> SystemConfig<TestCtx> {
         SystemConfig::new(
             Box::new(Counter {
                 id: TypeId::of::<T>(),

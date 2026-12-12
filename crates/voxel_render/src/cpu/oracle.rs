@@ -35,8 +35,8 @@ use voxel::surface_ir::merge::MergeMode;
 use voxel::surface_ir::region::{CpuFaceGeometry, CpuRegionFace, CpuRegionSurface};
 use voxel::{MergeProfile, ModelVersion};
 
-use crate::cpu::journal::{BuildToken, PlaneKey, ALL_SURFACE_FAMILIES};
-use crate::cpu::rect_builder::{block_plane_layers, build_rects, RectBuildError, RectBuildTask};
+use crate::cpu::journal::{ALL_SURFACE_FAMILIES, BuildToken, PlaneKey};
+use crate::cpu::rect_builder::{RectBuildError, RectBuildTask, block_plane_layers, build_rects};
 
 /// oracle 构建错误（结构化；不静默忽略任何不一致）。
 ///
@@ -164,7 +164,7 @@ mod tests {
     use crate::cpu::rect_cache::CpuRectCache;
     use voxel::surface_ir::codec::{MergeKey, RenderClass, SurfaceRecord};
     use voxel::surface_ir::family::SurfaceFamily;
-    use voxel::surface_ir::merge::{merge_plane, PlaneGrid};
+    use voxel::surface_ir::merge::{PlaneGrid, merge_plane};
     use voxel::{DefaultRegionProfile, Symbol, VoxelModel};
 
     fn sym(shape: u8, material: u8) -> Symbol {
@@ -396,7 +396,9 @@ mod tests {
             let snapshot = model.snapshot();
             let journal = build_render_dirty_journal(&model, None, Arc::clone(&snapshot), 1);
             let mut cache = CpuRectCache::new(profile);
-            cache.rebuild_journal(&journal, &snapshot).expect("全量重建");
+            cache
+                .rebuild_journal(&journal, &snapshot)
+                .expect("全量重建");
 
             // 枚举全部非空 merge 区域（正坐标 + 含负坐标）逐字节对照。
             let shift = profile.region_shift() as i32;
@@ -525,7 +527,9 @@ mod tests {
             let snapshot = model.snapshot();
             let journal = build_render_dirty_journal(&model, None, Arc::clone(&snapshot), 1);
             let mut cache = CpuRectCache::new(profile);
-            cache.rebuild_journal(&journal, &snapshot).expect("全量重建");
+            cache
+                .rebuild_journal(&journal, &snapshot)
+                .expect("全量重建");
 
             // 全局键表 = 4 键（{1,2,5,7}，两区域材质集不相交）。
             assert_eq!(

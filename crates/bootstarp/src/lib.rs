@@ -53,8 +53,8 @@ pub mod net;
 
 // ── 渲染框架公共 API 平铺重导出 ──
 pub use bootstarp_render::{
-    AudioContext, BootError, Conf, Context, ContextBuilder, ErrorOrigin, EventHandler, Frame,
-    FpsConfig, GameResult, GraphicsContext, KeyboardContext, MouseContext, SoundData, Source,
+    AudioContext, BootError, Conf, Context, ContextBuilder, ErrorOrigin, EventHandler, FpsConfig,
+    Frame, GameResult, GraphicsContext, KeyboardContext, MouseContext, SoundData, Source,
     TimeContext, WindowMode, WindowSetup, wgpu, winit,
 };
 
@@ -71,11 +71,13 @@ pub use bootstarp_net::prelude::{
     Anchored, ChannelId, ChannelRegistry, ClientControlled, ClientEpochState, ColliderHandle,
     Direction, ForceMovementPacket, Interpolated, MoveMode, NetClientEndpoint, NetId,
     NetIdAllocator, NetIdMap, NetServerEndpoint, NetTransform, NetVelocity, PackedPose,
-    PlayerMovePacket, QuantizedQuat, QuantizedVec3, Reliability, RigidBodyHandle,
-    ServerEpochState, SnapshotData, SnapshotReader, SnapshotWriter, snapshot_pair,
+    PlayerMovePacket, QuantizedQuat, QuantizedVec3, Reliability, RigidBodyHandle, ServerEpochState,
+    SnapshotData, SnapshotReader, SnapshotWriter, snapshot_pair,
 };
 #[cfg(feature = "local")]
-pub use bootstarp_net::prelude::{LoopbackClient, LoopbackServer, loopback_pair, loopback_pair_with};
+pub use bootstarp_net::prelude::{
+    LoopbackClient, LoopbackServer, loopback_pair, loopback_pair_with,
+};
 #[cfg(feature = "renet")]
 pub use bootstarp_net::prelude::{RenetClientEndpoint, RenetEndpointConfig, RenetServerEndpoint};
 
@@ -105,7 +107,7 @@ pub mod prelude {
     pub use crate::ecs_bridge::{EcsHandler, ExtractFn, InputSnapshot, RenderFrame, run, run_with};
     pub use crate::{
         After, AudioContext, Authority, Before, BootError, Camera, Client, Component, Conf,
-        Context, ContextBuilder, Entity, ErrorOrigin, EventHandler, Events, Frame, FpsConfig,
+        Context, ContextBuilder, Entity, ErrorOrigin, EventHandler, Events, FpsConfig, Frame,
         GameEvent, GameResult, GraphicsContext, IntoSystemConfigs, KeyboardContext, MouseContext,
         Resource, Schedule, ScheduleError, Server, Side, SoundData, Source, TickClock, TimeContext,
         Transform, Velocity, WindowMode, WindowSetup, World, WorldResourceExt,

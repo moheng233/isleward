@@ -2,8 +2,10 @@ mod store;
 pub use store::CellStore;
 mod staging;
 pub(super) use staging::StagingEpoch;
-pub use staging::{StagingEpochId, StagingStatus, StagingDiscoveryWork, PreparedStagingDiscovery,
-    StagingPrepareWork, PreparedEpochCommit, StagingRetirementWork};
+pub use staging::{
+    PreparedEpochCommit, PreparedStagingDiscovery, StagingDiscoveryWork, StagingEpochId,
+    StagingPrepareWork, StagingRetirementWork, StagingStatus,
+};
 pub(crate) use store::EntityCellMap;
 
 // CPU publication protocol. Upload completion must revalidate.
@@ -372,7 +374,8 @@ impl VoxelScene {
             }
             if artifact.is_empty() {
                 tombstones += 1;
-                new_committed += usize::from(!self.committed_cells.contains_key(&(entity, artifact.cell)));
+                new_committed +=
+                    usize::from(!self.committed_cells.contains_key(&(entity, artifact.cell)));
             } else {
                 count += 1;
                 let local = artifact.bounds().ok_or(VoxelSceneError::InvalidArtifact)?;
@@ -387,7 +390,11 @@ impl VoxelScene {
         required = required
             .saturating_sub(previous.map_or(0, |_| CellStore::metadata_bytes_for(old_count)))
             .saturating_add(CellStore::metadata_bytes_for(count))
-            .saturating_add(self.committed_cells.growth_bytes(entity, new_committed, Self::empty_slot_bytes()));
+            .saturating_add(self.committed_cells.growth_bytes(
+                entity,
+                new_committed,
+                Self::empty_slot_bytes(),
+            ));
         if handle.is_none() {
             required += std::mem::size_of::<CellStore>();
         }
@@ -411,8 +418,11 @@ impl VoxelScene {
         self.check_cpu_budget(required)?;
         let before_root = self.cpu_owned_bytes();
         let input_root = self.input_delta_root(entity, &artifacts)?;
-        self.check_cpu_budget(required.saturating_add(self.cpu_owned_bytes().saturating_sub(before_root))
-            .saturating_add(self.input_outer_growth(entity)))?;
+        self.check_cpu_budget(
+            required
+                .saturating_add(self.cpu_owned_bytes().saturating_sub(before_root))
+                .saturating_add(self.input_outer_growth(entity)),
+        )?;
         // All fallible validation/budget checks precede mutation.
         let handle = if let Some(handle) = handle {
             handle
@@ -495,20 +505,36 @@ impl VoxelScene {
             .iter()
             .filter(|&&cell| self.committed_cells.contains_key(&(target.entity, cell)))
             .count();
-        let input_root = self.input_page_root(target, cursor.is_done().then_some(cursor.epoch_revision()))?;
+        let input_root =
+            self.input_page_root(target, cursor.is_done().then_some(cursor.epoch_revision()))?;
         let moved_empty = if cursor.is_done() {
             let instance = self.instances.get(target.entity)?;
-            if cursor.epoch_revision() > instance.revision || target.config != self.build_config
-                || instance.geometry.and_then(|h| self.geometry(h)).is_some_and(|g| g.revision > cursor.epoch_revision()) {
+            if cursor.epoch_revision() > instance.revision
+                || target.config != self.build_config
+                || instance
+                    .geometry
+                    .and_then(|h| self.geometry(h))
+                    .is_some_and(|g| g.revision > cursor.epoch_revision())
+            {
                 return Err(SceneError::RevisionRegression.into());
             }
             self.committed_cells.entity_len(target.entity)
-        } else { moved_empty };
+        } else {
+            moved_empty
+        };
         self.check_cpu_budget(
             self.cpu_owned_bytes()
                 .saturating_add(self.input_outer_growth(target.entity))
-                .saturating_add(self.page_watermarks.growth_bytes(target.entity, additional, Self::watermark_slot_bytes()))
-                .saturating_add(self.loaded_empty_cells.growth_bytes(target.entity, moved_empty, Self::empty_slot_bytes())),
+                .saturating_add(self.page_watermarks.growth_bytes(
+                    target.entity,
+                    additional,
+                    Self::watermark_slot_bytes(),
+                ))
+                .saturating_add(self.loaded_empty_cells.growth_bytes(
+                    target.entity,
+                    moved_empty,
+                    Self::empty_slot_bytes(),
+                )),
         )?;
         for &cell in &target.cells {
             self.page_watermarks.insert(
@@ -529,9 +555,10 @@ impl VoxelScene {
             completed.cells.clear();
             completed.revision = cursor.epoch_revision();
             self.finish_cell_epoch(&completed)?;
-            self.page_watermarks.retain_entity(target.entity, |_, stamp| {
-                stamp.revision > cursor.epoch_revision()
-            });
+            self.page_watermarks
+                .retain_entity(target.entity, |_, stamp| {
+                    stamp.revision > cursor.epoch_revision()
+                });
         }
         self.input_roots.insert(target.entity, input_root);
         Ok(())
@@ -572,7 +599,11 @@ impl VoxelScene {
             .collect();
         self.check_cpu_budget(
             self.cpu_owned_bytes()
-                .saturating_add(self.loaded_empty_cells.growth_bytes(entity, completed.len(), Self::empty_slot_bytes())),
+                .saturating_add(self.loaded_empty_cells.growth_bytes(
+                    entity,
+                    completed.len(),
+                    Self::empty_slot_bytes(),
+                )),
         )?;
         let geometry = self
             .geometries
@@ -917,7 +948,10 @@ mod tests {
 
     #[test]
     fn changed_shared_boundary_requires_both_members_and_rejects_deleted_lifecycle() {
-        let mut scene = VoxelScene { loading_mode: super::super::LoadingMode::ClosedGroups, ..VoxelScene::default() };
+        let mut scene = VoxelScene {
+            loading_mode: super::super::LoadingMode::ClosedGroups,
+            ..VoxelScene::default()
+        };
         let entity = scene.register(LogicalEntityId(2), pose()).unwrap();
         let mut model = VoxelModel::empty();
         write(&mut model, IVec3::new(31, 5, 5), voxel::Symbol::new(1, 1));

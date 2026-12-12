@@ -107,16 +107,28 @@ pub type DefaultRegionProfile = Profile8;
 
 // 每个 profile 的编译期不变量：区域域 ≤ 编码位段上界 256、区块边长 2 的幂、
 // 区域域 = 区块边长 × 存储区块尺寸。
-const _: () = assert!(<Profile1 as RegionProfile>::VOXELS_AXIS == BLOCK_SIZE * <Profile1 as RegionProfile>::BLOCKS_AXIS);
+const _: () = assert!(
+    <Profile1 as RegionProfile>::VOXELS_AXIS
+        == BLOCK_SIZE * <Profile1 as RegionProfile>::BLOCKS_AXIS
+);
 const _: () = assert!(<Profile1 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
 const _: () = assert!(<Profile1 as RegionProfile>::VOXELS_AXIS <= 256);
-const _: () = assert!(<Profile2 as RegionProfile>::VOXELS_AXIS == BLOCK_SIZE * <Profile2 as RegionProfile>::BLOCKS_AXIS);
+const _: () = assert!(
+    <Profile2 as RegionProfile>::VOXELS_AXIS
+        == BLOCK_SIZE * <Profile2 as RegionProfile>::BLOCKS_AXIS
+);
 const _: () = assert!(<Profile2 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
 const _: () = assert!(<Profile2 as RegionProfile>::VOXELS_AXIS <= 256);
-const _: () = assert!(<Profile4 as RegionProfile>::VOXELS_AXIS == BLOCK_SIZE * <Profile4 as RegionProfile>::BLOCKS_AXIS);
+const _: () = assert!(
+    <Profile4 as RegionProfile>::VOXELS_AXIS
+        == BLOCK_SIZE * <Profile4 as RegionProfile>::BLOCKS_AXIS
+);
 const _: () = assert!(<Profile4 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
 const _: () = assert!(<Profile4 as RegionProfile>::VOXELS_AXIS <= 256);
-const _: () = assert!(<Profile8 as RegionProfile>::VOXELS_AXIS == BLOCK_SIZE * <Profile8 as RegionProfile>::BLOCKS_AXIS);
+const _: () = assert!(
+    <Profile8 as RegionProfile>::VOXELS_AXIS
+        == BLOCK_SIZE * <Profile8 as RegionProfile>::BLOCKS_AXIS
+);
 const _: () = assert!(<Profile8 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
 const _: () = assert!(<Profile8 as RegionProfile>::VOXELS_AXIS <= 256);
 // 存储层契约：仅默认 profile（= 存储层 RegionKey 区域尺寸）与
@@ -279,7 +291,8 @@ pub const FACE_NEG_Z: u8 = 1 << 4;
 /// +Z 面。
 pub const FACE_POS_Z: u8 = 1 << 5;
 /// 全部 6 面。
-pub const FACE_ALL: u8 = FACE_NEG_X | FACE_POS_X | FACE_NEG_Y | FACE_POS_Y | FACE_NEG_Z | FACE_POS_Z;
+pub const FACE_ALL: u8 =
+    FACE_NEG_X | FACE_POS_X | FACE_NEG_Y | FACE_POS_Y | FACE_NEG_Z | FACE_POS_Z;
 
 // ---------------------------------------------------------------------------
 // 轴常量（发射表第三维）
@@ -380,8 +393,14 @@ mod tests {
 
         // 编译期常量与存储层约定。
         assert_eq!(<Profile8 as RegionProfile>::VOXELS_AXIS, 256);
-        assert_eq!(<Profile8 as RegionProfile>::BLOCKS_AXIS, STORAGE_REGION_BLOCKS_AXIS);
-        assert_eq!(<Profile8 as RegionProfile>::REGION_SHIFT, STORAGE_REGION_SHIFT);
+        assert_eq!(
+            <Profile8 as RegionProfile>::BLOCKS_AXIS,
+            STORAGE_REGION_BLOCKS_AXIS
+        );
+        assert_eq!(
+            <Profile8 as RegionProfile>::REGION_SHIFT,
+            STORAGE_REGION_SHIFT
+        );
     }
 
     /// 四个 profile 的编译期常量组合（区块边长 × 存储区块尺寸 = 区域边长）。

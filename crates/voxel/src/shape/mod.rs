@@ -44,7 +44,7 @@
 use std::sync::LazyLock;
 
 use glam::Vec3;
-use simba::simd::{f32x8, SimdBool, SimdComplexField, SimdPartialOrd, SimdRealField, SimdValue};
+use simba::simd::{SimdBool, SimdComplexField, SimdPartialOrd, SimdRealField, SimdValue, f32x8};
 
 use crate::consts::*;
 
@@ -53,7 +53,8 @@ pub use adjacency::{ADJACENCY, FaceOcclusion, ShapeAdjacency};
 
 mod template;
 pub use template::{
-    AxisCoverage, ShapeFaces, ShapeTemplate, TemplateSurface, TemplateTriangle, SHAPE_FACES, SHAPE_TEMPLATES,
+    AxisCoverage, SHAPE_FACES, SHAPE_TEMPLATES, ShapeFaces, ShapeTemplate, TemplateSurface,
+    TemplateTriangle,
 };
 
 /// 实体形状总数（形状号 0..=25；26..=31 为保留区）。
@@ -375,7 +376,14 @@ const MIN: Combine = Combine::Min;
 const MAX: Combine = Combine::Max;
 
 const fn spec(lx: LinFn, ly: LinFn, lu: Combine, ux: LinFn, uy: LinFn, uu: Combine) -> ShapeSpec {
-    ShapeSpec { lx, ly, lu, ux, uy, uu }
+    ShapeSpec {
+        lx,
+        ly,
+        lu,
+        ux,
+        uy,
+        uu,
+    }
 }
 
 /// 26 个形状号的规格表（顺序 = 形状号）。
@@ -494,8 +502,9 @@ fn integrate(spec: &ShapeSpec) -> (f32, Vec3) {
             let u = spec.u(x, y);
             let mut k = 0usize;
             while k < n {
-                let z =
-                    f32x8::from(core::array::from_fn(|lane| ((k + lane) as f32 + 0.5) * step));
+                let z = f32x8::from(core::array::from_fn(|lane| {
+                    ((k + lane) as f32 + 0.5) * step
+                }));
                 let inside = z.simd_ge(l) & z.simd_le(u);
                 let cnt = inside.bitmask().count_ones() as u64;
                 vol += cnt;
@@ -526,9 +535,13 @@ fn face_covered(spec: &ShapeSpec, face: u8) -> bool {
     let n = FACE_N;
     let step = 1.0 / n as f32;
     for i in (0..n).step_by(lanes) {
-        let u = f32x8::from(core::array::from_fn(|lane| ((i + lane) as f32 + 0.5) * step));
+        let u = f32x8::from(core::array::from_fn(|lane| {
+            ((i + lane) as f32 + 0.5) * step
+        }));
         for j in (0..n).step_by(lanes) {
-            let v = f32x8::from(core::array::from_fn(|lane| ((j + lane) as f32 + 0.5) * step));
+            let v = f32x8::from(core::array::from_fn(|lane| {
+                ((j + lane) as f32 + 0.5) * step
+            }));
             let (x, y, z) = match face {
                 FACE_NEG_X => (f32x8::splat(0.0), u, v),
                 FACE_POS_X => (f32x8::splat(1.0), u, v),
@@ -655,10 +668,20 @@ mod tests {
             assert_close(info(s).volume, 0.5, 0.01, &format!("{} 体积", s.name()));
         }
         for s in Shape::outer_corners() {
-            assert_close(info(s).volume, 1.0 / 3.0, 0.01, &format!("{} 体积", s.name()));
+            assert_close(
+                info(s).volume,
+                1.0 / 3.0,
+                0.01,
+                &format!("{} 体积", s.name()),
+            );
         }
         for s in Shape::inner_corners() {
-            assert_close(info(s).volume, 2.0 / 3.0, 0.01, &format!("{} 体积", s.name()));
+            assert_close(
+                info(s).volume,
+                2.0 / 3.0,
+                0.01,
+                &format!("{} 体积", s.name()),
+            );
         }
     }
 
@@ -666,30 +689,85 @@ mod tests {
     fn faces_match_analytic_patterns() {
         let f = |s: Shape| info(s).faces;
         // 斜坡：底面/顶面 + 高侧垂直面 + 两个侧向垂直面。
-        assert_eq!(f(Shape::RampUpXPos), FACE_NEG_X | FACE_NEG_Y | FACE_POS_Y | FACE_NEG_Z);
-        assert_eq!(f(Shape::RampUpXNeg), FACE_POS_X | FACE_NEG_Y | FACE_POS_Y | FACE_NEG_Z);
-        assert_eq!(f(Shape::RampUpYPos), FACE_NEG_Y | FACE_NEG_X | FACE_POS_X | FACE_NEG_Z);
-        assert_eq!(f(Shape::RampUpYNeg), FACE_POS_Y | FACE_NEG_X | FACE_POS_X | FACE_NEG_Z);
-        assert_eq!(f(Shape::RampDownXPos), FACE_NEG_X | FACE_NEG_Y | FACE_POS_Y | FACE_POS_Z);
-        assert_eq!(f(Shape::RampDownXNeg), FACE_POS_X | FACE_NEG_Y | FACE_POS_Y | FACE_POS_Z);
-        assert_eq!(f(Shape::RampDownYPos), FACE_NEG_Y | FACE_NEG_X | FACE_POS_X | FACE_POS_Z);
-        assert_eq!(f(Shape::RampDownYNeg), FACE_POS_Y | FACE_NEG_X | FACE_POS_X | FACE_POS_Z);
+        assert_eq!(
+            f(Shape::RampUpXPos),
+            FACE_NEG_X | FACE_NEG_Y | FACE_POS_Y | FACE_NEG_Z
+        );
+        assert_eq!(
+            f(Shape::RampUpXNeg),
+            FACE_POS_X | FACE_NEG_Y | FACE_POS_Y | FACE_NEG_Z
+        );
+        assert_eq!(
+            f(Shape::RampUpYPos),
+            FACE_NEG_Y | FACE_NEG_X | FACE_POS_X | FACE_NEG_Z
+        );
+        assert_eq!(
+            f(Shape::RampUpYNeg),
+            FACE_POS_Y | FACE_NEG_X | FACE_POS_X | FACE_NEG_Z
+        );
+        assert_eq!(
+            f(Shape::RampDownXPos),
+            FACE_NEG_X | FACE_NEG_Y | FACE_POS_Y | FACE_POS_Z
+        );
+        assert_eq!(
+            f(Shape::RampDownXNeg),
+            FACE_POS_X | FACE_NEG_Y | FACE_POS_Y | FACE_POS_Z
+        );
+        assert_eq!(
+            f(Shape::RampDownYPos),
+            FACE_NEG_Y | FACE_NEG_X | FACE_POS_X | FACE_POS_Z
+        );
+        assert_eq!(
+            f(Shape::RampDownYNeg),
+            FACE_POS_Y | FACE_NEG_X | FACE_POS_X | FACE_POS_Z
+        );
         // 外凸角：底面/顶面 + 两个高侧垂直面（3 面）。
-        assert_eq!(f(Shape::OuterCornerUpXPosYPos), FACE_NEG_X | FACE_NEG_Y | FACE_NEG_Z);
-        assert_eq!(f(Shape::OuterCornerUpXNegYPos), FACE_POS_X | FACE_NEG_Y | FACE_NEG_Z);
-        assert_eq!(f(Shape::OuterCornerUpXPosYNeg), FACE_NEG_X | FACE_POS_Y | FACE_NEG_Z);
-        assert_eq!(f(Shape::OuterCornerUpXNegYNeg), FACE_POS_X | FACE_POS_Y | FACE_NEG_Z);
-        assert_eq!(f(Shape::OuterCornerDownXPosYPos), FACE_NEG_X | FACE_NEG_Y | FACE_POS_Z);
-        assert_eq!(f(Shape::OuterCornerDownXNegYPos), FACE_POS_X | FACE_NEG_Y | FACE_POS_Z);
-        assert_eq!(f(Shape::OuterCornerDownXPosYNeg), FACE_NEG_X | FACE_POS_Y | FACE_POS_Z);
-        assert_eq!(f(Shape::OuterCornerDownXNegYNeg), FACE_POS_X | FACE_POS_Y | FACE_POS_Z);
+        assert_eq!(
+            f(Shape::OuterCornerUpXPosYPos),
+            FACE_NEG_X | FACE_NEG_Y | FACE_NEG_Z
+        );
+        assert_eq!(
+            f(Shape::OuterCornerUpXNegYPos),
+            FACE_POS_X | FACE_NEG_Y | FACE_NEG_Z
+        );
+        assert_eq!(
+            f(Shape::OuterCornerUpXPosYNeg),
+            FACE_NEG_X | FACE_POS_Y | FACE_NEG_Z
+        );
+        assert_eq!(
+            f(Shape::OuterCornerUpXNegYNeg),
+            FACE_POS_X | FACE_POS_Y | FACE_NEG_Z
+        );
+        assert_eq!(
+            f(Shape::OuterCornerDownXPosYPos),
+            FACE_NEG_X | FACE_NEG_Y | FACE_POS_Z
+        );
+        assert_eq!(
+            f(Shape::OuterCornerDownXNegYPos),
+            FACE_POS_X | FACE_NEG_Y | FACE_POS_Z
+        );
+        assert_eq!(
+            f(Shape::OuterCornerDownXPosYNeg),
+            FACE_NEG_X | FACE_POS_Y | FACE_POS_Z
+        );
+        assert_eq!(
+            f(Shape::OuterCornerDownXNegYNeg),
+            FACE_POS_X | FACE_POS_Y | FACE_POS_Z
+        );
         // 内凹角：6 面 - 被切去一侧的面。
         for s in Shape::inner_corners() {
-            let up = matches!(s, Shape::InnerCornerUpXPosYPos
-                | Shape::InnerCornerUpXNegYPos
-                | Shape::InnerCornerUpXPosYNeg
-                | Shape::InnerCornerUpXNegYNeg);
-            let expect = if up { FACE_ALL & !FACE_POS_Z } else { FACE_ALL & !FACE_NEG_Z };
+            let up = matches!(
+                s,
+                Shape::InnerCornerUpXPosYPos
+                    | Shape::InnerCornerUpXNegYPos
+                    | Shape::InnerCornerUpXPosYNeg
+                    | Shape::InnerCornerUpXNegYNeg
+            );
+            let expect = if up {
+                FACE_ALL & !FACE_POS_Z
+            } else {
+                FACE_ALL & !FACE_NEG_Z
+            };
             assert_eq!(f(s), expect, "{} 面掩码", s.name());
         }
         // 保留区无面。
@@ -709,8 +787,18 @@ mod tests {
         assert_close(down_x[1], 0.0, 0.02, "斜坡朝下+X 质心 y");
         assert_close(down_x[2], 1.0 / 6.0, 0.02, "斜坡朝下+X 质心 z");
         // 方向镜像对称：XNeg 镜像 x 分量。
-        assert_close(c(Shape::RampUpXNeg)[0], 1.0 / 6.0, 0.02, "斜坡朝上-X 质心 x");
-        assert_close(c(Shape::RampDownXNeg)[0], 1.0 / 6.0, 0.02, "斜坡朝下-X 质心 x");
+        assert_close(
+            c(Shape::RampUpXNeg)[0],
+            1.0 / 6.0,
+            0.02,
+            "斜坡朝上-X 质心 x",
+        );
+        assert_close(
+            c(Shape::RampDownXNeg)[0],
+            1.0 / 6.0,
+            0.02,
+            "斜坡朝下-X 质心 x",
+        );
         // 外凸角朝上低侧 +X+Y：(-1/8, -1/8, -1/4)。
         let oup = c(Shape::OuterCornerUpXPosYPos);
         assert_close(oup[0], -1.0 / 8.0, 0.02, "外凸角朝上+X+Y 质心 x");

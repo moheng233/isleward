@@ -28,10 +28,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use criterion::{criterion_group, criterion_main, measurement::WallTime, BenchmarkGroup, Criterion};
+use criterion::{
+    BenchmarkGroup, Criterion, criterion_group, criterion_main, measurement::WallTime,
+};
 use voxel::surface_ir::MergeMode;
 use voxel::{I3, MergeProfile, ModelVersion, Symbol, VoxelModel};
-use voxel_render::cpu::{build_render_dirty_journal, build_region_surface, CpuRectCache};
+use voxel_render::cpu::{CpuRectCache, build_region_surface, build_render_dirty_journal};
 
 /// 采样数（命令行可覆盖）。
 const SAMPLE_SIZE: usize = 10;
@@ -104,13 +106,9 @@ fn bench_full_pipeline_stages(
     // ④ oracle 全量对照构建（每次独立全量，与 ② 同构但输出规范面片）。
     group.bench_function("oracle", |b| {
         b.iter(|| {
-            let surface = build_region_surface(
-                &snapshot,
-                profile,
-                region,
-                MergeMode::CanonicalGreedy,
-            )
-            .expect("oracle 全量构建失败");
+            let surface =
+                build_region_surface(&snapshot, profile, region, MergeMode::CanonicalGreedy)
+                    .expect("oracle 全量构建失败");
             std::hint::black_box(surface.faces.len() + surface.templates.len());
         });
     });
@@ -136,7 +134,8 @@ fn full_generation(c: &mut Criterion) {
         }
         // 散布斜坡（shape 2）与支撑完整格，触发模板池路径。
         for (x, z) in [(64, 64), (128, 128), (192, 192), (40, 224), (224, 40)] {
-            e.set(I3::new(x, 4, z), Symbol::new(2, 12)).expect("set 斜坡失败");
+            e.set(I3::new(x, 4, z), Symbol::new(2, 12))
+                .expect("set 斜坡失败");
             e.set(I3::new(x + 1, 4, z), Symbol::new(1, 12))
                 .expect("set 支撑方块失败");
         }
@@ -285,11 +284,18 @@ fn sparse(c: &mut Criterion) {
     {
         let mut e = model.begin_edit();
         // 中心实心块（32³，恰一个区块）＋ 三个斜坡/支撑：其余 63 区块全空。
-        e.fill(I3::new(112, 112, 112), I3::new(143, 143, 143), Symbol::new(1, 3))
-            .expect("fill 中心块失败");
-        e.set(I3::new(144, 112, 112), Symbol::new(2, 5)).expect("set 斜坡失败");
-        e.set(I3::new(112, 144, 112), Symbol::new(2, 6)).expect("set 斜坡失败");
-        e.set(I3::new(112, 112, 144), Symbol::new(1, 7)).expect("set 支撑方块失败");
+        e.fill(
+            I3::new(112, 112, 112),
+            I3::new(143, 143, 143),
+            Symbol::new(1, 3),
+        )
+        .expect("fill 中心块失败");
+        e.set(I3::new(144, 112, 112), Symbol::new(2, 5))
+            .expect("set 斜坡失败");
+        e.set(I3::new(112, 144, 112), Symbol::new(2, 6))
+            .expect("set 斜坡失败");
+        e.set(I3::new(112, 112, 144), Symbol::new(1, 7))
+            .expect("set 支撑方块失败");
         e.publish();
     }
     let snapshot = model.snapshot();
@@ -313,10 +319,5 @@ fn sparse(c: &mut Criterion) {
     }
 }
 
-criterion_group!(
-    benches,
-    full_generation,
-    local_edits,
-    sparse,
-);
+criterion_group!(benches, full_generation, local_edits, sparse,);
 criterion_main!(benches);

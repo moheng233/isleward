@@ -113,9 +113,9 @@ const _: () = {
 mod tests {
     use super::*;
     // MergeKeyId 在 codec.rs 定义但未从 surface_ir 根 re-export，走 codec 路径。
+    use voxel::MergeProfile;
     use voxel::surface_ir::codec::MergeKeyId;
     use voxel::surface_ir::{SurfaceFamily, SurfaceRecord};
-    use voxel::MergeProfile;
 
     /// 布局断言（与编译期 const 断言同值；此处输出可读）。
     #[test]
@@ -196,8 +196,8 @@ mod tests {
                 // 字节级往返：POD 按 8 字节小端拷贝无损。
                 let bytes = bytemuck::bytes_of(&words);
                 let words_again: &RecordWords = bytemuck::from_bytes(bytes);
-                let decoded = SurfaceRecord::decode(*words_again, profile)
-                    .expect("字节往返后必须可解码");
+                let decoded =
+                    SurfaceRecord::decode(*words_again, profile).expect("字节往返后必须可解码");
                 assert_eq!(decoded, record, "profile={profile:?} 下 roundtrip 失败");
             }
         }

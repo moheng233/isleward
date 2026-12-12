@@ -35,9 +35,9 @@
 
 use std::sync::LazyLock;
 
-use simba::simd::{f32x8, SimdBool, SimdValue};
+use simba::simd::{SimdBool, SimdValue, f32x8};
 
-use super::{ShapeSpec, OCCLUSION_N, SHAPE_COUNT, SPECS};
+use super::{OCCLUSION_N, SHAPE_COUNT, SPECS, ShapeSpec};
 use crate::consts::*;
 
 /// 形状对邻接表：`[a][b][axis]` = 形状 a 与 b 在接触面上互相遮挡的判定位
@@ -193,7 +193,9 @@ fn occlusion_pair(a: &ShapeSpec, b: &ShapeSpec, axis: usize) -> u8 {
     let (mut a_subset_b, mut b_subset_a) = (true, true);
     let (mut disjoint, mut union_full) = (true, true);
     for i in (0..n).step_by(lanes) {
-        let u = f32x8::from(core::array::from_fn(|lane| ((i + lane) as f32 + 0.5) * step));
+        let u = f32x8::from(core::array::from_fn(|lane| {
+            ((i + lane) as f32 + 0.5) * step
+        }));
         for j in 0..n {
             let v = f32x8::splat((j as f32 + 0.5) * step);
             let (pa, pb) = match axis {

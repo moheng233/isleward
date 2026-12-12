@@ -167,7 +167,11 @@ impl RenderSystem for DrawBalls {
         let pipeline = self.ensure_pipeline(ctx);
 
         // 收集本帧所有球的 NDC 偏移（渲染快照）。
-        let offsets: Vec<f32> = world.query::<&BallSprite>().iter().map(|s| s.offset).collect();
+        let offsets: Vec<f32> = world
+            .query::<&BallSprite>()
+            .iter()
+            .map(|s| s.offset)
+            .collect();
         if offsets.is_empty() {
             return;
         }
@@ -184,10 +188,14 @@ impl RenderSystem for DrawBalls {
 
         // 取帧 → 录制 → 提交 → present（全程用调度上下文 ctx）。
         let Some(tex) = ctx.acquire() else { return };
-        let view = tex.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = ctx
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("balls") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("balls"),
+            });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("balls"),
@@ -236,7 +244,11 @@ impl Game {
 /// 把 LogicWorld 的球同步到 ClientWorld（简化：清空后重建；真实用 NetId 增量映射）。
 fn sync_logic_to_client(server: &mut ServerApp, client_app: &mut ClientApp) {
     let cw = client_app.client_world();
-    let entities: Vec<Entity> = cw.query::<(Entity, &Transform)>().iter().map(|(e, _)| e).collect();
+    let entities: Vec<Entity> = cw
+        .query::<(Entity, &Transform)>()
+        .iter()
+        .map(|(e, _)| e)
+        .collect();
     for e in entities {
         let _ = cw.despawn(e);
     }
@@ -247,7 +259,11 @@ fn sync_logic_to_client(server: &mut ServerApp, client_app: &mut ClientApp) {
 
 /// Extract：把 ClientWorld 的 Transform 投影为 RenderWorld 的 BallSprite（纯数据拷贝）。
 fn extract_balls(cw: &mut World, rw: &mut World, _frame: &RenderFrame) -> GameResult {
-    let entities: Vec<Entity> = rw.query::<(Entity, &BallSprite)>().iter().map(|(e, _)| e).collect();
+    let entities: Vec<Entity> = rw
+        .query::<(Entity, &BallSprite)>()
+        .iter()
+        .map(|(e, _)| e)
+        .collect();
     for e in entities {
         let _ = rw.despawn(e);
     }

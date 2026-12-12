@@ -137,7 +137,11 @@ impl Slab {
                 continue;
             }
             occupied += 1;
-            let (x, y, z) = (i & (sx - 1), (i >> self.log2[0]) & (sy - 1), i >> (self.log2[0] + self.log2[1]));
+            let (x, y, z) = (
+                i & (sx - 1),
+                (i >> self.log2[0]) & (sy - 1),
+                i >> (self.log2[0] + self.log2[1]),
+            );
             self.axis_occ[0][x] += 1;
             self.axis_occ[1][y] += 1;
             self.axis_occ[2][z] += 1;

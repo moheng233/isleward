@@ -41,14 +41,20 @@ fn main() {
     // 客户端权威移动上行（epoch 状态机 → PlayerMovePacket）。
     let mut epoch = ClientEpochState::new();
     let packet = epoch.next_move_packet(
-        MoveMode::World { pos: [1.0, 0.0, 0.0], vel: [1.0, 0.0, 0.0] },
+        MoveMode::World {
+            pos: [1.0, 0.0, 0.0],
+            vel: [1.0, 0.0, 0.0],
+        },
         (0.0, 0.0),
         true,
     );
     let player_move_chan = client.channels().player_move;
     if let Some(endpoint) = client.endpoint() {
         client_send(endpoint, player_move_chan, &packet);
-        println!("→ 客户端上行移动包 seq={} epoch={}", packet.seq, packet.base_epoch);
+        println!(
+            "→ 客户端上行移动包 seq={} epoch={}",
+            packet.seq, packet.base_epoch
+        );
     }
 
     // 服务器 drain 移动包（epoch 一致 → 接受）。
@@ -57,7 +63,10 @@ fn main() {
     if let Some(endpoint) = server.endpoint() {
         let received = server_drain::<PlayerMovePacket>(endpoint, server_move_chan);
         for (session, pkt) in received {
-            println!("← 服务器收到会话 {session} 移动包 seq={} on_ground={}", pkt.seq, pkt.on_ground);
+            println!(
+                "← 服务器收到会话 {session} 移动包 seq={} on_ground={}",
+                pkt.seq, pkt.on_ground
+            );
         }
     }
 }

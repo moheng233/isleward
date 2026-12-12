@@ -20,10 +20,10 @@
 //! 粗格位图整块跳空与高度跳跃表曾实验（2026-08-08 基准）为净负优化已
 //! 移除——固定开销（O(n²/64) 重建 / O(n²) 预计算）超出稀疏跳空收益。
 
-use bitvec::prelude::*;
 use crate::consts::{DefaultRegionProfile, RegionProfile};
 use crate::surface_ir::codec::{MergeKeyId, SurfaceRecord};
 use crate::surface_ir::family::SurfaceFamily;
+use bitvec::prelude::*;
 
 /// 最大/默认区域 profile 的每轴体素数（平面边长）。
 ///
@@ -283,9 +283,7 @@ fn canonical_greedy<P: RegionProfile>(grid: &PlaneGrid<P>) -> Vec<SurfaceRecord>
             // keys 连续跨度联立取 min（锚点本身未覆盖且 key 相同，≥ 1）。
             let free_span = covered_free_span(row_words, column, n);
             let mut same_key_span = 0;
-            while column + same_key_span < n
-                && grid.keys[row * n + column + same_key_span] == key
-            {
+            while column + same_key_span < n && grid.keys[row * n + column + same_key_span] == key {
                 same_key_span += 1;
             }
             let width = free_span.min(same_key_span);
@@ -515,11 +513,7 @@ mod tests {
 
     /// 把记录栅格化回 `axis` 边长的主序键数组；同时校验每条记录按 `profile`
     /// 可编码、不越界、无重叠。
-    fn rasterize(
-        records: &[SurfaceRecord],
-        axis: usize,
-        profile: MergeProfile,
-    ) -> Vec<MergeKeyId> {
+    fn rasterize(records: &[SurfaceRecord], axis: usize, profile: MergeProfile) -> Vec<MergeKeyId> {
         let mut keys = vec![MergeKeyId::EMPTY; axis * axis];
         for record in records {
             record.encode(profile).expect("记录必须可编码");
@@ -705,14 +699,7 @@ mod tests {
         let a = key(1);
         let b = key(2);
         for row in 0..4 {
-            fill(
-                &mut grid,
-                &[
-                    (row, 0, a),
-                    (row, 1, a),
-                    (row, 2, b),
-                ],
-            );
+            fill(&mut grid, &[(row, 0, a), (row, 1, a), (row, 2, b)]);
         }
         let records = merge_plane(&grid, MergeMode::RunMerge);
         assert_eq!(
@@ -854,9 +841,7 @@ mod tests {
             PlaneCellError::AlreadyOccupied
         );
         assert_eq!(
-            g_unchecked
-                .set_cell_unchecked(2, 3, second)
-                .unwrap_err(),
+            g_unchecked.set_cell_unchecked(2, 3, second).unwrap_err(),
             PlaneCellError::AlreadyOccupied
         );
         assert_eq!(g_checked.cell(2, 3), Some(first));

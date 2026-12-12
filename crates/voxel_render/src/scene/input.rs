@@ -763,8 +763,8 @@ impl CellInvalidationCursor {
                             result = self.push_candidate(&mut cells, CellCoord(block));
                             for offset in super::FACE_OFFSETS {
                                 if result.is_ok() {
-                                    result = self
-                                        .push_candidate(&mut cells, CellCoord(block + offset));
+                                    result =
+                                        self.push_candidate(&mut cells, CellCoord(block + offset));
                                 }
                             }
                         }
@@ -1456,7 +1456,10 @@ mod tests {
         write(&mut model, IVec3::splat(4), Symbol::new(1, 1));
         let previous = baseline(&model);
         let neighbor = CellCoord(IVec3::X);
-        let old_config = BuildConfig { revision: 5, ..BuildConfig::default() };
+        let old_config = BuildConfig {
+            revision: 5,
+            ..BuildConfig::default()
+        };
         let active = HashMap::from([(
             neighbor,
             (

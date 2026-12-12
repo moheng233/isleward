@@ -44,12 +44,10 @@ use voxel::surface_ir::codec::{
     KeyTable, MergeKey, MergeKeyId, RecordError, RenderClass, SurfaceRecord,
 };
 use voxel::surface_ir::family::{SurfaceFamily, SurfaceFamilyInfo};
-use voxel::surface_ir::template::{complementary_can_upgrade, TemplateInstance};
-use voxel::{
-    BLOCK_SIZE, MergeProfile, ModelVersion, Slot, Symbol, ADJACENCY, SHAPE_FACES,
-};
+use voxel::surface_ir::template::{TemplateInstance, complementary_can_upgrade};
+use voxel::{ADJACENCY, BLOCK_SIZE, MergeProfile, ModelVersion, SHAPE_FACES, Slot, Symbol};
 
-use crate::cpu::journal::{is_axial_family, BuildToken, PlaneKey};
+use crate::cpu::journal::{BuildToken, PlaneKey, is_axial_family};
 
 /// 存储层每轴区域体素数（256³，journal 投影坐标域；仅用于换算）。
 const STORAGE_REGION_VOXELS: i32 = voxel::STORAGE_REGION_BLOCKS_AXIS as i32 * BLOCK_SIZE as i32;
@@ -588,8 +586,7 @@ fn scan_plane_keys(
                     (_, FaceOcclusion::Complementary) => {
                         let n_key = merge_key(n_sym);
                         let occ_neighbor = if is_pos {
-                            ADJACENCY
-                                .occlusion_four_state_neg(n_sym.shape(), c.shape(), n_axis)
+                            ADJACENCY.occlusion_four_state_neg(n_sym.shape(), c.shape(), n_axis)
                         } else {
                             ADJACENCY.occlusion_four_state(n_sym.shape(), c.shape(), n_axis)
                         };
@@ -797,14 +794,8 @@ fn build_one_plane(
     let axis = profile.voxels_axis() as usize;
     let axis_idx = face_bit_for(family).trailing_zeros() as usize;
     let is_pos = is_pos_face(family);
-    let (keys, templates, _key_set) = scan_plane_keys(
-        &reader,
-        family,
-        merge_layer,
-        axis,
-        axis_idx,
-        is_pos,
-    );
+    let (keys, templates, _key_set) =
+        scan_plane_keys(&reader, family, merge_layer, axis, axis_idx, is_pos);
     // MergeKey 矩阵 → 批次临时 ID 矩阵（HashMap 仅用于临时相等性查找，最终
     // ID 由 KeyTable::canonicalize 决定——见 build_rects）。
     let mut temp_ids: HashMap<MergeKey, u16> = HashMap::new();
@@ -895,15 +886,11 @@ pub fn build_rects(task: RectBuildTask) -> Result<RectBuildBatch, RectBuildError
     for mut o in outputs {
         for rec in &mut o.rects {
             let mk = o.merge_keys[rec.key.0 as usize];
-            rec.key = key_table
-                .id(mk)
-                .expect("本批次键必在规范表内");
+            rec.key = key_table.id(mk).expect("本批次键必在规范表内");
         }
         for t in &mut o.templates {
             let mk = o.merge_keys[t.key.0 as usize];
-            t.key = key_table
-                .id(mk)
-                .expect("本批次键必在规范表内");
+            t.key = key_table.id(mk).expect("本批次键必在规范表内");
         }
         planes_out.push(RectPlaneOutput {
             plane: o.plane,

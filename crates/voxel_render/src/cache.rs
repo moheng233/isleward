@@ -173,17 +173,29 @@ impl MeshCache {
         let mut tiles: HashSet<I3> = HashSet::new();
         if self.tiles.is_empty() || target_v < old_version {
             target.for_each_block(|b, _| {
-                tiles.insert(I3::new(b.x >> TILE_SHIFT, b.y >> TILE_SHIFT, b.z >> TILE_SHIFT));
+                tiles.insert(I3::new(
+                    b.x >> TILE_SHIFT,
+                    b.y >> TILE_SHIFT,
+                    b.z >> TILE_SHIFT,
+                ));
             });
         } else if let Some(dirty_iter) = model.dirty_blocks_between(old_version, target) {
             for b in dirty_iter {
                 for ab in std::iter::once(b).chain(neighbors6(b)) {
-                    tiles.insert(I3::new(ab.x >> TILE_SHIFT, ab.y >> TILE_SHIFT, ab.z >> TILE_SHIFT));
+                    tiles.insert(I3::new(
+                        ab.x >> TILE_SHIFT,
+                        ab.y >> TILE_SHIFT,
+                        ab.z >> TILE_SHIFT,
+                    ));
                 }
             }
         } else {
             target.for_each_block(|b, _| {
-                tiles.insert(I3::new(b.x >> TILE_SHIFT, b.y >> TILE_SHIFT, b.z >> TILE_SHIFT));
+                tiles.insert(I3::new(
+                    b.x >> TILE_SHIFT,
+                    b.y >> TILE_SHIFT,
+                    b.z >> TILE_SHIFT,
+                ));
             });
         }
         // 按瓦片坐标排序入队：任务拾取顺序固定，跨运行一致。
@@ -277,7 +289,11 @@ mod tests {
         let mut map = HashMap::new();
         let mut tiles: HashSet<I3> = HashSet::new();
         version.for_each_block(|b, _| {
-            tiles.insert(I3::new(b.x >> TILE_SHIFT, b.y >> TILE_SHIFT, b.z >> TILE_SHIFT));
+            tiles.insert(I3::new(
+                b.x >> TILE_SHIFT,
+                b.y >> TILE_SHIFT,
+                b.z >> TILE_SHIFT,
+            ));
         });
         for t in tiles {
             if let Some(m) = bake_tile(version, t) {
@@ -295,7 +311,10 @@ mod tests {
             assert_eq!(got.quads, expected.quads, "瓦片 {t:?} quad 数不一致");
             assert_eq!(got.buckets, expected.buckets, "瓦片 {t:?} 顶点字不一致");
             for d in 0..6 {
-                assert_eq!(got.index[d], expected.index[d], "瓦片 {t:?} 方向 {d} 索引不一致");
+                assert_eq!(
+                    got.index[d], expected.index[d],
+                    "瓦片 {t:?} 方向 {d} 索引不一致"
+                );
             }
         }
     }
@@ -325,7 +344,11 @@ mod tests {
         let v1 = model.snapshot();
         let mut cache = MeshCache::new();
         let s1 = cache.bake_all(&model, &v1);
-        assert_eq!(s1.mode, BakeMode::Incremental, "首次烘焙（空缓存）应从空状态构建");
+        assert_eq!(
+            s1.mode,
+            BakeMode::Incremental,
+            "首次烘焙（空缓存）应从空状态构建"
+        );
         assert_eq!(cache.baked_version(), v1.version());
         assert_cache_matches(&cache, &oracle(&v1));
 
@@ -373,10 +396,7 @@ mod tests {
         let v2 = model.snapshot();
         cache.bake_all(&model, &v2);
         let v2_t1 = cache.tile(I3::new(1, 0, 0)).unwrap();
-        assert_ne!(
-            v2_t1.quads, v1_t1.quads,
-            "相邻瓦片的 mesh 应因遮挡变化"
-        );
+        assert_ne!(v2_t1.quads, v1_t1.quads, "相邻瓦片的 mesh 应因遮挡变化");
         assert_cache_matches(&cache, &oracle(&v2));
     }
 
@@ -513,4 +533,3 @@ mod tests {
         assert_eq!(m.index.iter().map(|i| i.len()).sum::<usize>(), 6);
     }
 }
-

@@ -14,8 +14,7 @@ pub struct AudioContext {
 
 impl AudioContext {
     pub(crate) fn new() -> Result<Self, BootError> {
-        let sink = DeviceSinkBuilder::open_default_sink()
-            .map_err(AudioError::from)?;
+        let sink = DeviceSinkBuilder::open_default_sink().map_err(AudioError::from)?;
         Ok(Self { sink })
     }
 
@@ -201,4 +200,3 @@ impl std::fmt::Debug for Source {
             .finish_non_exhaustive()
     }
 }
-

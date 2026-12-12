@@ -78,8 +78,7 @@ fn main() {
     let chunk = {
         let mut edit = Chunk::empty().begin_edit();
         edit.set(0, 0, 0, DIRT).expect("单符号不会 TableFull");
-        edit
-            .set(1, 0, 0, Symbol::new(Shape::RampUpXNeg as u8, 2))
+        edit.set(1, 0, 0, Symbol::new(Shape::RampUpXNeg as u8, 2))
             .expect("单符号不会 TableFull");
         edit.publish()
     };

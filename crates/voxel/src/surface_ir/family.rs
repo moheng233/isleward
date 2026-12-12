@@ -488,28 +488,40 @@ mod tests {
     fn project_rejects_out_of_domain_coordinates() {
         use crate::consts::MergeProfile;
         // PosX：u=Y、v=Z；Profile32 下平面内坐标 ≥ 32 拒绝。
-        assert!(SurfaceFamily::PosX
-            .project([0, 32, 0], MergeProfile::Profile32)
-            .is_none());
-        assert!(SurfaceFamily::PosX
-            .project([0, 0, 32], MergeProfile::Profile32)
-            .is_none());
+        assert!(
+            SurfaceFamily::PosX
+                .project([0, 32, 0], MergeProfile::Profile32)
+                .is_none()
+        );
+        assert!(
+            SurfaceFamily::PosX
+                .project([0, 0, 32], MergeProfile::Profile32)
+                .is_none()
+        );
         // 平面内负坐标拒绝。
-        assert!(SurfaceFamily::PosX
-            .project([0, -1, 0], MergeProfile::Profile32)
-            .is_none());
+        assert!(
+            SurfaceFamily::PosX
+                .project([0, -1, 0], MergeProfile::Profile32)
+                .is_none()
+        );
         // 法线轴体素坐标越域：体素层 32 越出 voxel 域 `[0, 32)`。+X 面会
         // 编码为面层 33 > 32；-X 面编码为面层 32 恰在面层域上界（32 == 32），
         // 但体素坐标本身已越域，同样拒绝。
-        assert!(SurfaceFamily::PosX
-            .project([32, 0, 0], MergeProfile::Profile32)
-            .is_none());
-        assert!(SurfaceFamily::NegX
-            .project([32, 0, 0], MergeProfile::Profile32)
-            .is_none());
+        assert!(
+            SurfaceFamily::PosX
+                .project([32, 0, 0], MergeProfile::Profile32)
+                .is_none()
+        );
+        assert!(
+            SurfaceFamily::NegX
+                .project([32, 0, 0], MergeProfile::Profile32)
+                .is_none()
+        );
         // Profile256 下同坐标在域内。
-        assert!(SurfaceFamily::PosX
-            .project([0, 32, 0], MergeProfile::Profile256)
-            .is_some());
+        assert!(
+            SurfaceFamily::PosX
+                .project([0, 32, 0], MergeProfile::Profile256)
+                .is_some()
+        );
     }
 }

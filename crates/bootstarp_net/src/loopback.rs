@@ -34,7 +34,10 @@ struct Mailbox {
 
 impl Mailbox {
     fn new() -> Self {
-        Mailbox { ready: VecDeque::new(), pending: VecDeque::new() }
+        Mailbox {
+            ready: VecDeque::new(),
+            pending: VecDeque::new(),
+        }
     }
 
     /// 投递一条消息（注入延迟则暂存，否则直接就绪）。
@@ -42,7 +45,11 @@ impl Mailbox {
         if delay.is_zero() {
             self.ready.push_back((channel, bytes));
         } else {
-            self.pending.push_back(PendingMessage { channel, bytes, deliver_at: now + delay });
+            self.pending.push_back(PendingMessage {
+                channel,
+                bytes,
+                deliver_at: now + delay,
+            });
         }
     }
 
@@ -94,7 +101,11 @@ impl LoopbackServer {
         }
         let delay = self.link.delay;
         let now = Instant::now();
-        self.link.client_box.lock().expect("client_box 中毒").deliver(channel, bytes, now, delay);
+        self.link
+            .client_box
+            .lock()
+            .expect("client_box 中毒")
+            .deliver(channel, bytes, now, delay);
     }
 
     /// 向客户端广播（回环只有一个对端，与 `send_bytes` 相同）。
@@ -106,7 +117,11 @@ impl LoopbackServer {
     pub fn drain_incoming(&mut self) -> Vec<(u64, ChannelId, Vec<u8>)> {
         let now = Instant::now();
         let mut box_guard = self.link.server_box.lock().expect("server_box 中毒");
-        box_guard.drain_ready(now).into_iter().map(|(c, b)| (LOOPBACK_SESSION_ID, c, b)).collect()
+        box_guard
+            .drain_ready(now)
+            .into_iter()
+            .map(|(c, b)| (LOOPBACK_SESSION_ID, c, b))
+            .collect()
     }
 
     /// 当前已连接会话（回环恒有一个对端）。
@@ -133,7 +148,11 @@ impl LoopbackClient {
         }
         let delay = self.link.delay;
         let now = Instant::now();
-        self.link.server_box.lock().expect("server_box 中毒").deliver(channel, bytes, now, delay);
+        self.link
+            .server_box
+            .lock()
+            .expect("server_box 中毒")
+            .deliver(channel, bytes, now, delay);
     }
 
     /// drain 本端已就绪的入站消息（`loopback_pair` 的 server → client 方向）。
@@ -171,7 +190,10 @@ pub fn loopback_pair_with(delay: Duration, packet_loss: f64) -> (LoopbackServer,
         packet_loss,
     });
     (
-        LoopbackServer { link: Arc::clone(&link), _marker: () },
+        LoopbackServer {
+            link: Arc::clone(&link),
+            _marker: (),
+        },
         LoopbackClient { link },
     )
 }
@@ -188,7 +210,10 @@ pub fn threaded_loopback_pair() -> (LoopbackServer, LoopbackClient) {
         packet_loss: 0.0,
     });
     (
-        LoopbackServer { link: Arc::clone(&link), _marker: () },
+        LoopbackServer {
+            link: Arc::clone(&link),
+            _marker: (),
+        },
         LoopbackClient { link },
     )
 }
@@ -199,7 +224,10 @@ mod tests {
     use crate::channel::ChannelId;
 
     fn chan(index: u8) -> ChannelId {
-        ChannelId { index, fingerprint: 0xABCD }
+        ChannelId {
+            index,
+            fingerprint: 0xABCD,
+        }
     }
 
     #[test]

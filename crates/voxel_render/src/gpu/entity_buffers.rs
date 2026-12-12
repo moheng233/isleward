@@ -380,7 +380,9 @@ pub struct RetiredQueue<T> {
 impl<T> Default for RetiredQueue<T> {
     fn default() -> Self {
         // 手动实现：derive 会给 `T: Default` 加约束，本结构不需要。
-        Self { pending: Vec::new() }
+        Self {
+            pending: Vec::new(),
+        }
     }
 }
 
@@ -429,9 +431,9 @@ impl<T> RetiredQueue<T> {
 mod tests {
     use super::*;
     use crate::gpu::test_support::headless::HeadlessContext;
-    use voxel::surface_ir::codec::{MergeKeyId, RenderClass, SurfaceRecord};
-    use voxel::surface_ir::SurfaceFamily;
     use voxel::MergeProfile;
+    use voxel::surface_ir::SurfaceFamily;
+    use voxel::surface_ir::codec::{MergeKeyId, RenderClass, SurfaceRecord};
 
     /// 构造 BuildToken（测试助手）。
     fn token(source_id: u64, target: u64, dep: u64, epoch: u64) -> BuildToken {
@@ -562,7 +564,8 @@ mod tests {
         let template = sample_template(3);
         let key_table = sample_key_table();
         let tok = token(7, 42, 41, 3);
-        let bufs = GpuEntityBuffers::build(&ctx.device, &ctx.queue, &rects, &template, &key_table, tok);
+        let bufs =
+            GpuEntityBuffers::build(&ctx.device, &ctx.queue, &rects, &template, &key_table, tok);
 
         assert_eq!(bufs.rect_count, 3);
         assert_eq!(bufs.rect_buffer.size(), 3 * 8);
@@ -745,7 +748,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             .read_back(&dst, word_count as u64 * 4)
             .expect("读回必须成功");
         let read_back: &[RecordWords] = bytemuck::cast_slice(&bytes);
-        assert_eq!(read_back, rects.as_slice(), "矩形记录逐字读回必须与输入一致");
+        assert_eq!(
+            read_back,
+            rects.as_slice(),
+            "矩形记录逐字读回必须与输入一致"
+        );
     }
 
     /// token 匹配时 building 原子交换为 active，旧 active 返回待回收。
@@ -772,9 +779,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         state.building = Some(build_empty(&ctx, building_tok));
         state.lod_level = LodLevel::Lod1;
 
-        let retired = state
-            .commit_building(7, 41, 3)
-            .expect("令牌匹配应提交成功");
+        let retired = state.commit_building(7, 41, 3).expect("令牌匹配应提交成功");
         assert_eq!(state.state, EntityRenderStateKind::Active);
         assert_eq!(state.active.as_ref().unwrap().token, building_tok);
         assert!(state.building.is_none(), "交换后 building 必须清空");

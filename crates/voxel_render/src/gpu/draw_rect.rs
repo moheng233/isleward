@@ -289,7 +289,12 @@ impl RectDrawPipeline {
         view_proj: [[f32; 4]; 4],
         camera_pos: [f32; 4],
     ) -> wgpu::Buffer {
-        Self::create_instance_uniform_buffer(device, view_proj, camera_pos, glam::Mat4::IDENTITY.to_cols_array_2d())
+        Self::create_instance_uniform_buffer(
+            device,
+            view_proj,
+            camera_pos,
+            glam::Mat4::IDENTITY.to_cols_array_2d(),
+        )
     }
 
     pub fn create_instance_uniform_buffer(
@@ -305,16 +310,25 @@ impl RectDrawPipeline {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        buffer.slice(..).get_mapped_range_mut().expect("新建 uniform 缓冲的映射必须可用")
+        buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("新建 uniform 缓冲的映射必须可用")
             .copy_from_slice(bytemuck::cast_slice(&data));
         buffer.unmap();
         buffer
     }
 
     pub fn instance_uniform_data(
-        view_proj: [[f32; 4]; 4], camera_pos: [f32; 4], local_to_world: [[f32; 4]; 4],
+        view_proj: [[f32; 4]; 4],
+        camera_pos: [f32; 4],
+        local_to_world: [[f32; 4]; 4],
     ) -> [f32; 36] {
-        bytemuck::cast(crate::gpu::abi::DrawUniform { view_proj, camera_pos, local_to_world })
+        bytemuck::cast(crate::gpu::abi::DrawUniform {
+            view_proj,
+            camera_pos,
+            local_to_world,
+        })
     }
 
     /// 创建帧级 bind group：binding0 = frame uniform、binding1 = rects、
@@ -476,10 +490,10 @@ mod tests {
     use crate::gpu::gbuffer::GBuffer;
     use crate::gpu::test_support::headless::HeadlessContext;
     use voxel::MergeProfile;
+    use voxel::surface_ir::SurfaceFamily;
     use voxel::surface_ir::codec::{
         KeyTable, MergeKey, MergeKeyId, RecordWords, RenderClass, SurfaceRecord,
     };
-    use voxel::surface_ir::SurfaceFamily;
 
     /// 无 GPU 环境跳过并打印原因（headless 基建的降级约定）。
     fn headless_or_skip() -> Option<HeadlessContext> {
@@ -563,7 +577,10 @@ mod tests {
     fn rects_words(rects: &[SurfaceRecord]) -> Vec<RecordWords> {
         rects
             .iter()
-            .map(|r| r.encode(MergeProfile::Profile256).expect("测试记录必须可编码"))
+            .map(|r| {
+                r.encode(MergeProfile::Profile256)
+                    .expect("测试记录必须可编码")
+            })
             .collect()
     }
 
@@ -591,7 +608,8 @@ mod tests {
         pipeline: &RectDrawPipeline,
         bind_group: &wgpu::BindGroup,
         entity: &GpuEntityBuffers,
-    ) {        let mut encoder = ctx
+    ) {
+        let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
@@ -1110,7 +1128,13 @@ mod tests {
             .read_back_texture(gb.color_textures()[0], gb.size(), 4)
             .unwrap();
         let [r, g, b] = hash_rgb(2);
-        assert!(pixels.as_chunks::<4>().0.iter().all(|px| *px == [r, g, b, 2]));
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [r, g, b, 2])
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1290,11 +1314,7 @@ mod tests {
                         "({x},{y}) 应在矩形内（16×16 体素 → 32×32 像素）"
                     );
                 } else {
-                    assert_eq!(
-                        px,
-                        &[0, 0, 0, 255],
-                        "({x},{y}) 应在矩形外（clear 色）"
-                    );
+                    assert_eq!(px, &[0, 0, 0, 255], "({x},{y}) 应在矩形外（clear 色）");
                 }
             }
         }
@@ -1489,8 +1509,7 @@ mod tests {
                     interior += 1;
                 } else {
                     assert_eq!(
-                        px,
-                        &clear,
+                        px, &clear,
                         "非 clear 像素 ({x},{y}) 必须是亮黄边或材质 2 填充色：{px:?}"
                     );
                 }
@@ -1574,13 +1593,27 @@ mod tests {
             cull_pipeline.create_bind_group(&ctx.device, &frame_buf, &entity, &cull_frame);
         // indirect 路径的 draw bind group：visible_ids = cull 产出的
         // visible_buffer（实例重映射的关键接线），填充/线框共用同一重映射。
-        let fill_bind = fill_pipeline
-            .create_bind_group(&ctx.device, &frame_buf, &entity, &cull_frame.visible_buffer);
-        let wire_bind = wire_pipeline
-            .create_bind_group(&ctx.device, &frame_buf, &entity, &cull_frame.visible_buffer);
+        let fill_bind = fill_pipeline.create_bind_group(
+            &ctx.device,
+            &frame_buf,
+            &entity,
+            &cull_frame.visible_buffer,
+        );
+        let wire_bind = wire_pipeline.create_bind_group(
+            &ctx.device,
+            &frame_buf,
+            &entity,
+            &cull_frame.visible_buffer,
+        );
 
         // cull：可见集合 {1}（非前缀）+ args {6,1,0,0}。
-        run_cull(&ctx, &cull_pipeline, &cull_bind, &mut cull_frame, words.len() as u32);
+        run_cull(
+            &ctx,
+            &cull_pipeline,
+            &cull_bind,
+            &mut cull_frame,
+            words.len() as u32,
+        );
         let args_bytes = ctx
             .read_back(&cull_frame.indirect_buffer, 16)
             .expect("读回 indirect args 必须成功");
@@ -1598,7 +1631,13 @@ mod tests {
 
         // pass 1：填充（clear，indirect）；pass 2：线框叠加（Load，indirect）。
         let gb = GBuffer::new(&ctx.device, 64, 64);
-        render_indirect_rects(&ctx, &gb, &fill_pipeline, &fill_bind, &cull_frame.indirect_buffer);
+        render_indirect_rects(
+            &ctx,
+            &gb,
+            &fill_pipeline,
+            &fill_bind,
+            &cull_frame.indirect_buffer,
+        );
         render_wireframe_indirect_overlay(
             &ctx,
             &gb,
@@ -1634,16 +1673,14 @@ mod tests {
                 } else if (0..32).contains(&x) && (32..64).contains(&y) {
                     // r1 填充区内部（非线框像素）：必须是材质 2 填充色。
                     assert_eq!(
-                        px,
-                        &fill_px,
+                        px, &fill_px,
                         "可见矩形 r1 区域 ({x},{y}) 必须是亮黄边或材质 2 填充色：{px:?}"
                     );
                     interior += 1;
                 } else {
                     // 真正被剔除区（r0/r2 的屏幕位置及其余区域）：必须为 clear。
                     assert_eq!(
-                        px,
-                        &clear,
+                        px, &clear,
                         "被剔除矩形区域 ({x},{y}) 必须为 clear（非前缀集合下线框/填充 \
                          都只作用于 visible_ids 指定的矩形）"
                     );

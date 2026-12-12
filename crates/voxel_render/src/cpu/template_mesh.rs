@@ -33,7 +33,7 @@
 //! 按 `instances` 输入顺序展开（调用方已按 `sort_key` 稳定排序），单线程、
 //! 无并行聚合，同输入必同输出（逐字节）。
 
-use voxel::shape::{TemplateTriangle, SHAPE_FACES, SHAPE_TEMPLATES};
+use voxel::shape::{SHAPE_FACES, SHAPE_TEMPLATES, TemplateTriangle};
 use voxel::surface_ir::TemplateInstance;
 
 /// 模板网格顶点（CPU 侧预展开；Phase C GPU POD 可零成本复用）。
@@ -124,12 +124,12 @@ fn triangle_uvs(tri: &TemplateTriangle) -> [[f32; 2]; 3] {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_template_mesh, CpuTemplateMesh};
+    use super::{CpuTemplateMesh, build_template_mesh};
     use glam::Vec3;
-    use voxel::shape::{SHAPE_FACES, SHAPE_TEMPLATES};
-    use voxel::surface_ir::codec::MergeKeyId;
-    use voxel::surface_ir::TemplateInstance;
     use voxel::Shape;
+    use voxel::shape::{SHAPE_FACES, SHAPE_TEMPLATES};
+    use voxel::surface_ir::TemplateInstance;
+    use voxel::surface_ir::codec::MergeKeyId;
 
     fn instance(shape: u8, mask: u16, position: [u16; 3], key: u16) -> TemplateInstance {
         TemplateInstance {
@@ -214,7 +214,11 @@ mod tests {
                     position[1] as f32 + v.y,
                     position[2] as f32 + v.z,
                 ];
-                assert_eq!(mesh.vertices[3 * k + j].position, want, "三角形 {k} 顶点 {j}");
+                assert_eq!(
+                    mesh.vertices[3 * k + j].position,
+                    want,
+                    "三角形 {k} 顶点 {j}"
+                );
             }
         }
         // 8 个格角全覆盖。
@@ -259,7 +263,8 @@ mod tests {
                     position[2] as f32 + v.z,
                 ];
                 assert_eq!(
-                    mesh.vertices[3 * k + j].position, want,
+                    mesh.vertices[3 * k + j].position,
+                    want,
                     "shape {shape} mask {mask:#06x} 三角形 {ti} 顶点 {j}"
                 );
             }
@@ -298,9 +303,11 @@ mod tests {
             assert_eq!(mesh.vertices.len(), 3 * tpl.triangles.len());
             assert_eq!(mesh.indices.len(), 3 * tpl.triangles.len());
             // 网格质心（顶点平均；发射全量 = 模板 + 平移，方向判定与模板一致）。
-            let centroid = mesh.vertices.iter().fold(Vec3::ZERO, |acc, v| {
-                acc + vec3(v.position)
-            }) / mesh.vertices.len() as f32;
+            let centroid = mesh
+                .vertices
+                .iter()
+                .fold(Vec3::ZERO, |acc, v| acc + vec3(v.position))
+                / mesh.vertices.len() as f32;
             for k in 0..tpl.triangles.len() {
                 let a = vec3(mesh.vertices[3 * k].position);
                 let b = vec3(mesh.vertices[3 * k + 1].position);
@@ -316,7 +323,11 @@ mod tests {
             // 顶点法线字段为单位长度。
             for v in &mesh.vertices {
                 let len = vec3(v.normal).length();
-                assert!((len - 1.0).abs() < 1e-4, "{} 顶点法线非单位（len={len}）", s.name());
+                assert!(
+                    (len - 1.0).abs() < 1e-4,
+                    "{} 顶点法线非单位（len={len}）",
+                    s.name()
+                );
             }
         }
     }
@@ -331,7 +342,11 @@ mod tests {
                 let b = vec3(mesh.vertices[3 * k + 1].position);
                 let c = vec3(mesh.vertices[3 * k + 2].position);
                 let area2 = (b - a).cross(c - a).length_squared();
-                assert!(area2 > 1e-12, "{} 三角形 {k} 退化（area2={area2:e}）", s.name());
+                assert!(
+                    area2 > 1e-12,
+                    "{} 三角形 {k} 退化（area2={area2:e}）",
+                    s.name()
+                );
             }
         }
     }
@@ -355,7 +370,8 @@ mod tests {
     fn material_preserves_full_key_index() {
         let keys = [0u16, 1, 0x12, 255, 256, 300, 0x1234, 0x1334, u16::MAX];
         for &key in &keys {
-            let mesh = build_template_mesh(&[instance(Shape::Full as u8, 0b111111, [1, 1, 1], key)]);
+            let mesh =
+                build_template_mesh(&[instance(Shape::Full as u8, 0b111111, [1, 1, 1], key)]);
             assert!(!mesh.vertices.is_empty(), "key {key:#06x} 不应为空");
             for v in &mesh.vertices {
                 assert_eq!(v.material, key, "key {key:#06x} 必须无损");

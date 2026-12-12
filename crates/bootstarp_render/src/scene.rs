@@ -407,12 +407,19 @@ mod tests {
     #[test]
     fn exhausted_generation_retires_slot_without_wrapping() {
         let mut scene = Scene::default();
-        let handle = scene.register(LogicalEntityId(1), RigidPose::default()).unwrap();
+        let handle = scene
+            .register(LogicalEntityId(1), RigidPose::default())
+            .unwrap();
         scene.slots[handle.slot as usize].generation = u64::MAX;
-        let exhausted = RenderHandle { slot: handle.slot, generation: u64::MAX };
+        let exhausted = RenderHandle {
+            slot: handle.slot,
+            generation: u64::MAX,
+        };
         scene.identities.insert(LogicalEntityId(1), exhausted);
         scene.remove(exhausted).unwrap();
-        let replacement = scene.register(LogicalEntityId(1), RigidPose::default()).unwrap();
+        let replacement = scene
+            .register(LogicalEntityId(1), RigidPose::default())
+            .unwrap();
         assert_ne!(replacement.slot, exhausted.slot);
         assert!(scene.get(exhausted).is_err());
         assert!(scene.get(handle).is_err());

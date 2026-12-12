@@ -45,7 +45,7 @@ use voxel::surface_ir::merge::MergeMode;
 use voxel::surface_ir::region::CpuRegionSurface;
 use voxel::{Chunk, MergeProfile, ModelVersion, Symbol, VoxelModel};
 
-use crate::cpu::oracle::{build_region_surface, OracleError};
+use crate::cpu::oracle::{OracleError, build_region_surface};
 
 /// LOD1 profile 映射：源 profile 的半档（`voxels_axis` 减半）。
 ///

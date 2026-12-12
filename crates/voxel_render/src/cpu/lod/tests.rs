@@ -21,7 +21,9 @@ fn full_rects(surface: &CpuRegionSurface, family: SurfaceFamily, layer: i16) -> 
         .faces
         .iter()
         .filter_map(|f| match &f.geometry {
-            CpuFaceGeometry::FullRect(rec) if f.family == family && rec.layer == layer => Some(*rec),
+            CpuFaceGeometry::FullRect(rec) if f.family == family && rec.layer == layer => {
+                Some(*rec)
+            }
             _ => None,
         })
         .collect()
@@ -69,10 +71,22 @@ fn assert_rect_scaled(lod1: &SurfaceRecord, lod0: &SurfaceRecord) {
 /// 四档 profile 的 LOD1 映射（256→128、128→64、64→32、32→32 不降级）。
 #[test]
 fn lod1_profile_downgrades() {
-    assert_eq!(lod1_profile(MergeProfile::Profile256), MergeProfile::Profile128);
-    assert_eq!(lod1_profile(MergeProfile::Profile128), MergeProfile::Profile64);
-    assert_eq!(lod1_profile(MergeProfile::Profile64), MergeProfile::Profile32);
-    assert_eq!(lod1_profile(MergeProfile::Profile32), MergeProfile::Profile32);
+    assert_eq!(
+        lod1_profile(MergeProfile::Profile256),
+        MergeProfile::Profile128
+    );
+    assert_eq!(
+        lod1_profile(MergeProfile::Profile128),
+        MergeProfile::Profile64
+    );
+    assert_eq!(
+        lod1_profile(MergeProfile::Profile64),
+        MergeProfile::Profile32
+    );
+    assert_eq!(
+        lod1_profile(MergeProfile::Profile32),
+        MergeProfile::Profile32
+    );
     // 半档后的区域边长逐档减半；Profile32 不降级（32 已是 1 区块）。
     assert_eq!(lod1_profile(MergeProfile::Profile256).voxels_axis(), 128);
     assert_eq!(lod1_profile(MergeProfile::Profile128).voxels_axis(), 64);
@@ -86,7 +100,8 @@ fn lod1_profile_downgrades() {
 fn thin_wall_survives_downsample() {
     let mut model = VoxelModel::empty();
     let mut e = model.begin_edit();
-    e.fill(I3::new(10, 0, 0), I3::new(10, 63, 63), sym(1, 5)).unwrap();
+    e.fill(I3::new(10, 0, 0), I3::new(10, 63, 63), sym(1, 5))
+        .unwrap();
     e.publish();
     let snapshot = model.snapshot();
 
@@ -97,8 +112,8 @@ fn thin_wall_survives_downsample() {
         "1 体素厚薄墙必须经膨胀保留（禁止多数票）"
     );
 
-    let surface =
-        build_lod1_region_surface(&snapshot, MergeProfile::Profile256, I3::ZERO).expect("LOD1 全量构建");
+    let surface = build_lod1_region_surface(&snapshot, MergeProfile::Profile256, I3::ZERO)
+        .expect("LOD1 全量构建");
     assert!(!surface.faces.is_empty(), "薄墙 LOD1 必须仍有矩形");
     // 墙面在 LOD1 域 x=5：NegX 面层 = 5（体素层），PosX 面层 = 6（体素层 + 1）。
     let neg = full_rects(&surface, SurfaceFamily::NegX, 5);
@@ -142,8 +157,8 @@ fn solid_box_rect_count_shrinks() {
         MergeMode::CanonicalGreedy,
     )
     .expect("LOD0 oracle");
-    let lod1 =
-        build_lod1_region_surface(&snapshot, MergeProfile::Profile256, I3::ZERO).expect("LOD1 全量构建");
+    let lod1 = build_lod1_region_surface(&snapshot, MergeProfile::Profile256, I3::ZERO)
+        .expect("LOD1 全量构建");
 
     assert!(lod1.templates.is_empty(), "boxify 后模板自然为空");
     // 六轴面一一对应且坐标 ×2（正方向面层 = 体素层 + 1，缩放后仍成立）。
@@ -183,8 +198,8 @@ fn solid_box_rect_count_shrinks() {
         MergeMode::CanonicalGreedy,
     )
     .expect("LOD0 oracle");
-    let lod1_b =
-        build_lod1_region_surface(&snapshot_b, MergeProfile::Profile256, I3::ZERO).expect("LOD1 全量构建");
+    let lod1_b = build_lod1_region_surface(&snapshot_b, MergeProfile::Profile256, I3::ZERO)
+        .expect("LOD1 全量构建");
     assert!(
         lod1_b.faces.len() < lod0_b.faces.len(),
         "LOD1 矩形数必须显著少于 LOD0：{} vs {}",
@@ -205,13 +220,15 @@ fn no_cracks_superset_property() {
     let mut model = VoxelModel::empty();
     let mut e = model.begin_edit();
     // 薄墙：x=20，y/z ∈ [8, 39]，1 体素厚整面。
-    e.fill(I3::new(20, 8, 8), I3::new(20, 39, 39), sym(1, 3)).unwrap();
+    e.fill(I3::new(20, 8, 8), I3::new(20, 39, 39), sym(1, 3))
+        .unwrap();
     // 斜坡（RampUpXPos，shape=2；voxel 半格形态代表）。
     e.set(I3::new(40, 30, 10), sym(2, 4)).unwrap();
     // 孤立体素。
     e.set(I3::new(50, 20, 50), sym(1, 6)).unwrap();
     // 3×3×3 小实心盒。
-    e.fill(I3::new(2, 2, 2), I3::new(4, 4, 4), sym(1, 7)).unwrap();
+    e.fill(I3::new(2, 2, 2), I3::new(4, 4, 4), sym(1, 7))
+        .unwrap();
     e.publish();
     let snapshot = model.snapshot();
 
@@ -230,8 +247,8 @@ fn no_cracks_superset_property() {
         }
     }
     // LOD1 全 boxify：无模板，且全部面为 FullRect。
-    let surface =
-        build_lod1_region_surface(&snapshot, MergeProfile::Profile64, I3::ZERO).expect("LOD1 全量构建");
+    let surface = build_lod1_region_surface(&snapshot, MergeProfile::Profile64, I3::ZERO)
+        .expect("LOD1 全量构建");
     assert!(surface.templates.is_empty(), "LOD1 全 boxify 模板自然为空");
     assert!(
         surface
@@ -283,9 +300,18 @@ fn empty_region_yields_empty_surface() {
     ] {
         let surface =
             build_lod1_region_surface(&snapshot, profile, I3::ZERO).expect("LOD1 全量构建");
-        assert!(surface.faces.is_empty(), "{profile:?} 空区域 faces 必须为空");
-        assert!(surface.templates.is_empty(), "{profile:?} 空区域 templates 必须为空");
-        assert!(surface.key_table.is_empty(), "{profile:?} 空区域键表必须为空");
+        assert!(
+            surface.faces.is_empty(),
+            "{profile:?} 空区域 faces 必须为空"
+        );
+        assert!(
+            surface.templates.is_empty(),
+            "{profile:?} 空区域 templates 必须为空"
+        );
+        assert!(
+            surface.key_table.is_empty(),
+            "{profile:?} 空区域键表必须为空"
+        );
     }
 }
 
@@ -294,15 +320,19 @@ fn empty_region_yields_empty_surface() {
 fn deterministic_same_snapshot() {
     let mut model = VoxelModel::empty();
     let mut e = model.begin_edit();
-    e.fill(I3::new(10, 0, 0), I3::new(10, 63, 63), sym(1, 5)).unwrap();
+    e.fill(I3::new(10, 0, 0), I3::new(10, 63, 63), sym(1, 5))
+        .unwrap();
     e.set(I3::new(40, 30, 10), sym(2, 4)).unwrap();
     e.set(I3::new(200, 100, 50), sym(1, 6)).unwrap();
-    e.fill(I3::new(128, 128, 128), I3::new(130, 130, 130), sym(1, 7)).unwrap();
+    e.fill(I3::new(128, 128, 128), I3::new(130, 130, 130), sym(1, 7))
+        .unwrap();
     e.publish();
     let snapshot = model.snapshot();
 
-    let a = build_lod1_region_surface(&snapshot, MergeProfile::Profile256, I3::ZERO).expect("构建 A");
-    let b = build_lod1_region_surface(&snapshot, MergeProfile::Profile256, I3::ZERO).expect("构建 B");
+    let a =
+        build_lod1_region_surface(&snapshot, MergeProfile::Profile256, I3::ZERO).expect("构建 A");
+    let b =
+        build_lod1_region_surface(&snapshot, MergeProfile::Profile256, I3::ZERO).expect("构建 B");
     // 两条独立全量构建路径：region/target_revision/key_table/faces/templates
     // 全部确定性可复现（key_table 为各自批内 canonical 表，逐字节一致）。
     assert_eq!(a, b, "同快照两次 LOD1 构建必须逐字节一致");

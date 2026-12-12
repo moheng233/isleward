@@ -341,23 +341,17 @@ mod tests {
         assert_eq!(gb.attachments.color_textures[0].width(), 32);
         assert_eq!(gb.attachments.color_textures[0].height(), 24);
         assert_ne!(
-            gb.attachments.color_textures[0],
-            old_tex,
+            gb.attachments.color_textures[0], old_tex,
             "resize 必须重建纹理"
         );
-        assert_ne!(
-            *gb.color_views()[0],
-            old_view,
-            "resize 必须重建视图"
-        );
+        assert_ne!(*gb.color_views()[0], old_view, "resize 必须重建视图");
 
         // 同尺寸 resize 是 no-op：纹理与视图保持原样。
         let same_tex = gb.attachments.color_textures[0].clone();
         let same_view = gb.color_views()[0].clone();
         gb.resize(&ctx.device, 32, 24);
         assert_eq!(
-            gb.attachments.color_textures[0],
-            same_tex,
+            gb.attachments.color_textures[0], same_tex,
             "同尺寸 resize 不得重建纹理"
         );
         assert_eq!(
@@ -387,7 +381,8 @@ mod tests {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        ctx.queue.write_buffer(&vb, 0, bytemuck::bytes_of(&vertices));
+        ctx.queue
+            .write_buffer(&vb, 0, bytemuck::bytes_of(&vertices));
 
         let mut encoder = ctx
             .device
@@ -417,7 +412,10 @@ mod tests {
         assert_eq!(a.len(), (size.width * size.height * 4) as usize);
         // 长度断言已保证是 4 的倍数，`as_chunks` 无 remainder（忽略 `.1`）。
         assert!(
-            a.as_chunks::<4>().0.iter().all(|px| *px == [51, 102, 153, 255]),
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [51, 102, 153, 255]),
             "GBuffer A 每个像素必须是 (0.2, 0.4, 0.6, 1.0) 的 8bit 量化"
         );
 
@@ -442,7 +440,10 @@ mod tests {
         assert_eq!(c.len(), (size.width * size.height * 4) as usize);
         // 长度断言已保证是 4 的倍数，`as_chunks` 无 remainder（忽略 `.1`）。
         assert!(
-            c.as_chunks::<4>().0.iter().all(|px| *px == [31, 71, 112, 255]),
+            c.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [31, 71, 112, 255]),
             "GBuffer C 每个像素必须是 (0.12, 0.28, 0.44, 1.0) 的 8bit 量化"
         );
     }

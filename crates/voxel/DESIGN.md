@@ -172,7 +172,7 @@ Storage
 | `Uniform(FullSymbol)` | 整个 32³ 为同一符号的完整实心立方体；不代表光学不透明 | 16 字节条目 |
 | `Chunk(Arc<Chunk>)` | 已发布的不可变区块快照 | 指针 |
 
-- 2026-12-09 收紧的不变量：只有 [`FullSymbol`](src/symbol.rs) 可以构造 `Uniform`。相同斜面整块填充仍合法，按实形存为 `Chunk`；`Chunk(c) ⇒ !c.is_empty()`。此处是原 `32³` 槽位，不是另一个 [Chunk16 原型](CPU_STORAGE.md)。
+- 2026-12-09 收紧的不变量：只有 [`FullSymbol`](src/symbol.rs) 可以构造 `Uniform`。相同斜面整块填充仍合法，按实形存为 `Chunk`；`Chunk(c) ⇒ !c.is_empty()`。此处是原 `32³` 槽位。
 - **升态**（编辑时按需）：Empty / Uniform → Chunk，事务内完成、版本号一并递增；**降态（Chunk → Uniform）当前不实现**——保持简单，注释标注为未来优化。
 - 内存纪律：Uniform 标签把「大面积同材质舱壁、山体腹地」折叠成 16 字节条目。
 

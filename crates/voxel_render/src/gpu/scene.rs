@@ -302,15 +302,6 @@ impl SceneRenderer {
     }
 
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &GBuffer) {
-        self.draw_timed(encoder, target, None);
-    }
-
-    pub fn draw_timed(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &GBuffer,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
-    ) {
         let colors = target.color_attachments(wgpu::Color::BLACK);
         let depth = target.depth_attachment();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -318,7 +309,7 @@ impl SceneRenderer {
             color_attachments: &colors,
             depth_stencil_attachment: Some(depth),
             occlusion_query_set: None,
-            timestamp_writes: timestamps,
+            timestamp_writes: None,
             multiview_mask: None,
         });
         self.draw_cells(&mut pass, &self.rect, &self.template);

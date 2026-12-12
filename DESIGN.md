@@ -2,7 +2,7 @@
 
 > 更新：2026-12-09。本文是游戏总架构入口；[《机械建造游戏现代渲染架构终版方案》](RENDERING.md)是其正式渲染规范。本文约束世界隔离、权威、数据所有权及模块边界；渲染算法、帧图、预算和 M1–M3 验收以该规范为准。
 > 目标 ≠ 现状。当前可运行的大岛路径是 CPU MeshCell → 共享几何页 → G-Buffer，已验证一部分可复用的驻留与发布机制。D 系列是迁移基线；D3 不是 M3。实际进度、设备与实测口径见 [STATUS](STATUS.md)，不能以该路径成绩认定终版里程碑通过。
-> [渲染模块计划的 M1 首切片](crates/voxel_render/PLAN.md#m1-slice)给出下一项交付；该计划的历史区保留旧网格方案。[存储模块设计](crates/voxel/DESIGN.md)描述现有 `32³` 实现，不规定终版树布局。
+> 后续研发按 [GPU Scene 计划](GPU_SCENE.md) 推进。[存储模块设计](crates/voxel/DESIGN.md)描述现有 `32³` 实现，不规定终版树布局。
 
 ## 1. 目标与决策
 
@@ -24,7 +24,7 @@
 | 2 | 5 座可见（2 座在近中距） | 100 台 | 常规游玩 |
 | 3 | 20 座（3 座近距交会，含停泊于两岛之间） | 300 台；动态变换实体 ≤ 8,192 | 最坏场景压测 |
 
-单岛参考尺度为现有生成器包络 4096×3072×120 格（512×384×15 m，`src/demo/island.rs`）；玩家飞行 40 m/s（`src/demo/island.rs:4`），迎向移动岛的相对速度按 80 m/s 规划。岛的移动速度、岛与载具的尺度上限待定。容量推导与分级见 [E2 实验登记](crates/voxel_render/E2_EXPERIMENT.md)及其设计基线。
+单岛参考尺度为现有生成器包络 4096×3072×120 格（512×384×15 m，`src/demo/island.rs`）；玩家飞行 40 m/s（`src/demo/island.rs:4`），迎向移动岛的相对速度按 80 m/s 规划。岛的移动速度、岛与载具的尺度上限待定。容量与驻留预算由 [GPU Scene](GPU_SCENE.md) 分阶段验证。
 
 整体优先保证权威一致性、生命周期完整和工作量有界。渲染目标是 RTX 4060 / RX 7700 XT 级桌面显卡上的 1440p、60–90 FPS 卡通风格画面；取舍顺序严格为**编辑到可见延迟 ＞ 帧时间稳定 ＞ 内存可预测 ＞ 几何与提交数**。这是产品目标，不是现有硬件实测结论。
 
@@ -188,7 +188,7 @@ CPU 使用双精度平移和单位双精度四元数，只支持连续刚体变�
 
 现有 CPU `32³` 存储块和 `8³` 块平铺的 Region 是迁移输入；后者覆盖相同空间尺度，但不是一棵 64-Tree。历史 `16³/32³` 对照研究的是存储/网格重建块，不是正式树叶候选。迁移期间从不可变快照构建同版本树与 MeshCell，对比命中、编辑复制/上传字节和峰值驻留，不允许双向独立编辑两份表示。
 
-CPU/headless、存档、网络和 GPU 不要求物理布局同构，但解码后的 `(实体 generation, 局部格坐标, 内容 revision)` 和查询结果必须一致。GPU 以局部树作为体素几何真相源，不需要在 GPU 与逻辑之间同步可变状态或读回几何。[CPU 存储专项](crates/voxel/CPU_STORAGE.md)规定 `16³` 逻辑分组与 `4³` 脏追踪，并区分原型 CoW、候选叶布局和已验收实现。
+CPU/headless、存档、网络和 GPU 不要求物理布局同构，但解码后的 `(实体 generation, 局部格坐标, 内容 revision)` 和查询结果必须一致。GPU 以局部树作为体素几何真相源，不需要在 GPU 与逻辑之间同步可变状态或读回几何。
 
 ### 3.2 事务与发布
 
@@ -275,7 +275,7 @@ D 系列用紧凑矩形 Vertex Pulling 与异形三角形混合绘制，可与�
 - **双份内存硬预算**：预先计入旧 active、新 staging、冻结源、结果、空 Cell/索引元数据及必要提交峰值；CPU 容量、GPU active/building/retired 和上传暂存分别有硬预算。预算不足则新 epoch 不准入或保留可诊断阻塞，旧代不动；禁止先删旧代腾空间、临时提高上限或部分配置切换后冒称原子发布。计量覆盖和未计 allocator/RSS 开销必须公开。
 - **CPU/GPU 边界**：CPU staging 完成与 CPU publication 仅证明 CPU 代完整。D3 的网格发布和 M2 的树根发布均须把同一组/epoch 身份带过分批上传，在全部成员就绪后重验并启用，旧 GPU 代按真实完成信号回收。单实体网格回归不能证明树根表或跨实体协议完成。
 
-这些是 D 系列冻结的发布约束。2026-10-20 快照中相关源码尚在并行实现；2026-10-21 的[首轮验收](reports/acceptance-20261021-final/REPORT.md)曾因 Scene CPU 请求容量阻断未收敛，后续[第二轮独立复验](reports/acceptance-20261021-recheck/REPORT.md)在相同预算下收敛。不能由此宣称所有加载分支、双份预算容量或 GPU epoch 协议已全量验收。同 config 旧 frozen revision 的单调发布合同保持，unknown ModelVersion normal COUNT1 / epoch COUNT8 / bytes=None 不等于 RSS 字节硬界。`extract` 保留明确 blocking compatibility，正常 runtime `extract_with_camera` 为 Background 路径。
+发布约束：同 config 旧 frozen revision 的单调发布合同保持，unknown ModelVersion normal COUNT1 / epoch COUNT8 / bytes=None 不等于 RSS 字节硬界。`extract` 保留明确 blocking compatibility，正常 runtime `extract_with_camera` 为 Background 路径。
 
 ### 4.4 表面提取：方块快路径与形状路径
 
@@ -460,12 +460,6 @@ LOD 与驻留分离：期望级别未就绪时继续绘制可用旧级别；首�
 LOD 按屏幕误差选择并使用 hysteresis；覆盖相机接近/远离阈值时的级别稳定性、不同尺寸实体的适配，以及跨 Cell/LOD 边界的几何连续性。透明路径至少覆盖普通排序混合，并包含不相交、相互穿插和多层透明表面；记录排序粒度、误差与已知限制。若 DEMO 选择 OIT 或其他透明路径，也以同一场景对照并记录质量差异。
 
 D 系列整体通过条件：固定场景和相机路线可重复运行；所有实体最终出现且在相机停止后收敛到期望 LOD；实体运动不引发体素重网格；持续漫游期间已显示几何不因后台构建或上传产生永久空洞；透明场景结果符合选定路径的排序/近似契约；网格队列、在途内存和 GPU 驻留有界。记录每实体/Cell 的当前与目标 LOD、构建队列与在途数、构建耗时、上传字节、驻留量、帧时间及透明测试场景。
-
-**D 系列历史证据，不外推到终版：**
-
-- 2026-10-21 [首轮报告](reports/acceptance-20261021-final/REPORT.md)：Scene 512 MiB 下 input-view 保守重复计费，120 秒未收敛。首败保留；随后 Entry 改为仅持 `Arc<ActiveBoundary>`，共享 page payload，staging 累计 boundary bytes 以 O(1) 预付，再冻结新源码/产物复验。
-- 2026-10-21 [第二轮报告](reports/acceptance-20261021-recheck/REPORT.md)与[历史状态条目](<STATUS.md#0-第二轮独立复验2026-10-21>)：严格 Clippy/release CPU 门禁 runtime24/scene107/public9/root54 通过。大岛 stationary/moving/far-origin moving 在 Scene 512 MiB、scheduler 16/4/64 MiB 下 CPU 稳定收敛 2 秒；首次收敛分别为 41.309197/41.142145/41.186300 秒，另有 unpaced 28.189930 秒。该次 GPU 仅 Apple M4 **原生 Metal 64×64 功能回归**。fixture 共 20,838 非空块，宿主 cell/page/empty 限额 65,536 不等于通用默认 empty4096。unknown Model bytes=None 不是 RSS 硬界，未获 1 Hz RSS 采样，`time -l` RSS 与 peak footprint 分报。
-- 2026-12-08 [GPU 驻留 Vulkan 实测](reports/gpu-residency-vulkan-20261208/REPORT.md)与[前台编辑对照](reports/foreground-edit-vulkan-20261208/REPORT.md)：Apple M4 / **MoltenVK** 在实际网格路径使 17,684 个几何 Cell 驻留，完成同实体跨 Cell 版本与像素核验。10 MiB 是该场景共享几何页高水位，不是 64-Tree 或整机显存。单实体网格启用不证明跨实体树根切换、三队列或目标独显性能；当前细节见 [STATUS](STATUS.md)。
 
 ### 10.2 共用正确性、游戏边界与平台验收
 

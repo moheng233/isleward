@@ -23,8 +23,8 @@ use std::sync::LazyLock;
 
 use glam::Vec3;
 
+use super::{SHAPE_COUNT, SPECS, Shape, ShapeSpec};
 use crate::consts::MAX_SHAPES;
-use super::{Shape, ShapeSpec, SPECS, SHAPE_COUNT};
 
 /// 模板三角形：三个格坐标顶点，顶点顺序满足右手定则（法线朝外）。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -102,8 +102,7 @@ impl ShapeTemplate {
 }
 
 /// 每个形状的孤立几何模板（形状号下标；26..=31 保留区为空模板）。
-pub static SHAPE_TEMPLATES: LazyLock<[ShapeTemplate; MAX_SHAPES]> =
-    LazyLock::new(build_templates);
+pub static SHAPE_TEMPLATES: LazyLock<[ShapeTemplate; MAX_SHAPES]> = LazyLock::new(build_templates);
 
 fn build_templates() -> [ShapeTemplate; MAX_SHAPES] {
     let mut out: Vec<ShapeTemplate> = Vec::with_capacity(MAX_SHAPES);
@@ -111,11 +110,18 @@ fn build_templates() -> [ShapeTemplate; MAX_SHAPES] {
         let shape = Shape::from_u8(i as u8).expect("形状号合法");
         // 空气（形状 0）无体积：SPECS[0] 的 l=1 > u=0 是"空集"约定，
         // 若按正常边界构建会得到倒置的空壳，必须特判。
-        let triangles = if i == 0 { Vec::new() } else { build_boundary(spec) };
+        let triangles = if i == 0 {
+            Vec::new()
+        } else {
+            build_boundary(spec)
+        };
         out.push(ShapeTemplate { shape, triangles });
     }
     for _ in SHAPE_COUNT..MAX_SHAPES {
-        out.push(ShapeTemplate { shape: Shape::Air, triangles: Vec::new() });
+        out.push(ShapeTemplate {
+            shape: Shape::Air,
+            triangles: Vec::new(),
+        });
     }
     out.try_into().expect("形状模板数量正确")
 }
@@ -176,10 +182,7 @@ impl ShapeFaces {
     /// `axis_idx` 按 voxel 面位序（0=NEG_X, 1=POS_X, 2=NEG_Y, 3=POS_Y,
     /// 4=NEG_Z, 5=POS_Z）。
     pub fn axis_face_area(&self, axis_idx: usize) -> f32 {
-        self.axis[axis_idx]
-            .iter()
-            .map(projected_area)
-            .sum()
+        self.axis[axis_idx].iter().map(projected_area).sum()
     }
 
     /// 非轴面掩码位（该形状全部非轴面簇的掩码并集；无非轴面 = 0）。
@@ -190,8 +193,7 @@ impl ShapeFaces {
 }
 
 /// 每个形状的模板面划分（形状号下标；26..=31 保留区为空面清单）。
-pub static SHAPE_FACES: LazyLock<[ShapeFaces; MAX_SHAPES]> =
-    LazyLock::new(build_shape_faces);
+pub static SHAPE_FACES: LazyLock<[ShapeFaces; MAX_SHAPES]> = LazyLock::new(build_shape_faces);
 
 fn build_shape_faces() -> [ShapeFaces; MAX_SHAPES] {
     let mut out: Vec<ShapeFaces> = Vec::with_capacity(MAX_SHAPES);
@@ -251,7 +253,11 @@ fn classify_faces(shape: Shape, tpl: &ShapeTemplate) -> ShapeFaces {
             triangles: tris.clone(),
         });
         next_id += 1;
-        assert!(next_id < 16, "{} 非轴面簇超过 10 个（掩码位溢出）", shape.name());
+        assert!(
+            next_id < 16,
+            "{} 非轴面簇超过 10 个（掩码位溢出）",
+            shape.name()
+        );
     }
     // 与模板三角形平行同序同长的掩码表：轴面三角形 `1 << axis_idx`，
     // 非轴面三角形 = 所在簇 `mask_bit`（分类保证每个三角形恰好一个掩码位）。
@@ -266,7 +272,12 @@ fn classify_faces(shape: Shape, tpl: &ShapeTemplate) -> ShapeFaces {
         })
         .collect();
     debug_assert_eq!(triangle_mask_bits.len(), tpl.triangles.len());
-    ShapeFaces { shape, axis, non_axis, triangle_mask_bits }
+    ShapeFaces {
+        shape,
+        axis,
+        non_axis,
+        triangle_mask_bits,
+    }
 }
 
 /// 法线 → 轴面下标（0=NEG_X, 1=POS_X, 2=NEG_Y, 3=POS_Y, 4=NEG_Z, 5=POS_Z）。
@@ -497,22 +508,20 @@ fn append_wall(spec: &ShapeSpec, wall: Wall, tris: &mut Vec<TemplateTriangle>) {
 }
 
 /// 追加三角形：零面积跳过；法线（右手定则）与 `outward` 反向时翻转绕向。
-fn push_tri_oriented(
-    tris: &mut Vec<TemplateTriangle>,
-    a: Vec3,
-    b: Vec3,
-    c: Vec3,
-    outward: Vec3,
-) {
+fn push_tri_oriented(tris: &mut Vec<TemplateTriangle>, a: Vec3, b: Vec3, c: Vec3, outward: Vec3) {
     let n = (b - a).cross(c - a);
     if n.length_squared() <= 1e-12 {
         return;
     }
     let dot = n.dot(outward);
     if dot >= 0.0 {
-        tris.push(TemplateTriangle { vertices: [a, b, c] });
+        tris.push(TemplateTriangle {
+            vertices: [a, b, c],
+        });
     } else {
-        tris.push(TemplateTriangle { vertices: [a, c, b] });
+        tris.push(TemplateTriangle {
+            vertices: [a, c, b],
+        });
     }
 }
 
@@ -527,16 +536,16 @@ mod tests {
     use super::*;
 
     fn assert_close(a: f32, b: f32, eps: f32, ctx: &str) {
-        assert!((a - b).abs() <= eps, "{ctx}: 期望 {b:.6}，实际 {a:.6}（容差 {eps}）");
+        assert!(
+            (a - b).abs() <= eps,
+            "{ctx}: 期望 {b:.6}，实际 {a:.6}（容差 {eps}）"
+        );
     }
 
     /// 无向边键：顶点坐标放大到 4096 倍取整（模板坐标恒为格角精确值）。
     fn edge_key(p: Vec3, q: Vec3) -> (i32, i32, i32, i32, i32, i32) {
         let k = |v: f32| (v * 4096.0).round() as i32;
-        let (a, b) = (
-            (k(p.x), k(p.y), k(p.z)),
-            (k(q.x), k(q.y), k(q.z)),
-        );
+        let (a, b) = ((k(p.x), k(p.y), k(p.z)), (k(q.x), k(q.y), k(q.z)));
         if a <= b {
             (a.0, a.1, a.2, b.0, b.1, b.2)
         } else {
@@ -566,7 +575,12 @@ mod tests {
             let mut mask = 0u16;
             let mut prev_id: Option<u16> = None;
             for surf in &faces.non_axis {
-                assert!(surf.id >= 6 && surf.id < 16, "{} 非轴面 id 越界：{}", s.name(), surf.id);
+                assert!(
+                    surf.id >= 6 && surf.id < 16,
+                    "{} 非轴面 id 越界：{}",
+                    s.name(),
+                    surf.id
+                );
                 assert_eq!(mask & surf.mask_bit, 0, "{} 非轴面掩码位重叠", s.name());
                 mask |= surf.mask_bit;
                 if let Some(p) = prev_id {
@@ -613,12 +627,27 @@ mod tests {
         // 高侧壁 +X（x=1 高度 0）：无覆盖。
         assert_close(faces.axis_face_area(1), 0.0, 1e-3, "RampUpXPos 高侧壁 +X");
         // 顶面为斜面（+Z 轴面无三角形，非轴面簇 1 个）。
-        assert_close(faces.axis_face_area(5), 0.0, 1e-3, "RampUpXPos 顶面不占 +Z 轴面");
+        assert_close(
+            faces.axis_face_area(5),
+            0.0,
+            1e-3,
+            "RampUpXPos 顶面不占 +Z 轴面",
+        );
         assert_eq!(faces.non_axis.len(), 1, "RampUpXPos 应有 1 个斜面簇");
         // 斜面簇法线应为 SlopeUpXPos 方向：(1,0,1)/√2。
         let n = faces.non_axis[0].normal;
-        assert_close(n.x, core::f32::consts::FRAC_1_SQRT_2, 1e-2, "斜面法线 x 分量");
-        assert_close(n.z, core::f32::consts::FRAC_1_SQRT_2, 1e-2, "斜面法线 z 分量");
+        assert_close(
+            n.x,
+            core::f32::consts::FRAC_1_SQRT_2,
+            1e-2,
+            "斜面法线 x 分量",
+        );
+        assert_close(
+            n.z,
+            core::f32::consts::FRAC_1_SQRT_2,
+            1e-2,
+            "斜面法线 z 分量",
+        );
     }
 
     /// 模板面清单的位分配稳定：重复分类同一形状得到相同掩码。
@@ -627,7 +656,12 @@ mod tests {
         for s in Shape::solids() {
             let a = &SHAPE_FACES[s as usize];
             let b = &SHAPE_FACES[s as usize];
-            assert_eq!(a.non_axis.len(), b.non_axis.len(), "{} 非轴面数不稳定", s.name());
+            assert_eq!(
+                a.non_axis.len(),
+                b.non_axis.len(),
+                "{} 非轴面数不稳定",
+                s.name()
+            );
             for (fa, fb) in a.non_axis.iter().zip(b.non_axis.iter()) {
                 assert_eq!(fa.id, fb.id, "{} 非轴面 id 不稳定", s.name());
                 assert_eq!(fa.mask_bit, fb.mask_bit, "{} 非轴面掩码不稳定", s.name());
@@ -651,13 +685,25 @@ mod tests {
             );
             for (i, &m) in faces.triangle_mask_bits.iter().enumerate() {
                 assert!(m != 0, "{} 三角形 {i} 掩码位为 0", s.name());
-                assert!(m.is_power_of_two(), "{} 三角形 {i} 掩码 {m} 非单一位", s.name());
+                assert!(
+                    m.is_power_of_two(),
+                    "{} 三角形 {i} 掩码 {m} 非单一位",
+                    s.name()
+                );
                 // 位 0..=15（u16 内任意非零单位天然满足，显式标注语义边界）。
-                assert!(m.trailing_zeros() < 16, "{} 三角形 {i} 掩码位 {m} 越出位 0..=15", s.name());
+                assert!(
+                    m.trailing_zeros() < 16,
+                    "{} 三角形 {i} 掩码位 {m} 越出位 0..=15",
+                    s.name()
+                );
             }
         }
         // 空气/保留形状：模板为空 ⇒ 掩码表亦为空。
-        assert!(SHAPE_FACES[Shape::Air as usize].triangle_mask_bits.is_empty());
+        assert!(
+            SHAPE_FACES[Shape::Air as usize]
+                .triangle_mask_bits
+                .is_empty()
+        );
         for i in SHAPE_COUNT..MAX_SHAPES {
             assert!(
                 SHAPE_FACES[i].triangle_mask_bits.is_empty(),
@@ -675,7 +721,12 @@ mod tests {
         for s in Shape::solids() {
             let faces = &SHAPE_FACES[s as usize];
             let tpl = &SHAPE_TEMPLATES[s as usize];
-            for (i, (tri, &m)) in tpl.triangles.iter().zip(&faces.triangle_mask_bits).enumerate() {
+            for (i, (tri, &m)) in tpl
+                .triangles
+                .iter()
+                .zip(&faces.triangle_mask_bits)
+                .enumerate()
+            {
                 let bit = m.trailing_zeros();
                 if bit < 6 {
                     // 轴面三角形：掩码位 0..=5，且该三角形在对应 axis[bit] 桶中。
@@ -770,7 +821,8 @@ mod tests {
             }
             for (e, count) in &edges {
                 assert_eq!(
-                    *count, 2,
+                    *count,
+                    2,
                     "{} 的边 {e:?} 被共享 {count} 次（应为 2，闭流形）",
                     s.name()
                 );
@@ -826,7 +878,10 @@ mod tests {
     fn air_and_reserved_templates_are_empty() {
         assert!(SHAPE_TEMPLATES[Shape::Air as usize].triangles.is_empty());
         for i in SHAPE_COUNT..MAX_SHAPES {
-            assert!(SHAPE_TEMPLATES[i].triangles.is_empty(), "保留区 {i} 应为空模板");
+            assert!(
+                SHAPE_TEMPLATES[i].triangles.is_empty(),
+                "保留区 {i} 应为空模板"
+            );
         }
     }
 
@@ -852,7 +907,11 @@ mod tests {
     fn template_triangle_normal_distinguishes_1e12_from_epsilon() {
         // (b-a)×(c-a) = (1e-4,0,0)×(0,1e-4,0) = (0,0,1e-8)，len = 1e-8。
         let tri = TemplateTriangle {
-            vertices: [Vec3::ZERO, Vec3::new(1e-4, 0.0, 0.0), Vec3::new(0.0, 1e-4, 0.0)],
+            vertices: [
+                Vec3::ZERO,
+                Vec3::new(1e-4, 0.0, 0.0),
+                Vec3::new(0.0, 1e-4, 0.0),
+            ],
         };
         let n = tri.normal();
         assert!(n != Vec3::ZERO, "近零法线不应被当成零向量（1e-12 阈值）");
@@ -868,7 +927,11 @@ mod tests {
     fn template_triangle_normal_zero_for_degenerate() {
         // 共线三点（零面积）。
         let collinear = TemplateTriangle {
-            vertices: [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)],
+            vertices: [
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+            ],
         };
         assert_eq!(collinear.normal(), Vec3::ZERO, "共线三角形法线应为零");
         // 顶点重合（b == a）。
@@ -929,7 +992,10 @@ mod tests {
         };
         let c = tpl.centroid();
         // (a+b+c)/4 = (2.5e-5, 2.5e-5, 0.75)。
-        assert!(c != Vec3::ZERO, "亚 EPSILON 体积模板质心不应为零（1e-12 阈值）");
+        assert!(
+            c != Vec3::ZERO,
+            "亚 EPSILON 体积模板质心不应为零（1e-12 阈值）"
+        );
         assert_close(c.x, 2.5e-5, 1e-6, "质心 x");
         assert_close(c.y, 2.5e-5, 1e-6, "质心 y");
         assert_close(c.z, 0.75, 1e-5, "质心 z");
@@ -938,7 +1004,10 @@ mod tests {
     /// 边界分支：空三角形列表 → `vol_sum = 0 <= 1e-12` → `Vec3::ZERO`。
     #[test]
     fn shape_template_centroid_zero_for_empty() {
-        let tpl = ShapeTemplate { shape: Shape::Full, triangles: vec![] };
+        let tpl = ShapeTemplate {
+            shape: Shape::Full,
+            triangles: vec![],
+        };
         assert_eq!(tpl.centroid(), Vec3::ZERO, "空模板质心应为零");
     }
 
@@ -947,16 +1016,26 @@ mod tests {
     #[test]
     fn mean_normal_exact_cancellation_returns_zero() {
         // t1 法线 (0,0,1)；t2 反向绕向法线 (0,0,-1)。
-        let t1 = TemplateTriangle { vertices: [Vec3::ZERO, Vec3::X, Vec3::Y] };
-        let t2 = TemplateTriangle { vertices: [Vec3::ZERO, Vec3::Y, Vec3::X] };
-        assert_eq!(mean_normal(&[t1, t2]), Vec3::ZERO, "完全抵消的均值法线应为零");
+        let t1 = TemplateTriangle {
+            vertices: [Vec3::ZERO, Vec3::X, Vec3::Y],
+        };
+        let t2 = TemplateTriangle {
+            vertices: [Vec3::ZERO, Vec3::Y, Vec3::X],
+        };
+        assert_eq!(
+            mean_normal(&[t1, t2]),
+            Vec3::ZERO,
+            "完全抵消的均值法线应为零"
+        );
     }
 
     /// `mean_normal` 同向分支：两个同向单位法线，acc = (0,0,2) 归一化为 (0,0,1)
     /// （覆盖非零路径，锁定"归一化"而非"返回零"语义）。
     #[test]
     fn mean_normal_same_direction_normalizes() {
-        let t1 = TemplateTriangle { vertices: [Vec3::ZERO, Vec3::X, Vec3::Y] };
+        let t1 = TemplateTriangle {
+            vertices: [Vec3::ZERO, Vec3::X, Vec3::Y],
+        };
         let t2 = TemplateTriangle {
             vertices: [Vec3::X, Vec3::new(2.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)],
         };
@@ -977,12 +1056,17 @@ mod tests {
         // 其 length_squared = 1+1e-12，f32 中 1+1e-12 舍入回 1.0（1e-12 低于
         // f32::EPSILON 的一半），故 n2 = (1e-6,0,-1) 精确为单位向量。
         // acc = (0,0,1)+(1e-6,0,-1) = (1e-6,0,0)（1.0 与 -1.0 精确抵消）。
-        let t1 = TemplateTriangle { vertices: [Vec3::ZERO, Vec3::X, Vec3::Y] };
+        let t1 = TemplateTriangle {
+            vertices: [Vec3::ZERO, Vec3::X, Vec3::Y],
+        };
         let t2 = TemplateTriangle {
             vertices: [Vec3::ZERO, Vec3::Y, Vec3::new(1.0, 0.0, 1e-6)],
         };
         let n = mean_normal(&[t1, t2]);
-        assert!(n != Vec3::ZERO, "近抵消均值法线不应被当成零向量（1e-12 阈值）");
+        assert!(
+            n != Vec3::ZERO,
+            "近抵消均值法线不应被当成零向量（1e-12 阈值）"
+        );
         assert_close(n.x, 1.0, 1e-6, "均值法线 x");
         assert_close(n.y, 0.0, 1e-6, "均值法线 y");
         assert_close(n.z, 0.0, 1e-6, "均值法线 z");

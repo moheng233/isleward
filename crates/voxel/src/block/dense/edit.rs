@@ -120,13 +120,21 @@ impl core::fmt::Debug for ChunkEdit {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::BodyStorage;
+    use super::*;
     use crate::shape::ADJACENCY;
 
     /// 独立重扫描主体，返回 (行掩码数组, 平面汇总, 占据计数, 非空行集合, 符号→计数)。
     /// 测试专用的朴素"神谕"。
-    fn scan_truth(body: &BodyStorage) -> ([u32; ROWS], u32, u32, Vec<usize>, std::collections::HashMap<u16, u16>) {
+    fn scan_truth(
+        body: &BodyStorage,
+    ) -> (
+        [u32; ROWS],
+        u32,
+        u32,
+        Vec<usize>,
+        std::collections::HashMap<u16, u16>,
+    ) {
         let mut rows = [0u32; ROWS];
         let mut occupied = 0u32;
         let mut nonempty = Vec::new();
@@ -164,7 +172,11 @@ mod tests {
         assert_eq!(chunk.occupied(), occupied, "占据计数与重扫描不一致");
         assert_eq!(chunk.plane_summary(), summary, "平面汇总与重扫描不一致");
         for (row, &truth) in rows.iter().enumerate() {
-            assert_eq!(chunk.row_mask(row), truth, "行掩码与重扫描不一致（row={row}）");
+            assert_eq!(
+                chunk.row_mask(row),
+                truth,
+                "行掩码与重扫描不一致（row={row}）"
+            );
             let slice = chunk.row(row);
             for (x, &sx) in slice.iter().enumerate() {
                 assert_eq!(
@@ -175,15 +187,26 @@ mod tests {
             }
         }
         // 非空行列表 = 非空行集合（无序）。
-        assert_eq!(chunk.nonempty_rows().len(), nonempty.len(), "非空行列表长度不一致");
+        assert_eq!(
+            chunk.nonempty_rows().len(),
+            nonempty.len(),
+            "非空行列表长度不一致"
+        );
         for row in nonempty.iter() {
-            assert!(chunk.nonempty_rows().contains(*row), "非空行 {row} 不在列表中");
+            assert!(
+                chunk.nonempty_rows().contains(*row),
+                "非空行 {row} 不在列表中"
+            );
         }
         for row in chunk.nonempty_rows().iter() {
             assert!(nonempty.contains(&row), "列表包含非非空行 {row}");
         }
         // 槽位表与符号组成一致（派生缓存语义：可从主体重推导）。
-        assert_eq!(chunk.slots().len(), freq.len(), "槽位表长度与符号种类不一致");
+        assert_eq!(
+            chunk.slots().len(),
+            freq.len(),
+            "槽位表长度与符号种类不一致"
+        );
         for (sym, count) in &freq {
             let slot = chunk.slot_of(Symbol(*sym)).expect("符号应在槽位表中");
             assert_eq!(chunk.slots().count_of(slot), *count, "槽位计数不一致");
@@ -193,7 +216,8 @@ mod tests {
             assert!(freq.contains_key(&sym.0), "槽位表含主体中不存在的符号");
         }
         // 发射表：符号组成有效（与槽位表同源重建结果一致）。
-        let rebuilt = crate::block::dense::emission::EmissionTable::build(chunk.slots(), &ADJACENCY);
+        let rebuilt =
+            crate::block::dense::emission::EmissionTable::build(chunk.slots(), &ADJACENCY);
         assert_eq!(
             chunk.emission_table(),
             &rebuilt,
@@ -353,17 +377,28 @@ mod tests {
             edit.set(1, 0, 0, Symbol::new(1, 2)).unwrap();
             chunk = edit.publish();
         }
-        let _ = (chunk.slot_of(Symbol::new(1, 1)).unwrap(), chunk.slot_of(Symbol::new(1, 2)).unwrap());
+        let _ = (
+            chunk.slot_of(Symbol::new(1, 1)).unwrap(),
+            chunk.slot_of(Symbol::new(1, 2)).unwrap(),
+        );
         // 纯计数变化（材质不换、仅同符号增减）：发射表保持有效。
         let mut edit = chunk.begin_edit();
         edit.set(2, 0, 0, Symbol::new(1, 1)).unwrap(); // 只增加 a 的计数
         let next = edit.publish();
-        assert_eq!(next.emission_table(), chunk.emission_table(), "计数变化不应重建发射表");
+        assert_eq!(
+            next.emission_table(),
+            chunk.emission_table(),
+            "计数变化不应重建发射表"
+        );
         // 换材质（a → c）：符号组成变化 → 发射表重建。
         let mut edit = next.begin_edit();
         edit.set(0, 0, 0, Symbol::new(1, 3)).unwrap();
         let next2 = edit.publish();
-        assert_ne!(next2.emission_table(), next.emission_table(), "符号组成变化必须重建发射表");
+        assert_ne!(
+            next2.emission_table(),
+            next.emission_table(),
+            "符号组成变化必须重建发射表"
+        );
         assert_invariants(&next2);
         // 立方体语义：b 在 a 的 +X 侧时 a 的 +X 面被挡。
         let (sc, sd) = (

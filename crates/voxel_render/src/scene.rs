@@ -29,9 +29,9 @@ pub use input::{
 };
 pub use kernel::{BuildCancellation, CellBuildPlan, CellMesher, KernelStats, ScratchMemory};
 pub use publication::{
-    CellCommitGroup, CellStore, CommitGroupId, FACE_OFFSETS, StagingEpochId, StagingStatus,
-    StagingDiscoveryWork, PreparedStagingDiscovery, StagingPrepareWork, PreparedEpochCommit,
-    StagingRetirementWork,
+    CellCommitGroup, CellStore, CommitGroupId, FACE_OFFSETS, PreparedEpochCommit,
+    PreparedStagingDiscovery, StagingDiscoveryWork, StagingEpochId, StagingPrepareWork,
+    StagingRetirementWork, StagingStatus,
 };
 pub use scheduler::{
     BudgetBlocked, BudgetKind, BuildPriority, CellDemand, CellTaskKey, CompletedCell,
@@ -491,7 +491,9 @@ impl VoxelScene {
     pub fn set_build_config(&mut self, config: BuildConfig) -> Result<(), VoxelSceneError> {
         config.validate()?;
         if self.build_config != config {
-            self.staging_lifecycle = self.staging_lifecycle.checked_add(1)
+            self.staging_lifecycle = self
+                .staging_lifecycle
+                .checked_add(1)
                 .ok_or(VoxelSceneError::GeometryCapacity)?;
         }
         self.build_config = config;
@@ -686,8 +688,12 @@ impl VoxelScene {
         self.check_cpu_budget(required)?;
         let input_root = self.input_geometry_root(&geometry)?;
         // The root lease is already charged; admit geometry plus that lease.
-        self.check_cpu_budget(self.cpu_owned_bytes().saturating_sub(old_bytes)
-            .saturating_add(geometry.cells.owned_capacity_bytes()).saturating_add(self.input_outer_growth(geometry.entity)))?;
+        self.check_cpu_budget(
+            self.cpu_owned_bytes()
+                .saturating_sub(old_bytes)
+                .saturating_add(geometry.cells.owned_capacity_bytes())
+                .saturating_add(self.input_outer_growth(geometry.entity)),
+        )?;
         let generation = self
             .next_geometry
             .checked_add(1)

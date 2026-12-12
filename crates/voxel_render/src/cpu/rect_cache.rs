@@ -35,7 +35,7 @@ use voxel::{Aabb, MergeProfile, ModelVersion};
 
 use crate::cpu::journal::{ALL_SURFACE_FAMILIES, PlaneKey, RenderDirtyJournal};
 use crate::cpu::rect_builder::{
-    block_plane_layers, build_rects, RectBuildError, RectBuildTask, RectPlaneKey,
+    RectBuildError, RectBuildTask, RectPlaneKey, block_plane_layers, build_rects,
 };
 
 /// 缓存平面：一个 `(merge_region, family, layer)` 平面的完整当前描述。
@@ -218,7 +218,12 @@ impl CpuRectCache {
         let new_table = KeyTable::canonicalize(all_keys);
         let mut new_planes: BTreeMap<RectPlaneKey, CachedRectPlane> = BTreeMap::new();
         for (plane_key, mut cached, batch_table) in pending {
-            reencode_records(&mut cached.rects, &mut cached.templates, &batch_table, &new_table);
+            reencode_records(
+                &mut cached.rects,
+                &mut cached.templates,
+                &batch_table,
+                &new_table,
+            );
             new_planes.insert(plane_key, cached);
         }
         delta.rebuilt_planes = new_planes.len();
@@ -308,14 +313,24 @@ impl CpuRectCache {
         // 统一规范键表 → 重编码（先还原、再重编码、后入库）。
         let new_table = KeyTable::canonicalize(all_keys);
         for (_, plane, batch_table) in &mut pending {
-            reencode_records(&mut plane.rects, &mut plane.templates, batch_table, &new_table);
+            reencode_records(
+                &mut plane.rects,
+                &mut plane.templates,
+                batch_table,
+                &new_table,
+            );
         }
         for (plane_key, plane) in self.planes.iter_mut() {
             if pending_keys.contains(plane_key) {
                 continue;
             }
             // 保留旧平面用当前（旧）缓存键表还原后重编码。
-            reencode_records(&mut plane.rects, &mut plane.templates, &self.key_table, &new_table);
+            reencode_records(
+                &mut plane.rects,
+                &mut plane.templates,
+                &self.key_table,
+                &new_table,
+            );
         }
         for (plane_key, cached, _) in pending {
             self.planes.insert(plane_key, cached);

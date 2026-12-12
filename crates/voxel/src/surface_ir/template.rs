@@ -126,39 +126,92 @@ mod tests {
             sample_flags: 0,
         };
         // 两侧互补 + 键全匹配 → 可升整格。
-        assert!(complementary_can_upgrade(Complementary, Complementary, a_key, a_key));
+        assert!(complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            a_key
+        ));
         // 材质不同 → 不可升。
-        let b_key = MergeKey { material: 6, ..a_key };
-        assert!(!complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        let b_key = MergeKey {
+            material: 6,
+            ..a_key
+        };
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 渲染类不同 → 不可升。
         let b_key = MergeKey {
             render_class: RenderClass::Masked,
             ..a_key
         };
-        assert!(!complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 采样标志不同 → 不可升。
         let b_key = MergeKey {
             sample_flags: 1,
             ..a_key
         };
-        assert!(!complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 几何标志不同 → 不可升。
         let b_key = MergeKey {
             geometry_flags: 1,
             ..a_key
         };
-        assert!(!complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 族内变体差异不阻碍升整格（互补半格两侧变体固有不同）。
         let b_key = MergeKey {
             family_variant: 3,
             ..a_key
         };
-        assert!(complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        assert!(complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 一侧不是互补（部分覆盖/完整覆盖/无覆盖）→ 不可升。
         use crate::shape::FaceOcclusion::{Full, None as OccNone, Partial};
-        assert!(!complementary_can_upgrade(Partial, Complementary, a_key, a_key));
-        assert!(!complementary_can_upgrade(Full, Complementary, a_key, a_key));
-        assert!(!complementary_can_upgrade(OccNone, Complementary, a_key, a_key));
-        assert!(!complementary_can_upgrade(Complementary, Partial, a_key, a_key));
+        assert!(!complementary_can_upgrade(
+            Partial,
+            Complementary,
+            a_key,
+            a_key
+        ));
+        assert!(!complementary_can_upgrade(
+            Full,
+            Complementary,
+            a_key,
+            a_key
+        ));
+        assert!(!complementary_can_upgrade(
+            OccNone,
+            Complementary,
+            a_key,
+            a_key
+        ));
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Partial,
+            a_key,
+            a_key
+        ));
     }
 }

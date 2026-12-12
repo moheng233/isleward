@@ -88,22 +88,12 @@ pub trait EventHandler<E = BootError> {
     }
 
     /// 原始鼠标移动事件（设备原始位移，不受光标边界限制）。
-    fn raw_mouse_motion_event(
-        &mut self,
-        _ctx: &mut Context,
-        _dx: f64,
-        _dy: f64,
-    ) -> Result<(), E> {
+    fn raw_mouse_motion_event(&mut self, _ctx: &mut Context, _dx: f64, _dy: f64) -> Result<(), E> {
         Ok(())
     }
 
     /// 鼠标滚轮事件。
-    fn mouse_wheel_event(
-        &mut self,
-        _ctx: &mut Context,
-        _x: f32,
-        _y: f32,
-    ) -> Result<(), E> {
+    fn mouse_wheel_event(&mut self, _ctx: &mut Context, _x: f32, _y: f32) -> Result<(), E> {
         Ok(())
     }
 
@@ -124,12 +114,7 @@ pub trait EventHandler<E = BootError> {
     }
 
     /// 窗口大小变化事件。
-    fn resize_event(
-        &mut self,
-        _ctx: &mut Context,
-        _width: f32,
-        _height: f32,
-    ) -> Result<(), E> {
+    fn resize_event(&mut self, _ctx: &mut Context, _width: f32, _height: f32) -> Result<(), E> {
         Ok(())
     }
 

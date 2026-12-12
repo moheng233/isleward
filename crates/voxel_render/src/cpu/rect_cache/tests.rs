@@ -30,7 +30,9 @@ fn full_cache(model: &VoxelModel, profile: MergeProfile, source_id: u64) -> CpuR
     let snapshot = model.snapshot();
     let journal = build_render_dirty_journal(model, None, Arc::clone(&snapshot), source_id);
     let mut cache = CpuRectCache::new(profile);
-    cache.rebuild_journal(&journal, &snapshot).expect("全量重建");
+    cache
+        .rebuild_journal(&journal, &snapshot)
+        .expect("全量重建");
     cache
 }
 
@@ -95,7 +97,9 @@ fn single_edit_marks_orthogonal_halo() {
 
     // 重建后：恰好 6 个非空平面（每个可见面 1×1 矩形）。
     let mut cache = CpuRectCache::new(MergeProfile::Profile256);
-    cache.rebuild_journal(&journal, &v1).expect("Profile256 重建");
+    cache
+        .rebuild_journal(&journal, &v1)
+        .expect("Profile256 重建");
     let nonempty: BTreeSet<RectPlaneKey> = cache
         .planes
         .iter()
@@ -117,7 +121,11 @@ fn single_edit_marks_orthogonal_halo() {
             layer,
         };
         let plane = cache.planes.get(&k).expect("面平面应存在");
-        assert_eq!(plane.rects.len(), 1, "面 {family:?} 层 {layer} 应有 1 个矩形");
+        assert_eq!(
+            plane.rects.len(),
+            1,
+            "面 {family:?} 层 {layer} 应有 1 个矩形"
+        );
         let r = &plane.rects[0];
         assert_eq!((r.width, r.height), (1, 1), "单方块面应为 1×1 矩形");
     }
@@ -267,7 +275,10 @@ fn token_mismatch_rejects_commit_and_keeps_cache() {
             cache_source_id,
             ..
         }) => {
-            assert_eq!(journal.source_id, 2, "拒绝的 journal 令牌应携带错误 source_id");
+            assert_eq!(
+                journal.source_id, 2,
+                "拒绝的 journal 令牌应携带错误 source_id"
+            );
             assert_eq!(cache_source_id, Some(1), "缓存记录的 source_id 应为 1");
         }
         other => panic!("应拒绝错误 source_id，得到 {other:?}"),
@@ -299,9 +310,7 @@ fn token_mismatch_rejects_commit_and_keeps_cache() {
     // 正确 token（依赖版本 = 当前目标）仍可提交。
     let mut ok = journal.clone();
     ok.token.dependency_revision = v1.version();
-    cache
-        .rebuild_journal(&ok, &v1)
-        .expect("正确 token 提交");
+    cache.rebuild_journal(&ok, &v1).expect("正确 token 提交");
 }
 
 /// `region_surface` 规范排序：family → layer → row → start → key；

@@ -129,7 +129,11 @@ impl Aabb {
     /// 每轴跨度（`max - min`，含边界时 +1 由调用方处理）。
     #[inline]
     pub const fn span(self) -> I3 {
-        I3::new(self.max.x - self.min.x, self.max.y - self.min.y, self.max.z - self.min.z)
+        I3::new(
+            self.max.x - self.min.x,
+            self.max.y - self.min.y,
+            self.max.z - self.min.z,
+        )
     }
 
     /// 自身是否**触及** `o` 的边界（任一轴）。
@@ -281,7 +285,10 @@ mod tests {
         use crate::DefaultRegionProfile as Profile;
         use crate::RegionProfile;
 
-        assert_eq!(<Profile as RegionProfile>::BLOCKS_AXIS, STORAGE_REGION_BLOCKS_AXIS);
+        assert_eq!(
+            <Profile as RegionProfile>::BLOCKS_AXIS,
+            STORAGE_REGION_BLOCKS_AXIS
+        );
         assert_eq!(<Profile as RegionProfile>::VOXELS_AXIS, 256);
         assert_eq!(<Profile as RegionProfile>::BLOCK_SHIFT, 5);
         assert_eq!(<Profile as RegionProfile>::REGION_SHIFT, 3);
@@ -366,11 +373,20 @@ mod tests {
         let a = Aabb::point(I3::new(0, 0, 0));
         let b = Aabb::point(I3::new(10, 10, 10));
         let u = a.union(b);
-        assert_eq!(u, Aabb { min: I3::ZERO, max: I3::new(10, 10, 10) });
+        assert_eq!(
+            u,
+            Aabb {
+                min: I3::ZERO,
+                max: I3::new(10, 10, 10)
+            }
+        );
         assert!(u.contains(I3::new(5, 5, 5)));
         assert!(!u.contains(I3::new(11, 5, 5)));
         // 内部点不触碰边界。
-        let inner = Aabb { min: I3::new(1, 1, 1), max: I3::new(9, 9, 9) };
+        let inner = Aabb {
+            min: I3::new(1, 1, 1),
+            max: I3::new(9, 9, 9),
+        };
         assert!(!inner.touches_boundary(u));
         // 边界点触碰。
         let on_edge = Aabb::point(I3::new(0, 5, 5));

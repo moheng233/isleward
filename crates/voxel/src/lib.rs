@@ -102,12 +102,20 @@ pub mod block;
 mod consts;
 pub mod model;
 pub mod shape;
-pub mod storage16;
 pub mod surface_ir;
 mod symbol;
 
-pub use block::dense::{BodyStorage, Chunk, ChunkEdit, ChunkHeader, EditError, EmissionTable, NonEmptyRows, RowMaskLayer, SymbolTable, TableFull};
+pub use block::dense::{
+    BodyStorage, Chunk, ChunkEdit, ChunkHeader, EditError, EmissionTable, NonEmptyRows,
+    RowMaskLayer, SymbolTable, TableFull,
+};
 pub use consts::*;
-pub use model::{Aabb, BlockChange, ChangeJournal, I3, ModelEdit, ModelVersion, RegionKey, Slot, StorageKind, VoxelModel};
-pub use shape::{Shape, ShapeAdjacency, ShapeFaces, ShapeInfo, ShapeTemplate, TemplateSurface, TemplateTriangle, ADJACENCY, SHAPES, SHAPE_COUNT, SHAPE_FACES, SHAPE_TEMPLATES};
+pub use model::{
+    Aabb, BlockChange, ChangeJournal, I3, ModelEdit, ModelVersion, RegionKey, Slot, StorageKind,
+    VoxelModel,
+};
+pub use shape::{
+    ADJACENCY, SHAPE_COUNT, SHAPE_FACES, SHAPE_TEMPLATES, SHAPES, Shape, ShapeAdjacency,
+    ShapeFaces, ShapeInfo, ShapeTemplate, TemplateSurface, TemplateTriangle,
+};
 pub use symbol::{FullSymbol, Symbol};

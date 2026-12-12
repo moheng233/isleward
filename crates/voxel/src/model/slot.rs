@@ -159,7 +159,10 @@ mod tests {
         assert_eq!(second.retained_chunk_bytes(), expected);
         assert_eq!(first.chunk_lease_identity(), second.chunk_lease_identity());
         assert_eq!(Slot::Empty.retained_chunk_bytes(), 0);
-        assert_eq!(Slot::Uniform(FullSymbol::with_material(1)).retained_chunk_bytes(), 0);
+        assert_eq!(
+            Slot::Uniform(FullSymbol::with_material(1)).retained_chunk_bytes(),
+            0
+        );
         assert!(Slot::Empty.chunk_lease_identity().is_none());
     }
 

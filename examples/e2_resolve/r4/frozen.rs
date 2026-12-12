@@ -500,7 +500,7 @@ pub(super) fn run(
                     log.as_mut().ok_or("missing timing writer")?,
                 )?;
             }
-            Command::Smoke => unreachable!(),
+            Command::Smoke | Command::Extra(_) => unreachable!(),
         }
     }
     if auditing {

@@ -3,8 +3,10 @@
 pub mod audit;
 pub(crate) mod frozen;
 pub(crate) mod golden;
+mod mixed;
 pub mod tape;
 pub mod transaction;
+mod update;
 
 use bootstarp_render::scene::RigidPose;
 use glam::{DQuat, DVec3};
@@ -233,6 +235,7 @@ fn smoke(
 #[derive(Clone, Copy)]
 pub(super) enum Command<'a> {
     Smoke,
+    Extra(Extra<'a>),
     Audit {
         out: &'a Path,
         only: Option<&'a str>,
@@ -246,11 +249,57 @@ pub(super) enum Command<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Extra<'a> {
+    MixedAudit,
+    MixedTime {
+        csv: &'a Path,
+        desc: bool,
+        mode: crate::bench::ReworkMode,
+    },
+    Update {
+        out: &'a Path,
+        desc: bool,
+        mode: update::Mode,
+    },
+}
+
 impl<'a> Command<'a> {
     pub(super) fn parse(args: &[&'a str]) -> Result<Option<Self>> {
         use crate::bench::ReworkMode;
         let cmd = match *args {
             ["r4-smoke"] => Self::Smoke,
+            ["r4-mixed-audit"] => Self::Extra(Extra::MixedAudit),
+            [
+                kind @ ("r4-mixed-timed" | "r4-mixed-throughput"),
+                order @ ("asc" | "desc"),
+                csv,
+            ] => Self::Extra(Extra::MixedTime {
+                csv: Path::new(csv),
+                desc: order == "desc",
+                mode: if kind == "r4-mixed-timed" {
+                    ReworkMode::Timed
+                } else {
+                    ReworkMode::Queryless
+                },
+            }),
+            [
+                kind @ ("r4-update-audit"
+                | "r4-update-boot"
+                | "r4-update-timed"
+                | "r4-update-queryless"),
+                order @ ("asc" | "desc"),
+                dir,
+            ] => Self::Extra(Extra::Update {
+                out: Path::new(dir),
+                desc: order == "desc",
+                mode: match kind {
+                    "r4-update-audit" => update::Mode::Audit,
+                    "r4-update-boot" => update::Mode::Boot,
+                    "r4-update-timed" => update::Mode::Device,
+                    _ => update::Mode::Queryless,
+                },
+            }),
             [kind @ ("r4-audit" | "r4-slow"), dir, ref tail @ ..] if tail.len() <= 1 => {
                 Self::Audit {
                     out: Path::new(dir),
@@ -272,7 +321,12 @@ impl<'a> Command<'a> {
                 },
                 calibrate: kind.starts_with("r4-calibrate"),
             },
-            [kind, ..] if kind.starts_with("r4-") => return Err(crate::USAGE.into()),
+            [kind, ..] if kind.starts_with("r4-") => {
+                return Err(format!(
+                    "{} | r4-mixed-audit | r4-mixed-timed|r4-mixed-throughput <asc|desc> <csv> | r4-update-audit|r4-update-boot|r4-update-timed|r4-update-queryless <asc|desc> <dir>",
+                    crate::USAGE
+                ).into());
+            }
             _ => return Ok(None),
         };
         Ok(Some(cmd))
@@ -284,7 +338,13 @@ impl<'a> Command<'a> {
             Self::Time {
                 mode: crate::bench::ReworkMode::Timed,
                 ..
-            }
+            } | Self::Extra(Extra::MixedTime {
+                mode: crate::bench::ReworkMode::Timed,
+                ..
+            }) | Self::Extra(Extra::Update {
+                mode: update::Mode::Device,
+                ..
+            })
         )
     }
 }
@@ -298,6 +358,13 @@ pub(super) fn run(
     let packed = Engine::new_with_material_mode(&g.device, &g.queue, MaterialMode::Summary)?;
     match cmd {
         Command::Smoke => smoke(g, raw, &packed, r),
+        Command::Extra(Extra::MixedAudit) => mixed::audit(g, [raw, &packed], r),
+        Command::Extra(Extra::MixedTime { csv, desc, mode }) => {
+            mixed::time(g, [raw, &packed], r, csv, desc, mode)
+        }
+        Command::Extra(Extra::Update { out, desc, mode }) => {
+            update::run(g, [raw, &packed], r, out, desc, mode)
+        }
         _ => frozen::run(g, [raw, &packed], r, cmd),
     }
 }

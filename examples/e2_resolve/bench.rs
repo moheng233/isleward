@@ -157,16 +157,30 @@ impl Timeline {
     }
 }
 
-enum Phase {
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Compact,
     Resolve,
     Raster,
+    Joint,
 }
 
 impl Phase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Resolve => "resolve",
+            Self::Raster => "raster",
+            Self::Joint => "joint",
+        }
+    }
+
     fn work(&self, frame: &Frame<'_>, enc: &mut wgpu::CommandEncoder) {
         match self {
+            Self::Compact => frame.encode_compact(enc),
             Self::Resolve => frame.encode_resolve(enc),
             Self::Raster => frame.encode_raster(enc),
+            Self::Joint => frame.encode_joint(enc),
         }
     }
 
@@ -177,7 +191,8 @@ impl Phase {
         stamp: Option<(&wgpu::QuerySet, u32)>,
     ) {
         match self {
-            Self::Resolve => frame.encode_marker(enc, stamp),
+            Self::Compact => frame.encode_compact_marker(enc, stamp),
+            Self::Resolve | Self::Joint => frame.encode_marker(enc, stamp),
             Self::Raster => frame.encode_raster_marker(enc, stamp),
         }
     }
@@ -339,7 +354,14 @@ fn paired(base: Wall, repeat: Wall, k: u32) -> f64 {
     delta as f64 / f64::from(k - 1)
 }
 
-fn throughput(g: &OffscreenDevice, frame: &Frame<'_>, id: &str, out: &mut dyn Write) -> Result<()> {
+fn throughput(
+    stage: &str,
+    phase: Phase,
+    g: &OffscreenDevice,
+    frame: &Frame<'_>,
+    id: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
     let mut measurements = Vec::with_capacity(THROUGHPUT_N);
     for j in 0..THROUGHPUT_WARM + THROUGHPUT_N {
         let seq = ORDERS[j % ORDERS.len()];
@@ -347,9 +369,9 @@ fn throughput(g: &OffscreenDevice, frame: &Frame<'_>, id: &str, out: &mut dyn Wr
         for i in seq {
             let mut enc = encoder(g, "E2 Resolve queryless one trial");
             for _ in 0..K[i] {
-                frame.encode_resolve(&mut enc);
+                phase.work(frame, &mut enc);
             }
-            frame.encode_marker(&mut enc, None);
+            phase.marker(frame, &mut enc, None);
             let (index, trial) = submit(g, enc.finish());
             wait(g, index)?;
             wall[i] = trial.wall()?;
@@ -370,7 +392,7 @@ fn throughput(g: &OffscreenDevice, frame: &Frame<'_>, id: &str, out: &mut dyn Wr
                 wall: wall[i],
                 paired_start_ns: (i != 0).then(|| paired(wall[0], wall[i], K[i])),
             }
-            .write(out, "throughput", id)?;
+            .write(out, stage, id)?;
         }
     }
     out.flush()?;
@@ -388,7 +410,7 @@ fn throughput(g: &OffscreenDevice, frame: &Frame<'_>, id: &str, out: &mut dyn Wr
             .filter(|(_, v)| *v < 0.0)
             .collect();
         println!(
-            "E2③ throughput {id} k={k} p50_p95_p99_signed_ns={signed:?} nonnegative_ns={nonnegative:?} negative_count={} negative_sample_ns={negatives:?}",
+            "E2③ {stage} {id} k={k} p50_p95_p99_signed_ns={signed:?} nonnegative_ns={nonnegative:?} negative_count={} negative_sample_ns={negatives:?}",
             negatives.len()
         );
     }
@@ -407,22 +429,7 @@ pub fn run(
         "throughput" | "calibrate-queryless" => false,
         _ => return Err(format!("unknown E2③ bench mode {mode}").into()),
     };
-    let has_timestamp = g
-        .device
-        .features()
-        .contains(wgpu::Features::TIMESTAMP_QUERY);
-    if has_timestamp != stamped {
-        return Err(format!("E2③ {mode} requires TIMESTAMP_QUERY enabled={stamped}").into());
-    }
-    if (frame.camera.width, frame.camera.height) != (2560, 1440) {
-        return Err(format!("E2③ {mode} fixture {id} must be the frozen 2560×1440 input").into());
-    }
-
-    // Resolve 的 V/D32 只准备一次，且在所有正式样本之外；Raster 始终复用该 compact 表。
-    let mut prepare = encoder(g, "E2 Resolve untimed fixture preparation");
-    frame.encode_compact(&mut prepare);
-    frame.encode_raster(&mut prepare);
-    wait(g, g.queue.submit([prepare.finish()]))?;
+    prepare(mode, id, frame, g, stamped)?;
 
     match mode {
         "timed" => {
@@ -437,7 +444,7 @@ pub fn run(
             )?;
             report_bracket(writer, "resolve", id, &rows)?;
         }
-        "throughput" => throughput(g, frame, id, writer)?,
+        "throughput" => throughput("throughput", Phase::Resolve, g, frame, id, writer)?,
         "calibrate" | "calibrate-queryless" => {
             let mut p50 = [None; 3];
             for (i, k) in CAL_K.into_iter().enumerate() {
@@ -479,6 +486,72 @@ pub fn run(
             true,
         )?;
         report_bracket(writer, "raster", id, &rows)?;
+    }
+    Ok(())
+}
+
+fn prepare(
+    mode: &str,
+    id: &str,
+    frame: &Frame<'_>,
+    g: &OffscreenDevice,
+    stamped: bool,
+) -> Result<()> {
+    let has_timestamp = g
+        .device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY);
+    if has_timestamp != stamped {
+        return Err(format!("E2③ {mode} requires TIMESTAMP_QUERY enabled={stamped}").into());
+    }
+    if (frame.camera.width, frame.camera.height) != (2560, 1440) {
+        return Err(format!("E2③ {mode} fixture {id} must be the frozen 2560×1440 input").into());
+    }
+
+    // Resolve 的 V/D32 只准备一次，且在所有正式样本之外；Raster 始终复用该 compact 表。
+    let mut prepare = encoder(g, "E2 Resolve untimed fixture preparation");
+    frame.encode_compact(&mut prepare);
+    frame.encode_raster(&mut prepare);
+    wait(g, g.queue.submit([prepare.finish()]))?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub enum ReworkMode {
+    Timed,
+    Queryless,
+}
+
+/// Same sampler as the frozen experiment, but stage selection and variant tag
+/// are explicit so an independent shader experiment need not fork the timer.
+pub fn run_rework(
+    mode: ReworkMode,
+    tag: &str,
+    phases: &[Phase],
+    id: &str,
+    frame: &Frame<'_>,
+    g: &OffscreenDevice,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let stamped = matches!(mode, ReworkMode::Timed);
+    prepare(tag, id, frame, g, stamped)?;
+    let vertices = frame.submitted_vertices(&g.queue)?;
+    for &phase in phases {
+        let stage = format!("{tag}/{}", phase.name());
+        if stamped {
+            let rows = bracket(&stage, g, frame, phase, 1, (TIMED_WARM, TIMED_N), true)?;
+            report_bracket(writer, &stage, id, &rows)?;
+        } else {
+            throughput(&stage, phase, g, frame, id, writer)?;
+        }
+        let got = frame.submitted_vertices(&g.queue)?;
+        if got != vertices {
+            return Err(
+                format!("E2③ {stage} {id} submit count changed {vertices:?} → {got:?}").into(),
+            );
+        }
+        let digest = frame.check_marker(&g.queue)?;
+        println!("E2③ {stage} {id} submitted_vertices={got:?} end_marker={digest:08x}");
     }
     Ok(())
 }

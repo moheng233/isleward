@@ -9,6 +9,8 @@ mod discontinuity;
 mod fixture;
 #[path = "e2_resolve/png.rs"]
 mod png;
+#[path = "e2_resolve/r1.rs"]
+mod r1;
 #[path = "e2_resolve/support.rs"]
 mod support;
 #[path = "e2_resolve/truth.rs"]
@@ -33,7 +35,7 @@ const HULL: PoolConfig = PoolConfig {
     brick_payload: [8 << 20; 3],
 };
 const OPAQUE: [u8; 256] = [0; 256];
-const USAGE: &str = "e2_resolve fixture | smoke | audit|slow|slow-off <dir> [case] | timed|throughput|raster|calibrate|calibrate-queryless <asc|desc> <csv> <a|b>";
+const USAGE: &str = "e2_resolve fixture | smoke | audit|slow|slow-off|r1-audit|r1-slow <dir> [case] | timed|throughput|raster|calibrate|calibrate-queryless <asc|desc> <csv> <a|b> | r1-timed|r1-throughput <asc|desc> <csv>";
 
 fn camera(c: fixture::Camera) -> Camera {
     Camera {
@@ -57,9 +59,7 @@ fn submit(g: &OffscreenDevice, e: wgpu::CommandEncoder) -> Result<()> {
 }
 fn render(g: &OffscreenDevice, f: &Frame<'_>) -> Result<()> {
     let mut e = g.device.create_command_encoder(&Default::default());
-    f.encode_compact(&mut e);
-    f.encode_raster(&mut e);
-    f.encode_resolve(&mut e);
+    f.encode_joint(&mut e);
     submit(g, e)
 }
 
@@ -177,8 +177,9 @@ fn main() -> Result<()> {
     if !matches!(
         a.as_slice(),
         ["smoke"]
-            | ["audit" | "slow" | "slow-off", _]
-            | ["audit" | "slow" | "slow-off", _, _]
+            | ["audit" | "slow" | "slow-off" | "r1-audit" | "r1-slow", _]
+            | ["audit" | "slow" | "slow-off" | "r1-audit" | "r1-slow", _, _]
+            | ["r1-timed" | "r1-throughput", "asc" | "desc", _]
             | [
                 "timed" | "throughput" | "raster" | "calibrate" | "calibrate-queryless",
                 "asc" | "desc",
@@ -191,7 +192,7 @@ fn main() -> Result<()> {
     if std::env::var("BOOTSTARP_GPU_BACKEND").as_deref() != Ok("vulkan") {
         return Err("launch with scripts/run-with-vulkan.sh".into());
     }
-    let timed = matches!(a[0], "timed" | "raster" | "calibrate");
+    let timed = matches!(a[0], "timed" | "raster" | "calibrate" | "r1-timed");
     let g = OffscreenDevice::new_blocking(
         GraphicsOptions::strict_vulkan().with_timestamp_queries(timed),
     )?;
@@ -221,7 +222,8 @@ fn main() -> Result<()> {
     let (island, island_snapshot) = boot(&engine, f.initial[0].clone(), true)?;
     let island_edges = r.edges(&island, &island_snapshot)?;
     println!("edge table island={:?}", island_edges.stats);
-    let audit_mode = matches!(a[0], "audit" | "slow" | "slow-off");
+    let audit_mode = matches!(a[0], "audit" | "slow" | "slow-off" | "r1-audit" | "r1-slow");
+    let edit_audit = matches!(a[0], "audit" | "r1-audit" | "r1-slow");
     let out = if audit_mode {
         let p = PathBuf::from(a[1]);
         std::fs::create_dir_all(&p)?;
@@ -252,7 +254,7 @@ fn main() -> Result<()> {
     let mut ship: Option<(Resident, Snapshot)> = None;
     let mut bad = [0; 2];
     for case in order {
-        if a[0] == "audit"
+        if edit_audit
             && case.edit.as_ref().is_some_and(|e| !e.before)
             && ship.as_ref().is_none_or(|(ship, _)| ship.revision() != 126)
         {
@@ -264,7 +266,7 @@ fn main() -> Result<()> {
             ship = Some(boot(&engine, old.snapshots[1].clone(), false)?);
         }
         let revision = case.snapshots[1].version();
-        if a[0] == "audit"
+        if edit_audit
             && let Some(edit) = &case.edit
             && !edit.before
         {
@@ -319,14 +321,19 @@ fn main() -> Result<()> {
             case,
         };
         if let Some(out) = &out {
-            let failures = if a[0] == "audit" {
-                audit::static_case(&scene, out)?
-            } else {
-                audit::slow_case(&scene, out, a[0] == "slow-off")?
+            let failures = match a[0] {
+                "r1-audit" | "r1-slow" => {
+                    r1::audit_case(&scene, out, a[0] == "r1-slow")?;
+                    continue;
+                }
+                "audit" => audit::static_case(&scene, out)?,
+                _ => audit::slow_case(&scene, out, a[0] == "slow-off")?,
             };
             for i in 0..2 {
                 bad[i] += failures[i];
             }
+        } else if matches!(a[0], "r1-timed" | "r1-throughput") {
+            r1::bench_case(&scene, timed, a[1] == "desc", log.as_mut().unwrap())?;
         } else {
             let variant = if a[3] == "a" {
                 Expansion::A
@@ -346,6 +353,17 @@ fn main() -> Result<()> {
     }
     if let Some(mut log) = log {
         log.flush()?;
+    }
+    match a[0] {
+        "r1-audit" | "r1-slow" => {
+            println!("run end r1_equivalence=passed frozen_truth_gate=not_run");
+            return Ok(());
+        }
+        "r1-timed" | "r1-throughput" => {
+            println!("run end r1_sampling=complete frozen_truth_gate=not_run");
+            return Ok(());
+        }
+        _ => {}
     }
     println!("run end audit_hard_faults_A_B={bad:?}");
     if bad.iter().all(|&n| n != 0) {

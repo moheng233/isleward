@@ -12,6 +12,7 @@ struct Params {
 @group(0) @binding(3) var<uniform> params: Params;
 @group(0) @binding(4) var<uniform> templates: array<vec4<u32>, 512>;
 @group(0) @binding(5) var<storage, read> edge_flags: array<u32>;
+@group(0) @binding(6) var<storage, read> triangles: array<u32>;
 
 const MAP_BASE: u32 = 16u;
 const SLOT_WORDS: u32 = 20u;
@@ -43,10 +44,9 @@ fn expansion(address: u32) -> u32 {
     return (edge_flags[addr / 4u] >> shift) & 15u;
 }
 
-@vertex
-fn vs_main(@builtin(vertex_index) vertex: u32,
-           @builtin(instance_index) instance: u32) -> VertexOut {
-    let ordinal = instance + select(0u, frame[1], params.info.z == 1u);
+// Geometry is common to both submission policies. `vertex` is always the
+// original vertex number within the fixed 30-vertex prototype.
+fn pull(ordinal: u32, vertex: u32) -> VertexOut {
     let i = MAP_BASE + 2u * ordinal;
     let flags = frame[i];
     let addr = frame[i + 1u];
@@ -107,6 +107,20 @@ fn vs_main(@builtin(vertex_index) vertex: u32,
     var clip = params.clip_from_rebased * vec4<f32>(vec3<f32>(cell + point), 1.0);
     if any(bias != vec3<f32>(0.0)) { clip += params.clip_from_rebased * vec4<f32>(bias, 0.0); }
     return VertexOut(clip, ordinal | slope);
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32,
+           @builtin(instance_index) instance: u32) -> VertexOut {
+    let ordinal = instance + select(0u, frame[1], params.info.z == 1u);
+    return pull(ordinal, vertex);
+}
+
+@vertex
+fn vs_sparse(@builtin(vertex_index) vertex: u32) -> VertexOut {
+    // vertex_index includes first_vertex; entity 1 starts at its own interval.
+    let tri = triangles[vertex / 3u];
+    return pull(tri >> 4u, (tri & 15u) * 3u + vertex % 3u);
 }
 
 @fragment

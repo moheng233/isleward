@@ -3,6 +3,7 @@
 //! cannot be changed through the host API while the frame is being encoded.
 mod geometry;
 mod readback;
+mod sparse;
 
 use super::e2_m1::{Resident, Snapshot, StoreConfig};
 use bootstarp_render::scene::RigidPose;
@@ -12,7 +13,8 @@ pub use geometry::{
 };
 use glam::{DMat4, DVec3, DVec4, IVec3};
 pub use readback::{DrawList, FrameImage};
-use std::{fmt, marker::PhantomData};
+pub use sparse::{RasterTriangle, SparseDrawList};
+use std::{fmt, marker::PhantomData, sync::OnceLock};
 use voxel::SHAPE_TEMPLATES;
 use wgpu::util::DeviceExt;
 use wgpu::{BufferUsages as B, ShaderStages as S, TextureUsages as T};
@@ -204,6 +206,21 @@ pub enum Expansion {
     B = 2,
 }
 
+/// Independent of the visibility output's ID format and material lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasterSubmission {
+    Fixed,
+    /// R1: stable, actual triangles of B only (no disabled or degenerate work).
+    Sparse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameOptions {
+    pub expansion: Expansion,
+    pub diagnostic: bool,
+    pub submission: RasterSubmission,
+}
+
 pub struct EdgeTable {
     config: StoreConfig,
     revision: u64,
@@ -214,13 +231,16 @@ pub struct EdgeTable {
     pub primitive_count: usize,
 }
 impl EdgeTable {
+    fn arena_words(&self) -> u32 {
+        let c = self.config;
+        16 + c.logical + 21 * c.slots + 2 * c.blocks
+    }
+
     /// Read the actual uploaded A/B half-byte for a diagnostic frame record.
     pub fn flags_at(&self, address: u32) -> u8 {
-        let c = self.config;
-        let bank = 16 + c.logical + 21 * c.slots + 2 * c.blocks;
         let i = (address & !geometry::MICRO)
             + if address & geometry::MICRO != 0 {
-                bank
+                self.arena_words()
             } else {
                 0
             };
@@ -243,6 +263,8 @@ pub struct Renderer {
     resolve: wgpu::ComputePipeline,
     audit: wgpu::ComputePipeline,
     marker: wgpu::ComputePipeline,
+    sparse: OnceLock<sparse::Pipelines>,
+    compact_markers: OnceLock<sparse::Markers>,
 }
 
 fn storage(read_only: bool) -> wgpu::BindingType {
@@ -369,6 +391,53 @@ fn init(dev: &wgpu::Device, label: &str, bytes: &[u8], usage: B) -> wgpu::Buffer
     })
 }
 
+// Visibility codecs (e.g. R3) may supply independent entry points without
+// changing the geometry submission or duplicating fixed-function state.
+fn raster_pipeline(
+    dev: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    vertex: &str,
+    fragment: &str,
+) -> wgpu::RenderPipeline {
+    dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("E2 §③ hardware LOD0 V/ReverseZ"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(vertex),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: V,
+                blend: None,
+                write_mask: wgpu::ColorWrites::RED,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: D,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl Renderer {
     pub fn new(dev: &wgpu::Device) -> Result<Self> {
         let limits = dev.limits();
@@ -412,42 +481,7 @@ impl Renderer {
         let d = shader(dev, "E2 packed vertex pulling", DRAW);
         let q = shader(dev, "E2 M0 material lookup", RESOLVE);
         let m = shader(dev, "E2 consumer markers", MARKER);
-        let draw = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("E2 §③ hardware LOD0 V/ReverseZ"),
-            layout: Some(&ld),
-            vertex: wgpu::VertexState {
-                module: &d,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &d,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: V,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: D,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let draw = raster_pipeline(dev, &ld, &d, "vs_main", "fs_main");
         let mut words = [[0_u32; 4]; 512];
         for (s, t) in SHAPE_TEMPLATES.iter().enumerate() {
             for (i, tri) in t.triangles.iter().enumerate() {
@@ -487,6 +521,8 @@ impl Renderer {
             resolve: compute(dev, &lr, &q, "resolve"),
             audit: compute(dev, &la, &q, "audit"),
             marker: compute(dev, &lm, &m, "end_marker"),
+            sparse: OnceLock::new(),
+            compact_markers: OnceLock::new(),
         })
     }
 
@@ -521,6 +557,43 @@ impl Renderer {
         variant: Expansion,
         diagnostic: bool,
     ) -> Result<Frame<'a>> {
+        self.prepare_with_options(
+            camera,
+            residents,
+            poses,
+            edges,
+            FrameOptions {
+                expansion: variant,
+                diagnostic,
+                submission: RasterSubmission::Fixed,
+            },
+        )
+    }
+
+    fn r1(&self) -> &sparse::Pipelines {
+        self.sparse
+            .get_or_init(|| sparse::Pipelines::new(&self.device, &self.cull_layout))
+    }
+
+    pub fn prepare_with_options<'a>(
+        &'a self,
+        camera: Camera,
+        residents: [&'a Resident; 2],
+        poses: [RigidPose; 2],
+        edges: [&EdgeTable; 2],
+        options: FrameOptions,
+    ) -> Result<Frame<'a>> {
+        let FrameOptions {
+            expansion: variant,
+            diagnostic,
+            submission,
+        } = options;
+        let sparse_submission = submission == RasterSubmission::Sparse;
+        if sparse_submission && variant != Expansion::B {
+            return Err(Error::new(
+                "R1 sparse submission only supports the frozen B edges",
+            ));
+        }
         let d = &self.device;
         let max_extent = d.limits().max_texture_dimension_2d;
         if !(16..=max_extent).contains(&camera.width) || !(16..=max_extent).contains(&camera.height)
@@ -536,7 +609,7 @@ impl Renderer {
             .ok()
             .filter(|&n| n <= ORDINAL)
             .ok_or_else(|| Error::new("31-bit frame ordinal exhausted"))?;
-        let directory_size = 64 + 8 * u64::from(cap);
+        let directory_size = sparse::dispatch_at(cap) + if sparse_submission { 16 } else { 0 };
         if directory_size > d.limits().max_storage_buffer_binding_size {
             return Err(Error::new("visibility map exceeds storage binding"));
         }
@@ -546,6 +619,9 @@ impl Renderer {
             directory_size,
             B::STORAGE | B::INDIRECT | B::COPY_SRC,
         );
+        let sparse = sparse_submission
+            .then(|| sparse::Resources::new(d, self.r1(), &list, edges, cap))
+            .transpose()?;
         let vis = Target::new(d, "E2 visibility R32Uint", camera, V, T::RENDER_ATTACHMENT);
         let depth = Target::new(d, "E2 Reverse-Z D32", camera, D, T::RENDER_ATTACHMENT);
         let resolved = Target::new(
@@ -611,19 +687,21 @@ impl Renderer {
                 &self.cull_layout,
                 all(&[arena, micro, &scratch, &list, &uniform]),
             );
-            let draw = bind(
-                d,
-                "E2 raster entity",
-                &self.draw_layout,
-                all(&[
-                    arena,
-                    micro,
-                    &list,
-                    &uniform,
-                    &self.templates,
-                    &edges[i].buffer,
-                ]),
-            );
+            let mut draw_inputs = all(&[
+                arena,
+                micro,
+                &list,
+                &uniform,
+                &self.templates,
+                &edges[i].buffer,
+            ]);
+            let draw_layout = if let Some(sparse) = &sparse {
+                draw_inputs.push(sparse.triangles.as_entire_binding());
+                &self.r1().draw_layout
+            } else {
+                &self.draw_layout
+            };
+            let draw = bind(d, "E2 raster entity", draw_layout, draw_inputs);
             let entries = all(&[
                 &tree[0],
                 &tree[1],
@@ -670,6 +748,8 @@ impl Renderer {
             list,
             cap,
             nvert: if variant == Expansion::Off { 6 } else { 30 },
+            sparse,
+            compact_marker: OnceLock::new(),
             _residents: PhantomData,
         })
     }
@@ -728,6 +808,8 @@ pub struct Frame<'a> {
     list: wgpu::Buffer,
     cap: u32,
     nvert: u32,
+    sparse: Option<sparse::Resources>,
+    compact_marker: OnceLock<wgpu::BindGroup>,
     _residents: PhantomData<&'a Resident>,
 }
 
@@ -746,6 +828,7 @@ fn pass<'a>(
     })
 }
 impl Frame<'_> {
+    /// All per-frame GPU preparation needed by this submission mode.
     pub fn encode_compact(&self, e: &mut wgpu::CommandEncoder) {
         let dispatch =
             |e: &mut wgpu::CommandEncoder, x: &Entity, p: &wgpu::ComputePipeline, n: u32| {
@@ -758,12 +841,20 @@ impl Frame<'_> {
                 c.set_bind_group(0, &x.cull, &[]);
                 c.dispatch_workgroups(w, n.div_ceil(w), 1);
             };
+        let prefix = if self.sparse.is_some() {
+            &self.r.r1().frame_prefix
+        } else {
+            &self.r.prefix
+        };
         for x in &self.entities {
             dispatch(e, x, &self.r.count, x.groups);
-            dispatch(e, x, &self.r.prefix, 1);
+            dispatch(e, x, prefix, 1);
         }
         for x in &self.entities {
             dispatch(e, x, &self.r.emit, x.n);
+        }
+        if let Some(sparse) = &self.sparse {
+            sparse.encode(e, self.r.r1(), &self.list, self.cap);
         }
     }
     pub fn encode_raster(&self, e: &mut wgpu::CommandEncoder) {
@@ -795,12 +886,38 @@ impl Frame<'_> {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        p.set_pipeline(&self.r.draw);
+        let (pipeline, args) = self
+            .sparse
+            .as_ref()
+            .map_or((&self.r.draw, &self.list), |sparse| {
+                (&self.r.r1().draw, &sparse.args)
+            });
+        p.set_pipeline(pipeline);
         for (i, x) in self.entities.iter().enumerate() {
             p.set_bind_group(0, &x.draw, &[]);
-            p.draw_indirect(&self.list, 16 * i as u64);
+            p.draw_indirect(args, 16 * i as u64);
         }
     }
+    /// A complete same-frame GPU chain; does not reuse a previously prepared V.
+    pub fn encode_joint(&self, e: &mut wgpu::CommandEncoder) {
+        self.encode_compact(e);
+        self.encode_raster(e);
+        self.encode_resolve(e);
+    }
+
+    pub fn encode_compact_marker(
+        &self,
+        e: &mut wgpu::CommandEncoder,
+        stamp: Option<(&wgpu::QuerySet, u32)>,
+    ) {
+        let pipes = self
+            .r
+            .compact_markers
+            .get_or_init(|| sparse::Markers::new(&self.r.device));
+        let bind = self.compact_marker.get_or_init(|| pipes.marker_bind(self));
+        pipes.marker(e, bind, self.sparse.is_some(), stamp);
+    }
+
     pub fn encode_resolve(&self, e: &mut wgpu::CommandEncoder) {
         let mut p = pass(e, "E2 §③ material Resolve only", None);
         p.set_pipeline(if self.source_group.is_some() {
@@ -859,6 +976,34 @@ impl Frame<'_> {
     pub fn draw_list(&self, q: &wgpu::Queue) -> Result<DrawList> {
         readback::list(self, q)
     }
+    /// Read actual draw counts and fail on preparation status; keep outside the
+    /// measured window. Sparse failure is sticky across preparations of a Frame.
+    pub fn submitted_vertices(&self, q: &wgpu::Queue) -> Result<[u64; 2]> {
+        let raw = readback::read_buffer(&self.r.device, q, &self.list, 64)?;
+        let h = readback::validate_header(self, &raw)?;
+        if let Some(sparse) = &self.sparse {
+            let (cmd, _) = sparse.read_commands(&self.r.device, q)?;
+            for (draw, n) in cmd.iter().zip([h[1], h[5]]) {
+                let tris = draw[0] / 3;
+                if tris < n || u64::from(tris) > 10 * u64::from(n) {
+                    return Err(Error::new("R1 indirect range disagrees with frame table"));
+                }
+            }
+            Ok(cmd.map(|draw| u64::from(draw[0]) * u64::from(draw[1])))
+        } else {
+            Ok([
+                u64::from(h[0]) * u64::from(h[1]),
+                u64::from(h[4]) * u64::from(h[5]),
+            ])
+        }
+    }
+    /// Separate from `draw_list()`, which always reads the frozen frame table.
+    pub fn sparse_draw_list(&self, q: &wgpu::Queue) -> Result<Option<SparseDrawList>> {
+        self.sparse
+            .as_ref()
+            .map(|s| s.read(&self.r.device, q))
+            .transpose()
+    }
     pub fn read(&self, q: &wgpu::Queue) -> Result<FrameImage> {
         readback::image(self, q)
     }
@@ -874,6 +1019,8 @@ mod tests {
             ("pull", DRAW),
             ("resolve", RESOLVE),
             ("marker", MARKER),
+            ("sparse compact", sparse::COMPACT),
+            ("compact marker", sparse::MARKER),
         ] {
             let module = naga::front::wgsl::parse_str(text)
                 .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(text)));

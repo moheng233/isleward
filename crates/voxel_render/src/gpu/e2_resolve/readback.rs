@@ -65,8 +65,7 @@ pub(super) fn read_buffer(
     mapped(dev, &b, |v| words(v).collect())
 }
 
-pub(super) fn list(frame: &Frame<'_>, q: &wgpu::Queue) -> Result<DrawList> {
-    let raw = read_buffer(&frame.r.device, q, &frame.list, frame.list.size())?;
+pub(super) fn validate_header(frame: &Frame<'_>, raw: &[u32]) -> Result<[u32; 16]> {
     let header: [u32; 16] = raw[..16].try_into().unwrap();
     if header[8] != 0
         || header[9] > frame.cap
@@ -80,6 +79,12 @@ pub(super) fn list(frame: &Frame<'_>, q: &wgpu::Queue) -> Result<DrawList> {
             frame.cap
         )));
     }
+    Ok(header)
+}
+
+pub(super) fn list(frame: &Frame<'_>, q: &wgpu::Queue) -> Result<DrawList> {
+    let raw = read_buffer(&frame.r.device, q, &frame.list, frame.list.size())?;
+    let header = validate_header(frame, &raw)?;
     let entries = raw[16..16 + 2 * header[9] as usize]
         .as_chunks::<2>()
         .0

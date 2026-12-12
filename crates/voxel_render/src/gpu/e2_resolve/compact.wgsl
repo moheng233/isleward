@@ -170,8 +170,7 @@ fn fail(reason: u32) {
     if len > 9u { frame[9] = 0u; }
 }
 
-@compute @workgroup_size(1)
-fn prefix() {
+fn prefix_frame() {
     let len = arrayLength(&frame);
     let entity = params.info.z;
     if entity == 0u {
@@ -209,6 +208,33 @@ fn prefix() {
     }
     frame[entity * 4u + 1u] = running;
     frame[9] = prior + running;
+}
+
+@compute @workgroup_size(1)
+fn prefix() { prefix_frame(); }
+
+// Optional trailer after the full-capacity map, not part of the frozen ABI.
+// The R1 count and emit kernels dispatch exactly the needed frame ordinals.
+@compute @workgroup_size(1)
+fn prefix_sparse() {
+    prefix_frame();
+    let len = arrayLength(&frame);
+    if len < MAP_BASE + 4u || params.info.w > (len - MAP_BASE - 4u) / 2u {
+        fail(INVARIANT);
+        return;
+    }
+    let args = MAP_BASE + 2u * params.info.w;
+    if params.info.z == 0u {
+        frame[args] = 0u;
+        frame[args + 1u] = 1u;
+        frame[args + 2u] = 1u;
+    }
+    if params.info.z == 1u && frame[8] == 0u {
+        let groups = (frame[9] + LANES - 1u) / LANES;
+        let height = max(1u, (groups + 1023u) / 1024u);
+        frame[args] = (groups + height - 1u) / height;
+        frame[args + 1u] = height;
+    }
 }
 
 fn emit_word(ordinal: u32, physical: u32, slope: bool, address: u32) {

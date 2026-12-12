@@ -618,15 +618,25 @@ fn pinholes(
     Ok(a)
 }
 
-fn hash(xs: impl IntoIterator<Item = u32>) -> u64 {
+pub(super) fn hash(xs: impl IntoIterator<Item = u32>) -> u64 {
     xs.into_iter()
         .flat_map(|s| s.to_le_bytes())
         .fold(0xcbf29ce484222325, |a, b| {
             (a ^ u64::from(b)).wrapping_mul(0x100000001b3)
         })
 }
-fn fimg(g: &FrameImage) -> u64 {
+pub(super) fn fimg(g: &FrameImage) -> u64 {
     hash(g.vis.iter().chain(&g.depth).chain(&g.resolved).copied())
+}
+
+pub(super) fn write_resolved_png(path: &Path, poses: [RigidPose; 2], g: &FrameImage) -> Result<()> {
+    png::write(
+        path,
+        g.width,
+        g.height,
+        3,
+        &gpu_color(&g.resolved, &lut(poses)),
+    )
 }
 
 fn needle_details(
@@ -846,6 +856,20 @@ struct Track {
     h: truth::Hit,
     point: DVec3,
 }
+pub(super) fn slow_step(id: &str, c: Camera) -> (DVec3, f64) {
+    let rd = match id {
+        "far" => 174.0,
+        "hull-panel-old" | "hull-panel-new" => 1.0,
+        "island-runway" => 1.5,
+        "island-tower" => 2.5,
+        _ => 2.0,
+    };
+    (
+        c.basis()[0] * (2.0 * c.inv_focal()[0] * rd / (f64::from(c.width) * 16.0)),
+        rd,
+    )
+}
+
 pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]> {
     let c = camera(s.case.camera);
     let t = truth::Scene::new(s.models(), &s.case.poses);
@@ -861,14 +885,7 @@ pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]
             track.push(Track { h, point: world });
         }
     }
-    let rd = match s.case.id {
-        "far" => 174.0,
-        "hull-panel-old" | "hull-panel-new" => 1.0,
-        "island-runway" => 1.5,
-        "island-tower" => 2.5,
-        _ => 2.0,
-    };
-    let step = c.basis()[0] * (2.0 * c.inv_focal()[0] * rd / (f64::from(c.width) * 16.0));
+    let (step, rd) = slow_step(s.case.id, c);
     let d = out.join(s.case.id);
     std::fs::create_dir_all(&d)?;
     let mut hard = [0; 2];

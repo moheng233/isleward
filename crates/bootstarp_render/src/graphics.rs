@@ -196,6 +196,7 @@ async fn request_gpu(
         .request_device(&wgpu::DeviceDescriptor {
             required_features,
             required_limits: wgpu::Limits::default(),
+            default_queue: Default::default(),
             label: None,
             memory_hints: Default::default(),
             experimental_features: wgpu::ExperimentalFeatures::default(),
@@ -290,7 +291,7 @@ impl GraphicsContext {
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
+            .find(wgpu::TextureFormat::has_srgb_suffix)
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| {
                 WgpuError::SurfaceOther(format!(

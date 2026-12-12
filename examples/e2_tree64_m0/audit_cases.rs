@@ -44,10 +44,10 @@ pub fn small(gpu: &OffscreenDevice, upload: EditUpload) -> Result<()> {
     assert!(retired.iter().sum::<u64>() > 0);
     wait(gpu, first.index)?;
     assert_eq!(tree.collect()?, 0, "GPU completed but H has not elapsed");
-    wait(gpu, tree.idle_frame().index)?;
+    wait(gpu, tree.idle_frame()?.index)?;
     assert_eq!(tree.collect()?, 0, "GPU completed but only H-1 elapsed");
     assert_eq!(tree.usage().retired_bytes, retired);
-    wait(gpu, tree.idle_frame().index)?;
+    wait(gpu, tree.idle_frame()?.index)?;
     assert!(tree.collect()? > 0);
     assert_eq!(tree.usage().retired_bytes, [0; 5]);
     let values = tree.read_probe(&probes)?;
@@ -90,8 +90,8 @@ pub fn small(gpu: &OffscreenDevice, upload: EditUpload) -> Result<()> {
             *peak = (*peak).max(pages);
         }
     }
-    wait(gpu, tree.idle_frame().index)?;
-    wait(gpu, tree.idle_frame().index)?;
+    wait(gpu, tree.idle_frame()?.index)?;
+    wait(gpu, tree.idle_frame()?.index)?;
     assert!(tree.collect()? > 0);
     assert_eq!(tree.usage().retired_bytes, [0; 5]);
     let end = tree.audit(&model.snapshot())?;
@@ -220,8 +220,8 @@ fn scatter_fault_chain(gpu: &OffscreenDevice) -> Result<()> {
         let (_, ticket) = tree.edit(target, Some(&anchor), None)?.unwrap();
         wait(gpu, ticket.index)?;
     }
-    wait(gpu, tree.idle_frame().index)?;
-    wait(gpu, tree.idle_frame().index)?;
+    wait(gpu, tree.idle_frame()?.index)?;
+    wait(gpu, tree.idle_frame()?.index)?;
     tree.collect()?;
     let proof = tree.audit(&model.snapshot())?;
     let now = tree.query(&anchor)?;
@@ -296,8 +296,8 @@ pub fn island(gpu: &OffscreenDevice, model: &mut VoxelModel, tree: &mut GpuTree)
             );
         }
     }
-    wait(gpu, tree.idle_frame().index)?;
-    wait(gpu, tree.idle_frame().index)?;
+    wait(gpu, tree.idle_frame()?.index)?;
+    wait(gpu, tree.idle_frame()?.index)?;
     tree.collect()?;
     assert_eq!(tree.usage().retired_bytes, [0; 5]);
     let end = tree.audit(&model.snapshot())?;

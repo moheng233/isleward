@@ -75,23 +75,27 @@ impl Trial {
     }
 }
 
-fn submit(g: &OffscreenDevice, command: wgpu::CommandBuffer) -> (wgpu::SubmissionIndex, Trial) {
+fn submit(
+    g: &OffscreenDevice,
+    command: wgpu::CommandBuffer,
+) -> Result<(wgpu::SubmissionIndex, Trial)> {
     let callback = Arc::new(OnceLock::new());
     let cb = callback.clone();
     let start = Instant::now();
     let index = g.queue.submit([command]);
     let returned = Instant::now();
+    let index = index.ok_or("E2 Resolve measured submission failed")?;
     g.queue.on_submitted_work_done(move || {
         let _ = cb.set(Instant::now());
     });
-    (
+    Ok((
         index,
         Trial {
             start,
             returned,
             callback,
         },
-    )
+    ))
 }
 
 struct Timeline {
@@ -136,7 +140,10 @@ impl Timeline {
         let mut enc = encoder(g, "E2 Resolve timestamps after completed producers");
         enc.resolve_query_set(&self.queries, 0..self.count, &self.resolved, 0);
         enc.copy_buffer_to_buffer(&self.resolved, 0, &self.mapped, 0, Some(self.mapped.size()));
-        let submission = g.queue.submit([enc.finish()]);
+        let submission = g
+            .queue
+            .submit([enc.finish()])
+            .ok_or("E2 Resolve timestamp readback submission failed")?;
         let slice = self.mapped.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -262,7 +269,7 @@ fn bracket(
             phase.work(frame, &mut enc);
         }
         phase.marker(frame, &mut enc, stamp(1));
-        let (index, trial) = submit(g, enc.finish());
+        let (index, trial) = submit(g, enc.finish())?;
         pending.push_back((index, trials.len()));
         trials.push(trial);
     }
@@ -372,7 +379,7 @@ fn throughput(
                 phase.work(frame, &mut enc);
             }
             phase.marker(frame, &mut enc, None);
-            let (index, trial) = submit(g, enc.finish());
+            let (index, trial) = submit(g, enc.finish())?;
             wait(g, index)?;
             wall[i] = trial.wall()?;
         }
@@ -516,7 +523,11 @@ fn prepare(
     let mut prepare = encoder(g, "E2 Resolve untimed fixture preparation");
     frame.encode_compact(&mut prepare);
     frame.encode_raster(&mut prepare);
-    wait(g, g.queue.submit([prepare.finish()]))?;
+    let index = g
+        .queue
+        .submit([prepare.finish()])
+        .ok_or("E2 Resolve fixture preparation submission failed")?;
+    wait(g, index)?;
     Ok(())
 }
 

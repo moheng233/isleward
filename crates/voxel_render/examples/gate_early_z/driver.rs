@@ -9,10 +9,12 @@ use super::{
 use bootstarp_render::OffscreenDevice;
 use std::time::Instant;
 
-pub fn prime(g: &OffscreenDevice, p: &Prime, t: &Target) -> wgpu::SubmissionIndex {
+pub fn prime(g: &OffscreenDevice, p: &Prime, t: &Target) -> Result<wgpu::SubmissionIndex> {
     let mut e = g.device.create_command_encoder(&Default::default());
     p.encode(&mut e, &t.textures()[2].create_view(&Default::default()));
-    g.queue.submit([e.finish()])
+    g.queue
+        .submit([e.finish()])
+        .ok_or_else(|| "early-Z depth priming submission failed".into())
 }
 pub fn submit(
     g: &OffscreenDevice,
@@ -33,7 +35,9 @@ pub fn submit(
         q.start(&mut e, 2);
         q.end(&mut e, 3);
     }
-    Ok(g.queue.submit([e.finish()]))
+    g.queue
+        .submit([e.finish()])
+        .ok_or_else(|| "early-Z draw submission failed".into())
 }
 fn window(
     g: &OffscreenDevice,
@@ -50,7 +54,7 @@ fn window(
             timer::wait(g, prev)?;
         }
         if let Some(p) = p {
-            prime(g, p, &ts[k]);
+            prime(g, p, &ts[k])?;
         }
         pending[k] = Some(submit(g, s, &ts[k], None)?);
     }
@@ -67,7 +71,7 @@ pub fn run(
 ) -> Result<()> {
     assert!(s.audit.is_none());
     if let Some(p) = prime_pass {
-        timer::wait(g, prime(g, p, &ts[1]))?;
+        timer::wait(g, prime(g, p, &ts[1])?)?;
     }
     timer::wait(g, submit(g, s, &ts[1], None)?)?;
     let q = timer::GpuTimer::new(g, timer::Bracket::MarkerEnd)?;
@@ -76,7 +80,7 @@ pub fn run(
     for i in 0..warmup + samples {
         let t = &ts[i % 2];
         if let Some(p) = prime_pass {
-            timer::wait(g, prime(g, p, t))?;
+            timer::wait(g, prime(g, p, t)?)?;
         }
         let ticks = q.read_after_producer(g, submit(g, s, t, Some(&q))?)?;
         timer::validate(ticks, previous)?;

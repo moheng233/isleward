@@ -49,7 +49,10 @@ pub fn check(
         );
         out
     });
-    let sub = gpu.queue.submit([enc.finish()]);
+    let sub = gpu
+        .queue
+        .submit([enc.finish()])
+        .ok_or("gate attachment readback submission failed")?;
     let (tx, rx) = mpsc::channel();
     for b in &buffers {
         let tx = tx.clone();

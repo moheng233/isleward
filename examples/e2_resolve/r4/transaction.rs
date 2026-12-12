@@ -232,7 +232,9 @@ fn stage_old(gpu: &Gpu<'_>, scene: &Scene<'_>) -> Result<OldBuffers> {
     let mut eventual = gpu.packed.encoder("R4 delayed old Resolve and copy");
     held.encode_resolve(&mut eventual);
     let delayed = held.encode_r4_capture(&mut eventual)?;
-    gpu.queue.submit([prefix.finish()]);
+    gpu.queue
+        .submit([prefix.finish()])
+        .ok_or("R4 delayed old frame prefix submission failed")?;
 
     let frame = scene.frame(gpu.renderer, Arm::Fast, View::Bottom, true)?;
     let mut first = gpu.packed.encoder("R4 immediately submitted old frame");
@@ -240,7 +242,9 @@ fn stage_old(gpu: &Gpu<'_>, scene: &Scene<'_>) -> Result<OldBuffers> {
     let submitted = frame.encode_r4_capture(&mut first)?;
     let observed = Arc::new(Mutex::new(None));
     let stamp = observed.clone();
-    gpu.queue.submit([first.finish()]);
+    gpu.queue
+        .submit([first.finish()])
+        .ok_or("R4 immediate old frame submission failed")?;
     gpu.queue.on_submitted_work_done(move || {
         *stamp.lock().unwrap() = Some(Instant::now());
     });
@@ -314,7 +318,9 @@ pub fn recolors(gpu: &Gpu<'_>) -> Result<(Vec<Stage>, Vec<OldFrameEvidence>)> {
         let old_stats = if let Some(hold) = old {
             // A white-box finite H−1 submission, not a general promise for
             // arbitrary command buffers kept beyond the Frame's borrow.
-            gpu.queue.submit([hold.delayed_commands]);
+            gpu.queue
+                .submit([hold.delayed_commands])
+                .ok_or("R4 delayed old frame completion submission failed")?;
             let submitted = Capture::from(hold.submitted.collect()?);
             let delayed = Capture::from(hold.delayed.collect()?);
             let snapshots = [&packed_snap, &packed_empty_snapshot];

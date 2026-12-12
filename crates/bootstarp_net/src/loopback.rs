@@ -9,8 +9,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rand::Rng;
-
 use crate::channel::ChannelId;
 
 /// 单端会话 ID：loopback 对只有一个对端，恒为 0。
@@ -77,7 +75,7 @@ struct LoopbackLink {
 impl LoopbackLink {
     /// 是否按丢包注入丢弃本条消息。
     fn should_drop(&self) -> bool {
-        self.packet_loss > 0.0 && rand::rng().random::<f64>() < self.packet_loss
+        self.packet_loss > 0.0 && rand::random::<f64>() < self.packet_loss
     }
 }
 

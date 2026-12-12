@@ -225,7 +225,7 @@ impl GpuTree {
             enc.copy_buffer_to_buffer(&self.buffers[i], 0, &buffer, 0, Some(size));
             Some(buffer)
         });
-        let index = self.queue.submit([enc.finish()]);
+        let index = crate::gpu::submit_native(&self.queue, [enc.finish()], "E2 full tree audit")?;
         let callbacks = readback.each_ref().map(|b| b.as_ref().map(request_map));
         wait(&self.device, index)?;
         for rx in callbacks.into_iter().flatten() {

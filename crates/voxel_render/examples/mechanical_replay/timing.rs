@@ -63,6 +63,7 @@ impl Clock {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         Ok(Self {
@@ -116,7 +117,10 @@ impl Clock {
             let mut e = g.device.create_command_encoder(&Default::default());
             e.resolve_query_set(s, 0..count, &a, 0);
             e.copy_buffer_to_buffer(&a, 0, &b, 0, size);
-            let sub = g.queue.submit([e.finish()]);
+            let sub = g
+                .queue
+                .submit([e.finish()])
+                .ok_or("timestamp batch resolve submission failed")?;
             let bytes = read_buffer(g, &b, sub)?;
             let (lines, tail) = bytes.as_chunks::<56>();
             if !tail.is_empty() {

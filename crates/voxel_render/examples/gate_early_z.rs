@@ -235,7 +235,7 @@ fn main() -> Result<()> {
     let seed = seed(mode, &truth.depth);
     let prime = seed.as_ref().map(|z| prime::Prime::new(&g.device, z));
     if let (Some(z), Some(p)) = (&seed, &prime) {
-        timer::wait(&g, driver::prime(&g, p, &t))?;
+        timer::wait(&g, driver::prime(&g, p, &t)?)?;
         let bytes = check::depth(&g, &t)?;
         let diff = bytes.iter().zip(z).filter(|(a, b)| a != b).count();
         println!(

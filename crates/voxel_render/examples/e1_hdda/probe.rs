@@ -119,6 +119,7 @@ pub(super) fn read(g: &OffscreenDevice, h: &Hdda, t: &Targets, v: usize) -> Resu
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     });
     let tv = tex.each_ref().map(|t| t.create_view(&Default::default()));
@@ -174,7 +175,11 @@ pub(super) fn read(g: &OffscreenDevice, h: &Hdda, t: &Targets, v: usize) -> Resu
             src.size(),
         );
     }
-    let mut bytes = timing::read_buffer(g, &buf, g.queue.submit([enc.finish()]))?;
+    let sub = g
+        .queue
+        .submit([enc.finish()])
+        .ok_or("HDDA probe readback submission failed")?;
+    let mut bytes = timing::read_buffer(g, &buf, sub)?;
     if v > 1 {
         let z = u64::from(zpitch) * u64::from(hh);
         let src = (2 * one + z * (v - 1) as u64) as usize;
@@ -371,14 +376,16 @@ fn draw(
     l: &Lighting,
     views: &[View; 4],
     splits: [f32; 3],
-) -> wgpu::SubmissionIndex {
+) -> Result<wgpu::SubmissionIndex> {
     t.write(g, views, splits);
     let mut e = g.device.create_command_encoder(&Default::default());
     for v in [1, 2, 3, 0] {
         t.geometry(&mut e, h, v);
     }
     t.resolve(&mut e, l);
-    g.queue.submit([e.finish()])
+    g.queue
+        .submit([e.finish()])
+        .ok_or_else(|| "HDDA probe draw submission failed".into())
 }
 pub fn run(o: cli::Options, extra: Options, cull: bool) -> Result<()> {
     if o.mode == cli::Mode::Gpu || o.window || o.capture.is_some() {
@@ -432,7 +439,7 @@ pub fn run(o: cli::Options, extra: Options, cull: bool) -> Result<()> {
             });
         if mask != 0 && extra.dir.is_some() && !extra.new_only && event.is_some() {
             h.prepare(&g, &motion.poses, &views)?;
-            draw(&g, &h, t, &l, &views, splits);
+            draw(&g, &h, t, &l, &views, splits)?;
             for v in (0..4).filter(|&v| mask & (1 << v) != 0) {
                 consume(read(&g, &h, t, v)?, &extra, i, v, true, true)?;
             }
@@ -451,7 +458,7 @@ pub fn run(o: cli::Options, extra: Options, cull: bool) -> Result<()> {
             tape.frame(i, &motion, &views, splits, event.as_ref(), h.revisions());
         }
         h.prepare(&g, &motion.poses, &views)?;
-        slots[slot] = Some(draw(&g, &h, t, &l, &views, splits));
+        slots[slot] = Some(draw(&g, &h, t, &l, &views, splits)?);
         if mask != 0 {
             for v in (0..4).filter(|&v| mask & (1 << v) != 0) {
                 consume(read(&g, &h, t, v)?, &extra, i, v, event.is_some(), false)?;

@@ -106,7 +106,10 @@ impl Timeline {
         let mut e = audit::encoder(g, "R5 query resolution after all producers");
         e.resolve_query_set(&self.q, 0..self.n, &self.resolve, 0);
         e.copy_buffer_to_buffer(&self.resolve, 0, &self.mapped, 0, Some(self.mapped.size()));
-        let done = g.queue.submit([e.finish()]);
+        let done = g
+            .queue
+            .submit([e.finish()])
+            .ok_or("R5 timestamp readback submission failed")?;
         let (tx, rx) = mpsc::sync_channel(1);
         let slice = self.mapped.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |r| {

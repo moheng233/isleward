@@ -1246,7 +1246,9 @@ impl EventHandler for RectState {
             pass.set_bind_group(0, &self.resolve_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        ctx.gfx.queue.submit([enc.finish()]);
+        ctx.gfx.queue.submit([enc.finish()]).ok_or_else(|| {
+            bootstarp_render::BootError::Generic("rect demo frame submission failed".into())
+        })?;
         frame.present();
         Ok(())
     }

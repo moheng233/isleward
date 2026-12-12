@@ -20,6 +20,8 @@ use bootstarp_render::{BootError, GraphicsOptions, OffscreenDevice};
 /// 手动实现 `Debug`（而非 derive），使 `Async`/`Range` 字段在 dead code
 /// 分析中被视为已读取，同时保留底层 wgpu 错误的上下文。
 pub enum ReadbackError {
+    /// 读回 copy 未获提交票据。
+    Submit(crate::gpu::SubmitRejected),
     /// `map_async` 失败。
     Async(wgpu::BufferAsyncError),
     /// `get_mapped_range` 失败。
@@ -33,6 +35,7 @@ pub enum ReadbackError {
 impl std::fmt::Debug for ReadbackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ReadbackError::Submit(e) => f.debug_tuple("Submit").field(e).finish(),
             ReadbackError::Async(e) => f.debug_tuple("Async").field(e).finish(),
             ReadbackError::Range(e) => f.debug_tuple("Range").field(e).finish(),
             ReadbackError::Poll => f.write_str("Poll"),
@@ -57,6 +60,14 @@ impl HeadlessContext {
         Ok(Self { info: gpu.adapter_info, device: gpu.device, queue: gpu.queue })
     }
 
+    #[track_caller]
+    pub fn submit(
+        &self,
+        commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+    ) -> wgpu::SubmissionIndex {
+        crate::gpu::submit_native(&self.queue, commands, "headless test").unwrap()
+    }
+
     /// 创建 `STORAGE | COPY_DST | COPY_SRC` 缓冲区并上传数据
     /// （`queue.write_buffer`；`COPY_SRC` 供读回）。
     pub fn create_storage_buffer(&self, label: &str, data: &[u8]) -> wgpu::Buffer {
@@ -75,7 +86,7 @@ impl HeadlessContext {
     /// 读回缓冲区前 `size` 字节：staging（`MAP_READ | COPY_DST`）+
     /// `copy_buffer_to_buffer` + `map_async(MapMode::Read)` + `device.poll`。
     ///
-    /// 调用方须保证 GPU 侧写入已随 `queue.submit` 提交（本方法内部不再提交）。
+    /// 调用方须先提交源缓冲区的 GPU 写入；本方法只提交 copy 到 staging。
     pub fn read_back(&self, source: &wgpu::Buffer, size: u64) -> Result<Vec<u8>, ReadbackError> {
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("headless readback staging"),
@@ -87,16 +98,24 @@ impl HeadlessContext {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         encoder.copy_buffer_to_buffer(source, 0, &staging, 0, size);
-        self.queue.submit([encoder.finish()]);
+        let index = crate::gpu::submit_native(
+            &self.queue,
+            [encoder.finish()],
+            "headless buffer readback",
+        )
+        .map_err(ReadbackError::Submit)?;
 
         let slice = staging.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        // 等待 GPU 排空并把 map 完成回调派发到通道（无限期等待）。
+        // 等待本次 copy 并派发 map 完成回调。
         self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            })
             .map_err(|_| ReadbackError::Poll)?;
         match rx.recv() {
             Ok(Ok(())) => {
@@ -164,16 +183,24 @@ impl HeadlessContext {
             },
             size,
         );
-        self.queue.submit([encoder.finish()]);
+        let index = crate::gpu::submit_native(
+            &self.queue,
+            [encoder.finish()],
+            "headless texture readback",
+        )
+        .map_err(ReadbackError::Submit)?;
 
         let slice = staging.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        // 等待 GPU 排空并把 map 完成回调派发到通道（无限期等待）。
+        // 等待本次 copy 并派发 map 完成回调。
         self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            })
             .map_err(|_| ReadbackError::Poll)?;
         match rx.recv() {
             Ok(Ok(())) => {
@@ -266,10 +293,37 @@ mod tests {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
 
         let bytes = ctx.read_back(&buf, 16).expect("读回必须成功");
         let out: [u32; 4] = *bytemuck::from_bytes(&bytes);
         assert_eq!(out, [3, 5, 7, 9]);
+    }
+
+    #[test]
+    fn native_submission_rejection_never_returns_previous_receipt() {
+        let ctx = HeadlessContext::create().expect("required native GPU for submission rejection");
+        ctx.submit([]);
+        let src = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("intentionally mapped copy source"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        let dst = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rejected copy destination"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(4));
+        let submitted =
+            crate::gpu::submit_native(&ctx.queue, [enc.finish()], "mapped copy rejection");
+        let error = pollster::block_on(scope.pop());
+        assert!(matches!(&error, Some(wgpu::Error::Validation { .. })), "{error:?}");
+        assert!(submitted.is_err(), "a rejected copy cannot produce a ticket");
+        src.unmap();
     }
 }

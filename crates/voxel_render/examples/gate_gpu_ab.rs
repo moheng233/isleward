@@ -54,7 +54,10 @@ fn submit_draws(
         t.start(&mut enc, 2);
         t.end(&mut enc, 3);
     }
-    let submission = gpu.queue.submit([enc.finish()]);
+    let submission = gpu
+        .queue
+        .submit([enc.finish()])
+        .ok_or("gate draw submission failed")?;
     path.after_submit(&gpu.queue);
     Ok(submission)
 }

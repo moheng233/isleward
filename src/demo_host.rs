@@ -402,7 +402,10 @@ impl EventHandler for DemoHost {
             });
         self.renderer.draw(&mut encoder, &self.target);
         self.resolve.draw(&mut encoder, frame.view());
-        ctx.gfx.queue.submit([encoder.finish()]);
+        ctx.gfx
+            .queue
+            .submit([encoder.finish()])
+            .ok_or_else(|| BootError::Generic("D1 frame submission failed".into()))?;
         self.renderer.after_submit(&ctx.gfx.queue);
         frame.present();
         self.frames += 1;

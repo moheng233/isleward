@@ -92,7 +92,11 @@ impl Bench {
         } else {
             None
         };
-        timing::wait(&g, g.queue.submit([]))?;
+        let sub = g
+            .queue
+            .submit([])
+            .ok_or("replay upload submission failed")?;
+        timing::wait(&g, sub)?;
         if let Some(p) = &opt.capture {
             std::fs::create_dir(p)?;
         }
@@ -189,7 +193,11 @@ impl Bench {
                 t.geometry(&mut e, self.path.as_ref(), v);
             }
             t.resolve(&mut e, &self.light);
-            timing::wait(g, g.queue.submit([e.finish()]))?;
+            let sub = g
+                .queue
+                .submit([e.finish()])
+                .ok_or("replay audit draw submission failed")?;
+            timing::wait(g, sub)?;
             Some(Readout::get(g, t)?)
         } else {
             None
@@ -256,6 +264,7 @@ impl Bench {
         let before_submit = Instant::now();
         let sub = g.queue.submit([cb]);
         let submit = Instant::now();
+        let sub = sub.ok_or("replay frame submission failed")?;
         let done = Arc::new(OnceLock::new());
         let set = Arc::clone(&done);
         g.queue.on_submitted_work_done(move || {

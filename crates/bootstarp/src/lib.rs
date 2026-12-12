@@ -57,8 +57,6 @@ pub use bootstarp_render::{
     FpsConfig, GameResult, GraphicsContext, KeyboardContext, MouseContext, SoundData, Source,
     TimeContext, WindowMode, WindowSetup, wgpu, winit,
 };
-#[cfg(feature = "egui")]
-pub use bootstarp_render::egui;
 
 // ── ECS 基础设施平铺重导出（无世界绑定部分）──
 pub use bootstarp_ecs::prelude::{
@@ -130,6 +128,4 @@ pub mod prelude {
     #[cfg(feature = "renet")]
     pub use crate::{RenetClientEndpoint, RenetEndpointConfig, RenetServerEndpoint};
     pub use crate::{glam, hecs, wgpu, winit};
-    #[cfg(feature = "egui")]
-    pub use crate::egui;
 }

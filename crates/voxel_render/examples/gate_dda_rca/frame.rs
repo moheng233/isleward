@@ -146,7 +146,11 @@ impl Native {
         let resident = arena
             .upload(&g.queue, &image)
             .map_err(|e| format!("native upload: {e:?}"))?;
-        timer::wait(g, g.queue.submit([]))?;
+        let sub = g
+            .queue
+            .submit([])
+            .ok_or("native upload submission failed")?;
+        timer::wait(g, sub)?;
         println!(
             "reference_geometry source=native_tree_draw revision={} sectors={} branch_nodes={} uniform_nodes={} mixed_bricks={} proxies={} node_bytes={} brick_bytes={} proxy_bytes={}",
             s.revision,
@@ -399,7 +403,11 @@ impl Probe {
         let resident = arena
             .upload(&g.queue, &img)
             .map_err(|e| format!("frozen upload: {e:?}"))?;
-        timer::wait(g, g.queue.submit([]))?;
+        let sub = g
+            .queue
+            .submit([])
+            .ok_or("frozen upload submission failed")?;
+        timer::wait(g, sub)?;
         assert_eq!(arena.high_water(), s.bytes);
         let proxies = resident.proxy_count();
         assert_eq!(proxies, s.uniform_nodes + s.mixed_bricks);

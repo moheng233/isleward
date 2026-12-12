@@ -315,7 +315,7 @@ hecs.workspace = true
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
 criterion = "0.8"
-bootstarp_render = { path = "../bootstarp_render", default-features = false, features = ["egui"] }
+bootstarp_render = { path = "../bootstarp_render", default-features = false }
 glam.workspace = true
 ```
 

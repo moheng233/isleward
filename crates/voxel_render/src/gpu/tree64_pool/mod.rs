@@ -122,3 +122,9 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<super::SubmitRejected> for Error {
+    fn from(e: super::SubmitRejected) -> Self {
+        Self::Gpu(e.to_string())
+    }
+}

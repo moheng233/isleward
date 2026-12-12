@@ -139,6 +139,7 @@ impl GpuTimer {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
         });
@@ -200,7 +201,10 @@ impl GpuTimer {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         enc.resolve_query_set(&self.queries, 0..4, &self.resolved, 0);
         enc.copy_buffer_to_buffer(&self.resolved, 0, &self.mapped, 0, Some(32));
-        let sub = gpu.queue.submit([enc.finish()]);
+        let sub = gpu
+            .queue
+            .submit([enc.finish()])
+            .ok_or("timestamp resolve submission failed")?;
         let (tx, rx) = mpsc::channel();
         self.mapped
             .slice(..)

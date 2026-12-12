@@ -23,13 +23,21 @@ pub fn native(g: &OffscreenDevice, source: &ModelVersion, open: bool) -> Result<
     let resident = arena
         .upload(&g.queue, &image)
         .map_err(|e| format!("native upload: {e:?}"))?;
-    timer::wait(g, g.queue.submit([]))?;
+    let sub = g
+        .queue
+        .submit([])
+        .ok_or("native upload submission failed")?;
+    timer::wait(g, sub)?;
     let t = target(g)?;
     let mut e = g.device.create_command_encoder(&Default::default());
     product::TreeDraw::new(&g.device)
         .encode(&g.device, &mut e, &resident, &fixture::tree_view(), &t)
         .map_err(|e| format!("native TreeDraw: {e:?}"))?;
-    timer::wait(g, g.queue.submit([e.finish()]))?;
+    let sub = g
+        .queue
+        .submit([e.finish()])
+        .ok_or("early-Z reference submission failed")?;
+    timer::wait(g, sub)?;
     let [id, _, z] = t.textures();
     gate_verify::check(g, id, z, false, open)?;
     check::pixels(g, &t)

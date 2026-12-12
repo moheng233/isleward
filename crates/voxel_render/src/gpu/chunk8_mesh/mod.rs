@@ -652,7 +652,8 @@ fn read(
         }
         offset += bytes;
     }
-    let index = queue.submit([encoder.finish()]);
+    let index = super::submit_native(queue, [encoder.finish()], "E2 Chunk8 explicit readback")
+        .map_err(|e| err(e.to_string()))?;
     let (tx, rx) = mpsc::channel();
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -901,7 +902,8 @@ mod tests {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         m.encode(&mut enc, &b);
         m.encode_marker(&mut enc, &b, None);
-        wait(&g.device, g.queue.submit([enc.finish()])).unwrap();
+        let index = crate::gpu::submit_native(&g.queue, [enc.finish()], "Chunk8 mesh test").unwrap();
+        wait(&g.device, index).unwrap();
         let out = b.readback(&g.queue).unwrap();
         assert_eq!((out.total.quads, out.total.slopes), (10, 0));
         for (side, expected) in [(0, 0b11_1101), (1, 0b11_1110)] {

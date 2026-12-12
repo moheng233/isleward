@@ -4,6 +4,32 @@ use std::{sync::mpsc, time::Duration};
 
 #[test]
 #[ignore = "explicit hardware Vulkan smoke; run with --ignored --nocapture"]
+fn hardware_vulkan_empty_submissions_are_waitable() {
+    let gpu = OffscreenDevice::new_blocking(GraphicsOptions::strict_vulkan())
+        .expect("could not open a hardware Vulkan device");
+    let dst = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("empty submit upload"),
+        size: 4,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    // Tree64 空帧和纯 write_buffer 上传都依赖原生队列的确切回收票据。
+    for upload in [false, true] {
+        if upload {
+            gpu.queue.write_buffer(&dst, 0, &[1, 2, 3, 4]);
+        }
+        let index = gpu.queue.submit([]).expect("empty Vulkan submit failed");
+        gpu.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: Some(Duration::from_secs(10)),
+            })
+            .expect("empty Vulkan submission did not complete");
+    }
+}
+
+#[test]
+#[ignore = "explicit hardware Vulkan smoke; run with --ignored --nocapture"]
 fn hardware_vulkan_queue_roundtrip() {
     let gpu = OffscreenDevice::new_blocking(GraphicsOptions::strict_vulkan())
         .expect("could not open a hardware Vulkan device");
@@ -24,7 +50,10 @@ fn hardware_vulkan_queue_roundtrip() {
     gpu.queue.write_buffer(&source, 0, input);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     encoder.copy_buffer_to_buffer(&source, 0, &output, 0, size);
-    let submission = gpu.queue.submit([encoder.finish()]);
+    let submission = gpu
+        .queue
+        .submit([encoder.finish()])
+        .expect("Vulkan copy submission failed");
     let (tx, rx) = mpsc::channel();
     output
         .slice(..)

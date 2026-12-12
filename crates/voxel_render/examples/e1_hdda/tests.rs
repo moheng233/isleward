@@ -159,7 +159,10 @@ impl Rig {
             self.t.geometry(&mut e, h, v);
         }
         self.t.resolve(&mut e, &self.l);
-        self.g.queue.submit([e.finish()]);
+        self.g
+            .queue
+            .submit([e.finish()])
+            .ok_or("HDDA test draw submission failed")?;
         let mut work = [0; 4];
         for (v, view) in vs.iter().enumerate() {
             let pix = probe::read(&self.g, h, &self.t, v)?;
@@ -280,7 +283,11 @@ fn product_sign_gpu() -> Result<()> {
         p.dispatch_workgroups(n as u32, 1, 1);
     }
     enc.copy_buffer_to_buffer(&output, 0, &read, 0, Some(n as u64 * 4));
-    let bytes = crate::timing::read_buffer(&g, &read, g.queue.submit([enc.finish()]))?;
+    let sub = g
+        .queue
+        .submit([enc.finish()])
+        .ok_or("HDDA test readback submission failed")?;
+    let bytes = crate::timing::read_buffer(&g, &read, sub)?;
     for ((args, want), word) in pairs.iter().zip(bytes.chunks_exact(4)) {
         assert_eq!(
             i32::from_le_bytes(word.try_into().unwrap()),

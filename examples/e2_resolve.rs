@@ -58,7 +58,10 @@ fn camera(c: fixture::Camera) -> Camera {
     }
 }
 fn submit(g: &OffscreenDevice, e: wgpu::CommandEncoder) -> Result<()> {
-    let t = g.queue.submit([e.finish()]);
+    let t = g
+        .queue
+        .submit([e.finish()])
+        .ok_or("E2 Resolve frame submission failed")?;
     g.device.poll(wgpu::PollType::Wait {
         submission_index: Some(t),
         timeout: None,

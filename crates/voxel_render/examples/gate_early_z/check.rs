@@ -57,7 +57,11 @@ fn tex(g: &OffscreenDevice, t: &wgpu::Texture, stride: u32) -> Result<Vec<u8>> {
         },
         t.size(),
     );
-    mapped(g, &b, g.queue.submit([e.finish()]))
+    let sub = g
+        .queue
+        .submit([e.finish()])
+        .ok_or("early-Z attachment readback submission failed")?;
+    mapped(g, &b, sub)
 }
 pub fn depth(g: &OffscreenDevice, t: &Target) -> Result<Vec<u32>> {
     Ok(tex(g, t.textures()[2], 4)?
@@ -88,7 +92,11 @@ pub fn words(g: &OffscreenDevice, b: &wgpu::Buffer) -> Result<Vec<u32>> {
     let stage = staging(g, b.size());
     let mut e = g.device.create_command_encoder(&Default::default());
     e.copy_buffer_to_buffer(b, 0, &stage, 0, Some(b.size()));
-    Ok(mapped(g, &stage, g.queue.submit([e.finish()]))?
+    let sub = g
+        .queue
+        .submit([e.finish()])
+        .ok_or("early-Z counter readback submission failed")?;
+    Ok(mapped(g, &stage, sub)?
         .as_chunks::<4>()
         .0
         .iter()

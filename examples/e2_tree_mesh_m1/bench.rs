@@ -120,23 +120,27 @@ struct Timing {
     submit_return_to_callback_ns: u64,
 }
 
-fn submit(gpu: &OffscreenDevice, command: wgpu::CommandBuffer) -> (wgpu::SubmissionIndex, Trial) {
+fn submit(
+    gpu: &OffscreenDevice,
+    command: wgpu::CommandBuffer,
+) -> Result<(wgpu::SubmissionIndex, Trial)> {
     let callback = Arc::new(OnceLock::new());
     let cb = callback.clone();
     let start = Instant::now();
     let index = gpu.queue.submit([command]);
     let returned = Instant::now();
+    let index = index.ok_or("M1 measured submission failed")?;
     gpu.queue.on_submitted_work_done(move || {
         let _ = cb.set(Instant::now());
     });
-    (
+    Ok((
         index,
         Trial {
             start,
             returned,
             callback,
         },
-    )
+    ))
 }
 
 fn ns(end: Instant, start: Instant) -> Result<u64> {
@@ -248,7 +252,7 @@ fn sample(
             (work.round)(&mut enc);
         }
         (work.marker)(&mut enc, stamp(1));
-        let (index, trial) = submit(gpu, enc.finish());
+        let (index, trial) = submit(gpu, enc.finish())?;
         pending.push_back((index, trials.len()));
         trials.push(trial);
     }
@@ -411,7 +415,7 @@ fn throughput_once(
         (work.round)(&mut enc);
     }
     (work.marker)(&mut enc, None);
-    let (index, trial) = submit(gpu, enc.finish());
+    let (index, trial) = submit(gpu, enc.finish())?;
     m0_time::wait(gpu, index)?;
     trial.timing()
 }
@@ -460,7 +464,11 @@ pub fn throughput(
         for _ in 0..WARM_DISPATCHES {
             load.encode(&mut enc);
         }
-        m0_time::wait(gpu, gpu.queue.submit([enc.finish()]))?;
+        let index = gpu
+            .queue
+            .submit([enc.finish()])
+            .ok_or("M1 frame load warmup submission failed")?;
+        m0_time::wait(gpu, index)?;
     }
     let mut measurements = Vec::with_capacity(THROUGHPUT_N);
     for j in 0..THROUGHPUT_WARM + THROUGHPUT_N {

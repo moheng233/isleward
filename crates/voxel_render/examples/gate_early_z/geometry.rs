@@ -237,7 +237,11 @@ impl Geometry {
         let resident = arena
             .upload(&g.queue, &image)
             .map_err(|e| format!("frozen upload: {e:?}"))?;
-        timer::wait(g, g.queue.submit([]))?;
+        let sub = g
+            .queue
+            .submit([])
+            .ok_or("frozen upload submission failed")?;
+        timer::wait(g, sub)?;
         assert_eq!(arena.high_water(), s.bytes);
         let count = u32::try_from(proxies.len())?;
         assert_eq!(count, s.uniform_nodes + s.mixed_bricks);

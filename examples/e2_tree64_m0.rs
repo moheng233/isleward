@@ -285,8 +285,8 @@ fn measure(
         }
         out.flush()?;
     }
-    timing::wait(gpu, tree.idle_frame().index)?;
-    timing::wait(gpu, tree.idle_frame().index)?;
+    timing::wait(gpu, tree.idle_frame()?.index)?;
+    timing::wait(gpu, tree.idle_frame()?.index)?;
     tree.collect()?;
     assert_eq!(tree.usage().retired_bytes, [0; 5]);
     if upload == EditUpload::ComputeScatter {

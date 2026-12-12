@@ -23,7 +23,9 @@ fn submit(
         t.start(&mut enc, 2);
         t.end(&mut enc, 3);
     }
-    Ok(g.queue.submit([enc.finish()]))
+    g.queue
+        .submit([enc.finish()])
+        .ok_or_else(|| "RCA draw submission failed".into())
 }
 
 fn window(g: &OffscreenDevice, r: &dyn Render, targets: &[Target; 2], n: usize) -> Result<u128> {

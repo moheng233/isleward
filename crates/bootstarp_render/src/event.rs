@@ -292,10 +292,6 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             }
         };
 
-        // egui 集成在窗口/图形就绪后创建（与 Context 同生命周期）。
-        #[cfg(feature = "egui")]
-        let egui = Some(crate::egui_ui::EguiState::new(&gfx));
-
         let mut ctx = Context {
             gfx,
             audio,
@@ -303,8 +299,6 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             keyboard: KeyboardContext::new(),
             mouse: MouseContext::new(),
             conf: self.conf.clone(),
-            #[cfg(feature = "egui")]
-            egui,
             continuing: true,
             quit_requested: false,
         };
@@ -339,19 +333,6 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             return;
         }
 
-        // 转发给 egui（若启用）：egui-winit 收集输入、更新光标、处理 IME 等。
-        // 若 egui 消费了该事件（如点击 UI 面板、输入框聚焦），则不再分发给游戏，
-        // 避免"点 UI 同时开枪"之类的冲突。窗口事件仍由本循环处理（Resized 等）。
-        #[cfg(feature = "egui")]
-        {
-            if let Some(egui_state) = ctx.egui.as_mut() {
-                let consumed = egui_state.on_window_event(&ctx.gfx, &event);
-                if consumed {
-                    return;
-                }
-            }
-        }
-
         match event {
             WindowEvent::CloseRequested => {
                 try_quit(state, ctx, event_loop, fatal);
@@ -359,10 +340,6 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
 
             WindowEvent::Resized(new_size) => {
                 ctx.gfx.resize(new_size);
-                #[cfg(feature = "egui")]
-                if let Some(egui_state) = ctx.egui.as_mut() {
-                    egui_state.on_resize(new_size.width, new_size.height);
-                }
                 ctx.keyboard
                     .set_modifiers(winit::keyboard::ModifiersState::empty());
                 call_event!(

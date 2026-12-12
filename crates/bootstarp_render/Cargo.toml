@@ -6,35 +6,19 @@ edition.workspace = true
 [dependencies]
 glam.workspace = true
 thiserror = "2.0.19"
-wgpu = "30.0.0"
+wgpu.workspace = true
 winit = "0.30.13"
-rodio = "0.22.2"
+rodio = "0.23.0"
 pollster = "1.0.1"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 image = { version = "0.25", optional = true }
 
-# egui 集成（feature = "egui"）。
-# 必须用 git main 分支：crates.io 已发布的 0.35.0 锁定 wgpu 29，
-# 而 main 分支的 0.35.0 已升级到 wgpu 30（见 egui 根 Cargo.toml workspace.dependencies）。
-egui = { git = "https://github.com/emilk/egui.git", branch = "main", default-features = false, optional = true }
-egui-wgpu = { git = "https://github.com/emilk/egui.git", branch = "main", default-features = false, optional = true }
-egui-winit = { git = "https://github.com/emilk/egui.git", branch = "main", default-features = false, optional = true }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS 上 wgpu 默认只编译 Metal；Vulkan 通过外部 loader + ICD（如 MoltenVK）。
-wgpu = { version = "30.0.0", features = ["vulkan-portability"] }
+wgpu = { workspace = true, features = ["vulkan-portability"] }
 
 [features]
 default = ["audio"]
 audio = []
 image-loading = ["image"]
-# egui 即时模式 UI：egui-winit 负责输入/平台集成（IME、剪贴板、光标），
-# egui-wgpu 负责渲染（wgpu 30）。clipboard 启用系统剪贴板。
-egui = [
-    "dep:egui",
-    "dep:egui-wgpu",
-    "dep:egui-winit",
-    "egui/default_fonts",
-    "egui-winit/clipboard",
-]

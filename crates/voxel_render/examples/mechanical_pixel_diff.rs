@@ -302,7 +302,10 @@ impl Image {
                 tex.size(),
             );
         }
-        let sub = g.queue.submit([e.finish()]);
+        let sub = g
+            .queue
+            .submit([e.finish()])
+            .ok_or("pixel diff readback submission failed")?;
         Ok(Self {
             data: timing::read_buffer(g, &b, sub)?,
             plane,
@@ -493,7 +496,11 @@ fn render(
         }
     }
     t.resolve(&mut e, light);
-    timing::wait(g, g.queue.submit([e.finish()]))
+    let sub = g
+        .queue
+        .submit([e.finish()])
+        .ok_or("pixel diff draw submission failed")?;
+    timing::wait(g, sub)
 }
 fn main() -> Result<()> {
     let Some(args) = Args::parse()? else {
@@ -530,7 +537,11 @@ fn main() -> Result<()> {
     ];
     let light = targets::Lighting::new(&g.device, None);
     let t = targets::Targets::new(&g.device, o, &light);
-    timing::wait(&g, g.queue.submit([]))?;
+    let sub = g
+        .queue
+        .submit([])
+        .ok_or("pixel diff upload submission failed")?;
+    timing::wait(&g, sub)?;
     println!(
         "pixel_diff non_timed=true render_every_tick=true seed={} period={} size={}x{} shadow={} frames={:?} initial={initial:016x} adapter={:?} samples={} locate={} strict={}",
         o.seed,
@@ -831,6 +842,7 @@ impl Canvas {
                 format: f,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let color = std::array::from_fn(|_| tex(wgpu::TextureFormat::Rgba32Uint));
@@ -979,7 +991,11 @@ fn probe(
             );
         }
     }
-    let bytes = timing::read_buffer(g, &buf, g.queue.submit([e.finish()]))?;
+    let sub = g
+        .queue
+        .submit([e.finish()])
+        .ok_or("pixel diff probe readback submission failed")?;
+    let bytes = timing::read_buffer(g, &buf, sub)?;
     let (hits, rest) = bytes.as_chunks::<32>();
     if !rest.is_empty() {
         return Err("探针的命中记录没有按 32 字节对齐".into());

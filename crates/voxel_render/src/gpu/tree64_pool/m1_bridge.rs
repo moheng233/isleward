@@ -118,7 +118,7 @@ impl M1Edit<'_> {
         mut self,
         mut enc: wgpu::CommandEncoder,
         consume: impl FnOnce(&mut wgpu::CommandEncoder),
-    ) -> Ticket {
+    ) -> Result<Ticket, Error> {
         let tree = &mut *self.tree;
         let (seal, at) = self.stage.publication();
         enc.copy_buffer_to_buffer(
@@ -130,7 +130,8 @@ impl M1Edit<'_> {
         );
         consume(&mut enc);
         self.stage.encode_receipt(&mut enc);
-        let index = tree.queue.submit([enc.finish()]);
+        // On rejection the plan is still owned by self and Drop cancels it.
+        let index = crate::gpu::submit_native(&tree.queue, [enc.finish()], "M1 joint publication")?;
         let ticket = Ticket::after_submit(&tree.queue, index, Instant::now());
         tree.frame += 1;
         let mut plan = self.plan.take().expect("M1 plan owned through submit");
@@ -142,7 +143,7 @@ impl M1Edit<'_> {
             undo,
         });
         tree.retire(&mut plan, &ticket);
-        ticket
+        Ok(ticket)
     }
 }
 

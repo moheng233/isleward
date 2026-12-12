@@ -354,7 +354,7 @@ impl GpuTree {
         );
         let command = enc.finish();
         let encoded = Instant::now();
-        let index = queue.submit([command]);
+        let index = crate::gpu::submit_native(queue, [command], "E2 initial tree upload")?;
         let submitted = Instant::now();
         let ticket = Ticket::after_submit(queue, index, submitted);
         wait(device, ticket.index.clone())?;
@@ -519,7 +519,7 @@ impl GpuTree {
             mapped_at_creation: false,
         });
         enc.copy_buffer_to_buffer(&probe.output, 0, &mapped, 0, Some(probe.output.size()));
-        let index = self.queue.submit([enc.finish()]);
+        let index = crate::gpu::submit_native(&self.queue, [enc.finish()], "E2 probe readback")?;
         let rx = request_map(&mapped);
         wait(&self.device, index)?;
         receive_map(rx)?;
@@ -534,9 +534,9 @@ impl GpuTree {
     }
 
     /// Requires an immutable adjacent revision of the same VoxelModel, already
-    /// published by its authority. On any CPU admission error, no GPU commands
-    /// are submitted and the old root/metadata stay active. Retry that same target
-    /// after pressure subsides, or recompile after a journal gap.
+    /// published by its authority. On CPU admission or submission rejection the
+    /// old root/metadata stay active. Retry the same target after pressure
+    /// subsides, or recompile after a journal gap.
     pub fn edit(
         &mut self,
         target: Arc<ModelVersion>,
@@ -725,7 +725,13 @@ impl GpuTree {
         }
         let command = enc.finish();
         let encoded = Instant::now();
-        let index = self.queue.submit([command]);
+        let index = match crate::gpu::submit_native(&self.queue, [command], "E2 CoW publication") {
+            Ok(index) => index,
+            Err(error) => {
+                self.host.cancel(&mut plan);
+                return Err(error.into());
+            }
+        };
         let submitted = Instant::now();
         let ticket = Ticket::after_submit(&self.queue, index, submitted);
         self.frame += 1;
@@ -784,10 +790,10 @@ impl GpuTree {
 
     /// A submitted frame with no edit (no per-frame idle wait). Advancing the frame
     /// counter is independent of observing completions, including in the audit.
-    pub fn idle_frame(&mut self) -> Ticket {
-        let index = self.queue.submit([]);
+    pub fn idle_frame(&mut self) -> Result<Ticket, Error> {
+        let index = crate::gpu::submit_native(&self.queue, [], "E2 idle frame")?;
         self.frame += 1;
-        Ticket::after_submit(&self.queue, index, Instant::now())
+        Ok(Ticket::after_submit(&self.queue, index, Instant::now()))
     }
 
     pub fn collect(&mut self) -> Result<usize, Error> {

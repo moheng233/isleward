@@ -36,7 +36,7 @@ pub(super) fn capture<T>(
         label: Some("E2 R5 cold readback"),
     });
     encode(&mut e, &b)?;
-    let sub = q.submit([e.finish()]);
+    let sub = crate::gpu::submit_native(q, [e.finish()], "E2 R5 cold readback")?;
     submitted(d, &b, sub, decode)
 }
 

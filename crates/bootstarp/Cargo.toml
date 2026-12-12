@@ -16,5 +16,3 @@ default = ["local"]
 local = ["bootstarp_net/local"]
 # Renet 传输（多人远端）
 renet = ["bootstarp_net/renet"]
-# 转发渲染框架的 egui 集成
-egui = ["bootstarp_render/egui"]

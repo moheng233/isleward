@@ -286,7 +286,10 @@ fn producer(
                 e.encode_mesh(&mut enc, &b);
             }
             e.marker(&mut enc, &b, start.map(|(q, j)| (q, j + 1)));
-            let sub = g.queue.submit([enc.finish()]);
+            let sub = g
+                .queue
+                .submit([enc.finish()])
+                .ok_or("R4 isolated producer submission failed")?;
             timing::wait(g, sub.clone())?;
             last = Some(sub);
         }
@@ -390,6 +393,7 @@ fn first<'a>(
     let start = Instant::now();
     let ticket = g.queue.submit([cb]);
     let returned = Instant::now();
+    let ticket = ticket.ok_or("R4 update first frame submission failed")?;
     let (tx, rx) = mpsc::channel();
     g.queue.on_submitted_work_done(move || {
         let _ = tx.send(Instant::now());

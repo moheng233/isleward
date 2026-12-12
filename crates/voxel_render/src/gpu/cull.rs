@@ -628,7 +628,7 @@ mod tests {
             });
             pipeline.run(&mut pass, bind_group, rect_count);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
     }
 
     /// 读回 cull 结果：`(visible_ids 前 instance_count 条, DrawIndirectArgs)`。
@@ -1654,6 +1654,7 @@ mod tests {
             dimension: wgpu::TextureDimension::D2,
             format: GBUFFER_FORMAT_DEPTH,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1685,7 +1686,7 @@ mod tests {
                 });
                 draw_pipeline.draw(&mut pass, &direct_bind, &entity);
             }
-            ctx.queue.submit([encoder.finish()]);
+            ctx.submit([encoder.finish()]);
         }
         let direct = read_gbuffer(&ctx, &gb, &depth_tex);
 
@@ -1706,7 +1707,7 @@ mod tests {
                 });
                 draw_pipeline.draw_indirect(&mut pass, &indirect_bind, &cull_frame.indirect_buffer, 0);
             }
-            ctx.queue.submit([encoder.finish()]);
+            ctx.submit([encoder.finish()]);
         }
         let indirect = read_gbuffer(&ctx, &gb, &depth_tex);
 
@@ -1792,7 +1793,7 @@ mod tests {
             });
             pipeline.draw_indirect(&mut pass, bind_group, indirect_buffer, 0);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
     }
 
     /// Phase F 遗留缺口①回归：**非前缀**可见集合下 indirect draw 必须按

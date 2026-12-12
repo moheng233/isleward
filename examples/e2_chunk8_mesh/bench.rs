@@ -87,6 +87,7 @@ fn sample(
         );
         let index = gpu.queue.submit([enc.finish()]);
         let submitted = Instant::now();
+        let index = index.ok_or("Chunk8 measured submission failed")?;
         let observed = Arc::new(OnceLock::new());
         let ready = observed.clone();
         gpu.queue.on_submitted_work_done(move || {

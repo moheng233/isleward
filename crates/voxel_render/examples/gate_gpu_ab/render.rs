@@ -99,7 +99,10 @@ impl Mesh {
                 )
                 .into());
             }
-            let sub = gpu.queue.submit([]);
+            let sub = gpu
+                .queue
+                .submit([])
+                .ok_or("mesh upload submission failed")?;
             renderer.after_submit(&gpu.queue);
             timer::wait(gpu, sub)?;
             if stats.pending_entities == 0 {
@@ -203,7 +206,11 @@ impl Tree {
         let resident = arena
             .upload(&gpu.queue, &image)
             .map_err(|e| format!("tree upload: {e:?}"))?;
-        timer::wait(gpu, gpu.queue.submit([]))?;
+        let sub = gpu
+            .queue
+            .submit([])
+            .ok_or("tree upload submission failed")?;
+        timer::wait(gpu, sub)?;
         assert_eq!(arena.high_water(), s.bytes);
         let proxies = u64::from(s.uniform_nodes + s.mixed_bricks);
         assert_eq!(proxies * 8, s.bytes.proxy);

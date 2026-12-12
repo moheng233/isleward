@@ -477,7 +477,7 @@ mod tests {
             let run = || -> std::result::Result<(), Box<dyn std::error::Error>> {
                 let mut enc = dev.create_command_encoder(&Default::default());
                 res.encode(&mut enc, pipes, &map, cap);
-                q.submit([enc.finish()]);
+                crate::gpu::submit_native(q, [enc.finish()], "R1 sparse test")?;
                 dev.poll(wgpu::PollType::wait_indefinitely())?;
                 Ok(())
             };
@@ -529,7 +529,7 @@ mod tests {
                             bind(dev, "R1 cap=1 marker", &markers.marker_layout, all(&files));
                         let mut enc = dev.create_command_encoder(&Default::default());
                         markers.marker(&mut enc, &bind, sparse, None);
-                        q.submit([enc.finish()]);
+                        crate::gpu::submit_native(q, [enc.finish()], "R1 marker test")?;
                         assert_eq!(readback::read_buffer(dev, q, &sink, 4)?, [expected]);
                     }
                 }

@@ -43,7 +43,11 @@ pub fn counter_words(g: &OffscreenDevice, input: &wgpu::Buffer) -> Result<Vec<u3
     let b = staging(g, input.size());
     let mut enc = g.device.create_command_encoder(&Default::default());
     enc.copy_buffer_to_buffer(input, 0, &b, 0, Some(input.size()));
-    Ok(mapped(g, &b, g.queue.submit([enc.finish()]))?
+    let sub = g
+        .queue
+        .submit([enc.finish()])
+        .ok_or("RCA counter readback submission failed")?;
+    Ok(mapped(g, &b, sub)?
         .as_chunks::<4>()
         .0
         .iter()
@@ -70,7 +74,11 @@ fn texture(g: &OffscreenDevice, t: &wgpu::Texture, stride: u32) -> Result<Vec<u8
         },
         t.size(),
     );
-    mapped(g, &b, g.queue.submit([enc.finish()]))
+    let sub = g
+        .queue
+        .submit([enc.finish()])
+        .ok_or("RCA attachment readback submission failed")?;
+    mapped(g, &b, sub)
 }
 
 pub fn pixels(g: &OffscreenDevice, t: &Target) -> Result<Pixels> {

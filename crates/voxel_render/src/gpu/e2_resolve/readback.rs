@@ -19,14 +19,22 @@ pub struct FrameImage {
     pub source: Option<Vec<[i32; 4]>>,
 }
 
-fn mapped<T>(dev: &wgpu::Device, b: &wgpu::Buffer, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
+fn mapped<T>(
+    dev: &wgpu::Device,
+    b: &wgpu::Buffer,
+    index: wgpu::SubmissionIndex,
+    f: impl FnOnce(&[u8]) -> T,
+) -> Result<T> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let r = b.slice(..);
     r.map_async(wgpu::MapMode::Read, move |s| {
         let _ = tx.send(s);
     });
-    dev.poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| Error::new(e.to_string()))?;
+    dev.poll(wgpu::PollType::Wait {
+        submission_index: Some(index),
+        timeout: None,
+    })
+    .map_err(|e| Error::new(e.to_string()))?;
     rx.recv()
         .map_err(|e| Error::new(e.to_string()))?
         .map_err(|e| Error::new(e.to_string()))?;
@@ -61,8 +69,8 @@ pub(super) fn read_buffer(
     );
     let mut e = dev.create_command_encoder(&Default::default());
     e.copy_buffer_to_buffer(from, 0, &b, 0, size);
-    q.submit([e.finish()]);
-    mapped(dev, &b, |v| words(v).collect())
+    let index = crate::gpu::submit_native(q, [e.finish()], "E2 debug word readback")?;
+    mapped(dev, &b, index, |v| words(v).collect())
 }
 
 pub(super) fn validate_header(frame: &Frame<'_>, raw: &[u32]) -> Result<[u32; 16]> {
@@ -151,8 +159,8 @@ pub(super) fn image(frame: &Frame<'_>, q: &wgpu::Queue) -> Result<FrameImage> {
     if let Some(s) = &frame.source {
         copy(&s.texture, 3 * page, pitch_xyz, wgpu::TextureAspect::All);
     }
-    q.submit([e.finish()]);
-    mapped(d, &b, |raw| {
+    let index = crate::gpu::submit_native(q, [e.finish()], "E2 frame image readback")?;
+    mapped(d, &b, index, |raw| {
         let extract = |start: u64, stride: u32, n: u32| {
             let take = (n * width) as usize;
             raw[start as usize..]

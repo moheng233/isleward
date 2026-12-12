@@ -33,6 +33,29 @@ pub mod tree64_pool;
 #[cfg(test)]
 mod test_support;
 
+#[derive(Debug)]
+pub(crate) struct SubmitRejected(Box<str>);
+
+impl std::fmt::Display for SubmitRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: native wgpu submission was not accepted", self.0)
+    }
+}
+
+impl std::error::Error for SubmitRejected {}
+
+/// Native paths require a real receipt before waiting, publishing or reclaiming.
+/// The WebGPU backend cannot provide these receipts.
+pub(crate) fn submit_native(
+    queue: &wgpu::Queue,
+    commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+    operation: &str,
+) -> Result<wgpu::SubmissionIndex, SubmitRejected> {
+    queue
+        .submit(commands)
+        .ok_or_else(|| SubmitRejected(operation.into()))
+}
+
 pub use cull::{RectCullFrame, RectCullPipeline};
 pub use draw_rect::RectDrawPipeline;
 pub use draw_template::TemplateDrawPipeline;

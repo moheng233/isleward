@@ -46,6 +46,11 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl From<super::SubmitRejected> for Error {
+    fn from(e: super::SubmitRejected) -> Self {
+        Self::new(e.to_string())
+    }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug)]
@@ -1001,6 +1006,7 @@ impl Target {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: T::TEXTURE_BINDING | T::COPY_SRC | extra,
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());

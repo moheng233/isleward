@@ -16,17 +16,12 @@ bytemuck = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 # WGSL 校验测试用（shader 模块内嵌 WGSL 的语法/语义验证）。
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "31.0.1", features = ["wgsl-in"] }
 # headless GPU 测试基建（gpu::test_support）：驱动 request_adapter/request_device async。
 # bootstarp_render 有传递依赖，但 Rust 不消费传递依赖，需在此直接声明。
 pollster = "1"
 # 统计驱动微基准（Phase 0 基准护栏：`cargo bench -p voxel_render --bench surface_ir`）。
 criterion = "0.8"
-# bootstarp_demo 示例：bootstarp（winit 0.30 + wgpu 30），egui 提供 HUD。
-# 不启用 bootstarp 默认的 audio（demo 无音频需求）。
-bootstarp_render = { path = "../bootstarp_render", default-features = false, features = ["egui"] }
-# 数学库（相机投影/视图矩阵）；显式锁定 0.32.1（0.32 系列最新）
-glam = "0.33.2"
 # bootstarp_demo 从 PNG 加载 Minecraft 方块纹理（仅需 png 解码）
 image = { version = "0.25", default-features = false, features = ["png"] }
 

@@ -132,7 +132,7 @@ impl<'a> Probe<'a> {
                 .prepare(camera, residents, poses, edges, Expansion::B, diagnostic)?;
         let mut e = d.create_command_encoder(&Default::default());
         frame.encode_compact(&mut e);
-        q.submit([e.finish()]);
+        crate::gpu::submit_native(q, [e.finish()], "R2 compact probe")?;
         let list = frame.draw_list(q)?;
         let configs = residents.map(|r| r.resolve_inputs().4);
         let primitives = decode_map(configs, snapshots, &list.header, &list.entries)?;
@@ -274,7 +274,7 @@ impl<'a> Probe<'a> {
         }
         self.encode_raster(&frame, &mut e, [&pull[0].0, &pull[1].0], &indirect);
         frame.encode_resolve(&mut e);
-        q.submit([e.finish()]);
+        crate::gpu::submit_native(q, [e.finish()], "R2 raster and resolve probe")?;
         let gpu = if vertices != 0 {
             readback::read_buffer(d, q, &checked, verify_bytes)?
         } else {

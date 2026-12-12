@@ -188,7 +188,9 @@ fn markers(g: &OffscreenDevice, frame: &Frame<'_>) -> Result<[u32; 3]> {
             1 => frame.encode_raster_marker(&mut e, None),
             _ => frame.encode_marker(&mut e, None),
         }
-        g.queue.submit([e.finish()]);
+        g.queue
+            .submit([e.finish()])
+            .ok_or("R6 layout marker submission failed")?;
         *value = frame.check_marker(&g.queue)?;
     }
     Ok(words)

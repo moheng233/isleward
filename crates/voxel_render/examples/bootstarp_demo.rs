@@ -1,4 +1,4 @@
-//! voxel_render 渲染示例（bootstarp + wgpu 30）——VoxelModel 版本化增量烘焙。
+//! voxel_render 渲染示例（bootstarp + wgpu 31）——VoxelModel 版本化增量烘焙。
 //!
 //! 场景构建于 `VoxelModel`（符号 = shape×material）→ `MeshCache` **瓦片级贪婪
 //! 合并烘焙**（合并窗口 = 瓦片 256³ = 1/8 m 尺度下 32 m；跨 32³ 存储区块边界
@@ -7,6 +7,8 @@
 //! 瓦片的面层局部，GPU 侧重建顶点缓冲。
 //!
 //! 运行：`cargo run -p voxel_render --example bootstarp_demo`
+//! 操作：鼠标左键捕获 / Esc 释放，WASD 移动，Space/左 Shift 升降，
+//! 鼠标调整视角，T 放置 / G 删除，L 切换线框。
 //!
 //! 验证点：
 //! - 新体素系统完整链路：VoxelModel → ModelVersion 快照 → MeshCache 烘焙；
@@ -16,8 +18,8 @@
 //! - 透明材质分桶：按面字 tex1（= 材质号直通）判定透明材质集合，
 //!   单独 alpha 混合桶（cull none）；
 //! - 精细增量烘焙：编辑 → publish → bake → 受影响瓦片的面层局部重合并
-//!   （HUD 显示）；
-//! - MSAA 自管渲染、mip 链消 moiré、线框调试、第一人称相机 + egui HUD。
+//!   （窗口标题显示最近一次烘焙摘要）；
+//! - MSAA 自管渲染、mip 链消 moiré、线框调试、第一人称相机。
 //!
 //! 已知限制（与本 crate v0 口径一致）：
 //! - 只产轴对齐 quad：斜坡/角形状斜面近似为整格平面（遮挡判定仍精确）；
@@ -30,7 +32,7 @@ use bootstarp_render::event;
 use bootstarp_render::winit::event::{KeyEvent, MouseButton};
 use bootstarp_render::winit::keyboard::{Key, KeyCode, NamedKey};
 use bootstarp_render::winit::window::CursorGrabMode;
-use bootstarp_render::{Context, ContextBuilder, GameResult, WindowMode};
+use bootstarp_render::{BootError, Context, ContextBuilder, GameResult, WindowMode};
 use glam::Vec3;
 use glam::camera::rh::proj::directx;
 use glam::camera::rh::view::look_at_mat4;
@@ -42,16 +44,11 @@ use voxel_render::shader;
 use voxel_render::uniforms;
 use wgpu::util::DeviceExt;
 
-// egui（bootstarp feature = "egui"，dev-dependencies 已固定启用）。
-use bootstarp_render::egui;
+const TITLE: &str = "voxel_render demo（VoxelModel + MeshCache）";
 
 fn main() -> GameResult {
     let (conf, event_loop) = ContextBuilder::new("voxel_render_demo", "isleward")
-        .window_mode(
-            WindowMode::default()
-                .dimensions(1024.0, 768.0)
-                .title("voxel_render demo（VoxelModel + MeshCache）"),
-        )
+        .window_mode(WindowMode::default().dimensions(1024.0, 768.0).title(TITLE))
         .build()?;
     event::run(conf, event_loop, MainState::new)
 }
@@ -378,7 +375,7 @@ fn quad_wire_index_buffer(quad_count: usize) -> Vec<u32> {
 
 /// blit 下采样着色器：全屏三角，textureSampleLevel 采样上一级 mip 写入当前级。
 const MIP_BLIT_WGSL: &str = r#"
-@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(0) var src_tex: texture_2d_array<f32>;
 @group(0) @binding(1) var src_sampler: sampler;
 
 struct VsOut {
@@ -397,7 +394,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
-    return textureSampleLevel(src_tex, src_sampler, in.uv, 0.0);
+    return textureSampleLevel(src_tex, src_sampler, in.uv, 0, 0.0);
 }
 "#;
 
@@ -409,7 +406,7 @@ fn generate_mipmaps(
     layers: u32,
     mip_levels: u32,
     label: &str,
-) {
+) -> Option<wgpu::SubmissionIndex> {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("mip blit"),
         source: wgpu::ShaderSource::Wgsl(MIP_BLIT_WGSL.into()),
@@ -422,7 +419,7 @@ fn generate_mipmaps(
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
                     multisampled: false,
                 },
                 count: None,
@@ -474,11 +471,12 @@ fn generate_mipmaps(
         ..Default::default()
     });
 
-    // 单 mip 单层 D2 视图构造器。
-    let mip_view = |mip: u32, layer: u32| {
+    // 单 mip、单层视图：采样维度须匹配纹理的绑定维度，渲染附件仍使用 D2。
+    let mip_view = |mip, layer, dimension, usage| {
         tex.create_view(&wgpu::TextureViewDescriptor {
             label: Some(label),
-            dimension: Some(wgpu::TextureViewDimension::D2),
+            dimension: Some(dimension),
+            usage: Some(usage),
             base_mip_level: mip,
             mip_level_count: Some(1),
             base_array_layer: layer,
@@ -492,8 +490,18 @@ fn generate_mipmaps(
     });
     for layer in 0..layers {
         for mip in 1..mip_levels {
-            let src = mip_view(mip - 1, layer);
-            let dst = mip_view(mip, layer);
+            let src = mip_view(
+                mip - 1,
+                layer,
+                wgpu::TextureViewDimension::D2Array,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let dst = mip_view(
+                mip,
+                layer,
+                wgpu::TextureViewDimension::D2,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mip blit bind"),
                 layout: &bgl,
@@ -529,7 +537,7 @@ fn generate_mipmaps(
             pass.draw(0..3, 0..1);
         }
     }
-    queue.submit([encoder.finish()]);
+    queue.submit([encoder.finish()])
 }
 
 // ---------------------------------------------------------------------------
@@ -575,18 +583,16 @@ struct MainState {
     // 体素系统（数据源 + 烘焙缓存）
     model: VoxelModel,
     cache: MeshCache,
-    /// 最近一次烘焙摘要（HUD 显示）。
-    last_bake: BakeSummary,
 
     // 每瓦片 GPU 资源 + transform
     block_gpus: HashMap<I3, BlockGpu>,
     transform_buf: wgpu::Buffer,
 
-    // 统计（HUD）
+    // 统计（窗口标题）
     opaque_quads: usize,
     transp_quads: usize,
-    /// 待烘焙瓦片数（HUD 显示；按帧步进烘焙的进度指示）。
-    pending_tiles: usize,
+    last_bake: BakeSummary,
+    title_fps: u32,
 
     // GPU 管线
     pipeline_opaque: wgpu::RenderPipeline,
@@ -669,7 +675,7 @@ impl MainState {
             }),
             opaque_quads: 0,
             transp_quads: 0,
-            pending_tiles: 0,
+            title_fps: 0,
             pipeline_opaque: create_pipeline(ctx, "opaque", None, None, wgpu::PrimitiveTopology::TriangleList),
             pipeline_transp: create_pipeline(
                 ctx,
@@ -993,7 +999,6 @@ fn create_bgl1(ctx: &Context) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    // wgpu 30：BufferSize::new 返回 Option，字段本身也是 Option。
                     min_binding_size: wgpu::BufferSize::new(48),
                 },
                 count: None,
@@ -1060,6 +1065,8 @@ fn create_bind_group0(ctx: &Context) -> (wgpu::BindGroup, wgpu::Buffer) {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            // 即使只含一层，材质和 mip blit 也按数组纹理绑定。
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         });
         queue_write_texture(ctx, &tex, data, layers);
         let view = tex.create_view(&wgpu::TextureViewDescriptor {
@@ -1071,8 +1078,13 @@ fn create_bind_group0(ctx: &Context) -> (wgpu::BindGroup, wgpu::Buffer) {
     };
     let (tex1, tex1_view) = make_tex(TEX1_LAYERS, &tex1_bytes, "tex_array1");
     let (tex2, tex2_view) = make_tex(TEX2_LAYERS, &tex2_bytes, "tex_array2");
-    generate_mipmaps(device, &ctx.gfx.queue, &tex1, TEX1_LAYERS, MIP_LEVELS, "tex1");
-    generate_mipmaps(device, &ctx.gfx.queue, &tex2, TEX2_LAYERS, MIP_LEVELS, "tex2");
+    for (tex, layers, label) in [(&tex1, TEX1_LAYERS, "tex1"), (&tex2, TEX2_LAYERS, "tex2")] {
+        let submission = generate_mipmaps(device, &ctx.gfx.queue, tex, layers, MIP_LEVELS, label);
+        assert!(
+            submission.is_some() || ctx.gfx.adapter_info.backend == wgpu::Backend::BrowserWebGpu,
+            "wgpu rejected mipmap submission for {label}",
+        );
+    }
 
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("tex sampler"),
@@ -1235,6 +1247,7 @@ fn create_msaa_color(ctx: &Context) -> wgpu::Texture {
         format: ctx.gfx.surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -1255,6 +1268,7 @@ fn create_msaa_depth(ctx: &Context) -> wgpu::Texture {
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -1265,8 +1279,10 @@ impl event::EventHandler for MainState {
         // 完成，bake 结束后内容即完整。主线程仅做入队/结算，不参与烘焙。
         let snap = self.model.snapshot();
         let summary = self.cache.bake(&self.model, &snap);
-        self.last_bake = summary;
-        self.pending_tiles = self.cache.pending_tiles();
+        let baked = summary.mode != BakeMode::Noop;
+        if baked {
+            self.last_bake = summary;
+        }
         if summary.rebaked > 0 {
             self.rebuild_gpu(ctx);
         }
@@ -1306,34 +1322,24 @@ impl event::EventHandler for MainState {
             }
         }
 
-        // ---- egui HUD ----
-        if let Some(egui_state) = ctx.egui.as_mut() {
-            let raw = egui_state.take_egui_input(&ctx.gfx);
+        // 有烘焙结果或整数 FPS 变化时才更新标题；空闲帧不覆盖最近一次烘焙摘要。
+        let fps = ctx.time.fps().round() as u32;
+        if baked || fps != self.title_fps {
+            self.title_fps = fps;
             let s = self.last_bake;
-            let hud = format!(
-                "voxel_render demo（VoxelModel + MeshCache）| {:.0} FPS\n\
-                 version {} | {} 瓦片 / {} quad（{} opaque + {} transp）\n\
-                 待烘焙瓦片: {} | last bake: {:?} rebaked={} dirty={}\n\
-                 [T] 放置 [G] 删除 [L] 线框 | [LMB] 捕获 [Esc] 释放\n\
-                 WASD 移动 | Space/Shift 升降 | 鼠标视角",
-                ctx.time.fps(),
+            ctx.gfx.window.set_title(&format!(
+                "{TITLE} | {fps} FPS | v{} | {:?}: {} rebaked / {} dirty | \
+                 {} 瓦片（待烘焙 {}）/ {} quad（{} opaque + {} transp）",
                 self.cache.baked_version(),
-                self.cache.tile_count(),
-                self.opaque_quads + self.transp_quads,
-                self.opaque_quads,
-                self.transp_quads,
-                self.pending_tiles,
                 s.mode,
                 s.rebaked,
                 s.dirty,
-            );
-            egui_state.run(raw, |ui| {
-                egui::Window::new("HUD")
-                    .default_pos([12.0, 12.0])
-                    .show(ui.ctx(), |ui| {
-                        ui.label(hud.as_str());
-                    });
-            });
+                self.cache.tile_count(),
+                self.cache.pending_tiles(),
+                self.opaque_quads + self.transp_quads,
+                self.opaque_quads,
+                self.transp_quads,
+            ));
         }
         Ok(())
     }
@@ -1443,11 +1449,11 @@ impl event::EventHandler for MainState {
                 }
             }
         }
-        ctx.gfx.queue.submit([enc.finish()]);
-
-        // ---- egui HUD 叠加（LoadOp::Load 保留体素画面）----
-        if let Some(egui_state) = ctx.egui.as_mut() {
-            egui_state.render(&ctx.gfx, &frame)?;
+        let submission = ctx.gfx.queue.submit([enc.finish()]);
+        if submission.is_none() && ctx.gfx.adapter_info.backend != wgpu::Backend::BrowserWebGpu {
+            return Err(BootError::Generic(
+                "wgpu rejected voxel draw submission".into(),
+            ));
         }
         frame.present();
         Ok(())
@@ -1526,3 +1532,112 @@ impl event::EventHandler for MainState {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use bootstarp_render::{GraphicsOptions, OffscreenDevice};
+
+    use super::generate_mipmaps;
+
+    #[test]
+    #[ignore = "requires the physical Vulkan adapter; use scripts/run-with-vulkan.sh"]
+    fn vulkan_mip_blit_preserves_array_layers() {
+        let gpu = OffscreenDevice::new_blocking(GraphicsOptions::strict_vulkan())
+            .expect("mip blit test requires a physical Vulkan adapter");
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let extent = wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 2,
+        };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mip blit regression array"),
+            size: extent,
+            mip_level_count: 2,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+        });
+        let colors = [[255u8, 0, 0, 255], [0, 0, 255, 255]];
+        let texels = colors.map(|color| [color; 4]);
+        queue.write_texture(
+            tex.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(extent.width * 4),
+                rows_per_image: Some(extent.height),
+            },
+            extent,
+        );
+        generate_mipmaps(
+            device,
+            queue,
+            &tex,
+            extent.depth_or_array_layers,
+            2,
+            "regression",
+        )
+        .expect("wgpu rejected the Vulkan mip blit submission");
+
+        let pitch = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("read back both mip 1 layers"),
+            size: u64::from(pitch) * u64::from(extent.depth_or_array_layers),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                mip_level: 1,
+                ..tex.as_image_copy()
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                ..extent
+            },
+        );
+        let submission = queue
+            .submit([encoder.finish()])
+            .expect("wgpu rejected the Vulkan mip 1 readback submission");
+        let slice = readback.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let timeout = Duration::from_secs(10);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(timeout),
+            })
+            .expect("Vulkan mip 1 readback did not complete");
+        rx.recv_timeout(timeout)
+            .expect("no map callback for mip 1 readback")
+            .expect("failed to map mip 1 readback");
+        let data = slice.get_mapped_range().expect("failed to read mip 1 bytes");
+        for (layer, color) in colors.iter().enumerate() {
+            let offset = layer * pitch as usize;
+            assert_eq!(&data[offset..offset + 4], color, "mip 1 layer {layer}");
+        }
+        drop(data);
+        readback.unmap();
+    }
+}

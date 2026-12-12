@@ -102,7 +102,10 @@ fn read_hits(
         );
         buffers.push(b);
     }
-    let idx = g.queue.submit([enc.finish()]);
+    let idx = g
+        .queue
+        .submit([enc.finish()])
+        .expect("tree preview readback submission failed");
     let (tx, rx) = mpsc::channel();
     for b in &buffers {
         let tx = tx.clone();

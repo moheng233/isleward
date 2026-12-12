@@ -739,7 +739,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             // word_count = 8 ≤ 64（一个 workgroup 全覆盖）。
             pass.dispatch_workgroups(1, 1, 1);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
 
         let bytes = ctx
             .read_back(&dst, word_count as u64 * 4)

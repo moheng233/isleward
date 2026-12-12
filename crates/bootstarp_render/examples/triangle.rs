@@ -1,19 +1,18 @@
 //! 最小渲染验证：一个彩色三角形，确认 bootstarp 表面渲染管线工作。
 //!
-//! 运行：`cargo run -p bootstarp --example triangle`
-//! 启用 egui HUD：`cargo run -p bootstarp --example triangle --features egui`
+//! 运行：`cargo run -p bootstarp_render --example triangle`
 
-#[cfg(feature = "egui")]
-use bootstarp_render::egui_ui::egui;
 use bootstarp_render::event::{self, EventHandler};
-use bootstarp_render::{Context, ContextBuilder, GameResult, WindowMode};
+use bootstarp_render::{BootError, Context, ContextBuilder, GameResult, WindowMode};
 
 struct Tri {
     pipeline: wgpu::RenderPipeline,
     msaa_color: wgpu::Texture,
+    title_fps: u32,
 }
 
 const MSAA: u32 = 4;
+const TITLE: &str = "bootstarp triangle";
 
 impl Tri {
     fn new(ctx: &mut Context) -> Self {
@@ -35,6 +34,7 @@ impl Tri {
             format: fmt,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -96,31 +96,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         Self {
             pipeline,
             msaa_color,
+            title_fps: 0,
         }
     }
 }
 
 impl EventHandler for Tri {
-    #[cfg(feature = "egui")]
     fn update(&mut self, ctx: &mut Context) -> GameResult {
-        // 与体素 demo 相同：update 中构建 egui HUD，draw 阶段渲染叠加。
-        let egui_state = ctx.egui.as_mut().expect("egui feature enabled");
-        let raw = egui_state.take_egui_input(&ctx.gfx);
-        let fps = ctx.time.fps();
-        egui_state.run(raw, move |ui| {
-            egui::Window::new("HUD")
-                .default_pos([12.0, 12.0])
-                .show(ui.ctx(), |ui| {
-                    ui.heading("triangle + egui");
-                    ui.separator();
-                    ui.label(format!("FPS: {fps:.0}"));
-                });
-        });
-        Ok(())
-    }
-
-    #[cfg(not(feature = "egui"))]
-    fn update(&mut self, _ctx: &mut Context) -> GameResult {
+        let fps = ctx.time.fps().round() as u32;
+        if fps != self.title_fps {
+            self.title_fps = fps;
+            ctx.gfx.window.set_title(&format!("{TITLE} | {fps} FPS"));
+        }
         Ok(())
     }
 
@@ -155,11 +142,12 @@ impl EventHandler for Tri {
             pass.set_pipeline(&self.pipeline);
             pass.draw(0..3, 0..1);
         }
-        ctx.gfx.queue.submit([enc.finish()]);
-        // egui 渲染叠加在三角形之上（LoadOp::Load 保留 3D 内容）。
-        #[cfg(feature = "egui")]
-        if let Some(egui_state) = ctx.egui.as_mut() {
-            egui_state.render(&ctx.gfx, &frame)?;
+        let submission = ctx.gfx.queue.submit([enc.finish()]);
+        // 浏览器 WebGPU 在成功提交时也不返回可等待的索引。
+        if submission.is_none() && ctx.gfx.adapter_info.backend != wgpu::Backend::BrowserWebGpu {
+            return Err(BootError::Generic(
+                "wgpu rejected triangle draw submission".into(),
+            ));
         }
         frame.present();
         Ok(())
@@ -168,7 +156,7 @@ impl EventHandler for Tri {
 
 fn main() -> GameResult {
     let (conf, event_loop) = ContextBuilder::new("bootstarp_triangle", "isleward")
-        .window_mode(WindowMode::default().dimensions(640.0, 480.0))
+        .window_mode(WindowMode::default().dimensions(640.0, 480.0).title(TITLE))
         .build()?;
     event::run(conf, event_loop, |ctx| Tri::new(ctx))
 }

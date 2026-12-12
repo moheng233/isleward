@@ -15,10 +15,10 @@ enum Topology {
 const TIMEOUT: Duration = Duration::from_secs(10);
 const SAMPLES: usize = 128;
 
-fn wait(device: &wgpu::Device, index: wgpu::SubmissionIndex) {
+fn wait(device: &wgpu::Device, index: Option<wgpu::SubmissionIndex>) {
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(index),
+            submission_index: Some(index.expect("Vulkan timestamp submission failed")),
             timeout: Some(TIMEOUT),
         })
         .expect("Vulkan submission completes");
@@ -114,7 +114,9 @@ fn sample(
             queue.submit([producer.finish(), consumer.finish()])
         }
         Topology::SeparateSubmitNoWait => {
-            queue.submit([producer.finish()]);
+            queue
+                .submit([producer.finish()])
+                .expect("Vulkan producer submission failed");
             let mut consumer = encoder();
             resolve_copy(&mut consumer);
             queue.submit([consumer.finish()])
@@ -163,6 +165,7 @@ fn compare_pass_timestamp_submit_topologies() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],

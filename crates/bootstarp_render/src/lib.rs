@@ -45,15 +45,10 @@ pub mod graphics;
 pub mod input;
 pub mod scene;
 pub mod time;
-// egui 集成（feature = "egui"）：egui-winit 输入桥接 + egui-wgpu 渲染
-#[cfg(feature = "egui")]
-pub mod egui_ui;
 
 // 底层库重导出（保证版本与框架内部一致）
 pub use winit;
 pub use wgpu;
-#[cfg(feature = "egui")]
-pub use egui_ui::egui;
 
 // 核心类型重导出
 pub use audio::{AudioContext, SoundData, Source};

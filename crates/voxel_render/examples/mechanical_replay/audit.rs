@@ -95,7 +95,10 @@ impl Readout {
                 t.size(),
             );
         }
-        let sub = g.queue.submit([e.finish()]);
+        let sub = g
+            .queue
+            .submit([e.finish()])
+            .ok_or("replay audit readback submission failed")?;
         Ok(Self {
             data: timing::read_buffer(g, &b, sub)?,
             r,

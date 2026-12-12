@@ -476,18 +476,22 @@ impl Store {
         self.retired.len()
     }
 
-    pub(crate) fn encode_reclaim(&mut self, enc: &mut wgpu::CommandEncoder, frame: u64) -> usize {
+    pub(crate) fn encode_reclaim(&self, enc: &mut wgpu::CommandEncoder, frame: u64) -> usize {
         let mut reclaimed = 0;
-        while self
+        for old in self
             .retired
-            .front()
-            .is_some_and(|p| frame >= p.not_before && p.ticket.observed_done().is_some())
+            .iter()
+            .take_while(|p| frame >= p.not_before && p.ticket.observed_done().is_some())
         {
-            let old = self.retired.pop_front().expect("front tested");
             compute(enc, &self.reclaim, &old.reclaim, 1, None);
             reclaimed += 1;
         }
         reclaimed
+    }
+
+    /// An encoded reclaim is not committed until the queue accepts it.
+    pub(crate) fn commit_reclaim(&mut self, count: usize) {
+        drop(self.retired.drain(..count));
     }
 
     pub(crate) fn initial_status(&self, q: &wgpu::Queue, tx: &Tx) -> Result<[u32; 4]> {
@@ -751,7 +755,8 @@ pub(crate) fn read_words(
         label: Some("M1 audit copy"),
     });
     e.copy_buffer_to_buffer(b, start, &staging, 0, Some(len));
-    let ix = q.submit([e.finish()]);
+    let ix = crate::gpu::submit_native(q, [e.finish()], "M1 audit copy")
+        .map_err(|e| Error::invalid(e.to_string()))?;
     let (tx, rx) = std::sync::mpsc::channel();
     staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);

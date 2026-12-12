@@ -48,6 +48,7 @@ fn once(g: &OffscreenDevice, m: &Mesher, b: &Batch, k: u32) -> Result<Timing> {
     let start = Instant::now();
     let idx = g.queue.submit([cmd]);
     let returned = Instant::now();
+    let idx = idx.ok_or("Chunk8 throughput submission failed")?;
     g.queue.on_submitted_work_done(move || {
         let _ = cb.set(Instant::now());
     });

@@ -140,7 +140,11 @@ fn near_inside_exit_beyond_far_two_generations_gpu() -> Result<()> {
                     texture.size(),
                 );
             }
-            submissions.push((readback, g.queue.submit([e.finish()])));
+            let sub = g
+                .queue
+                .submit([e.finish()])
+                .ok_or("inside GPU test submission failed")?;
+            submissions.push((readback, sub));
             // 故意不等 fence：先排队旧版绘制与读回，再原位更新为下一版，最多两帧在途。
         }
         for (generation, (buffer, sub)) in submissions.into_iter().enumerate() {

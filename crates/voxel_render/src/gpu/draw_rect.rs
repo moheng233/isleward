@@ -608,7 +608,7 @@ mod tests {
             });
             pipeline.draw(&mut pass, bind_group, entity);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
     }
 
     /// indirect 填充 pass：clear → `pipeline.draw_indirect`（bind group 已含
@@ -636,7 +636,7 @@ mod tests {
             });
             pipeline.draw_indirect(&mut pass, bind_group, indirect_buffer, 0);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
     }
 
     /// 线框叠加 pass（direct 路径）：附件 A/B/C 与深度全部 `LoadOp::Load`
@@ -686,7 +686,7 @@ mod tests {
             });
             pipeline.draw(&mut pass, bind_group, entity);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
     }
 
     /// 线框叠加 pass（indirect 路径）：Load 语义同上，
@@ -733,7 +733,7 @@ mod tests {
             });
             pipeline.draw_indirect(&mut pass, bind_group, indirect_buffer, 0);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
     }
 
     /// 执行 cull（上传 params → compute pass → 提交）。
@@ -755,7 +755,7 @@ mod tests {
             });
             pipeline.run(&mut pass, bind_group, rect_count);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
     }
 
     /// 空实体占位 bind group：`rect_count == 0` 时 `rect_buffer` 为 size 0
@@ -1105,7 +1105,7 @@ mod tests {
             });
             pipeline.draw_count(&mut pass, &bind, 1);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
         let pixels = ctx
             .read_back_texture(gb.color_textures()[0], gb.size(), 4)
             .unwrap();

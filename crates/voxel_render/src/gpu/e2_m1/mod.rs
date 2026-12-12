@@ -255,8 +255,12 @@ impl Engine {
         self.dev
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
     }
+    fn submit(&self, e: wgpu::CommandEncoder) -> Result<wgpu::SubmissionIndex> {
+        super::submit_native(&self.queue, [e.finish()], "M1 batch")
+            .map_err(|e| Error::invalid(e.to_string()))
+    }
     pub fn run(&self, e: wgpu::CommandEncoder) -> Result<()> {
-        chunk8_mesh::wait(&self.dev, self.queue.submit([e.finish()]))?;
+        chunk8_mesh::wait(&self.dev, self.submit(e)?)?;
         Ok(())
     }
 }
@@ -577,7 +581,8 @@ impl Resident {
         let ticket = tx_tree.submit(enc, |enc| {
             self.store
                 .consume(enc, &after, opt.stamps.map(|(s, i)| (s, i + 1)))
-        });
+        })?;
+        self.store.commit_reclaim(reclaimed_groups);
         let submitted = ticket.submitted_at;
         let fault = match self.tree.m1_confirm(&ticket) {
             Ok(()) => 0,
@@ -636,12 +641,14 @@ impl Resident {
     }
 
     pub fn idle(&mut self, e: &Engine) -> Result<usize> {
-        let t = self.tree.idle_frame();
+        let t = self.tree.idle_frame()?;
         self.tree.m1_confirm(&t)?;
         let mut enc = e.encoder("M1 release eligible retired physical slots and blocks");
         let count = self.store.encode_reclaim(&mut enc, self.tree.frame());
         if count != 0 {
-            e.run(enc)?;
+            let index = e.submit(enc)?;
+            self.store.commit_reclaim(count);
+            chunk8_mesh::wait(&e.dev, index)?;
         }
         Ok(count)
     }

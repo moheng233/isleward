@@ -106,7 +106,10 @@ fn prove(
             mesher.encode(&mut enc, &batch);
         }
         mesher.encode_marker(&mut enc, &batch, None);
-        let sub = g.queue.submit([enc.finish()]);
+        let sub = g
+            .queue
+            .submit([enc.finish()])
+            .ok_or("Chunk8 audit submission failed")?;
         m0_time::wait(g, sub)?;
         let out = batch.readback(&g.queue)?;
         if out.digest != digest_marker(&out) {
@@ -377,7 +380,11 @@ fn compare_auto_zero(
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         mesher.encode(&mut enc, &batch);
         mesher.encode_marker(&mut enc, &batch, None);
-        voxel_render::gpu::chunk8_mesh::wait(&g.device, g.queue.submit([enc.finish()]))?;
+        let sub = g
+            .queue
+            .submit([enc.finish()])
+            .ok_or("Chunk8 auto-zero comparison submission failed")?;
+        voxel_render::gpu::chunk8_mesh::wait(&g.device, sub)?;
         Ok(batch.readback(&g.queue)?)
     };
     println!("auto-zero A/B: only workgroup zero_initialize changes");

@@ -291,9 +291,10 @@ impl SceneRenderer {
         Ok(())
     }
 
-    /// Call immediately after submitting this frame with the same queue (a
-    /// submit with no command buffers also flushes `queue.write_buffer`). This
-    /// registers real completion for final uploads and retired draw ranges.
+    /// Call immediately after a successful submission on the same queue (a
+    /// submit with no command buffers also flushes `queue.write_buffer`). Never
+    /// call this after a rejected submission: its callbacks would observe
+    /// earlier work, not the uploads and draw ranges of the rejected frame.
     /// Without the hook, pending uploads cannot activate and retired ranges
     /// are deliberately not reused. The next prepare uses non-blocking poll.
     pub fn after_submit(&mut self, queue: &wgpu::Queue) {

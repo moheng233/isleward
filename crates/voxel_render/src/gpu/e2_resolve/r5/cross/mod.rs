@@ -533,7 +533,7 @@ impl<'p, 'r, 's> CrossFrame<'p, 'r, 's> {
         fill(&mut Record { x: self, e: &mut e })?;
         let cmd = e.finish();
         let before = Instant::now();
-        let ticket = q.submit([cmd]);
+        let ticket = crate::gpu::submit_native(q, [cmd], label)?;
         let after = Instant::now();
         let (tx, done) = std::sync::mpsc::sync_channel(1);
         q.on_submitted_work_done(move || {

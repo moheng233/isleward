@@ -75,7 +75,7 @@ impl MeshFrame {
             if self.renderer.stats().pending_entities == 0 {
                 break;
             }
-            ctx.queue.submit([]);
+            ctx.submit([]);
             self.renderer.after_submit(&ctx.queue);
             ctx.device
                 .poll(wgpu::PollType::wait_indefinitely())
@@ -89,7 +89,7 @@ impl MeshFrame {
         let gb = GBuffer::new(&ctx.device, size[0], size[1]);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         self.renderer.draw(&mut encoder, &gb);
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
         self.renderer.after_submit(&ctx.queue);
         let albedo = ctx
             .read_back_texture(gb.color_textures()[0], gb.size(), 4)
@@ -133,7 +133,7 @@ pub(super) fn read_tree(
     pipeline
         .encode(&ctx.device, &mut encoder, image, cam, &target)
         .unwrap();
-    ctx.queue.submit([encoder.finish()]);
+    ctx.submit([encoder.finish()]);
     let extent = target.id.size();
     let ids = ctx.read_back_texture(&target.id, extent, 16).unwrap();
     let normals = ctx.read_back_texture(&target.normal, extent, 8).unwrap();

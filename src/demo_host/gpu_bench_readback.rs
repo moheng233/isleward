@@ -82,7 +82,9 @@ impl PassTimes {
         });
         encoder.resolve_query_set(&self.queries, 0..4, &self.resolved, 0);
         encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback.buffer, 0, Some(32));
-        let submission = queue.submit([encoder.finish()]);
+        let submission = queue
+            .submit([encoder.finish()])
+            .ok_or_else(|| BootError::Generic("GPU timestamp readback submission failed".into()))?;
         let mapping = self.readback.map();
         wait(device, submission, remaining)?;
         let ticks = self.readback.read(mapping, |bytes| {

@@ -131,6 +131,7 @@ pub(super) fn run(options: GpuOptions, origin: DVec3) -> GameResult {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = output.create_view(&Default::default());
             while !bench.frame(&gpu.device, &gpu.queue, &view, Instant::now(), None::<fn()>)? {}
@@ -687,6 +688,8 @@ impl Bench {
         let stage_submit = Instant::now();
         let submission = queue.submit([commands]);
         let submitted = Instant::now();
+        let submission =
+            submission.ok_or_else(|| failure("GPU benchmark frame submission failed"))?;
         self.renderer.after_submit(queue);
         let submit_callback_registered = Instant::now();
         let presented = present.map(|present| {

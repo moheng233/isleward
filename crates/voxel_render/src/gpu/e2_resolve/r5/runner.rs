@@ -782,7 +782,7 @@ impl<'p, 'r, 's> Frame<'p, 'r, 's> {
         })?;
         let commands = enc.finish();
         let before = std::time::Instant::now();
-        let ticket = q.submit([commands]);
+        let ticket = crate::gpu::submit_native(q, [commands], label)?;
         let after = std::time::Instant::now();
         let (tx, done) = std::sync::mpsc::sync_channel(1);
         q.on_submitted_work_done(move || {
@@ -883,7 +883,8 @@ impl<'p, 'r, 's> Frame<'p, 'r, 's> {
                 4 * (PACKET_WORDS - 1) as u64,
                 Some(4),
             );
-            Ok((readback, q.submit([e.finish()])))
+            let ticket = crate::gpu::submit_native(q, [e.finish()], "E2 R5 candidate publication")?;
+            Ok((readback, ticket))
         }))??;
         Ok(Packet {
             device: d.clone(),

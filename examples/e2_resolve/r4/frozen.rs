@@ -139,7 +139,9 @@ pub(crate) fn capture(
         let mut encoder = s.g.device.create_command_encoder(&Default::default());
         frame.encode_joint(&mut encoder);
         let staging = frame.encode_r4_capture(&mut encoder)?;
-        s.g.queue.submit([encoder.finish()]);
+        s.g.queue
+            .submit([encoder.finish()])
+            .ok_or("R4 diagnostic capture submission failed")?;
         Ok(staging.collect()?.into())
     } else {
         render(s.g, frame)?;

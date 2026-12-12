@@ -14,7 +14,7 @@ fn wait_gpu(ctx: &HeadlessContext) {
 }
 
 fn submit_uploads(ctx: &HeadlessContext, renderer: &mut SceneRenderer) {
-    ctx.queue.submit([]);
+    ctx.submit([]);
     renderer.after_submit(&ctx.queue);
     wait_gpu(ctx);
 }
@@ -105,7 +105,7 @@ fn rotated_rect_and_template_world_normals_and_meter_coverage() {
         assert_eq!(renderer.visible_cells, 1);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target);
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
         renderer.after_submit(&ctx.queue);
         let albedo = ctx
             .read_back_texture(target.color_textures()[0], target.size(), 4)
@@ -145,7 +145,7 @@ fn rotated_rect_and_template_world_normals_and_meter_coverage() {
         assert!(renderer.wireframe_enabled());
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target);
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
         renderer.after_submit(&ctx.queue);
         let outlined = ctx
             .read_back_texture(target.color_textures()[0], target.size(), 4)
@@ -159,7 +159,7 @@ fn rotated_rect_and_template_world_normals_and_meter_coverage() {
         renderer.set_wireframe(&ctx.device, false);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target);
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
         renderer.after_submit(&ctx.queue);
         let restored = ctx
             .read_back_texture(target.color_textures()[0], target.size(), 4)
@@ -205,7 +205,7 @@ fn rotated_rect_and_template_world_normals_and_meter_coverage() {
         assert_eq!(renderer.visible_cells, 0);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target);
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
         renderer.after_submit(&ctx.queue);
         let cleared = ctx
             .read_back_texture(target.color_textures()[0], target.size(), 4)
@@ -482,7 +482,7 @@ fn capacity_block_retains_active_then_real_completion_frees_range_for_reused_slo
     let target = GBuffer::new(&ctx.device, 32, 32);
     let mut encoder = ctx.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target);
-    ctx.queue.submit([encoder.finish()]);
+    ctx.submit([encoder.finish()]);
     renderer.after_submit(&ctx.queue);
 
     let mut edit = model.begin_edit();
@@ -516,7 +516,7 @@ fn capacity_block_retains_active_then_real_completion_frees_range_for_reused_slo
     assert_eq!(renderer.active_cell_revision(new, cell), None);
     // Completing queue work alone without the required hook does not provide
     // a fence for this retirement; a subsequent frame must not recycle it.
-    ctx.queue.submit([]);
+    ctx.submit([]);
     wait_gpu(&ctx);
     assert_eq!(
         prepare(&ctx, &mut renderer, &scene, &[new]).retired_bytes,

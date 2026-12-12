@@ -66,7 +66,11 @@ fn native_reference(
     let target = frame::Target::new(g, false)?;
     let mut enc = g.device.create_command_encoder(&Default::default());
     native.encode(g, &mut enc, &target)?;
-    timer::wait(g, g.queue.submit([enc.finish()]))?;
+    let sub = g
+        .queue
+        .submit([enc.finish()])
+        .ok_or("RCA reference submission failed")?;
+    timer::wait(g, sub)?;
     let (id, _, _, depth) = target.textures();
     gate_verify::check(g, id, depth, false, open)?;
     check::pixels(g, &target)
@@ -137,7 +141,11 @@ fn main() -> Result<()> {
         );
     }
     renderer.encode(&gpu, &mut first, &target)?;
-    timer::wait(&gpu, gpu.queue.submit([first.finish()]))?;
+    let sub = gpu
+        .queue
+        .submit([first.finish()])
+        .ok_or("RCA verification draw submission failed")?;
+    timer::wait(&gpu, sub)?;
     let exact = check::compare(&mode, &state, &reference, &check::pixels(&gpu, &target)?);
     let require_exact = !matches!(
         mode.as_str(),

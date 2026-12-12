@@ -316,7 +316,7 @@ fn render_entity(
         });
         pipeline.draw(&mut pass, bind_group, entity);
     }
-    ctx.queue.submit([encoder.finish()]);
+    ctx.submit([encoder.finish()]);
 }
 
 /// 查询设备是否支持深度纹理读回（`DEPTH_TEXTURE_AND_BUFFER_COPIES`）。
@@ -518,6 +518,7 @@ fn lod1_scaled_render_matches_lod0_position() {
         dimension: wgpu::TextureDimension::D2,
         format: GBUFFER_FORMAT_DEPTH,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());

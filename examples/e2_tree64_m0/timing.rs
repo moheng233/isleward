@@ -105,7 +105,10 @@ impl Timeline {
             });
         encoder.resolve_query_set(&self.queries, 0..self.count, &self.resolved, 0);
         encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.mapped, 0, Some(self.mapped.size()));
-        let sub = gpu.queue.submit([encoder.finish()]);
+        let sub = gpu
+            .queue
+            .submit([encoder.finish()])
+            .ok_or("E2 timestamp readback submission failed")?;
         let bytes = read_buffer(gpu, &self.mapped, sub)?;
         let (words, tail) = bytes.as_chunks::<8>();
         if !tail.is_empty() || words.len() != self.count as usize {
@@ -285,7 +288,11 @@ pub fn calibration(gpu: &OffscreenDevice, per_submission: bool) -> Result<()> {
             work.encode(&mut e, case, None);
         }
         e.copy_buffer_to_buffer(&work.sink, 0, &sink_readback, 0, Some(4));
-        let bytes = read_buffer(gpu, &sink_readback, gpu.queue.submit([e.finish()]))?;
+        let sub = gpu
+            .queue
+            .submit([e.finish()])
+            .ok_or("E2 timestamp calibration warmup submission failed")?;
+        let bytes = read_buffer(gpu, &sink_readback, sub)?;
         if bytes != (content ^ MASK).to_le_bytes() {
             return Err(format!("unreliable timestamp calibration: marker observed wrong destination data for {} bytes", CASES[case]).into());
         }
@@ -317,7 +324,11 @@ pub fn calibration(gpu: &OffscreenDevice, per_submission: bool) -> Result<()> {
             if pending.len() == super::IN_FLIGHT {
                 wait(gpu, pending.pop_front().unwrap())?;
             }
-            pending.push_back(gpu.queue.submit([command]));
+            let sub = gpu
+                .queue
+                .submit([command])
+                .ok_or("E2 timestamp calibration batch submission failed")?;
+            pending.push_back(sub);
         }
         Ok(pending.pop_back().expect("nonempty calibration batch"))
     };

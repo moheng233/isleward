@@ -591,7 +591,7 @@ mod tests {
             });
             pipeline.draw(&mut pass, bind_group, entity);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
     }
 
     /// 线框叠加 pass：附件 A/B/C 与深度全部 `LoadOp::Load`（保留填充 pass
@@ -642,7 +642,7 @@ mod tests {
             });
             pipeline.draw(&mut pass, bind_group, entity);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
     }
 
     /// 读回附件 A，返回非 clear 像素的 `(x, y)` 坐标列表（clear 值 =

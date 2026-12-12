@@ -21,10 +21,6 @@ pub struct Context {
     pub mouse: MouseContext,
     /// 当前配置
     pub conf: Conf,
-    /// egui 集成（feature = "egui" 时存在；事件循环自动转发事件，
-    /// 用户可在 update/draw 中通过 `ctx.egui` 构建与渲染 UI）。
-    #[cfg(feature = "egui")]
-    pub egui: Option<crate::egui_ui::EguiState>,
     pub(crate) continuing: bool,
     pub(crate) quit_requested: bool,
 }

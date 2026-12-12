@@ -267,7 +267,10 @@ impl Clock {
             crate::r5::audit::encoder(g, "R1×R5 resolve queries after producers complete");
         enc.resolve_query_set(&self.query, 0..self.count, &self.resolve, 0);
         enc.copy_buffer_to_buffer(&self.resolve, 0, &self.mapped, 0, Some(self.mapped.size()));
-        let sq = g.queue.submit([enc.finish()]);
+        let sq = g
+            .queue
+            .submit([enc.finish()])
+            .ok_or("R5 cross timestamp readback submission failed")?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let slice = self.mapped.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |v| {

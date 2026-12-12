@@ -183,7 +183,10 @@ fn capture(out: &Path) -> Result<()> {
         frame.encode_compact(&mut encoder);
         frame.encode_raster(&mut encoder);
         frame.encode_resolve(&mut encoder);
-        let submission_index = g.queue.submit([encoder.finish()]);
+        let submission_index = g
+            .queue
+            .submit([encoder.finish()])
+            .ok_or("R0 frame submission failed")?;
         g.device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission_index),
             timeout: None,

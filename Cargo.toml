@@ -12,11 +12,11 @@ edition = "2024"
 
 [workspace.dependencies]
 hecs = "0.11"
-glam = "0.33"
-rapier3d = { version = "0.35.1", features = ["parallel", "bytemuck"] }
+glam = "0.34.3"
+rapier3d = { version = "0.36.1", features = ["parallel", "bytemuck"] }
 rayon = "1.12"
 smallvec = { version = "1.15.2", features = ["union", "const_generics"] }
-wgpu = "30"
+wgpu = "31.0.1"
 winit = "0.30"
 simba = { version = "0.10.2", features = ["portable_simd"] }
 
@@ -31,4 +31,3 @@ rapier3d.workspace = true
 rayon.workspace = true
 wgpu.workspace = true
 winit.workspace = true
-

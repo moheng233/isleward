@@ -81,6 +81,7 @@ fn create_color_texture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         view_formats: &[],
     })
 }
@@ -95,6 +96,7 @@ fn create_depth_texture(device: &wgpu::Device, label: &str, size: wgpu::Extent3d
         dimension: wgpu::TextureDimension::D2,
         format: GBUFFER_FORMAT_DEPTH,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     })
 }
@@ -125,6 +127,7 @@ fn create_view_with_usage(
         base_array_layer: 0,
         array_layer_count: None,
         usage: Some(usage),
+        swizzle: Default::default(),
     })
 }
 
@@ -404,7 +407,7 @@ mod tests {
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.draw(0..3, 0..1);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
 
         let size = gb.size();
         // A：Rgba8Unorm，0.2/0.4/0.6 × 255 均为精确整数。

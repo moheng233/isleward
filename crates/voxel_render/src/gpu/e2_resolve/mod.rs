@@ -2,6 +2,8 @@
 //! `Resident` is borrowed for the complete frame, so tree and mesh publication
 //! cannot be changed through the host API while the frame is being encoded.
 mod geometry;
+pub mod r2;
+pub mod r2_probe;
 pub mod r3;
 mod readback;
 mod sparse;

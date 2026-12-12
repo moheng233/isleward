@@ -1,4 +1,8 @@
 //! GPU tuple checks, independent f64 imagery, deterministic rerender and slow sweep.
+#[path = "r2/witness.rs"]
+mod r2_witness_checks;
+pub(crate) use r2_witness_checks::run as r2_witness;
+
 use crate::{
     Camera, Expansion, Frame, OffscreenDevice, Renderer, Resident, Result, Snapshot, camera,
     discontinuity::{Plane, View},
@@ -8,8 +12,9 @@ use bootstarp_render::scene::RigidPose;
 use glam::{DVec3, IVec3};
 use rayon::prelude::*;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
     time::Instant,
 };
@@ -18,8 +23,8 @@ use voxel_render::{
     gpu::{
         e2_m1::StoreConfig,
         e2_resolve::{
-            EdgeTable, FrameImage, KIND_SLOPE, ORDINAL, Primitive, SKY, decode_map, normal_code,
-            normal_from_code,
+            DrawList, EdgeTable, FrameImage, KIND_SLOPE, ORDINAL, Primitive, SKY, decode_map,
+            normal_code, normal_from_code,
         },
     },
     scene::METERS_PER_VOXEL as M,
@@ -719,7 +724,260 @@ fn needle_details(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum AuditRaster<'a> {
+    Base(Expansion),
+    Demand(&'a crate::r2::GpuCase<'a>),
+}
+
+impl AuditRaster<'_> {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Base(Expansion::Off) => "Off",
+            Self::Base(Expansion::A) => "A",
+            Self::Base(Expansion::B) => "B",
+            Self::Demand(_) => "R2",
+        }
+    }
+
+    fn support(self) -> Expansion {
+        match self {
+            Self::Base(v) => v,
+            Self::Demand(_) => Expansion::Off, // Exact perimeter, no skirt tolerance.
+        }
+    }
+
+    fn gated(self) -> bool {
+        !matches!(self, Self::Base(Expansion::Off))
+    }
+
+    fn capture_static(self, s: &Scene<'_>, c: Camera) -> Result<StaticCapture> {
+        match self {
+            Self::Base(variant) => {
+                let f = s.frame(c, variant, true)?;
+                render(s.g, &f)?;
+                let list = f.draw_list(&s.g.queue)?;
+                let image = f.read(&s.g.queue)?;
+                let primitives = decode_map(CONFIG, s.snap, &list.header, &list.entries)?;
+                let mut diffs = 0;
+                for _ in 1..3 {
+                    render(s.g, &f)?;
+                    diffs += usize::from(
+                        list != f.draw_list(&s.g.queue)? || image != f.read(&s.g.queue)?,
+                    );
+                }
+                let production = s.frame(c, variant, false)?;
+                render(s.g, &production)?;
+                let prod = production.read(&s.g.queue)?;
+                let prod_diff = usize::from(
+                    list != production.draw_list(&s.g.queue)?
+                        || image.vis != prod.vis
+                        || image.depth != prod.depth
+                        || image.resolved != prod.resolved,
+                );
+                let vertices = list.header[0] as usize * list.header[1] as usize
+                    + list.header[4] as usize * list.header[5] as usize;
+                Ok(StaticCapture {
+                    list,
+                    image,
+                    primitives,
+                    diffs,
+                    prod_diff,
+                    vertices,
+                })
+            }
+            Self::Demand(candidate) => {
+                let first = candidate.capture(s, c, true)?;
+                let mut diffs = 0;
+                for _ in 1..3 {
+                    let next = candidate.capture(s, c, true)?;
+                    diffs += usize::from(
+                        first.list != next.list
+                            || first.image != next.image
+                            || first.stream != next.stream,
+                    );
+                }
+                let prod = candidate.capture(s, c, false)?;
+                let prod_diff = usize::from(
+                    first.list != prod.list
+                        || first.image.vis != prod.image.vis
+                        || first.image.depth != prod.image.depth
+                        || first.image.resolved != prod.image.resolved
+                        || first.stream != prod.stream,
+                );
+                Ok(StaticCapture {
+                    list: first.list,
+                    image: first.image,
+                    primitives: first.primitives,
+                    diffs,
+                    prod_diff,
+                    vertices: first.stream.vertices_verified as usize,
+                })
+            }
+        }
+    }
+
+    fn capture_slow(
+        self,
+        s: &Scene<'_>,
+        c: Camera,
+    ) -> Result<(DrawList, FrameImage, Vec<Primitive>)> {
+        match self {
+            Self::Base(v) => {
+                let f = s.frame(c, v, true)?;
+                render(s.g, &f)?;
+                let image = f.read(&s.g.queue)?;
+                let list = f.draw_list(&s.g.queue)?;
+                let primitives = decode_map(CONFIG, s.snap, &list.header, &list.entries)?;
+                Ok((list, image, primitives))
+            }
+            Self::Demand(candidate) => {
+                let frame = candidate.capture(s, c, true)?;
+                Ok((frame.list, frame.image, frame.primitives))
+            }
+        }
+    }
+}
+
+struct StaticCapture {
+    list: DrawList,
+    image: FrameImage,
+    primitives: Vec<Primitive>,
+    diffs: usize,
+    prod_diff: usize,
+    vertices: usize,
+}
+
 pub fn static_case(s: &Scene<'_>, out: &Path) -> Result<[usize; 2]> {
+    let [_, a, b] = static_cases(
+        s,
+        out,
+        [Expansion::Off, Expansion::A, Expansion::B].map(AuditRaster::Base),
+    )?;
+    Ok([a, b])
+}
+
+pub(crate) fn r2_case(
+    s: &Scene<'_>,
+    out: &Path,
+    candidate: &crate::r2::GpuCase<'_>,
+    slow: bool,
+) -> Result<[usize; 2]> {
+    let variants = [
+        AuditRaster::Base(Expansion::B),
+        AuditRaster::Demand(candidate),
+    ];
+    if slow {
+        slow_cases(s, out, variants)
+    } else {
+        static_cases(s, out, variants)
+    }
+}
+
+#[derive(Debug)]
+struct GeometryMark {
+    reason: String,
+    class: String,
+}
+
+/// Consume the output of the unmodified f64 classifier, not a replacement
+/// tolerance. Only the first frame provides anchors for the paired reports.
+fn first_frame_marks(path: &Path, c: Camera) -> Result<BTreeMap<[u32; 2], GeometryMark>> {
+    let mut rows = BufReader::new(File::open(path)?).lines();
+    if rows.next().transpose()?.as_deref() != Some(GEOMETRY_CSV) {
+        return Err(format!("unexpected f64 diagnostic schema in {}", path.display()).into());
+    }
+    let mut marks = BTreeMap::new();
+    for row in rows {
+        let row = row?;
+        let mut fields = row.split(',');
+        if fields
+            .next()
+            .ok_or("missing f64 diagnostic frame")?
+            .parse::<usize>()?
+            != 0
+        {
+            break; // The producer writes all frames in sweep order.
+        }
+        let x = fields
+            .next()
+            .ok_or("missing f64 diagnostic x")?
+            .parse::<u32>()?;
+        let y = fields
+            .next()
+            .ok_or("missing f64 diagnostic y")?
+            .parse::<u32>()?;
+        let reason = fields
+            .next()
+            .ok_or("missing f64 diagnostic reason")?
+            .to_owned();
+        let class = fields
+            .next()
+            .ok_or("missing f64 diagnostic class")?
+            .to_owned();
+        if x >= c.width
+            || y >= c.height
+            || marks
+                .insert([x, y], GeometryMark { reason, class })
+                .is_some()
+        {
+            return Err(format!("duplicate or invalid f64 diagnostic pixel ({x},{y})").into());
+        }
+    }
+    Ok(marks)
+}
+
+fn original_b_defects(
+    d: &Path,
+    c: Camera,
+    truth: &[Option<truth::Hit>],
+    image: &FrameImage,
+) -> Result<()> {
+    let control = first_frame_marks(&d.join("B-f64.csv"), c)?;
+    let candidate = first_frame_marks(&d.join("R2-f64.csv"), c)?;
+    let mut csv = BufWriter::new(File::create(d.join("R2-from-B-defects.csv"))?);
+    writeln!(
+        csv,
+        "x,y,b_reason,r2_reason,r2_class,ref_entity,ref_voxel,ref_material,r2_v,r2_depth,r2_resolved,r2_source_xyz"
+    )?;
+    for ([x, y], b) in control
+        .into_iter()
+        .filter(|(_, mark)| mark.class == "hard_defect")
+    {
+        let (reason, class) = candidate
+            .get(&[x, y])
+            .map_or(("", "within_existing_gate"), |m| {
+                (m.reason.as_str(), m.class.as_str())
+            });
+        let i = (y * c.width + x) as usize;
+        let reference = truth[i].map_or_else(
+            || ",,".to_owned(),
+            |h| {
+                format!(
+                    "{},{}:{}:{},{}",
+                    h.entity, h.voxel.x, h.voxel.y, h.voxel.z, h.material
+                )
+            },
+        );
+        let q = image
+            .source
+            .as_ref()
+            .ok_or("missing R2 source diagnostic")?[i];
+        writeln!(
+            csv,
+            "{x},{y},{},{reason},{class},{reference},{:08x},{:08x},{:08x},{}:{}:{}",
+            b.reason, image.vis[i], image.depth[i], image.resolved[i], q[0], q[1], q[2]
+        )?;
+    }
+    csv.flush()?;
+    Ok(())
+}
+
+fn static_cases<const N: usize>(
+    s: &Scene<'_>,
+    out: &Path,
+    variants: [AuditRaster<'_>; N],
+) -> Result<[usize; N]> {
     let c = camera(s.case.camera);
     let oracle = truth::Scene::new(s.models(), &s.case.poses);
     let start = Instant::now();
@@ -743,40 +1001,35 @@ pub fn static_case(s: &Scene<'_>, out: &Path) -> Result<[usize; 2]> {
         mask.iter().filter(|&&b| b != 0).count(),
         start.elapsed()
     );
-    let mut hard = [0; 2];
-    for variant in [Expansion::Off, Expansion::A, Expansion::B] {
-        let f = s.frame(c, variant, true)?;
-        render(s.g, &f)?;
-        let list = f.draw_list(&s.g.queue)?;
-        let image = f.read(&s.g.queue)?;
-        let p = decode_map(CONFIG, s.snap, &list.header, &list.entries)?;
-        let mut diffs = 0;
-        for _ in 1..3 {
-            render(s.g, &f)?;
-            diffs += usize::from(list != f.draw_list(&s.g.queue)? || image != f.read(&s.g.queue)?);
+    let mut hard = [0; N];
+    let record_control = variants.iter().any(|v| matches!(v, AuditRaster::Demand(_)));
+    let mut control = None;
+    for (variant, failures) in variants.into_iter().zip(hard.iter_mut()) {
+        let label = variant.label();
+        let StaticCapture {
+            list,
+            image,
+            primitives: p,
+            diffs,
+            prod_diff,
+            vertices,
+        } = variant.capture_static(s, c)?;
+        if matches!(variant, AuditRaster::Demand(_)) && control.as_ref() != Some(&list) {
+            return Err("R2 changed the original B static frame directory".into());
         }
-        let production = s.frame(c, variant, false)?;
-        render(s.g, &production)?;
-        let prod = production.read(&s.g.queue)?;
-        let prod_diff = usize::from(
-            list != production.draw_list(&s.g.queue)?
-                || image.vis != prod.vis
-                || image.depth != prod.depth
-                || image.resolved != prod.resolved,
-        );
         let ck = pixel_check(
             c,
             &s.case.poses,
             s.models(),
             &p,
             &image,
-            Some((variant, s.edges)),
+            Some((variant.support(), s.edges)),
         )?;
-        let mut own = BufWriter::new(File::create(d.join(format!("{variant:?}-tuple.txt")))?);
+        let mut own = BufWriter::new(File::create(d.join(format!("{label}-tuple.txt")))?);
         for m in &ck.examples {
             writeln!(own, "{m}")?;
         }
-        let mut out = BufWriter::new(File::create(d.join(format!("{variant:?}-f64.csv")))?);
+        let mut out = BufWriter::new(File::create(d.join(format!("{label}-f64.csv")))?);
         writeln!(out, "{GEOMETRY_CSV}")?;
         let diff = compare(
             c,
@@ -789,14 +1042,23 @@ pub fn static_case(s: &Scene<'_>, out: &Path) -> Result<[usize; 2]> {
             0,
             &mut out,
         )?;
-        let mut pins = BufWriter::new(File::create(d.join(format!("{variant:?}-pinholes.csv")))?);
+        if matches!(variant, AuditRaster::Demand(_)) {
+            out.flush()?;
+            original_b_defects(&d, c, &truth, &image)?;
+        }
+        let mut pins = BufWriter::new(File::create(d.join(format!("{label}-pinholes.csv")))?);
         writeln!(pins, "frame,x,y,kind,neighbors_entity,truth_entity")?;
         let holes = pinholes(c, &image, &oracle, Some(&truth), Some(&mask), 0, &mut pins)?;
-        let mut needle =
-            BufWriter::new(File::create(d.join(format!("{variant:?}-pin-detail.txt")))?);
+        let mut needle = BufWriter::new(File::create(d.join(format!("{label}-pin-detail.txt")))?);
+        if matches!(variant, AuditRaster::Demand(_)) {
+            writeln!(
+                needle,
+                "flags below are from the old A/B edge table for attribution only; R2 does not expand edges"
+            )?;
+        }
         needle_details(c, s, &image, &p, &oracle, &mut needle)?;
         png::write(
-            &d.join(format!("{variant:?}.png")),
+            &d.join(format!("{label}.png")),
             c.width,
             c.height,
             3,
@@ -813,39 +1075,39 @@ pub fn static_case(s: &Scene<'_>, out: &Path) -> Result<[usize; 2]> {
             let actual = [src[0], src[1], src[2], src[3] & 65535];
             let exact = actual == want;
             println!(
-                "edit probe case={} variant={variant:?} pixel=964,1015 expected={want:?} actual={actual:?} exact={exact}",
+                "edit probe case={} variant={label} pixel=964,1015 expected={want:?} actual={actual:?} exact={exact}",
                 s.case.id
             );
-            if variant != Expansion::Off {
-                hard[variant as usize - 1] += usize::from(!exact);
+            if variant.gated() {
+                *failures += usize::from(!exact);
             }
         }
         let mut ck = ck;
         ck.examples.clear();
         println!(
-            "static case={} variant={variant:?} frame_draw={:?} vertices={} map_hash={:016x} output_hash={:016x} repeated_diff={diffs} production_diff={prod_diff} pixels={ck:?} f64={diff:?} pincount={holes:?}",
+            "static case={} variant={label} frame_draw={:?} vertices={vertices} map_hash={:016x} output_hash={:016x} repeated_diff={diffs} production_diff={prod_diff} pixels={ck:?} f64={diff:?} pincount={holes:?}",
             s.case.id,
             &list.header[..10],
-            list.header[0] as usize * list.header[1] as usize
-                + list.header[4] as usize * list.header[5] as usize,
             hash(list.entries.iter().flatten().copied()),
             fimg(&image)
         );
         // Both A and B are reported; B only takes over on an A pinhole.
         // The two correct source-attribution gates are shared by both variants.
-        if variant != Expansion::Off {
-            hard[variant as usize - 1] +=
-                ck.bad() + diffs + prod_diff + diff.rejected() + holes.truth_interior;
+        if variant.gated() {
+            *failures += ck.bad() + diffs + prod_diff + diff.rejected() + holes.truth_interior;
         }
         if diff.outside() != 0 {
             eprintln!(
-                "visual classification case={} variant={variant:?} initial_unmasked={} same_plane={} narrow_contour={} defects={:?}",
+                "visual classification case={} variant={label} initial_unmasked={} same_plane={} narrow_contour={} defects={:?}",
                 s.case.id,
                 diff.outside(),
                 diff.same_plane,
                 diff.narrow_contour,
                 diff.defects
             );
+        }
+        if record_control && matches!(variant, AuditRaster::Base(Expansion::B)) {
+            control = Some(list);
         }
     }
     Ok(hard)
@@ -887,6 +1149,19 @@ pub(super) fn slow_step(id: &str, c: Camera) -> (DVec3, f64) {
 }
 
 pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]> {
+    if off_only {
+        slow_cases(s, out, [AuditRaster::Base(Expansion::Off)])?;
+        Ok([0; 2])
+    } else {
+        slow_cases(s, out, [Expansion::A, Expansion::B].map(AuditRaster::Base))
+    }
+}
+
+fn slow_cases<const N: usize>(
+    s: &Scene<'_>,
+    out: &Path,
+    variants: [AuditRaster<'_>; N],
+) -> Result<[usize; N]> {
     let c = camera(s.case.camera);
     let t = truth::Scene::new(s.models(), &s.case.poses);
     let reference = full_truth(c, &t);
@@ -894,31 +1169,29 @@ pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]
     let (step, rd) = slow_step(s.case.id, c);
     let d = out.join(s.case.id);
     std::fs::create_dir_all(&d)?;
-    let mut hard = [0; 2];
-    let variants: &[Expansion] = if off_only {
-        &[Expansion::Off]
-    } else {
-        &[Expansion::A, Expansion::B]
-    };
-    for &v in variants {
-        let mut out = BufWriter::new(File::create(d.join(format!("slow-{v:?}.csv")))?);
-        let mut pin = BufWriter::new(File::create(d.join(format!("slow-{v:?}-pinholes.csv")))?);
-        let mut geom = BufWriter::new(File::create(d.join(format!("slow-{v:?}-f64.csv")))?);
+    let mut hard = [0; N];
+    let record_control = variants.iter().any(|v| matches!(v, AuditRaster::Demand(_)));
+    let mut control = Vec::new();
+    for (v, failures) in variants.into_iter().zip(hard.iter_mut()) {
+        let label = v.label();
+        let mut out = BufWriter::new(File::create(d.join(format!("slow-{label}.csv")))?);
+        let mut pin = BufWriter::new(File::create(d.join(format!("slow-{label}-pinholes.csv")))?);
+        let mut geom = BufWriter::new(File::create(d.join(format!("slow-{label}-f64.csv")))?);
         let mut events = BufWriter::new(File::create(
-            d.join(format!("slow-{v:?}-material-events.csv")),
+            d.join(format!("slow-{label}-material-events.csv")),
         )?);
         writeln!(
             events,
             "track,frame,x,y,original_band,wrong,jump,truth_entity,truth_voxel,truth_mat,candidate_id,candidate_xyz,previous_entity_mat"
         )?;
         let mut diagnostics = BufWriter::new(File::create(
-            d.join(format!("slow-{v:?}-static-defect-tracks.csv")),
+            d.join(format!("slow-{label}-static-defect-tracks.csv")),
         )?);
         writeln!(
             diagnostics,
             "first_x,first_y,frame,x,y,status,original_band,reference_id,candidate_id,candidate_rgb"
         )?;
-        let targets = match std::fs::read_to_string(d.join(format!("{v:?}-f64.csv"))) {
+        let mut targets = match std::fs::read_to_string(d.join(format!("{label}-f64.csv"))) {
             Ok(csv) => csv
                 .lines()
                 .skip(1)
@@ -936,6 +1209,29 @@ pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
+        if matches!(v, AuditRaster::Demand(_)) {
+            let base = first_frame_marks(&d.join("slow-B-f64.csv"), c)?;
+            let mut used: BTreeSet<_> = targets.iter().map(|&(x, y, _, _)| [x, y]).collect();
+            let (mut added, mut no_anchor) = (0, 0);
+            for ([x, y], _) in base
+                .into_iter()
+                .filter(|(_, mark)| mark.class == "hard_defect")
+            {
+                if !used.insert([x, y]) {
+                    continue;
+                }
+                let Some(h) = reference[(y * c.width + x) as usize] else {
+                    no_anchor += 1; // A false foreground over f64 sky cannot be reprojected.
+                    continue;
+                };
+                targets.push((x, y, h, c.eye + c.ray(x, y) * h.meters));
+                added += 1;
+            }
+            println!(
+                "r2 slow original_B_anchors case={} added={added} no_f64_surface={no_anchor}",
+                s.case.id
+            );
+        }
         let palette = lut(s.case.poses);
         writeln!(geom, "{GEOMETRY_CSV}")?;
         writeln!(
@@ -963,16 +1259,17 @@ pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]
                 eye: c.eye + step * frame as f64,
                 ..c
             };
-            let f = s.frame(cam, v, true)?;
-            render(s.g, &f)?;
-            let image = f.read(&s.g.queue)?;
-            let list = f.draw_list(&s.g.queue)?;
-            let primitives = decode_map(
-                [StoreConfig::ISLAND, StoreConfig::SHIP],
-                s.snap,
-                &list.header,
-                &list.entries,
-            )?;
+            let (list, image, primitives) = v.capture_slow(s, cam)?;
+            if matches!(v, AuditRaster::Demand(_)) && control.get(frame as usize) != Some(&list) {
+                return Err(format!(
+                    "R2 changed the original B slow frame directory {}:{frame}",
+                    s.case.id
+                )
+                .into());
+            }
+            if record_control && matches!(v, AuditRaster::Base(Expansion::B)) {
+                control.push(list);
+            }
             let frame_reference = full_truth(cam, &t);
             let frame_mask = contour(cam, &frame_reference);
             for &(x0, y0, h, pos) in &targets {
@@ -1047,7 +1344,7 @@ pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]
                 s.models(),
                 &primitives,
                 &image,
-                Some((v, s.edges)),
+                Some((v.support(), s.edges)),
             )?;
             tuple_bad += ck.bad();
             zero += ck.zero;
@@ -1150,12 +1447,12 @@ pub fn slow_case(s: &Scene<'_>, out: &Path, off_only: bool) -> Result<[usize; 2]
             )?;
         }
         println!(
-            "slow case={} variant={v:?} depth_anchor={rd} tracks={} frames=17 tested={tested:?} invalid={wrong:?} jumps={changes:?} real_resampling={resampled} occluded={occluded} off_projection={invisible} pinholes={pp:?} narrow_contour={geo_band} geometry_defects={geo_bad:?} material_zero={zero} tuple_bad={tuple_bad} stable_point_attr_diag={track_attr_bad} support_reject={support_reject} support_max_px={support_max:.6}",
+            "slow case={} variant={label} depth_anchor={rd} tracks={} frames=17 tested={tested:?} invalid={wrong:?} jumps={changes:?} real_resampling={resampled} occluded={occluded} off_projection={invisible} pinholes={pp:?} narrow_contour={geo_band} geometry_defects={geo_bad:?} material_zero={zero} tuple_bad={tuple_bad} stable_point_attr_diag={track_attr_bad} support_reject={support_reject} support_max_px={support_max:.6}",
             s.case.id,
             track.len()
         );
-        if v != Expansion::Off {
-            hard[v as usize - 1] += changes[0]
+        if v.gated() {
+            *failures += changes[0]
                 + changes[1]
                 + wrong[0]
                 + wrong[1]

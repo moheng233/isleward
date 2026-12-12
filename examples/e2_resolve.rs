@@ -11,6 +11,8 @@ mod fixture;
 mod png;
 #[path = "e2_resolve/r1.rs"]
 mod r1;
+#[path = "e2_resolve/r2.rs"]
+mod r2;
 #[path = "e2_resolve/support.rs"]
 mod support;
 #[path = "e2_resolve/truth.rs"]
@@ -19,13 +21,13 @@ mod truth;
 use bootstarp_render::{OffscreenDevice, conf::GraphicsOptions};
 use std::{
     io::{BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
 use voxel_render::gpu::{
     e2_m1::{EditOptions, Engine, Resident, Snapshot, StoreConfig},
-    e2_resolve::{Camera, Expansion, Frame, Renderer},
+    e2_resolve::{Camera, Expansion, Frame, Renderer, r2_probe},
     tree64_pool::PoolConfig,
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -35,7 +37,7 @@ const HULL: PoolConfig = PoolConfig {
     brick_payload: [8 << 20; 3],
 };
 const OPAQUE: [u8; 256] = [0; 256];
-const USAGE: &str = "e2_resolve fixture | smoke|r3-smoke | audit|slow|slow-off|r1-audit|r1-slow|r3-audit|r3-slow|r3-witness <dir> [case] | timed|throughput|raster|calibrate|calibrate-queryless <asc|desc> <csv> <a|b> | r1-timed|r1-throughput|r3-timed|r3-throughput|r3-calibrate|r3-calibrate-queryless <asc|desc> <csv>";
+const USAGE: &str = "e2_resolve fixture | smoke|r3-smoke | audit|slow|slow-off|r1-audit|r1-slow|r2-audit|r2-slow|r2-witness|r3-audit|r3-slow|r3-witness <dir> [case] | r2-census <r0-enhanced-dir> <dir> | timed|throughput|raster|calibrate|calibrate-queryless <asc|desc> <csv> <a|b> | r1-timed|r1-throughput|r3-timed|r3-throughput|r3-calibrate|r3-calibrate-queryless <asc|desc> <csv>";
 
 fn camera(c: fixture::Camera) -> Camera {
     Camera {
@@ -179,6 +181,9 @@ fn main() -> Result<()> {
         describe(&f);
         return Ok(());
     }
+    if let ["r2-census", baseline, output] = a.as_slice() {
+        return r2::run(Path::new(baseline), Path::new(output));
+    }
     if !matches!(
         a.as_slice(),
         ["smoke" | "r3-smoke"]
@@ -188,6 +193,9 @@ fn main() -> Result<()> {
                     | "slow-off"
                     | "r1-audit"
                     | "r1-slow"
+                    | "r2-audit"
+                    | "r2-slow"
+                    | "r2-witness"
                     | "r3-audit"
                     | "r3-slow"
                     | "r3-witness",
@@ -199,6 +207,9 @@ fn main() -> Result<()> {
                     | "slow-off"
                     | "r1-audit"
                     | "r1-slow"
+                    | "r2-audit"
+                    | "r2-slow"
+                    | "r2-witness"
                     | "r3-audit"
                     | "r3-slow"
                     | "r3-witness",
@@ -255,6 +266,9 @@ fn main() -> Result<()> {
     if matches!(a[0], "smoke" | "r3-smoke") {
         return smoke(&g, &engine, &r, a[0] == "r3-smoke");
     }
+    let r2_probe = matches!(a[0], "r2-audit" | "r2-slow" | "r2-witness")
+        .then(|| r2_probe::Probe::new(&r))
+        .transpose()?;
     let f = fixture::load()?;
     describe(&f);
     let (island, island_snapshot) = boot(&engine, f.initial[0].clone(), true)?;
@@ -267,13 +281,16 @@ fn main() -> Result<()> {
             | "slow-off"
             | "r1-audit"
             | "r1-slow"
+            | "r2-audit"
+            | "r2-slow"
+            | "r2-witness"
             | "r3-audit"
             | "r3-slow"
             | "r3-witness"
     );
     let edit_audit = matches!(
         a[0],
-        "audit" | "r1-audit" | "r1-slow" | "r3-audit" | "r3-slow"
+        "audit" | "r1-audit" | "r1-slow" | "r2-audit" | "r2-slow" | "r3-audit" | "r3-slow"
     );
     let out = if audit_mode {
         let p = PathBuf::from(a[1]);
@@ -301,6 +318,9 @@ fn main() -> Result<()> {
     }
     if a[0] == "r3-witness" {
         order.retain(|c| matches!(c.id, "far" | "graze"));
+    }
+    if a[0] == "r2-witness" {
+        order.retain(|c| matches!(c.id, "graze" | "hull-panel-old" | "turn"));
     }
     if audit_mode && a.len() == 3 {
         order.retain(|c| c.id == a[2]);
@@ -383,6 +403,15 @@ fn main() -> Result<()> {
                     r1::audit_case(&scene, out, a[0] == "r1-slow")?;
                     continue;
                 }
+                "r2-audit" | "r2-slow" | "r2-witness" => {
+                    let candidate =
+                        r2::GpuCase::new(&scene, r2_probe.as_ref().ok_or("missing R2 probe")?)?;
+                    if a[0] == "r2-witness" {
+                        audit::r2_witness(&scene, out, &candidate)?;
+                        continue;
+                    }
+                    audit::r2_case(&scene, out, &candidate, a[0] == "r2-slow")?
+                }
                 "r3-audit" | "r3-slow" => audit::r3_case(&scene, out, a[0] == "r3-slow")?,
                 "r3-witness" => {
                     audit::r3_witness(&scene, out)?;
@@ -425,6 +454,24 @@ fn main() -> Result<()> {
         }
         "r1-timed" | "r1-throughput" => {
             println!("run end r1_sampling=complete frozen_truth_gate=not_run");
+            return Ok(());
+        }
+        "r2-audit" | "r2-slow" => {
+            println!(
+                "run end r2_hard_faults_B_R2={bad:?} same_directory=passed gpu_pull=passed non_timed=true"
+            );
+            return if bad[1] == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "R2 hard pixel/temporal failures: {} (B observation: {})",
+                    bad[1], bad[0]
+                )
+                .into())
+            };
+        }
+        "r2-witness" => {
+            println!("run end r2_original_a_witness=complete formal_gate=unchanged non_timed=true");
             return Ok(());
         }
         "r3-audit" | "r3-slow" => {

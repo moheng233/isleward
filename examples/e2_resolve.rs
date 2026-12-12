@@ -13,6 +13,8 @@ mod png;
 mod r1;
 #[path = "e2_resolve/r2.rs"]
 mod r2;
+#[path = "e2_resolve/r4/mod.rs"]
+mod r4;
 #[path = "e2_resolve/support.rs"]
 mod support;
 #[path = "e2_resolve/truth.rs"]
@@ -37,7 +39,7 @@ const HULL: PoolConfig = PoolConfig {
     brick_payload: [8 << 20; 3],
 };
 const OPAQUE: [u8; 256] = [0; 256];
-const USAGE: &str = "e2_resolve fixture | smoke|r3-smoke | audit|slow|slow-off|r1-audit|r1-slow|r2-audit|r2-slow|r2-witness|r3-audit|r3-slow|r3-witness <dir> [case] | r2-census <r0-enhanced-dir> <dir> | timed|throughput|raster|calibrate|calibrate-queryless <asc|desc> <csv> <a|b> | r1-timed|r1-throughput|r3-timed|r3-throughput|r3-calibrate|r3-calibrate-queryless <asc|desc> <csv>";
+const USAGE: &str = "e2_resolve fixture | smoke|r3-smoke|r4-smoke | audit|slow|slow-off|r1-audit|r1-slow|r2-audit|r2-slow|r2-witness|r3-audit|r3-slow|r3-witness|r4-audit|r4-slow <dir> [case] | r2-census <r0-enhanced-dir> <dir> | timed|throughput|raster|calibrate|calibrate-queryless <asc|desc> <csv> <a|b> | r1-timed|r1-throughput|r3-timed|r3-throughput|r3-calibrate|r3-calibrate-queryless|r4-timed|r4-throughput|r4-calibrate|r4-calibrate-queryless <asc|desc> <csv>";
 
 fn camera(c: fixture::Camera) -> Camera {
     Camera {
@@ -184,64 +186,68 @@ fn main() -> Result<()> {
     if let ["r2-census", baseline, output] = a.as_slice() {
         return r2::run(Path::new(baseline), Path::new(output));
     }
-    if !matches!(
-        a.as_slice(),
-        ["smoke" | "r3-smoke"]
-            | [
-                "audit"
-                    | "slow"
-                    | "slow-off"
-                    | "r1-audit"
-                    | "r1-slow"
-                    | "r2-audit"
-                    | "r2-slow"
-                    | "r2-witness"
-                    | "r3-audit"
-                    | "r3-slow"
-                    | "r3-witness",
-                _
-            ]
-            | [
-                "audit"
-                    | "slow"
-                    | "slow-off"
-                    | "r1-audit"
-                    | "r1-slow"
-                    | "r2-audit"
-                    | "r2-slow"
-                    | "r2-witness"
-                    | "r3-audit"
-                    | "r3-slow"
-                    | "r3-witness",
-                _,
-                _
-            ]
-            | [
-                "r1-timed"
-                    | "r1-throughput"
-                    | "r3-timed"
-                    | "r3-throughput"
-                    | "r3-calibrate"
-                    | "r3-calibrate-queryless",
-                "asc" | "desc",
-                _
-            ]
-            | [
-                "timed" | "throughput" | "raster" | "calibrate" | "calibrate-queryless",
-                "asc" | "desc",
-                _,
-                "a" | "b"
-            ]
-    ) {
+    let r4 = r4::Command::parse(&a)?;
+    if r4.is_none()
+        && !matches!(
+            a.as_slice(),
+            ["smoke" | "r3-smoke"]
+                | [
+                    "audit"
+                        | "slow"
+                        | "slow-off"
+                        | "r1-audit"
+                        | "r1-slow"
+                        | "r2-audit"
+                        | "r2-slow"
+                        | "r2-witness"
+                        | "r3-audit"
+                        | "r3-slow"
+                        | "r3-witness",
+                    _
+                ]
+                | [
+                    "audit"
+                        | "slow"
+                        | "slow-off"
+                        | "r1-audit"
+                        | "r1-slow"
+                        | "r2-audit"
+                        | "r2-slow"
+                        | "r2-witness"
+                        | "r3-audit"
+                        | "r3-slow"
+                        | "r3-witness",
+                    _,
+                    _
+                ]
+                | [
+                    "r1-timed"
+                        | "r1-throughput"
+                        | "r3-timed"
+                        | "r3-throughput"
+                        | "r3-calibrate"
+                        | "r3-calibrate-queryless",
+                    "asc" | "desc",
+                    _
+                ]
+                | [
+                    "timed" | "throughput" | "raster" | "calibrate" | "calibrate-queryless",
+                    "asc" | "desc",
+                    _,
+                    "a" | "b"
+                ]
+        )
+    {
         return Err(USAGE.into());
     }
     if std::env::var("BOOTSTARP_GPU_BACKEND").as_deref() != Ok("vulkan") {
         return Err("launch with scripts/run-with-vulkan.sh".into());
     }
-    let timed = matches!(
-        a[0],
-        "timed" | "raster" | "calibrate" | "r1-timed" | "r3-timed" | "r3-calibrate"
-    );
+    let timed = r4.is_some_and(r4::Command::timed)
+        || matches!(
+            a[0],
+            "timed" | "raster" | "calibrate" | "r1-timed" | "r3-timed" | "r3-calibrate"
+        );
     let g = OffscreenDevice::new_blocking(
         GraphicsOptions::strict_vulkan().with_timestamp_queries(timed),
     )?;
@@ -263,6 +269,9 @@ fn main() -> Result<()> {
     );
     let engine = Engine::new(&g.device, &g.queue)?;
     let r = Renderer::new(&g.device)?;
+    if let Some(command) = r4 {
+        return r4::run(&g, &engine, &r, command);
+    }
     if matches!(a[0], "smoke" | "r3-smoke") {
         return smoke(&g, &engine, &r, a[0] == "r3-smoke");
     }

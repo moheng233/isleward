@@ -5,6 +5,7 @@ mod geometry;
 pub mod r2;
 pub mod r2_probe;
 pub mod r3;
+pub mod r4;
 mod readback;
 mod sparse;
 
@@ -269,10 +270,17 @@ pub struct Renderer {
     sparse: OnceLock<sparse::Pipelines>,
     compact_markers: OnceLock<sparse::Markers>,
     face_grid: OnceLock<std::result::Result<FaceGridPipelines, r3::ShaderDrift>>,
+    material_summary:
+        OnceLock<std::result::Result<MaterialSummaryPipelines, r4::shader::SourceDrift>>,
 }
 
 struct FaceGridPipelines {
     draw: wgpu::RenderPipeline,
+    resolve: wgpu::ComputePipeline,
+    audit: wgpu::ComputePipeline,
+}
+
+struct MaterialSummaryPipelines {
     resolve: wgpu::ComputePipeline,
     audit: wgpu::ComputePipeline,
 }
@@ -543,6 +551,7 @@ impl Renderer {
             sparse: OnceLock::new(),
             compact_markers: OnceLock::new(),
             face_grid: OnceLock::new(),
+            material_summary: OnceLock::new(),
         })
     }
 
@@ -564,6 +573,27 @@ impl Renderer {
                     draw: raster_pipeline(d, &ld, &draw, "vs_main", "fs_main"),
                     resolve: compute(d, &lr, &resolve, "resolve"),
                     audit: compute(d, &la, &resolve, "audit"),
+                })
+            })
+            .as_ref()
+            .map_err(|e| Error::new(e.to_string()))
+    }
+
+    fn material_summary(&self) -> Result<&MaterialSummaryPipelines> {
+        self.material_summary
+            .get_or_init(|| {
+                let source = r4::shader::resolve_q46(RESOLVE)?;
+                let d = &self.device;
+                let lr = pipeline_layout(d, "E2 R4 Resolve", &[Some(&self.resolve_layout)]);
+                let la = pipeline_layout(
+                    d,
+                    "E2 R4 diagnostic Resolve",
+                    &[Some(&self.resolve_layout), Some(&self.source_layout)],
+                );
+                let module = shader(d, "E2 R4 B/Q46 material summary", &source);
+                Ok(MaterialSummaryPipelines {
+                    resolve: compute(d, &lr, &module, "resolve"),
+                    audit: compute(d, &la, &module, "audit"),
                 })
             })
             .as_ref()
@@ -659,6 +689,28 @@ impl Renderer {
             },
             VisibilityOutput::FaceGrid,
         )
+    }
+
+    /// R4 uses the fixed B draw, unchanged V/D32/Q46, and a summary-aware
+    /// material lookup. The original B can still read the same Residents.
+    pub fn prepare_r4<'a>(
+        &'a self,
+        camera: Camera,
+        residents: [&'a Resident; 2],
+        poses: [RigidPose; 2],
+        edges: [&EdgeTable; 2],
+        diagnostic: bool,
+    ) -> Result<Frame<'a>> {
+        r4::mode::check_resolve(true, residents.map(Resident::material_mode))
+            .map_err(|e| Error::new(e.to_string()))?;
+        let pipelines = self.material_summary()?;
+        let mut frame = self.prepare(camera, residents, poses, edges, Expansion::B, diagnostic)?;
+        frame.material_summary = Some(if diagnostic {
+            &pipelines.audit
+        } else {
+            &pipelines.resolve
+        });
+        Ok(frame)
     }
 
     /// Small diagnostic only: `capacity` can force the actual prefix shader
@@ -886,6 +938,7 @@ impl Renderer {
             nvert: if variant == Expansion::Off { 6 } else { 30 },
             sparse,
             face_grid,
+            material_summary: None,
             visibility,
             compact_marker: OnceLock::new(),
             _residents: PhantomData,
@@ -948,6 +1001,7 @@ pub struct Frame<'a> {
     nvert: u32,
     sparse: Option<sparse::Resources>,
     face_grid: Option<&'a FaceGridPipelines>,
+    material_summary: Option<&'a wgpu::ComputePipeline>,
     visibility: VisibilityOutput,
     compact_marker: OnceLock<wgpu::BindGroup>,
     _residents: PhantomData<&'a Resident>,
@@ -1058,12 +1112,14 @@ impl Frame<'_> {
 
     pub fn encode_resolve(&self, e: &mut wgpu::CommandEncoder) {
         let mut p = pass(e, "E2 §③ material Resolve only", None);
-        p.set_pipeline(match (self.face_grid, self.source_group.is_some()) {
-            (None, true) => &self.r.audit,
-            (None, false) => &self.r.resolve,
-            (Some(grid), true) => &grid.audit,
-            (Some(grid), false) => &grid.resolve,
-        });
+        p.set_pipeline(self.material_summary.unwrap_or_else(|| {
+            match (self.face_grid, self.source_group.is_some()) {
+                (None, true) => &self.r.audit,
+                (None, false) => &self.r.resolve,
+                (Some(grid), true) => &grid.audit,
+                (Some(grid), false) => &grid.resolve,
+            }
+        }));
         if let Some(s) = &self.source_group {
             p.set_bind_group(1, s, &[]);
         }
@@ -1185,6 +1241,34 @@ impl Frame<'_> {
     }
     pub fn read(&self, q: &wgpu::Queue) -> Result<FrameImage> {
         readback::image(self, q)
+    }
+
+    /// R4 test-only readback encoding; does not submit or extend a Resident's
+    /// retirement horizon. Capture only an already encoded diagnostic frame.
+    #[doc(hidden)]
+    pub fn encode_r4_capture(&self, e: &mut wgpu::CommandEncoder) -> Result<r4::capture::Staging> {
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| Error::new("R4 detached capture requires diagnostic source"))?;
+        r4::capture::encode(
+            &self.r.device,
+            e,
+            r4::capture::Extent {
+                width: self.camera.width,
+                height: self.camera.height,
+                frame_capacity: self.cap,
+                vertices_per_draw: self.nvert,
+            },
+            r4::capture::Targets {
+                list: &self.list,
+                vis: &self.vis.texture,
+                depth: &self.depth.texture,
+                resolved: &self.resolved.texture,
+                source: Some(&source.texture),
+            },
+        )
+        .map_err(|e| Error::new(e.to_string()))
     }
 }
 

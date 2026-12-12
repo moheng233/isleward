@@ -120,7 +120,7 @@ impl Check {
 fn pixel(i: usize, c: Camera) -> (u32, u32) {
     (i as u32 % c.width, i as u32 / c.width)
 }
-fn source(p: Primitive, o: DVec3, d: DVec3) -> Option<(IVec3, bool, bool, DVec3, f64)> {
+pub(super) fn source(p: Primitive, o: DVec3, d: DVec3) -> Option<(IVec3, bool, bool, DVec3, f64)> {
     if p.slope {
         let [a, b, c] = p.triangle()?;
         let n = (b - a).cross(c - a).as_dvec3();
@@ -728,6 +728,7 @@ fn needle_details(
 enum AuditRaster<'a> {
     Base(Expansion),
     Demand(&'a crate::r2::GpuCase<'a>),
+    MaterialSummary(&'a Scene<'a>),
 }
 
 impl AuditRaster<'_> {
@@ -737,6 +738,7 @@ impl AuditRaster<'_> {
             Self::Base(Expansion::A) => "A",
             Self::Base(Expansion::B) => "B",
             Self::Demand(_) => "R2",
+            Self::MaterialSummary(_) => "R4",
         }
     }
 
@@ -744,6 +746,7 @@ impl AuditRaster<'_> {
         match self {
             Self::Base(v) => v,
             Self::Demand(_) => Expansion::Off, // Exact perimeter, no skirt tolerance.
+            Self::MaterialSummary(_) => Expansion::B,
         }
     }
 
@@ -814,6 +817,7 @@ impl AuditRaster<'_> {
                     vertices: first.stream.vertices_verified as usize,
                 })
             }
+            Self::MaterialSummary(_) => Err("R4 audit requires a paired capture directory".into()),
         }
     }
 
@@ -835,8 +839,26 @@ impl AuditRaster<'_> {
                 let frame = candidate.capture(s, c, true)?;
                 Ok((frame.list, frame.image, frame.primitives))
             }
+            Self::MaterialSummary(_) => Err("R4 audit requires an explicit sweep frame".into()),
         }
     }
+}
+
+/// R4 must match all three arms, then it enters the identical original B f64,
+/// pinhole and temporal gate. Historical coverage failures are not waived.
+pub(crate) fn r4_case(
+    raw: &Scene<'_>,
+    packed: &Scene<'_>,
+    out: &Path,
+    slow: bool,
+) -> Result<usize> {
+    let variants = [AuditRaster::MaterialSummary(raw)];
+    let [hard] = if slow {
+        slow_cases(packed, out, variants)?
+    } else {
+        static_cases(packed, out, variants)?
+    };
+    Ok(hard)
 }
 
 struct StaticCapture {
@@ -1013,7 +1035,27 @@ fn static_cases<const N: usize>(
             diffs,
             prod_diff,
             vertices,
-        } = variant.capture_static(s, c)?;
+        } = if let AuditRaster::MaterialSummary(raw) = variant {
+            use crate::r4::frozen::{FrozenFrame, PairedFrame, paired_frame};
+            let PairedFrame {
+                list,
+                image,
+                primitives,
+            } = paired_frame(raw, s, c, FrozenFrame::Static(&d))?;
+            let vertices = list.header[0] as usize * list.header[1] as usize
+                + list.header[4] as usize * list.header[5] as usize;
+            // paired_frame rejects any 3-frame/production difference.
+            StaticCapture {
+                list,
+                image,
+                primitives,
+                diffs: 0,
+                prod_diff: 0,
+                vertices,
+            }
+        } else {
+            variant.capture_static(s, c)?
+        };
         if matches!(variant, AuditRaster::Demand(_)) && control.as_ref() != Some(&list) {
             return Err("R2 changed the original B static frame directory".into());
         }
@@ -1028,6 +1070,10 @@ fn static_cases<const N: usize>(
         let mut own = BufWriter::new(File::create(d.join(format!("{label}-tuple.txt")))?);
         for m in &ck.examples {
             writeln!(own, "{m}")?;
+        }
+        if matches!(variant, AuditRaster::MaterialSummary(_)) {
+            own.flush()?;
+            crate::r4::golden::check(s.case.id, c, s.case.poses, &p, &image, &ck, ck.bad())?;
         }
         let mut out = BufWriter::new(File::create(d.join(format!("{label}-f64.csv")))?);
         writeln!(out, "{GEOMETRY_CSV}")?;
@@ -1259,7 +1305,13 @@ fn slow_cases<const N: usize>(
                 eye: c.eye + step * frame as f64,
                 ..c
             };
-            let (list, image, primitives) = v.capture_slow(s, cam)?;
+            let (list, image, primitives) = if let AuditRaster::MaterialSummary(raw) = v {
+                use crate::r4::frozen::{FrozenFrame, paired_frame};
+                let f = paired_frame(raw, s, cam, FrozenFrame::Sweep(frame))?;
+                (f.list, f.image, f.primitives)
+            } else {
+                v.capture_slow(s, cam)?
+            };
             if matches!(v, AuditRaster::Demand(_)) && control.get(frame as usize) != Some(&list) {
                 return Err(format!(
                     "R2 changed the original B slow frame directory {}:{frame}",

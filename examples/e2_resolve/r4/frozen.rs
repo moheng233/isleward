@@ -130,7 +130,11 @@ fn frame<'s>(
     })
 }
 
-fn capture(s: &audit::Scene<'_>, frame: &Frame<'_>, diagnostic: bool) -> Result<proof::Capture> {
+pub(crate) fn capture(
+    s: &audit::Scene<'_>,
+    frame: &Frame<'_>,
+    diagnostic: bool,
+) -> Result<proof::Capture> {
     if diagnostic {
         let mut encoder = s.g.device.create_command_encoder(&Default::default());
         frame.encode_joint(&mut encoder);
@@ -409,18 +413,99 @@ pub(super) fn run(
     let mut cases: Vec<_> = f
         .cases
         .iter()
-        .filter(|case| match cmd {
+        .enumerate()
+        .filter(|(_, case)| match cmd {
             Command::Audit { only, .. } => only.is_none_or(|id| id == case.id),
             Command::Time {
                 calibrate: true, ..
             } => case.id == "cabin",
             _ => true,
         })
+        .map(|(i, _)| i)
         .collect();
     require(!cases.is_empty(), "no frozen case selected")?;
     if matches!(cmd, Command::Time { desc: true, .. }) {
         cases.reverse();
     }
+    let mut frozen_hard = 0;
+    visit_scenes(
+        g,
+        engines,
+        r,
+        &f,
+        &cases,
+        auditing,
+        SceneLayout::Legacy,
+        |_, raw, packed| {
+            match cmd {
+                Command::Audit { out, slow, .. } => {
+                    let hard = audit::r4_case(raw, packed, out, slow)?;
+                    println!(
+                        "r4 case={} same_generation=pass equivalence=pass original_b_absolute_hard={hard}",
+                        raw.case.id
+                    );
+                    frozen_hard += hard;
+                }
+                Command::Time {
+                    mode,
+                    desc,
+                    calibrate,
+                    ..
+                } => {
+                    time_case(
+                        [raw, packed],
+                        mode,
+                        desc,
+                        calibrate,
+                        log.as_mut().ok_or("missing timing writer")?,
+                    )?;
+                }
+                Command::Smoke | Command::Extra(_) => unreachable!(),
+            }
+            Ok(())
+        },
+    )?;
+    if auditing {
+        println!(
+            "run end r4_three_arm_equivalence=pass original_b_absolute_hard={frozen_hard} original_frozen_gate_waived=false"
+        );
+        if frozen_hard != 0 {
+            return Err(format!(
+                "R4 is equivalent to B; original frozen absolute gate still fails: {frozen_hard}"
+            )
+            .into());
+        }
+    } else {
+        println!("run end r4_sampling=complete frozen_truth_gate=not_run");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SceneLayout {
+    Legacy,
+    /// Each original case has one publication recipe, regardless of visiting
+    /// order/operation. This does not normalize any GPU address.
+    R6Canonical,
+}
+
+pub(crate) fn visit_scenes(
+    g: &OffscreenDevice,
+    engines: [&Engine; 2],
+    r: &Renderer,
+    f: &fixture::Fixture,
+    cases: &[usize],
+    auditing: bool,
+    layout: SceneLayout,
+    mut visit: impl FnMut(usize, &audit::Scene<'_>, &audit::Scene<'_>) -> Result<()>,
+) -> Result<()> {
+    let canonical = layout == SceneLayout::R6Canonical;
+    let first_publish = |rev| {
+        f.cases
+            .iter()
+            .find(|c| c.snapshots[1].version() == rev)
+            .ok_or("missing initial source for frozen publication revision")
+    };
     let island = Pair::load(engines, &f.initial[0], true)?;
     if auditing {
         island.audit("island", &f.initial[0], CONFIG[0])?;
@@ -429,32 +514,42 @@ pub(super) fn run(
     let ie0 = r.edges(&i0.0, &i0.1)?;
     let ie1 = r.edges(&i1.0, &i1.1)?;
     let mut ship: Option<Pair> = None;
-    let mut frozen_hard = 0;
-    for case in cases {
-        if auditing
+    for &i in cases {
+        let case = f.cases.get(i).ok_or("frozen case index out of bounds")?;
+        if (auditing || canonical)
             && let Some(edit) = &case.edit
             && !edit.before
         {
-            if ship
-                .as_ref()
-                .is_none_or(|p| p.revision() != edit.old_version)
+            if canonical
+                || ship
+                    .as_ref()
+                    .is_none_or(|p| p.revision() != edit.old_version)
             {
-                let old = f
-                    .cases
-                    .iter()
-                    .find(|p| p.id == "hull-panel-old")
-                    .ok_or("missing frozen hull-panel-old")?;
+                let old = if canonical {
+                    first_publish(edit.old_version)?
+                } else {
+                    f.cases
+                        .iter()
+                        .find(|p| p.id == "hull-panel-old")
+                        .ok_or("missing frozen hull-panel-old")?
+                };
                 ship = Some(Pair::load(engines, &old.snapshots[1], false)?);
             }
             ship.as_mut()
                 .ok_or("missing edit source")?
                 .edit(engines, edit, &case.snapshots[1])?;
-        } else if !auditing
+        } else if canonical
+            || !auditing
             || ship
                 .as_ref()
                 .is_none_or(|p| p.revision() != case.snapshots[1].version())
         {
-            ship = Some(Pair::load(engines, &case.snapshots[1], false)?);
+            let anchor = if canonical {
+                first_publish(case.snapshots[1].version())?
+            } else {
+                case
+            };
+            ship = Some(Pair::load(engines, &anchor.snapshots[1], false)?);
         }
         let ship = ship.as_ref().ok_or("missing frozen ship")?;
         let [s0, s1] = &ship.0;
@@ -476,45 +571,10 @@ pub(super) fn run(
             edges: [&ie1, &se1],
             case,
         };
-        match cmd {
-            Command::Audit { out, slow, .. } => {
-                ship.audit(case.id, &case.snapshots[1], CONFIG[1])?;
-                let hard = audit::r4_case(&raw, &packed, out, slow)?;
-                println!(
-                    "r4 case={} same_generation=pass equivalence=pass original_b_absolute_hard={hard}",
-                    case.id
-                );
-                frozen_hard += hard;
-            }
-            Command::Time {
-                mode,
-                desc,
-                calibrate,
-                ..
-            } => {
-                time_case(
-                    [&raw, &packed],
-                    mode,
-                    desc,
-                    calibrate,
-                    log.as_mut().ok_or("missing timing writer")?,
-                )?;
-            }
-            Command::Smoke | Command::Extra(_) => unreachable!(),
+        if auditing {
+            ship.audit(case.id, &case.snapshots[1], CONFIG[1])?;
         }
-    }
-    if auditing {
-        println!(
-            "run end r4_three_arm_equivalence=pass original_b_absolute_hard={frozen_hard} original_frozen_gate_waived=false"
-        );
-        if frozen_hard != 0 {
-            return Err(format!(
-                "R4 is equivalent to B; original frozen absolute gate still fails: {frozen_hard}"
-            )
-            .into());
-        }
-    } else {
-        println!("run end r4_sampling=complete frozen_truth_gate=not_run");
+        visit(i, &raw, &packed)?;
     }
     Ok(())
 }

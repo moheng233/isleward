@@ -17,6 +17,8 @@ mod r2;
 mod r4;
 #[path = "e2_resolve/r5/mod.rs"]
 mod r5;
+#[path = "e2_resolve/r6/mod.rs"]
+mod r6;
 #[path = "e2_resolve/support.rs"]
 mod support;
 #[path = "e2_resolve/truth.rs"]
@@ -190,8 +192,10 @@ fn main() -> Result<()> {
     }
     let r4 = r4::Command::parse(&a)?;
     let r5 = r5::Command::parse(&a)?;
+    let r6 = r6::Command::parse(&a)?;
     if r4.is_none()
         && r5.is_none()
+        && r6.is_none()
         && !matches!(
             a.as_slice(),
             ["smoke" | "r3-smoke"]
@@ -249,6 +253,7 @@ fn main() -> Result<()> {
     }
     let timed = r4.is_some_and(r4::Command::timed)
         || r5.as_ref().is_some_and(r5::Command::timed)
+        || r6.is_some_and(r6::Command::timed)
         || matches!(
             a[0],
             "timed" | "raster" | "calibrate" | "r1-timed" | "r3-timed" | "r3-calibrate"
@@ -279,6 +284,9 @@ fn main() -> Result<()> {
     }
     if let Some(command) = r5 {
         return r5::run(&g, &engine, &r, command);
+    }
+    if let Some(command) = r6 {
+        return r6::run(&g, &engine, &r, command);
     }
     if matches!(a[0], "smoke" | "r3-smoke") {
         return smoke(&g, &engine, &r, a[0] == "r3-smoke");

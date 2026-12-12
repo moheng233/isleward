@@ -729,6 +729,7 @@ enum AuditRaster<'a> {
     Base(Expansion),
     Demand(&'a crate::r2::GpuCase<'a>),
     MaterialSummary(&'a Scene<'a>),
+    R6(&'a crate::r6::AuditCase<'a>),
 }
 
 impl AuditRaster<'_> {
@@ -739,6 +740,7 @@ impl AuditRaster<'_> {
             Self::Base(Expansion::B) => "B",
             Self::Demand(_) => "R2",
             Self::MaterialSummary(_) => "R4",
+            Self::R6(_) => "B",
         }
     }
 
@@ -746,7 +748,7 @@ impl AuditRaster<'_> {
         match self {
             Self::Base(v) => v,
             Self::Demand(_) => Expansion::Off, // Exact perimeter, no skirt tolerance.
-            Self::MaterialSummary(_) => Expansion::B,
+            Self::MaterialSummary(_) | Self::R6(_) => Expansion::B,
         }
     }
 
@@ -818,6 +820,19 @@ impl AuditRaster<'_> {
                 })
             }
             Self::MaterialSummary(_) => Err("R4 audit requires a paired capture directory".into()),
+            Self::R6(control) => {
+                let f = control.paired_frame(s, c, None)?;
+                let vertices = f.list.header[0] as usize * f.list.header[1] as usize
+                    + f.list.header[4] as usize * f.list.header[5] as usize;
+                Ok(StaticCapture {
+                    list: f.list,
+                    image: f.image,
+                    primitives: f.primitives,
+                    diffs: 0,
+                    prod_diff: 0,
+                    vertices,
+                })
+            }
         }
     }
 
@@ -840,6 +855,7 @@ impl AuditRaster<'_> {
                 Ok((frame.list, frame.image, frame.primitives))
             }
             Self::MaterialSummary(_) => Err("R4 audit requires an explicit sweep frame".into()),
+            Self::R6(_) => Err("R6 audit requires an explicit sweep frame".into()),
         }
     }
 }
@@ -857,6 +873,21 @@ pub(crate) fn r4_case(
         slow_cases(packed, out, variants)?
     } else {
         static_cases(packed, out, variants)?
+    };
+    Ok(hard)
+}
+
+pub(crate) fn r6_case(
+    raw: &Scene<'_>,
+    control: &crate::r6::AuditCase<'_>,
+    out: &Path,
+    slow: bool,
+) -> Result<usize> {
+    let variants = [AuditRaster::R6(control)];
+    let [hard] = if slow {
+        slow_cases(raw, out, variants)?
+    } else {
+        static_cases(raw, out, variants)?
     };
     Ok(hard)
 }
@@ -1071,7 +1102,10 @@ fn static_cases<const N: usize>(
         for m in &ck.examples {
             writeln!(own, "{m}")?;
         }
-        if matches!(variant, AuditRaster::MaterialSummary(_)) {
+        if matches!(
+            variant,
+            AuditRaster::MaterialSummary(_) | AuditRaster::R6(_)
+        ) {
             own.flush()?;
             crate::r4::golden::check(s.case.id, c, s.case.poses, &p, &image, &ck, ck.bad())?;
         }
@@ -1124,6 +1158,9 @@ fn static_cases<const N: usize>(
                 "edit probe case={} variant={label} pixel=964,1015 expected={want:?} actual={actual:?} exact={exact}",
                 s.case.id
             );
+            if !exact && matches!(variant, AuditRaster::R6(_)) {
+                return Err("R6 changed frozen B 377 pixel probe".into());
+            }
             if variant.gated() {
                 *failures += usize::from(!exact);
             }
@@ -1308,6 +1345,9 @@ fn slow_cases<const N: usize>(
             let (list, image, primitives) = if let AuditRaster::MaterialSummary(raw) = v {
                 use crate::r4::frozen::{FrozenFrame, paired_frame};
                 let f = paired_frame(raw, s, cam, FrozenFrame::Sweep(frame))?;
+                (f.list, f.image, f.primitives)
+            } else if let AuditRaster::R6(control) = v {
+                let f = control.paired_frame(s, cam, Some(frame.try_into()?))?;
                 (f.list, f.image, f.primitives)
             } else {
                 v.capture_slow(s, cam)?
@@ -1497,6 +1537,22 @@ fn slow_cases<const N: usize>(
                 ck.bad(),
                 ck.zero
             )?;
+            if let AuditRaster::R6(control) = v {
+                geom.flush()?;
+                pin.flush()?;
+                events.flush()?;
+                diagnostics.flush()?;
+                out.flush()?;
+                control.hard_step(
+                    frame.try_into()?,
+                    cam,
+                    s.case.poses,
+                    &primitives,
+                    &image,
+                    &ck,
+                    ck.bad(),
+                )?;
+            }
         }
         println!(
             "slow case={} variant={label} depth_anchor={rd} tracks={} frames=17 tested={tested:?} invalid={wrong:?} jumps={changes:?} real_resampling={resampled} occluded={occluded} off_projection={invisible} pinholes={pp:?} narrow_contour={geo_band} geometry_defects={geo_bad:?} material_zero={zero} tuple_bad={tuple_bad} stable_point_attr_diag={track_attr_bad} support_reject={support_reject} support_max_px={support_max:.6}",

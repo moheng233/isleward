@@ -64,13 +64,17 @@ fn local_triangles(slope: bool, edges: u8) -> impl Iterator<Item = u8> {
 }
 
 #[derive(Default)]
-struct Sent {
+pub(crate) struct Sent {
     quads: usize,
     slopes: usize,
     skirts: usize,
 }
 
-fn verify_stream(s: &audit::Scene<'_>, map: &DrawList, draw: &SparseDrawList) -> Result<Sent> {
+pub(crate) fn verify_stream(
+    s: &audit::Scene<'_>,
+    map: &DrawList,
+    draw: &SparseDrawList,
+) -> Result<Sent> {
     let prims = decode_map(
         [StoreConfig::ISLAND, StoreConfig::SHIP],
         s.snap,

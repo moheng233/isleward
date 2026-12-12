@@ -97,7 +97,7 @@ const CABIN: [Site; 6] = [
     },
 ];
 
-pub(super) fn raw(case: &str, got: &Capture) -> Result<()> {
+pub(crate) fn raw(case: &str, got: &Capture) -> Result<()> {
     let expected = hashes(case).ok_or("unknown frozen B case")?;
     let actual = [
         audit::hash(got.list.entries.iter().flatten().copied()),

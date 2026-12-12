@@ -702,10 +702,40 @@ impl Renderer {
         edges: [&EdgeTable; 2],
         diagnostic: bool,
     ) -> Result<Frame<'a>> {
+        self.prepare_r4_with_submission(
+            camera,
+            residents,
+            poses,
+            edges,
+            diagnostic,
+            RasterSubmission::Fixed,
+        )
+    }
+
+    /// Explicit R1×R4 experiment; the original `prepare_r4` remains fixed.
+    pub fn prepare_r4_with_submission<'a>(
+        &'a self,
+        camera: Camera,
+        residents: [&'a Resident; 2],
+        poses: [RigidPose; 2],
+        edges: [&EdgeTable; 2],
+        diagnostic: bool,
+        submission: RasterSubmission,
+    ) -> Result<Frame<'a>> {
         r4::mode::check_resolve(true, residents.map(Resident::material_mode))
             .map_err(|e| Error::new(e.to_string()))?;
         let pipelines = self.material_summary()?;
-        let mut frame = self.prepare(camera, residents, poses, edges, Expansion::B, diagnostic)?;
+        let mut frame = self.prepare_with_options(
+            camera,
+            residents,
+            poses,
+            edges,
+            FrameOptions {
+                expansion: Expansion::B,
+                diagnostic,
+                submission,
+            },
+        )?;
         frame.material_summary = Some(if diagnostic {
             &pipelines.audit
         } else {

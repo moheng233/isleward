@@ -1,9 +1,15 @@
 //! 场景编辑与表面编译的独立基础件。未接入默认 MeshCell 路径。
 
+pub mod decode;
 pub mod dirty;
 pub mod edges;
+pub mod halo;
 pub mod material;
+pub mod mesh;
 pub mod pages;
+
+#[cfg(test)]
+mod mesh_tests;
 
 #[cfg(test)]
 mod tests {

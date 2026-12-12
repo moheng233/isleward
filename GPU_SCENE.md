@@ -29,9 +29,19 @@ ECS 当前/上一变换 ── 实例表 ── 世界层级 ── 资产局部
 | GS1 · 页生命周期 | [页池](crates/voxel_render/src/gpu/scene_shared/pages.rs)：分银行连续段、整批预留失败撤销、完成信号与历史窗口 | 页表世代、所有消费者的最后引用、跨资产拆合和原子切换 |
 | GS1 / GS3 · 改色 | [材质摘要](crates/voxel_render/src/gpu/scene_shared/material.rs)：几何低 23 位；材质 0–255 与有效位独立；混色清旧摘要 | 先判渲染类别与覆盖，再按同一版本重算摘要及混色页；另行失效发光与历史 |
 | GS2 · 差分 | [脏区](crates/voxel_render/src/gpu/scene_shared/dirty.rs)：版本差分映射为局部更新候选与面邻 | 候选不是最终重建集，仍要判实际遮挡、类别和粗级依赖 |
+| GS2 · GPU 编译 | [邻域装配](crates/voxel_render/src/gpu/scene_shared/halo.rs) → [Chunk8 编译器](crates/voxel_render/src/gpu/scene_shared/mesh/mod.rs)：计数、前缀分配、矩形及模板三角形写出 | 热区树与全局页表接线、混色页、簇持久化、跨帧发布和性能预算 |
 | GS2 · 拓扑 | [同级切分](crates/voxel_render/src/gpu/scene_shared/edges/mod.rs)：共线端点和掩码变化，作为增量与全编对照 | 发布集合必须包含只改切分的邻块；跨 LOD、光栅覆盖和时间稳定性独立验收 |
 
 现有 [MeshCell 驻留测试](crates/voxel_render/src/gpu/scene/tests.rs) 保留分批上传、容量失败保旧及真实完成后复用的行为对照。以上模块尚未组合成根表事务，不能证明装饰合流、运动矢量或跨队列回收已经完成。
+
+### GPU 网格编译的复用方式
+
+1. 同版本、同类别表的一批 Chunk8，每块输入一个 Node16 局部偏移字和 10³ 个按 x 最快排列的 `Symbol + RenderClass`。CPU 快照可直接装配；GPU 端提供 Brick4 页查找和格读取函数即可复用 [64 线程 Gather](crates/voxel_render/src/gpu/scene_shared/halo.wgsl)。未驻留与已知空气必须可区分。
+2. 调用方将 Gather 和 `MeshCompiler::encode` 录入同一命令流，不需要中间 CPU 读回。完整轴面按类别贪婪合并，半轴面及斜面保留模板三角形。只用不透明完整邻面封堵；不是 MeshCell 的透明介质界面规则。混色图元无摘要，不能把它当作材质 0。
+3. 前缀分配只计算批内流偏移，不替代页池预留。目录末项的 `faults` 非零时禁止发布整个批次；即使提交成功也不能仅凭队列完成票据宣布新几何已生效。由 GS 集成层保证旧代可见、失败回收、成功时同代切换。
+4. 当前编译器使用 7 个 storage 绑定、1 个 uniform 绑定。输入与输出分开，目录和两路图元可共用同一物理缓冲的不重叠子区间。每块临时空间为 3,072 个矩形字与 64 个三角前缀字（12,544 B），目前按批申请；GS2 仍须验证跨批复用与峰值预算。[CPU 解码](crates/voxel_render/src/gpu/scene_shared/decode.rs)仅用于同级拓扑对照，不要求运行时把输出读回。
+
+[回归](crates/voxel_render/src/gpu/scene_shared/mesh_tests.rs) 从模板顶点独立还原单位面和三角形，按覆盖而非矩形切分顺序对照。复跑：`scripts/run-with-vulkan.sh cargo test --locked --release -p voxel_render --lib scene_shared -- --include-ignored`。
 
 ## GS0–GS6：顺序与退出条件
 

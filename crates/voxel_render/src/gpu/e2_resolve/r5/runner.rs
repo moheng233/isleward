@@ -1,6 +1,9 @@
 //! Native R5 experiment renderer. Uses B layout/projection/material lookup
 //! through parent-module visibility. No legacy or production path is changed.
 
+#[path = "cross/mod.rs"]
+pub mod cross;
+
 use super::{Asset, capture, gpu, protocol as abi, shader};
 use crate::gpu::e2_m1::{MaterialMode, Resident};
 use bootstarp_render::scene::RigidPose;

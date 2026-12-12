@@ -1,5 +1,8 @@
 //! CLI and scale/audit execution, deliberately isolated from the frozen CLI.
 
+#[path = "cross/mod.rs"]
+mod cross;
+
 use super::{
     EDIT_CELL, Fixture, HULL_POOL, Installed, Result, TAPE_SHA256, audit, perf, plan, probes,
 };
@@ -27,6 +30,7 @@ pub enum Suite {
 }
 
 pub enum Command {
+    Cross(cross::Command),
     Smoke(PathBuf),
     Stress(PathBuf),
     Frozen {
@@ -49,6 +53,9 @@ pub enum Command {
 
 impl Command {
     pub fn parse(args: &[&str]) -> Result<Option<Self>> {
+        if let Some(command) = cross::Command::parse(args)? {
+            return Ok(Some(Self::Cross(command)));
+        }
         if args.first().is_none_or(|s| !s.starts_with("r5-")) {
             return Ok(None);
         }
@@ -74,13 +81,20 @@ impl Command {
     }
 
     pub fn timed(&self) -> bool {
-        matches!(self, Self::Bench { method, .. } if method.timestamp())
+        match self {
+            Self::Cross(command) => command.timed(),
+            _ => matches!(self, Self::Bench { method, .. } if method.timestamp()),
+        }
     }
 }
 
 pub fn run(g: &OffscreenDevice, engine: &Engine, r: &Renderer, command: Command) -> Result<()> {
+    if let Command::Cross(command) = command {
+        return cross::run(g, engine, r, command);
+    }
     let p = Program::new(r)?;
     match command {
+        Command::Cross(_) => unreachable!("cross command dispatched before N program creation"),
         Command::Smoke(out) => {
             fs::create_dir_all(&out)?;
             let mut w = text(&out.join("probes.csv"))?;

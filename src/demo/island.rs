@@ -237,8 +237,17 @@ mod tests {
     fn island_scale_aircraft_routes_and_frozen_content() {
         let mut world = world(DEFAULT_SEED, DVec3::ZERO);
         assert_eq!(world.entities.len(), 5);
-        assert_eq!(ISLAND_SIZE.as_dvec3() * 0.125, DVec3::new(512.0, 384.0, 15.0));
-        assert_ne!(world.entities[0].model.snapshot().symbol_at(IVec3::new(1600, 0, 0)), Symbol::AIR);
+        assert_eq!(
+            ISLAND_SIZE.as_dvec3() * 0.125,
+            DVec3::new(512.0, 384.0, 15.0)
+        );
+        assert_ne!(
+            world.entities[0]
+                .model
+                .snapshot()
+                .symbol_at(IVec3::new(1600, 0, 0)),
+            Symbol::AIR
+        );
         assert_ne!(
             world.entities[0]
                 .model
@@ -282,6 +291,13 @@ mod tests {
         evaluate_scheduled(&mut world, &runtime.executor(), 3.0).unwrap();
         evaluate_scheduled(&mut world, &runtime.executor(), 15.0).unwrap();
         assert_eq!(world.simulation_time, 15.0);
-        assert_eq!(world.entities.iter().map(|entity| entity.pose).collect::<Vec<_>>(), poses);
+        assert_eq!(
+            world
+                .entities
+                .iter()
+                .map(|entity| entity.pose)
+                .collect::<Vec<_>>(),
+            poses
+        );
     }
 }

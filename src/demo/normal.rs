@@ -526,7 +526,9 @@ impl Demo {
                     return;
                 }
                 let terminal = match weak_executor.upgrade() {
-                    Some(executor) => !matches!(state.job.as_mut().unwrap().pump(&executor), Ok(None)),
+                    Some(executor) => {
+                        !matches!(state.job.as_mut().unwrap().pump(&executor), Ok(None))
+                    }
                     None => true,
                 };
                 if terminal {

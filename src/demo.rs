@@ -21,15 +21,9 @@ pub const CAMERA_SPEED_MPS: f64 = 4.0;
 
 mod coordinator;
 mod epoch;
-mod foreground_trace;
 mod foreground_worker;
 pub mod island;
 mod normal;
-
-pub use foreground_trace::{
-    ForegroundCellTrace, ForegroundEditTrace, ForegroundResultCounts, ForegroundStrategy,
-    ForegroundWaveTrace,
-};
 
 fn checked_foreground_result_bytes(
     current: usize,
@@ -1170,61 +1164,25 @@ impl Demo {
         entity: RenderHandle,
         source_revision: u64,
     ) -> Result<CellBatchTarget, VoxelSceneError> {
-        self.apply_edit_with_strategy(entity, source_revision, ForegroundStrategy::Serial)
-    }
-
-    pub fn apply_edit_with_strategy(
-        &mut self,
-        entity: RenderHandle,
-        source_revision: u64,
-        strategy: ForegroundStrategy,
-    ) -> Result<CellBatchTarget, VoxelSceneError> {
-        self.apply_edit_inner(entity, source_revision, strategy, None)
-    }
-
-    pub fn apply_edit_profiled(
-        &mut self,
-        entity: RenderHandle,
-        source_revision: u64,
-        strategy: ForegroundStrategy,
-    ) -> Result<(CellBatchTarget, ForegroundEditTrace), VoxelSceneError> {
-        let started = Instant::now();
-        let mut trace = ForegroundEditTrace::new(strategy);
-        let target = self.apply_edit_inner(entity, source_revision, strategy, Some(&mut trace))?;
-        trace.total = started.elapsed();
-        Ok((target, trace))
-    }
-
-    fn apply_edit_inner(
-        &mut self,
-        entity: RenderHandle,
-        source_revision: u64,
-        strategy: ForegroundStrategy,
-        mut trace: Option<&mut ForegroundEditTrace>,
-    ) -> Result<CellBatchTarget, VoxelSceneError> {
         let index = self
             .handles
             .iter()
             .position(|&handle| handle == entity)
             .ok_or(VoxelSceneError::InvalidArtifact)?;
-        let started = trace.is_some().then(Instant::now);
         let request = self.render.cell_edit_input(
             entity,
             &self.logic.entities[index].model,
             source_revision,
             self.foreground_limits.cells,
         )?;
-        if let (Some(trace), Some(started)) = (trace.as_deref_mut(), started) {
-            trace.cell_edit_input = started.elapsed();
-        }
         let completed = CellBatchTarget::from(&request);
-        self.build_foreground_request(&request, strategy, trace)?;
+        self.build_foreground_request(&request)?;
         Ok(completed)
     }
 
     fn build_foreground(&mut self, requests: &[CellInputBatch]) -> Result<(), VoxelSceneError> {
         for request in requests {
-            self.build_foreground_request(request, ForegroundStrategy::Serial, None)?;
+            self.build_foreground_request(request)?;
         }
         Ok(())
     }
@@ -1232,8 +1190,6 @@ impl Demo {
     fn build_foreground_request(
         &mut self,
         request: &CellInputBatch,
-        strategy: ForegroundStrategy,
-        mut trace: Option<&mut ForegroundEditTrace>,
     ) -> Result<(), VoxelSceneError> {
         use voxel_render::scene::CellBuildPlan;
 
@@ -1282,43 +1238,11 @@ impl Demo {
         self.render
             .instances
             .update_content(request.entity(), request.revision())?;
-        let profiling = trace.is_some();
-        let mut cell_traces = profiling.then(|| Vec::with_capacity(request.cells().len()));
-        let started = profiling.then(Instant::now);
-        let inputs: Vec<_> = request
-            .inputs()
-            .map(|input| {
-                let started = profiling.then(Instant::now);
-                let local = input.into_local();
-                if let (Some(cells), Some(started)) = (&mut cell_traces, started) {
-                    cells.push(ForegroundCellTrace::new(
-                        local.dependencies().center.cell,
-                        started.elapsed(),
-                    ));
-                }
-                local
-            })
-            .collect();
-        if let (Some(trace), Some(started)) = (trace.as_deref_mut(), started) {
-            trace.snapshot_bytes_estimated = snapshot_bytes;
-            trace.into_local = started.elapsed();
-        }
-        let started = profiling.then(Instant::now);
+        let inputs: Vec<_> = request.inputs().map(CellBuildInput::into_local).collect();
         let plans = inputs
             .iter()
-            .enumerate()
-            .map(|(index, input)| {
-                let started = profiling.then(Instant::now);
-                let plan = CellBuildPlan::for_input(input)?;
-                if let (Some(cells), Some(started)) = (&mut cell_traces, started) {
-                    cells[index].record_plan(&plan, started.elapsed());
-                }
-                Ok(plan)
-            })
+            .map(CellBuildPlan::for_input)
             .collect::<Result<Vec<_>, VoxelSceneError>>()?;
-        if let (Some(trace), Some(started)) = (trace.as_deref_mut(), started) {
-            trace.plan = started.elapsed();
-        }
         let mut result_bytes = 0usize;
         for plan in &plans {
             check(
@@ -1333,24 +1257,12 @@ impl Demo {
             result_bytes,
             self.foreground_limits.result_bytes,
         )?;
-        if let Some(trace) = &mut trace {
-            trace.result_bytes_estimated = result_bytes;
-        }
-        let artifacts = foreground_worker::build_artifacts(
-            &self.tasks.executor(),
-            &inputs,
-            plans,
-            strategy,
-            self.foreground_limits.scratch_bytes,
-            cell_traces,
-            trace.as_deref_mut(),
-        )?;
+        let artifacts = foreground_worker::build_artifacts(&self.tasks.executor(), &inputs, plans)?;
         self.next_group = self
             .next_group
             .checked_add(1)
             .ok_or(VoxelSceneError::GeometryCapacity)?;
         let target = CellBatchTarget::from(request);
-        let started = profiling.then(Instant::now);
         let group = CellCommitGroup::from_frozen(
             CommitGroupId {
                 entity: request.entity(),
@@ -1360,27 +1272,15 @@ impl Demo {
             artifacts,
             inputs.iter(),
         )?;
-        if let (Some(trace), Some(started)) = (trace.as_deref_mut(), started) {
-            trace.from_frozen = started.elapsed();
-        }
-        let publish_started = profiling.then(Instant::now);
         if let Some(epoch) = self.epochs.get(&request.entity()) {
             self.render
                 .stage_commit_group(epoch.id, group, &epoch.model)?;
-            let post_started = profiling.then(Instant::now);
             self.render.instances.record_build(request.entity())?;
             self.publication.committed_groups += 1;
-            if let (Some(trace), Some(started), Some(post_started)) =
-                (trace, publish_started, post_started)
-            {
-                trace.publish = post_started.duration_since(started);
-                trace.post_publish = post_started.elapsed();
-            }
             return Ok(());
         }
         self.render
             .publish_commit_group(group, &self.logic.entities[model_index].model)?;
-        let post_started = profiling.then(Instant::now);
         self.render.instances.record_build(request.entity())?;
         self.publication.committed_groups += 1;
         let completes_pending = self.pending.get(&request.entity()).is_some_and(|pending| {
@@ -1424,13 +1324,6 @@ impl Demo {
             }
         } else if let Some(pending) = self.pending.get_mut(&request.entity()) {
             pending.next |= pending.target.revision != request.revision();
-        }
-        if let (Some(trace), Some(started), Some(post_started)) =
-            (trace, publish_started, post_started)
-        {
-            trace.published_at = Some(post_started);
-            trace.publish = post_started.duration_since(started);
-            trace.post_publish = post_started.elapsed();
         }
         Ok(())
     }
@@ -3814,7 +3707,22 @@ mod tests {
         edit.set(IVec3::new(31, 5, 5), Symbol::AIR).unwrap();
         edit.publish();
         let completed = demo.apply_edit(demo.handles[0], source).unwrap();
-        assert_eq!(completed.cells.len(), 2);
+        assert_eq!(
+            completed.cells,
+            [
+                voxel_render::scene::CellCoord(IVec3::ZERO),
+                voxel_render::scene::CellCoord(IVec3::X),
+            ]
+        );
+        assert_eq!(completed.revision, demo.logic.entities[0].model.version());
+        assert_eq!(active_revision(&demo), completed.revision);
+        let instance = demo.render.instances.get(demo.handles[0]).unwrap();
+        let geometry = demo.render.geometry(instance.geometry.unwrap()).unwrap();
+        assert_eq!(geometry.cells.len(), 1);
+        let artifact = geometry.cells.iter().next().unwrap();
+        assert_eq!(artifact.cell, completed.cells[1]);
+        assert_eq!(artifact.rects.len(), 6);
+        assert!(artifact.template.indices.is_empty());
         assert_eq!(shared_plane_area(&demo, 32.0), 1.0);
         assert!(
             demo.render
@@ -3847,7 +3755,7 @@ mod tests {
         assert!(demo.pending.is_empty());
     }
 
-    fn foreground_profile_fixture() -> (Demo, u64) {
+    fn foreground_edit_fixture() -> (Demo, u64) {
         let mut demo = single_demo();
         demo.logic.entities[0].model = VoxelModel::empty();
         let mut edit = demo.logic.entities[0].model.begin_edit();
@@ -3864,68 +3772,16 @@ mod tests {
     }
 
     #[test]
-    fn foreground_profile_preserves_cell_order_and_results() {
-        let (mut plain, source) = foreground_profile_fixture();
-        let (mut measured, other_source) = foreground_profile_fixture();
-        let plain_target = plain.apply_edit(plain.handles[0], source).unwrap();
-        let (measured_target, trace) = measured
-            .apply_edit_profiled(
-                measured.handles[0],
-                other_source,
-                ForegroundStrategy::Serial,
-            )
-            .unwrap();
-        assert_eq!(plain_target.revision, measured_target.revision);
-        assert_eq!(plain_target.config, measured_target.config);
-        assert_eq!(plain_target.baseline, measured_target.baseline);
-        assert_eq!(plain_target.cells, measured_target.cells);
-        assert_eq!(
-            measured_target.cells,
-            [
-                voxel_render::scene::CellCoord(IVec3::ZERO),
-                voxel_render::scene::CellCoord(IVec3::X)
-            ]
-        );
-        assert_eq!(
-            trace.cells.iter().map(|row| row.cell).collect::<Vec<_>>(),
-            measured_target.cells
-        );
-        assert_eq!(trace.result.artifacts, measured_target.cells.len());
-        assert_eq!(trace.result.empty_artifacts, 1);
-        assert_eq!(trace.result.rectangles, 6);
-        assert_eq!(trace.result.triangle_indices, 0);
-        assert!(trace.build_bounded_sum <= trace.worker_wall);
-        assert!(trace.published_at.is_some());
-        assert_eq!(active_revision(&plain), active_revision(&measured));
-        let cell = measured_target.cells[1];
-        let plain_artifact = plain.render.active_cell(plain.handles[0], cell).unwrap();
-        let measured_artifact = measured
-            .render
-            .active_cell(measured.handles[0], cell)
-            .unwrap();
-        assert_eq!(plain_artifact.rects, measured_artifact.rects);
-        assert_eq!(plain_artifact.template, measured_artifact.template);
-        assert_eq!(plain_artifact.keys, measured_artifact.keys);
-        assert_eq!(
-            plain_artifact.material_groups(),
-            measured_artifact.material_groups()
-        );
-        assert_eq!(plain_artifact.clusters(), measured_artifact.clusters());
-        assert_eq!(plain_artifact.bounds(), measured_artifact.bounds());
-        assert!(plain_artifact.boundary() == measured_artifact.boundary());
-    }
-
-    #[test]
-    fn foreground_profile_rejects_exceeded_limits_and_keeps_old_geometry() {
-        let (mut measured, source) = foreground_profile_fixture();
-        let entity = measured.handles[0];
-        let request = measured
+    fn foreground_edit_rejects_exceeded_limits_and_keeps_old_geometry() {
+        let (mut demo, source) = foreground_edit_fixture();
+        let entity = demo.handles[0];
+        let request = demo
             .render
             .cell_edit_input(
                 entity,
-                &measured.logic.entities[0].model,
+                &demo.logic.entities[0].model,
                 source,
-                measured.foreground_limits.cells,
+                demo.foreground_limits.cells,
             )
             .unwrap();
         let plans: Vec<_> = request
@@ -3939,7 +3795,7 @@ mod tests {
             scratch_bytes: plans.iter().map(|plan| plan.scratch_bytes).max().unwrap(),
             result_bytes: plans.iter().map(|plan| plan.result_bytes).sum(),
         };
-        let old_handle = measured.render.instances.get(entity).unwrap().geometry;
+        let old_handle = demo.render.instances.get(entity).unwrap().geometry;
         for (kind, required, too_small) in [
             (
                 BudgetKind::Metadata,
@@ -3974,29 +3830,24 @@ mod tests {
                 },
             ),
         ] {
-            measured.foreground_limits = too_small;
+            demo.foreground_limits = too_small;
             assert!(matches!(
-                measured.apply_edit_profiled(entity, source, ForegroundStrategy::Serial),
+                demo.apply_edit(entity, source),
                 Err(VoxelSceneError::BudgetBlocked(reason))
                     if reason.kind == kind && reason.required == required && reason.limit == required - 1
             ));
             assert_eq!(
-                measured.render.instances.get(entity).unwrap().geometry,
+                demo.render.instances.get(entity).unwrap().geometry,
                 old_handle
             );
-            assert_eq!(active_revision(&measured), source);
-            assert_eq!(shared_plane_area(&measured, 32.0), 0.0);
+            assert_eq!(active_revision(&demo), source);
+            assert_eq!(shared_plane_area(&demo, 32.0), 0.0);
         }
-        measured.foreground_limits = exact;
-        let (completed, trace) = measured
-            .apply_edit_profiled(entity, source, ForegroundStrategy::Serial)
-            .unwrap();
+        demo.foreground_limits = exact;
+        let completed = demo.apply_edit(entity, source).unwrap();
         assert_eq!(completed.cells.len(), exact.cells);
-        assert_eq!(trace.snapshot_bytes_estimated, exact.snapshot_bytes);
-        assert_eq!(trace.peak_scratch_bytes_estimated, exact.scratch_bytes);
-        assert_eq!(trace.result_bytes_estimated, exact.result_bytes);
-        assert_eq!(active_revision(&measured), completed.revision);
-        assert_eq!(shared_plane_area(&measured, 32.0), 1.0);
+        assert_eq!(active_revision(&demo), completed.revision);
+        assert_eq!(shared_plane_area(&demo, 32.0), 1.0);
         assert_eq!(
             checked_foreground_result_bytes(usize::MAX - 1, 1).unwrap(),
             usize::MAX
@@ -4009,15 +3860,15 @@ mod tests {
 
     #[test]
     fn foreground_serial_worker_returns_no_artifacts_when_cancelled() {
-        let (mut measured, source) = foreground_profile_fixture();
-        let entity = measured.handles[0];
-        let request = measured
+        let (mut demo, source) = foreground_edit_fixture();
+        let entity = demo.handles[0];
+        let request = demo
             .render
             .cell_edit_input(
                 entity,
-                &measured.logic.entities[0].model,
+                &demo.logic.entities[0].model,
                 source,
-                measured.foreground_limits.cells,
+                demo.foreground_limits.cells,
             )
             .unwrap();
         let inputs: Vec<_> = request.inputs().map(CellBuildInput::into_local).collect();
@@ -4029,278 +3880,59 @@ mod tests {
         let cancel = bootstarp_tasks::Cancellation::default();
         cancel.cancel();
         assert!(matches!(
-            foreground_worker::build_serial(&inputs, plans, cancel, None, None),
+            foreground_worker::build_serial(&inputs, plans, cancel),
             Err(VoxelSceneError::Cancelled)
         ));
-        assert_eq!(active_revision(&measured), source);
+        assert_eq!(active_revision(&demo), source);
     }
 
-    fn foreground_fixture_tasks(
-        workers: usize,
-        outstanding: usize,
-    ) -> bootstarp_tasks::TaskScheduler {
-        bootstarp_tasks::TaskScheduler::new(bootstarp_tasks::TaskLimits {
-            workers,
+    #[test]
+    fn foreground_edit_task_capacity_failure_keeps_old_geometry_and_can_retry() {
+        use bootstarp_tasks::{TaskClass, TaskError, TaskLimits, TaskScheduler};
+
+        let (mut demo, source) = foreground_edit_fixture();
+        demo.tasks = TaskScheduler::new(TaskLimits {
+            workers: 2,
             background_workers: 0,
-            outstanding,
-            background_outstanding: 0,
+            outstanding: 2,
+            background_outstanding: 1,
         })
-        .unwrap()
-    }
-
-    fn foreground_candidate_fixture(workers: usize, outstanding: usize) -> (Demo, u64) {
-        let (mut demo, source) = foreground_profile_fixture();
-        demo.tasks = foreground_fixture_tasks(workers, outstanding);
-        // Keep both outputs nonempty, with a triangle stream in addition to rects.
-        let mut edit = demo.logic.entities[0].model.begin_edit();
-        edit.set(IVec3::new(10, 5, 5), Symbol::new(1, 2)).unwrap();
-        edit.set(
-            IVec3::new(38, 5, 5),
-            Symbol::new(Shape::RampUpYPos as u8, 3),
-        )
         .unwrap();
-        edit.publish();
-        (demo, source)
-    }
-
-    fn assert_foreground_geometry_equal(serial: &Demo, candidate: &Demo) {
-        let instance = serial.render.instances.get(serial.handles[0]).unwrap();
-        let other = candidate
-            .render
-            .instances
-            .get(candidate.handles[0])
-            .unwrap();
-        assert_eq!(instance.revision, other.revision);
-        assert_eq!(instance.local_bounds, other.local_bounds);
-        assert_eq!(instance.world_bounds, other.world_bounds);
-        let geometry = serial.render.geometry(instance.geometry.unwrap()).unwrap();
-        let other = candidate.render.geometry(other.geometry.unwrap()).unwrap();
-        assert_eq!(geometry.revision, other.revision);
-        assert_eq!(geometry.config, other.config);
-        assert_eq!(geometry.bounds, other.bounds);
-        assert_eq!(geometry.cells.len(), other.cells.len());
-        for (cell, other) in geometry.cells.iter().zip(other.cells.iter()) {
-            assert_eq!(cell.identity(), other.identity());
-            assert_eq!(cell.dependencies(), other.dependencies());
-            assert_eq!(cell.rects, other.rects);
-            assert_eq!(cell.template.indices, other.template.indices);
-            assert_eq!(cell.template.vertices.len(), other.template.vertices.len());
-            for (a, b) in cell.template.vertices.iter().zip(&other.template.vertices) {
-                assert_eq!(a.position.map(f32::to_bits), b.position.map(f32::to_bits));
-                assert_eq!(a.normal.map(f32::to_bits), b.normal.map(f32::to_bits));
-                assert_eq!(a.uv.map(f32::to_bits), b.uv.map(f32::to_bits));
-                assert_eq!(a.material, b.material);
-            }
-            assert_eq!(cell.keys, other.keys);
-            assert_eq!(cell.material_groups(), other.material_groups());
-            assert_eq!(cell.clusters(), other.clusters());
-            assert_eq!(cell.bounds(), other.bounds());
-            assert!(cell.boundary() == other.boundary());
-        }
-    }
-
-    fn foreground_candidate_expected_cells() -> [voxel_render::scene::CellCoord; 12] {
-        // Two revisions after the geometry baseline, so dirty-history projection
-        // must include both blocks and all their face neighbors. The shared face
-        // is internal to this set; its exterior is all air on both sides.
-        [
-            [-1, 0, 0],
-            [0, -1, 0],
-            [0, 0, -1],
-            [0, 0, 0],
-            [0, 0, 1],
-            [0, 1, 0],
-            [1, -1, 0],
-            [1, 0, -1],
-            [1, 0, 0],
-            [1, 0, 1],
-            [1, 1, 0],
-            [2, 0, 0],
-        ]
-        .map(|cell| voxel_render::scene::CellCoord(IVec3::from_array(cell)))
-    }
-
-    #[test]
-    fn foreground_candidate_budgeted_waves_match_serial_geometry_and_order() {
-        let (mut serial, source) = foreground_candidate_fixture(2, 16);
-        let (expected, serial_trace) = serial
-            .apply_edit_profiled(serial.handles[0], source, ForegroundStrategy::Serial)
-            .unwrap();
-        assert_eq!(expected.cells, foreground_candidate_expected_cells());
-        assert_eq!(serial_trace.result.artifacts, 12);
-        assert_eq!(serial_trace.result.empty_artifacts, 10);
-        assert!(serial_trace.result.triangle_indices > 0);
-        let parallel_scratch: usize = serial_trace
-            .cells
-            .iter()
-            .map(|cell| cell.scratch_bytes_estimated)
-            .sum();
-        assert!(parallel_scratch > serial_trace.peak_scratch_bytes_estimated);
-
-        for (workers, scratch, expected_cells_per_wave) in [
-            (12, parallel_scratch, &[12][..]),
-            (12, parallel_scratch - 1, &[11, 1][..]),
-            (4, parallel_scratch, &[4, 4, 4][..]),
-            (1, parallel_scratch, &[12][..]),
-        ] {
-            let (mut candidate, source) = foreground_candidate_fixture(workers, 16);
-            let entity = candidate.handles[0];
-            let before = candidate.publication.committed_groups;
-            let exact = ForegroundLimits {
-                cells: expected.cells.len(),
-                snapshot_bytes: serial_trace.snapshot_bytes_estimated,
-                scratch_bytes: scratch,
-                result_bytes: serial_trace.result_bytes_estimated,
-            };
-            if workers == 12 && scratch == parallel_scratch {
-                let old_geometry = candidate.render.instances.get(entity).unwrap().geometry;
-                for (kind, required, limits) in [
-                    (
-                        BudgetKind::Scratch,
-                        serial_trace.peak_scratch_bytes_estimated,
-                        ForegroundLimits {
-                            scratch_bytes: serial_trace.peak_scratch_bytes_estimated - 1,
-                            ..exact
-                        },
-                    ),
-                    (
-                        BudgetKind::ResultBytes,
-                        exact.result_bytes,
-                        ForegroundLimits {
-                            result_bytes: exact.result_bytes - 1,
-                            ..exact
-                        },
-                    ),
-                ] {
-                    candidate.foreground_limits = limits;
-                    assert!(matches!(
-                        candidate.apply_edit_profiled(entity, source, ForegroundStrategy::Candidate),
-                        Err(VoxelSceneError::BudgetBlocked(reason))
-                            if reason.kind == kind && reason.required == required && reason.limit == required - 1
-                    ));
-                    assert_eq!(
-                        candidate.render.instances.get(entity).unwrap().geometry,
-                        old_geometry
-                    );
-                    assert_eq!(active_revision(&candidate), source);
-                }
-            }
-            candidate.foreground_limits = exact;
-            let (target, trace) = candidate
-                .apply_edit_profiled(entity, source, ForegroundStrategy::Candidate)
-                .unwrap();
-            assert_eq!(target.cells, expected.cells);
-            assert_eq!(target.revision, expected.revision);
-            assert_eq!(target.baseline, expected.baseline);
-            assert_eq!(trace.result, serial_trace.result);
-            assert_eq!(
-                trace.cells.iter().map(|cell| cell.cell).collect::<Vec<_>>(),
-                expected.cells
-            );
-            assert_eq!(
-                trace
-                    .waves
-                    .iter()
-                    .map(|wave| wave.cells)
-                    .collect::<Vec<_>>(),
-                expected_cells_per_wave
-            );
-            let expected_lanes = if workers == 1 {
-                1
-            } else {
-                *expected_cells_per_wave.iter().max().unwrap()
-            };
-            assert_eq!(trace.lanes, expected_lanes);
-            let mut first = 0;
-            let mut peak = 0;
-            for (index, wave) in trace.waves.iter().enumerate() {
-                let width = expected_cells_per_wave[index];
-                let lanes = if workers == 1 { 1 } else { width };
-                assert_eq!(wave.lanes, lanes);
-                let serial_members = &serial_trace.cells[first..first + width];
-                let wave_peak = if workers == 1 {
-                    serial_trace.peak_scratch_bytes_estimated
-                } else {
-                    serial_members
-                        .iter()
-                        .map(|cell| cell.scratch_bytes_estimated)
-                        .sum()
-                };
-                peak = peak.max(wave_peak);
-                assert_eq!(wave.peak_scratch_bytes_estimated, wave_peak);
-                assert_eq!(
-                    wave.result_bytes_estimated,
-                    serial_members
-                        .iter()
-                        .map(|cell| cell.result_bytes_estimated)
-                        .sum::<usize>()
-                );
-                for (lane, cell) in trace.cells[first..first + width].iter().enumerate() {
-                    assert_eq!(cell.wave, index);
-                    assert_eq!(cell.lane, if workers == 1 { 0 } else { lane });
-                }
-                first += width;
-            }
-            assert_eq!(first, expected.cells.len());
-            assert_eq!(trace.peak_scratch_bytes_estimated, peak);
-            assert!(peak <= scratch);
-            assert_eq!(candidate.publication.committed_groups, before + 1);
-            assert_foreground_geometry_equal(&serial, &candidate);
-        }
-    }
-
-    #[test]
-    fn foreground_candidate_single_cell_reuses_serial_worker_without_profile() {
-        let mut demo = single_demo();
-        let initial = demo.extract().unwrap();
-        demo.build(&initial).unwrap();
-        demo.tasks = foreground_fixture_tasks(2, 1);
-        let entity = demo.handles[0];
-        let source = demo.logic.entities[0].model.version();
-        let mut edit = demo.logic.entities[0].model.begin_edit();
-        edit.set(IVec3::splat(5), Symbol::AIR).unwrap();
-        edit.publish();
-        let completed = demo
-            .apply_edit_with_strategy(entity, source, ForegroundStrategy::Candidate)
-            .unwrap();
-        assert_eq!(completed.cells.len(), 1);
-        assert_eq!(active_revision(&demo), completed.revision);
-    }
-
-    #[test]
-    fn foreground_candidate_partial_submit_failure_drains_and_never_publishes() {
-        // This executor can hold only one handle so the second submission
-        // fails even if the first has already returned its artifact.
-        let (mut demo, source) = foreground_candidate_fixture(2, 1);
+        let executor = demo.tasks.executor();
+        let retained = executor.submit(TaskClass::Render, |_| ()).unwrap();
+        // With no background worker this task stays queued, so cancellation
+        // returns its slot without racing the end of a running task.
+        let queued = executor.submit(TaskClass::Background, |_| ()).unwrap();
         let entity = demo.handles[0];
         let old_geometry = demo.render.instances.get(entity).unwrap().geometry;
         let old_group_sequence = demo.next_group;
         let old_group_count = demo.publication.committed_groups;
         assert!(matches!(
-            demo.apply_edit_with_strategy(entity, source, ForegroundStrategy::Candidate),
-            Err(VoxelSceneError::TaskFailed(
-                bootstarp_tasks::TaskError::Capacity {
-                    required: 2,
-                    limit: 1
-                }
-            ))
+            demo.apply_edit(entity, source),
+            Err(VoxelSceneError::TaskFailed(TaskError::Capacity {
+                required: 3,
+                limit: 2,
+            }))
         ));
         assert_eq!(
             demo.render.instances.get(entity).unwrap().geometry,
             old_geometry
         );
         assert_eq!(active_revision(&demo), source);
-        assert_eq!(demo.tasks.executor().stats().queued, 0);
+        assert_eq!(executor.stats().outstanding, 2);
+        assert_eq!(executor.stats().queued, 1);
         assert_eq!(demo.next_group, old_group_sequence);
         assert_eq!(demo.publication.committed_groups, old_group_count);
-        // Retry the exact same source and logic edit; no lost members/credits.
-        demo.tasks = foreground_fixture_tasks(2, 16);
-        let completed = demo
-            .apply_edit_with_strategy(entity, source, ForegroundStrategy::Candidate)
-            .unwrap();
-        assert_eq!(completed.cells, foreground_candidate_expected_cells());
+
+        queued.cancel();
+        assert_eq!(queued.wait(), Err(TaskError::Cancelled));
+        assert_eq!(executor.stats().outstanding, 1);
+        // The same two-cell edit must build and publish with just one free slot.
+        let completed = demo.apply_edit(entity, source).unwrap();
+        assert_eq!(completed.cells.len(), 2);
         assert_eq!(active_revision(&demo), completed.revision);
         assert_eq!(demo.publication.committed_groups, old_group_count + 1);
+        retained.wait().unwrap();
     }
 
     #[test]

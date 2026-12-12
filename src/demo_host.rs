@@ -32,8 +32,6 @@ fn print_configuration(demo: &Demo) {
     );
 }
 
-mod gpu_bench;
-mod gpu_bench_readback;
 mod headless;
 mod metrics;
 mod options;
@@ -66,9 +64,6 @@ pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
     );
     if options.headless {
         return headless::run(&options, origin);
-    }
-    if let Some(gpu) = options.gpu {
-        return gpu_bench::run(gpu, origin);
     }
     let mut demo = Demo::new_island(DEFAULT_SEED, origin).map_err(scene_error)?;
     // Match DemoHost::new's island default before a real window viewport exists.
@@ -198,14 +193,6 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
         })
     }
     fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
-        self.draw_timed(encoder, output, None);
-    }
-    fn draw_timed(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("D1 resolve"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -219,7 +206,7 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
             })],
             depth_stencil_attachment: None,
             occlusion_query_set: None,
-            timestamp_writes,
+            timestamp_writes: None,
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);

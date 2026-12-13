@@ -318,7 +318,7 @@ pub(super) fn layout(h: &Workshop, preview: Option<Region>) -> Vec<Item> {
     }
     let bar = c.h - 78.;
     let help = match b.tool {
-        Tool::Hand => "WHEEL  TOOLS     R  HOME     ESC  CURSOR",
+        Tool::Hand => "WHEEL TOOLS  O AO  L WIRE  R HOME  ESC FREE",
         Tool::Place if b.plane == Plane::Volume => "HOLD RMB + WHEEL  HEIGHT     TAB  LIBRARY",
         Tool::Place => "RMB  PLACE     HOLD  BOX     TAB  LIBRARY",
         Tool::Remove if b.plane == Plane::Volume => "HOLD RMB + WHEEL  HEIGHT     V  MODE",

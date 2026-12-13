@@ -15,7 +15,7 @@
 //!   headless 读回断言（[`crate::gpu::test_support::headless::read_back_texture`]，
 //!   PLAN §9.3 测试）、`TEXTURE_BINDING` 供 resolve pass 采样（Phase D
 //!   切片 D4 追加：全屏三角形 resolve 从 GBuffer A 采样输出到 surface）。
-//! - 深度纹理：`RENDER_ATTACHMENT | COPY_SRC`（resolve pass 无深度，不采样）。
+//! - 深度纹理：`RENDER_ATTACHMENT | COPY_SRC`，屏幕空间效果可另申请 `TEXTURE_BINDING`。
 //!
 //! 格式常量以 `pub const` 暴露，供 `draw_rect` 管线创建时引用。
 //!
@@ -52,6 +52,7 @@ struct Attachments {
 pub struct GBuffer {
     attachments: Attachments,
     size: wgpu::Extent3d,
+    sampled_depth: bool,
 }
 
 /// 把宽高 clamp 到 `>= 1` 并组装 `Extent3d`（GPU 纹理不允许 0 尺寸）。
@@ -86,25 +87,22 @@ fn create_color_texture(
     })
 }
 
-/// 创建深度附件纹理（`RENDER_ATTACHMENT | COPY_SRC`，单采样）。
-fn create_depth_texture(device: &wgpu::Device, label: &str, size: wgpu::Extent3d) -> wgpu::Texture {
+fn create_depth_texture(
+    device: &wgpu::Device,
+    size: wgpu::Extent3d,
+    view_usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
+        label: Some("gbuffer depth"),
         size,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: GBUFFER_FORMAT_DEPTH,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: view_usage | wgpu::TextureUsages::COPY_SRC,
         texture_binding_view_dimension: None,
         view_formats: &[],
     })
-}
-
-/// 为纹理创建默认全尺寸视图（usage = `RENDER_ATTACHMENT`，深度附件专用：
-/// 深度纹理无 `TEXTURE_BINDING`，视图 usage 必须是纹理 usage 子集）。
-fn create_view(texture: &wgpu::Texture, label: &str) -> wgpu::TextureView {
-    create_view_with_usage(texture, label, wgpu::TextureUsages::RENDER_ATTACHMENT)
 }
 
 /// 为纹理创建指定 usage 的默认全尺寸视图。
@@ -132,7 +130,11 @@ fn create_view_with_usage(
 }
 
 /// 创建全部附件纹理与视图。
-fn create_attachments(device: &wgpu::Device, size: wgpu::Extent3d) -> Attachments {
+fn create_attachments(
+    device: &wgpu::Device,
+    size: wgpu::Extent3d,
+    sampled_depth: bool,
+) -> Attachments {
     let color_textures = [
         create_color_texture(device, "gbuffer A", size, GBUFFER_FORMAT_A),
         create_color_texture(device, "gbuffer B", size, GBUFFER_FORMAT_B),
@@ -146,8 +148,13 @@ fn create_attachments(device: &wgpu::Device, size: wgpu::Extent3d) -> Attachment
         create_view_with_usage(&color_textures[1], "gbuffer B view", color_view_usage),
         create_view_with_usage(&color_textures[2], "gbuffer C view", color_view_usage),
     ];
-    let depth_texture = create_depth_texture(device, "gbuffer depth", size);
-    let depth_view = create_view(&depth_texture, "gbuffer depth view");
+    let usage = if sampled_depth {
+        color_view_usage
+    } else {
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+    };
+    let depth_texture = create_depth_texture(device, size, usage);
+    let depth_view = create_view_with_usage(&depth_texture, "gbuffer depth view", usage);
     Attachments {
         color_textures,
         color_views,
@@ -159,9 +166,22 @@ fn create_attachments(device: &wgpu::Device, size: wgpu::Extent3d) -> Attachment
 impl GBuffer {
     /// 以 `width × height` 创建 GBuffer（0 尺寸 clamp 到 1）。
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        Self::allocate(device, width, height, false)
+    }
+
+    /// 额外允许后续 pass 采样反向深度，resize 保留此属性。
+    pub fn with_sampled_depth(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        Self::allocate(device, width, height, true)
+    }
+
+    fn allocate(device: &wgpu::Device, width: u32, height: u32, sampled_depth: bool) -> Self {
         let size = make_size(width, height);
-        let attachments = create_attachments(device, size);
-        Self { attachments, size }
+        let attachments = create_attachments(device, size, sampled_depth);
+        Self {
+            attachments,
+            size,
+            sampled_depth,
+        }
     }
 
     /// 调整 GBuffer 尺寸；与当前尺寸相同则 no-op（避免无谓重建）。
@@ -171,7 +191,7 @@ impl GBuffer {
             return;
         }
         self.size = size;
-        self.attachments = create_attachments(device, size);
+        self.attachments = create_attachments(device, size, self.sampled_depth);
     }
 
     /// 当前尺寸。
@@ -263,6 +283,20 @@ mod tests {
         assert_eq!(GBUFFER_FORMAT_B, wgpu::TextureFormat::Rgba16Float);
         assert_eq!(GBUFFER_FORMAT_C, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(GBUFFER_FORMAT_DEPTH, wgpu::TextureFormat::Depth32Float);
+    }
+
+    #[test]
+    fn sampled_depth_survives_resize() {
+        let Some(ctx) = headless_or_skip() else {
+            return;
+        };
+        let mut gb = GBuffer::with_sampled_depth(&ctx.device, 64, 48);
+        for (w, h) in [(64, 48), (117, 65)] {
+            gb.resize(&ctx.device, w, h);
+            let depth = gb.depth_view().texture();
+            assert_eq!((depth.width(), depth.height()), (w, h));
+            assert!(depth.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+        }
     }
 
     /// 创建后尺寸/格式/usage 断言 + 0 尺寸 clamp。

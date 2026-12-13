@@ -148,10 +148,21 @@ struct Resolve {
 
 impl Resolve {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat, target: &GBuffer) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("D1 resolve"),
-            source: wgpu::ShaderSource::Wgsl(
-                r#"
+        let pipeline = Self::lighting(
+            device,
+            format,
+            "fn ambient(p: vec2i, n: vec3f) -> f32 { return 0.42; }",
+        );
+        let bind = Self::bind(device, &pipeline, target);
+        Self { pipeline, bind }
+    }
+
+    fn lighting(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        ambient: &str,
+    ) -> wgpu::RenderPipeline {
+        let lighting = r#"
 @group(0) @binding(0) var albedo: texture_2d<f32>;
 @group(0) @binding(1) var normals: texture_2d<f32>;
 fn palette(material: u32, fallback: vec3f) -> vec3f {
@@ -172,10 +183,6 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
         default: { return fallback; }
     }
 }
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
-    return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
-}
 @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
     let coordinate = vec2i(pixel.xy);
     let sample = textureLoad(albedo, coordinate, 0);
@@ -189,15 +196,32 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
     }
     let material = u32(round(sample.a * 255.0));
     let color = palette(material, sample.rgb);
-    let light = 0.42 + 0.58 * max(dot(normalize(normal), normalize(vec3f(-0.4, -0.6, 1.0))), 0.0);
+    let n = normalize(normal);
+    let light = ambient(coordinate, n) + 0.58 * max(dot(n, normalize(vec3f(-0.4, -0.6, 1.0))), 0.0);
     return vec4f(color * light, 1.0);
 }
-"#
-                .into(),
-            ),
+"#;
+        Self::fullscreen(device, format, "D1 resolve", &[lighting, ambient].concat())
+    }
+
+    fn fullscreen(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        label: &str,
+        fragment: &str,
+    ) -> wgpu::RenderPipeline {
+        let vertex = r#"
+@vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl([vertex, fragment].concat().into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("D1 resolve"),
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: None,
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -220,9 +244,7 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
             }),
             multiview_mask: None,
             cache: None,
-        });
-        let bind = Self::bind(device, &pipeline, target);
-        Self { pipeline, bind }
+        })
     }
     fn bind(
         device: &wgpu::Device,
@@ -255,7 +277,7 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("D1 resolve"),
+            label: Some("Fullscreen pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: output,
                 depth_slice: None,

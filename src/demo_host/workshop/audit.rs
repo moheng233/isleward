@@ -52,7 +52,13 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
     Ok(())
 }
 
-pub(super) fn run(dir: &Path, transactions: bool) -> GameResult {
+pub(super) enum Capture {
+    Brush,
+    Transactions,
+    Occlusion,
+}
+
+pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
     std::fs::create_dir(dir).map_err(|e| capture_error(dir, e))?;
     let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default())?;
     let (d, q) = (&gpu.device, &gpu.queue);
@@ -87,8 +93,12 @@ pub(super) fn run(dir: &Path, transactions: bool) -> GameResult {
         }
         Ok(())
     };
-    if transactions {
-        transaction_replay(&mut h, draw)?;
+    if !matches!(mode, Capture::Brush) {
+        match mode {
+            Capture::Occlusion => occlusion_replay(&mut h, draw)?,
+            Capture::Transactions => transaction_replay(&mut h, draw)?,
+            Capture::Brush => unreachable!(),
+        }
         return reads.finish_sync(d).map_err(|e| capture_error(dir, e));
     }
     draw(&mut h, "start")?;
@@ -180,6 +190,49 @@ pub(super) fn run(dir: &Path, transactions: bool) -> GameResult {
         h.agenda.model.version()
     );
     Ok(())
+}
+
+fn occlusion_replay(
+    h: &mut Workshop,
+    mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
+) -> GameResult {
+    h.captured = true;
+    h.ao_enabled = false;
+    draw(h, "yard-off")?;
+    h.ao_enabled = true;
+    draw(h, "yard-on")?;
+    let wall = Region {
+        lo: IVec3::new(-12, 2, 0),
+        hi: IVec3::new(11, 3, 17),
+    };
+    let shell = wall
+        .cells()
+        .filter(|c| c.y == 2 || c.x == -12 || c.x == 11 || c.z == 0 || c.z == 17);
+    let accepted = h
+        .agenda
+        .request(1, Action::Place, Symbol::new(1, 31), shell)
+        .map_err(BootError::Generic)?;
+    assert_eq!(accepted, 24 * 18 * 2 - 22 * 16);
+    let center = DVec3::new(0., 0.375, 1.125);
+    // Look squarely at the unlit side, aligned with two inner edges.
+    h.camera.position = DVec3::new(-1.375, 3.1, 2.125);
+    h.camera.look_at(h.camera.position - DVec3::Y);
+    for tick in 1..=32 {
+        h.advance(tick)?;
+        draw(h, "")?;
+    }
+    for (name, angle) in [("recess", false), ("side", true)] {
+        if angle {
+            h.camera.position = DVec3::new(2.25, 3.1, 2.3);
+            h.camera.look_at(center);
+        }
+        for enabled in [false, true] {
+            h.ao_enabled = enabled;
+            draw(h, &format!("{name}-{}", if enabled { "on" } else { "off" }))?;
+        }
+    }
+    h.wireframe = true;
+    draw(h, "wire")
 }
 
 /// No brush, cursor or animation command. Only the authority gets events.

@@ -11,6 +11,7 @@ mod audit;
 mod brush;
 mod overlay;
 mod panel;
+mod ssao;
 mod yard;
 
 const ID: LogicalEntityId = LogicalEntityId(1);
@@ -35,17 +36,23 @@ pub fn run() -> GameResult {
     let mut args = std::env::args_os().skip(1);
     let mut window_check = false;
     if let Some(flag) = args.next() {
-        if (flag == "--capture-dir" || flag == "--capture-transactions")
+        let capture = match flag.to_str() {
+            Some("--capture-dir") => Some(audit::Capture::Brush),
+            Some("--capture-transactions") => Some(audit::Capture::Transactions),
+            Some("--capture-ao") => Some(audit::Capture::Occlusion),
+            _ => None,
+        };
+        if let Some(mode) = capture
             && let Some(path) = args.next()
             && args.next().is_none()
         {
-            return audit::run(Path::new(&path), flag == "--capture-transactions");
+            return audit::run(Path::new(&path), mode);
         }
         if flag == "--window-check" && args.next().is_none() {
             window_check = true;
         } else {
             return Err(BootError::Generic(
-                "usage: workshop [--capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --window-check]".into(),
+                "usage: workshop [--capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --window-check]".into(),
             ));
         }
     }
@@ -74,6 +81,9 @@ struct Workshop {
     elapsed: Duration,
     captured: bool,
     menu: bool,
+    wireframe: bool,
+    ao_enabled: bool,
+    ao: ssao::Ssao,
     mouse: [f32; 2],
     scroll: Option<(Instant, i32)>,
     notice: Option<(u64, &'static str)>,
@@ -88,7 +98,7 @@ impl Workshop {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
-        let target = GBuffer::new(device, w, h);
+        let target = GBuffer::with_sampled_depth(device, w, h);
         let mut host = Self {
             check: None,
             agenda: Agenda::new(yard::yard()),
@@ -98,6 +108,9 @@ impl Workshop {
             elapsed: Duration::ZERO,
             captured: false,
             menu: false,
+            wireframe: false,
+            ao_enabled: true,
+            ao: ssao::Ssao::new(device, format, &target),
             mouse: [-1.; 2],
             scroll: None,
             notice: None,
@@ -153,6 +166,7 @@ impl Workshop {
             self.renderer = Some(scene);
         }
         let scene = self.renderer.as_mut().unwrap();
+        scene.set_wireframe(self.wireframe);
         let cam = &self.camera;
         let model = &self.agenda.model;
         let entities = [SceneEntity {
@@ -215,7 +229,11 @@ impl Workshop {
             .as_ref()
             .unwrap()
             .draw(&mut encoder, &self.target);
-        self.resolve.draw(&mut encoder, view);
+        if self.ao_enabled {
+            self.ao.draw(q, &mut encoder, view, &self.camera);
+        } else {
+            self.resolve.draw(&mut encoder, view);
+        }
         let preview = if self.captured {
             self.brush
                 .preview(&self.camera, &self.agenda.model, self.tick)
@@ -295,6 +313,7 @@ impl EventHandler for Workshop {
         self.camera.resize(w as u32, h as u32);
         if w > 0. && h > 0. {
             self.target.resize(&ctx.gfx.device, w as u32, h as u32);
+            self.ao.resize(&ctx.gfx.device, &self.target);
             self.resolve.bind =
                 Resolve::bind(&ctx.gfx.device, &self.resolve.pipeline, &self.target);
         }
@@ -324,6 +343,8 @@ impl EventHandler for Workshop {
                     self.menu = true;
                 }
                 KeyCode::KeyV if self.captured => self.brush.cycle_plane(),
+                KeyCode::KeyL => self.wireframe = !self.wireframe,
+                KeyCode::KeyO => self.ao_enabled = !self.ao_enabled,
                 KeyCode::KeyR if self.captured => self.home(),
                 _ => {}
             }

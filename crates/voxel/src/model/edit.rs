@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::model::coord::{Aabb, I3, I3Ops, RegionKey, pack3, unpack3};
+use crate::model::coord::{Aabb, I3, I3Ops};
 use crate::model::regions::RegionTable;
 use crate::model::slab::{MAX_SLAB_LOG2, Slab};
 use crate::model::slot::{Slot, chunk_aabb};
@@ -53,8 +53,8 @@ pub(crate) struct ModelWork {
 
 /// 事务簿记：与 `storage` 字段级拆分借用（热路径写入不整借 `work`）。
 pub(crate) struct WorkLedger {
-    /// 已复制的块级编辑（key = 区块坐标打包；每块每事务至多复制一次）。
-    pub(crate) edited: HashMap<u64, ChunkEdit>,
+    /// 已复制的块级编辑（键为完整区块坐标；每块每事务至多复制一次）。
+    pub(crate) edited: HashMap<I3, ChunkEdit>,
     /// 本事务实际写入的体素 AABB（扩张方向恒正确；删除方向见 `cleared`）。
     pub(crate) touched_aabb: Option<Aabb>,
     /// 是否发生过体素删除（潜在 AABB 收缩 → 触碰边界时发布须全量重算）。
@@ -63,10 +63,10 @@ pub(crate) struct WorkLedger {
     ///
     /// 独立于 `edited`：块级操作（uniform 填充/整块清空）与 Empty/Uniform
     /// 升态路径直接改槽位、不进 `edited`，但同样产生脏区块。
-    pub(crate) dirty: HashSet<u64>,
+    pub(crate) dirty: HashSet<I3>,
     /// 每块体素级变更簿记（发布时进入 [`crate::model::ChangeJournal`]；
     /// 与 `dirty` 一一对应，每脏区块必有一项）。
-    pub(crate) changed: HashMap<u64, BlockJournal>,
+    pub(crate) changed: HashMap<I3, BlockJournal>,
 }
 
 /// 单区块的体素级变更簿记（发布时折叠为 [`crate::model::BlockChange`]）。
@@ -127,8 +127,7 @@ impl ModelWork {
         match &mut self.storage {
             WorkStorage::Slab(slab) => f(slab.slot_mut(b)),
             WorkStorage::Regions(rt) => {
-                let rk = RegionKey::encode(b.region());
-                let region = rt.region_mut(rk, &base.storage);
+                let region = rt.region_mut(b.region(), &base.storage);
                 f(region.slot_mut(b.in_region()))
             }
             WorkStorage::Unstarted => unreachable!("槽位访问前工作必已启动"),
@@ -145,10 +144,9 @@ impl ModelWork {
         }
         // 1) 发布所有被编辑的区块（空块销槽：`is_empty` → `Slot::Empty`）。
         //    先收集（结束 `drain` 迭代器对 `ledger.edited` 的借用），再逐块替换槽位。
-        let edited: Vec<(u64, ChunkEdit)> = self.ledger.edited.drain().collect();
-        for (key, edit) in edited {
+        let edited: Vec<_> = self.ledger.edited.drain().collect();
+        for (b, edit) in edited {
             let new_chunk = edit.publish();
-            let b = unpack3(key);
             self.with_slot(base, b, |slot| {
                 *slot = if new_chunk.is_empty() {
                     Slot::Empty
@@ -164,35 +162,31 @@ impl ModelWork {
             .version
             .checked_add(1)
             .expect("模型版本号已耗尽");
+        let dirty = DirtySet::from_blocks(self.ledger.dirty.drain());
         let journal = ChangeJournal {
             source_revision: base.header.version,
-            changes: {
-                let mut keys: Vec<u64> = self.ledger.dirty.iter().copied().collect();
-                keys.sort_unstable();
-                keys.into_iter()
-                    .map(|key| {
-                        let b = unpack3(key);
-                        let entry = self.ledger.changed.get(&key).expect("脏区块必有体素级簿记");
-                        BlockChange {
-                            block: b,
-                            local_aabb: if entry.whole_block {
-                                Aabb {
-                                    min: I3::ZERO,
-                                    max: I3::splat(BLOCK_SIZE as i32 - 1),
-                                }
-                            } else {
-                                let (mn, mx) = entry.local.expect("非整块脏区块必有局部变化 AABB");
-                                Aabb { min: mn, max: mx }
-                            },
-                            block_revision: new_version,
-                            cleared: entry.cleared,
-                            whole_block: entry.whole_block,
-                        }
-                    })
-                    .collect()
-            },
+            changes: dirty
+                .iter()
+                .map(|b| {
+                    let entry = self.ledger.changed.get(&b).expect("脏区块必有体素级簿记");
+                    BlockChange {
+                        block: b,
+                        local_aabb: if entry.whole_block {
+                            Aabb {
+                                min: I3::ZERO,
+                                max: I3::splat(BLOCK_SIZE as i32 - 1),
+                            }
+                        } else {
+                            let (mn, mx) = entry.local.expect("非整块脏区块必有局部变化 AABB");
+                            Aabb { min: mn, max: mx }
+                        },
+                        block_revision: new_version,
+                        cleared: entry.cleared,
+                        whole_block: entry.whole_block,
+                    }
+                })
+                .collect(),
         };
-        let dirty = DirtySet::from_keys(self.ledger.dirty.drain());
         let (storage, occupied_blocks, aabb) = match self.storage {
             WorkStorage::Slab(mut slab) => {
                 slab.rebuild_summary();
@@ -286,8 +280,7 @@ impl ModelWork {
         for (i, slot) in slab.slots().iter().enumerate() {
             if !slot.is_empty() {
                 let b = slab.block_at(i);
-                let rk = RegionKey::encode(b.region());
-                let region = rt.region_mut(rk, &base.storage);
+                let region = rt.region_mut(b.region(), &base.storage);
                 *region.slot_mut(b.in_region()) = slot.clone();
             }
         }
@@ -306,10 +299,8 @@ fn note(ledger: &mut WorkLedger, v: I3, removed: bool) {
         ledger.cleared = true;
     }
     // 逐区块体素级簿记（ChangeJournal 输入，PLAN §6.1）。
-    let b = v.block();
-    let key = pack3(b.x, b.y, b.z);
     let l = v.in_block();
-    let entry = ledger.changed.entry(key).or_default();
+    let entry = ledger.changed.entry(v.block()).or_default();
     entry.note_local(l, l);
     entry.cleared |= removed;
 }
@@ -339,8 +330,7 @@ fn note_block(ledger: &mut WorkLedger, b: I3, removed: bool) {
 /// 渲染回退粒度，体素内容 AABB 仍由调用方已有的 `note`/`note_range` 精确
 /// 计算。
 fn mark_whole_block(ledger: &mut WorkLedger, b: I3, removed: bool) {
-    let key = pack3(b.x, b.y, b.z);
-    let entry = ledger.changed.entry(key).or_default();
+    let entry = ledger.changed.entry(b).or_default();
     entry.local = None;
     entry.cleared |= removed;
     entry.whole_block = true;
@@ -354,7 +344,7 @@ fn mark_whole_block(ledger: &mut WorkLedger, b: I3, removed: bool) {
 fn write_slot(
     slot: &mut Slot,
     ledger: &mut WorkLedger,
-    key: u64,
+    b: I3,
     l: I3,
     v: I3,
     sym: Symbol,
@@ -382,21 +372,21 @@ fn write_slot(
             };
         }
         Slot::Chunk(arc) => {
-            if let Some(edit) = ledger.edited.get_mut(&key) {
+            if let Some(edit) = ledger.edited.get_mut(&b) {
                 // 本事务已复制过该块（每块每事务至多一次 74 KiB 复制）。
                 debug_assert!(edit.symbol(l.x as usize, l.y as usize, l.z as usize) != sym);
                 edit.set(l.x as usize, l.y as usize, l.z as usize, sym)?;
             } else {
                 let mut edit = arc.begin_edit();
                 edit.set(l.x as usize, l.y as usize, l.z as usize, sym)?;
-                ledger.edited.insert(key, edit);
+                ledger.edited.insert(b, edit);
             }
         }
     }
-    ledger.dirty.insert(key);
+    ledger.dirty.insert(b);
     note(ledger, v, removed);
     if was_uniform {
-        mark_whole_block(ledger, v.block(), removed);
+        mark_whole_block(ledger, b, removed);
     }
     Ok(())
 }
@@ -406,20 +396,18 @@ fn write_slot(
 /// 语义与 [`write_slot`] 一致：`slot`（借 `storage`）与 `ledger` 来自
 /// `ModelWork` 的不同字段；本事务已编辑过的块直接续写（不重复 COW）。
 /// 无实际变化时（重叠内全部已是目标符号）不产生任何修改与记账。
-#[allow(clippy::too_many_arguments)]
 fn fill_slot(
     slot: &mut Slot,
     ledger: &mut WorkLedger,
-    key: u64,
     b: I3,
     lmin: I3,
     lmax: I3,
     sym: Symbol,
 ) -> Result<(), EditError> {
     // 本事务已编辑过该块：直接续写（每块每事务至多一次 COW 复制）。
-    if let Some(edit) = ledger.edited.get_mut(&key) {
+    if let Some(edit) = ledger.edited.get_mut(&b) {
         if let Some((mn, mx)) = write_range(edit, lmin, lmax, sym)? {
-            ledger.dirty.insert(key);
+            ledger.dirty.insert(b);
             note_range(ledger, b, mn, mx, sym.is_air());
         }
         return Ok(());
@@ -434,7 +422,7 @@ fn fill_slot(
                 } else {
                     Slot::Chunk(Arc::new(new))
                 };
-                ledger.dirty.insert(key);
+                ledger.dirty.insert(b);
                 note_range(ledger, b, mn, mx, sym.is_air());
             }
         }
@@ -450,7 +438,7 @@ fn fill_slot(
                 } else {
                     Slot::Chunk(Arc::new(new))
                 };
-                ledger.dirty.insert(key);
+                ledger.dirty.insert(b);
                 note_range(ledger, b, mn, mx, sym.is_air());
                 mark_whole_block(ledger, b, sym.is_air());
             }
@@ -458,8 +446,8 @@ fn fill_slot(
         Slot::Chunk(arc) => {
             let mut edit = arc.begin_edit();
             if let Some((mn, mx)) = write_range(&mut edit, lmin, lmax, sym)? {
-                ledger.edited.insert(key, edit);
-                ledger.dirty.insert(key);
+                ledger.edited.insert(b, edit);
+                ledger.dirty.insert(b);
                 note_range(ledger, b, mn, mx, sym.is_air());
             }
         }
@@ -515,8 +503,7 @@ fn note_range(ledger: &mut WorkLedger, b: I3, lmin: I3, lmax: I3, removed: bool)
     if removed {
         ledger.cleared = true;
     }
-    let key = pack3(b.x, b.y, b.z);
-    let entry = ledger.changed.entry(key).or_default();
+    let entry = ledger.changed.entry(b).or_default();
     entry.note_local(lmin, lmax);
     entry.cleared |= removed;
 }
@@ -574,7 +561,7 @@ fn read_base(base: &ModelVersion, b: I3, l: I3) -> Symbol {
                 slab.slot(b).read(l)
             }
         }
-        Storage::RegionTable(rt) => match rt.region(RegionKey::encode(b.region())) {
+        Storage::RegionTable(rt) => match rt.region(b.region()) {
             Some(r) => r.slot(b.in_region()).read(l),
             None => Symbol::AIR,
         },
@@ -582,9 +569,9 @@ fn read_base(base: &ModelVersion, b: I3, l: I3) -> Symbol {
 }
 
 /// 槽位读（Chunk 槽优先查本事务的编辑副本）。
-fn read_slot(slot: &Slot, b: I3, l: I3, edited: &HashMap<u64, ChunkEdit>) -> Symbol {
+fn read_slot(slot: &Slot, b: I3, l: I3, edited: &HashMap<I3, ChunkEdit>) -> Symbol {
     match slot {
-        Slot::Chunk(arc) => match edited.get(&pack3(b.x, b.y, b.z)) {
+        Slot::Chunk(arc) => match edited.get(&b) {
             Some(e) => e.symbol(l.x as usize, l.y as usize, l.z as usize),
             None => arc.symbol(l.x as usize, l.y as usize, l.z as usize),
         },
@@ -614,7 +601,6 @@ impl<'m> ModelEdit<'m> {
         let b = v.block();
         let l = v.in_block();
         self.ensure_contains(b);
-        let key = pack3(b.x, b.y, b.z);
         let removed = sym.is_air();
         // 槽位（借 `work.storage`）与簿记（借 `work.ledger`）：字段级拆分。
         match &mut self.work.storage {
@@ -622,19 +608,18 @@ impl<'m> ModelEdit<'m> {
             WorkStorage::Slab(slab) => write_slot(
                 slab.slot_mut(b),
                 &mut self.work.ledger,
-                key,
+                b,
                 l,
                 v,
                 sym,
                 removed,
             ),
             WorkStorage::Regions(rt) => {
-                let rk = RegionKey::encode(b.region());
-                let region = rt.region_mut(rk, &self.base.storage);
+                let region = rt.region_mut(b.region(), &self.base.storage);
                 write_slot(
                     region.slot_mut(b.in_region()),
                     &mut self.work.ledger,
-                    key,
+                    b,
                     l,
                     v,
                     sym,
@@ -653,10 +638,9 @@ impl<'m> ModelEdit<'m> {
         if sym.is_air() {
             return self.clear_block(b);
         }
-        let key = pack3(b.x, b.y, b.z);
         let Some(full) = FullSymbol::new(sym) else {
             // 整块填一种斜面不受旧块调色板是否已满影响。重填相同内容也不换版。
-            if !self.work.ledger.edited.contains_key(&key)
+            if !self.work.ledger.edited.contains_key(&b)
                 && self.slot_visible(b).is_some_and(|s| matches!(s, Slot::Chunk(c)
                     if c.slot_of(sym).is_some_and(|i| usize::from(c.slots().count_of(i)) == crate::VOXELS)))
             {
@@ -665,7 +649,7 @@ impl<'m> ModelEdit<'m> {
             return self.set_block(b, uniform_chunk(sym));
         };
         // 已是目标均匀槽且本事务未编辑过该块 → 无操作。
-        if !self.work.ledger.edited.contains_key(&key)
+        if !self.work.ledger.edited.contains_key(&b)
             && self
                 .slot_visible(b)
                 .is_some_and(|s| matches!(s, Slot::Uniform(u) if *u == full))
@@ -674,8 +658,8 @@ impl<'m> ModelEdit<'m> {
         }
         self.work.ensure_started(&self.base);
         // 本事务已编辑过该块：其修改被整块覆盖，丢弃簿记（脏区块记录保留）。
-        self.work.ledger.edited.remove(&key);
-        self.work.ledger.dirty.insert(key);
+        self.work.ledger.edited.remove(&b);
+        self.work.ledger.dirty.insert(b);
         self.ensure_contains(b);
         self.work.with_slot(&self.base, b, |slot| {
             *slot = Slot::Uniform(full);
@@ -686,16 +670,15 @@ impl<'m> ModelEdit<'m> {
 
     /// 整块清空：槽位 → `Empty`（空块不以对象形态存在）。
     pub fn clear_block(&mut self, b: I3) -> Result<(), EditError> {
-        let key = pack3(b.x, b.y, b.z);
         // 已是空槽且本事务未编辑过该块 → 无操作。
-        if !self.work.ledger.edited.contains_key(&key)
+        if !self.work.ledger.edited.contains_key(&b)
             && self.slot_visible(b).is_none_or(|s| s.is_empty())
         {
             return Ok(());
         }
         self.work.ensure_started(&self.base);
-        self.work.ledger.edited.remove(&key);
-        self.work.ledger.dirty.insert(key);
+        self.work.ledger.edited.remove(&b);
+        self.work.ledger.dirty.insert(b);
         self.ensure_contains(b);
         self.work.with_slot(&self.base, b, |slot| {
             *slot = Slot::Empty;
@@ -727,10 +710,9 @@ impl<'m> ModelEdit<'m> {
         if chunk.is_empty() {
             return self.clear_block(b);
         }
-        let key = pack3(b.x, b.y, b.z);
         let cur = self.slot_visible(b);
         // 已是同一区块对象（Arc 指针相同）→ 无操作（不启动事务）。
-        if !self.work.ledger.edited.contains_key(&key)
+        if !self.work.ledger.edited.contains_key(&b)
             && cur.is_some_and(|s| matches!(s, Slot::Chunk(c) if Arc::ptr_eq(c, &chunk)))
         {
             return Ok(());
@@ -746,8 +728,8 @@ impl<'m> ModelEdit<'m> {
         });
         self.work.ensure_started(&self.base);
         // 本事务已编辑过该块：其修改被整体覆盖，丢弃簿记（脏区块记录保留）。
-        let discarded = self.work.ledger.edited.remove(&key);
-        self.work.ledger.dirty.insert(key);
+        let discarded = self.work.ledger.edited.remove(&b);
+        self.work.ledger.dirty.insert(b);
         self.ensure_contains(b);
         // 新块内容 AABB（非空块必有内容）。
         let new_aabb = chunk_aabb(&chunk).expect("非空块必有内容 AABB");
@@ -813,7 +795,6 @@ impl<'m> ModelEdit<'m> {
 
     /// 单块填充分派：整块覆盖走 `set_block_uniform` 快路径；否则物化批量编辑。
     fn fill_block(&mut self, b: I3, lmin: I3, lmax: I3, sym: Symbol) -> Result<(), EditError> {
-        let key = pack3(b.x, b.y, b.z);
         // 整块覆盖：Uniform 快路径（no-op 判定与整块记账由 set_block_uniform 负责）。
         if lmin == I3::ZERO && lmax == I3::splat(31) {
             return self.set_block_uniform(b, sym);
@@ -823,22 +804,14 @@ impl<'m> ModelEdit<'m> {
         // 槽位（借 `work.storage`）与簿记（借 `work.ledger`）：字段级拆分。
         match &mut self.work.storage {
             WorkStorage::Unstarted => unreachable!(),
-            WorkStorage::Slab(slab) => fill_slot(
-                slab.slot_mut(b),
-                &mut self.work.ledger,
-                key,
-                b,
-                lmin,
-                lmax,
-                sym,
-            ),
+            WorkStorage::Slab(slab) => {
+                fill_slot(slab.slot_mut(b), &mut self.work.ledger, b, lmin, lmax, sym)
+            }
             WorkStorage::Regions(rt) => {
-                let rk = RegionKey::encode(b.region());
-                let region = rt.region_mut(rk, &self.base.storage);
+                let region = rt.region_mut(b.region(), &self.base.storage);
                 fill_slot(
                     region.slot_mut(b.in_region()),
                     &mut self.work.ledger,
-                    key,
                     b,
                     lmin,
                     lmax,
@@ -866,12 +839,10 @@ impl<'m> ModelEdit<'m> {
         match &self.work.storage {
             WorkStorage::Unstarted => Self::base_slot_ref(&self.base, b),
             WorkStorage::Slab(slab) => slab.contains(b).then(|| slab.slot(b)),
-            WorkStorage::Regions(rt) => {
-                let rk = RegionKey::encode(b.region());
-                rt.region(rk)
-                    .map(|r| r.slot(b.in_region()))
-                    .or_else(|| Self::base_slot_ref(&self.base, b))
-            }
+            WorkStorage::Regions(rt) => rt
+                .region(b.region())
+                .map(|r| r.slot(b.in_region()))
+                .or_else(|| Self::base_slot_ref(&self.base, b)),
         }
     }
 
@@ -879,9 +850,7 @@ impl<'m> ModelEdit<'m> {
     fn base_slot_ref(base: &ModelVersion, b: I3) -> Option<&Slot> {
         match &base.storage {
             Storage::Slab(slab) => slab.contains(b).then(|| slab.slot(b)),
-            Storage::RegionTable(rt) => rt
-                .region(RegionKey::encode(b.region()))
-                .map(|r| r.slot(b.in_region())),
+            Storage::RegionTable(rt) => rt.region(b.region()).map(|r| r.slot(b.in_region())),
         }
     }
 
@@ -898,7 +867,7 @@ impl<'m> ModelEdit<'m> {
                     read_slot(slab.slot(b), b, l, &self.work.ledger.edited)
                 }
             }
-            WorkStorage::Regions(rt) => match rt.region(RegionKey::encode(b.region())) {
+            WorkStorage::Regions(rt) => match rt.region(b.region()) {
                 Some(region) => {
                     read_slot(region.slot(b.in_region()), b, l, &self.work.ledger.edited)
                 }
@@ -915,8 +884,7 @@ impl<'m> ModelEdit<'m> {
     /// 当前预估非空区块数（含未提交修改；发布后以模型为准）。
     pub fn occupied_blocks(&self) -> u32 {
         let mut delta: i64 = 0;
-        for (&key, edit) in &self.work.ledger.edited {
-            let b = unpack3(key);
+        for (&b, edit) in &self.work.ledger.edited {
             let was_nonempty = self.base_slot_nonempty(b);
             let is_nonempty = edit.occupied() > 0;
             delta += i64::from(is_nonempty) - i64::from(was_nonempty);
@@ -928,7 +896,7 @@ impl<'m> ModelEdit<'m> {
     fn base_slot_nonempty(&self, b: I3) -> bool {
         match &self.base.storage {
             Storage::Slab(slab) => slab.contains(b) && !slab.slot(b).is_empty(),
-            Storage::RegionTable(rt) => match rt.region(RegionKey::encode(b.region())) {
+            Storage::RegionTable(rt) => match rt.region(b.region()) {
                 Some(r) => !r.slot(b.in_region()).is_empty(),
                 None => false,
             },

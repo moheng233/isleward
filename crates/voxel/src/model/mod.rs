@@ -24,7 +24,7 @@
 //! ```text
 //! Storage
 //! ├─ Slab（小实体，≤16 区块/轴）  一维平铺槽位数组，移位寻址，无哈希
-//! └─ RegionTable（大实体）        区域哈希表（RegionKey → 512 槽瓦片）
+//! └─ RegionTable（大实体）        区域哈希表（完整区域坐标 → 512 槽瓦片）
 //! ```
 //!
 //! 起始形态为最小档位 slab；编辑越界时按内容 AABB 扩档（居中放置），
@@ -41,7 +41,7 @@
 //! ```text
 //! model/
 //! ├── mod.rs      # VoxelModel / ModelVersion / Storage / 公共 API
-//! ├── coord.rs    # I3 · Aabb · RegionKey（每轴 21 位打包）· 乘法混合哈希
+//! ├── coord.rs    # I3 · Aabb · RegionKey（兼容编码）· 乘法混合哈希
 //! ├── slot.rs     # Slot 三态 · 块级 AABB（掩码层计算）
 //! ├── slab.rs     # Slab：2 的幂平铺（小实体）
 //! ├── regions.rs  # Region / RegionTable：区域哈希表（大实体）
@@ -62,24 +62,22 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::symbol::Symbol;
-use coord::unpack3;
 use edit::ModelWork;
 use regions::RegionTable;
 use slab::Slab;
 
-/// 版本脏区块集合：本版本相对**前一版本**被修改过的区块（pack3 编码，
-/// 有序去重）。
+/// 版本脏区块集合：本版本相对**前一版本**被修改过的完整区块坐标（字典序去重）。
 ///
 /// 每个版本发布时记录（见 [`ModelVersion::dirty_blocks`]）；跨版本对比由
 /// [`VoxelModel::dirty_blocks_between`] 合并多个版本并去重。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DirtySet(Vec<u64>);
+pub struct DirtySet(Vec<I3>);
 
 /// 单个区块的变更记录（渲染增量的**体素粒度**输入，PLAN §6.1）。
 ///
 /// 三个字段并存是有意为之，不是过渡设计：
 ///
-/// - [`Self::block`] 是**分层键**：对齐存储层 `RegionKey` 组织，供条带缓存
+/// - [`Self::block`] 是**分层键**：对齐存储区域布局，供条带缓存
 ///   的区块索引基、六面邻居光晕来源定位、历史淘汰时的整块回退单位使用。
 /// - [`Self::local_aabb`] 是**精确投影输入**（块内局部坐标，含边界）：单点
 ///   编辑产生 `1×1×1`，沿长条编辑产生连续盒；渲染侧把它向各族做保守扩张+
@@ -117,32 +115,32 @@ pub struct ChangeJournal {
 }
 
 impl DirtySet {
-    /// 从区块键集合构建（排序去重）。
-    pub(crate) fn from_keys(keys: impl IntoIterator<Item = u64>) -> Self {
-        let mut v: Vec<u64> = keys.into_iter().collect();
-        v.sort_unstable();
+    /// 从完整区块坐标构建（按 x、y、z 字典序排序去重）。
+    pub(crate) fn from_blocks(blocks: impl IntoIterator<Item = I3>) -> Self {
+        let mut v: Vec<I3> = blocks.into_iter().collect();
+        v.sort_unstable_by_key(|b| b.to_array());
         v.dedup();
         Self(v)
     }
 
-    /// 迭代解码后的区块坐标。
+    /// 迭代完整区块坐标。
     pub(crate) fn iter(&self) -> impl Iterator<Item = I3> + '_ {
-        self.0.iter().map(|&k| unpack3(k))
+        self.0.iter().copied()
     }
 }
 
-/// 版本区间脏区块迭代器（去重后的区块坐标，有序）。
+/// 版本区间脏区块迭代器（去重后的区块坐标，按 x、y、z 字典序）。
 ///
 /// 由 [`VoxelModel::dirty_blocks_between`] 返回；`Item = I3`（区块坐标）。
 pub struct DirtyBlocks {
-    inner: std::vec::IntoIter<u64>,
+    inner: std::vec::IntoIter<I3>,
 }
 
 impl Iterator for DirtyBlocks {
     type Item = I3;
     #[inline]
     fn next(&mut self) -> Option<I3> {
-        self.inner.next().map(unpack3)
+        self.inner.next()
     }
 }
 
@@ -178,7 +176,7 @@ impl VersionLog {
     }
 
     /// 迭代 `(from, to]` 区间内各版本的脏区块（未去重，供合并）。
-    fn between(&self, from: u64, to: u64, acc: &mut Vec<u64>) {
+    fn between(&self, from: u64, to: u64, acc: &mut Vec<I3>) {
         for (v, dirty) in &self.entries {
             if *v > from && *v <= to {
                 acc.extend_from_slice(&dirty.0);
@@ -306,7 +304,7 @@ impl ModelVersion {
         }
     }
 
-    /// 本版本相对**前一版本**的脏区块（区块坐标，有序去重）。
+    /// 本版本相对**前一版本**的脏区块（区块坐标，按 x、y、z 字典序去重）。
     ///
     /// 用途：增量消费（网格重发、物理重烘焙、网络同步）——发布时只有
     /// 这些区块发生了变化；跨多个版本的合并见 [`VoxelModel::dirty_blocks_between`]。
@@ -343,7 +341,7 @@ impl ModelVersion {
                     Symbol::AIR
                 }
             }
-            Storage::RegionTable(rt) => match rt.region(RegionKey::encode(b.region())) {
+            Storage::RegionTable(rt) => match rt.region(b.region()) {
                 Some(r) => r.slot(b.in_region()).read(l),
                 None => Symbol::AIR,
             },
@@ -367,14 +365,12 @@ impl ModelVersion {
                     None
                 }
             }
-            Storage::RegionTable(rt) => rt
-                .region(RegionKey::encode(b.region()))
-                .map(|r| r.slot(b.in_region())),
+            Storage::RegionTable(rt) => rt.region(b.region()).map(|r| r.slot(b.in_region())),
         }
     }
 
-    /// 全量遍历非空槽（`(区块坐标, &Slot)`；顺序由存储形态保证——
-    /// slab 顺序扫 / 区域表逐区域扫，缓存友好）。
+    /// 全量遍历非空槽（`(区块坐标, &Slot)`；slab 顺序扫、区域表逐区域扫，
+    /// 不保证全局坐标字典序）。
     pub fn for_each_block(&self, f: impl FnMut(I3, &Slot)) {
         self.storage.for_each_block(f);
     }
@@ -475,7 +471,7 @@ impl VoxelModel {
     }
 
     /// 迭代从版本 `from`（**不含**）到版本 `to`（含）之间所有版本的脏区块
-    /// **并集**（去重，区块坐标，有序）。
+    /// **并集**（区块坐标，按 x、y、z 字典序去重）。
     ///
     /// 典型用途：增量同步/增量烘焙——客户端上次同步到 `from`，现在以 `to`
     /// （当前版本快照）对比，返回的每个区块都需要重处理。
@@ -497,7 +493,7 @@ impl VoxelModel {
         }
         let mut acc = Vec::new();
         self.log.between(from, to_v, &mut acc);
-        acc.sort_unstable();
+        acc.sort_unstable_by_key(|b| b.to_array());
         acc.dedup();
         Some(DirtyBlocks {
             inner: acc.into_iter(),
@@ -1575,6 +1571,175 @@ mod tests {
             .collect();
         sort_i3(&mut from_v1);
         assert_eq!(from_v1, vec![I3::ZERO, I3::new(1, 0, 0)]);
+    }
+
+    #[test]
+    fn full_voxel_range_mixed_block_publishes_in_extreme_single_slot_slabs() {
+        for x in [i32::MIN, i32::MAX - 1] {
+            let mut model = VoxelModel::empty();
+            let p = I3::new(x, 3, 2);
+            let q = p + I3::X;
+            let mut edit = model.begin_edit();
+            edit.set(p, Symbol::new(2, 255)).unwrap();
+            edit.set(q, Symbol::new(1, 17)).unwrap();
+            edit.publish();
+
+            let snap = model.snapshot();
+            assert!(matches!(&snap.storage, Storage::Slab(s) if s.extent() == I3::ONE));
+            assert_eq!(snap.occupied_blocks(), 1);
+            assert_eq!(snap.occupied_voxels(), 2);
+            assert_eq!(snap.symbol_at(p), Symbol::new(2, 255));
+            assert_eq!(snap.symbol_at(q), Symbol::new(1, 17));
+            assert_eq!(snap.symbol_at(I3::new(0, 3, 2)), Symbol::AIR);
+            assert_eq!(snap.aabb(), Some(Aabb { min: p, max: q }));
+            assert_eq!(snap.dirty_blocks().collect::<Vec<_>>(), [p.block()]);
+            assert_eq!(
+                snap.journal().changes,
+                [BlockChange {
+                    block: p.block(),
+                    local_aabb: Aabb {
+                        min: p.in_block(),
+                        max: q.in_block(),
+                    },
+                    block_revision: 1,
+                    cleared: false,
+                    whole_block: false,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn full_voxel_range_separates_legacy_key_periods_and_history() {
+        let mut model = VoxelModel::empty();
+        let near = I3::new(0, 3, 2);
+        // 两个周期分别让区块簿记键、稀疏区域键与 near 冲突。
+        let block_period = (1 << 21) * crate::BLOCK_SIZE as i32;
+        let region_period = block_period * crate::STORAGE_REGION_BLOCKS_AXIS as i32;
+        let far_block = near + I3::Z * block_period;
+        let far_region = near + I3::X * region_period;
+        let low = I3::new(i32::MIN, 3, 2);
+        let high = I3::new(i32::MAX, 3, 2);
+        let negative = I3::new(-1, 3, 2); // 与 high 同旧键、同块内偏移。
+        let positions = [near, far_block, far_region, low, high, negative];
+
+        let mut edit = model.begin_edit();
+        for (i, p) in positions.into_iter().enumerate() {
+            edit.set(p, sym(2, i as u8 + 1)).unwrap();
+            edit.set(p + I3::Y, sym(1, i as u8 + 1)).unwrap();
+        }
+        for (i, p) in positions.into_iter().enumerate() {
+            assert_eq!(edit.get(p), sym(2, i as u8 + 1), "事务中 {p:?}");
+            assert_eq!(edit.get(p + I3::Y), sym(1, i as u8 + 1), "事务中 {p:?}");
+        }
+        edit.publish();
+
+        let first = model.snapshot();
+        assert_eq!(first.storage_kind(), StorageKind::RegionTable);
+        assert_eq!(first.occupied_blocks(), positions.len() as u32);
+        let mut blocks = positions.map(|p| p.block());
+        sort_i3(&mut blocks);
+        assert_eq!(first.dirty_blocks().collect::<Vec<_>>(), blocks);
+        let mut changes = positions.map(|p| BlockChange {
+            block: p.block(),
+            local_aabb: Aabb {
+                min: p.in_block(),
+                max: (p + I3::Y).in_block(),
+            },
+            block_revision: first.version(),
+            cleared: false,
+            whole_block: false,
+        });
+        changes.sort_unstable_by_key(|change| change.block.to_array());
+        assert_eq!(first.journal().changes, changes);
+        let mut traversal = Vec::new();
+        first.for_each_block(|b, slot| {
+            assert_eq!(slot.occupied_voxels(), 2);
+            traversal.push(b);
+        });
+        let mut visited = traversal.clone();
+        sort_i3(&mut visited);
+        assert_eq!(visited, blocks);
+
+        // 后继版只清远处的一个区域，与它同旧键的 near 继续共享 base 内容。
+        let mut edit = model.begin_edit();
+        edit.clear_block(far_region.block()).unwrap();
+        edit.publish();
+        let second = model.snapshot();
+        assert_eq!(second.occupied_blocks(), positions.len() as u32 - 1);
+        assert_eq!(
+            second.dirty_blocks().collect::<Vec<_>>(),
+            [far_region.block()]
+        );
+        assert_eq!(second.journal().source_revision, first.version());
+        assert_eq!(second.journal().changes.len(), 1);
+        let change = second.journal().changes[0];
+        assert_eq!(change.block, far_region.block());
+        assert_eq!(change.block_revision, second.version());
+        assert!(change.cleared && change.whole_block);
+        assert!(second.block_slot(far_region.block()).is_none());
+        assert_eq!(second.symbol_at(near), first.symbol_at(near));
+
+        // 再逐体素清空 MIN 区域，强制 AABB 收缩并通过完整坐标遍历重算。
+        let mut edit = model.begin_edit();
+        edit.set(low, Symbol::AIR).unwrap();
+        edit.fill(low, low + I3::Y, Symbol::AIR).unwrap();
+        edit.publish();
+        let third = model.snapshot();
+        assert_eq!(third.occupied_blocks(), positions.len() as u32 - 2);
+        assert_eq!(third.dirty_blocks().collect::<Vec<_>>(), [low.block()]);
+        assert_eq!(third.journal().source_revision, second.version());
+        assert_eq!(third.journal().changes.len(), 1);
+        let change = third.journal().changes[0];
+        assert_eq!(change.block, low.block());
+        assert_eq!(change.block_revision, third.version());
+        assert!(change.cleared && !change.whole_block);
+        assert!(third.block_slot(low.block()).is_none());
+        assert_eq!(
+            third.aabb(),
+            Some(Aabb {
+                min: negative,
+                max: I3::new(i32::MAX, 4, far_block.z),
+            })
+        );
+
+        let removed = [low.block(), far_region.block()];
+        for (i, p) in positions.into_iter().enumerate() {
+            for (point, symbol) in [(p, sym(2, i as u8 + 1)), (p + I3::Y, sym(1, i as u8 + 1))] {
+                assert_eq!(first.symbol_at(point), symbol, "旧快照 {point:?}");
+                let expected = if removed.contains(&point.block()) {
+                    Symbol::AIR
+                } else {
+                    symbol
+                };
+                assert_eq!(third.symbol_at(point), expected, "新快照 {point:?}");
+            }
+        }
+        let mut old_traversal = Vec::new();
+        first.for_each_block(|b, _| old_traversal.push(b));
+        assert_eq!(old_traversal, traversal);
+        assert_eq!(
+            model
+                .dirty_blocks_between(0, &third)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            blocks
+        );
+        assert_eq!(
+            model
+                .dirty_blocks_between(first.version(), &third)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            removed
+        );
+        assert_eq!(
+            model.any_dirty_between(first.version(), &third, |b| b == low.block()),
+            Some(true)
+        );
+        assert_eq!(
+            model.any_dirty_between(first.version(), &third, |b| b == near.block()),
+            Some(false)
+        );
     }
 
     #[test]

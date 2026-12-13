@@ -16,7 +16,7 @@
 |---|---|
 | **GS0 先做** | 从 D1 建立可长期复跑的虚空工业船坞；冻结镜头、输出和成本基线，普查真实资产、[局部调色板](GPU_SCENE.md#palette-contract)、合并率与端点稀疏度。 |
 | GS1 | 全局资源池、按域隔离的实例和运动组；验证共享率降至零及单体分叉。 |
-| GS2 | GPU-only 增量编译、持久几何与局部切分；利用[多帧编辑窗口](DESIGN.md#edit-transition)并行准备体素、装饰与破坏结果，GPU Gate 整组切换、异步确认和安全回收。 |
+| GS2 | GPU-only 增量编译、持久几何与[统一整数坐标 + 相机局部重定位](RENDERING.md#integer-projection)（暂不做 T 接点切分）；利用[多帧编辑窗口](DESIGN.md#edit-transition)并行准备体素、装饰与破坏结果，GPU Gate 整组切换、异步确认和安全回收。 |
 | GS3 | 层级可见性、绘制包和真实 UV；优先紧凑 G-Buffer，按同终点比较 A/B/C/D。 |
 | GS4 | 可读性基础光、方向阴影、低分辨率白色照明、彩色自发光、无色玻璃、灵能虚空与后处理。 |
 | GS5 | 装饰、打印、工程与远程视图、流体和特效、LOD、流式与跃迁。 |
@@ -24,7 +24,7 @@
 
 ## M2 与 GS 共用基础件
 
-已从清理前代码中分离[页池、材质摘要、增量脏区和同级切分](GPU_SCENE.md#m2-可复用边界)，并保留 [GPU 邻域装配与 Chunk8 网格编译](GPU_SCENE.md#gpu-网格编译的复用方式)。编译器可独立生成几何，尚未接到全局页表、场景发布和默认 MeshCell 路径。GS0 仍是下一步，旧 M2 的整组发布与时域要求转入 GS，尚未验收。
+已从清理前代码中分离[页池、材质摘要、增量脏区和同级切分](GPU_SCENE.md#m2-可复用边界)，并保留 [GPU 邻域装配与 Chunk8 网格编译](GPU_SCENE.md#gpu-网格编译的复用方式)。同级切分仅作 CPU 参考，实景确认 T 接缝明显影响视觉后再评估。编译器可独立生成几何，尚未接到全局页表、场景发布和默认 MeshCell 路径。GS0 仍是下一步，旧 M2 的整组发布与时域要求转入 GS，尚未验收。
 
 ### GS 复用索引：已提取到当前库
 
@@ -45,7 +45,7 @@
 | P0 · GS1 | `c7fbf9e` | `crates/voxel_render/src/gpu/e2_m1/store.wgsl:81–251` · `reserve` | 消费编译目录前校验总数、逐块前缀、范围和前驱；全批通过才动空闲栈。区别于编译器的批内偏移计算。 |
 | P0 · GS1 | `c3bd879` | `crates/voxel_render/src/gpu/e2_resolve/r5/protocol.rs:593–721` · `Roster`、`Staged`、`publish`、`accept` | 资产、几何和拓扑世代，单调 epoch、匹配回执。仍须关联真实 GPU 票据；先测双实例共享后单独写时复制，以及拒绝过期回执、失败保旧。不要恢复逐实体像素分类。 |
 | P1 · GS2 | `c7fbf9e` | `crates/voxel_render/src/gpu/e2_m1/store.wgsl:253–354` · `quad_bound`、`write_slots` | 按 Chunk8 分方向打包矩形和模板子流；不沿用 Node16 全八块重编和固定链式 MicroBlock。 |
-| P1 · GS2 / GS3 | `61a03a9` | `crates/voxel_render/src/gpu/e2_resolve/compact.wgsl:139–248`、`crates/voxel_render/src/gpu/e2_resolve/sparse.wgsl:45–127` | `count → prefix → emit` 保序压紧、溢出时阻止绘制。迁移到可见簇；持久化必要的切分例外，不复刻逐帧窄条和双实体编号。 |
+| P1 · GS2 / GS3 | `61a03a9` | `crates/voxel_render/src/gpu/e2_resolve/compact.wgsl:139–248`、`crates/voxel_render/src/gpu/e2_resolve/sparse.wgsl:45–127` | `count → prefix → emit` 保序压紧、溢出时阻止绘制。迁移到可见簇；当前不生成切分例外，不复刻逐帧窄条和双实体编号。 |
 | P2 · 查询域 | `1b51fae` | `crates/voxel_render/src/gpu/tree64_pool/query.wgsl:18–79` · `rank`、`node16_at`、`symbol_from_node16` | 双 `u32` 掩码、秩查询、均质内联；不复制旧绑定布局，缺页不能视为空气。 |
 | P2 · 增量上传 | `1b51fae` | `crates/voxel_render/src/gpu/tree64_pool/scatter.wgsl:41–72` · `fits`、`scatter` | 复用派生数据的离散搬运与边界检查；待银行布局确定后接入，不承担场景发布。 |
 

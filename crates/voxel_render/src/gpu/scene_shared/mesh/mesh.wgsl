@@ -128,13 +128,15 @@ fn pack_quad(lane: u32, u: u32, v: u32, w: u32, h: u32, cls: u32, origin: u32) -
     xyz[u_axis] = u;
     xyz[v_axis] = v;
 
-    // 此时贪婪掩码已确认同类别的完整覆盖；不同形状或混材不拆分几何。
+    // 材质分割模式的矩形已经均质；仅兼容模式需要归约检测混材。
     let first = halo_index(xyz);
     var summary = material_bits(first);
-    for (var j = 0u; j < h && summary != 0u; j++) {
-        let start = first + j * STRIDE[v_axis];
-        for (var i = select(0u, 1u, j == 0u); i < w && summary != 0u; i++) {
-            summary = gs_merge_bits(summary, material_bits(start + i * STRIDE[u_axis]));
+    if !MATERIAL_SPLIT {
+        for (var j = 0u; j < h && summary != 0u; j++) {
+            let start = first + j * STRIDE[v_axis];
+            for (var i = select(0u, 1u, j == 0u); i < w && summary != 0u; i++) {
+                summary = gs_merge_bits(summary, material_bits(start + i * STRIDE[u_axis]));
+            }
         }
     }
     let geom = cell_word(xyz, origin) | ((w - 1u) << 12u) | ((h - 1u) << 15u) |
@@ -142,7 +144,18 @@ fn pack_quad(lane: u32, u: u32, v: u32, w: u32, h: u32, cls: u32, origin: u32) -
     return gs_recolor(geom, summary);
 }
 
+fn material_run(at: u32, step: u32, limit: u32, summary: u32) -> u32 {
+    for (var i = 0u; i < limit; i++) {
+        if material_bits(at + i * step) != summary { return i; }
+    }
+    return limit;
+}
+
 fn rectangles(masks: array<vec2<u32>, 3>, lane: u32, origin: u32, spill: bool, destination: u32) -> u32 {
+    let axis = (lane / 8u) / 2u;
+    let u_step = STRIDE[(axis + 1u) % 3u];
+    let v_step = STRIDE[(axis + 2u) % 3u];
+    let slice_start = HALO_CENTER + (lane & 7u) * STRIDE[axis];
     var count = 0u;
     for (var cls = 0u; cls < 3u; cls++) {
         var bits = masks[cls];
@@ -151,10 +164,18 @@ fn rectangles(masks: array<vec2<u32>, 3>, lane: u32, origin: u32, spill: bool, d
             let first = firstTrailingBit(bits[half]);
             let u = first & 7u;
             let v = (first >> 3u) + 4u * half;
-            let w = firstTrailingBit(~(row(bits, v) >> u));
+            let at = slice_start + u * u_step + v * v_step;
+            var w = firstTrailingBit(~(row(bits, v) >> u));
+            var summary = 0u;
+            if MATERIAL_SPLIT {
+                // 类别掩码先保证可见且同类，再用源格摘要（含有效位）限制宽、高。
+                summary = material_bits(at);
+                w = 1u + material_run(at + u_step, u_step, w - 1u, summary);
+            }
             let columns = ((1u << w) - 1u) << u;
             var h = 1u;
             while v + h < 8u && (row(bits, v + h) & columns) == columns {
+                if MATERIAL_SPLIT && material_run(at + h * v_step, u_step, w, summary) != w { break; }
                 h++;
             }
             for (var y = v; y < v + h; y++) {
@@ -229,7 +250,7 @@ fn count(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
         intermediate[outside + i] = slice_quads[lane * SLICE_SCRATCH + i];
     }
     if spill != 0u {
-        // 保持完全相同的矩形顺序，直接写出槽 32..q，不截断多类别切片。
+        // 保持完全相同的矩形顺序，直接写出槽 32..q，不截断切片。
         _ = rectangles(masks, lane, origin, true, outside);
     }
     lane_slope_base[chunk * LANES + lane] = incl.slopes - s;

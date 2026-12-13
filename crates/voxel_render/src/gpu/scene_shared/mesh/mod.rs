@@ -8,8 +8,9 @@
 //!   `-X,+X,-Y,+Y,-Z,+Z`；对轴 `a`，宽、高分别沿 `(a+1)%3`、`(a+2)%3`。
 //! - 模板三角：`x:4 y:4 z:4 shape:5 triangle:4 0:2`；渲染类别取自对应源格。
 //!
-//! 两者的高 9 位使用 [`super::material`] 的摘要。轴向全覆盖面按类别贪婪合并，
-//! 不按材质分割；只有全覆盖的 Opaque 邻面遮挡。模板流含斜面和未遮挡的轴向半面。
+//! 两者的高 9 位使用 [`super::material`] 的摘要。完整轴面按类别贪婪合并，
+//! [`MeshCompiler::new_material_split`] 还按材质分割。只有全覆盖的 Opaque 邻面遮挡；
+//! 模板流含斜面和未遮挡的轴向半面。
 
 use super::material;
 use bytemuck::{Pod, Zeroable};
@@ -106,6 +107,14 @@ impl<'a> MeshBuffers<'a> {
     }
 }
 
+/// 调用方所有的查询槽：分别写在实际 count pass 开头和 emit pass 末尾。
+#[derive(Clone, Copy, Debug)]
+pub struct MeshTimestampWrites<'a> {
+    pub query_set: &'a wgpu::QuerySet,
+    pub count_begin_index: u32,
+    pub emit_end_index: u32,
+}
+
 /// 主机侧的配置或绑定错误；GPU 内容故障经 [`ChunkMeta::faults`] 报告。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error(String);
@@ -129,7 +138,18 @@ pub struct MeshCompiler {
 }
 
 impl MeshCompiler {
+    /// 按渲染类别合并完整轴面；跨材质的 quad 不携带材质摘要。
     pub fn new(device: &wgpu::Device) -> Result<Self, Error> {
+        Self::with_material_split(device, false)
+    }
+
+    /// 按渲染类别和材质合并完整轴面；所有成功写出的图元都携带有效材质摘要。
+    /// 包括材质 0。与 [`Self::new`] 使用相同的输出布局和容量上界。
+    pub fn new_material_split(device: &wgpu::Device) -> Result<Self, Error> {
+        Self::with_material_split(device, true)
+    }
+
+    fn with_material_split(device: &wgpu::Device, material_split: bool) -> Result<Self, Error> {
         let limits = device.limits();
         for (name, actual, required) in [
             (
@@ -211,7 +231,7 @@ impl MeshCompiler {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Chunk8 surface compiler"),
-            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source(material_split).into()),
         });
         let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -254,6 +274,22 @@ impl MeshCompiler {
         capacity: Capacity,
         buffers: MeshBuffers<'_>,
     ) -> Result<(), Error> {
+        self.encode_with_timestamps(encoder, chunk_count, capacity, buffers, None)
+    }
+
+    /// 与 [`Self::encode`] 相同；可选地标记非空批的整个 count → allocate → emit 区间。
+    /// 不创建或解析查询；调用方须启用 `TIMESTAMP_QUERY` 并提供不同的有效查询槽。
+    pub fn encode_with_timestamps(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        chunk_count: u32,
+        capacity: Capacity,
+        buffers: MeshBuffers<'_>,
+        timestamps: Option<MeshTimestampWrites<'_>>,
+    ) -> Result<(), Error> {
+        if chunk_count == 0 && timestamps.is_some() {
+            return Err(Error("timestamp writes require a non-empty batch".into()));
+        }
         let limits = &self.limits;
         let max = limits
             .max_compute_workgroups_per_dimension
@@ -336,17 +372,32 @@ impl MeshCompiler {
             entries: &entries,
         });
 
-        for (label, pipeline, dispatch) in [
-            ("Chunk8 count and axis scratch", &self.count, chunk_count),
-            ("Chunk8 allocate exact ranges", &self.allocate, 1),
-            ("Chunk8 emit", &self.emit, chunk_count),
+        let count_writes = timestamps.map(|writes| wgpu::ComputePassTimestampWrites {
+            query_set: writes.query_set,
+            beginning_of_pass_write_index: Some(writes.count_begin_index),
+            end_of_pass_write_index: None,
+        });
+        let emit_writes = timestamps.map(|writes| wgpu::ComputePassTimestampWrites {
+            query_set: writes.query_set,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(writes.emit_end_index),
+        });
+        for (label, pipeline, dispatch, timestamp_writes) in [
+            (
+                "Chunk8 count and axis scratch",
+                &self.count,
+                chunk_count,
+                count_writes,
+            ),
+            ("Chunk8 allocate exact ranges", &self.allocate, 1, None),
+            ("Chunk8 emit", &self.emit, chunk_count, emit_writes),
         ] {
             if dispatch == 0 {
                 continue;
             }
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
-                timestamp_writes: None,
+                timestamp_writes,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
@@ -447,7 +498,7 @@ fn shape_lookup() -> Result<[[u32; 8]; 32], Error> {
     Ok(words)
 }
 
-fn shader_source() -> String {
+fn shader_source(material_split: bool) -> String {
     format!(
         "{}
          const HALO_LEN: u32 = {HALO_LEN}u;
@@ -457,6 +508,7 @@ fn shader_source() -> String {
          const AXIS_BOUND: u32 = {MAX_QUADS}u;
          const SLICE_SCRATCH: u32 = {SLICE_SCRATCH}u;
          const LANES: u32 = {LANES}u;
+         const MATERIAL_SPLIT: bool = {material_split};
          const CAPACITY_FAULT: u32 = {CAPACITY_FAULT}u;
          const INVALID_HALO_FAULT: u32 = {INVALID_HALO_FAULT}u;
          {}",
@@ -464,6 +516,9 @@ fn shader_source() -> String {
         include_str!("mesh.wgsl"),
     )
 }
+
+#[cfg(test)]
+mod material_split_tests;
 
 #[cfg(test)]
 mod tests {
@@ -493,21 +548,23 @@ mod tests {
             }
             assert_eq!(seen >> TRIANGLES_PER_CELL, 0);
         }
-        let module = naga::front::wgsl::parse_str(&shader_source()).unwrap();
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::default(),
-        )
-        .validate(&module)
-        .unwrap();
-        let mut layouter = naga::proc::Layouter::default();
-        layouter.update(module.to_ctx()).unwrap();
-        let shared_bytes: u32 = module
-            .global_variables
-            .iter()
-            .filter(|(_, var)| var.space == naga::AddressSpace::WorkGroup)
-            .map(|(_, var)| layouter[var.ty].size)
-            .sum();
-        assert_eq!(shared_bytes, SHARED_BYTES);
+        for material_split in [false, true] {
+            let module = naga::front::wgsl::parse_str(&shader_source(material_split)).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::default(),
+            )
+            .validate(&module)
+            .unwrap();
+            let mut layouter = naga::proc::Layouter::default();
+            layouter.update(module.to_ctx()).unwrap();
+            let shared_bytes: u32 = module
+                .global_variables
+                .iter()
+                .filter(|(_, var)| var.space == naga::AddressSpace::WorkGroup)
+                .map(|(_, var)| layouter[var.ty].size)
+                .sum();
+            assert_eq!(shared_bytes, SHARED_BYTES);
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! One bounded incremental transaction. The device selects its entire draw set
 //! before the CPU observes the decision. Never expose a partial page directory.
-use super::super::ResidentEntity;
+use super::super::{GateFallback, ResidentEntity};
 use super::*;
 
 struct Output {
@@ -38,12 +38,19 @@ impl Workspace {
         entities: &BTreeMap<u64, ResidentEntity>,
         target: Option<(u64, std::sync::Weak<ModelVersion>)>,
     ) -> Result<Option<Gate>, CompiledSceneError> {
+        let fallback = |stats: &mut SceneStats, reason| {
+            stats.gate_fallback = Some(reason);
+            Ok(None)
+        };
         let (slots, background) = self.stream_reservation();
-        if self.isolated.is_some()
-            || slots >= self.wave_depth
-            || changes.values().any(|c| c.replace)
-        {
-            return Ok(None);
+        if self.isolated.is_some() {
+            return fallback(ctx.stats, GateFallback::Isolated);
+        }
+        if slots >= self.wave_depth {
+            return fallback(ctx.stats, GateFallback::WaveDepth);
+        }
+        if changes.values().any(|c| c.replace) {
+            return fallback(ctx.stats, GateFallback::Replacement);
         }
         let mut recipes = Vec::new();
         let mut old = Vec::new();
@@ -60,11 +67,14 @@ impl Workspace {
                         self.recipe((id, page), &change.source, chunks, packed)?;
                     let cap = recipe.capacity;
                     let records = u64::from(cap.quads + cap.slopes).max(1) * RECORD_BYTES;
-                    if recipes.len() == MAX_WAVE_BATCHES
-                        || work + bytes > WAVE_BYTES
-                        || records > self.max_binding
-                    {
-                        return Ok(None);
+                    if recipes.len() == MAX_WAVE_BATCHES {
+                        return fallback(ctx.stats, GateFallback::BatchLimit);
+                    }
+                    if work + bytes > WAVE_BYTES {
+                        return fallback(ctx.stats, GateFallback::WaveBytes);
+                    }
+                    if records > self.max_binding {
+                        return fallback(ctx.stats, GateFallback::BindingLimit);
                     }
                     geometry += records;
                     work += bytes;
@@ -73,7 +83,7 @@ impl Workspace {
             }
         }
         if recipes.is_empty() {
-            return Ok(None);
+            return fallback(ctx.stats, GateFallback::Empty);
         }
         let count = (recipes.len() + old.len()) as u64;
         // Existing work_bytes covers one tail copy and compact params per job.
@@ -83,12 +93,17 @@ impl Workspace {
         self.reap_completed_compacts();
         let reserved = background + self.compacts.iter().map(|c| c.work_bytes).sum::<u64>();
         let base = ctx.stats.geometry_bytes + self.stream_bytes() + self.trim_bytes();
-        if work > WAVE_BYTES
-            || !fits_work(work, reserved)
-            || args_bytes > self.max_binding
-            || base + geometry * 2 > ctx.geometry_budget
-        {
-            return Ok(None);
+        if work > WAVE_BYTES {
+            return fallback(ctx.stats, GateFallback::WaveBytes);
+        }
+        if !fits_work(work, reserved) {
+            return fallback(ctx.stats, GateFallback::WorkBudget);
+        }
+        if args_bytes > self.max_binding {
+            return fallback(ctx.stats, GateFallback::BindingLimit);
+        }
+        if base + geometry * 2 > ctx.geometry_budget {
+            return fallback(ctx.stats, GateFallback::GeometryBudget);
         }
         let now = Instant::now();
         let pack_before = ctx.stats.cpu_pack_ns;

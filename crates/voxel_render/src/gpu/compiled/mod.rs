@@ -67,6 +67,20 @@ pub struct OutputStats {
     pub max_batch_primitives: u32,
 }
 
+/// 单波设备选择拒绝本次增量事务的首个条件（不是编译故障）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateFallback {
+    Isolated,
+    WaveDepth,
+    Replacement,
+    BatchLimit,
+    WaveBytes,
+    BindingLimit,
+    Empty,
+    WorkBudget,
+    GeometryBudget,
+}
+
 /// 已发布几何、累计编译工作量及主机调度诊断。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SceneStats {
@@ -93,12 +107,17 @@ pub struct SceneStats {
     pub compile_waves: u64,
     /// 其中由跨帧候选提交的波次数。
     pub stream_waves: u64,
+    /// 已提交编译量中的后台子集；不含仅规划但没有派发的候选。
+    pub stream_batches: u64,
+    pub stream_chunks: u64,
     /// 尚未发布的跨帧候选图元缓冲字节，不含临时工作区。
     pub stream_geometry_bytes: u64,
     /// 前台设备选择已提交、已确认、以及未能采用单波路径而同步编译的增量事务。
     pub gate_submitted: u64,
     pub gate_confirmed: u64,
     pub gate_fallbacks: u64,
+    /// 每次 prepare 入口清空，不沿用上一帧拒绝原因。
+    pub gate_fallback: Option<GateFallback>,
     pub gate_geometry_bytes: u64,
     pub trim_geometry_bytes: u64,
     pub compile_batches: u64,
@@ -164,6 +183,7 @@ impl fmt::Display for CompiledSceneError {
 impl std::error::Error for CompiledSceneError {}
 
 struct ResidentEntity {
+    retained: Option<Arc<ModelVersion>>,
     source: Weak<ModelVersion>,
     revision: u64,
     pages: BTreeMap<DrawPageKey, ResidentPage>,
@@ -182,6 +202,29 @@ struct FrameEntity<'a> {
     transform: FrameTransform,
 }
 
+struct Target<'a> {
+    plan: &'a StreamPlan,
+    deadline: u64,
+    ticks_left: Option<u64>,
+    authorized: bool,
+}
+
+type Targets<'a> = BTreeMap<u64, Target<'a>>;
+
+impl<'a> Target<'a> {
+    fn single((id, plan): (LogicalEntityId, &'a StreamPlan)) -> Targets<'a> {
+        BTreeMap::from([(
+            id.0,
+            Self {
+                plan,
+                deadline: u64::MAX,
+                ticks_left: None,
+                authorized: false,
+            },
+        )])
+    }
+}
+
 struct Change {
     source: Arc<ModelVersion>,
     replace: bool,
@@ -189,12 +232,23 @@ struct Change {
 }
 
 struct FailedRequest {
-    skip: Option<u64>,
+    skip: Vec<u64>,
     sources: BTreeMap<u64, Weak<ModelVersion>>,
     error: CompiledSceneError,
 }
 
 impl FailedRequest {
+    fn for_stream(targets: &Targets<'_>, error: CompiledSceneError) -> Self {
+        Self {
+            skip: Vec::new(),
+            sources: targets
+                .iter()
+                .map(|(&id, t)| (id, Arc::downgrade(&t.plan.source)))
+                .collect(),
+            error,
+        }
+    }
+
     fn matches(&self, frame: &BTreeMap<u64, FrameEntity<'_>>) -> bool {
         self.sources.len() == frame.len()
             && self
@@ -218,11 +272,18 @@ pub struct GpuScene {
     entities: BTreeMap<u64, ResidentEntity>,
     stats: SceneStats,
     failed: Option<FailedRequest>,
-    stream_failed: Option<(u64, Weak<ModelVersion>, CompiledSceneError)>,
+    stream_failed: Option<FailedRequest>,
     geometry_budget: u64,
 }
 
 impl GpuScene {
+    /// Retain the active source and GPU range directories for precise sparse
+    /// patches. Select before first use; works with packed input, not Gate.
+    pub fn enable_precise_edits(&mut self) -> Result<(), CompiledSceneError> {
+        self.workspace
+            .enable_precise(self.stats.revision == 0 && self.entities.is_empty())
+    }
+
     /// 默认使用 Packed 输入、按槽预留与双波上限。
     pub fn new(device: &wgpu::Device) -> Result<Self, CompiledSceneError> {
         Self::with_input_mode(device, InputMode::Packed)
@@ -292,14 +353,15 @@ impl GpuScene {
             queue,
             entities,
             (camera, view_projection),
-            None,
+            Targets::new(),
             false,
         )
         .map(|_| ())
     }
 
-    /// 完整集合中的一个实体以整快照跨帧构建，其余实体仍即时发布。返回 true 表示
+    /// 完整集合中的一个实体跨帧构建，其余实体仍即时发布。返回 true 表示
     /// 指定快照已可绘制。后台每次至多派发一波，不主动等待；旧代跟随当前姿态。
+    /// `StreamPlan::for_edit` 允许输入仍为基版，此时即使已就绪也不发布。
     /// 切换目标或调用 prepare 将取消候选。后台失败不回滚已成功的前台事务。
     pub fn prepare_streaming(
         &mut self,
@@ -315,9 +377,41 @@ impl GpuScene {
             queue,
             entities,
             (camera, view_projection),
-            Some((target.0.0, target.1)),
+            Target::single(target),
             false,
         )
+    }
+
+    /// Full set of independent staged edits (entity, authority deadline, plan).
+    /// Omission cancels a speculative edit. `pace_at` is the current logic tick
+    /// or None for full waves. Deadlines only schedule work; the exact
+    /// committed source in `entities` alone permits publication. One plan per
+    /// entity, not for operations requiring an atomic cross-entity switch.
+    /// Returns true when all requested snapshots are published.
+    pub fn prepare_scheduled<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entities: &[SceneEntity<'_>],
+        view: (DVec3, DMat4),
+        pace_at: Option<u64>,
+        orders: impl IntoIterator<Item = (LogicalEntityId, u64, &'a StreamPlan)>,
+    ) -> Result<bool, CompiledSceneError> {
+        let mut targets = Targets::new();
+        for (id, deadline, plan) in orders {
+            let t = Target {
+                plan,
+                deadline,
+                ticks_left: pace_at.map(|now| deadline.saturating_sub(now)),
+                authorized: false,
+            };
+            if plan.predecessor.is_none() || targets.insert(id.0, t).is_some() {
+                return Err(CompiledSceneError::new(
+                    "expected one incremental plan per scheduled entity",
+                ));
+            }
+        }
+        self.prepare_frame(device, queue, entities, view, targets, false)
     }
 
     /// Incremental edits may draw through a device-selected transaction. `true`
@@ -338,7 +432,7 @@ impl GpuScene {
             queue,
             entities,
             (camera, view_projection),
-            target.map(|(id, p)| (id.0, p)),
+            target.map(Target::single).unwrap_or_default(),
             true,
         )
     }
@@ -349,9 +443,15 @@ impl GpuScene {
         queue: &wgpu::Queue,
         entities: &[SceneEntity<'_>],
         (camera, view_projection): (DVec3, DMat4),
-        target: Option<(u64, &StreamPlan)>,
+        mut targets: Targets<'_>,
         gated: bool,
     ) -> Result<bool, CompiledSceneError> {
+        self.stats.gate_fallback = None;
+        if self.workspace.precise && gated
+            || !self.workspace.precise && targets.values().any(|t| t.plan.layout.is_some())
+        {
+            return Err(CompiledSceneError::new("incompatible precise edit mode"));
+        }
         let frame = match self.frame(device, entities, camera, view_projection) {
             Ok(frame) => frame,
             Err(error) => {
@@ -359,25 +459,33 @@ impl GpuScene {
                 return Err(error);
             }
         };
-        if let Some((id, plan)) = target
-            && !frame
-                .get(&id)
-                .is_some_and(|r| Arc::ptr_eq(&r.source, &plan.source))
-        {
-            self.stats.faults += 1;
-            return Err(CompiledSceneError::new(format!(
-                "entity {id} missing or stream plan source mismatch"
-            )));
+        for (&id, target) in &mut targets {
+            let plan = target.plan;
+            let valid = frame.get(&id).is_some_and(|r| {
+                let authorized = Arc::ptr_eq(&r.source, &plan.source);
+                target.authorized = authorized;
+                match &plan.predecessor {
+                    None => authorized,
+                    Some((owner, base)) => {
+                        *owner == id && (authorized || Arc::ptr_eq(&r.source, base))
+                    }
+                }
+            });
+            if !valid {
+                self.stats.faults += 1;
+                return Err(CompiledSceneError::new(format!(
+                    "entity {id} missing or stream plan source mismatch"
+                )));
+            }
         }
-        let skip = target.map(|(id, _)| id);
         let same = gated
             && self.gate.as_ref().is_some_and(|gate| {
                 self.entities.keys().all(|id| frame.contains_key(id))
                     && frame.iter().all(|(&id, r)| {
                         if let Some(c) = gate.changes.get(&id) {
-                            return skip != Some(id) && Arc::ptr_eq(&c.source, &r.source);
+                            return !targets.contains_key(&id) && Arc::ptr_eq(&c.source, &r.source);
                         }
-                        skip == Some(id)
+                        targets.contains_key(&id)
                             || self
                                 .entities
                                 .get(&id)
@@ -385,11 +493,28 @@ impl GpuScene {
                     })
             });
         self.confirm_edit(queue, !same)?;
+        targets.retain(|id, t| {
+            !t.authorized
+                || !self
+                    .entities
+                    .get(id)
+                    .is_some_and(|old| old.matches(&t.plan.source))
+        });
+        for (id, t) in &targets {
+            if let Some((_, base)) = &t.plan.predecessor
+                && !self.entities.get(id).is_some_and(|old| old.matches(base))
+            {
+                self.stats.faults += 1;
+                return Err(CompiledSceneError::new(
+                    "staged edit requires its resident predecessor",
+                ));
+            }
+        }
         self.workspace.reap_trims();
-        self.workspace.retain_stream(target);
+        self.workspace.retain_stream(&targets);
         let changed = self.entities.keys().any(|id| !frame.contains_key(id))
             || frame.iter().any(|(id, request)| {
-                Some(*id) != skip
+                !targets.contains_key(id)
                     && !self
                         .entities
                         .get(id)
@@ -406,7 +531,7 @@ impl GpuScene {
                     ));
                 }
             }
-            if let Some((id, plan)) = target
+            if !targets.is_empty()
                 && let Err(error) = self.workspace.yield_slot(BuildContext {
                     device,
                     queue,
@@ -418,9 +543,9 @@ impl GpuScene {
             {
                 // 后台故障经下方缓存分支报告，不能阻止本帧前台事务。
                 self.stats.faults += 1;
-                self.stream_failed = Some((id, Arc::downgrade(&plan.source), error));
+                self.stream_failed = Some(FailedRequest::for_stream(&targets, error));
             }
-            self.prepare_foreground(queue, &frame, skip, gated)?;
+            self.prepare_foreground(queue, &frame, &targets, gated)?;
         } else {
             for (id, request) in &frame {
                 if let Some(entity) = self.entities.get(id) {
@@ -428,23 +553,23 @@ impl GpuScene {
                 }
             }
         }
-        let Some((id, plan)) = target else {
-            return Ok(true);
-        };
-        if self
-            .entities
-            .get(&id)
-            .is_some_and(|active| active.matches(&plan.source))
-        {
+        if targets.is_empty() {
             return Ok(true);
         }
-        if let Some((old, source, error)) = &self.stream_failed
-            && *old == id
-            && source.as_ptr() == Arc::as_ptr(&plan.source)
+        if let Some(failed) = &self.stream_failed
+            && failed.sources.len() == targets.len()
+            && targets.iter().all(|(id, t)| {
+                failed
+                    .sources
+                    .get(id)
+                    .is_some_and(|old| old.as_ptr() == Arc::as_ptr(&t.plan.source))
+            })
         {
-            return Err(error.clone());
+            return Err(failed.error.clone());
         }
         let before = self.stats.compile_waves;
+        let batches = self.stats.compile_batches;
+        let chunks = self.stats.compiled_chunks;
         if !changed {
             self.stats.last_compile_peak_waves_in_flight = 0;
             self.stats.last_compile_peak_work_bytes = 0;
@@ -460,45 +585,60 @@ impl GpuScene {
                     - self.workspace.trim_bytes()
                     - self.gate.as_ref().map_or(0, |g| g.bytes * 2),
             },
-            id,
-            plan,
+            &targets,
+            &self.entities,
         );
         self.stats.stream_waves += self.stats.compile_waves - before;
-        match result {
-            Ok(None) => Ok(false),
-            Ok(Some(pages)) => {
+        self.stats.stream_batches += self.stats.compile_batches - batches;
+        self.stats.stream_chunks += self.stats.compiled_chunks - chunks;
+        let completed = result.inspect_err(|error| {
+            self.stats.faults += 1;
+            self.stream_failed = Some(FailedRequest::for_stream(&targets, error.clone()));
+        })?;
+        if completed.is_empty() {
+            return Ok(false);
+        }
+        let all = completed.len() == targets.len();
+        for (id, pages) in completed {
+            let plan = targets[&id].plan;
+            if plan.predecessor.is_some() {
+                let resident = self.entities.get_mut(&id).expect("validated predecessor");
+                for key in &plan.removed {
+                    resident.pages.remove(key);
+                }
+                resident.pages.extend(pages);
+                resident.source = Arc::downgrade(&plan.source);
+                resident.retained = self.workspace.precise.then(|| plan.source.clone());
+                resident.revision = plan.source.version();
+            } else {
                 let draw = self.draw.create_entity();
                 draw.update(queue, &frame[&id].transform);
                 self.entities.insert(
                     id,
                     ResidentEntity {
+                        retained: self.workspace.precise.then(|| plan.source.clone()),
                         source: Arc::downgrade(&plan.source),
                         revision: plan.source.version(),
                         pages,
                         draw,
                     },
                 );
-                self.refresh_stats();
-                self.stream_failed = None;
-                Ok(true)
-            }
-            Err(error) => {
-                self.stats.faults += 1;
-                self.stream_failed = Some((id, Arc::downgrade(&plan.source), error.clone()));
-                Err(error)
             }
         }
+        self.refresh_stats();
+        self.stream_failed = None;
+        Ok(all)
     }
 
     fn prepare_foreground(
         &mut self,
         queue: &wgpu::Queue,
         frame: &BTreeMap<u64, FrameEntity<'_>>,
-        skip: Option<u64>,
+        skip: &Targets<'_>,
         gated: bool,
     ) -> Result<(), CompiledSceneError> {
         if let Some(failed) = &self.failed
-            && failed.skip == skip
+            && failed.skip.iter().eq(skip.keys())
             && failed.matches(frame)
         {
             return Err(failed.error.clone());
@@ -519,7 +659,7 @@ impl GpuScene {
             Err(error) => {
                 self.stats.faults += 1;
                 self.failed = Some(FailedRequest {
-                    skip,
+                    skip: skip.keys().copied().collect(),
                     sources: frame
                         .iter()
                         .map(|(&id, request)| (id, Arc::downgrade(&request.source)))
@@ -580,15 +720,33 @@ impl GpuScene {
         &mut self,
         queue: &wgpu::Queue,
         frame: &BTreeMap<u64, FrameEntity<'_>>,
-        skip: Option<u64>,
+        skip: &Targets<'_>,
         gated: bool,
     ) -> Result<BTreeMap<u64, Change>, CompiledSceneError> {
         let mut changes: BTreeMap<_, _> = frame
             .iter()
             .filter_map(|(&id, request)| {
                 let active = self.entities.get(&id);
-                if skip == Some(id) || active.is_some_and(|old| old.matches(&request.source)) {
+                if skip.contains_key(&id) || active.is_some_and(|old| old.matches(&request.source))
+                {
                     return None;
+                }
+                if self.workspace.precise {
+                    let base = active
+                        .and_then(|e| e.retained.as_ref())
+                        .filter(|b| request.source.follows(b));
+                    let pages = base.map_or_else(
+                        || build::plan(&request.source, None),
+                        |b| build::patch_plan(b, &request.source),
+                    );
+                    return Some((
+                        id,
+                        Change {
+                            source: request.source.clone(),
+                            replace: base.is_none(),
+                            pages,
+                        },
+                    ));
                 }
                 let dirty = active.and_then(|old| {
                     // 独立快照可能碰巧同号；只有严格前向版本能消费历史。
@@ -627,7 +785,9 @@ impl GpuScene {
                 ctx,
                 &mut changes,
                 &self.entities,
-                skip.map(|id| (id, Arc::downgrade(&frame[&id].source))),
+                skip.keys()
+                    .next()
+                    .map(|&id| (id, Arc::downgrade(&frame[&id].source))),
             )?;
             if self.gate.is_some() {
                 return Ok(changes);
@@ -644,9 +804,13 @@ impl GpuScene {
                 geometry_budget: self.geometry_budget - self.workspace.trim_bytes(),
             },
             &changes,
+            &self.entities,
         )?;
         for (&id, change) in &mut changes {
             for (&key, page) in &mut change.pages {
+                if let Some(layout) = page.layout.take() {
+                    page.chunks = layout;
+                }
                 if !page.chunks.is_empty() {
                     page.resident = built
                         .remove(&(id, key))
@@ -668,6 +832,7 @@ impl GpuScene {
     fn publish(&mut self, changes: BTreeMap<u64, Change>) {
         for (id, change) in changes {
             let resident = self.entities.entry(id).or_insert_with(|| ResidentEntity {
+                retained: None,
                 source: Arc::downgrade(&change.source),
                 revision: change.source.version(),
                 pages: BTreeMap::new(),
@@ -684,6 +849,7 @@ impl GpuScene {
                 }
             }
             resident.source = Arc::downgrade(&change.source);
+            resident.retained = self.workspace.precise.then(|| change.source.clone());
             resident.revision = change.source.version();
         }
         self.refresh_stats();
@@ -750,6 +916,16 @@ impl GpuScene {
         }
     }
 
+    /// Current stream has validated all page metadata and queued the compact
+    /// copies, but is still held outside the draw directory for authority.
+    pub fn stream_awaiting_commit(&self) -> bool {
+        self.workspace.stream_ready(None)
+    }
+
+    pub fn awaiting_commit(&self, id: LogicalEntityId) -> bool {
+        self.workspace.stream_ready(Some(id.0))
+    }
+
     /// 已由主机确认的源版本，不包含仍待回执的设备选择。
     pub fn published_revision(&self, id: LogicalEntityId) -> Option<u64> {
         self.entities.get(&id.0).map(|entity| entity.revision)
@@ -793,7 +969,7 @@ impl GpuScene {
                 self.failed = Some(FailedRequest {
                     // The stream may be unpublished or have changed since submission.
                     // Reconstruct the original complete request, not today's directory.
-                    skip: gate.target.as_ref().map(|(id, _)| *id),
+                    skip: gate.target.iter().map(|(id, _)| *id).collect(),
                     sources: self
                         .entities
                         .iter()

@@ -409,6 +409,7 @@ fn exercise_zero_output_wave(gpu: &HeadlessContext, scene: &mut GpuScene) {
             pages: BTreeMap::from([(
                 key,
                 PendingPage {
+                    layout: None,
                     chunks: vec![I3::ZERO],
                     resident: ResidentPage::default(),
                 },
@@ -432,6 +433,7 @@ fn exercise_zero_output_wave(gpu: &HeadlessContext, scene: &mut GpuScene) {
                 geometry_budget,
             },
             &changes,
+            &scene.entities,
         )
         .unwrap();
     let page = &built[&(SHIP.0, key)];

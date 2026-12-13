@@ -147,6 +147,10 @@ fn low_budget_falls_back_before_submission_and_keeps_prior_on_failure() {
     scene.geometry_budget += 1;
     frame(&gpu, &mut scene, &ship, &other, None).unwrap();
     assert_eq!(scene.stats().gate_fallbacks, 2);
+    assert_eq!(
+        scene.stats().gate_fallback,
+        Some(GateFallback::GeometryBudget)
+    );
     assert_eq!(scene.stats().gate_submitted, 0);
     assert_eq!(scene.stats().peak_geometry_bytes, scene.geometry_budget);
     assert_eq!(scene.published_revision(SHIP), Some(ship.version()));
@@ -191,10 +195,14 @@ fn thirty_three_pages_fall_back_as_one_publication() {
     frame(&gpu, &mut scene, &ship, &other, None).unwrap();
     let stats = scene.stats();
     assert_eq!((stats.gate_submitted, stats.gate_fallbacks), (0, 1));
+    assert_eq!(stats.gate_fallback, Some(GateFallback::BatchLimit));
     assert_eq!(stats.compile_waves, old.compile_waves + 2);
     assert_eq!(stats.revision, old.revision + 1);
     assert_eq!(stats.quads, 34 * 6);
     assert_eq!(scene.published_revision(SHIP), Some(ship.version()));
+    frame(&gpu, &mut scene, &ship, &other, None).unwrap();
+    assert_eq!(scene.stats().gate_fallback, None);
+    assert_eq!(scene.stats().gate_fallbacks, 1);
 }
 
 #[test]
@@ -217,6 +225,8 @@ fn stream_completion_charges_the_live_foreground_candidate() {
     let stats = scene.stats();
     assert_eq!(stats.gate_submitted, 1);
     assert_eq!(stats.gate_confirmed, 0);
+    assert_eq!((stats.stream_batches, stats.stream_chunks), (1, 1));
+    assert_eq!((stats.compile_batches, stats.compiled_chunks), (3, 3));
     assert_eq!(stats.geometry_bytes, 12 * 16);
     assert_eq!(
         stats.peak_geometry_bytes,

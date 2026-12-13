@@ -23,7 +23,9 @@ use ticket::{MetadataTicket, SubmissionTicket};
 
 mod bounds;
 mod gate;
+mod patch;
 pub(super) use gate::Gate;
+pub(super) use patch::patch_plan;
 mod stream;
 mod ticket;
 use stream::Stream;
@@ -49,6 +51,7 @@ type JobKey = (u64, DrawPageKey);
 
 #[derive(Default)]
 pub(super) struct ResidentPage {
+    index: Vec<patch::Part>,
     pub(super) batches: Vec<BatchDraw>,
     pub(super) chunks: usize,
     pub(super) quads: u64,
@@ -58,6 +61,7 @@ pub(super) struct ResidentPage {
 
 #[derive(Default)]
 pub(super) struct PendingPage {
+    pub(super) layout: Option<Vec<I3>>,
     pub(super) chunks: Vec<I3>,
     pub(super) resident: ResidentPage,
 }
@@ -109,6 +113,7 @@ pub(super) struct BuildContext<'a> {
 }
 
 pub(super) struct Workspace {
+    pub(super) precise: bool,
     batch_chunks: usize,
     max_binding: u64,
     input: BatchInput,
@@ -174,6 +179,7 @@ impl Workspace {
             },
         };
         Ok(Self {
+            precise: false,
             batch_chunks,
             max_binding,
             input,
@@ -195,11 +201,20 @@ impl Workspace {
         &mut self,
         mut ctx: BuildContext<'_>,
         changes: &BTreeMap<u64, Change>,
+        entities: &BTreeMap<u64, super::ResidentEntity>,
     ) -> Result<BTreeMap<JobKey, ResidentPage>, CompiledSceneError> {
         let mut build = Build::default();
         if let Err(error) = self.compile_waves(&mut ctx, changes, &mut build) {
             self.isolate(build.waves);
             return Err(error);
+        }
+        if self.precise {
+            let layouts = changes.iter().flat_map(|(&id, c)| {
+                c.pages
+                    .iter()
+                    .filter_map(move |(&k, p)| p.layout.as_deref().map(|l| ((id, k), l)))
+            });
+            self.splice(&mut ctx, &mut build, entities, layouts)?;
         }
         Ok(build.candidate)
     }
@@ -216,13 +231,34 @@ impl Workspace {
             change.pages.iter().flat_map(move |(&key, page)| {
                 page.chunks
                     .chunks(batch_chunks)
+                    .filter(|_| page.layout.is_none())
                     .map(move |chunks| ((id, key), &*change.source, chunks))
             })
         });
+        let sparse = changes
+            .iter()
+            .flat_map(|(&id, change)| {
+                change
+                    .pages
+                    .iter()
+                    .filter(|(_, p)| p.layout.is_some())
+                    .flat_map(move |(&key, page)| {
+                        page.chunks
+                            .iter()
+                            .map(move |&chunk| ((id, key), &*change.source, chunk))
+                    })
+            })
+            .collect::<Vec<_>>();
+        let dense = batches
+            .map(|(key, snapshot, chunks)| self.recipe(key, snapshot, chunks, packed))
+            .collect::<Result<Vec<_>, _>>()?;
+        let groups = sparse
+            .chunks(batch_chunks.min(256))
+            .map(|group| self.tiled_recipe(group))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut wave = Vec::with_capacity(MAX_WAVE_BATCHES);
         let mut bytes = 0;
-        for (key, snapshot, chunks) in batches {
-            let (recipe, next) = self.recipe(key, snapshot, chunks, packed)?;
+        for (recipe, next) in dense.into_iter().chain(groups) {
             if bytes + next > WAVE_BYTES || wave.len() == MAX_WAVE_BATCHES {
                 self.enqueue_wave(ctx, build, &wave, bytes)?;
                 bytes = 0;
@@ -254,10 +290,16 @@ impl Workspace {
             return Err(job_error(key, "invalid packed batch grid"));
         }
         let capacity = bounds::capacity(self.mode, snapshot, chunks, &self.classes);
-        let next = work_bytes(chunks.len(), packed_words, capacity);
+        let next = work_bytes(chunks.len(), packed_words, capacity)
+            + if self.precise {
+                chunks.len() as u64 * META_BYTES
+            } else {
+                0
+            };
         checked_work_bytes(next, 0).map_err(|error| job_error(key, error.0))?;
         Ok((
             Recipe {
+                tiles: &[],
                 key,
                 snapshot,
                 chunks,
@@ -350,7 +392,13 @@ impl Workspace {
             ctx,
             commands.finish(),
             "GPU compiler wave submission rejected",
-            |_, index| MetadataTicket::new(staging, index, batches),
+            |_, index| {
+                MetadataTicket::new(
+                    staging,
+                    index,
+                    batches + if self.precise { chunks as usize } else { 0 },
+                )
+            },
         )?;
         build
             .waves
@@ -411,10 +459,16 @@ impl Workspace {
             }
         }
 
+        let indexed = self.precise && !gated;
+        let extra = if indexed {
+            recipes.iter().map(Recipe::len).sum()
+        } else {
+            0
+        };
         let staging = buffer(
             ctx.device,
             "GPU scene batch tails",
-            recipes.len() as u64 * META_BYTES,
+            (recipes.len() + extra) as u64 * META_BYTES,
             U::COPY_DST
                 | if gated {
                     U::STORAGE | U::COPY_SRC
@@ -428,7 +482,7 @@ impl Workspace {
         let mut packed_payload_bytes = 0;
         let mut chunks = 0;
         for (index, recipe) in recipes.iter().enumerate() {
-            let n = recipe.chunks.len() as u32;
+            let n = recipe.len() as u32;
             let now = Instant::now();
             ctx.stats.cpu_pack_calls += 1;
             let refill = self.input.refill(recipe, &self.classes);
@@ -487,10 +541,27 @@ impl Workspace {
                 index as u64 * META_BYTES,
                 META_BYTES,
             );
+            if indexed {
+                compile.copy_buffer_to_buffer(
+                    &directory,
+                    0,
+                    &staging,
+                    (recipes.len() as u64 + chunks) * META_BYTES,
+                    u64::from(n) * META_BYTES,
+                );
+            }
             uploaded += input_bytes;
             packed_payload_bytes += payload_bytes;
             chunks += u64::from(n);
             pending.push(RawGeometry {
+                keys: if !indexed {
+                    Vec::new()
+                } else if recipe.tiles.is_empty() {
+                    recipe.chunks.iter().map(|&c| (recipe.key, c)).collect()
+                } else {
+                    recipe.tiles.iter().map(|&(k, _, c)| (k, c)).collect()
+                },
+                tiled: !recipe.tiles.is_empty(),
                 key: recipe.key,
                 origins,
                 directory,
@@ -607,33 +678,47 @@ impl Workspace {
         let mut compact = None;
         let mut compact_dispatches = 0;
         let mut compact_input_bytes = 0;
-        for (job, total) in jobs.iter().zip(totals) {
+        let mut directory = &totals[jobs.len()..];
+        for (job, &total) in jobs.iter().zip(&totals) {
             count_output(
                 ctx.stats,
                 job.n,
                 total,
                 job.quads.size() + job.slopes.size(),
             );
-            let page = build.candidate.entry(job.key).or_default();
-            page.chunks += job.n as usize;
-            page.quads += u64::from(total.quads);
-            page.slopes += u64::from(total.slopes);
             let bytes = record_bytes(total);
+            let records = (bytes != 0).then(|| {
+                buffer(
+                    ctx.device,
+                    "GPU scene compact draw records",
+                    bytes,
+                    if self.precise {
+                        U::STORAGE | U::COPY_SRC
+                    } else {
+                        U::STORAGE
+                    },
+                )
+            });
+            if self.precise {
+                let (meta, rest) = directory.split_at(job.n as usize);
+                directory = rest;
+                patch::index(&mut build.candidate, job, meta, total, records.as_ref())?;
+            } else {
+                let page = build.candidate.entry(job.key).or_default();
+                page.chunks += job.n as usize;
+                page.quads += u64::from(total.quads);
+                page.slopes += u64::from(total.slopes);
+                page.bytes += bytes;
+            }
             if bytes == 0 {
                 continue;
             }
-            let records = buffer(
-                ctx.device,
-                "GPU scene compact draw records",
-                bytes,
-                U::STORAGE,
-            );
+            let records = records.unwrap();
             build.geometry_bytes += records.size();
             ctx.stats.peak_geometry_bytes = ctx
                 .stats
                 .peak_geometry_bytes
                 .max(base + build.geometry_bytes);
-            page.bytes += records.size();
             let bindings = CompactBuffers {
                 origins: job.origins.as_entire_buffer_binding(),
                 directory: job.directory.as_entire_buffer_binding(),
@@ -649,11 +734,13 @@ impl Workspace {
                     bindings,
                 )
                 .map_err(|error| job_error(job.key, error))?;
-            page.batches.push(
-                ctx.draw
-                    .bind_batch(records.as_entire_buffer_binding(), total)
-                    .map_err(|error| job_error(job.key, error))?,
-            );
+            if !job.tiled {
+                build.candidate.get_mut(&job.key).unwrap().batches.push(
+                    ctx.draw
+                        .bind_batch(records.as_entire_buffer_binding(), total)
+                        .map_err(|error| job_error(job.key, error))?,
+                );
+            }
             compact_dispatches += 1;
             compact_input_bytes += job.origins.size()
                 + job.directory.size()
@@ -774,6 +861,7 @@ fn retire_through<T>(compacts: &mut VecDeque<InFlight<T>>, completed: u64) {
 }
 
 struct Recipe<'a> {
+    tiles: &'a [(JobKey, &'a ModelVersion, I3)],
     key: JobKey,
     snapshot: &'a ModelVersion,
     chunks: &'a [I3],
@@ -805,6 +893,11 @@ impl BatchInput {
                 batch.refill(recipe.snapshot, recipe.chunks, classes);
                 Ok(())
             }
+            Self::Packed { batch, .. } if !recipe.tiles.is_empty() => batch.tiled(
+                recipe.tiles.iter().map(|&(_, s, c)| (s, c)),
+                recipe.len(),
+                classes,
+            ),
             Self::Packed { batch, .. } => batch.refill(recipe.snapshot, recipe.chunks, classes),
         }
     }
@@ -816,7 +909,7 @@ impl BatchInput {
         recipe: &Recipe<'_>,
         max_binding: u64,
     ) -> Result<InputBuffers, CompiledSceneError> {
-        let n = recipe.chunks.len();
+        let n = recipe.len();
         let halo_words = n * HALO_WORDS;
         match self {
             Self::Raw(batch) => {
@@ -869,6 +962,8 @@ impl BatchInput {
 }
 
 struct RawGeometry {
+    keys: Vec<(JobKey, I3)>,
+    tiled: bool,
     key: JobKey,
     origins: wgpu::Buffer,
     directory: wgpu::Buffer,

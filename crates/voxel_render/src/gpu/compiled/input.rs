@@ -90,14 +90,7 @@ pub(super) fn dirty_pages(
     }
     let journal = snapshot.journal();
     if from.checked_add(1) == Some(target) && journal.source_revision == from {
-        for change in &journal.changes {
-            let (lo, hi) = if change.whole_block {
-                (I3::ZERO, LAST)
-            } else {
-                (change.local_aabb.min, change.local_aabb.max)
-            };
-            include_dirty(&mut pages, change.block, lo, hi);
-        }
+        return Some(journal_pages(snapshot));
     } else {
         // 版本环只保留块级并集，没有体素 AABB；每个变更块按整块保守传播。
         for block in model.dirty_blocks_between(from, snapshot)? {
@@ -105,6 +98,53 @@ pub(super) fn dirty_pages(
         }
     }
     Some(pages)
+}
+
+pub(super) fn journal_pages(snapshot: &ModelVersion) -> BTreeSet<PageKey> {
+    let mut pages = BTreeSet::new();
+    for change in &snapshot.journal().changes {
+        let (lo, hi) = if change.whole_block {
+            (I3::ZERO, LAST)
+        } else {
+            (change.local_aabb.min, change.local_aabb.max)
+        };
+        include_dirty(&mut pages, change.block, lo, hi);
+    }
+    pages
+}
+
+/// Compare real symbols, not the volume of the journal's bounding box. A change
+/// participates in the six axial neighbour reads, never a diagonal dependency.
+pub(super) fn changed_chunks(base: &ModelVersion, next: &ModelVersion) -> BTreeSet<[i32; 3]> {
+    let mut keys = BTreeSet::new();
+    for change in &next.journal().changes {
+        let origin = change.block * BLOCK_SIZE as i32;
+        let lo = change.local_aabb.min;
+        let hi = change.local_aabb.max;
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let p = origin + I3::new(x, y, z);
+                    if base.symbol_at(p) == next.symbol_at(p) {
+                        continue;
+                    }
+                    let c = p >> I3::splat(3);
+                    keys.insert(c.to_array());
+                    for axis in 0..3 {
+                        let side = match p[axis] & 7 {
+                            0 => -1,
+                            7 => 1,
+                            _ => continue,
+                        };
+                        let mut neighbour = c.to_array();
+                        neighbour[axis] += side;
+                        keys.insert(neighbour);
+                    }
+                }
+            }
+        }
+    }
+    keys
 }
 
 fn include_dirty(pages: &mut BTreeSet<PageKey>, block: I3, lo: I3, hi: I3) {

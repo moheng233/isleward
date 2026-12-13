@@ -27,6 +27,72 @@ pub(super) struct PackedBatch {
 }
 
 impl PackedBatch {
+    /// Page-independent inputs use disjoint 4³ brick tiles. Only the directory
+    /// coordinates are virtual; the asset's Node16 origin stays unchanged.
+    pub(super) fn tiled<'a>(
+        &mut self,
+        input: impl Iterator<Item = (&'a ModelVersion, I3)>,
+        n: usize,
+        classes: &[RenderClass; 256],
+    ) -> Result<(), CompiledSceneError> {
+        let size = I3::new(
+            n.min(8) as i32,
+            n.div_ceil(8).min(8) as i32,
+            n.div_ceil(64) as i32,
+        ) * 4;
+        let grid = Grid {
+            base: I3::ZERO,
+            size,
+        };
+        self.words.clear();
+        self.origins.clear();
+        self.words
+            .resize(DIRECTORY_START + grid.count(), UNRESIDENT);
+        self.words[..4].copy_from_slice(&[
+            size.x as u32,
+            size.y as u32,
+            size.z as u32,
+            grid.count() as u32,
+        ]);
+        for (dst, &class) in self.words[4..DIRECTORY_START].iter_mut().zip(classes) {
+            *dst = cell_word(Symbol::AIR, class);
+        }
+        for (i, (snapshot, chunk)) in input.enumerate() {
+            Draw::chunk_origin(chunk.to_array())
+                .map_err(|e| CompiledSceneError::new(e.to_string()))?;
+            let tile = I3::new((i % 8) as i32, (i / 8 % 8) as i32, (i / 64) as i32) * 4;
+            let center = tile + I3::ONE;
+            let [x, y, z] = (chunk.div_euclid(I3::splat(2)) * 16).to_array();
+            let [a, b, c] = chunk.rem_euclid(I3::splat(2)).to_array();
+            self.origins.push([
+                x,
+                y,
+                z,
+                ((grid.index(center) as i32) << 3) | a | b << 1 | c << 2,
+            ]);
+            let source = chunk * 2 - I3::ONE;
+            for z in 0..4 {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let d = I3::new(x, y, z);
+                        let brick = source + d;
+                        let slot = brick.div_euclid(I3::splat(SLOT_BRICKS));
+                        let word = match Source::lookup(snapshot, slot) {
+                            Source::Inline(sym) => u32::from(sym),
+                            Source::Dense(dense) => write_dense(
+                                dense,
+                                (brick - slot * SLOT_BRICKS).to_array().map(|n| n as usize),
+                                &mut self.words,
+                            ),
+                        };
+                        self.words[DIRECTORY_START + grid.index(tile + d)] = word;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn refill(
         &mut self,
         snapshot: &ModelVersion,

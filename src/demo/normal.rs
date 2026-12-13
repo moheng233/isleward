@@ -2,11 +2,22 @@
 //! frozen-slot accounting, not an RSS bound on persistent model snapshots.
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
+const CAPTURE_SCRATCH: usize = voxel_render::scene::BoundarySamples::MAX_RETAINED_BYTES
+    + voxel_render::scene::BoundarySamples::CAPTURE_WORKSPACE_BYTES;
+
 pub(super) struct Waiting {
     pub cursor: Option<CellInvalidationCursor>,
     pub prefetch: bool,
     pub origin: (u64, Instant),
     pub config: voxel_render::scene::BuildConfig,
+}
+#[derive(Clone, Copy)]
+pub(super) struct SnapshotWait {
+    entity: RenderHandle,
+    required: usize,
 }
 pub(super) struct NormalRetirement {
     pub reserve: usize,
@@ -18,6 +29,7 @@ pub(super) struct NormalRetirement {
 pub(super) struct Discovery {
     pub entity: RenderHandle,
     pub config: voxel_render::scene::BuildConfig,
+    pub revision: u64,
     pub reserve: usize,
     pub metadata: usize,
     pub metadata_identity: Option<usize>,
@@ -27,6 +39,37 @@ pub(super) struct Discovery {
     pub job: epoch::Background<PendingBuild>,
 }
 impl Demo {
+    pub(super) fn remove_normal_wait(&mut self, entity: RenderHandle) {
+        self.normal_wait.remove(&entity);
+        if self
+            .normal_snapshot_wait
+            .is_some_and(|w| w.entity == entity)
+        {
+            self.normal_snapshot_wait = None;
+        }
+    }
+
+    pub(super) fn normal_snapshot_hard_error(&self) -> Option<BudgetBlocked> {
+        let required = self.normal_snapshot_wait?.required;
+        (required > self.frozen_limit).then_some(BudgetBlocked {
+            kind: BudgetKind::Snapshot,
+            required,
+            limit: self.frozen_limit,
+        })
+    }
+
+    fn park_normal_snapshot(
+        &mut self,
+        entity: RenderHandle,
+        required: usize,
+    ) -> Result<(), VoxelSceneError> {
+        self.normal_snapshot_wait = Some(SnapshotWait { entity, required });
+        if let Some(blocked) = self.normal_snapshot_hard_error() {
+            return Err(VoxelSceneError::BudgetBlocked(blocked));
+        }
+        Ok(())
+    }
+
     pub(super) fn normal_metadata_available(
         &self,
         cursor: Option<&CellInvalidationCursor>,
@@ -94,64 +137,57 @@ impl Demo {
     ) -> Result<(), VoxelSceneError> {
         let entity = self.handles[index];
         let config = self.render.build_config();
-        let origin = self
-            .normal_wait
-            .get(&entity)
-            .filter(|w| w.config == config)
-            .map(|w| w.origin)
-            .or_else(|| {
-                self.pending
-                    .get(&entity)
-                    .filter(|p| p.target.config == config)
-                    .map(|p| (p.created_tick, p.created))
-            })
-            .unwrap_or((self.clock, Instant::now()));
         if self
             .normal_wait
             .get(&entity)
             .is_some_and(|w| w.config != config)
         {
-            self.normal_wait.remove(&entity);
+            self.remove_normal_wait(entity);
         }
-        self.normal_wait.entry(entity).or_insert_with(|| Waiting {
+        let waiting = self.normal_wait.entry(entity).or_insert_with(|| Waiting {
             cursor: cursor.clone(),
             prefetch,
-            origin,
+            origin: self
+                .pending
+                .get(&entity)
+                .filter(|p| p.target.config == config)
+                .map_or_else(
+                    || (self.clock, Instant::now()),
+                    |p| (p.created_tick, p.created),
+                ),
             config,
         });
+        // Publishing the previous page promotes a parked prefetch in place.
+        waiting.prefetch = prefetch;
+        let origin = waiting.origin;
+        if self.normal_lease_limit == 0 {
+            return Err(VoxelSceneError::BudgetBlocked(BudgetBlocked {
+                kind: BudgetKind::InFlight,
+                required: 1,
+                limit: 0,
+            }));
+        }
         if self.normal.len() + self.normal_cancelling.len() + self.normal_retiring.len()
             >= self.normal_lease_limit
         {
-            if self.normal_lease_limit == 0 {
-                return Err(VoxelSceneError::BudgetBlocked(BudgetBlocked {
-                    kind: BudgetKind::InFlight,
-                    required: 1,
-                    limit: 0,
-                }));
-            }
-            self.normal_wait
-                .entry(self.handles[index])
-                .or_insert(Waiting {
-                    cursor,
-                    prefetch,
-                    origin,
-                    config,
-                });
             return Ok(());
         }
+        // Discovery reserves all remaining source bytes. Let the blocked page
+        // claim the next reservation: admitting smaller pages ahead of it can
+        // prevent the existing pages from ever draining enough for this one.
+        let required = match self.normal_snapshot_wait {
+            Some(wait) if wait.entity != entity => return Ok(()),
+            Some(wait) => wait.required,
+            None => 2 * CAPTURE_SCRATCH,
+        };
         let reserve = self.frozen_limit.saturating_sub(self.frozen_bytes);
-        let scratch = voxel_render::scene::BoundarySamples::MAX_RETAINED_BYTES
-            + voxel_render::scene::BoundarySamples::CAPTURE_WORKSPACE_BYTES;
-        if reserve < 2 * scratch {
-            return Err(VoxelSceneError::BudgetBlocked(BudgetBlocked {
-                kind: BudgetKind::Snapshot,
-                required: 2 * scratch,
-                limit: reserve,
-            }));
+        if reserve < required {
+            return self.park_normal_snapshot(entity, required);
         }
+        self.normal_snapshot_wait = None;
         let view = self.render.cell_input_view(entity)?;
         let model = self.logic.entities[index].model.clone();
-        let config = self.render.build_config();
+        let revision = model.version();
         let priority = Self::cell_priority(camera, self.logic.entities[index].pose);
         let limit = self.page_limit();
         let metadata_limit = self.normal_metadata_available(cursor.as_ref());
@@ -219,7 +255,6 @@ impl Demo {
                 .unwrap()
                 .push(("sort", std::thread::current().id()));
             cursor.reprioritize(priority)?;
-            let revision = model.version();
             #[cfg(test)]
             trace
                 .lock()
@@ -276,7 +311,7 @@ impl Demo {
                 .unwrap()
                 .push(("freeze", std::thread::current().id()));
             let mut inputs = Vec::new();
-            let mut bytes = scratch;
+            let mut bytes = CAPTURE_SCRATCH;
             for input in request.inputs() {
                 let dependencies = input.dependencies();
                 let slots = std::iter::once(dependencies.center.cell)
@@ -309,7 +344,7 @@ impl Demo {
                 // before cloning rather than discovering overrun on the host.
                 let mut neighbors = std::array::from_fn(|_| None);
                 for face in 0..6 {
-                    let required = bytes.saturating_add(scratch);
+                    let required = bytes.saturating_add(CAPTURE_SCRATCH);
                     if required > reserve {
                         return Err(VoxelSceneError::BudgetBlocked(BudgetBlocked {
                             kind: BudgetKind::Snapshot,
@@ -353,6 +388,7 @@ impl Demo {
         self.normal.push(Discovery {
             entity,
             config,
+            revision,
             reserve,
             metadata: metadata_limit,
             metadata_identity: cursor_identity,
@@ -372,10 +408,28 @@ impl Demo {
     ) -> Result<(), VoxelSceneError> {
         use voxel_render::scene::{BuildCancellation, CellBuildPlan, CellMesher};
         loop {
+            self.pump_retiring();
             self.extract_with_camera(camera)?;
             self.pump_normal(true)?;
             if self.pending.is_empty() {
                 if !self.normal_wait.is_empty() && self.epochs.is_empty() {
+                    // A cancelled page can still own the bytes the next capture
+                    // needs. At the blocking deadline, join only that retiring
+                    // work instead of looping over discovery with no capacity.
+                    while self.normal_snapshot_wait.is_some_and(|wait| {
+                        self.frozen_limit.saturating_sub(self.frozen_bytes) < wait.required
+                    }) && let Some(mut pending) = self.retiring.pop()
+                    {
+                        if let Some(task) = pending.preparing.take() {
+                            let _ = task.wait();
+                        }
+                        for group in &mut pending.groups {
+                            if let Some(task) = group.verifying.take() {
+                                let _ = task.wait();
+                            }
+                        }
+                        self.release_page(pending);
+                    }
                     continue;
                 }
                 break;
@@ -547,7 +601,7 @@ impl Demo {
     }
 
     pub(super) fn cancel_normal(&mut self, entity: RenderHandle) {
-        self.normal_wait.remove(&entity);
+        self.remove_normal_wait(entity);
         if let Some(i) = self.normal.iter().position(|d| d.entity == entity) {
             let discovery = self.normal.swap_remove(i);
             discovery.job.cancel();
@@ -557,8 +611,16 @@ impl Demo {
 
     pub(super) fn pump_normal(&mut self, foreground: bool) -> Result<(), VoxelSceneError> {
         let executor = self.tasks.executor();
-        self.normal_wait
-            .retain(|entity, _| self.render.instances.get(*entity).is_ok());
+        let config = self.render.build_config();
+        self.normal_wait.retain(|entity, waiting| {
+            waiting.config == config && self.render.instances.get(*entity).is_ok()
+        });
+        if self
+            .normal_snapshot_wait
+            .is_some_and(|w| !self.normal_wait.contains_key(&w.entity))
+        {
+            self.normal_snapshot_wait = None;
+        }
         let mut i = 0;
         while i < self.normal_cancelling.len() {
             let result = if foreground {
@@ -603,7 +665,7 @@ impl Demo {
         let mut i = 0;
         while i < self.normal.len() {
             if self.render.instances.get(self.normal[i].entity).is_err()
-                || self.normal[i].config != self.render.build_config()
+                || self.normal[i].config != config
             {
                 let discovery = self.normal.swap_remove(i);
                 discovery.job.cancel();
@@ -649,6 +711,14 @@ impl Demo {
                             config: discovery.config,
                         },
                     );
+                    if let VoxelSceneError::BudgetBlocked(blocked) = error
+                        && blocked.kind == BudgetKind::Snapshot
+                        && blocked.limit == discovery.reserve
+                        && blocked.required > discovery.reserve
+                    {
+                        self.park_normal_snapshot(discovery.entity, blocked.required)?;
+                        continue;
+                    }
                     return Err(error);
                 }
             }

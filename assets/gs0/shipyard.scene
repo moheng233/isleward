@@ -1,0 +1,429 @@
+version 1
+
+# TERN / 07. Local +Y bow, Z up; deck walking surface at z=0.
+# Dolly round the port engine and through the open stern freight throat.
+camera 0 -11 -12 7 0 0 1
+camera 26 -4 -10.5 4 0 -2 1.6
+camera 44 0 -8.5 2.4 0 -2 1.6
+camera 64 0 -4.9 1.85 0 1 1.55
+camera 90 0.25 -1.5 1.75 2.6 1.5 1.65
+camera 106 1.35 -0.24 1.75 3.875 0.25 1.75
+camera 115 1.625 0 1.75 3.875 0 1.75
+camera 248 1.625 0 1.75 3.875 0 1.75
+camera 274 1.4 0.48 1.75 3.8 2.8 1.7
+camera 300 0.65 1.55 1.8 1.7 5.5 1.6
+camera 330 0.1 1.88 1.92 0.1 7 1.76
+camera 360 0 2.04 1.94 0 8 1.94
+
+# Chined belly: hollow below the cargo deck, keel runners and a blue sheer.
+ship -32 -39 -2 32 35 -1 21
+ship -32 -39 -5 -31 35 -3 25
+ship 31 -39 -5 32 35 -3 25
+ship -30 -39 -5 30 -38 -3 25
+ship -30 34 -5 30 35 -3 25
+ship -30 -37 -6 30 33 -6 23
+ship -28 -34 -10 -26 30 -7 23
+ship 26 -34 -10 28 30 -7 23
+ship -25 -34 -10 25 -33 -7 23
+ship -25 29 -10 25 30 -7 23
+ship -25 -32 -10 25 28 -10 21
+ship -19 -30 -12 -15 27 -11 25
+ship 15 -30 -12 19 27 -11 25
+ship -7 -27 -13 7 23 -11 23
+
+# Cutwater, two forward mooring cleats and a split orange nose cap.
+ship -28 36 -4 28 40 -1 25
+ship -23 41 -3 23 45 -1 25
+ship -17 46 -2 17 49 -1 27
+ship -10 50 -2 10 52 0 31
+ship -4 36 -1 4 51 0 31
+ship -1 36 0 1 52 0 23
+ship -22 38 0 -20 40 2 23
+ship 20 38 0 22 40 2 23
+ship -24 38 3 -18 40 3 26
+ship 18 38 3 24 40 3 26
+
+# Open stern ramp with loading guides; continue both tracks into the hold.
+ship -17 -55 -2 17 -40 -1 23
+ship -14 -54 -1 14 -40 -1 21
+ship -16 -55 0 -15 -34 1 31
+ship 15 -55 0 16 -34 1 31
+ship -12 -53 -1 -11 20 -1 23
+ship 11 -53 -1 12 20 -1 23
+ship -10 -53 -1 -10 20 -1 26
+ship 10 -53 -1 10 20 -1 26
+ship -9 -53 -1 9 -52 -1 27
+ship -9 -46 -1 9 -45 -1 27
+ship -9 -39 -1 9 -38 -1 27
+ship -9 -32 -1 9 -31 -1 27
+ship -9 -22 -1 9 -22 -1 23
+ship -9 -12 -1 9 -12 -1 23
+ship -9 -2 -1 9 -2 -1 23
+ship -9 8 -1 9 8 -1 23
+ship -9 18 -1 9 18 -1 23
+
+# Rear bulkhead; the door is open, with a stack of folded slats overhead.
+ship -32 -34 0 -14 -33 27 27
+ship 14 -34 0 32 -33 27 27
+ship -13 -34 24 13 -33 27 23
+ship -16 -35 0 -14 -35 23 25
+ship 14 -35 0 16 -35 23 25
+ship -16 -36 24 16 -35 26 31
+ship -14 -37 25 14 -37 25 26
+ship -12 -35 22 -11 -33 23 23
+ship 11 -35 22 12 -33 23 23
+ship -19 -35 18 -17 -35 22 24
+ship 17 -35 18 19 -35 22 24
+ship -19 -36 20 -17 -36 21 28
+ship 17 -36 20 19 -36 21 28
+
+# Cargo shell. Side lights and forward windscreen are actual apertures.
+ship -32 -32 0 -31 29 27 27
+ship 31 -32 0 32 29 27 27
+ship -32 -32 0 -31 29 4 25
+ship 31 -32 0 32 29 4 25
+ship -32 -32 24 -31 29 26 25
+ship 31 -32 24 32 29 26 25
+ship -32 -27 9 -31 -15 20 0
+ship -32 -7 9 -31 6 20 0
+ship -32 14 8 -31 27 22 0
+ship 31 -27 9 32 -15 20 0
+ship 31 14 8 32 27 22 0
+ship -33 -28 8 -30 -14 8 31
+ship -33 -8 8 -30 7 8 31
+ship 30 -28 8 33 -14 8 31
+ship -33 13 7 -30 28 7 31
+ship 30 13 7 33 28 7 31
+ship -32 30 0 32 31 7 25
+ship -32 30 23 32 31 27 27
+ship -32 30 8 -29 31 22 23
+ship 29 30 8 32 31 22 23
+ship -17 30 8 -16 31 22 23
+ship 16 30 8 17 31 22 23
+ship -32 29 7 32 32 7 31
+ship -32 29 23 32 32 23 25
+
+# Service bay: 16x16 light alloy insert, bare both sides. Frame outside it.
+ship 31 -8 6 32 7 21 27
+ship 30 -9 5 33 -9 22 23
+ship 30 8 5 33 8 22 23
+ship 30 -8 5 33 7 5 23
+ship 30 -8 22 33 7 22 23
+ship 29 -9 5 29 -9 8 31
+ship 29 8 5 29 8 8 31
+ship 29 -9 19 29 -9 22 31
+ship 29 8 19 29 8 22 31
+ship 29 -8 5 29 -6 5 31
+ship 29 5 5 29 7 5 31
+ship 29 -8 22 29 -6 22 31
+ship 29 5 22 29 7 22 31
+
+# Two transverse ring frames with stepped knees and overhead service rails.
+ship -30 -13 0 -28 -11 27 23
+ship 28 -13 0 30 -11 27 23
+ship -27 -13 25 27 -11 27 23
+ship -27 -13 22 -24 -11 24 21
+ship 24 -13 22 27 -11 24 21
+ship -30 10 0 -28 12 27 23
+ship 28 10 0 30 12 27 23
+ship -27 10 25 27 12 27 23
+ship -27 10 22 -24 12 24 21
+ship 24 10 22 27 12 24 21
+ship 27 -13 3 27 -11 6 26
+ship 27 10 3 27 12 6 26
+ship 27 -13 17 27 -11 18 30
+ship 27 10 17 27 12 18 30
+ship -27 -13 3 -27 -11 6 26
+ship -27 10 3 -27 12 6 26
+ship -20 -32 26 -18 29 27 25
+ship 18 -32 26 20 29 27 25
+ship -6 -32 27 6 29 27 21
+ship -4 -26 26 4 -19 26 28
+ship -4 -5 26 4 4 26 28
+ship -4 17 26 4 24 26 28
+
+# Cantilevered visor and recessed blue roof with longitudinal orange racing band.
+ship -34 -35 28 34 34 28 23
+ship -32 -34 29 32 32 29 25
+ship -27 -32 30 27 28 30 25
+ship -14 -34 29 -8 32 30 31
+ship -6 -34 29 -5 32 30 27
+ship -33 -32 27 -33 30 27 31
+ship 33 -32 27 33 30 27 31
+
+# Twin outboard lift nacelles. Dark recessed exhausts, hot collar, four vanes.
+ship -40 -49 -6 -23 -35 8 25
+ship 23 -49 -6 40 -35 8 25
+ship -42 -48 -3 -41 -20 5 23
+ship 41 -48 -3 42 -20 5 23
+ship -40 -34 -5 -33 -17 6 25
+ship 33 -34 -5 40 -17 6 25
+ship -38 -48 9 -25 -35 11 27
+ship 25 -48 9 38 -35 11 27
+ship -37 -47 -9 -26 -35 -7 23
+ship 26 -47 -9 37 -35 -7 23
+ship -41 -43 -6 -22 -40 9 31
+ship 22 -43 -6 41 -40 9 31
+ship -38 -43 10 -25 -40 11 31
+ship 25 -43 10 38 -40 11 31
+ship -40 -52 -5 -23 -50 7 21
+ship 23 -52 -5 40 -50 7 21
+ship -37 -52 -8 -26 -50 10 21
+ship 26 -52 -8 37 -50 10 21
+ship -38 -53 -4 -25 -53 6 23
+ship 25 -53 -4 38 -53 6 23
+ship -36 -53 -6 -27 -53 8 23
+ship 27 -53 -6 36 -53 8 23
+ship -36 -54 0 -27 -54 2 30
+ship 27 -54 0 36 -54 2 30
+ship -33 -54 -4 -30 -54 6 30
+ship 30 -54 -4 33 -54 6 30
+ship -34 -55 -1 -29 -55 3 25
+ship 29 -55 -1 34 -55 3 25
+ship -33 -56 0 -30 -56 2 27
+ship 30 -56 0 33 -56 2 27
+ship -41 -31 6 -34 -27 7 26
+ship 34 -31 6 41 -27 7 26
+ship -41 -24 6 -34 -22 7 26
+ship 34 -24 6 41 -22 7 26
+
+# Port access ladder and painted double slashes, port/starboard running marks.
+ship -34 -13 -1 -33 -13 31 23
+ship -34 -10 -1 -33 -10 31 23
+ship -35 -13 3 -35 -10 3 26
+ship -35 -13 7 -35 -10 7 26
+ship -35 -13 11 -35 -10 11 26
+ship -35 -13 15 -35 -10 15 26
+ship -35 -13 19 -35 -10 19 26
+ship -35 -13 23 -35 -10 23 26
+ship -35 -13 27 -35 -10 27 26
+ship -35 -13 31 -35 -10 31 26
+ship -32 7 5 -32 9 11 31
+ship -32 8 12 -32 10 17 31
+ship -32 9 18 -32 11 23 31
+ship -32 11 5 -32 11 11 24
+ship -32 12 12 -32 12 17 24
+ship -32 13 18 -32 13 23 24
+ship -35 26 26 -34 30 27 24
+ship 34 26 26 35 30 27 20
+
+# Raised engine scoop, cross-vanes, signal post and asymmetric pennant.
+ship -18 -28 31 18 -14 32 23
+ship -16 -27 33 16 -15 34 21
+ship -14 -28 33 14 -28 33 23
+ship -14 -25 35 14 -18 35 23
+ship -14 -25 36 14 -25 36 27
+ship -14 -22 36 14 -22 36 27
+ship -14 -19 36 14 -19 36 27
+ship -16 -27 35 -15 -15 36 31
+ship 15 -27 35 16 -15 36 31
+ship -4 -9 31 4 -2 33 27
+ship -2 -7 34 2 -4 38 25
+ship -1 -6 39 1 -5 50 23
+ship -9 -6 42 9 -5 43 27
+ship -10 -6 42 -9 -5 44 24
+ship 9 -6 42 10 -5 44 20
+ship -1 -6 51 1 -5 53 28
+ship 0 -14 46 0 -7 49 31
+ship 0 -18 47 0 -15 49 24
+ship -22 6 31 -18 21 31 27
+ship -22 7 32 -18 9 32 21
+ship -22 12 32 -18 14 32 21
+ship -22 17 32 -18 19 32 21
+ship 18 6 31 22 21 31 27
+ship 18 7 32 22 9 32 21
+ship 18 12 32 22 14 32 21
+ship 18 17 32 22 19 32 21
+
+# Lashed port loads and a smaller starboard toolbox under the aft porthole.
+ship -29 -31 0 -15 -16 1 23
+ship -28 -30 2 -16 -17 10 22
+ship -28 -30 11 -16 -17 11 31
+ship -26 -30 2 -25 -17 11 26
+ship -19 -30 2 -18 -17 11 26
+ship -28 -31 6 -16 -31 7 23
+ship -23 -31 6 -21 -31 8 27
+ship -29 -7 0 -17 5 1 23
+ship -28 -6 2 -18 4 7 25
+ship -28 -6 8 -18 4 8 30
+ship -21 -6 2 -20 4 8 27
+ship -28 -6 2 -18 -5 8 26
+ship -17 -3 5 -17 1 6 23
+ship 18 -30 0 29 -17 6 24
+ship 17 -31 7 30 -16 7 23
+ship 17 -28 4 17 -19 4 27
+ship 17 -28 2 17 -19 2 27
+
+# Bridge binnacle with split instrument wings, three dial stacks and throttle.
+ship -25 27 0 25 29 5 23
+ship -25 25 5 25 28 6 21
+ship -23 24 6 23 24 6 25
+ship -17 26 7 -10 28 9 23
+ship 10 26 7 17 28 9 23
+ship -6 26 7 6 28 8 23
+ship -15 25 8 -12 25 8 30
+ship 12 25 8 15 25 8 30
+ship -4 25 8 -2 25 8 28
+ship 0 25 8 4 25 8 30
+ship -20 25 7 -19 26 7 24
+ship -22 25 7 -21 26 7 28
+ship 20 25 7 21 26 10 23
+ship 19 24 11 22 26 11 31
+ship -30 17 0 -24 27 4 25
+ship 24 17 0 30 27 4 25
+ship -30 17 5 -24 27 5 27
+ship 24 17 5 30 27 5 27
+ship -29 18 6 -26 23 6 23
+ship 26 18 6 29 23 6 23
+ship -28 18 7 -27 20 7 30
+ship 27 18 7 28 20 7 26
+
+# East fuel berth. Cantilever decking and a broken basalt/grass shelf behind.
+dock 72 44 -3 108 151 -3 21
+dock 71 44 -5 73 151 -4 23
+dock 71 44 -2 73 151 -2 26
+dock 71 54 -2 73 58 -2 23
+dock 71 70 -2 73 74 -2 23
+dock 71 86 -2 73 90 -2 23
+dock 71 102 -2 73 106 -2 23
+dock 71 118 -2 73 122 -2 23
+dock 71 134 -2 73 138 -2 23
+dock 74 50 -7 113 53 -4 23
+dock 74 94 -7 113 97 -4 23
+dock 74 142 -7 113 145 -4 23
+dock 104 55 -8 130 136 -4 21
+dock 109 55 -3 130 136 -2 20
+dock 110 49 -6 122 54 -3 22
+dock 110 49 -2 122 54 -2 20
+dock 114 137 -6 124 141 -3 22
+dock 114 137 -2 124 141 -2 20
+dock 109 65 -13 125 116 -9 23
+dock 115 73 -19 121 88 -14 21
+dock 102 121 -13 117 130 -9 23
+dock 128 87 -5 140 114 -2 20
+dock 129 91 -10 137 109 -6 22
+dock 124 114 -1 126 116 15 22
+dock 119 110 11 131 120 17 29
+dock 122 112 18 129 118 22 20
+dock 128 66 -1 130 68 11 22
+dock 125 62 9 134 72 15 29
+dock 127 64 16 132 70 19 20
+
+# Three pressure vessels with flat facets, valve necks and painted bands.
+dock 90 61 -2 101 75 0 23
+dock 90 62 1 101 74 21 25
+dock 88 64 1 103 72 21 25
+dock 88 64 10 103 72 12 30
+dock 90 62 10 101 74 12 30
+dock 90 64 22 101 72 23 30
+dock 94 66 24 97 70 26 23
+dock 89 86 -2 101 102 0 23
+dock 89 87 1 101 101 27 24
+dock 87 89 1 103 99 27 24
+dock 87 89 17 103 99 20 31
+dock 89 87 17 101 101 20 31
+dock 89 89 28 101 99 29 31
+dock 93 92 30 97 96 33 23
+dock 90 113 -2 101 127 0 23
+dock 90 114 1 101 126 21 25
+dock 88 116 1 103 124 21 25
+dock 88 116 10 103 124 12 30
+dock 90 114 10 101 126 12 30
+dock 90 116 22 101 124 23 30
+dock 94 118 24 97 122 26 23
+
+# Manifold silhouette deliberately crosses the service opening's horizon.
+dock 81 58 13 83 132 15 26
+dock 81 58 -2 83 60 12 26
+dock 81 130 -2 83 132 12 26
+dock 84 67 13 87 69 15 26
+dock 84 93 13 86 95 15 26
+dock 84 119 13 87 121 15 26
+dock 80 66 12 84 70 16 23
+dock 80 92 12 84 96 16 23
+dock 80 118 12 84 122 16 23
+dock 79 67 13 79 69 15 31
+dock 79 93 13 79 95 15 31
+dock 79 119 13 79 121 15 31
+dock 82 78 -2 82 80 20 23
+dock 82 107 -2 82 109 20 23
+dock 80 77 12 84 81 16 24
+dock 80 106 12 84 110 16 24
+dock 81 77 20 83 81 21 28
+dock 81 106 20 83 110 21 28
+dock 75 60 4 76 130 5 25
+dock 75 60 -2 76 61 3 25
+dock 75 84 -2 76 85 3 25
+dock 75 106 -2 76 107 3 25
+dock 75 129 -2 76 130 3 25
+
+# Quayside gantry, traversing trolley, twin falls and suspended spreader.
+dock 75 46 -2 83 54 1 23
+dock 75 140 -2 83 148 1 23
+dock 77 48 2 80 51 41 31
+dock 77 142 2 80 145 41 31
+dock 77 48 7 80 51 11 23
+dock 77 142 7 80 145 11 23
+dock 77 48 29 80 51 32 27
+dock 77 142 29 80 145 32 27
+dock 75 46 40 82 147 41 23
+dock 76 46 42 81 147 45 26
+dock 75 46 46 82 147 46 31
+dock 73 80 38 84 93 43 25
+dock 72 82 39 72 91 41 30
+dock 75 82 27 75 82 37 23
+dock 75 91 27 75 91 37 23
+dock 73 79 25 77 94 26 31
+dock 73 80 23 77 81 24 23
+dock 73 92 23 77 93 24 23
+dock 76 48 47 80 51 50 24
+dock 76 142 47 80 145 50 24
+
+# Outbound channel: orchard skerry with striped harbour light. Final view.
+dock -46 303 -5 7 331 -4 22
+dock -46 303 -3 7 331 -3 20
+dock -36 298 -5 -2 302 -4 21
+dock -36 298 -3 -2 302 -3 20
+dock -43 307 -10 3 327 -6 21
+dock -38 310 -15 -12 322 -11 23
+dock -36 310 -22 -29 316 -16 21
+dock -3 315 -14 0 322 -11 23
+dock -27 306 -2 -11 322 1 23
+dock -25 308 2 -13 320 5 27
+dock -24 309 6 -14 319 12 24
+dock -23 310 13 -15 318 20 27
+dock -22 311 21 -16 317 26 24
+dock -26 307 27 -12 321 28 23
+dock -24 309 29 -14 319 30 26
+dock -23 310 31 -15 318 36 28
+dock -24 309 31 -24 309 36 23
+dock -14 309 31 -14 309 36 23
+dock -24 319 31 -24 319 36 23
+dock -14 319 31 -14 319 36 23
+dock -26 307 37 -12 321 38 24
+dock -23 310 39 -15 318 40 24
+dock -20 313 41 -18 315 44 23
+dock -40 319 -2 -38 321 11 22
+dock -45 314 9 -33 326 15 29
+dock -43 316 16 -35 324 20 20
+dock -6 311 -2 -4 313 6 22
+dock -10 307 5 0 317 10 29
+dock -8 309 11 -2 315 14 20
+
+# Offset port-side relay and two little suspended approach marks.
+dock -106 223 -3 -80 243 -1 21
+dock -100 226 -9 -85 239 -4 23
+dock -105 224 0 -81 242 0 20
+dock -99 228 1 -96 232 34 25
+dock -88 228 1 -85 232 34 25
+dock -100 227 11 -84 233 13 23
+dock -100 227 24 -84 233 26 23
+dock -102 225 35 -82 235 37 31
+dock -94 228 38 -90 232 48 23
+dock -93 229 49 -91 231 52 28
+dock -47 263 -4 -39 271 -2 23
+dock -45 265 -1 -41 269 5 24
+dock -44 266 6 -42 268 10 28
+dock 31 264 -4 39 272 -2 23
+dock 33 266 -1 37 270 5 25
+dock 34 267 6 36 269 10 28

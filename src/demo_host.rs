@@ -1,3 +1,8 @@
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
 use bootstarp_render::error::WgpuError;
 use bootstarp_render::winit::{
     event::{KeyEvent, MouseButton},
@@ -7,13 +12,17 @@ use bootstarp_render::winit::{
 use bootstarp_render::{
     BootError, Context, ContextBuilder, EventHandler, GameResult, WindowMode, event,
 };
+use bootstarp_tasks::TaskScheduler;
 use glam::DVec3;
 use voxel_render::{
-    gpu::{GBuffer, scene::SceneRenderer},
+    gpu::{
+        GBuffer,
+        compiled::{GpuScene, SceneEntity, SceneStats},
+    },
     scene::VoxelSceneError,
 };
 
-use crate::demo::{BuildDeadline, Camera, DEFAULT_SEED, Demo, TICK_SECONDS, island};
+use crate::demo::{BuildDeadline, Camera, DEFAULT_SEED, Demo, DemoWorld, TICK_SECONDS, island};
 
 fn scene_error(error: VoxelSceneError) -> BootError {
     BootError::Generic(format!("D1 scene: {error:?}"))
@@ -32,10 +41,20 @@ fn print_configuration(demo: &Demo) {
     );
 }
 
+mod capture;
+mod gpu_replay;
+mod gs0;
+mod gs0_evidence;
+mod gs0_stats;
+mod gs0_timing;
 mod headless;
 mod metrics;
 mod options;
+use capture::{CaptureTarget, FrameReadbacks, SurfaceBlit};
+use gpu_replay::CompilePrepareSample;
 use options::{CameraMode, RunOptions};
+
+const ISLAND_CAPTURE: &str = "island.ppm";
 
 pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
     let options = RunOptions::parse(arguments)?;
@@ -48,6 +67,14 @@ pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
     } else {
         DVec3::ZERO
     };
+    if options.gs0 {
+        return if options.legacy_meshcell {
+            eprintln!("GS0: explicit legacy MeshCell CPU compilation + GPU rasterization");
+            gs0::run(options, origin)
+        } else {
+            gpu_replay::run(options, origin)
+        };
+    }
     println!(
         "D1 seed={DEFAULT_SEED} origin_meters={:?} build={} replay={}",
         origin.to_array(),
@@ -63,21 +90,36 @@ pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
         island::CRUISE_SPEED_MPS
     );
     if options.headless {
+        println!("mode=legacy_cpu_diagnostic rendering=disabled (--headless)");
         return headless::run(&options, origin);
     }
-    let mut demo = Demo::new_island(DEFAULT_SEED, origin).map_err(scene_error)?;
-    // Match DemoHost::new's island default before a real window viewport exists.
-    let camera = island::camera(origin);
-    let requests = demo
-        .extract_with_camera(Some(&camera))
-        .map_err(scene_error)?;
-    demo.update_builds(&requests, Some(&camera), BuildDeadline::Deferred)
-        .map_err(scene_error)?;
+    if let Some(directory) = &options.capture_dir {
+        std::fs::create_dir_all(directory).map_err(|error| capture_error(directory, error))?;
+        let output = directory.join(ISLAND_CAPTURE);
+        if output
+            .try_exists()
+            .map_err(|error| capture_error(&output, error))?
+        {
+            return Err(capture_error(&output, "output already exists"));
+        }
+    }
+    let world_start = Instant::now();
+    let world = island::world(DEFAULT_SEED, origin);
     println!(
-        "initial camera_priority=requested camera_priority_ordering=not_runtime_verified diagnostics={:?}\n{}",
-        demo.diagnostics(),
-        demo.report()
+        "window_world mesh_compiler=gpu gpu_input={} world_generation_seconds={:.6} entities={} occupied_blocks={} gpu_wave_depth={} gpu_workspace={}",
+        options.gpu_input_name(),
+        world_start.elapsed().as_secs_f64(),
+        world.entities.len(),
+        world
+            .entities
+            .iter()
+            .map(|entity| u64::from(entity.model.occupied_blocks()))
+            .sum::<u64>(),
+        options.gpu_wave_depth,
+        options.gpu_workspace_name(),
     );
+    let tasks = TaskScheduler::new(Default::default())
+        .map_err(|error| BootError::Generic(format!("D1 logic scheduler: {error:?}")))?;
     let (configuration, event_loop) = ContextBuilder::new("d1_demo", "isleward")
         .window_mode(
             WindowMode::default()
@@ -86,8 +128,16 @@ pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
         )
         .build()?;
     event::run(configuration, event_loop, move |ctx| {
-        DemoHost::new(ctx, demo, options)
+        DemoHost::new(ctx, world, tasks, options, world_start)
     })
+}
+
+fn capture_error(path: &Path, error: impl std::fmt::Display) -> BootError {
+    BootError::Generic(format!("D1 capture {}: {error}", path.display()))
+}
+
+fn gpu_error(error: impl std::fmt::Debug) -> BootError {
+    BootError::Generic(format!("D1 GPU scene: {error:?}"))
 }
 
 struct Resolve {
@@ -193,6 +243,15 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
         })
     }
     fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+        self.draw_with_timestamp_writes(encoder, output, None);
+    }
+
+    fn draw_with_timestamp_writes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("D1 resolve"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -206,7 +265,7 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
             })],
             depth_stencil_attachment: None,
             occlusion_query_set: None,
-            timestamp_writes: None,
+            timestamp_writes,
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
@@ -215,29 +274,61 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
     }
 }
 
+struct IslandCapture {
+    gbuffer: GBuffer,
+    output: CaptureTarget,
+    resolve: Resolve,
+    blit: SurfaceBlit,
+}
+
+impl IslandCapture {
+    fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> GameResult<Self> {
+        let gbuffer = GBuffer::new(device, capture::WIDTH, capture::HEIGHT);
+        let output = CaptureTarget::new(device);
+        let resolve = Resolve::new(device, capture::FORMAT, &gbuffer);
+        let blit = SurfaceBlit::new(device, &output, surface_format)
+            .map_err(|error| BootError::Generic(format!("D1 capture blit: {error}")))?;
+        Ok(Self {
+            gbuffer,
+            output,
+            resolve,
+            blit,
+        })
+    }
+}
+
 struct DemoHost {
-    demo: Demo,
-    renderer: SceneRenderer,
+    world: DemoWorld,
+    tasks: TaskScheduler,
+    // The window factory is infallible; initialize in draw to return GPU failures.
+    renderer: Option<GpuScene>,
+    before_latest_prepare: SceneStats,
     target: GBuffer,
     resolve: Resolve,
     camera: Camera,
     options: RunOptions,
+    world_start: Instant,
     ticks: u64,
     frames: u64,
     captured: bool,
+    wireframe: bool,
     window_check_step: u8,
-    last_progress: std::time::Instant,
+    last_progress: Instant,
 }
 
 impl DemoHost {
-    fn new(ctx: &mut Context, demo: Demo, options: RunOptions) -> Self {
-        print_configuration(&demo);
+    fn new(
+        ctx: &mut Context,
+        world: DemoWorld,
+        tasks: TaskScheduler,
+        options: RunOptions,
+        world_start: Instant,
+    ) -> Self {
         let size = ctx.gfx.window.inner_size();
-        let mut camera = island::camera(demo.logic.origin);
+        let mut camera = island::camera(world.origin);
         camera.resize(size.width, size.height);
-        let target = GBuffer::new(&ctx.gfx.device, size.width, size.height);
+        let target = GBuffer::new(&ctx.gfx.device, size.width.max(1), size.height.max(1));
         let resolve = Resolve::new(&ctx.gfx.device, ctx.gfx.surface_format, &target);
-        let renderer = SceneRenderer::new(&ctx.gfx.device);
         println!(
             "GPU {:?} viewport={}x{} features={:?}",
             ctx.gfx.adapter_info,
@@ -246,17 +337,21 @@ impl DemoHost {
             ctx.gfx.device.features()
         );
         Self {
-            demo,
-            renderer,
+            world,
+            tasks,
+            renderer: None,
+            before_latest_prepare: SceneStats::default(),
             target,
             resolve,
             camera,
             options,
+            world_start,
             ticks: 0,
             frames: 0,
             captured: false,
+            wireframe: false,
             window_check_step: 0,
-            last_progress: std::time::Instant::now(),
+            last_progress: Instant::now(),
         }
     }
     fn release_mouse(&mut self, ctx: &Context) -> GameResult {
@@ -271,7 +366,7 @@ impl EventHandler for DemoHost {
     fn update(&mut self, ctx: &mut Context) -> GameResult {
         if self.options.window_check {
             if self.window_check_step == 0 && self.frames >= 20 {
-                self.renderer.set_wireframe(&ctx.gfx.device, true);
+                self.wireframe = true;
                 let _ = ctx.gfx.window.request_inner_size(
                     bootstarp_render::winit::dpi::LogicalSize::new(640.0, 480.0),
                 );
@@ -291,7 +386,7 @@ impl EventHandler for DemoHost {
                 });
                 self.window_check_step = 2;
             } else if self.window_check_step == 2 && self.frames >= 60 {
-                self.renderer.set_wireframe(&ctx.gfx.device, false);
+                self.wireframe = false;
                 assert!(self.camera.view_projection().is_some());
                 assert_eq!(self.target.size().width, self.camera.width);
                 assert_eq!(self.target.size().height, self.camera.height);
@@ -310,10 +405,10 @@ impl EventHandler for DemoHost {
         } else {
             ctx.time.total.as_secs_f64()
         };
-        island::evaluate_scheduled(&mut self.demo.logic, &self.demo.tasks.executor(), time)
-            .map_err(|error| scene_error(VoxelSceneError::TaskFailed(error)))?;
+        island::evaluate_scheduled(&mut self.world, &self.tasks.executor(), time)
+            .map_err(|error| BootError::Generic(format!("D1 logic: {error:?}")))?;
         if self.options.replay {
-            island::replay_camera(&mut self.camera, self.demo.logic.origin, time);
+            island::replay_camera(&mut self.camera, self.world.origin, time);
         } else if self.captured {
             let down = |key| {
                 if ctx.keyboard.is_key_down(key) {
@@ -332,26 +427,19 @@ impl EventHandler for DemoHost {
                     direction.normalize() * island::CRUISE_SPEED_MPS * ctx.time.delta.as_secs_f64();
             }
         }
-        let requests = self
-            .demo
-            .extract_with_camera(Some(&self.camera))
-            .map_err(scene_error)?;
-        self.demo
-            .update_builds(&requests, Some(&self.camera), BuildDeadline::Deferred)
-            .map_err(scene_error)?;
-        if self.last_progress.elapsed() >= std::time::Duration::from_secs(1) {
+        if self.last_progress.elapsed() >= Duration::from_secs(1)
+            && let Some(renderer) = &self.renderer
+        {
+            let stats = renderer.stats();
+            let compile = CompilePrepareSample::new(&self.before_latest_prepare, &stats);
             println!(
-                "window_progress ticks={} diagnostics={:?} scheduler_stats={:?}",
-                self.ticks,
-                self.demo.diagnostics(),
-                self.demo.scheduler.stats()
+                "window_progress ticks={} gpu_scene={stats:?} gpu_wave_depth={} latest_compile_prepare={compile}",
+                self.ticks, self.options.gpu_wave_depth,
             );
-            self.last_progress = std::time::Instant::now();
+            self.last_progress = Instant::now();
             ctx.gfx.window.set_title(&format!(
-                "Isleward | island + 4 aircraft | entities={} cells={} uploads={} time={time:.2}s",
-                self.demo.handles.len(),
-                self.renderer.visible_cells,
-                self.renderer.uploads
+                "Isleward | island + 4 aircraft | GPU entities={} chunks={} time={time:.2}s",
+                stats.entities, stats.chunks,
             ));
         }
         Ok(())
@@ -360,6 +448,89 @@ impl EventHandler for DemoHost {
         let Some(view_projection) = self.camera.view_projection() else {
             return Ok(());
         };
+        let gfx = &ctx.gfx;
+        let cold = self.renderer.is_none();
+        if cold {
+            gfx.window
+                .set_title("Isleward | compiling island geometry on GPU");
+            println!(
+                "window_loading mesh_compiler=gpu entities={}",
+                self.world.entities.len()
+            );
+            let start = Instant::now();
+            self.renderer = Some(
+                GpuScene::with_workspace(
+                    &gfx.device,
+                    self.options.gpu_input,
+                    self.options.gpu_wave_depth,
+                    self.options.gpu_workspace,
+                )
+                .map_err(gpu_error)?,
+            );
+            println!(
+                "window_gpu_setup_seconds={:.6}",
+                start.elapsed().as_secs_f64()
+            );
+        }
+        let renderer = self.renderer.as_mut().expect("GPU scene initialized");
+        let entities: Vec<_> = self
+            .world
+            .entities
+            .iter()
+            .map(|entity| SceneEntity {
+                id: entity.identity,
+                model: &entity.model,
+                pose: entity.pose,
+            })
+            .collect();
+        let view_projection = if self.options.capture_dir.is_some() {
+            // Only the capture frame uses the fixed projection. The window's camera,
+            // resize state and normal GBuffer retain their actual physical extent.
+            let mut camera = self.camera.clone();
+            camera.resize(capture::WIDTH, capture::HEIGHT);
+            camera
+                .view_projection()
+                .expect("fixed capture viewport is nonzero")
+        } else {
+            view_projection
+        };
+        renderer.set_wireframe(self.wireframe);
+        let prepare = |renderer: &mut GpuScene| {
+            renderer
+                .prepare(
+                    &gfx.device,
+                    &gfx.queue,
+                    &entities,
+                    self.camera.position,
+                    view_projection,
+                )
+                .map_err(gpu_error)
+        };
+        let before_prepare = renderer.stats();
+        if cold {
+            let start = Instant::now();
+            prepare(renderer)?;
+            for entity in &entities {
+                let expected = entity.model.version();
+                let active = renderer.published_revision(entity.id);
+                if active != Some(expected) {
+                    return Err(gpu_error(format_args!(
+                        "cold build did not publish {:?} version {expected}; active={active:?}",
+                        entity.id,
+                    )));
+                }
+            }
+            let cold_build_seconds = start.elapsed().as_secs_f64();
+            let stats = renderer.stats();
+            let compile = CompilePrepareSample::new(&before_prepare, &stats);
+            println!(
+                "window_cold_build_seconds={cold_build_seconds:.6} gpu_scene={stats:?} gpu_wave_depth={} latest_compile_prepare={compile}",
+                self.options.gpu_wave_depth,
+            );
+            self.before_latest_prepare = before_prepare;
+            gfx.window.set_title("Isleward | island + 4 aircraft | GPU");
+        }
+        // A cold build can be expensive: don't retain a swapchain image during it.
         let frame = match ctx.gfx.acquire_frame() {
             Ok(frame) => frame,
             Err(BootError::Wgpu(WgpuError::SurfaceTimeout | WgpuError::SurfaceOccluded)) => {
@@ -371,31 +542,60 @@ impl EventHandler for DemoHost {
             }
             Err(error) => return Err(error),
         };
-        self.renderer
-            .prepare(
-                &ctx.gfx.device,
-                &ctx.gfx.queue,
-                &self.demo.render,
-                &self.demo.handles,
-                self.camera.position,
-                view_projection,
-            )
-            .map_err(scene_error)?;
-        let mut encoder = ctx
-            .gfx
+        // Occluded or otherwise unacquired warm frames must not queue uniforms.
+        if !cold {
+            prepare(renderer)?;
+            self.before_latest_prepare = before_prepare;
+        }
+        let capture = self
+            .options
+            .capture_dir
+            .as_ref()
+            .map(|_| IslandCapture::new(&gfx.device, gfx.surface_format))
+            .transpose()?;
+        let mut encoder = gfx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("D1 frame"),
+                label: Some("D1 GPU frame"),
             });
-        self.renderer.draw(&mut encoder, &self.target);
-        self.resolve.draw(&mut encoder, frame.view());
-        ctx.gfx
-            .queue
+        if let Some(capture) = &capture {
+            renderer.draw(&mut encoder, &capture.gbuffer);
+            capture.resolve.draw(&mut encoder, capture.output.view());
+            capture.blit.encode(
+                &mut encoder,
+                frame.view(),
+                self.camera.width,
+                self.camera.height,
+                None,
+            );
+        } else {
+            renderer.draw(&mut encoder, &self.target);
+            self.resolve.draw(&mut encoder, frame.view());
+        }
+        gfx.queue
             .submit([encoder.finish()])
             .ok_or_else(|| BootError::Generic("D1 frame submission failed".into()))?;
-        self.renderer.after_submit(&ctx.gfx.queue);
         frame.present();
+        if self.frames == 0 {
+            println!(
+                "window_first_present_seconds={:.6} start=island_world_generation_start endpoint=present_call_return display_scanout=not_measured",
+                self.world_start.elapsed().as_secs_f64(),
+            );
+        }
         self.frames += 1;
+        if let (Some(capture), Some(directory)) = (capture, self.options.capture_dir.take()) {
+            let output = directory.join(ISLAND_CAPTURE);
+            let mut readback = FrameReadbacks::new();
+            readback
+                .enqueue(&gfx.device, &gfx.queue, &capture.output, output.clone())
+                .and_then(|()| readback.finish_sync(&gfx.device))
+                .map_err(|error| BootError::Generic(format!("D1 capture: {error}")))?;
+            println!(
+                "window_capture frame={} path={}",
+                self.frames,
+                output.display()
+            );
+        }
         if self
             .options
             .frames
@@ -406,18 +606,11 @@ impl EventHandler for DemoHost {
                     "window check did not complete; use --frames >= 61".into(),
                 ));
             }
+            let stats = renderer.stats();
+            let compile = CompilePrepareSample::new(&self.before_latest_prepare, &stats);
             println!(
-                "window_final diagnostics={:?} scheduler_stats={:?}",
-                self.demo.diagnostics(),
-                self.demo.scheduler.stats()
-            );
-            println!(
-                "final\n{}frames={} uploads={} uploaded_cells={} visible_cells={}",
-                self.demo.report(),
-                self.frames,
-                self.renderer.uploads,
-                self.renderer.uploaded_cells,
-                self.renderer.visible_cells
+                "window_final mesh_compiler=gpu frames={} gpu_scene={stats:?} gpu_wave_depth={} latest_compile_prepare={compile}",
+                self.frames, self.options.gpu_wave_depth,
             );
             ctx.request_quit();
         }
@@ -470,9 +663,8 @@ impl EventHandler for DemoHost {
         match input.physical_key {
             PhysicalKey::Code(KeyCode::Escape) => self.release_mouse(ctx)?,
             PhysicalKey::Code(KeyCode::KeyL) => {
-                self.renderer
-                    .set_wireframe(&ctx.gfx.device, !self.renderer.wireframe_enabled());
-                println!("wireframe={}", self.renderer.wireframe_enabled());
+                self.wireframe = !self.wireframe;
+                println!("wireframe={}", self.wireframe);
             }
             PhysicalKey::Code(KeyCode::KeyR) => {
                 self.options.replay = !self.options.replay;
@@ -489,5 +681,14 @@ impl EventHandler for DemoHost {
             self.release_mouse(ctx)?;
         }
         Ok(())
+    }
+    fn quit_event(&mut self, _ctx: &mut Context) -> GameResult<bool> {
+        if let Some(directory) = &self.options.capture_dir {
+            return Err(capture_error(
+                directory,
+                "window closed before a frame was captured",
+            ));
+        }
+        Ok(false)
     }
 }

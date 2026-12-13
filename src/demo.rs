@@ -1,7 +1,9 @@
 use bootstarp_render::scene::{LogicalEntityId, RenderHandle, RigidPose};
 use glam::{DMat4, DQuat, DVec3, IVec3};
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet},
+    iter::Peekable,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -19,11 +21,36 @@ pub const NEAR_METERS: f64 = 0.025;
 pub const FAR_METERS: f64 = 2048.0;
 pub const CAMERA_SPEED_MPS: f64 = 4.0;
 
+mod async_edit;
 mod coordinator;
 mod epoch;
 mod foreground_worker;
+pub mod gs0;
+mod immediate_edit;
 pub mod island;
 mod normal;
+
+pub use async_edit::{AsyncEditReception, AsyncEditReport, AsyncEditSubmission};
+pub use immediate_edit::{
+    DeferredEditPhase, DeferredEditSnapshot, ImmediateEditFallback, ImmediateEditOutcome,
+    ImmediateEditReport,
+};
+
+fn check_foreground_budget(
+    kind: BudgetKind,
+    required: usize,
+    limit: usize,
+) -> Result<(), VoxelSceneError> {
+    if required > limit {
+        Err(VoxelSceneError::BudgetBlocked(BudgetBlocked {
+            kind,
+            required,
+            limit,
+        }))
+    } else {
+        Ok(())
+    }
+}
 
 fn checked_foreground_result_bytes(
     current: usize,
@@ -230,6 +257,9 @@ pub struct Demo {
     extract_cursor: usize,
     pub host_stats: HostStats,
     extraction_blocked: Option<BudgetBlocked>,
+    async_edit: Option<async_edit::Flight>,
+    #[cfg(test)]
+    async_edit_test_gate: Option<Box<dyn FnOnce() + Send>>,
     pending: HashMap<RenderHandle, PendingBuild>,
     staging: HashMap<RenderHandle, voxel_render::scene::StagingEpochId>,
     prefetch: HashMap<RenderHandle, PendingBuild>,
@@ -242,6 +272,7 @@ pub struct Demo {
     normal_retiring: Vec<normal::NormalRetirement>,
     normal_lease_limit: usize,
     normal_wait: HashMap<RenderHandle, normal::Waiting>,
+    normal_snapshot_wait: Option<normal::SnapshotWait>,
     #[cfg(test)]
     normal_trace: Arc<std::sync::Mutex<Vec<(&'static str, std::thread::ThreadId)>>>,
     building_bytes: usize,
@@ -449,6 +480,9 @@ impl Demo {
             extract_cursor: 0,
             host_stats: HostStats::default(),
             extraction_blocked: None,
+            async_edit: None,
+            #[cfg(test)]
+            async_edit_test_gate: None,
             pending: HashMap::new(),
             staging: HashMap::new(),
             prefetch: HashMap::new(),
@@ -461,6 +495,7 @@ impl Demo {
             normal_retiring: Vec::new(),
             normal_lease_limit: 1,
             normal_wait: HashMap::new(),
+            normal_snapshot_wait: None,
             #[cfg(test)]
             normal_trace: Arc::default(),
             building_bytes: 0,
@@ -490,6 +525,19 @@ impl Demo {
         }
     }
 
+    fn check_foreground_source_budget(
+        &self,
+        cells: usize,
+        snapshot_bytes_per_cell: usize,
+    ) -> Result<(), VoxelSceneError> {
+        check_foreground_budget(BudgetKind::Metadata, cells, self.page_limit())?;
+        check_foreground_budget(
+            BudgetKind::Snapshot,
+            cells.saturating_mul(snapshot_bytes_per_cell),
+            self.foreground_limits.snapshot_bytes,
+        )
+    }
+
     pub fn loading_policy(&self) -> LoadingPolicy {
         if self.render.is_progressive_loading() {
             LoadingPolicy::ProgressiveResident
@@ -510,6 +558,7 @@ impl Demo {
     ) -> Result<Vec<CellInputBatch>, VoxelSceneError> {
         let started = Instant::now();
         self.extraction_blocked = None;
+        self.retire_invalid_async_edit();
         self.pump_epochs()?;
         self.pump_normal(false)?;
         for index in 0..self.handles.len().min(self.logic.entities.len()) {
@@ -521,6 +570,10 @@ impl Demo {
             }
             self.render.instances.update_pose(handle, pose)?;
             self.render.instances.update_content(handle, revision)?;
+            if self.owns_async_edit(handle) {
+                self.host_stats.pending_skips += 1;
+                continue;
+            }
             if self
                 .pending
                 .get(&handle)
@@ -547,7 +600,7 @@ impl Demo {
             if geometry
                 .is_some_and(|g| g.revision == revision && g.config == self.render.build_config())
             {
-                self.normal_wait.remove(&handle);
+                self.remove_normal_wait(handle);
                 self.host_stats.stable_skips += 1;
                 continue;
             }
@@ -578,6 +631,7 @@ impl Demo {
         &mut self,
         camera: Option<&Camera>,
     ) -> Result<Vec<CellInputBatch>, VoxelSceneError> {
+        self.retire_invalid_async_edit();
         self.pump_normal(true)?;
         let started = Instant::now();
         self.extraction_blocked = None;
@@ -620,6 +674,10 @@ impl Demo {
             let Ok(instance) = self.render.instances.get(handle) else {
                 continue;
             };
+            if self.owns_async_edit(handle) {
+                self.host_stats.pending_skips += 1;
+                continue;
+            }
             if let Some(pending) = self.pending.get_mut(&handle)
                 && pending.target.config == self.render.build_config()
             {
@@ -946,7 +1004,8 @@ impl Demo {
     /// CPU content convergence, not completion of GPU upload/submission.
     pub fn is_converged(&self) -> bool {
         let stats = self.scheduler.stats();
-        self.pending.is_empty()
+        self.async_edit.is_none()
+            && self.pending.is_empty()
             && self.prefetch.is_empty()
             && self.retiring.is_empty()
             && self.staging.is_empty()
@@ -991,35 +1050,45 @@ impl Demo {
     }
 
     pub fn build(&mut self, requests: &[CellInputBatch]) -> Result<(), VoxelSceneError> {
-        self.schedule(requests)?;
+        let mut supplied = requests.iter().peekable();
+        let mut extracted = Vec::new().into_iter().peekable();
+        let mut snapshot_required = 0;
+        self.queue_build_pages(&mut supplied, &mut snapshot_required)?;
         let mut deadline = Instant::now() + Duration::from_secs(60);
         let mut completed = self.scheduler.stats().completed;
         loop {
             self.pump_retiring();
             self.pump_normal(true)?;
-            if self.pending.is_empty() {
-                let remaining = self.extract()?;
-                if remaining.is_empty() {
-                    if self.retiring.is_empty()
-                        && self.epochs.is_empty()
-                        && self.epoch_retiring.is_empty()
-                        && self.normal.is_empty()
-                        && self.normal_cancelling.is_empty()
-                        && self.normal_retiring.is_empty()
-                    {
-                        break;
-                    } else {
-                        if let Some(blocked) = self.budget_blocked {
-                            return Err(VoxelSceneError::BudgetBlocked(blocked));
-                        }
-                        if Instant::now() > deadline {
-                            return Err(VoxelSceneError::BuildTimeout);
-                        }
-                        std::thread::yield_now();
-                        continue;
-                    }
+            if supplied.peek().is_some() {
+                self.queue_build_pages(&mut supplied, &mut snapshot_required)?;
+            } else {
+                if extracted.peek().is_none() && self.pending.is_empty() {
+                    extracted = self.extract()?.into_iter().peekable();
                 }
-                self.schedule(&remaining)?;
+                if extracted.peek().is_some() {
+                    self.queue_build_pages(&mut extracted, &mut snapshot_required)?;
+                }
+            }
+            if self.pending.is_empty() {
+                if supplied.peek().is_none()
+                    && extracted.peek().is_none()
+                    && self.retiring.is_empty()
+                    && self.epochs.is_empty()
+                    && self.epoch_retiring.is_empty()
+                    && self.normal.is_empty()
+                    && self.normal_cancelling.is_empty()
+                    && self.normal_retiring.is_empty()
+                {
+                    break;
+                }
+                if let Some(blocked) = self.budget_blocked {
+                    return Err(VoxelSceneError::BudgetBlocked(blocked));
+                }
+                if Instant::now() > deadline {
+                    return Err(VoxelSceneError::BuildTimeout);
+                }
+                std::thread::yield_now();
+                continue;
             }
             let phase_budget = self.phase_budget;
             self.phase_budget = PhaseBudget {
@@ -1145,7 +1214,11 @@ impl Demo {
                     Err(error) => return Err(error),
                 }
                 match self.tick_builds(camera) {
-                    Err(VoxelSceneError::BudgetBlocked(reason)) => {
+                    // Normal discovery already checked this against its hard
+                    // ceiling. Other budget blocks retain deferred semantics.
+                    Err(VoxelSceneError::BudgetBlocked(reason))
+                        if self.normal_snapshot_hard_error() != Some(reason) =>
+                    {
                         self.budget_blocked = Some(reason);
                         Ok(())
                     }
@@ -1176,13 +1249,13 @@ impl Demo {
             self.foreground_limits.cells,
         )?;
         let completed = CellBatchTarget::from(&request);
-        self.build_foreground_request(&request)?;
+        self.build_foreground_request(&request, None)?;
         Ok(completed)
     }
 
     fn build_foreground(&mut self, requests: &[CellInputBatch]) -> Result<(), VoxelSceneError> {
         for request in requests {
-            self.build_foreground_request(request)?;
+            self.build_foreground_request(request, None)?;
         }
         Ok(())
     }
@@ -1190,42 +1263,23 @@ impl Demo {
     fn build_foreground_request(
         &mut self,
         request: &CellInputBatch,
+        exact_edit_index: Option<usize>,
     ) -> Result<(), VoxelSceneError> {
-        use voxel_render::scene::CellBuildPlan;
-
         if request.cells().is_empty() {
             return Ok(());
         }
-        let check = |kind, required, limit| {
-            if required > limit {
-                Err(VoxelSceneError::BudgetBlocked(BudgetBlocked {
-                    kind,
-                    required,
-                    limit,
-                }))
-            } else {
-                Ok(())
-            }
-        };
-        check(
-            BudgetKind::Metadata,
+        self.check_foreground_source_budget(
             request.cells().len(),
-            self.page_limit(),
+            CellBuildInput::local_retained_bytes(),
         )?;
-        let snapshot_bytes = request
-            .cells()
-            .len()
-            .saturating_mul(CellBuildInput::local_retained_bytes());
-        check(
-            BudgetKind::Snapshot,
-            snapshot_bytes,
-            self.foreground_limits.snapshot_bytes,
-        )?;
-        let model_index = self
-            .handles
-            .iter()
-            .position(|&handle| handle == request.entity())
-            .ok_or(VoxelSceneError::InvalidArtifact)?;
+        let model_index = if let Some(index) = exact_edit_index {
+            index
+        } else {
+            self.handles
+                .iter()
+                .position(|&handle| handle == request.entity())
+                .ok_or(VoxelSceneError::InvalidArtifact)?
+        };
         let source = self
             .epochs
             .get(&request.entity())
@@ -1235,28 +1289,12 @@ impl Demo {
         if request.revision() != source.version() {
             return Err(VoxelSceneError::SnapshotRevision);
         }
+        self.cancel_async_edit(request.entity());
         self.render
             .instances
             .update_content(request.entity(), request.revision())?;
         let inputs: Vec<_> = request.inputs().map(CellBuildInput::into_local).collect();
-        let plans = inputs
-            .iter()
-            .map(CellBuildPlan::for_input)
-            .collect::<Result<Vec<_>, VoxelSceneError>>()?;
-        let mut result_bytes = 0usize;
-        for plan in &plans {
-            check(
-                BudgetKind::Scratch,
-                plan.scratch_bytes,
-                self.foreground_limits.scratch_bytes,
-            )?;
-            result_bytes = checked_foreground_result_bytes(result_bytes, plan.result_bytes)?;
-        }
-        check(
-            BudgetKind::ResultBytes,
-            result_bytes,
-            self.foreground_limits.result_bytes,
-        )?;
+        let plans = foreground_worker::plan_inputs(&inputs, self.foreground_limits, None)?;
         let artifacts = foreground_worker::build_artifacts(&self.tasks.executor(), &inputs, plans)?;
         self.next_group = self
             .next_group
@@ -1272,6 +1310,23 @@ impl Demo {
             artifacts,
             inputs.iter(),
         )?;
+        if exact_edit_index.is_some() {
+            // This is the entire delta from the exact completed CPU baseline.
+            // Verify the same frozen members and shared boundaries as Deferred,
+            // then atomically advance both the cells and the entity watermark.
+            // Splitting this into publish_commit_group + finish_cell_epoch would
+            // allow the empty-cell promotion budget to fail *after* publication.
+            let model = &self.logic.entities[model_index].model;
+            self.render.accept_commit_group(&group, model)?;
+            let batch = voxel_render::scene::CellArtifactBatch::from_target(
+                target,
+                group.artifacts().to_vec(),
+            )?;
+            self.render.publish_cells(batch)?;
+            self.render.instances.record_build(request.entity())?;
+            self.publication.committed_groups += 1;
+            return Ok(());
+        }
         if let Some(epoch) = self.epochs.get(&request.entity()) {
             self.render
                 .stage_commit_group(epoch.id, group, &epoch.model)?;
@@ -1330,18 +1385,66 @@ impl Demo {
 
     pub fn schedule(&mut self, requests: &[CellInputBatch]) -> Result<(), VoxelSceneError> {
         for request in requests {
-            if let Some(pending) = self.pending.get_mut(&request.entity())
-                && pending.target.config == request.config()
-            {
-                pending.next |= pending.target.revision != request.revision();
-                continue;
-            }
-            self.withdraw(request.entity());
-            let pending = self.freeze_page(request)?;
-            self.pending.insert(request.entity(), pending);
+            self.schedule_page(request)?;
         }
         self.pump_preparation()?;
         Ok(())
+    }
+
+    fn schedule_page(&mut self, request: &CellInputBatch) -> Result<(), VoxelSceneError> {
+        if let Some(pending) = self.pending.get_mut(&request.entity())
+            && pending.target.config == request.config()
+        {
+            pending.next |= pending.target.revision != request.revision();
+            return Ok(());
+        }
+        self.withdraw(request.entity());
+        let pending = self.freeze_page(request)?;
+        self.pending.insert(request.entity(), pending);
+        Ok(())
+    }
+
+    /// The blocking driver owns its batch until all pages are admitted. The
+    /// public nonblocking schedule call still reports its admission error.
+    fn queue_build_pages<B: Borrow<CellInputBatch>>(
+        &mut self,
+        requests: &mut Peekable<impl Iterator<Item = B>>,
+        snapshot_required: &mut usize,
+    ) -> Result<(), VoxelSceneError> {
+        let mut outcome = Ok(());
+        while self.frozen_limit.saturating_sub(self.frozen_bytes) >= *snapshot_required
+            && let Some(request) = requests.peek()
+        {
+            match self.schedule_page(request.borrow()) {
+                Ok(()) => {
+                    requests.next();
+                    *snapshot_required = 0;
+                }
+                Err(VoxelSceneError::BudgetBlocked(blocked))
+                    if blocked.kind == BudgetKind::Snapshot
+                        && blocked.limit == self.frozen_limit =>
+                {
+                    // freeze_page reports both the resident bytes and this
+                    // attempt. Only the latter is required to retry this page.
+                    let required = blocked.required.saturating_sub(self.frozen_bytes);
+                    if self.frozen_bytes != 0 && required <= blocked.limit {
+                        *snapshot_required = required;
+                    } else {
+                        outcome = Err(VoxelSceneError::BudgetBlocked(BudgetBlocked {
+                            required,
+                            ..blocked
+                        }));
+                    }
+                    break;
+                }
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
+        // A blocked suffix must not prevent the admitted prefix from starting.
+        outcome.and(self.pump_preparation())
     }
 
     fn freeze_page(&mut self, request: &CellInputBatch) -> Result<PendingBuild, VoxelSceneError> {
@@ -1634,6 +1737,7 @@ impl Demo {
     }
 
     fn withdraw(&mut self, entity: RenderHandle) {
+        self.cancel_async_edit(entity);
         self.cancel_normal(entity);
         self.withdraw_pages(entity);
     }
@@ -1667,6 +1771,7 @@ impl Demo {
         budget: FrameBuildBudget,
     ) -> Result<(), VoxelSceneError> {
         self.budget_blocked = None;
+        self.retire_invalid_async_edit();
         self.clock = self.clock.saturating_add(1);
         self.pump_epochs()?;
         self.pump_normal(false)?;
@@ -2267,7 +2372,7 @@ impl Camera {
 mod tests {
     use super::*;
 
-    fn single_demo() -> Demo {
+    pub(super) fn single_demo() -> Demo {
         let mut demo = Demo::new(DEFAULT_SEED, DVec3::ZERO).unwrap();
         demo.set_loading_policy(LoadingPolicy::StrictAtomic);
         for &handle in &demo.handles[1..] {
@@ -2282,7 +2387,7 @@ mod tests {
         demo
     }
 
-    fn wait_prepared(demo: &mut Demo) {
+    pub(super) fn wait_prepared(demo: &mut Demo) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while demo
             .pending
@@ -2295,14 +2400,14 @@ mod tests {
         }
     }
 
-    fn active_revision(demo: &Demo) -> u64 {
+    pub(super) fn active_revision(demo: &Demo) -> u64 {
         let instance = demo.render.instances.get(demo.handles[0]).unwrap();
         instance
             .geometry
             .map_or(0, |handle| demo.render.geometry(handle).unwrap().revision)
     }
 
-    fn shared_plane_area(demo: &Demo, plane: f64) -> f64 {
+    pub(super) fn shared_plane_area(demo: &Demo, plane: f64) -> f64 {
         let instance = demo.render.instances.get(demo.handles[0]).unwrap();
         let geometry = demo.render.geometry(instance.geometry.unwrap()).unwrap();
         let mut area = 0.0;
@@ -2337,7 +2442,7 @@ mod tests {
         area
     }
 
-    fn drive_normal_async(demo: &mut Demo, camera: Option<&Camera>) {
+    pub(super) fn drive_normal_async(demo: &mut Demo, camera: Option<&Camera>) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !demo.is_converged() {
             let requests = demo.extract_with_camera(camera).unwrap();
@@ -2536,6 +2641,7 @@ mod tests {
         demo.normal.push(normal::Discovery {
             entity: demo.handles[0],
             config: demo.render.build_config(),
+            revision: demo.logic.entities[0].model.version(),
             reserve: 1,
             metadata: 0,
             metadata_identity: None,
@@ -3755,7 +3861,7 @@ mod tests {
         assert!(demo.pending.is_empty());
     }
 
-    fn foreground_edit_fixture() -> (Demo, u64) {
+    pub(super) fn foreground_edit_fixture() -> (Demo, u64) {
         let mut demo = single_demo();
         demo.logic.entities[0].model = VoxelModel::empty();
         let mut edit = demo.logic.entities[0].model.begin_edit();

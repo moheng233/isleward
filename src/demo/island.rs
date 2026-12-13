@@ -110,25 +110,55 @@ fn flight_pose(origin: DVec3, spec: EntitySpec, time: f64, index: usize) -> Rigi
     .unwrap()
 }
 
-fn terrain(seed: u32) -> VoxelModel {
+pub(crate) fn terrain(seed: u32) -> VoxelModel {
+    terrain_until(seed, || false).expect("uninterrupted terrain generation")
+}
+
+fn column(x: i32, y: i32, phase: f64) -> Option<(i32, i32)> {
+    let nx = f64::from(x + 32) / 2048.0;
+    let ny = f64::from(y + 32) / 1536.0;
+    let radial = nx * nx + ny * ny;
+    let coast = 0.91 + 0.06 * (nx * 11.0 + phase).sin() * (ny * 9.0).cos();
+    if radial >= coast {
+        return None;
+    }
+    let ridge = (1.0 - radial / coast).sqrt();
+    let top = (4.0 + 12.0 * ridge + 4.0 * (nx * 8.0 + phase).sin() * (ny * 7.0).cos()) as i32;
+    let bottom = (-4.0 - 59.0 * ridge.powi(3)) as i32;
+    Some((bottom, top))
+}
+
+/// Bound retained source Chunk leases, not the allocator, region index or render pages.
+pub(crate) fn source_reservation(seed: u32) -> u64 {
+    const { assert!(voxel::BLOCK_SIZE == 32) };
+    let phase = f64::from(seed % 997) * 0.01;
+    // Platform 4×4, two lanes 2×4, three trunks ≤2×2×2 and crowns ≤3×3×1.
+    // Include one extra platform for copy-on-write while an edit is published.
+    let mut blocks = 16 + 8 + 3 * (8 + 9) + 16;
+    for y in -24..24 {
+        for x in -32..32 {
+            if let Some((lo, hi)) = column(x * 64, y * 64, phase) {
+                blocks += 4 * (hi.div_euclid(32) - lo.div_euclid(32) + 1);
+            }
+        }
+    }
+    blocks as u64 * (voxel::Chunk::MAX_REQUESTED_OWNED_BYTES + 2 * size_of::<usize>()) as u64
+}
+
+pub(crate) fn terrain_until(seed: u32, cancelled: impl Fn() -> bool) -> Option<VoxelModel> {
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
     let phase = f64::from(seed % 997) * 0.01;
     for tile_y in -24..24 {
         for tile_x in -32..32 {
+            if cancelled() {
+                return None;
+            }
             let x = tile_x * 64;
             let y = tile_y * 64;
-            let nx = f64::from(x + 32) / 2048.0;
-            let ny = f64::from(y + 32) / 1536.0;
-            let radial = nx * nx + ny * ny;
-            let coast = 0.91 + 0.06 * (nx * 11.0 + phase).sin() * (ny * 9.0).cos();
-            if radial >= coast {
+            let Some((bottom, top)) = column(x, y, phase) else {
                 continue;
-            }
-            let ridge = (1.0 - radial / coast).sqrt();
-            let top =
-                (4.0 + 12.0 * ridge + 4.0 * (nx * 8.0 + phase).sin() * (ny * 7.0).cos()) as i32;
-            let bottom = (-4.0 - 59.0 * ridge.powi(3)) as i32;
+            };
             edit.fill(
                 IVec3::new(x, y, bottom),
                 IVec3::new(x + 63, y + 63, top - 5),
@@ -177,8 +207,11 @@ fn terrain(seed: u32) -> VoxelModel {
         )
         .unwrap();
     }
+    if cancelled() {
+        return None;
+    }
     edit.publish();
-    model
+    Some(model)
 }
 
 fn aircraft(material: u8) -> VoxelModel {

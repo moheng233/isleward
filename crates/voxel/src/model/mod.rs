@@ -55,7 +55,7 @@ mod slab;
 mod slot;
 
 pub use coord::{Aabb, I3, I3Ops, RegionKey};
-pub use edit::ModelEdit;
+pub use edit::{ModelEdit, PreparedEdit};
 pub use slot::Slot;
 
 use std::collections::VecDeque;
@@ -251,6 +251,7 @@ pub(crate) struct ModelHeader {
 /// 物理 / 射线 / 保存）以它为准，无需任何锁。
 #[derive(Debug, Clone)]
 pub struct ModelVersion {
+    predecessor: std::sync::Weak<ModelVersion>,
     pub(crate) storage: Storage,
     pub(crate) header: ModelHeader,
     /// 本版本相对前一版本的脏区块（有序去重）。
@@ -260,10 +261,16 @@ pub struct ModelVersion {
 }
 
 impl ModelVersion {
+    /// Exact one-step lineage for incremental consumers. Does not pin past storage.
+    pub fn follows(&self, base: &Arc<Self>) -> bool {
+        self.predecessor.as_ptr() == Arc::as_ptr(base)
+    }
+
     /// 空版本（内部构造）。
     pub(crate) fn empty() -> Self {
         Self {
             storage: Storage::empty(),
+            predecessor: std::sync::Weak::new(),
             header: ModelHeader::default(),
             dirty: DirtySet::default(),
             journal: ChangeJournal::default(),
@@ -481,6 +488,10 @@ impl VoxelModel {
     ///   `None`，调用方须退化为**全量**处理。
     pub fn dirty_blocks_between(&self, from: u64, to: &ModelVersion) -> Option<DirtyBlocks> {
         let to_v = to.version();
+        // Detached candidates have a journal, not an entry in this history.
+        if to_v > self.version() {
+            return None;
+        }
         if from >= to_v {
             return Some(DirtyBlocks {
                 inner: Vec::new().into_iter(),
@@ -506,6 +517,9 @@ impl VoxelModel {
         to: &ModelVersion,
         mut predicate: impl FnMut(I3) -> bool,
     ) -> Option<bool> {
+        if to.version() > self.version() {
+            return None;
+        }
         if from >= to.version() {
             return Some(false);
         }

@@ -218,6 +218,7 @@ impl ModelWork {
             WorkStorage::Unstarted => unreachable!("已排除"),
         };
         Some(ModelVersion {
+            predecessor: std::sync::Weak::new(),
             storage,
             header: ModelHeader {
                 version: new_version,
@@ -588,6 +589,49 @@ pub struct ModelEdit<'m> {
     pub(crate) work: ModelWork,
 }
 
+/// A detached, immutable successor. Preparing it neither changes the current
+/// snapshot nor appends history. Dropping it cancels the speculative work.
+#[must_use]
+pub struct PreparedEdit {
+    base: Arc<ModelVersion>,
+    next: Arc<ModelVersion>,
+    history: DirtySet,
+}
+
+impl PreparedEdit {
+    fn freeze(base: Arc<ModelVersion>, mut next: ModelVersion) -> Self {
+        next.predecessor = Arc::downgrade(&base);
+        Self {
+            base,
+            history: next.dirty.clone(),
+            next: Arc::new(next),
+        }
+    }
+
+    pub fn base(&self) -> &Arc<ModelVersion> {
+        &self.base
+    }
+
+    pub fn candidate(&self) -> &Arc<ModelVersion> {
+        &self.next
+    }
+
+    /// Call only after the authority validates deadline, identity and gameplay
+    /// constraints. A different snapshot, even at the same revision, is stale.
+    pub fn try_publish(self, model: &mut VoxelModel) -> bool {
+        if !Arc::ptr_eq(&model.current, &self.base) {
+            return false;
+        }
+        self.install(model);
+        true
+    }
+
+    fn install(self, model: &mut VoxelModel) {
+        model.log.push(self.next.version(), self.history);
+        model.current = self.next;
+    }
+}
+
 impl<'m> ModelEdit<'m> {
     /// 写入单个体素：任意实体局部坐标；同符号写入为无操作。
     ///
@@ -903,20 +947,73 @@ impl<'m> ModelEdit<'m> {
         }
     }
 
+    /// Freeze the result outside the authoritative model, ending the writer
+    /// borrow. An empty transaction has no successor to schedule.
+    pub fn prepare(self) -> Option<PreparedEdit> {
+        let next = self.work.finalize(&self.base)?;
+        Some(PreparedEdit::freeze(self.base, next))
+    }
+
     /// 发布：单次原子结算（Arc 替换当前版本）。
     ///
     /// 空事务（无实际写入）不产生新版本、版本号不递增。
     pub fn publish(self) {
         let Self { model, base, work } = self;
         if let Some(version) = work.finalize(&base) {
-            // 脏区块历史随版本发布（环形缓冲，最旧条目自动淘汰）。
-            model
-                .log
-                .push(version.header.version, version.dirty.clone());
-            model.current = Arc::new(version);
+            PreparedEdit::freeze(base, version).install(model);
         }
     }
 
     /// 放弃编辑：不发布，base 版本原样保留。
     pub fn discard(self) {}
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    fn place(model: &mut VoxelModel, p: I3) -> PreparedEdit {
+        let mut edit = model.begin_edit();
+        edit.set(p, Symbol::new(1, 1)).unwrap();
+        edit.prepare().unwrap()
+    }
+
+    #[test]
+    fn preparation_is_invisible_and_commit_preserves_exact_identity_and_history() {
+        let mut m = VoxelModel::empty();
+        let base = m.snapshot();
+        assert!(m.begin_edit().prepare().is_none());
+        drop(place(&mut m, I3::X));
+        let p = place(&mut m, I3::ZERO);
+        let next = p.candidate().clone();
+        assert!(Arc::ptr_eq(&base, &m.snapshot()));
+        assert_eq!(m.occupied_voxels(), 0);
+        assert!(m.symbol_at(I3::ZERO).is_air());
+        assert!(!next.symbol_at(I3::ZERO).is_air());
+        assert!(p.try_publish(&mut m));
+        assert!(Arc::ptr_eq(&next, &m.snapshot()));
+        assert_eq!(
+            m.dirty_blocks_between(0, &next)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [I3::ZERO]
+        );
+        let future = place(&mut m, I3::Y);
+        assert!(m.dirty_blocks_between(1, future.candidate()).is_none());
+        assert_eq!(m.any_dirty_between(1, future.candidate(), |_| true), None);
+        assert!(base.symbol_at(I3::ZERO).is_air());
+    }
+
+    #[test]
+    fn same_revision_foreign_base_and_intervening_edits_reject_stale_candidates() {
+        let mut m = VoxelModel::empty();
+        let mut other = VoxelModel::empty();
+        assert!(!place(&mut m, I3::X).try_publish(&mut other));
+        let stale = place(&mut m, I3::X);
+        assert!(place(&mut m, I3::Y).try_publish(&mut m));
+        let current = m.snapshot();
+        assert!(!stale.try_publish(&mut m));
+        assert!(Arc::ptr_eq(&current, &m.snapshot()));
+        assert!(m.symbol_at(I3::X).is_air());
+    }
 }

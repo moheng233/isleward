@@ -29,7 +29,7 @@ pub use input::{
 };
 pub use kernel::{BuildCancellation, CellBuildPlan, CellMesher, KernelStats, ScratchMemory};
 pub use publication::{
-    CellCommitGroup, CellStore, CommitGroupId, FACE_OFFSETS, PreparedEpochCommit,
+    CellCommitGroup, CellStore, CommitGroupId, FACE_OFFSETS, FrozenCellEdit, PreparedEpochCommit,
     PreparedStagingDiscovery, StagingDiscoveryWork, StagingEpochId, StagingPrepareWork,
     StagingRetirementWork, StagingStatus,
 };

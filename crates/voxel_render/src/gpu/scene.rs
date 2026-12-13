@@ -1,5 +1,7 @@
 //! Budgeted GPU residency and scene draw submission.
 
+mod batch_uniforms;
+mod prepare_profile;
 mod residency;
 #[cfg(test)]
 mod tests;
@@ -10,7 +12,10 @@ use std::collections::HashSet;
 use bootstarp_render::scene::{Frustum, RenderHandle, RigidPose};
 use glam::{DMat4, DVec3, Mat4, Vec3};
 
-use self::residency::{FrameEntity, Residency, UNIFORM_BYTES, entity_key};
+use self::batch_uniforms::{CellUniform, UNIFORM_BYTES, UniformPages};
+use self::prepare_profile::{PhaseProfiler, PreparePhase, PrepareRecorder};
+use self::residency::{FrameEntity, Residency, entity_key};
+pub use self::{batch_uniforms::BatchUniformLayout, prepare_profile::PrepareProfile};
 use super::{GBuffer, RectDrawPipeline, TemplateDrawPipeline, arena::GeometryStream};
 use crate::scene::{CellCoord, METERS_PER_VOXEL, VoxelScene, VoxelSceneError};
 
@@ -38,7 +43,20 @@ pub struct ResidencyStats {
     /// Actual `queue.write_buffer` geometry bytes enqueued by this prepare.
     /// These bytes are not draw-ready until their submission has completed.
     pub uploaded_bytes_this_frame: u64,
+    /// Actual uniform queue payload, including any in-payload alignment padding.
     pub uniform_bytes_this_frame: u64,
+    /// Logical Cell uniforms packed; at most one per visible Cell.
+    pub uniform_writes_this_frame: u64,
+    /// Actual instance-uniform queue writes (shared and dedicated buffers).
+    pub uniform_write_calls_this_frame: u64,
+    /// Shared pages backing active or not-yet-released retired Cells.
+    pub uniform_batch_pages: usize,
+    /// Allocated slots in those pages, including retired but not building Cells.
+    pub uniform_batch_used_slots: u64,
+    /// Active or retired Cells using dedicated buffers because the pool is full.
+    pub uniform_pool_fallback_cells: u64,
+    /// Writes to those fallback buffers in this prepare.
+    pub uniform_pool_fallback_writes_this_frame: u64,
     /// Requested aligned arena ranges by owning state; no double-counting of reused Cells.
     pub active_bytes: u64,
     pub building_bytes: u64,
@@ -47,7 +65,8 @@ pub struct ResidencyStats {
     pub arena_bytes: u64,
     pub arena_pages: usize,
     pub arena_page_creations: u64,
-    /// Active and retired per-Cell uniforms; no uniforms are allocated while building.
+    /// Backing capacity (whole shared pages plus dedicated buffers), not VRAM use.
+    /// Includes active and retired Cells; no uniforms are allocated while building.
     pub resident_uniform_bytes: u64,
     /// Supplied live entities whose current CPU publication is not active on GPU.
     pub pending_entities: usize,
@@ -101,13 +120,29 @@ impl SceneRenderer {
     }
 
     pub fn with_limits(device: &wgpu::Device, limits: ResidencyLimits) -> Self {
+        Self::with_uniform_mode(device, limits, false)
+    }
+
+    /// Opt in to batched instance uniforms; geometry admission is unchanged.
+    pub fn new_with_batched_uniforms(device: &wgpu::Device) -> Self {
+        Self::with_limits_and_batched_uniforms(device, ResidencyLimits::default())
+    }
+
+    pub fn with_limits_and_batched_uniforms(
+        device: &wgpu::Device,
+        limits: ResidencyLimits,
+    ) -> Self {
+        Self::with_uniform_mode(device, limits, true)
+    }
+
+    fn with_uniform_mode(device: &wgpu::Device, limits: ResidencyLimits, batch: bool) -> Self {
         Self {
             rect: RectDrawPipeline::new_direct(device),
             template: TemplateDrawPipeline::new(device),
             wireframe: None,
             wireframe_enabled: false,
             limits,
-            residency: Residency::new(device, limits),
+            residency: Residency::new(device, limits, batch),
             draw_list: Vec::new(),
             draw_cells: HashSet::new(),
             uniform_view: None,
@@ -117,6 +152,13 @@ impl SceneRenderer {
             uploads: 0,
             visible_cells: 0,
         }
+    }
+
+    pub fn batch_uniform_layout(&self) -> Option<BatchUniformLayout> {
+        self.residency
+            .uniform_pages
+            .as_ref()
+            .map(UniformPages::layout)
     }
 
     pub fn stats(&self) -> ResidencyStats {
@@ -143,6 +185,20 @@ impl SceneRenderer {
 
     pub fn cell_is_visible(&self, entity: RenderHandle, cell: CellCoord) -> bool {
         self.draw_cells.contains(&(entity, cell))
+    }
+
+    /// Entities with Cells selected by the last prepare, once per arena page.
+    /// This is draw-list membership, not pixel visibility; an entity can recur
+    /// on another page. Skip grouped Cells without re-walking them.
+    pub fn draw_list_entity_runs(&self) -> impl Iterator<Item = RenderHandle> + '_ {
+        let mut remaining = self.draw_list.as_slice();
+        std::iter::from_fn(move || {
+            let &(page, entity, _) = remaining.first()?;
+            // `prepare` sorts by (page, entity key, Cell coordinate).
+            let end = remaining.partition_point(|&(p, e, _)| p == page && e == entity);
+            remaining = &remaining[end..];
+            Some(entity)
+        })
     }
 
     pub fn set_wireframe(&mut self, device: &wgpu::Device, enabled: bool) {
@@ -172,10 +228,58 @@ impl SceneRenderer {
         camera: DVec3,
         view_projection: DMat4,
     ) -> Result<(), VoxelSceneError> {
+        self.prepare_frame(
+            device,
+            queue,
+            scene,
+            entities,
+            camera,
+            view_projection,
+            &mut (),
+        )
+    }
+
+    /// Same frame preparation and submission protocol as [`Self::prepare`],
+    /// with opt-in CPU wall-clock phase measurements for a successful frame.
+    pub fn prepare_profiled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &VoxelScene,
+        entities: &[RenderHandle],
+        camera: DVec3,
+        view_projection: DMat4,
+    ) -> Result<PrepareProfile, VoxelSceneError> {
+        let mut profiler = PhaseProfiler::new();
+        self.prepare_frame(
+            device,
+            queue,
+            scene,
+            entities,
+            camera,
+            view_projection,
+            &mut profiler,
+        )?;
+        Ok(profiler.finish())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_frame<P: PrepareRecorder>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &VoxelScene,
+        entities: &[RenderHandle],
+        camera: DVec3,
+        view_projection: DMat4,
+        profiler: &mut P,
+    ) -> Result<(), VoxelSceneError> {
         self.draw_list.clear();
         self.draw_cells.clear();
         self.visible_cells = 0;
         self.stats.visible_cells = 0;
+        profiler.end(PreparePhase::DrawList);
+
         self.stats.uploaded_bytes_this_frame = 0;
         self.stats.uniform_bytes_this_frame = 0;
         let mut frames: Vec<_> = entities
@@ -212,6 +316,7 @@ impl SceneRenderer {
             .map(|active| active.cells.len())
             .sum::<usize>();
         let (pending_entities, blocked_entities) = self.residency.counts(&frames, epoch);
+        let uniform_pages = self.residency.uniform_pages.as_ref();
         self.stats = ResidencyStats {
             active_bytes,
             building_bytes,
@@ -219,7 +324,13 @@ impl SceneRenderer {
             arena_bytes: self.residency.arena.page_bytes(),
             arena_pages: self.residency.arena.page_count(),
             arena_page_creations: self.residency.arena.page_creations(),
-            resident_uniform_bytes: active_cells as u64 * UNIFORM_BYTES + retired_uniforms,
+            resident_uniform_bytes: uniform_pages.map_or(
+                active_cells as u64 * UNIFORM_BYTES + retired_uniforms,
+                UniformPages::resident_bytes,
+            ),
+            uniform_batch_pages: uniform_pages.map_or(0, UniformPages::page_count),
+            uniform_batch_used_slots: uniform_pages.map_or(0, UniformPages::used_slots),
+            uniform_pool_fallback_cells: uniform_pages.map_or(0, UniformPages::fallback_cells),
             pending_entities,
             blocked_entities,
             active_cells,
@@ -229,6 +340,7 @@ impl SceneRenderer {
         self.uploaded_cells += cells;
         self.uploads += batches;
         self.stats.uploaded_bytes_this_frame = uploaded_bytes;
+        profiler.end(PreparePhase::Residency);
 
         let uniform_view = (camera, view_projection);
         if self.uniform_view != Some(uniform_view) {
@@ -239,7 +351,47 @@ impl SceneRenderer {
                 .expect("view generation exhausted");
         }
         let frustum = Frustum::from_view_projection(view_projection);
+        profiler.end(PreparePhase::FrustumTraversal);
         let view = view_projection.as_mat4().to_cols_array_2d();
+        profiler.end(PreparePhase::UniformPack);
+
+        let result = self.prepare_draw_cells(queue, frames, camera, frustum, view, profiler);
+        profiler.end(PreparePhase::FrustumTraversal);
+        if let Some(pages) = &mut self.residency.uniform_pages {
+            // All writes before the flush are to dedicated fallback buffers.
+            self.stats.uniform_pool_fallback_writes_this_frame =
+                self.stats.uniform_write_calls_this_frame;
+            if self.stats.uniform_writes_this_frame != 0 {
+                // Even on a traversal error, flush staged writes for the
+                // Cells already visited, just as the dedicated path does.
+                let (calls, bytes) = pages.flush(queue, profiler);
+                self.stats.uniform_write_calls_this_frame += calls;
+                self.stats.uniform_bytes_this_frame += bytes;
+                profiler.end(PreparePhase::UniformPack);
+            }
+        }
+        result?;
+        self.draw_list
+            .sort_unstable_by_key(|&(page, handle, coord)| {
+                (page, entity_key(handle), coord.0.to_array())
+            });
+        profiler.end(PreparePhase::DrawSort);
+        self.visible_cells = self.draw_list.len();
+        self.stats.visible_cells = self.visible_cells;
+        profiler.visible(self.visible_cells);
+        profiler.end(PreparePhase::DrawList);
+        Ok(())
+    }
+
+    fn prepare_draw_cells(
+        &mut self,
+        queue: &wgpu::Queue,
+        frames: Vec<FrameEntity<'_>>,
+        camera: DVec3,
+        frustum: Frustum,
+        view: [[f32; 4]; 4],
+        profiler: &mut impl PrepareRecorder,
+    ) -> Result<(), VoxelSceneError> {
         for frame in frames {
             let Some(active) = self.residency.active.get_mut(&frame.handle) else {
                 continue;
@@ -254,6 +406,9 @@ impl SceneRenderer {
             {
                 continue;
             }
+            // All of these Cells are visited on a successful prepare, even
+            // those rejected by the bounds test. Count once per entity.
+            profiler.traverse(active.cells.len());
             for (&coord, cell) in &mut active.cells {
                 let cell_pose = RigidPose::new(
                     relative_pose.transform_point(coord.origin_meters()),
@@ -262,10 +417,13 @@ impl SceneRenderer {
                 if !frustum.intersects(cell.local_bounds.transformed(cell_pose)) {
                     continue;
                 }
-                // Each cell records the last values actually written, not the
-                // last frame in which its entity was visible. Culled cells can
-                // lag until next used; new allocations start uninitialized.
-                if cell.uniform_generation != generation {
+                // Record only values written (or staged for the flush before
+                // prepare returns), not the last frame the entity was visible.
+                // Culled cells can lag; new allocations start uninitialized.
+                let needs_uniform = cell.uniform_generation != generation;
+                profiler.end(PreparePhase::FrustumTraversal);
+                if needs_uniform {
+                    profiler.pack_uniform();
                     let matrix = frame.pose.relative_matrix(camera, coord.origin_meters())
                         * Mat4::from_scale(Vec3::splat(METERS_PER_VOXEL as f32));
                     let data = RectDrawPipeline::instance_uniform_data(
@@ -273,21 +431,34 @@ impl SceneRenderer {
                         [0.0; 4],
                         matrix.to_cols_array_2d(),
                     );
-                    queue.write_buffer(&cell.uniform, 0, bytemuck::cast_slice(&data));
+                    let bytes = bytemuck::cast_slice(&data);
+                    self.stats.uniform_writes_this_frame += 1;
+                    match &cell.uniform {
+                        CellUniform::Dedicated(buffer) => {
+                            profiler.end(PreparePhase::UniformPack);
+                            queue.write_buffer(buffer, 0, bytes);
+                            profiler.end(PreparePhase::QueueWrite);
+                            profiler.write_queue(bytes.len());
+                            self.stats.uniform_write_calls_this_frame += 1;
+                            self.stats.uniform_bytes_this_frame += bytes.len() as u64;
+                        }
+                        CellUniform::Paged(slot) => {
+                            self.residency
+                                .uniform_pages
+                                .as_mut()
+                                .expect("paged cell must have a uniform pool")
+                                .stage(*slot, bytes);
+                            profiler.end(PreparePhase::UniformPack);
+                        }
+                    }
                     cell.uniform_generation = generation;
-                    self.stats.uniform_bytes_this_frame += UNIFORM_BYTES;
                 }
                 self.draw_list
                     .push((cell.allocation.page_id(), frame.handle, coord));
                 self.draw_cells.insert((frame.handle, coord));
+                profiler.end(PreparePhase::DrawList);
             }
         }
-        self.draw_list
-            .sort_unstable_by_key(|&(page, handle, coord)| {
-                (page, entity_key(handle), coord.0.to_array())
-            });
-        self.visible_cells = self.draw_list.len();
-        self.stats.visible_cells = self.visible_cells;
         Ok(())
     }
 
@@ -302,6 +473,16 @@ impl SceneRenderer {
     }
 
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &GBuffer) {
+        self.draw_with_timestamp_writes(encoder, target, None);
+    }
+
+    /// Draw the same GBuffer pass with optional pass-boundary timestamps.
+    pub fn draw_with_timestamp_writes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &GBuffer,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let colors = target.color_attachments(wgpu::Color::BLACK);
         let depth = target.depth_attachment();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -309,7 +490,7 @@ impl SceneRenderer {
             color_attachments: &colors,
             depth_stencil_attachment: Some(depth),
             occlusion_query_set: None,
-            timestamp_writes: None,
+            timestamp_writes,
             multiview_mask: None,
         });
         self.draw_cells(&mut pass, &self.rect, &self.template);

@@ -11,16 +11,18 @@ use bootstarp_render::scene::{Bounds, GeometryHandle, RenderHandle, RigidPose};
 use crate::{
     gpu::{
         RectDrawPipeline, TemplateDrawPipeline,
-        abi::DrawUniform,
         arena::{ArenaError, GeometryAllocation, GeometryArena, GeometryStream},
     },
     scene::{CellCoord, EntityGeometry, MeshArtifact, VoxelSceneError},
 };
 
-use super::{ResidencyBlock, ResidencyBlockReason, ResidencyLimits, upload};
+use super::{
+    ResidencyBlock, ResidencyBlockReason, ResidencyLimits,
+    batch_uniforms::{CellUniform, UNIFORM_BYTES, UniformPages},
+    upload,
+};
 
 type Completion = Arc<AtomicBool>;
-pub(super) const UNIFORM_BYTES: u64 = std::mem::size_of::<DrawUniform>() as u64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Publication {
@@ -65,7 +67,7 @@ pub(super) struct GpuCell {
     pub revision: u64,
     pub local_bounds: Bounds,
     pub allocation: GeometryAllocation,
-    pub uniform: wgpu::Buffer,
+    pub uniform: CellUniform,
     pub uniform_generation: u64,
     pub rect_bind: Option<wgpu::BindGroup>,
     pub template_bind: Option<wgpu::BindGroup>,
@@ -80,16 +82,13 @@ impl GpuCell {
         rect: &RectDrawPipeline,
         template: &TemplateDrawPipeline,
         entry: BuildingCell,
+        uniform_pages: &mut Option<UniformPages>,
     ) -> Self {
         let BuildingCell {
             source, allocation, ..
         } = entry;
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene cell uniform"),
-            size: UNIFORM_BYTES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform = CellUniform::new(device, uniform_pages);
+        let bind_uniform = || uniform.binding(uniform_pages.as_ref());
         let keys = || {
             arena
                 .binding(&allocation, GeometryStream::Keys)
@@ -98,17 +97,11 @@ impl GpuCell {
         let rect_bind = arena
             .binding(&allocation, GeometryStream::Rects)
             .map(|rects| {
-                rect.create_direct_range_bind_group(
-                    device,
-                    uniform.as_entire_buffer_binding(),
-                    rects,
-                    keys(),
-                )
+                rect.create_direct_range_bind_group(device, bind_uniform(), rects, keys())
             });
         let index_count = source.template.indices.len() as u32;
-        let template_bind = (index_count != 0).then(|| {
-            template.create_range_bind_group(device, uniform.as_entire_buffer_binding(), keys())
-        });
+        let template_bind = (index_count != 0)
+            .then(|| template.create_range_bind_group(device, bind_uniform(), keys()));
         Self {
             source: Arc::downgrade(&source),
             revision: source.identity().revision,
@@ -224,10 +217,10 @@ impl Retired {
         }
     }
 
-    fn into_allocation(self) -> GeometryAllocation {
+    fn into_resources(self) -> (GeometryAllocation, Option<CellUniform>) {
         match self {
-            Self::Cell(cell) => cell.allocation,
-            Self::Upload(allocation) => allocation,
+            Self::Cell(cell) => (cell.allocation, Some(cell.uniform)),
+            Self::Upload(allocation) => (allocation, None),
         }
     }
 }
@@ -248,6 +241,7 @@ struct Blocked {
 pub(super) struct Residency {
     pub arena: GeometryArena,
     pub active: HashMap<RenderHandle, Active>,
+    pub uniform_pages: Option<UniformPages>,
     building: Option<Building>,
     blocked: HashMap<RenderHandle, Blocked>,
     retiring: Vec<Retired>,
@@ -258,10 +252,11 @@ pub(super) struct Residency {
 }
 
 impl Residency {
-    pub fn new(device: &wgpu::Device, limits: ResidencyLimits) -> Self {
+    pub fn new(device: &wgpu::Device, limits: ResidencyLimits, batch_uniforms: bool) -> Self {
         Self {
             arena: GeometryArena::new(device, limits.max_arena_pages, limits.max_arena_bytes),
             active: HashMap::new(),
+            uniform_pages: batch_uniforms.then(|| UniformPages::new(device)),
             building: None,
             blocked: HashMap::new(),
             retiring: Vec::new(),
@@ -312,7 +307,11 @@ impl Residency {
         {
             let batch = self.retired.pop_front().expect("front was checked");
             for cell in batch.cells {
-                self.arena.release(cell.into_allocation());
+                let (allocation, uniform) = cell.into_resources();
+                if let (Some(pages), Some(uniform)) = (&mut self.uniform_pages, uniform) {
+                    pages.release(uniform);
+                }
+                self.arena.release(allocation);
             }
             self.capacity_epoch += 1;
         }
@@ -377,7 +376,14 @@ impl Residency {
         }
         for cell in build.changed {
             let coord = cell.source.cell;
-            let gpu = GpuCell::new(device, &self.arena, rect, template, cell);
+            let gpu = GpuCell::new(
+                device,
+                &self.arena,
+                rect,
+                template,
+                cell,
+                &mut self.uniform_pages,
+            );
             if let Some(previous) = active.cells.insert(coord, gpu) {
                 self.retiring.push(Retired::Cell(previous));
             }

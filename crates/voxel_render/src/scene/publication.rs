@@ -10,15 +10,15 @@ pub(crate) use store::EntityCellMap;
 
 // CPU publication protocol. Upload completion must revalidate.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak, atomic::AtomicUsize};
 
 use bootstarp_render::scene::{GeometryHandle, RenderHandle, SceneError};
 use glam::IVec3;
 use voxel::{ModelVersion, VoxelModel};
 
 use super::{
-    BoundarySamples, CELL_EDGE, CellArtifactBatch, CellBatchTarget, CellCoord, CellDependencies,
-    EntityGeometry, MeshArtifact, VoxelScene, VoxelSceneError,
+    BoundarySamples, CELL_EDGE, CellArtifactBatch, CellBatchTarget, CellBuildInput, CellCoord,
+    CellDependencies, ContentBaseline, EntityGeometry, MeshArtifact, VoxelScene, VoxelSceneError,
 };
 
 pub const FACE_OFFSETS: [IVec3; 6] = [
@@ -120,7 +120,142 @@ impl CellCommitGroup {
     }
 }
 
+/// Complete, boundary-closed delta of a single model transaction, witnessed by
+/// the scene. Unlike a caller-constructed group/target, it certifies closure
+/// coverage. It pins only each Cell's seven slots, not the model snapshot.
+pub struct FrozenCellEdit {
+    target: CellBatchTarget,
+    inputs: Vec<CellBuildInput>,
+    baseline_geometry: GeometryHandle,
+    scene: Weak<AtomicUsize>,
+    version: Weak<ModelVersion>,
+    config_epoch: u64,
+    progressive: bool,
+}
+
+impl FrozenCellEdit {
+    pub fn inputs(&self) -> &[CellBuildInput] {
+        &self.inputs
+    }
+
+    pub fn matches_configuration(&self, scene: &VoxelScene) -> bool {
+        self.target.config == scene.build_config()
+            && self.config_epoch == scene.render_config_epoch()
+            && self.progressive == scene.is_progressive_loading()
+    }
+}
+
 impl VoxelScene {
+    fn exact_edit_geometry(
+        &self,
+        baseline: ContentBaseline,
+    ) -> Result<GeometryHandle, VoxelSceneError> {
+        self.instances
+            .get(baseline.entity)?
+            .geometry
+            .filter(|&handle| {
+                self.geometry(handle).is_some_and(|geometry| {
+                    geometry.entity == baseline.entity
+                        && geometry.revision == baseline.revision
+                        && geometry.config == baseline.config
+                })
+            })
+            .ok_or(VoxelSceneError::BaselineMismatch)
+    }
+
+    /// Captures the same bounded closure as the synchronous edit adapter. The
+    /// coordinator must give it exclusive publication ownership for this entity
+    /// until it is published or discarded, just like a frozen Deferred page.
+    pub fn capture_frozen_cell_edit(
+        &mut self,
+        entity: RenderHandle,
+        model: &VoxelModel,
+        source_revision: u64,
+        limit: usize,
+        snapshot_limit: usize,
+    ) -> Result<FrozenCellEdit, VoxelSceneError> {
+        let snapshot = model.snapshot();
+        if source_revision.checked_add(1) != Some(snapshot.version())
+            || snapshot.journal().source_revision != source_revision
+        {
+            return Err(VoxelSceneError::EditHistoryMissing);
+        }
+        let baseline_geometry = self.exact_edit_geometry(ContentBaseline {
+            entity,
+            revision: source_revision,
+            config: self.build_config(),
+        })?;
+        let request = self.cell_edit_input(entity, model, source_revision, limit)?;
+        // The ticket still holds the frozen slots while the worker retains all
+        // localized Cells. Admit their combined upper bound before freezing.
+        let snapshot_bytes = request.cells().len().saturating_mul(
+            CellBuildInput::frozen_retained_bytes_upper_bound()
+                .saturating_add(CellBuildInput::local_retained_bytes()),
+        );
+        if snapshot_bytes > snapshot_limit {
+            return Err(VoxelSceneError::BudgetBlocked(super::BudgetBlocked {
+                kind: super::BudgetKind::Snapshot,
+                required: snapshot_bytes,
+                limit: snapshot_limit,
+            }));
+        }
+        Ok(FrozenCellEdit {
+            target: CellBatchTarget::from(&request),
+            inputs: request.frozen_inputs().collect(),
+            baseline_geometry,
+            scene: Arc::downgrade(&self.input_ledger),
+            version: Arc::downgrade(&snapshot),
+            config_epoch: self.render_config_epoch(),
+            progressive: self.is_progressive_loading(),
+        })
+    }
+
+    /// Publishes the entire witnessed delta and its completed CPU watermark in
+    /// one mutation. `model` is the current model of the same entity lineage;
+    /// replacing a lineage requires a new render handle. Its observed revision
+    /// may lead this frozen group, but is never rolled back or used to stamp it.
+    pub fn publish_frozen_cell_edit(
+        &mut self,
+        edit: FrozenCellEdit,
+        sequence: u64,
+        artifacts: Vec<Arc<MeshArtifact>>,
+        model: &VoxelModel,
+    ) -> Result<GeometryHandle, VoxelSceneError> {
+        if !edit.matches_configuration(self) {
+            return Err(VoxelSceneError::ConfigurationMismatch);
+        }
+        if !Weak::ptr_eq(&edit.scene, &Arc::downgrade(&self.input_ledger)) {
+            return Err(VoxelSceneError::BaselineMismatch);
+        }
+        let target = edit.target;
+        let baseline = target.baseline.ok_or(VoxelSceneError::BaselineMismatch)?;
+        if self.exact_edit_geometry(baseline)? != edit.baseline_geometry {
+            return Err(VoxelSceneError::BaselineMismatch);
+        }
+        let (entity, revision, config) = (target.entity, target.revision, target.config);
+        if baseline.revision.checked_add(1) != Some(revision)
+            || revision > model.version()
+            || (revision == model.version()
+                && !Weak::ptr_eq(&edit.version, &Arc::downgrade(&model.snapshot())))
+        {
+            return Err(VoxelSceneError::SnapshotRevision);
+        }
+        if target.cells.is_empty() {
+            return Err(VoxelSceneError::InvalidArtifact);
+        }
+        let group = CellCommitGroup::from_frozen(
+            CommitGroupId { entity, sequence },
+            target,
+            artifacts,
+            edit.inputs.iter(),
+        )?;
+        self.instances.update_content(entity, model.version())?;
+        self.accept_commit_group(&group, model)?;
+        // Do not split this into publish_commit_group + finish_cell_epoch:
+        // empty-cell promotion could then fail after an otherwise valid delta.
+        self.apply_cell_delta(entity, revision, config, group.batch.artifacts)
+    }
+
     pub fn active_cell(&self, entity: RenderHandle, cell: CellCoord) -> Option<&Arc<MeshArtifact>> {
         self.committed_cells
             .get(&(entity, cell))
@@ -670,6 +805,199 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    const FROZEN_EDIT_POINT: IVec3 = IVec3::new(31, 5, 5);
+    const FROZEN_EDIT_CELLS: [CellCoord; 2] = [CellCoord(IVec3::ZERO), CellCoord(IVec3::X)];
+
+    fn frozen_edit_baseline() -> (VoxelScene, VoxelModel, RenderHandle, GeometryHandle) {
+        let mut scene = VoxelScene::default();
+        let entity = scene.register(LogicalEntityId(119), pose()).unwrap();
+        let mut model = VoxelModel::empty();
+        let solid = voxel::Symbol::new(1, 1);
+        write(&mut model, FROZEN_EDIT_POINT, solid);
+        write(&mut model, FROZEN_EDIT_POINT + IVec3::X, solid);
+        let input = scene.cell_input_batch(entity, &model).unwrap();
+        let geometry = scene
+            .publish_commit_group(group(&input, 1), &model)
+            .unwrap();
+        scene
+            .finish_cell_epoch(&CellBatchTarget::from(&input))
+            .unwrap();
+        (scene, model, entity, geometry)
+    }
+
+    fn frozen_edit_artifacts(edit: &FrozenCellEdit) -> Vec<Arc<MeshArtifact>> {
+        assert_eq!(edit.inputs().len(), FROZEN_EDIT_CELLS.len());
+        edit.inputs()
+            .iter()
+            .cloned()
+            .map(|input| {
+                assert!(input.is_frozen());
+                Arc::new(build_mesh_artifact(&input.into_local()).unwrap())
+            })
+            .collect()
+    }
+
+    fn frozen_edit_published_cells(
+        scene: &VoxelScene,
+        entity: RenderHandle,
+    ) -> [Arc<MeshArtifact>; 2] {
+        FROZEN_EDIT_CELLS.map(|cell| Arc::clone(scene.active_cell(entity, cell).unwrap()))
+    }
+
+    #[test]
+    fn exact_frozen_edit_cannot_cross_scene_or_same_revision_snapshot() {
+        let (mut scene, mut model, entity, geometry) = frozen_edit_baseline();
+        let (mut other, _, other_entity, other_geometry) = frozen_edit_baseline();
+        assert_eq!((other_entity, other_geometry), (entity, geometry));
+        let capture_revision = model.version();
+        let before = frozen_edit_published_cells(&scene, entity);
+        let other_before = frozen_edit_published_cells(&other, entity);
+        let mut same_number = model.clone();
+        write(&mut model, FROZEN_EDIT_POINT, voxel::Symbol::AIR);
+        write(
+            &mut same_number,
+            FROZEN_EDIT_POINT,
+            voxel::Symbol::new(1, 2),
+        );
+        assert_eq!(same_number.version(), model.version());
+
+        let edit = scene
+            .capture_frozen_cell_edit(entity, &model, capture_revision, 4, usize::MAX)
+            .unwrap();
+        let artifacts = frozen_edit_artifacts(&edit);
+        assert!(matches!(
+            other.publish_frozen_cell_edit(edit, 2, artifacts, &model),
+            Err(VoxelSceneError::BaselineMismatch)
+        ));
+        assert_eq!(other.geometry(geometry).unwrap().revision, capture_revision);
+        assert!(
+            other_before
+                .iter()
+                .zip(frozen_edit_published_cells(&other, entity))
+                .all(|(before, after)| Arc::ptr_eq(before, &after))
+        );
+
+        let edit = scene
+            .capture_frozen_cell_edit(entity, &model, capture_revision, 4, usize::MAX)
+            .unwrap();
+        let artifacts = frozen_edit_artifacts(&edit);
+        assert!(matches!(
+            scene.publish_frozen_cell_edit(edit, 2, artifacts, &same_number),
+            Err(VoxelSceneError::SnapshotRevision)
+        ));
+        assert_eq!(scene.geometry(geometry).unwrap().revision, capture_revision);
+        assert!(
+            before
+                .iter()
+                .zip(frozen_edit_published_cells(&scene, entity))
+                .all(|(before, after)| Arc::ptr_eq(before, &after))
+        );
+    }
+
+    #[test]
+    fn exact_frozen_edit_requires_all_witnessed_members_and_current_config_epoch() {
+        let (mut scene, mut model, entity, geometry) = frozen_edit_baseline();
+        let source = model.version();
+        let before = frozen_edit_published_cells(&scene, entity);
+        write(&mut model, FROZEN_EDIT_POINT, voxel::Symbol::AIR);
+        let required = FROZEN_EDIT_CELLS.len()
+            * (CellBuildInput::frozen_retained_bytes_upper_bound()
+                + CellBuildInput::local_retained_bytes());
+        assert!(matches!(
+            scene.capture_frozen_cell_edit(entity, &model, source, 4, required - 1),
+            Err(VoxelSceneError::BudgetBlocked(super::super::BudgetBlocked {
+                kind: super::super::BudgetKind::Snapshot,
+                required: bytes,
+                limit,
+            })) if bytes == required && limit == required - 1
+        ));
+        let capture = |scene: &mut VoxelScene| {
+            scene
+                .capture_frozen_cell_edit(entity, &model, source, 4, required)
+                .unwrap()
+        };
+
+        let edit = capture(&mut scene);
+        let mut missing = frozen_edit_artifacts(&edit);
+        missing.pop();
+        assert!(matches!(
+            scene.publish_frozen_cell_edit(edit, 2, missing, &model),
+            Err(VoxelSceneError::InvalidArtifact)
+        ));
+
+        let edit = capture(&mut scene);
+        let other_origin = capture(&mut scene);
+        let wrong = frozen_edit_artifacts(&other_origin);
+        assert!(matches!(
+            scene.publish_frozen_cell_edit(edit, 2, wrong, &model),
+            Err(VoxelSceneError::InvalidArtifact)
+        ));
+
+        let edit = capture(&mut scene);
+        let artifacts = frozen_edit_artifacts(&edit);
+        let config = scene.build_config();
+        scene
+            .set_build_config(super::super::BuildConfig {
+                revision: config.revision + 1,
+                ..config
+            })
+            .unwrap();
+        scene.set_build_config(config).unwrap();
+        assert!(matches!(
+            scene.publish_frozen_cell_edit(edit, 2, artifacts, &model),
+            Err(VoxelSceneError::ConfigurationMismatch)
+        ));
+        assert_eq!(scene.geometry(geometry).unwrap().revision, source);
+        assert!(
+            before
+                .iter()
+                .zip(frozen_edit_published_cells(&scene, entity))
+                .all(|(before, after)| Arc::ptr_eq(before, &after))
+        );
+    }
+
+    #[test]
+    fn exact_frozen_edit_can_advance_a_complete_older_cpu_watermark() {
+        let (mut scene, mut model, entity, geometry) = frozen_edit_baseline();
+        let source = model.version();
+        write(&mut model, FROZEN_EDIT_POINT, voxel::Symbol::AIR);
+        let target = model.version();
+        let version = Arc::downgrade(&model.snapshot());
+        let edit = scene
+            .capture_frozen_cell_edit(entity, &model, source, 4, usize::MAX)
+            .unwrap();
+        let artifacts = frozen_edit_artifacts(&edit);
+        write(&mut model, FROZEN_EDIT_POINT, voxel::Symbol::new(1, 1));
+        assert!(
+            version.upgrade().is_none(),
+            "witness must not pin a model version"
+        );
+        let logical = model.version();
+        scene.instances.update_content(entity, logical).unwrap();
+
+        let strict =
+            CellArtifactBatch::from_target(edit.target.clone(), artifacts.clone()).unwrap();
+        assert!(matches!(
+            scene.publish_cells(strict),
+            Err(VoxelSceneError::Scene(SceneError::RevisionRegression))
+        ));
+        assert_eq!(scene.geometry(geometry).unwrap().revision, source);
+
+        let still = scene
+            .publish_frozen_cell_edit(edit, 2, artifacts, &model)
+            .unwrap();
+        assert_eq!(still, geometry);
+        assert_eq!(scene.geometry(geometry).unwrap().revision, target);
+        assert_eq!(scene.instances.get(entity).unwrap().revision, logical);
+        let [left, right] = frozen_edit_published_cells(&scene, entity);
+        assert_eq!(
+            (left.identity().revision, right.identity().revision),
+            (target, target)
+        );
+        assert!(left.is_empty());
+        assert!(!right.is_empty());
     }
 
     #[test]

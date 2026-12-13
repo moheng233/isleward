@@ -6,6 +6,8 @@ use voxel::{Shape, Symbol, VoxelModel, model::Aabb};
 use voxel_render::scene::CellCoord;
 
 mod harbor;
+pub(crate) mod placement;
+pub(crate) mod pressure;
 
 pub use super::DEFAULT_SEED;
 use super::{Camera, Demo, DemoWorld, EntitySpec, LogicEntity, TICK_SECONDS};
@@ -162,7 +164,7 @@ impl Replay {
         camera: &mut Camera,
         tick: u64,
     ) -> Result<(), String> {
-        self.advance(world, camera, tick, LAST_TICK)
+        self.advance(world, camera, tick, LAST_TICK, true)
     }
 
     /// 延长工业港飞行，不外推相机关键帧，也不循环执行编辑脚本。
@@ -176,7 +178,7 @@ impl Replay {
         if self.harbor_fleet.is_none() || tick <= LAST_TICK {
             return Err("expected harbor flight after the original route".into());
         }
-        self.advance(world, camera, tick, deadline)
+        self.advance(world, camera, tick, deadline, true)
     }
 
     fn advance(
@@ -185,6 +187,7 @@ impl Replay {
         camera: &mut Camera,
         tick: u64,
         deadline: u64,
+        scripted_wall: bool,
     ) -> Result<(), String> {
         if tick == self.last_tick {
             return Ok(());
@@ -211,7 +214,7 @@ impl Replay {
             .entities
             .get_mut(SHIP_INDEX)
             .ok_or("GS0 ship missing")?;
-        if let Some(event) = edit_event(tick) {
+        if scripted_wall && let Some(event) = edit_event(tick) {
             edit_wall(&mut ship.model, tick, event)?;
         }
         ship.pose = pose;

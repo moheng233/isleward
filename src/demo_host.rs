@@ -50,6 +50,7 @@ mod gs0_timing;
 mod headless;
 mod metrics;
 mod options;
+pub mod workshop;
 use capture::{CaptureTarget, FrameReadbacks, SurfaceBlit};
 use gpu_replay::CompilePrepareSample;
 use options::{CameraMode, RunOptions};
@@ -167,6 +168,7 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
         case 29u: { return vec3f(0.07, 0.28, 0.11); }
         case 30u: { return vec3f(0.08, 0.60, 0.73); }
         case 31u: { return vec3f(1.0, 0.45, 0.08); }
+        case 32u: { return vec3f(0.52, 0.62, 0.67); }
         default: { return fallback; }
     }
 }

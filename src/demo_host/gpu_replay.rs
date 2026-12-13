@@ -1,16 +1,19 @@
 //! Deterministic GS0.1/2 replay of the authoritative voxel worlds through GPU compilation.
 
 mod evidence;
+mod hologram;
 mod loading;
+mod orders;
 mod roam;
 mod tour;
 
 pub(super) const TOUR_END: u64 = tour::END;
 pub(super) const ROAM_END: u64 = roam::END;
 
-use std::{path::PathBuf, time::Instant};
+use placement::Action;
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
-use super::options::IslandMode;
+use super::options::{IslandMode, OrderMode};
 use bootstarp_render::{
     GameResult,
     scene::{LogicalEntityId, RigidPose},
@@ -21,7 +24,7 @@ use voxel_render::gpu::compiled::{GpuScene, SceneEntity, SceneStats, StreamPlan}
 
 use crate::demo::{
     Camera, DEFAULT_SEED, DemoWorld,
-    gs0::{EDIT_TICKS, KEYFRAMES, LAST_TICK, Replay, SHIP_INDEX},
+    gs0::{EDIT_TICKS, KEYFRAMES, LAST_TICK, Replay, SHIP_INDEX, placement, pressure},
     island,
 };
 
@@ -82,6 +85,10 @@ struct Island {
 #[derive(Clone, Copy)]
 enum CapturePlan {
     Disabled,
+    Staged(Action),
+    FleetOrders,
+    Pressure,
+    PressureReverse,
     Loading { stress: bool },
     Tour,
     Roam,
@@ -94,6 +101,13 @@ impl CapturePlan {
     fn ticks(self) -> &'static [u64] {
         match self {
             Self::Disabled => &[],
+            Self::FleetOrders => &[59, 75, 90, 135, 150, 270, 325, 330],
+            Self::Staged(Action::Place) => &[89, 90, 96, 105, 119, 120, 121, 150],
+            Self::Staged(Action::Dismantle) => &[120, 149, 150, 158, 165, 179, 180, 181],
+            Self::Staged(Action::Destroy) => &[149, 150, 165, 170, 185, 190, 209, 210],
+            Self::Pressure | Self::PressureReverse => {
+                &[0, 119, 120, 121, 360, 599, 600, pressure::END]
+            }
             Self::Tour => tour::CAPTURES,
             Self::Roam => roam::CAPTURES,
             Self::RoamEdits => roam::EDIT_CAPTURES,
@@ -107,6 +121,12 @@ impl CapturePlan {
     fn name(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
+            Self::FleetOrders => "fleet_orders",
+            Self::Staged(Action::Place) => "placement",
+            Self::Staged(Action::Dismantle) => "dismantle",
+            Self::Staged(Action::Destroy) => "damage",
+            Self::Pressure => "edit_pressure",
+            Self::PressureReverse => "edit_pressure_reverse",
             Self::Tour => "island_tour",
             Self::Roam => "island_roam",
             Self::RoamEdits => "island_roam_edits",
@@ -126,7 +146,12 @@ impl CapturePlan {
                 })
             }
             Self::Keyframes { harbor } => capture_name(tick, harbor),
-            Self::Edits | Self::RoamEdits => self
+            Self::Staged(_)
+            | Self::FleetOrders
+            | Self::Edits
+            | Self::RoamEdits
+            | Self::Pressure
+            | Self::PressureReverse => self
                 .ticks()
                 .contains(&tick)
                 .then(|| format!("tick_{tick:03}_edit.{EXTENSION}")),
@@ -145,9 +170,13 @@ impl Scenario {
         &self.world.entities[SHIP_INDEX]
     }
 
-    fn verify_publication(&self, scene: &GpuScene, tick: u64) -> GameResult {
+    fn verify_publication(&self, scene: &GpuScene, tick: u64, late_placement: bool) -> GameResult {
         for entity in &self.world.entities {
-            let expected = entity.model.version();
+            let expected = if late_placement && entity.identity == self.ship().identity {
+                entity.model.version() - 1
+            } else {
+                entity.model.version()
+            };
             let actual = scene.draw_revision(entity.identity);
             if actual != Some(expected) {
                 return Err(fail(format_args!(
@@ -162,6 +191,13 @@ impl Scenario {
 
 struct GpuReplay {
     scenario: Scenario,
+    staged: Option<Action>,
+    fleet_orders: Option<Box<orders::ReplayOrders>>,
+    preview: Option<hologram::Hologram>,
+    order: Option<placement::Order>,
+    placement_plan: Option<(Arc<voxel::ModelVersion>, StreamPlan)>,
+    pressure: Option<pressure::Workload>,
+    last_tick: u64,
     loader: Option<Loader>,
     mode: IslandMode,
     renderer: GpuScene,
@@ -197,12 +233,21 @@ impl GpuReplay {
         scenario: Scenario,
     ) -> GameResult<Self> {
         let mode = options.island;
-        let requested_frames = options.frames.unwrap_or(mode.last_tick() + 1);
+        let last_tick = options.last_tick();
+        let requested_frames = options.frames.unwrap_or(last_tick + 1);
         let loader = (mode != IslandMode::Off)
             .then(|| Loader::new(scenario.world.origin, mode))
             .transpose()?;
         let capture_plan = if options.capture_dir.is_none() {
             CapturePlan::Disabled
+        } else if options.fleet_orders.is_some() {
+            CapturePlan::FleetOrders
+        } else if let Some(route) = options.staged {
+            CapturePlan::Staged(route)
+        } else if options.pressure.is_some() && options.capture_edits {
+            CapturePlan::PressureReverse
+        } else if options.pressure.is_some() {
+            CapturePlan::Pressure
         } else if options.capture_edits && mode == IslandMode::Roam {
             CapturePlan::RoamEdits
         } else if options.capture_edits {
@@ -230,7 +275,7 @@ impl GpuReplay {
             device.features(),
             window,
         );
-        let renderer = match GpuScene::with_workspace(
+        let mut renderer = match GpuScene::with_workspace(
             device,
             options.gpu_input,
             options.gpu_wave_depth,
@@ -249,12 +294,23 @@ impl GpuReplay {
                 return Err(error);
             }
         };
+        if options.precise {
+            renderer.enable_precise_edits().map_err(fail)?;
+        }
         let fixed_output = FixedOutput::new(device, target);
         let timing = options
             .gpu_timing
             .then(|| GpuTiming::new(device, adapter, requested_frames));
         Ok(Self {
             scenario,
+            staged: options.staged,
+            fleet_orders: options.fleet_orders.map(orders::ReplayOrders::new),
+            preview: (options.staged.is_some() || options.fleet_orders.is_some())
+                .then(|| hologram::Hologram::new(device)),
+            order: None,
+            placement_plan: None,
+            pressure: options.pressure.map(pressure::Pressure::workload),
+            last_tick,
             loader,
             mode,
             renderer,
@@ -310,7 +366,27 @@ impl GpuReplay {
             loader.append(&mut entities);
         }
         let island = self.loader.as_ref().and_then(Loader::candidate);
-        let result = if self.gpu_gate {
+        let result = if let Some(orders) = &self.fleet_orders
+            && orders.mode != OrderMode::Sync
+        {
+            self.renderer.prepare_scheduled(
+                device,
+                queue,
+                &entities,
+                (camera.position, view_projection),
+                (orders.mode == OrderMode::Paced).then_some(self.frames.len() as u64),
+                orders.targets(),
+            )
+        } else if let Some((_, plan)) = &self.placement_plan {
+            self.renderer.prepare_streaming(
+                device,
+                queue,
+                &entities,
+                camera.position,
+                view_projection,
+                (self.scenario.ship().identity, plan),
+            )
+        } else if self.gpu_gate {
             self.renderer
                 .prepare_gated(
                     device,
@@ -337,6 +413,12 @@ impl GpuReplay {
         };
         self.peaks.observe(&self.renderer.stats());
         let published = result.map_err(|error| fail(format_args!("GPU Scene prepare: {error}")))?;
+        if published && let Some((source, _)) = &self.placement_plan {
+            if !Arc::ptr_eq(source, &self.scenario.ship().model.snapshot()) {
+                return Err(fail("staged edit published before CPU authority"));
+            }
+            self.placement_plan = None;
+        }
         if let Some(loader) = &mut self.loader {
             loader.prepared(&self.renderer, published)?;
         }
@@ -356,6 +438,11 @@ impl GpuReplay {
             slot,
             |encoder, gbuffer, stamps| {
                 self.renderer.draw_with_timestamps(encoder, gbuffer, stamps);
+            },
+            |encoder, gbuffer, view| {
+                if let Some(preview) = &self.preview {
+                    preview.draw(encoder, gbuffer, view);
+                }
             },
         )
     }
@@ -391,7 +478,7 @@ impl FixedReplay for GpuReplay {
         let stats = self.renderer.stats();
         self.warmup_gpu_scene = Some(stats);
         prepared?;
-        self.scenario.verify_publication(&self.renderer, 0)?;
+        self.scenario.verify_publication(&self.renderer, 0, false)?;
         if stats.chunks == 0 || (stats.quads == 0 && stats.slopes == 0) {
             return Err(fail("initial GPU snapshot has no geometry"));
         }
@@ -425,12 +512,30 @@ impl FixedReplay for GpuReplay {
             world,
             camera,
         } = &mut self.scenario;
-        if tick <= LAST_TICK {
-            replay.step_world(world, camera, tick)
+        let pressure = if let Some(orders) = &mut self.fleet_orders {
+            orders
+                .logic
+                .step(replay, world, camera, tick)
+                .map_err(fail)?;
+            None
+        } else if let Some(route) = self.staged {
+            placement::step(route, &mut self.order, replay, world, camera, tick).map_err(fail)?;
+            None
+        } else if let Some(work) = &self.pressure {
+            let sample = work.step(replay, world, camera, tick).map_err(fail)?;
+            if matches!(self.capture_plan, CapturePlan::PressureReverse) {
+                pressure::reverse_view(world, camera, tick);
+            }
+            Some(sample)
         } else {
-            replay.extend_harbor(world, camera, tick, self.mode.last_tick())
-        }
-        .map_err(fail)?;
+            if tick <= LAST_TICK {
+                replay.step_world(world, camera, tick)
+            } else {
+                replay.extend_harbor(world, camera, tick, self.last_tick)
+            }
+            .map_err(fail)?;
+            None
+        };
         let island_edit = if self.mode.has_catalogue() {
             if tick > LAST_TICK {
                 if self.mode == IslandMode::Roam {
@@ -450,9 +555,28 @@ impl FixedReplay for GpuReplay {
         let logical_done_offset_ns = ns(base, logic_done);
         let mut edit_event = None;
         if previous_revision != logical_revision {
-            edit_event = EDIT_TICKS
-                .iter()
-                .find_map(|&(at, event)| (at == tick).then_some(event));
+            edit_event = if let Some(orders) = &self.fleet_orders {
+                orders.logic.committed[0].map(Action::event)
+            } else if let Some(route) = self.staged {
+                Some(
+                    if tick == placement::DUE {
+                        Action::Place
+                    } else {
+                        route
+                    }
+                    .event(),
+                )
+            } else if pressure.is_some() {
+                Some(if tick % 2 == 1 {
+                    "roof_cut"
+                } else {
+                    "roof_repair"
+                })
+            } else {
+                EDIT_TICKS
+                    .iter()
+                    .find_map(|&(at, event)| (at == tick).then_some(event))
+            };
             self.edits.push(AppliedEdit {
                 tick,
                 event: edit_event,
@@ -465,6 +589,34 @@ impl FixedReplay for GpuReplay {
         self.incomplete_tick = Some((tick, "gpu_prepare"));
         let gpu_before_prepare = self.renderer.stats();
         let prepare_start = Instant::now();
+        if let Some(orders) = &mut self.fleet_orders {
+            orders.reconcile(&self.scenario.world)?;
+        }
+        if self.staged.is_some() {
+            let current = ship.model.snapshot();
+            // Keep a late committed plan until drawn. Retract a cancelled or
+            // superseded speculative plan even if both targets have the same revision.
+            if let Some((target, _)) = &self.placement_plan
+                && !Arc::ptr_eq(target, &current)
+                && !self
+                    .order
+                    .as_ref()
+                    .is_some_and(|o| Arc::ptr_eq(target, o.prepared().candidate()))
+            {
+                self.placement_plan = None;
+            }
+            if self.placement_plan.is_none() {
+                if self.renderer.draw_revision(ship_id) != Some(logical_revision) {
+                    self.placement_plan = Some((current, StreamPlan::new(&ship.model)));
+                } else if let Some(order) = &self.order {
+                    let edit = order.prepared();
+                    self.placement_plan = Some((
+                        edit.candidate().clone(),
+                        StreamPlan::for_edit(ship_id, edit),
+                    ));
+                }
+            }
+        }
         let mut load = match &mut self.loader {
             Some(loader) if self.mode == IslandMode::Roam => loader.roam_step(
                 device,
@@ -486,11 +638,69 @@ impl FixedReplay for GpuReplay {
         }
         let load_host_ns = prepare_start.elapsed().as_nanos();
         self.prepare(device, queue)?;
+        if let Some(preview) = &mut self.preview {
+            if let Some(orders) = &mut self.fleet_orders {
+                orders.acknowledge(&self.scenario.world, &self.renderer)?;
+                preview.update(
+                    queue,
+                    &self.scenario.camera,
+                    tick,
+                    orders.previews(&self.scenario.world),
+                );
+            } else {
+                let patch = (self.placement_plan.is_some() || self.order.is_some()).then(|| {
+                    (
+                        self.scenario.ship().pose,
+                        placement::CELL.into(),
+                        self.order.as_ref(),
+                    )
+                });
+                preview.update(queue, &self.scenario.camera, tick, patch);
+            }
+        }
         let prepared = Instant::now();
         self.incomplete_tick = Some((tick, "gpu_publication"));
-        let publication = self.scenario.verify_publication(&self.renderer, tick);
-        let latest_geometry_published = publication.is_ok();
-        publication?;
+        let late_placement = self
+            .placement_plan
+            .as_ref()
+            .is_some_and(|(target, _)| Arc::ptr_eq(target, &self.scenario.ship().model.snapshot()));
+        let fleet_sample = if let Some(orders) = &self.fleet_orders {
+            Some(orders.sample(
+                &self.scenario.world,
+                &self.renderer,
+                self.preview.as_ref().unwrap().len(),
+            )?)
+        } else {
+            self.scenario
+                .verify_publication(&self.renderer, tick, late_placement)?;
+            None
+        };
+        let latest_geometry_published = !late_placement
+            && fleet_sample
+                .as_ref()
+                .is_none_or(|s| s.rows.iter().all(|r| r[1] == r[2]));
+        let placement = self.staged.map(|_| evidence::PlacementSample {
+            occupied: !self
+                .scenario
+                .ship()
+                .model
+                .symbol_at(placement::CELL)
+                .is_air(),
+            action: self.order.as_ref().map(placement::Order::action),
+            flash: self.order.as_ref().map_or(0.0, |o| o.flash(tick)),
+            held: self.renderer.stream_awaiting_commit(),
+            syncing: late_placement,
+        });
+        let pressure = pressure.map(|sample| {
+            let unconfirmed = self
+                .scenario
+                .world
+                .entities
+                .iter()
+                .filter(|e| self.renderer.published_revision(e.identity) != Some(e.model.version()))
+                .count();
+            (sample, unconfirmed)
+        });
         let gpu = self.renderer.stats();
         if self.mode.has_catalogue() {
             load.tour.third = self.renderer.published_revision(tour::THIRD);
@@ -554,6 +764,9 @@ impl FixedReplay for GpuReplay {
         }
         self.frames.push(FrameSample {
             tick,
+            fleet_sample,
+            placement,
+            pressure,
             island_revision: self.renderer.draw_revision(ISLAND_ID),
             second_revision: self.renderer.published_revision(loading::SECOND),
             load,
@@ -595,8 +808,25 @@ impl FixedReplay for GpuReplay {
             return Ok(());
         };
         let aborted = matches!(end, ReplayEnd::WindowClosed);
-        let full_script = self.frames.len() as u64 == self.mode.last_tick() + 1;
+        let full_script = self.frames.len() as u64 == self.last_tick + 1;
         let run = match end {
+            ReplayEnd::FrameLimit
+                if full_script
+                    && self
+                        .fleet_orders
+                        .as_ref()
+                        .is_some_and(|o| !o.complete(&self.scenario.world)) =>
+            {
+                Err(fail("unfinished fleet orders"))
+            }
+            ReplayEnd::FrameLimit
+                if full_script
+                    && let Some(route) = self.staged
+                    && (self.placement_plan.is_some()
+                        || self.scenario.ship().model.version() != route.final_revision()) =>
+            {
+                Err(fail("placement did not finish by end of replay"))
+            }
             ReplayEnd::FrameLimit
                 if full_script
                     && self

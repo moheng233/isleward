@@ -274,6 +274,7 @@ impl FixedOutput {
             &GBuffer,
             Option<wgpu::RenderPassTimestampWrites<'_>>,
         ),
+        overlay: impl FnOnce(&mut wgpu::CommandEncoder, &GBuffer, &wgpu::TextureView),
     ) -> wgpu::CommandBuffer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("GS0 fixed frame"),
@@ -290,6 +291,7 @@ impl FixedOutput {
         draw(&mut encoder, &self.gbuffer, begin);
         self.resolve
             .draw_with_timestamp_writes(&mut encoder, self.target.view(), resolve_end);
+        overlay(&mut encoder, &self.gbuffer, self.target.view());
         if let Some(surface) = surface {
             surface.blit.encode(
                 &mut encoder,
@@ -497,6 +499,7 @@ impl ReplayHost {
                 self.renderer
                     .draw_with_timestamp_writes(encoder, gbuffer, stamps);
             },
+            |_, _, _| {},
         )
     }
 

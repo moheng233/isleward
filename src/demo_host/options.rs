@@ -2,7 +2,7 @@ use bootstarp_render::BootError;
 use std::{path::PathBuf, time::Duration};
 use voxel_render::gpu::compiled::{DEFAULT_WAVE_DEPTH, InputMode, WorkspaceMode};
 
-use crate::demo::gs0::LAST_TICK;
+use crate::demo::gs0::{LAST_TICK, placement::Action};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum CameraMode {
@@ -46,6 +46,13 @@ impl IslandMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrderMode {
+    Sync,
+    Burst,
+    Paced,
+}
+
 #[derive(Debug)]
 pub(super) struct RunOptions {
     pub replay: bool,
@@ -56,6 +63,10 @@ pub(super) struct RunOptions {
     pub gpu_wave_depth: usize,
     pub gpu_workspace: WorkspaceMode,
     pub gpu_gate: bool,
+    pub precise: bool,
+    pub staged: Option<Action>,
+    pub fleet_orders: Option<OrderMode>,
+    pub pressure: Option<crate::demo::gs0::pressure::Pressure>,
     pub island: IslandMode,
     pub fleet: Option<usize>,
     pub gpu_timing: bool,
@@ -85,6 +96,10 @@ impl Default for RunOptions {
             gpu_wave_depth: DEFAULT_WAVE_DEPTH,
             gpu_workspace: WorkspaceMode::default(),
             gpu_gate: false,
+            precise: false,
+            staged: None,
+            fleet_orders: None,
+            pressure: None,
             island: IslandMode::Off,
             fleet: None,
             gpu_timing: false,
@@ -119,6 +134,11 @@ pub(super) const HELP: &str = "Isleward GPU voxel demo\n\
   --island-roam                       GPU harbor: motion-driven residency and reversals, ticks 0..4232\n\
   --gs0 --offscreen                   same GPU passes without a window or present\n\
   --gpu-gate                          GS0: device-selected incremental draws, deferred receipts\n\
+  --place-voxel                       GPU GS0: 30-tick roof placement, precompile then commit\n\
+  --dismantle-voxel                   GPU GS0: place, then scan and dismantle over 30 ticks\n\
+  --damage-voxel                      GPU GS0: place, then flash red three times before destruction\n\
+  --edit-pressure N:KIND              GS0 fleet 100: 1|10|32|33|100 and local|spread|seam, 600 edits\n\
+  --precise-edits                     Packed pressure: pooled GPU sparse patches (without Gate)\n\
   --gpu-input packed|raw              D1 and GS0 GPU mesh input (default packed)\n\
                                         packed: compact voxel upload and GPU neighborhood assembly\n\
                                         raw: CPU-assembled voxel halos, still GPU mesh compilation\n\
@@ -126,7 +146,7 @@ pub(super) const HELP: &str = "Isleward GPU voxel demo\n\
   --gpu-wave-depth 1|2                 D1 and GS0 in-flight compile wave limit (default 2)\n\
   --gpu-workspace bounded|worst        D1 and GS0 output reservation (default bounded)\n\
                                          incompatible with --headless or --legacy-meshcell\n\
-  --capture-edits                     GPU GS0 + --capture-dir only; replace keyframes with edit comparisons\n\
+  --capture-edits                     GPU GS0 + --capture-dir only; edit comparisons (pressure: reverse roof view)\n\
   --gpu-timing                        GS0.2 only; calibrated GPU render timestamps, incompatible with capture\n\
                                         omit for the no-query control run\n\
   --gs0 --legacy-meshcell             explicit historical CPU mesh compilation + GPU rasterization\n\
@@ -147,6 +167,14 @@ pub(super) const HELP: &str = "Isleward GPU voxel demo\n\
   CPU example: cargo run --release --example d1_demo -- --headless --until-converged --camera moving --pace-60hz --timeout-seconds 120 --stable-seconds 2";
 
 impl RunOptions {
+    pub fn last_tick(&self) -> u64 {
+        if self.pressure.is_some() {
+            crate::demo::gs0::pressure::END
+        } else {
+            self.island.last_tick()
+        }
+    }
+
     pub fn gpu_workspace_name(&self) -> &'static str {
         match self.gpu_workspace {
             WorkspaceMode::WorstCase => "worst",
@@ -188,6 +216,45 @@ impl RunOptions {
                     options.replay = true;
                 }
                 "--gs0" => options.gs0 = true,
+                "--fleet-orders" | "--fleet-orders-sync" | "--fleet-orders-burst" => {
+                    if options
+                        .fleet_orders
+                        .replace(match argument.as_str() {
+                            "--fleet-orders-sync" => OrderMode::Sync,
+                            "--fleet-orders-burst" => OrderMode::Burst,
+                            _ => OrderMode::Paced,
+                        })
+                        .is_some()
+                    {
+                        return Err(BootError::Config("select one fleet order replay".into()));
+                    }
+                }
+                "--place-voxel" | "--dismantle-voxel" | "--damage-voxel" => {
+                    if options.staged.is_some() {
+                        return Err(BootError::Config("select one staged voxel replay".into()));
+                    }
+                    options.staged = Some(match argument.as_str() {
+                        "--place-voxel" => Action::Place,
+                        "--dismantle-voxel" => Action::Dismantle,
+                        _ => Action::Destroy,
+                    });
+                }
+                "--precise-edits" => options.precise = true,
+                "--edit-pressure" => {
+                    if options.pressure.is_some() {
+                        return Err(BootError::Config("duplicate --edit-pressure".into()));
+                    }
+                    options.pressure = Some(
+                        crate::demo::gs0::pressure::Pressure::parse(&value()?).ok_or_else(
+                            || {
+                                BootError::Config(
+                                    "expected --edit-pressure 1|10|32|33|100:local|spread|seam"
+                                        .into(),
+                                )
+                            },
+                        )?,
+                    );
+                }
                 "--gpu-gate" => {
                     if options.gpu_gate {
                         return Err(BootError::Config("duplicate --gpu-gate".into()));
@@ -353,6 +420,9 @@ impl RunOptions {
             (explicit_gpu_wave_depth, "--gpu-wave-depth"),
             (explicit_gpu_workspace, "--gpu-workspace"),
             (options.gpu_gate, "--gpu-gate"),
+            (options.staged.is_some(), "staged voxel replay"),
+            (options.fleet_orders.is_some(), "fleet orders"),
+            (options.pressure.is_some(), "--edit-pressure"),
         ] {
             for (enabled, incompatible) in [
                 (options.headless, "--headless"),
@@ -364,6 +434,41 @@ impl RunOptions {
                     )));
                 }
             }
+        }
+        if options.fleet_orders.is_some()
+            && (options.fleet != Some(100) || options.staged.is_some())
+        {
+            return Err(BootError::Config(
+                "fleet orders require --fleet 100 without a single voxel route".into(),
+            ));
+        }
+        if (options.staged.is_some() || options.fleet_orders.is_some())
+            && (!options.gs0
+                || options.pressure.is_some()
+                || options.island != IslandMode::Off
+                || options.capture_edits
+                || options.gpu_gate)
+        {
+            return Err(BootError::Config("staged voxel replay requires GPU --gs0 without --gpu-gate, --capture-edits, island loading or pressure".into()));
+        }
+        if options.pressure.is_some()
+            && (!options.gs0
+                || options.fleet != Some(100)
+                || !matches!(options.island, IslandMode::Off | IslandMode::Live))
+        {
+            return Err(BootError::Config(
+                "--edit-pressure requires GPU --gs0 --fleet 100, optional --load-island".into(),
+            ));
+        }
+        if options.precise
+            && (options.pressure.is_none()
+                || options.gpu_gate
+                || options.gpu_input != InputMode::Packed
+                || options.legacy_meshcell)
+        {
+            return Err(BootError::Config(
+                "--precise-edits requires packed pressure without Gate".into(),
+            ));
         }
         if !options.gs0 && options.gpu_gate {
             return Err(BootError::Config("--gpu-gate requires --gs0".into()));
@@ -437,7 +542,7 @@ impl RunOptions {
                     "--gs0 cannot be combined with D1 --headless, --replay, --window-check or CPU verification options".into(),
                 ));
             }
-            let limit = options.island.last_tick() + 1;
+            let limit = options.last_tick() + 1;
             if options.frames.is_some_and(|count| count > limit) {
                 return Err(BootError::Config(format!(
                     "--gs0 --frames must be in 1..={limit}"
@@ -473,6 +578,90 @@ mod tests {
     use super::*;
     fn parse(args: &[&str]) -> Result<RunOptions, BootError> {
         RunOptions::parse(args.iter().map(|s| (*s).to_owned()))
+    }
+    #[test]
+    fn fleet_order_comparison_is_exclusive() {
+        for (flag, mode) in [
+            ("--fleet-orders", OrderMode::Paced),
+            ("--fleet-orders-sync", OrderMode::Sync),
+            ("--fleet-orders-burst", OrderMode::Burst),
+        ] {
+            let base = ["--gs0", "--fleet", "100", flag];
+            assert_eq!(parse(&base).unwrap().fleet_orders, Some(mode));
+            assert!(parse(&["--gs0", "--fleet", "10", flag]).is_err());
+            for extra in [
+                "--fleet-orders-sync",
+                "--damage-voxel",
+                "--legacy-meshcell",
+                "--gpu-gate",
+                "--load-island",
+            ] {
+                assert!(parse(&[base.as_slice(), &[extra]].concat()).is_err());
+            }
+        }
+    }
+    #[test]
+    fn placement_has_an_independent_timeline() {
+        for (flag, route) in [
+            ("--place-voxel", Action::Place),
+            ("--dismantle-voxel", Action::Dismantle),
+            ("--damage-voxel", Action::Destroy),
+        ] {
+            assert_eq!(
+                parse(&["--gs0", flag, "--fleet", "100"]).unwrap().staged,
+                Some(route)
+            );
+            assert!(parse(&["--gs0", flag, "--damage-voxel"]).is_err());
+            assert!(parse(&[flag]).is_err());
+        }
+        for arg in [
+            "--legacy-meshcell",
+            "--load-island",
+            "--gpu-gate",
+            "--headless",
+        ] {
+            assert!(parse(&["--gs0", "--place-voxel", "--fleet", "100", arg]).is_err());
+        }
+        assert!(parse(&["--place-voxel"]).is_err());
+    }
+    #[test]
+    fn edit_pressure_requires_the_full_gpu_fleet_and_its_own_route() {
+        let base = ["--gs0", "--fleet", "100", "--edit-pressure", "33:local"];
+        for extra in [
+            &["--frames", "662"][..],
+            &["--edit-pressure", "1:local"],
+            &["--legacy-meshcell"],
+            &["--island-tour"],
+            &["--island-roam"],
+            &["--stream-island"],
+            &["--load-island-stress"],
+            &["--capture-edits"],
+        ] {
+            assert!(
+                parse(&[base.as_slice(), extra].concat()).is_err(),
+                "{extra:?}"
+            );
+        }
+        for arg in ["0:local", "101:local", "10", "100:unknown", "10:seam:"] {
+            assert!(parse(&["--gs0", "--fleet", "100", "--edit-pressure", arg]).is_err());
+        }
+        assert!(parse(&["--gs0", "--fleet", "10", "--edit-pressure", "10:spread"]).is_err());
+        let options = parse(
+            &[
+                base.as_slice(),
+                &["--load-island", "--gpu-gate", "--frames", "661"],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(options.last_tick(), 660);
+        assert_eq!(options.pressure.unwrap().count, 33);
+        let capture = ["--capture-edits", "--capture-dir", "target/unused"];
+        assert!(
+            parse(&[base.as_slice(), &capture].concat())
+                .unwrap()
+                .capture_edits
+        );
     }
     #[test]
     fn rejects_invalid_bounds_and_modes() {

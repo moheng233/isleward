@@ -60,9 +60,10 @@ impl Start {
         let gpu_input = options.gpu_input_name();
         let gpu_workspace = options.gpu_workspace_name();
         let gpu_gate = options.gpu_gate;
+        let precise = options.precise;
         let stream_island = options.island != super::IslandMode::Off;
         let island_mode = options.island;
-        let last_tick = island_mode.last_tick();
+        let last_tick = options.last_tick();
         let island_offset = if island_mode.has_catalogue() {
             super::tour::A
         } else {
@@ -94,7 +95,7 @@ impl Start {
              \"package_version\":{},\"build\":\"{build}\",\"origin_meters\":{:?},\
              \"entity_count\":{},\"fleet\":{},\"moving_craft\":{},\"main_ship_id\":{},\
              \"initial_logical_revision\":{},\"initial_occupied_blocks\":{blocks},\
-             \"initial_occupied_voxels\":{voxels},\
+             \"initial_occupied_voxels\":{voxels},\"precise_edits\":{precise},\
              \"gpu_gate\":{gpu_gate},\"stream_island\":{stream_island},\"island_offset_meters\":{island_offset:?},\"latest_geometry_published_scope\":\"foreground_draw_verified_at_dump; island_revision_is_separate\",\
              \"island_mode\":\"{island_mode:?}\",\"mode\":\"{mode}\",\"gpu_input\":\"{gpu_input}\",\"gpu_workspace\":\"{gpu_workspace}\",\"gpu_wave_depth\":{},\"first_tick\":0,\"full_last_tick\":{last_tick},\
              \"requested_frames\":{requested_frames},\"warmup_deadline_s\":{},\
@@ -157,6 +158,48 @@ impl Start {
             .unwrap();
         } else {
             json.push_str("null");
+        }
+        if let Some(mode) = options.fleet_orders {
+            write!(json, ",\"fleet_orders\":{{\"mode\":\"{mode:?}\",\"craft\":100,\"cells\":16,\"columns\":[\"id\",\"cpu\",\"gpu\",\"action\",\"due\",\"held\",\"commit\"]}},\"scripted_edits\":[{{\"tick\":90,\"event\":\"place_voxel\"}},{{\"tick\":150,\"event\":\"dismantle_voxel\"}},{{\"tick\":240,\"event\":\"place_voxel\"}},{{\"tick\":330,\"event\":\"destroy_voxel\"}}]}}").unwrap();
+            return Self(json);
+        }
+        if let Some(route) = options.staged {
+            use super::placement::{Action, CELL, DUE, REMOVE_START, START};
+            write!(
+                json,
+                ",\"placement\":{{\"cell\":{:?},\"start\":{START},\"due\":{DUE}}}",
+                CELL.to_array()
+            )
+            .unwrap();
+            if route != Action::Place {
+                write!(
+                    json,
+                    ",\"removal\":{{\"start\":{REMOVE_START},\"due\":{},\"event\":\"{}\"}}",
+                    route.final_tick(),
+                    route.event()
+                )
+                .unwrap();
+            }
+            write!(
+                json,
+                ",\"scripted_edits\":[{{\"tick\":{DUE},\"event\":\"place_voxel\"}}"
+            )
+            .unwrap();
+            if route != Action::Place {
+                write!(
+                    json,
+                    ",{{\"tick\":{},\"event\":\"{}\"}}",
+                    route.final_tick(),
+                    route.event()
+                )
+                .unwrap();
+            }
+            json.push_str("]}");
+            return Self(json);
+        }
+        if let Some(p) = options.pressure {
+            write!(json, ",\"pressure\":{{\"craft\":{},\"pattern\":\"{:?}\",\"first\":1,\"last\":{},\"voxels_per_craft\":16}},\"scripted_edits\":[]}}", p.count, p.pattern, super::pressure::ACTIVE).unwrap();
+            return Self(json);
         }
         json.push_str(",\"scripted_edits\":[");
         for (index, &(tick, event)) in EDIT_TICKS.iter().enumerate() {
@@ -417,7 +460,18 @@ impl Display for ResourcePeaks {
     }
 }
 
+pub(super) struct PlacementSample {
+    pub occupied: bool,
+    pub action: Option<super::placement::Action>,
+    pub flash: f32,
+    pub held: bool,
+    pub syncing: bool,
+}
+
 pub(super) struct FrameSample {
+    pub fleet_sample: Option<super::orders::Sample>,
+    pub placement: Option<PlacementSample>,
+    pub pressure: Option<(super::pressure::Sample, usize)>,
     pub island_revision: Option<u64>,
     pub second_revision: Option<u64>,
     pub load: super::loading::Sample,
@@ -524,6 +578,40 @@ impl FrameSample {
             )?;
         } else {
             out.write_all(b"null")?;
+        }
+        if let Some(s) = &self.fleet_sample {
+            write!(
+                out,
+                ",\"fleet_orders\":{{\"instances\":{},\"rows\":{:?}}}",
+                s.instances, s.rows
+            )?;
+        }
+        if let Some(p) = &self.placement {
+            write!(
+                out,
+                ",\"placement\":{{\"occupied\":{},\"preview\":{},\"held\":{},\"syncing\":{},\"action\":{},\"flash\":{}}}",
+                p.occupied,
+                p.action.is_some(),
+                p.held,
+                p.syncing,
+                JsonOption(p.action.map(|a| Quoted(a.event()))),
+                p.flash
+            )?;
+        }
+        if let Some((p, pending)) = self.pressure {
+            let before = self.gpu_before_prepare;
+            let after = self.gpu;
+            write!(
+                out,
+                ",\"pressure\":{{\"entities\":{},\"voxels\":{},\"affected_chunks\":{},\"unconfirmed_entities\":{},\"stream_chunks\":{},\"stream_batches\":{},\"fallback\":{}}}",
+                p.entities,
+                p.voxels,
+                p.affected,
+                pending,
+                after.stream_chunks - before.stream_chunks,
+                after.stream_batches - before.stream_batches,
+                JsonOption(after.gate_fallback.map(|reason| format!("\"{reason:?}\"")))
+            )?;
         }
         writeln!(out, "}}")
     }
@@ -835,6 +923,9 @@ mod tests {
             };
             let frames = [FrameSample {
                 tick: 0,
+                fleet_sample: None,
+                placement: None,
+                pressure: None,
                 island_revision: None,
                 second_revision: None,
                 load: Default::default(),

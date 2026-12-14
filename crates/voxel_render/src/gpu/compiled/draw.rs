@@ -13,6 +13,9 @@ use crate::{
     scene::METERS_PER_VOXEL,
 };
 
+mod frustum;
+#[cfg(test)]
+mod frustum_tests;
 #[cfg(test)]
 #[path = "draw/tests.rs"]
 mod tests;
@@ -95,11 +98,18 @@ impl FrameTransform {
 pub(super) struct EntityDraw {
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
+    transform: FrameTransform,
 }
 
 impl EntityDraw {
-    pub(super) fn update(&self, queue: &wgpu::Queue, transform: &FrameTransform) {
+    pub(super) fn update(&mut self, queue: &wgpu::Queue, transform: &FrameTransform) {
+        self.transform = *transform;
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(transform));
+    }
+
+    pub(super) fn page_test(&self, cull: bool) -> impl Fn([i32; 3]) -> bool {
+        let planes = cull.then(|| frustum::Frustum::new(&self.transform));
+        move |key| planes.as_ref().is_none_or(|f| f.intersects(key))
     }
 }
 
@@ -133,6 +143,7 @@ impl BatchDraw {
 
 struct Pipelines {
     quad: wgpu::RenderPipeline,
+    linear_quad: wgpu::RenderPipeline,
     template: wgpu::RenderPipeline,
     quad_vertices: u32,
     template_vertices: u32,
@@ -152,6 +163,7 @@ pub(super) struct Draw {
     fill: Pipelines,
     wire: Option<Pipelines>,
     wire_enabled: bool,
+    pub(super) mode: super::DrawMode,
 }
 
 impl Draw {
@@ -257,6 +269,7 @@ impl Draw {
             fill,
             wire: None,
             wire_enabled: false,
+            mode: super::DrawMode::default(),
         })
     }
 
@@ -288,7 +301,11 @@ impl Draw {
                 self.template_lut.as_entire_buffer_binding(),
             ],
         );
-        EntityDraw { uniform, bind }
+        EntityDraw {
+            uniform,
+            bind,
+            transform: FrameTransform::zeroed(),
+        }
     }
 
     /// Convert a signed Chunk8 key to its compiler 16³ base. Positive faces
@@ -476,12 +493,14 @@ impl Draw {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        draw_streams(&mut pass, &self.fill, batches.clone());
+        let linear = matches!(self.mode, super::DrawMode::Linear | super::DrawMode::Both);
+        draw_streams(&mut pass, &self.fill, batches.clone(), linear);
         if self.wire_enabled {
             draw_streams(
                 &mut pass,
                 self.wire.as_ref().expect("enabled wireframe"),
                 batches,
+                linear,
             );
         }
     }
@@ -670,6 +689,19 @@ fn pipelines(
         })
     };
     Pipelines {
+        linear_quad: make(
+            if wire {
+                "Linear quad wireframe"
+            } else {
+                "Linear quad fill"
+            },
+            if fallback_line {
+                "vs_linear_edges"
+            } else {
+                "vs_linear_quad"
+            },
+            if wire { "fs_quad_wire" } else { "fs_fill" },
+        ),
         quad: make(
             if wire {
                 "Compiled quad wireframe"
@@ -701,14 +733,26 @@ fn pipelines(
     }
 }
 
+fn direct_quads(vertices: u32, quads: u32, linear: bool) -> (u32, u32) {
+    if linear && let Some(count) = vertices.checked_mul(quads) {
+        (count, 1)
+    } else {
+        // The linear shader also accepts one primitive per instance on overflow.
+        (vertices, quads)
+    }
+}
+
 fn draw_streams<'a>(
     pass: &mut wgpu::RenderPass<'_>,
     pipelines: &'a Pipelines,
     batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
+    linear: bool,
 ) {
     for template in [false, true] {
         let (pipeline, vertices) = if template {
             (&pipelines.template, pipelines.template_vertices)
+        } else if linear {
+            (&pipelines.linear_quad, pipelines.quad_vertices)
         } else {
             (&pipelines.quad, pipelines.quad_vertices)
         };
@@ -734,8 +778,11 @@ fn draw_streams<'a>(
                     args,
                     start + u64::from(edges) * 32 + u64::from(template) * 16,
                 );
-            } else {
+            } else if template {
                 pass.draw(0..vertices, instances);
+            } else {
+                let (count, n) = direct_quads(vertices, batch.quads, linear);
+                pass.draw(0..count, 0..n);
             }
         }
     }

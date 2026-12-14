@@ -27,6 +27,26 @@ fn signed_grid_camera_preflight() {
 }
 
 #[test]
+fn linear_dispatch_keeps_primitive_and_corner_order() {
+    for stride in [6, 12] {
+        for n in [0, 1, 2, 453_492, u32::MAX / stride, u32::MAX / stride + 1] {
+            assert_eq!(direct_quads(stride, n, false), (stride, n));
+            let (vertices, instances) = direct_quads(stride, n, true);
+            assert_eq!(
+                u64::from(vertices) * u64::from(instances),
+                u64::from(n) * u64::from(stride)
+            );
+            for &ii in &[0, instances.saturating_sub(1)] {
+                for vi in vertices.saturating_sub(stride)..vertices {
+                    assert_eq!(ii + vi / stride, n - 1 - (instances - 1 - ii));
+                    assert_eq!(vi % stride, vi - (vertices - stride));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn compiled_draw_wgsl_validates() {
     for source in [COMPACT_WGSL, PULL_WGSL, include_str!("select.wgsl")] {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
@@ -207,7 +227,7 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
     let pose = RigidPose::new(DVec3::new(1e12, -1e12, 1e12), rotation).unwrap();
     let eye = pose.transform_point(DVec3::new(f64::from(X), -7.5, 5.25) * METERS_PER_VOXEL);
     let view_projection = camera_relative_ortho(-DVec3::Z, rotation * DVec3::Y);
-    let entity = draw.create_entity();
+    let mut entity = draw.create_entity();
     entity.update(
         &ctx.queue,
         &FrameTransform::new(pose, eye, view_projection).unwrap(),

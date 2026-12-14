@@ -115,6 +115,19 @@ fn vs_quad(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     return quad_vertex(vi, ii);
 }
 
+// Direct draws use a single instance. Gate still supplies six vertices per
+// instance with first_vertex=0; the quotient is then zero for every vertex.
+@vertex
+fn vs_linear_quad(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
+    return quad_vertex(vi % 6u, ii + vi / 6u);
+}
+
+@vertex
+fn vs_linear_edges(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
+    let corner = ((vi / 6u) % 2u) * 3u + LINE_VERTICES[vi % 6u];
+    return quad_vertex(corner, ii + vi / 12u);
+}
+
 @vertex
 fn vs_template(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
     // Direct draws use first_instance. Indirect draws encode the same base in

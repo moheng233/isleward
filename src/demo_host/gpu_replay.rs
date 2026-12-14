@@ -294,6 +294,7 @@ impl GpuReplay {
                 return Err(error);
             }
         };
+        renderer.set_draw_mode(options.draw_mode.unwrap_or_default());
         if options.precise {
             renderer.enable_precise_edits().map_err(fail)?;
         }

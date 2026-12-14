@@ -22,6 +22,45 @@
 
 **性能口径**：以下历史计时保留原实验条件。统一前 D1/GS0 不含 SSAO；新结果需使用相同的输出、AO 和采集配置重测，不与旧总耗时直接比较。旧 MeshCell 执行器及专属命令已删除。
 
+**统一后的首项实验**：[宏页视锥剔除与连续顶点分发](GPU_SCENE.md#draw-front-end)已接入 `GpuScene`，开发默认两者开启，SSAO 保持开启。GS0 可用 `--draw-mode base|linear|cull|both` 独立对照，其他演示共用默认绘制路径。以下为统一后的新测量，不沿用旧原型总时长。
+
+<a id="draw-measurement"></a>
+
+### 百艇绘制前端对照（2026-12-14）
+
+Apple M4 原生 Metal，Tracy 0.15.0，2560×1440 离屏。四组使用同一 release 二进制，正序、反序各一次。每轮另有 1 帧暖机；361 刻分为 343 个普通帧和 18 个 Gate 选版帧。下表只列普通帧，计时单位 ms，斜线两侧为两轮独立结果；显示直接批次和矩形数量的中位数，不把间接预留容量算作发射量。场景无模板三角形，模板与线框另做正确性回归。
+
+| 模式 | 直接批次 / 矩形 | G-Buffer p50 | G-Buffer p95 | GPU 绘制跨度 p50 | CPU 编码 p50 |
+|---|---:|---:|---:|---:|---:|
+| `base` 原分发，不剔除 | 1,280 / 453,492 | 6.731 / 6.557 | 8.386 / 8.872 | 11.710 / 11.446 | 3.545 / 3.574 |
+| `linear` 仅连续顶点 | 1,280 / 453,492 | 4.191 / 3.954 | 6.229 / 6.263 | 11.313 / 11.148 | 3.642 / 3.505 |
+| `cull` 仅视锥剔除 | 281 / 139,908 | 2.826 / 3.021 | 7.061 / 6.817 | 10.223 / 9.888 | 1.014 / 0.754 |
+| `both` 组合 | 281 / 139,908 | 1.564 / 1.563 | 5.287 / 5.108 | 7.776 / 7.808 | 1.039 / 1.343 |
+
+组合降低普通帧 G-Buffer p50 约 76–77%，同批 GPU 绘制跨度 p50 降低 32–34%。跨度按设备最早开始至最晚结束计算，包含 SSAO 和光照，不累加重叠 pass。全程帧间隔 p50 从 18.373 / 18.309 变为 18.428 / 18.512，p95 从 21.399 / 22.184 变为 21.462 / 21.063；回放限速且带采集，不能推导无上限 FPS。
+
+八轮共 144 次编辑均当刻选版。仅看每轮 18 个 Gate 帧，组合的帧间隔 p95（最近秩即最大值）从 21.297 / 22.184 升至 22.604 / 23.351；逻辑完成至离屏提交返回 p95 反而从 11.325 / 10.831 降至 9.757 / 9.002。两轮组合最慢间隔均在第 210 刻，前一提交到逻辑完成已占 15.747 / 17.510，未发生显式编译等待或选版回退。该小样本不足以判定交互尾延迟改善。
+
+另测默认组合远原点百艇 361 帧和 `--edit-pressure 100:seam --precise-edits` 连续 600 刻，后者 960,000 次体素改变、必要与实编均为 120,000 块、绘制滞后 0 刻，仍有 600 次同步编译等待。目视抽查远原点进港、舱内扩孔、飞离和工坊线框，无明显整页缺失。未测桌面独显收益。
+
+复跑需 [Tracy 工具](TRACY.md)，在仓库根目录用 Bash 执行（macOS 不开启 MoltenVK 时间戳）：
+
+```bash
+set -eu
+unset BOOTSTARP_GPU_TIMESTAMPS BOOTSTARP_GPU_BACKEND
+cargo build --locked --release --features tracy --example d1_demo
+d=$(mktemp -d target/draw.XXXXXX)
+shasum -a 256 target/release/examples/d1_demo > "$d/hash"
+for m in base1 linear1 both1 cull1 cull2 both2 linear2 base2; do
+  python3 scripts/record-tracy.py "$d/$m.tracy" d1_demo --gs0 --fleet 100 --offscreen \
+    --gpu-gate --draw-mode "${m%?}" >"$d/$m.out" 2>"$d/$m.log"
+  shasum -a 256 -c "$d/hash"
+  tracy-csvexport -u -p "$d/$m.tracy" > "$d/$m-plots.csv"
+  tracy-csvexport -g "$d/$m.tracy" > "$d/$m-gpu.csv"
+done
+python3 scripts/check-gs0-draw.py "$d" > "$d/draw.csv"
+```
+
 历史基线：[前台编辑的 GPU 整组选择](#t7-gate)。在[运动驱动的驻留、撤回与重访](#t6-roam)中对照同步与设备选择。另见[双圈巡航对照](#t5-residency)、[飞行中生成](#t4-load)与[暖机预生成对照](#t3-stream)。
 
 > **把复杂度用在玩家能够创造的世界规模上，而不是用在玩家根本不会注意到的光学/物理细节上。**

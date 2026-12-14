@@ -1,6 +1,6 @@
 use bootstarp_render::BootError;
 use std::path::PathBuf;
-use voxel_render::gpu::compiled::{DEFAULT_WAVE_DEPTH, InputMode, WorkspaceMode};
+use voxel_render::gpu::compiled::{DEFAULT_WAVE_DEPTH, DrawMode, InputMode, WorkspaceMode};
 
 use crate::demo::gs0::{LAST_TICK, placement::Action};
 
@@ -46,6 +46,7 @@ pub(super) struct RunOptions {
     pub gpu_wave_depth: usize,
     pub gpu_workspace: WorkspaceMode,
     pub gpu_gate: bool,
+    pub draw_mode: Option<DrawMode>,
     pub precise: bool,
     pub staged: Option<Action>,
     pub fleet_orders: Option<OrderMode>,
@@ -71,6 +72,7 @@ impl Default for RunOptions {
             gpu_wave_depth: DEFAULT_WAVE_DEPTH,
             gpu_workspace: WorkspaceMode::default(),
             gpu_gate: false,
+            draw_mode: None,
             precise: false,
             staged: None,
             fleet_orders: None,
@@ -103,6 +105,7 @@ pub(super) const HELP: &str = "Isleward GPU voxel demo\n\
   --island-roam                       GPU harbor: motion-driven residency and reversals, ticks 0..4232\n\
   --gs0 --offscreen                   same GPU passes without a window or present\n\
   --gpu-gate                          GS0: device-selected incremental draws, deferred receipts\n\
+  --draw-mode base|cull|linear|both   GS0: page frustum and/or linear quad vertices (default both)\n\
   --place-voxel                       GPU GS0: 30-tick roof placement, precompile then commit\n\
   --dismantle-voxel                   GPU GS0: place, then scan and dismantle over 30 ticks\n\
   --damage-voxel                      GPU GS0: place, then flash red three times before destruction\n\
@@ -194,6 +197,22 @@ impl RunOptions {
                             },
                         )?,
                     );
+                }
+                "--draw-mode" => {
+                    if options.draw_mode.is_some() {
+                        return Err(BootError::Config("duplicate --draw-mode".into()));
+                    }
+                    options.draw_mode = Some(match value()?.as_str() {
+                        "base" => DrawMode::Base,
+                        "cull" => DrawMode::Cull,
+                        "linear" => DrawMode::Linear,
+                        "both" => DrawMode::Both,
+                        _ => {
+                            return Err(BootError::Config(
+                                "--draw-mode expects base|cull|linear|both".into(),
+                            ));
+                        }
+                    });
                 }
                 "--gpu-gate" => {
                     if options.gpu_gate {
@@ -349,6 +368,9 @@ impl RunOptions {
                 "--precise-edits requires packed pressure without Gate".into(),
             ));
         }
+        if !options.gs0 && options.draw_mode.is_some() {
+            return Err(BootError::Config("--draw-mode requires --gs0".into()));
+        }
         if !options.gs0 && options.gpu_gate {
             return Err(BootError::Config("--gpu-gate requires --gs0".into()));
         }
@@ -403,6 +425,33 @@ mod tests {
     fn parse(args: &[&str]) -> Result<RunOptions, BootError> {
         RunOptions::parse(args.iter().map(|s| (*s).to_owned()))
     }
+    #[test]
+    fn draw_comparison_is_explicit_and_gs0_only() {
+        assert_eq!(
+            parse(&["--gs0"]).unwrap().draw_mode.unwrap_or_default(),
+            DrawMode::Both
+        );
+        for (name, mode) in [
+            ("base", DrawMode::Base),
+            ("linear", DrawMode::Linear),
+            ("cull", DrawMode::Cull),
+            ("both", DrawMode::Both),
+        ] {
+            assert_eq!(
+                parse(&["--gs0", "--draw-mode", name]).unwrap().draw_mode,
+                Some(mode)
+            );
+        }
+        for args in [
+            &["--draw-mode", "base"][..],
+            &["--gs0", "--draw-mode"],
+            &["--gs0", "--draw-mode", "invalid"],
+            &["--gs0", "--draw-mode", "base", "--draw-mode", "both"],
+        ] {
+            assert!(parse(args).is_err());
+        }
+    }
+
     #[test]
     fn fleet_order_comparison_is_exclusive() {
         for (flag, mode) in [

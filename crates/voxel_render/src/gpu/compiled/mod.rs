@@ -26,6 +26,17 @@ const GEOMETRY_BUDGET: u64 = 256 << 20;
 /// 按槽预留下允许重叠两波；工作区额度不足时仍须先回收。
 pub const DEFAULT_WAVE_DEPTH: usize = 2;
 
+/// Independent controls for reproducible draw-front-end comparisons.
+/// These never affect compilation, residency or publication.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DrawMode {
+    Base,
+    Cull,
+    Linear,
+    #[default]
+    Both,
+}
+
 /// 同一身份的前向版本必须属于同一模型谱系；独立模型替换必须取得新身份。
 /// 姿态不属于几何版本。
 pub struct SceneEntity<'a> {
@@ -548,7 +559,7 @@ impl GpuScene {
             self.prepare_foreground(queue, &frame, &targets, gated)?;
         } else {
             for (id, request) in &frame {
-                if let Some(entity) = self.entities.get(id) {
+                if let Some(entity) = self.entities.get_mut(id) {
                     entity.draw.update(queue, &request.transform);
                 }
             }
@@ -611,7 +622,7 @@ impl GpuScene {
                 resident.retained = self.workspace.precise.then(|| plan.source.clone());
                 resident.revision = plan.source.version();
             } else {
-                let draw = self.draw.create_entity();
+                let mut draw = self.draw.create_entity();
                 draw.update(queue, &frame[&id].transform);
                 self.entities.insert(
                     id,
@@ -650,7 +661,7 @@ impl GpuScene {
                     self.entities.retain(|id, _| frame.contains_key(id));
                     self.publish(changes);
                 }
-                for (id, entity) in &self.entities {
+                for (id, entity) in &mut self.entities {
                     entity.draw.update(queue, &frame[id].transform);
                 }
                 self.failed = None;
@@ -893,22 +904,55 @@ impl GpuScene {
     ) {
         self.workspace.profile.collect(encoder);
         let gate = self.gate.as_ref();
-        let batches = self
-            .entities
-            .iter()
-            .flat_map(|(id, entity)| {
+        let mut batches = Vec::with_capacity(self.stats.pages.min(2048));
+        {
+            bootstarp_render::profile_zone!("Scene.VisibleBatches");
+            let cull = matches!(self.draw.mode, DrawMode::Cull | DrawMode::Both);
+            for (id, entity) in &self.entities {
                 let change = gate.and_then(|g| g.changes.get(id));
-                entity
-                    .pages
-                    .iter()
-                    .filter(move |(key, _)| !change.is_some_and(|c| c.pages.contains_key(*key)))
-                    .flat_map(|(_, page)| page.batches.iter().map(|batch| (&entity.draw, batch)))
-            })
-            .chain(
-                gate.into_iter()
-                    .flat_map(|g| g.draws.iter().map(|(id, b)| (&self.entities[id].draw, b))),
-            );
-        self.draw.render(encoder, gbuffer, batches, timestamps);
+                let visible = entity.draw.page_test(cull);
+                for (key, page) in &entity.pages {
+                    if page.batches.is_empty()
+                        || change.is_some_and(|c| c.pages.contains_key(key))
+                        || !visible(*key)
+                    {
+                        continue;
+                    }
+                    batches.extend(page.batches.iter().map(|b| (&entity.draw, b)));
+                }
+            }
+        }
+        // Count direct records only. Indirect candidates are capacities until
+        // device selection and must stay together (including the old pages).
+        bootstarp_render::profile_plot!("Draw direct batches", batches.len());
+        bootstarp_render::profile_plot!(
+            "Draw direct quads",
+            batches
+                .iter()
+                .map(|(_, b)| u64::from(b.counts()[0]))
+                .sum::<u64>()
+        );
+        bootstarp_render::profile_plot!(
+            "Draw direct templates",
+            batches
+                .iter()
+                .map(|(_, b)| u64::from(b.counts()[1]))
+                .sum::<u64>()
+        );
+        bootstarp_render::profile_plot!("Draw Gate batches", gate.map_or(0, |g| g.draws.len()));
+        let indirect = gate
+            .into_iter()
+            .flat_map(|g| g.draws.iter().map(|(id, b)| (&self.entities[id].draw, b)));
+        self.draw.render(
+            encoder,
+            gbuffer,
+            batches.iter().copied().chain(indirect),
+            timestamps,
+        );
+    }
+
+    pub fn set_draw_mode(&mut self, mode: DrawMode) {
+        self.draw.mode = mode;
     }
 
     pub fn set_wireframe(&mut self, enabled: bool) {

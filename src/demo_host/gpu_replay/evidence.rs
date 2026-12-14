@@ -61,6 +61,7 @@ impl Start {
         let gpu_input = options.gpu_input_name();
         let gpu_workspace = options.gpu_workspace_name();
         let gpu_gate = options.gpu_gate;
+        let draw_mode = options.draw_mode.unwrap_or_default();
         let precise = options.precise;
         let stream_island = options.island != super::IslandMode::Off;
         let island_mode = options.island;
@@ -92,7 +93,7 @@ impl Start {
         let mut json = format!(
             "{{\"record\":\"run_start\",\"schema\":\"gs0-gpu-1\",\"frontend\":\"gpu_compiled\",\
              \"view\":\"workshop\",\"ssao\":{ssao},\"replay\":\"{replay}\",\"scene\":\"{scene}\",\"scene_version\":{scene_version},\
-             \"scene_fingerprint_fnv1a64\":\"{:016x}\",\"seed\":{DEFAULT_SEED},\
+             \"draw_mode\":\"{draw_mode:?}\",\"scene_fingerprint_fnv1a64\":\"{:016x}\",\"seed\":{DEFAULT_SEED},\
              \"package_version\":{},\"build\":\"{build}\",\"origin_meters\":{:?},\
              \"entity_count\":{},\"fleet\":{},\"moving_craft\":{},\"main_ship_id\":{},\
              \"initial_logical_revision\":{},\"initial_occupied_blocks\":{blocks},\

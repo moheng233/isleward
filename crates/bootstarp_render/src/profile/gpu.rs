@@ -404,6 +404,17 @@ impl State {
                             crate::profile_plot!("GPU compute batch span ms (readback)", ms);
                         } else {
                             crate::profile_plot!("GPU render span ms (readback)", ms);
+                            // Ordered by submission, unlike GPU zones spread over
+                            // overlapping lanes with approximate CPU alignment.
+                            if let Some(&(start, stop, _)) = intervals
+                                .iter()
+                                .find(|(_, _, pass)| matches!(pass, Pass::GBuffer))
+                            {
+                                crate::profile_plot!(
+                                    "GPU GBuffer ms (readback)",
+                                    (stop - start) as f64 * f64::from(self.period) / 1e6
+                                );
+                            }
                         }
                     }
                     for (a, b, pass) in intervals {

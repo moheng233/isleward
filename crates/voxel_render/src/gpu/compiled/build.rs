@@ -34,7 +34,7 @@ use stream::Stream;
 pub use stream::StreamPlan;
 
 /// 存储槽仍为权威脏区单位；相邻槽合并成 GPU 绑定和绘制的宏页。
-const PAGE_SLOTS: [i32; 3] = [4, 4, 2];
+pub(super) const PAGE_SLOTS: [i32; 3] = [4, 4, 2];
 const MAX_BATCH_CHUNKS: usize = 1024;
 const WAVE_BYTES: u64 = 64 << 20;
 const WORK_IN_FLIGHT_BYTES: u64 = 2 * WAVE_BYTES;

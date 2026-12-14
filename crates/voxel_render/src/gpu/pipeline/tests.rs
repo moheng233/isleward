@@ -30,6 +30,11 @@ fn default_ao_and_resize_rebind_both_lighting_modes_without_recompilation() {
         camera.resize(w, h);
         view.resize(d, w, h);
         view.ao_enabled = ao;
+        let guide = view.ao.output().texture();
+        assert_eq!(
+            (guide.width(), guide.height()),
+            (w.div_ceil(2), h.div_ceil(2))
+        );
         assert!(
             view.gbuffer()
                 .depth_view()

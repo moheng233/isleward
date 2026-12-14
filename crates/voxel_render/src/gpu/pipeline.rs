@@ -6,7 +6,9 @@ mod ssao;
 
 pub struct VoxelView {
     target: GBuffer,
+    inverse_view_projection: wgpu::Buffer,
     resolve: Resolve,
+    lighting: Resolve,
     ao: ssao::Ssao,
     pub ao_enabled: bool,
 }
@@ -28,9 +30,26 @@ impl VoxelView {
         height: u32,
     ) -> Self {
         let target = GBuffer::with_sampled_depth(device, width, height);
+        let inverse_view_projection = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("View inverse projection-view"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ao = ssao::Ssao::new(device, &target, &inverse_view_projection);
+        let pipeline = Resolve::lighting(device, format, include_str!("pipeline/ambient.wgsl"));
+        let bind = Resolve::bind_lighting(
+            device,
+            &pipeline,
+            &target,
+            &inverse_view_projection,
+            ao.output(),
+        );
         Self {
             resolve: Resolve::new(device, format, &target),
-            ao: ssao::Ssao::new(device, format, &target),
+            lighting: Resolve { pipeline, bind },
+            inverse_view_projection,
+            ao,
             target,
             ao_enabled: Self::DEFAULT_SSAO,
         }
@@ -44,7 +63,15 @@ impl VoxelView {
             return;
         }
         self.target.resize(d, width, height);
-        self.ao.resize(d, &self.target);
+        self.ao
+            .resize(d, &self.target, &self.inverse_view_projection);
+        self.lighting.bind = Resolve::bind_lighting(
+            d,
+            &self.lighting.pipeline,
+            &self.target,
+            &self.inverse_view_projection,
+            self.ao.output(),
+        );
         self.resolve.bind = Resolve::bind(d, &self.resolve.pipeline, &self.target);
     }
     /// Pass exactly the camera-relative matrix used for scene preparation.
@@ -65,16 +92,20 @@ impl VoxelView {
             &self.target,
             timing.begin.or_else(|| gpu.render(Pass::GBuffer)),
         );
-        if self.ao_enabled {
-            self.ao
-                .draw(q, encoder, output, projection, timing.end, gpu);
+        let (lighting, pass) = if self.ao_enabled {
+            let inverse = projection.inverse().as_mat4();
+            let bytes = inverse.to_cols_array().map(f32::to_ne_bytes);
+            q.write_buffer(&self.inverse_view_projection, 0, bytes.as_flattened());
+            self.ao.encode(encoder, gpu);
+            (&self.lighting, Pass::Lighting)
         } else {
-            self.resolve.draw_with_timestamp_writes(
-                encoder,
-                output,
-                timing.end.or_else(|| gpu.render(Pass::Resolve)),
-            );
-        }
+            (&self.resolve, Pass::Resolve)
+        };
+        lighting.draw_with_timestamp_writes(
+            encoder,
+            output,
+            timing.end.or_else(|| gpu.render(pass)),
+        );
     }
 }
 
@@ -91,7 +122,7 @@ impl Resolve {
         let pipeline = Self::lighting(
             device,
             format,
-            "fn ambient(p: vec2i, n: vec3f) -> f32 { return 0.42; }",
+            "fn visibility(p: vec2i, n: vec3f) -> f32 { return 1.; }",
         );
         let bind = Self::bind(device, &pipeline, target);
         Self { pipeline, bind }
@@ -100,7 +131,7 @@ impl Resolve {
     fn lighting(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        ambient: &str,
+        visibility: &str,
     ) -> wgpu::RenderPipeline {
         let lighting = r#"
 @group(0) @binding(0) var albedo: texture_2d<f32>;
@@ -137,7 +168,8 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
     let material = u32(round(sample.a * 255.0));
     let color = palette(material, sample.rgb);
     let n = normalize(normal);
-    let light = ambient(coordinate, n) + 0.58 * max(dot(n, normalize(vec3f(-0.4, -0.6, 1.0))), 0.0);
+    let ambient = 0.42 * visibility(coordinate, n);
+    let light = ambient + 0.58 * max(dot(n, normalize(vec3f(-0.4, -0.6, 1.0))), 0.0);
     return vec4f(color * light, 1.0);
 }
 "#;
@@ -145,7 +177,7 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
             device,
             format,
             "Voxel lighting",
-            &[lighting, ambient].concat(),
+            &[lighting, visibility].concat(),
         )
     }
 
@@ -191,6 +223,29 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
             cache: None,
         })
     }
+    fn bind_lighting(
+        device: &wgpu::Device,
+        pipeline: &wgpu::RenderPipeline,
+        target: &GBuffer,
+        camera: &wgpu::Buffer,
+        ao: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let [color, normal, _] = target.color_views();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Voxel lighting with AO"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                texture(0, color),
+                texture(1, normal),
+                texture(2, target.depth_view()),
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: camera.as_entire_binding(),
+                },
+                texture(4, ao),
+            ],
+        })
+    }
     fn bind(
         device: &wgpu::Device,
         pipeline: &wgpu::RenderPipeline,
@@ -200,14 +255,8 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
             label: Some("Voxel lighting"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(target.color_views()[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(target.color_views()[1]),
-                },
+                texture(0, target.color_views()[0]),
+                texture(1, target.color_views()[1]),
             ],
         })
     }
@@ -236,5 +285,12 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+fn texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
     }
 }

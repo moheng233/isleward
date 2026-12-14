@@ -4,67 +4,32 @@ use super::*;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 pub(super) struct Ssao {
-    camera: wgpu::Buffer,
     half: wgpu::TextureView,
     estimate: Resolve,
-    lighting: Resolve,
 }
 
 impl Ssao {
-    pub fn new(d: &wgpu::Device, format: wgpu::TextureFormat, target: &GBuffer) -> Self {
-        let camera = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("SSAO inverse projection-view"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let estimate = Resolve::fullscreen(d, FORMAT, "SSAO", include_str!("ssao.wgsl"));
-        let lighting = Resolve::lighting(d, format, include_str!("ambient.wgsl"));
-        let (half, a, b) = attachments(d, target, &camera, &estimate, &lighting);
+    pub fn new(d: &wgpu::Device, target: &GBuffer, camera: &wgpu::Buffer) -> Self {
+        let pipeline = Resolve::fullscreen(d, FORMAT, "SSAO", include_str!("ssao.wgsl"));
+        let (half, bind) = attachments(d, target, camera, &pipeline);
         Self {
-            camera,
             half,
-            estimate: Resolve {
-                pipeline: estimate,
-                bind: a,
-            },
-            lighting: Resolve {
-                pipeline: lighting,
-                bind: b,
-            },
+            estimate: Resolve { pipeline, bind },
         }
     }
 
-    pub fn resize(&mut self, d: &wgpu::Device, target: &GBuffer) {
-        (self.half, self.estimate.bind, self.lighting.bind) = attachments(
-            d,
-            target,
-            &self.camera,
-            &self.estimate.pipeline,
-            &self.lighting.pipeline,
-        );
+    pub fn resize(&mut self, d: &wgpu::Device, target: &GBuffer, camera: &wgpu::Buffer) {
+        (self.half, self.estimate.bind) = attachments(d, target, camera, &self.estimate.pipeline);
     }
 
-    pub fn draw(
-        &self,
-        q: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        projection: glam::DMat4,
-        end: Option<wgpu::RenderPassTimestampWrites<'_>>,
-        gpu: &mut bootstarp_render::profile::GpuBatch,
-    ) {
-        use bootstarp_render::profile::Pass;
-        let inverse = projection.inverse().as_mat4();
-        let bytes = inverse.to_cols_array().map(f32::to_ne_bytes);
-        q.write_buffer(&self.camera, 0, bytes.as_flattened());
+    /// R = occlusion, GBA = world normal scaled by positive eye depth.
+    pub fn output(&self) -> &wgpu::TextureView {
+        &self.half
+    }
+
+    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, gpu: &mut GpuBatch) {
         self.estimate
             .draw_with_timestamp_writes(encoder, &self.half, gpu.render(Pass::Ssao));
-        self.lighting.draw_with_timestamp_writes(
-            encoder,
-            output,
-            end.or_else(|| gpu.render(Pass::Lighting)),
-        );
     }
 }
 
@@ -73,8 +38,7 @@ fn attachments(
     target: &GBuffer,
     camera: &wgpu::Buffer,
     estimate: &wgpu::RenderPipeline,
-    lighting: &wgpu::RenderPipeline,
-) -> (wgpu::TextureView, wgpu::BindGroup, wgpu::BindGroup) {
+) -> (wgpu::TextureView, wgpu::BindGroup) {
     let size = target.size();
     let half = d
         .create_texture(&wgpu::TextureDescriptor {
@@ -93,30 +57,17 @@ fn attachments(
             view_formats: &[],
         })
         .create_view(&Default::default());
-    let [color, normal, _] = target.color_views();
-    let view = |binding, v| wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::TextureView(v),
-    };
-    let uniform = || wgpu::BindGroupEntry {
-        binding: 3,
-        resource: camera.as_entire_binding(),
-    };
-    let a = d.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("SSAO inputs"),
         layout: &estimate.get_bind_group_layout(0),
-        entries: &[view(1, normal), view(2, target.depth_view()), uniform()],
-    });
-    let b = d.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Bilateral resolve"),
-        layout: &lighting.get_bind_group_layout(0),
         entries: &[
-            view(0, color),
-            view(1, normal),
-            view(2, target.depth_view()),
-            uniform(),
-            view(4, &half),
+            texture(1, target.color_views()[1]),
+            texture(2, target.depth_view()),
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: camera.as_entire_binding(),
+            },
         ],
     });
-    (half, a, b)
+    (half, bind)
 }

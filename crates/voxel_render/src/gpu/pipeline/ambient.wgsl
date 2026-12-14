@@ -2,7 +2,7 @@
 @group(0) @binding(3) var<uniform> inv_vp: mat4x4f;
 @group(0) @binding(4) var half_ao: texture_2d<f32>;
 
-fn ambient(p: vec2i, n: vec3f) -> f32 {
+fn visibility(p: vec2i, n: vec3f) -> f32 {
     let z = textureLoad(depth, p, 0);
     let eye = 1. / (inv_vp[2].w * z + inv_vp[3].w);
     let size = vec2i(textureDimensions(half_ao));
@@ -22,5 +22,5 @@ fn ambient(p: vec2i, n: vec3f) -> f32 {
             sum += w * guide.x;
         }
     }
-    return 0.42 * (1. - min(0.58, 1.4 * sum / max(0.001, weights)));
+    return 1. - min(0.58, 1.4 * sum / max(0.001, weights));
 }

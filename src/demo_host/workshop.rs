@@ -11,7 +11,6 @@ mod audit;
 mod brush;
 mod overlay;
 mod panel;
-mod ssao;
 mod yard;
 
 const ID: LogicalEntityId = LogicalEntityId(1);
@@ -33,6 +32,7 @@ const MATERIALS: [(u8, &str, [f32; 3]); 13] = [
 ];
 
 pub fn run() -> GameResult {
+    bootstarp_render::profile::start();
     let mut args = std::env::args_os().skip(1);
     let mut window_check = false;
     if let Some(flag) = args.next() {
@@ -82,14 +82,12 @@ struct Workshop {
     captured: bool,
     menu: bool,
     wireframe: bool,
-    ao_enabled: bool,
-    ao: ssao::Ssao,
+    gpu_track: bootstarp_render::profile::GpuTrack,
     mouse: [f32; 2],
     scroll: Option<(Instant, i32)>,
     notice: Option<(u64, &'static str)>,
-    target: GBuffer,
-    resolve: Resolve,
-    overlay: overlay::Overlay,
+    target: VoxelView,
+    overlay: super::overlay::Overlay,
     renderer: Option<GpuScene>,
     plan: Option<(Arc<ModelVersion>, StreamPlan)>,
 }
@@ -98,7 +96,7 @@ impl Workshop {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
-        let target = GBuffer::with_sampled_depth(device, w, h);
+        let target = VoxelView::new(device, format, w, h);
         let mut host = Self {
             check: None,
             agenda: Agenda::new(yard::yard()),
@@ -109,14 +107,12 @@ impl Workshop {
             captured: false,
             menu: false,
             wireframe: false,
-            ao_enabled: true,
-            ao: ssao::Ssao::new(device, format, &target),
+            gpu_track: Default::default(),
             mouse: [-1.; 2],
             scroll: None,
             notice: None,
-            resolve: Resolve::new(device, format, &target),
             target,
-            overlay: overlay::Overlay::new(device, format),
+            overlay: super::overlay::Overlay::new(device, format),
             renderer: None,
             plan: None,
         };
@@ -143,6 +139,7 @@ impl Workshop {
         Ok(())
     }
     fn advance(&mut self, tick: u64) -> GameResult {
+        bootstarp_render::profile_zone!("Workshop.Authority");
         let rejected = self.agenda.rejected;
         self.tick = tick;
         self.agenda.advance(tick).map_err(BootError::Generic)?;
@@ -151,15 +148,24 @@ impl Workshop {
         }
         Ok(())
     }
+    fn finish_profile(&self, d: &wgpu::Device, q: &wgpu::Queue) {
+        self.gpu_track.finish(d, q);
+        if let Some(scene) = &self.renderer {
+            scene.finish_profile(q);
+        }
+    }
     fn release(&mut self) -> GameResult {
+        bootstarp_render::profile_zone!("Workshop.EditRequest");
         let n = self
             .brush
             .release(&self.camera, &mut self.agenda, self.tick)
             .map_err(BootError::Generic)?;
+        bootstarp_render::profile_plot!("Workshop accepted cells", n);
         self.notice = (n == 0).then_some((self.tick + 65, "NO EDITABLE CELLS"));
         self.advance(self.tick)
     }
     fn prepare(&mut self, d: &wgpu::Device, q: &wgpu::Queue) -> GameResult {
+        bootstarp_render::profile_zone!("Workshop.Prepare");
         if self.renderer.is_none() {
             let mut scene = GpuScene::new(d).map_err(gpu_error)?;
             scene.enable_precise_edits().map_err(gpu_error)?;
@@ -193,6 +199,7 @@ impl Workshop {
                     .as_ref()
                     .is_some_and(|(v, _)| Arc::ptr_eq(v, edit.candidate()))
                 {
+                    bootstarp_render::profile_zone!("Workshop.PlanEdit");
                     self.plan = Some((
                         edit.candidate().clone(),
                         StreamPlan::for_precise_edit(ID, edit),
@@ -223,32 +230,52 @@ impl Workshop {
         q: &wgpu::Queue,
         view: &wgpu::TextureView,
     ) -> GameResult<wgpu::SubmissionIndex> {
+        bootstarp_render::profile_zone!("Workshop.Render");
         self.prepare(d, q)?;
-        let mut encoder = d.create_command_encoder(&Default::default());
-        self.renderer
-            .as_ref()
-            .unwrap()
-            .draw(&mut encoder, &self.target);
-        if self.ao_enabled {
-            self.ao.draw(q, &mut encoder, view, &self.camera);
-        } else {
-            self.resolve.draw(&mut encoder, view);
-        }
-        let preview = if self.captured {
-            self.brush
-                .preview(&self.camera, &self.agenda.model, self.tick)
-        } else {
-            None
-        };
-        let hud = panel::layout(self, preview);
-        self.overlay.draw(
-            d,
-            q,
-            &mut encoder,
-            view,
-            &self.target,
-            overlay::instances(self, preview, hud),
+        let mut gpu = self.gpu_track.begin(d, q, "Workshop");
+        bootstarp_render::profile_plot!("Workshop authority revision", self.agenda.model.version());
+        bootstarp_render::profile_plot!(
+            "Workshop published revision",
+            self.renderer
+                .as_ref()
+                .unwrap()
+                .published_revision(ID)
+                .unwrap_or(0)
         );
+        bootstarp_render::profile_plot!(
+            "Scene geometry bytes",
+            self.renderer.as_ref().unwrap().stats().geometry_bytes
+        );
+        let mut encoder = d.create_command_encoder(&Default::default());
+        {
+            bootstarp_render::profile_zone!("Workshop.EncodeScene");
+            self.target.encode(
+                self.renderer.as_ref().unwrap(),
+                self.camera.view_projection().expect("nonzero viewport"),
+                q,
+                &mut encoder,
+                view,
+                &mut gpu,
+                Default::default(),
+            );
+        }
+        {
+            bootstarp_render::profile_zone!("Workshop.SelectionHUD");
+            let preview = if self.captured {
+                self.brush
+                    .preview(&self.camera, &self.agenda.model, self.tick)
+            } else {
+                None
+            };
+            let hud = panel::layout(self, preview);
+            self.overlay
+                .upload(d, q, overlay::instances(self, preview, hud));
+            self.overlay
+                .draw(&mut encoder, view, self.target.gbuffer(), &mut gpu);
+        }
+        self.gpu_track.collect(&mut encoder);
+        gpu.seal(&mut encoder);
+        bootstarp_render::profile_zone!("Workshop.Submit");
         q.submit([encoder.finish()])
             .ok_or_else(|| BootError::Generic("workshop submit failed".into()))
     }
@@ -273,6 +300,10 @@ fn flight_velocity(yaw: f64, down: impl Fn(KeyCode) -> bool) -> DVec3 {
 }
 
 impl EventHandler for Workshop {
+    fn quit_event(&mut self, ctx: &mut Context) -> GameResult<bool> {
+        self.finish_profile(&ctx.gfx.device, &ctx.gfx.queue);
+        Ok(false)
+    }
     fn update(&mut self, ctx: &mut Context) -> GameResult {
         if let Some(frame) = self.check {
             return audit::step(self, ctx, frame);
@@ -313,9 +344,6 @@ impl EventHandler for Workshop {
         self.camera.resize(w as u32, h as u32);
         if w > 0. && h > 0. {
             self.target.resize(&ctx.gfx.device, w as u32, h as u32);
-            self.ao.resize(&ctx.gfx.device, &self.target);
-            self.resolve.bind =
-                Resolve::bind(&ctx.gfx.device, &self.resolve.pipeline, &self.target);
         }
         Ok(())
     }
@@ -344,7 +372,7 @@ impl EventHandler for Workshop {
                 }
                 KeyCode::KeyV if self.captured => self.brush.cycle_plane(),
                 KeyCode::KeyL => self.wireframe = !self.wireframe,
-                KeyCode::KeyO => self.ao_enabled = !self.ao_enabled,
+                KeyCode::KeyO => self.target.ao_enabled = !self.target.ao_enabled,
                 KeyCode::KeyR if self.captured => self.home(),
                 _ => {}
             }

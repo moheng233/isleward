@@ -99,10 +99,14 @@ impl Loader {
             .executor()
             .submit(TaskClass::Background, move |cancel| {
                 let start = Instant::now();
-                let Some(mut model) = island::terrain_until(seed, || cancel.is_cancelled()) else {
+                let Some(mut model) = ({
+                    bootstarp_render::profile_zone!("Island.Generate");
+                    island::terrain_until(seed, || cancel.is_cancelled())
+                }) else {
                     return Ok(None);
                 };
                 if let Some(journal) = journal {
+                    bootstarp_render::profile_zone!("Island.Restore");
                     journal.restore(&mut model)?;
                 }
                 let mut source_bytes = 0;
@@ -119,7 +123,10 @@ impl Loader {
                     return Ok(None);
                 }
                 let start = Instant::now();
-                let plan = StreamPlan::new(&model);
+                let plan = {
+                    bootstarp_render::profile_zone!("Island.Plan");
+                    StreamPlan::new(&model)
+                };
                 let voxels = model.occupied_voxels();
                 let plan_ns = start.elapsed().as_nanos();
                 Ok((!cancel.is_cancelled()).then_some(Island {

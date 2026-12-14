@@ -498,7 +498,15 @@ impl Shared {
             state.active.push(job.cancellation.clone());
             let shared = self.clone();
             self.pool.spawn(move || {
-                (job.run)();
+                {
+                    #[cfg(feature = "tracy")]
+                    let _zone = match job.class {
+                        TaskClass::Logic => tracy_client::span!("Task.Logic"),
+                        TaskClass::Render => tracy_client::span!("Task.Render"),
+                        TaskClass::Background => tracy_client::span!("Task.Background"),
+                    };
+                    (job.run)();
+                }
                 let mut state = shared.state.lock().unwrap();
                 state
                     .active
@@ -532,7 +540,12 @@ impl TaskScheduler {
         {
             return Err("workers and outstanding must be positive; background must leave worker and outstanding capacity for tick tasks".into());
         }
-        let pool = rayon::ThreadPoolBuilder::new()
+        let pool = rayon::ThreadPoolBuilder::new();
+        #[cfg(feature = "tracy")]
+        let pool = pool.start_handler(|i| {
+            tracy_client::Client::start().set_thread_name(&format!("game-worker-{i}"));
+        });
+        let pool = pool
             .num_threads(limits.workers)
             .stack_size(WORKER_STACK_BYTES)
             .thread_name(|index| format!("game-worker-{index}"))

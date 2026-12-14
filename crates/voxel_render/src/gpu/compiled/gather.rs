@@ -86,6 +86,7 @@ impl Gather {
         words: &wgpu::Buffer,
         origins: &wgpu::Buffer,
         halo: &wgpu::Buffer,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> Result<(), CompiledSceneError> {
         if n == 0 {
             return Ok(());
@@ -136,7 +137,7 @@ impl Gather {
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Chunk8 packed halo gather"),
-            timestamp_writes: None,
+            timestamp_writes,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind, &[]);

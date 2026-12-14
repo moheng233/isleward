@@ -3,10 +3,10 @@ use std::collections::HashSet;
 use bootstarp_render::scene::RigidPose;
 use glam::{DQuat, DVec3, IVec3};
 use voxel::{Shape, Symbol, model::Aabb};
-use voxel_render::scene::{CellCoord, SceneMetadataLimits};
+use voxel_render::scene::CellCoord;
 
 use super::{
-    BoxWrite, Camera, DOCK_INDEX, Demo, DemoWorld, FNV_OFFSET, Replay, SCENE, SHIP_INDEX, Scene,
+    BoxWrite, Camera, DOCK_INDEX, DemoWorld, FNV_OFFSET, Replay, SCENE, SHIP_INDEX, Scene,
     SceneAsset, build_asset_model, build_main_ship, fnv1a, logic_entity, parse_asset, voxels,
 };
 
@@ -60,19 +60,6 @@ pub fn harbor_scene_fingerprint(fleet: usize) -> u64 {
 }
 
 impl Replay {
-    /// Create the legacy MeshCell host for the authored harbor replay.
-    pub fn new_harbor(origin: DVec3, fleet: usize) -> Result<(Self, Demo, Camera), String> {
-        let (replay, world, camera) = Self::new_harbor_world(origin, fleet)?;
-        let mut demo =
-            Demo::from_world(world).map_err(|error| format!("GS0 harbor Demo: {error:?}"))?;
-        demo.render.metadata_limits = SceneMetadataLimits {
-            cells_per_entity: METADATA_CELLS,
-            page_watermarks: METADATA_CELLS,
-            empty_cells: METADATA_CELLS,
-        };
-        Ok((replay, demo, camera))
-    }
-
     /// Return the authored harbor at tick zero without creating a renderer or scheduler.
     /// One main ship, one static port, and up to 99 independently authored
     /// moving models. `fleet` includes the main ship and excludes the port.

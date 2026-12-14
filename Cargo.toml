@@ -15,10 +15,13 @@ hecs = "0.11"
 glam = "0.34.3"
 rapier3d = { version = "0.36.1", features = ["parallel", "bytemuck"] }
 rayon = "1.12"
-smallvec = { version = "1.15.2", features = ["union", "const_generics"] }
 wgpu = "31.0.1"
 winit = "0.30"
 simba = { version = "0.10.2", features = ["portable_simd"] }
+tracy-client = { version = "=0.19.1", default-features = false, features = ["enable", "ondemand", "only-localhost", "only-ipv4"] }
+
+[features]
+tracy = ["bootstarp_render/tracy", "bootstarp_tasks/tracy"]
 
 [dependencies]
 bootstarp_tasks = { path = "crates/bootstarp_tasks" }

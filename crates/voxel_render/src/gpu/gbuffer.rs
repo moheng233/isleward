@@ -1,4 +1,4 @@
-//! GBuffer：延迟渲染的 G-Buffer 附件集合（Phase D，PLAN §9.3）。
+//! [`super::VoxelView`] 的单采样延迟渲染附件。
 //!
 //! 三张 color 附件 + 一张深度附件：
 //!
@@ -6,27 +6,18 @@
 //! |---|---|---|
 //! | A | [`GBUFFER_FORMAT_A`]（`Rgba8Unorm`） | albedo.rgb + material.a |
 //! | B | [`GBUFFER_FORMAT_B`]（`Rgba16Float`） | 世界法线.xyz + 占位 |
-//! | C | [`GBUFFER_FORMAT_C`]（`Rgba8Unorm`） | 占位 |
-//! | 深度 | [`GBUFFER_FORMAT_DEPTH`]（`Depth32Float`） | 反向深度（`CompareFunction::Greater` 约定，与 bootstarp_demo 一致） |
+//! | C | [`GBUFFER_FORMAT_C`]（`Rgba8Unorm`） | 局部 UV 小数部分（xy） |
+//! | 深度 | [`GBUFFER_FORMAT_DEPTH`]（`Depth32Float`） | 反向深度（`CompareFunction::Greater`） |
 //!
 //! 附件 usage：
-//! - color 纹理：`RENDER_ATTACHMENT | COPY_SRC | TEXTURE_BINDING`——
-//!   `RENDER_ATTACHMENT` 供 Rect/Template GBuffer pass 绑定、`COPY_SRC` 供
-//!   headless 读回断言（[`crate::gpu::test_support::headless::read_back_texture`]，
-//!   PLAN §9.3 测试）、`TEXTURE_BINDING` 供 resolve pass 采样（Phase D
-//!   切片 D4 追加：全屏三角形 resolve 从 GBuffer A 采样输出到 surface）。
-//! - 深度纹理：`RENDER_ATTACHMENT | COPY_SRC`，屏幕空间效果可另申请 `TEXTURE_BINDING`。
-//!
-//! 格式常量以 `pub const` 暴露，供 `draw_rect` 管线创建时引用。
-//!
-//! **骨架最小化**（PLAN Phase D）：无 MSAA（`sample_count = 1`）、无
-//! array 分层/`depth_slice`。
+//! - 颜色附件可渲染、复制和采样，供 GPU 体素绘制、设备测试与光照合成使用。
+//! - 共享视图用 [`GBuffer::with_sampled_depth`] 为 SSAO 启用深度采样；叠加层只读深度。
 
 /// GBuffer 附件 A 格式：albedo.rgb + material.a。
 pub const GBUFFER_FORMAT_A: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// GBuffer 附件 B 格式：世界法线.xyz + 占位。
 pub const GBUFFER_FORMAT_B: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// GBuffer 附件 C 格式：占位。
+/// GBuffer 附件 C 格式：局部 UV 小数部分。
 pub const GBUFFER_FORMAT_C: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// GBuffer 深度附件格式（反向深度，`CompareFunction::Greater`）。
 pub const GBUFFER_FORMAT_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -65,7 +56,7 @@ fn make_size(width: u32, height: u32) -> wgpu::Extent3d {
 }
 
 /// 创建单张 color 附件纹理（`RENDER_ATTACHMENT | COPY_SRC | TEXTURE_BINDING`，
-/// 单采样）。`TEXTURE_BINDING` 供 resolve pass 采样（Phase D 切片 D4）。
+/// 单采样）。`TEXTURE_BINDING` 供光照合成采样。
 fn create_color_texture(
     device: &wgpu::Device,
     label: &str,

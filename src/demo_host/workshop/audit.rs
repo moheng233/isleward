@@ -73,6 +73,7 @@ pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
             gs0::wait_for(d, submitted.pop_front().unwrap(), Duration::from_secs(10))?;
         }
         submitted.push_back(h.render(d, q, target.view())?);
+        bootstarp_render::profile::frame();
         assert_eq!(
             h.renderer.as_ref().unwrap().published_revision(ID),
             Some(h.agenda.model.version()),
@@ -99,6 +100,7 @@ pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
             Capture::Transactions => transaction_replay(&mut h, draw)?,
             Capture::Brush => unreachable!(),
         }
+        h.finish_profile(d, q);
         return reads.finish_sync(d).map_err(|e| capture_error(dir, e));
     }
     draw(&mut h, "start")?;
@@ -184,6 +186,7 @@ pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
         h.renderer.as_ref().unwrap().published_revision(ID),
         Some(h.agenda.model.version())
     );
+    h.finish_profile(d, q);
     reads.finish_sync(d).map_err(|e| capture_error(dir, e))?;
     println!(
         "workshop: all edits published at revision {}",
@@ -197,9 +200,9 @@ fn occlusion_replay(
     mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
 ) -> GameResult {
     h.captured = true;
-    h.ao_enabled = false;
+    h.target.ao_enabled = false;
     draw(h, "yard-off")?;
-    h.ao_enabled = true;
+    h.target.ao_enabled = true;
     draw(h, "yard-on")?;
     let wall = Region {
         lo: IVec3::new(-12, 2, 0),
@@ -227,7 +230,7 @@ fn occlusion_replay(
             h.camera.look_at(center);
         }
         for enabled in [false, true] {
-            h.ao_enabled = enabled;
+            h.target.ao_enabled = enabled;
             draw(h, &format!("{name}-{}", if enabled { "on" } else { "off" }))?;
         }
     }

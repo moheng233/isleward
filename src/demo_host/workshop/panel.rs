@@ -1,6 +1,6 @@
 //! Virtual canvas shared by picking and drawing; physical pointer coordinates.
+use super::super::overlay::Item;
 use super::*;
-use overlay::Item;
 type Color = [f32; 4];
 const INK: Color = [0.009, 0.021, 0.039, 0.96];
 const TILE: Color = [0.027, 0.055, 0.083, 1.];

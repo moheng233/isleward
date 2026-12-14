@@ -1,4 +1,4 @@
-//! Opt-in, same-queue GS0 draw → resolve → optional window blit timing.
+//! Opt-in, same-queue GS0 draw → SSAO → lighting → optional window blit timing.
 //!
 //! Sample the real first and last render passes using `TIMESTAMP_QUERY`;
 //! there are no extra passes or dispatches in the frame. The interval includes
@@ -701,7 +701,7 @@ impl fmt::Display for GpuTimingReport {
         }
         write!(
             out,
-            ",\"scope\":\"scene_draw_through_resolve_and_optional_window_blit\",\
+            ",\"scope\":\"scene_draw_ssao_lighting_and_optional_window_blit\",\
              \"method\":\"first_scene_render_pass_begin_to_terminal_render_pass_end\",\
              \"extra_frame_passes\":0,\"timestamp_sampling_overhead_not_subtracted\":true,\
              \"gpu_dependency_stalls_included\":true,\

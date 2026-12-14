@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bootstarp_render::profile::{GpuBatch, GpuTrack, Pass};
 use voxel::{I3, ModelVersion, surface_ir::codec::RenderClass};
 use wgpu::{BufferUsages as U, util::DeviceExt};
 
@@ -16,6 +17,7 @@ use super::{
 use crate::{
     gpu::scene_shared::mesh::{
         Capacity, ChunkMeta, HALO_WORDS, MAX_QUADS, MAX_SLOPES, MeshBuffers, MeshCompiler,
+        MeshTimestampWrites,
     },
     scene::MaterialBuildRules,
 };
@@ -113,6 +115,7 @@ pub(super) struct BuildContext<'a> {
 }
 
 pub(super) struct Workspace {
+    pub(super) profile: GpuTrack,
     pub(super) precise: bool,
     batch_chunks: usize,
     max_binding: u64,
@@ -180,6 +183,7 @@ impl Workspace {
         };
         Ok(Self {
             precise: false,
+            profile: Default::default(),
             batch_chunks,
             max_binding,
             input,
@@ -380,13 +384,15 @@ impl Workspace {
         let pack_ns = ctx.stats.cpu_pack_ns - pack_before;
         ctx.stats.cpu_upload_encode_ns += elapsed_ns(now).saturating_sub(pack_ns);
         let EncodedWave {
-            commands,
+            mut commands,
+            gpu,
             staging,
             jobs,
             chunks,
             uploaded,
             packed_payload_bytes,
         } = encoded?;
+        gpu.seal(&mut commands);
         let batches = jobs.len();
         let metadata = submit(
             ctx,
@@ -449,6 +455,8 @@ impl Workspace {
         recipes: &[Recipe<'_>],
         gated: bool,
     ) -> Result<EncodedWave, CompiledSceneError> {
+        bootstarp_render::profile_zone!("Compile.EncodeWave");
+        bootstarp_render::profile_plot!("Compile batches / wave", recipes.len());
         // Packed 已由 max_words 验证所有键的坐标极值。
         if matches!(&self.input, BatchInput::Raw(_)) {
             for recipe in recipes {
@@ -477,6 +485,8 @@ impl Workspace {
                 },
         );
         let mut compile = encoder(ctx.device, "GPU scene compile wave");
+        self.profile.collect(&mut compile);
+        let mut gpu = self.profile.begin(ctx.device, ctx.queue, "Voxel compute");
         let mut pending = Vec::with_capacity(recipes.len());
         let mut uploaded = 0;
         let mut packed_payload_bytes = 0;
@@ -485,7 +495,10 @@ impl Workspace {
             let n = recipe.len() as u32;
             let now = Instant::now();
             ctx.stats.cpu_pack_calls += 1;
-            let refill = self.input.refill(recipe, &self.classes);
+            let refill = {
+                bootstarp_render::profile_zone!("Compile.Pack");
+                self.input.refill(recipe, &self.classes)
+            };
             ctx.stats.cpu_pack_ns += elapsed_ns(now);
             refill.map_err(|error| job_error(recipe.key, error.0))?;
             let InputBuffers {
@@ -495,7 +508,7 @@ impl Workspace {
                 payload_bytes,
             } = self
                 .input
-                .encode(ctx.device, &mut compile, recipe, self.max_binding)
+                .encode(ctx.device, &mut compile, recipe, self.max_binding, &mut gpu)
                 .map_err(|error| job_error(recipe.key, error.0))?;
             let directory = buffer(
                 ctx.device,
@@ -527,11 +540,19 @@ impl Workspace {
                 capacity
             };
             ctx.compiler
-                .encode(
+                .encode_with_timestamps(
                     &mut compile,
                     n,
                     capacity,
                     MeshBuffers::new(&halo, &directory, &quads, &slopes),
+                    gpu.pair(Pass::Mesh)
+                        .map(|(query_set, count_begin_index, emit_end_index)| {
+                            MeshTimestampWrites {
+                                query_set,
+                                count_begin_index,
+                                emit_end_index,
+                            }
+                        }),
                 )
                 .map_err(|error| job_error(recipe.key, error))?;
             compile.copy_buffer_to_buffer(
@@ -573,6 +594,7 @@ impl Workspace {
         }
         Ok(EncodedWave {
             commands: compile,
+            gpu,
             staging,
             jobs: pending,
             chunks,
@@ -641,6 +663,7 @@ impl Workspace {
         jobs: &[RawGeometry],
         totals: Vec<ChunkMeta>,
     ) -> Result<Option<EncodedCompact>, CompiledSceneError> {
+        bootstarp_render::profile_zone!("Compile.EncodeCompact");
         let mut base = ctx.stats.geometry_bytes;
         let mut next_bytes = base + build.geometry_bytes;
         for (job, &total) in jobs.iter().zip(&totals) {
@@ -676,6 +699,7 @@ impl Workspace {
         // Only charge the live allocations (not future copies) to the high water.
         base += self.stream_bytes() + self.trim_bytes() + ctx.stats.gate_geometry_bytes;
         let mut compact = None;
+        let mut gpu = self.profile.begin(ctx.device, ctx.queue, "Voxel compute");
         let mut compact_dispatches = 0;
         let mut compact_input_bytes = 0;
         let mut directory = &totals[jobs.len()..];
@@ -727,11 +751,13 @@ impl Workspace {
                 records: records.as_entire_buffer_binding(),
             };
             ctx.draw
-                .encode_compact(
+                .compact_records(
                     compact.get_or_insert_with(|| encoder(ctx.device, "GPU scene compact wave")),
                     job.n,
                     total,
                     bindings,
+                    false,
+                    gpu.compute(Pass::Compact),
                 )
                 .map_err(|error| job_error(job.key, error))?;
             if !job.tiled {
@@ -748,8 +774,12 @@ impl Workspace {
                 + job.slopes.size()
                 + PARAM_BYTES;
         }
-        Ok(compact.map(|commands| EncodedCompact {
-            commands: commands.finish(),
+        Ok(compact.map(|mut commands| EncodedCompact {
+            commands: {
+                self.profile.collect(&mut commands);
+                gpu.seal(&mut commands);
+                commands.finish()
+            },
             dispatches: compact_dispatches,
             input_bytes: compact_input_bytes,
         }))
@@ -810,6 +840,7 @@ impl Workspace {
 
 struct EncodedWave {
     commands: wgpu::CommandEncoder,
+    gpu: GpuBatch,
     staging: wgpu::Buffer,
     jobs: Vec<RawGeometry>,
     chunks: u64,
@@ -908,6 +939,7 @@ impl BatchInput {
         encoder: &mut wgpu::CommandEncoder,
         recipe: &Recipe<'_>,
         max_binding: u64,
+        gpu: &mut GpuBatch,
     ) -> Result<InputBuffers, CompiledSceneError> {
         let n = recipe.len();
         let halo_words = n * HALO_WORDS;
@@ -949,7 +981,14 @@ impl BatchInput {
                     U::STORAGE,
                 );
                 // 同一命令流直接把 Gather 的输出交给 Compiler，不引入中间读回。
-                gather.encode(encoder, n as u32, &words, &origins, &halo)?;
+                gather.encode(
+                    encoder,
+                    n as u32,
+                    &words,
+                    &origins,
+                    &halo,
+                    gpu.compute(Pass::Gather),
+                )?;
                 Ok(InputBuffers {
                     input_bytes: words.size() + origins.size(),
                     payload_bytes: batch.payload_bytes(),
@@ -1091,6 +1130,7 @@ fn submit<T>(
     arm: impl FnOnce(&wgpu::Queue, wgpu::SubmissionIndex) -> T,
 ) -> Result<T, CompiledSceneError> {
     ctx.stats.cpu_submit_calls += 1;
+    bootstarp_render::profile_zone!("Compile.Submit");
     let now = Instant::now();
     let result = ctx
         .queue
@@ -1113,6 +1153,7 @@ fn wait_for(
     wait: impl FnOnce(&wgpu::Device, Instant) -> Result<(), CompiledSceneError>,
 ) -> Result<(), CompiledSceneError> {
     ctx.stats.compile_waits += 1;
+    bootstarp_render::profile_zone!("Compile.Wait");
     let now = Instant::now();
     let result = wait(ctx.device, now + WAIT);
     ctx.stats.cpu_wait_ns += elapsed_ns(now);

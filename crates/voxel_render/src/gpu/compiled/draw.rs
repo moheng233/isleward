@@ -311,6 +311,7 @@ impl Draw {
     /// verified compiler batch footer. Publish only after the compute submission
     /// is accepted, for ordered consumption on that queue, and only for a
     /// matching, fault-free compiler run.
+    #[cfg(test)]
     pub(super) fn encode_compact(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -318,7 +319,7 @@ impl Draw {
         totals: ChunkMeta,
         buffers: CompactBuffers<'_>,
     ) -> Result<(), DrawError> {
-        self.compact_records(encoder, chunk_count, totals, buffers, false)
+        self.compact_records(encoder, chunk_count, totals, buffers, false, None)
     }
 
     pub(super) fn compact_records(
@@ -328,6 +329,7 @@ impl Draw {
         totals: ChunkMeta,
         buffers: CompactBuffers<'_>,
         bounded: bool,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> Result<(), DrawError> {
         let records = record_count(totals)?;
         if chunk_count > self.limits.max_compute_workgroups_per_dimension
@@ -402,7 +404,7 @@ impl Draw {
         );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Compact Chunk8 draw records"),
-            timestamp_writes: None,
+            timestamp_writes,
         });
         pass.set_pipeline(&self.compact);
         pass.set_bind_group(0, &bind, &[]);
@@ -416,6 +418,7 @@ impl Draw {
         tails: &wgpu::Buffer,
         limits: &wgpu::Buffer,
         args: &wgpu::Buffer,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let bind = bind_group(
             &self.device,
@@ -423,7 +426,10 @@ impl Draw {
             &self.select.get_bind_group_layout(0),
             [tails, limits, args].map(wgpu::Buffer::as_entire_buffer_binding),
         );
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Foreground selection"),
+            timestamp_writes,
+        });
         pass.set_pipeline(&self.select);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(1, 1, 1);

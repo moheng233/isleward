@@ -1,4 +1,4 @@
-//! Deterministic shipyard and industrial-harbor replays for the MeshCell host.
+//! Deterministic shipyard and industrial-harbor replays for the GPU scene.
 
 use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use glam::{DQuat, DVec3, IVec3};
@@ -10,8 +10,7 @@ pub(crate) mod placement;
 pub(crate) mod pressure;
 
 pub use super::DEFAULT_SEED;
-use super::{Camera, Demo, DemoWorld, EntitySpec, LogicEntity, TICK_SECONDS};
-pub(crate) use harbor::HARBOR_SPEED_MPS;
+use super::{Camera, DemoWorld, EntitySpec, LogicEntity, TICK_SECONDS};
 pub use harbor::{HARBOR_SCENE_VERSION, harbor_scene_fingerprint};
 
 const SCENE: &str = include_str!("../../assets/gs0/shipyard.scene");
@@ -69,8 +68,7 @@ fn fnv1a(hash: u64, bytes: impl IntoIterator<Item = u8>) -> u64 {
     })
 }
 
-/// Ship-local MeshCells containing changed voxels; a lagged renderer may also
-/// invalidate additional neighbors conservatively when joining revisions.
+/// Storage blocks containing wall edits.
 pub fn edited_cells() -> Vec<CellCoord> {
     voxels(Aabb {
         min: CellCoord::containing(FULL_HOLE.min).0,
@@ -107,13 +105,6 @@ pub struct Replay {
 }
 
 impl Replay {
-    /// Create the legacy MeshCell host for the authored shipyard replay.
-    pub fn new(origin: DVec3) -> Result<(Self, Demo, Camera), String> {
-        let (replay, world, camera) = Self::new_world(origin)?;
-        let demo = Demo::from_world(world).map_err(|error| format!("GS0 Demo: {error:?}"))?;
-        Ok((replay, demo, camera))
-    }
-
     /// Return the authored shipyard at tick zero without creating a renderer or scheduler.
     pub fn new_world(origin: DVec3) -> Result<(Self, DemoWorld, Camera), String> {
         let initial_pose = ship_pose(origin, 0.0)?;
@@ -149,11 +140,6 @@ impl Replay {
     pub fn scene_fingerprint(&self) -> u64 {
         self.harbor_fleet
             .map_or_else(scene_fingerprint, harbor_scene_fingerprint)
-    }
-
-    /// Advance the authoritative world of the legacy MeshCell host.
-    pub fn step(&mut self, demo: &mut Demo, camera: &mut Camera, tick: u64) -> Result<(), String> {
-        self.step_world(&mut demo.logic, camera, tick)
     }
 
     /// Advance one tick, or acknowledge the current tick without writing again.

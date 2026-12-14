@@ -142,8 +142,8 @@ const _: () = assert!(<Profile8 as RegionProfile>::BLOCKS_AXIS == STORAGE_REGION
 /// `Profile64 ↔ Profile2`、`Profile128 ↔ Profile4`、`Profile256 ↔ Profile8`
 /// （见 [`MergeProfile::profile_of_region`]）。
 ///
-/// [`MergeProfile::from_aabb`]（按实体 AABB 选择 profile）在本 crate 提供
-/// 规则语义；渲染侧 `voxel_render::gpu::merge_profile` 为调用入口。
+/// [`MergeProfile::from_aabb`] 提供按实体 AABB 选择区域的规则，
+/// 不决定 GPU Chunk8 的编译或绘制粒度。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MergeProfile {
     /// 32³ 合并区域（每轴 1 个存储区块）。
@@ -237,8 +237,7 @@ impl MergeProfile {
     ///
     /// `storage_kind` 参与决策但当前不降级：`Slab`（稀疏/小体积存储）与
     /// `RegionTable` 走同一 span 规则；跨度超过 256 仍返回
-    /// [`MergeProfile::Profile256`]，多区域拆分由渲染侧
-    /// `voxel_render::gpu::merge_regions_for_aabb` 负责。
+    /// [`MergeProfile::Profile256`]，不在此处执行多区域拆分。
     #[inline]
     pub fn from_aabb(aabb: Aabb, storage_kind: StorageKind) -> Self {
         // Phase C 第一切片：Slab/RegionTable 同规则（Slab 的稀疏降级留给后续

@@ -1,11 +1,15 @@
-//! 场景编辑与表面编译的独立基础件。未接入默认 MeshCell 路径。
+//! GPU 表面编译器及其独立校验工具。
 
+#[cfg(test)]
 pub mod decode;
+#[cfg(test)]
 pub mod dirty;
+#[cfg(test)]
 pub mod edges;
 pub mod halo;
 pub mod material;
 pub mod mesh;
+#[cfg(test)]
 pub mod pages;
 
 #[cfg(test)]

@@ -79,12 +79,10 @@ pub struct DirtySet(Vec<I3>);
 ///
 /// - [`Self::block`] 是**分层键**：对齐存储区域布局，供条带缓存
 ///   的区块索引基、六面邻居光晕来源定位、历史淘汰时的整块回退单位使用。
-/// - [`Self::local_aabb`] 是**精确投影输入**（块内局部坐标，含边界）：单点
-///   编辑产生 `1×1×1`，沿长条编辑产生连续盒；渲染侧把它向各族做保守扩张+
-///   投影得到精确脏平面，避免整区块全平面重扫。
+/// - [`Self::local_aabb`] 给出块内局部变更范围（含边界）：单点编辑产生
+///   `1×1×1`，多点编辑的包围盒可能也覆盖未修改的格。
 /// - [`Self::whole_block`] 是**逃逸阀**：整块清空、`Uniform` 升降态、整块
-///   替换等无法用单 AABB 精确描述的修改置 `true`，渲染侧把该区块可能贡献的
-///   全部族平面标脏，不再使用 `local_aabb`。
+///   替换等无法用单 AABB 精确描述的修改置 `true`，消费者必须考虑整个区块。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BlockChange {
     /// 区块坐标（分层键，不是性能妥协）。
@@ -95,17 +93,15 @@ pub struct BlockChange {
     pub block_revision: u64,
     /// 本版本该区块是否发生过体素删除（潜在 AABB 收缩）。
     pub cleared: bool,
-    /// 整块逃逸阀：无法用单 AABB 精确描述 → 渲染侧整块全族平面标脏。
+    /// 无法用局部 AABB 表达时按整块处理。
     pub whole_block: bool,
 }
 
 /// 不可变版本随带的**体素级变更日志**：`source_revision -> target` 之间每个
 /// 脏区块的精确变化范围。
 ///
-/// **分层纪律**（PLAN §6.1 铁律）：本日志只存「体素粒度变更」；「面粒度
-/// 变更」（14 族 `PlaneKey`/脏面簇）由 [`voxel_render::cpu::journal`] 派生，
-/// 不反向依赖渲染几何。`source_revision` 是本日志起点版本号，`changes` 按
-/// 区块坐标字典序排列。
+/// 日志只描述体素变化，不依赖渲染几何。渲染侧自行派生受影响的编译块与面邻。
+/// `source_revision` 是本日志起点版本号，`changes` 按区块坐标字典序排列。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangeJournal {
     /// 本日志起点版本号（`changes` 相对它的增量；首个版本为 0）。

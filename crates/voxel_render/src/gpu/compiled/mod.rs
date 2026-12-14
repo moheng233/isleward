@@ -875,16 +875,23 @@ impl GpuScene {
         }
     }
 
-    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, gbuffer: &GBuffer) {
+    /// Flush the last timestamp batches only at host shutdown, never during a frame.
+    pub fn finish_profile(&self, queue: &wgpu::Queue) {
+        self.workspace.profile.finish(&self.device, queue);
+    }
+
+    #[cfg(test)]
+    fn draw(&self, encoder: &mut wgpu::CommandEncoder, gbuffer: &GBuffer) {
         self.draw_with_timestamps(encoder, gbuffer, None);
     }
 
-    pub fn draw_with_timestamps(
+    pub(super) fn draw_with_timestamps(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         gbuffer: &GBuffer,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        self.workspace.profile.collect(encoder);
         let gate = self.gate.as_ref();
         let batches = self
             .entities

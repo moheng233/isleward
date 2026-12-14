@@ -60,7 +60,14 @@ fn check_halos(
     let halo = guarded(ctx, "gathered halo", chunks.len() * HALO_WORDS);
     let mut encoder = ctx.device.create_command_encoder(&Default::default());
     gather
-        .encode(&mut encoder, chunks.len() as u32, &words, &origins, &halo)
+        .encode(
+            &mut encoder,
+            chunks.len() as u32,
+            &words,
+            &origins,
+            &halo,
+            None,
+        )
         .unwrap();
     ctx.submit([encoder.finish()]);
 
@@ -187,7 +194,7 @@ fn packed_gather_fault_rejects_whole_compile_batch() {
         let slopes = guarded(&ctx, "template output", capacity.slopes as usize);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         gather
-            .encode(&mut encoder, n, &words, &origins, &halo)
+            .encode(&mut encoder, n, &words, &origins, &halo, None)
             .unwrap();
         compiler
             .encode(

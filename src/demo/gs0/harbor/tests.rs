@@ -1,26 +1,21 @@
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use bootstarp_render::scene::{Bounds, LogicalEntityId};
 use voxel::ModelVersion;
-use voxel_render::scene::{CellInvalidation, METERS_PER_VOXEL, invalidated_cells};
+use voxel_render::scene::METERS_PER_VOXEL;
 
 use super::*;
-use crate::demo::BuildDeadline;
 use crate::demo::gs0::{
-    EDIT_TICKS, FULL_HOLE, KEYFRAMES, LAST_TICK, WALL, camera_at, edited_cells, edited_voxels_at,
+    EDIT_TICKS, FULL_HOLE, LAST_TICK, WALL, camera_at, edited_cells, edited_voxels_at,
     scene_fingerprint,
 };
 
 #[test]
 fn harbor_rejects_invalid_scales_and_boxes_before_building() {
     for invalid in [0, 2, 9, 99, 101, usize::MAX] {
-        assert!(Replay::new_harbor(DVec3::ZERO, invalid).is_err());
+        assert!(Replay::new_harbor_world(DVec3::ZERO, invalid).is_err());
     }
-    assert!(Replay::new_harbor(DVec3::NAN, 1).is_err());
+    assert!(Replay::new_harbor_world(DVec3::NAN, 1).is_err());
 
     const SUFFIX: &str = "tender -22 -39 -12 -22 -39 -12 23\n\
                           camera 0 0 0 0 1 0 0\ncamera 360 0 0 0 1 0 0\n";
@@ -64,28 +59,24 @@ fn harbor_rejects_invalid_scales_and_boxes_before_building() {
 
 #[test]
 fn single_ship_harbor_keeps_only_the_original_ship_and_six_exact_port_tiles() {
-    let (legacy, old, _) = Replay::new(DVec3::ZERO).unwrap();
-    let (harbor, demo, _) = Replay::new_harbor(DVec3::ZERO, 1).unwrap();
+    let (legacy, old, _) = Replay::new_world(DVec3::ZERO).unwrap();
+    let (harbor, demo, _) = Replay::new_harbor_world(DVec3::ZERO, 1).unwrap();
     assert_eq!(legacy.fleet_size(), 1);
     assert_eq!(harbor.fleet_size(), 1);
     assert_eq!(legacy.scene_fingerprint(), scene_fingerprint());
     assert_eq!(harbor.scene_fingerprint(), harbor_scene_fingerprint(1));
     assert_ne!(harbor.scene_fingerprint(), legacy.scene_fingerprint());
-    assert_eq!(demo.logic.entities.len(), 2);
-    assert_eq!(demo.handles.len(), 2);
-    assert_eq!(metadata_limits(&old), [4096; 3]);
-    assert_eq!(metadata_limits(&demo), [8192; 3]);
-    assert_eq!(demo.render.cpu_budget_bytes, old.render.cpu_budget_bytes);
+    assert_eq!(demo.entities.len(), 2);
 
-    let original_ship = old.logic.entities[SHIP_INDEX].model.snapshot();
-    let ship = demo.logic.entities[SHIP_INDEX].model.snapshot();
+    let original_ship = old.entities[SHIP_INDEX].model.snapshot();
+    let ship = demo.entities[SHIP_INDEX].model.snapshot();
     assert_eq!(ship.aabb(), original_ship.aabb());
     assert_eq!(ship.occupied_voxels(), original_ship.occupied_voxels());
     for position in voxels(ship.aabb().unwrap()) {
         assert_eq!(ship.symbol_at(position), original_ship.symbol_at(position));
     }
-    let dock = demo.logic.entities[DOCK_INDEX].model.snapshot();
-    let old_dock = old.logic.entities[DOCK_INDEX].model.snapshot();
+    let dock = demo.entities[DOCK_INDEX].model.snapshot();
+    let old_dock = old.entities[DOCK_INDEX].model.snapshot();
     let legacy_only = IVec3::new(80, 67, 13);
     assert!(!old_dock.symbol_at(legacy_only).is_air());
     assert!(dock.symbol_at(legacy_only).is_air());
@@ -107,19 +98,11 @@ fn single_ship_harbor_keeps_only_the_original_ship_and_six_exact_port_tiles() {
 #[test]
 fn dense_fleet_uses_independent_cargo_and_safe_continuous_routes() {
     let fleet = 100;
-    let (mut replay, mut demo, mut camera) = Replay::new_harbor(DVec3::ZERO, fleet).unwrap();
-    let snapshots: Vec<_> = demo
-        .logic
-        .entities
-        .iter()
-        .map(|e| e.model.snapshot())
-        .collect();
-    let initial_poses: Vec<_> = demo.logic.entities.iter().map(|e| e.pose).collect();
+    let (mut replay, mut demo, mut camera) = Replay::new_harbor_world(DVec3::ZERO, fleet).unwrap();
+    let snapshots: Vec<_> = demo.entities.iter().map(|e| e.model.snapshot()).collect();
+    let initial_poses: Vec<_> = demo.entities.iter().map(|e| e.pose).collect();
     assert_eq!(replay.fleet_size(), fleet);
-    assert_eq!(demo.logic.entities.len(), fleet + 1);
-    assert_eq!(demo.handles.len(), fleet + 1);
-    assert_eq!(metadata_limits(&demo), [8192; 3]);
-    assert_eq!(demo.render.cpu_budget_bytes, 512 * 1024 * 1024);
+    assert_eq!(demo.entities.len(), fleet + 1);
     assert_eq!(
         snapshots
             .iter()
@@ -139,14 +122,11 @@ fn dense_fleet_uses_independent_cargo_and_safe_continuous_routes() {
         min: IVec3::new(-12, -30, 3),
         max: IVec3::new(11, 5, 20),
     };
-    for (index, (entity, model)) in demo.logic.entities.iter().zip(&snapshots).enumerate() {
+    for (index, (entity, model)) in demo.entities.iter().zip(&snapshots).enumerate() {
         assert!(ids.insert(entity.identity));
         assert!(models.insert(Arc::as_ptr(model)));
         assert_eq!(model.version(), 1);
         assert_eq!(entity.identity, LogicalEntityId(index as u64 + 1));
-        let render_instance = demo.render.instances.get(demo.handles[index]).unwrap();
-        assert_eq!(render_instance.identity, entity.identity);
-        assert_eq!(render_instance.pose, initial_poses[index]);
         if index <= DOCK_INDEX {
             continue;
         }
@@ -168,16 +148,16 @@ fn dense_fleet_uses_independent_cargo_and_safe_continuous_routes() {
     assert_eq!(cargo_profiles.len(), 99);
     assert_traffic_layout(&demo, DVec3::ZERO, fleet);
 
-    assert!(replay.step(&mut demo, &mut camera, 2).is_err());
+    assert!(replay.step_world(&mut demo, &mut camera, 2).is_err());
     let mut previous_eye = camera.position;
     let mut previous_poses = initial_poses.clone();
     let mut previous_ship = Arc::clone(&snapshots[SHIP_INDEX]);
     let mut edit_ticks = Vec::new();
     for tick in 0..=LAST_TICK {
-        replay.step(&mut demo, &mut camera, tick).unwrap();
+        replay.step_world(&mut demo, &mut camera, tick).unwrap();
         let time = tick as f64 / 60.0;
-        assert!((demo.logic.simulation_time - time).abs() < 1e-15);
-        let ship = &demo.logic.entities[SHIP_INDEX];
+        assert!((demo.simulation_time - time).abs() < 1e-15);
+        let ship = &demo.entities[SHIP_INDEX];
         let ship_snapshot = ship.model.snapshot();
         let (eye, target) = camera_at(&replay.camera_keys, tick);
         assert!(
@@ -190,7 +170,7 @@ fn dense_fleet_uses_independent_cargo_and_safe_continuous_routes() {
                 .forward()
                 .abs_diff_eq((target - eye).normalize(), 1e-12)
         );
-        for (i, entity) in demo.logic.entities.iter().enumerate() {
+        for (i, entity) in demo.entities.iter().enumerate() {
             let expected_speed = match i {
                 SHIP_INDEX => 40.0,
                 DOCK_INDEX => 0.0,
@@ -244,13 +224,14 @@ fn dense_fleet_uses_independent_cargo_and_safe_continuous_routes() {
             assert_eq!(actual, delta, "edit attribution at tick {tick}");
             assert!(clear_segment(&ship_snapshot, eye, eye));
             if matches!(tick, 120 | 210) {
-                let CellInvalidation::Cells(changed) =
-                    invalidated_cells(&ship.model, &ship_snapshot, Some(previous_ship.version()))
+                let Some(changed) = ship
+                    .model
+                    .dirty_blocks_between(previous_ship.version(), &ship_snapshot)
                 else {
                     panic!("tick {tick}: expected the real cross-cell invalidation");
                 };
                 assert_eq!(
-                    changed.into_iter().collect::<HashSet<_>>(),
+                    changed.map(CellCoord).collect::<HashSet<_>>(),
                     edited_cells().into_iter().collect()
                 );
             }
@@ -264,152 +245,16 @@ fn dense_fleet_uses_independent_cargo_and_safe_continuous_routes() {
     );
     assert_eq!(previous_ship.version(), 19);
     assert!(voxels(FULL_HOLE).all(|p| previous_ship.symbol_at(p) == WALL));
-    assert!(replay.step(&mut demo, &mut camera, LAST_TICK + 1).is_err());
-}
-
-#[test]
-fn sparse_fleet_at_far_origin_only_rebuilds_the_edited_ship() {
-    let origin = DVec3::new(1e12, -1e12, 1e12);
-    let (mut replay, mut demo, mut camera) = Replay::new_harbor(origin, 10).unwrap();
-    assert_eq!(demo.logic.entities.len(), 11);
-    assert_eq!(replay.scene_fingerprint(), harbor_scene_fingerprint(10));
-    assert_traffic_layout(&demo, origin, 10);
-    demo.build(&[]).unwrap();
-    assert!(demo.is_converged());
-    let initial_instances: Vec<_> = demo
-        .handles
-        .iter()
-        .map(|&handle| {
-            let instance = demo.render.instances.get(handle).unwrap();
-            (instance.geometry.unwrap(), instance.metrics.builds)
-        })
-        .collect();
-    let edited_cells = edited_cells();
-    let rectangles = |demo: &Demo| {
-        let instance = demo.render.instances.get(demo.handles[SHIP_INDEX]).unwrap();
-        let geometry = demo.render.geometry(instance.geometry.unwrap()).unwrap();
-        edited_cells
-            .iter()
-            .map(|&cell| Arc::clone(geometry.cells.lookup(cell).unwrap()))
-            .collect::<Vec<_>>()
-    };
-    let original = rectangles(&demo);
-
-    for tick in 1..=LAST_TICK {
-        replay.step(&mut demo, &mut camera, tick).unwrap();
-        if matches!(tick, 115 | 120 | 165 | 210) || KEYFRAMES.contains(&tick) {
-            let time = tick as f64 / 60.0;
-            let (eye, target) = camera_at(&replay.camera_keys, tick);
-            assert!(
-                camera
-                    .position
-                    .abs_diff_eq(origin + DVec3::Y * (40.0 * time) + eye, 0.00013)
-            );
-            assert!(
-                camera
-                    .forward()
-                    .abs_diff_eq((target - eye).normalize(), 1e-12)
-            );
-            let requests = demo.extract().unwrap();
-            assert!(
-                requests
-                    .iter()
-                    .all(|r| r.entity() == demo.handles[SHIP_INDEX])
-            );
-            demo.build(&requests).unwrap();
-            assert!(demo.is_converged());
-            for (i, (&handle, &(geometry, builds))) in
-                demo.handles.iter().zip(&initial_instances).enumerate()
-            {
-                let instance = demo.render.instances.get(handle).unwrap();
-                assert_eq!(instance.pose, demo.logic.entities[i].pose);
-                if i != SHIP_INDEX {
-                    assert_eq!(instance.geometry, Some(geometry));
-                    assert_eq!(instance.revision, 1);
-                    assert_eq!(instance.metrics.builds, builds);
-                }
-            }
-        }
-        if tick == 165 {
-            assert!(
-                rectangles(&demo)
-                    .iter()
-                    .zip(&original)
-                    .all(|(a, b)| a.rects != b.rects)
-            );
-        }
-    }
     assert!(
-        rectangles(&demo)
-            .iter()
-            .zip(&original)
-            .all(|(a, b)| a.rects == b.rects)
-    );
-    assert_eq!(
-        demo.logic.entities[SHIP_INDEX].pose.translation(),
-        origin + DVec3::Y * 240.0
-    );
-    assert_eq!(demo.logic.entities[DOCK_INDEX].pose.translation(), origin);
-}
-
-#[test]
-#[ignore = "full-load CPU warm-up; run explicitly in release"]
-fn dense_fleet_warms_every_entity_through_deferred_meshcell() {
-    let start = Instant::now();
-    let (_, mut demo, mut camera) = Replay::new_harbor(DVec3::ZERO, 100).unwrap();
-    let model_startup = start.elapsed();
-    camera.resize(2560, 1440);
-    let warmup_start = Instant::now();
-    let mut pumps = 0;
-    while !demo.is_converged() {
-        assert!(
-            warmup_start.elapsed() < Duration::from_secs(120),
-            "warm-up timed out at pump {pumps}: {:?}",
-            demo.diagnostics()
-        );
-        pumps += 1;
-        let requests = demo
-            .extract_with_camera(Some(&camera))
-            .unwrap_or_else(|error| {
-                panic!("warm-up extraction failed at pump {pumps}: {error:?}");
-            });
-        demo.update_builds(&requests, Some(&camera), BuildDeadline::Deferred)
-            .unwrap_or_else(|error| panic!("warm-up build failed at pump {pumps}: {error:?}"));
-        std::thread::yield_now();
-    }
-    assert_eq!(demo.handles.len(), 101);
-    let live_cells: Vec<_> = demo
-        .handles
-        .iter()
-        .map(|&handle| {
-            let instance = demo.render.instances.get(handle).unwrap();
-            assert_eq!(instance.revision, 1);
-            let geometry = demo.render.geometry(instance.geometry.unwrap()).unwrap();
-            assert!(!geometry.cells.is_empty());
-            geometry.cells.len()
-        })
-        .collect();
-    assert!(live_cells[DOCK_INDEX] > 4096);
-    eprintln!(
-        "GS0.2 CPU: model startup {model_startup:?}, warm-up {:?}, {pumps} pumps, {} port and {} total active cells",
-        warmup_start.elapsed(),
-        live_cells[DOCK_INDEX],
-        live_cells.iter().sum::<usize>(),
+        replay
+            .step_world(&mut demo, &mut camera, LAST_TICK + 1)
+            .is_err()
     );
 }
 
-fn metadata_limits(demo: &Demo) -> [usize; 3] {
-    let limits = &demo.render.metadata_limits;
-    [
-        limits.cells_per_entity,
-        limits.page_watermarks,
-        limits.empty_cells,
-    ]
-}
-
-fn assert_traffic_layout(demo: &Demo, origin: DVec3, fleet: usize) {
+fn assert_traffic_layout(demo: &DemoWorld, origin: DVec3, fleet: usize) {
     let world_bounds = |index: usize| {
-        let body = &demo.logic.entities[index];
+        let body = &demo.entities[index];
         let bounds = body.model.snapshot().aabb().unwrap();
         Bounds::new(
             bounds.min.as_dvec3() * METERS_PER_VOXEL,
@@ -420,14 +265,14 @@ fn assert_traffic_layout(demo: &Demo, origin: DVec3, fleet: usize) {
             RigidPose::new(body.pose.translation() - origin, body.pose.rotation()).unwrap(),
         )
     };
-    let ship = &demo.logic.entities[SHIP_INDEX];
+    let ship = &demo.entities[SHIP_INDEX];
     assert_eq!(ship.pose, RigidPose::new(origin, DQuat::IDENTITY).unwrap());
-    assert_eq!(demo.logic.entities[DOCK_INDEX].pose, ship.pose);
+    assert_eq!(demo.entities[DOCK_INDEX].pose, ship.pose);
     let ship = world_bounds(SHIP_INDEX);
     let mut tenders: Vec<Bounds> = Vec::new();
     let mut crossings = Vec::<f64>::new();
     for (ordinal, index) in (DOCK_INDEX + 1..=fleet).enumerate() {
-        let tender = &demo.logic.entities[index];
+        let tender = &demo.entities[index];
         let position = tender.pose.translation() - origin;
         let row = if fleet == 10 {
             ordinal * 2

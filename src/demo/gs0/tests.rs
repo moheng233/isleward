@@ -1,10 +1,9 @@
 use std::{collections::HashSet, sync::Arc};
 
 use voxel::ModelVersion;
-use voxel_render::scene::{CellInvalidation, EntityGeometry, METERS_PER_VOXEL, invalidated_cells};
+use voxel_render::scene::METERS_PER_VOXEL;
 
 use super::*;
-use crate::demo::{BuildDeadline, FrameBuildBudget};
 
 #[test]
 fn parser_validates_the_script_and_applies_inclusive_overwrites() {
@@ -53,16 +52,13 @@ fn parser_validates_the_script_and_applies_inclusive_overwrites() {
 fn replay_edits_the_exact_patch_in_eighteen_real_revisions() {
     assert_eq!(DEFAULT_SEED, 24301);
     assert_eq!(KEYFRAMES.len(), KEYFRAME_NAMES.len());
-    let (mut replay, mut demo, mut camera) = Replay::new(DVec3::ZERO).unwrap();
-    let (ship, dock) = (
-        &demo.logic.entities[SHIP_INDEX],
-        &demo.logic.entities[DOCK_INDEX],
-    );
+    let (mut replay, mut demo, mut camera) = Replay::new_world(DVec3::ZERO).unwrap();
+    let (ship, dock) = (&demo.entities[SHIP_INDEX], &demo.entities[DOCK_INDEX]);
     let original = ship.model.snapshot();
     let dock_original = dock.model.snapshot();
     assert_eq!(original.version(), 1);
     assert_eq!(dock_original.version(), 1);
-    assert!(replay.step(&mut demo, &mut camera, 2).is_err());
+    assert!(replay.step_world(&mut demo, &mut camera, 2).is_err());
     let mut expected_hole = None;
     let mut edits = Vec::new();
     let expected_cells = HashSet::from([
@@ -77,7 +73,7 @@ fn replay_edits_the_exact_patch_in_eighteen_real_revisions() {
     );
 
     for tick in 0..=360 {
-        let before = demo.logic.entities[SHIP_INDEX].model.snapshot();
+        let before = demo.entities[SHIP_INDEX].model.snapshot();
         let previous_hole = expected_hole;
         expected_hole = match tick {
             120 => Some(Aabb {
@@ -97,15 +93,15 @@ fn replay_edits_the_exact_patch_in_eighteen_real_revisions() {
             210 => None,
             _ => previous_hole,
         };
-        replay.step(&mut demo, &mut camera, tick).unwrap();
-        let model = &demo.logic.entities[SHIP_INDEX].model;
+        replay.step_world(&mut demo, &mut camera, tick).unwrap();
+        let model = &demo.entities[SHIP_INDEX].model;
         let after = model.snapshot();
         assert!(
-            (demo.logic.simulation_time - tick as f64 / 60.0).abs() < 1e-15,
+            (demo.simulation_time - tick as f64 / 60.0).abs() < 1e-15,
             "tick {tick}"
         );
         assert!(Arc::ptr_eq(
-            &demo.logic.entities[DOCK_INDEX].model.snapshot(),
+            &demo.entities[DOCK_INDEX].model.snapshot(),
             &dock_original
         ));
         if previous_hole == expected_hole {
@@ -132,42 +128,39 @@ fn replay_edits_the_exact_patch_in_eighteen_real_revisions() {
         }
         if tick == 120 || tick == 210 {
             assert_eq!(changed.len(), if tick == 120 { 128 } else { 512 });
-            let CellInvalidation::Cells(invalidated) =
-                invalidated_cells(model, &after, Some(before.version()))
-            else {
+            let Some(invalidated) = model.dirty_blocks_between(before.version(), &after) else {
                 panic!("tick {tick} must have granular invalidation");
             };
             assert_eq!(
-                invalidated.into_iter().collect::<HashSet<_>>(),
+                invalidated.map(CellCoord).collect::<HashSet<_>>(),
                 expected_cells
             );
         }
         if tick == 165 {
             assert_eq!(expected_hole, Some(FULL_HOLE));
-            let CellInvalidation::Cells(invalidated) = invalidated_cells(model, &after, Some(1))
-            else {
+            let Some(invalidated) = model.dirty_blocks_between(1, &after) else {
                 panic!("multi-version dirty history must remain available");
             };
             assert!(
                 invalidated
-                    .into_iter()
+                    .map(CellCoord)
                     .collect::<HashSet<_>>()
                     .is_superset(&expected_cells)
             );
         }
-        replay.step(&mut demo, &mut camera, tick).unwrap();
+        replay.step_world(&mut demo, &mut camera, tick).unwrap();
         assert!(Arc::ptr_eq(
             &after,
-            &demo.logic.entities[SHIP_INDEX].model.snapshot()
+            &demo.entities[SHIP_INDEX].model.snapshot()
         ));
     }
     assert_eq!(
         edits,
         EDIT_TICKS.iter().map(|event| event.0).collect::<Vec<_>>()
     );
-    assert!(replay.step(&mut demo, &mut camera, 210).is_err());
-    assert!(replay.step(&mut demo, &mut camera, 361).is_err());
-    let restored = demo.logic.entities[SHIP_INDEX].model.snapshot();
+    assert!(replay.step_world(&mut demo, &mut camera, 210).is_err());
+    assert!(replay.step_world(&mut demo, &mut camera, 361).is_err());
+    let restored = demo.entities[SHIP_INDEX].model.snapshot();
     assert_eq!(restored.version(), 19);
     assert_eq!(restored.aabb(), original.aabb());
     for p in voxels(original.aabb().unwrap()) {
@@ -274,20 +267,18 @@ fn wall_edit_leaves_no_partial_revision_on_error() {
 #[test]
 fn camera_has_clearance_and_expected_sightlines_even_with_a_far_origin() {
     let offset = DVec3::new(1e12, -1e12, 1e12);
-    let (mut replay, mut demo, mut camera) = Replay::new(DVec3::ZERO).unwrap();
-    let (mut far, mut far_demo, mut far_camera) = Replay::new(offset).unwrap();
+    let (mut replay, mut demo, mut camera) = Replay::new_world(DVec3::ZERO).unwrap();
+    let (mut far, mut far_demo, mut far_camera) = Replay::new_world(offset).unwrap();
     camera.resize(1600, 900);
 
     for tick in 0..=360 {
-        replay.step(&mut demo, &mut camera, tick).unwrap();
-        far.step(&mut far_demo, &mut far_camera, tick).unwrap();
-        let (ship, dock) = (
-            &demo.logic.entities[SHIP_INDEX],
-            &demo.logic.entities[DOCK_INDEX],
-        );
+        replay.step_world(&mut demo, &mut camera, tick).unwrap();
+        far.step_world(&mut far_demo, &mut far_camera, tick)
+            .unwrap();
+        let (ship, dock) = (&demo.entities[SHIP_INDEX], &demo.entities[DOCK_INDEX]);
         let (far_ship, far_dock) = (
-            &far_demo.logic.entities[SHIP_INDEX],
-            &far_demo.logic.entities[DOCK_INDEX],
+            &far_demo.entities[SHIP_INDEX],
+            &far_demo.entities[DOCK_INDEX],
         );
         let (eye, target) = camera_at(&replay.camera_keys, tick);
         let local_eye = ship.pose.inverse_point(camera.position);
@@ -458,88 +449,4 @@ fn ray_hit(model: &ModelVersion, eye: DVec3, direction: DVec3) -> Option<(IVec3,
             }
         }
     }
-}
-
-#[test]
-fn production_meshcell_keeps_pose_only_frames_and_catches_up_after_edits() {
-    let (mut replay, mut demo, mut camera) = Replay::new(DVec3::new(1e9, -1e9, 1e9)).unwrap();
-    demo.build(&[]).unwrap();
-    assert!(demo.is_converged());
-    let cells = edited_cells();
-    let initial: Vec<_> = cells
-        .iter()
-        .map(|&cell| Arc::clone(geometry(&demo).cells.lookup(cell).unwrap()))
-        .collect();
-    let completed = demo.scheduler.stats().completed;
-
-    for tick in 1..=210 {
-        replay.step(&mut demo, &mut camera, tick).unwrap();
-        if tick == 120 {
-            // Freeze the first real revision, then prevent publishing while more
-            // logic edits arrive, independent of how quickly the worker runs.
-            demo.frame_budget = FrameBuildBudget {
-                dispatches: 0,
-                commit_groups: 0,
-            };
-            let frozen = demo.extract().unwrap();
-            assert!(frozen.iter().any(|request| request.revision() == 2));
-            demo.schedule(&frozen).unwrap();
-        }
-        let requests = demo.extract_with_camera(Some(&camera)).unwrap();
-        demo.update_builds(&requests, Some(&camera), BuildDeadline::Deferred)
-            .unwrap();
-        if tick == 119 {
-            assert_eq!(geometry(&demo).revision, 1);
-            assert_eq!(demo.scheduler.stats().completed, completed);
-            assert_eq!(
-                demo.render
-                    .instances
-                    .get(demo.handles[SHIP_INDEX])
-                    .unwrap()
-                    .pose,
-                demo.logic.entities[SHIP_INDEX].pose
-            );
-            assert!(
-                cells.iter().zip(&initial).all(|(&cell, old)| Arc::ptr_eq(
-                    old,
-                    geometry(&demo).cells.lookup(cell).unwrap()
-                ))
-            );
-        }
-        if tick == 165 {
-            assert_eq!(geometry(&demo).revision, 1);
-            assert_eq!(demo.logic.entities[SHIP_INDEX].model.version(), 18);
-            demo.frame_budget = FrameBuildBudget::default();
-            demo.build(&[]).unwrap();
-            assert_eq!(geometry(&demo).revision, 18);
-            assert!(
-                cells
-                    .iter()
-                    .zip(&initial)
-                    .all(|(&cell, old)| old.rects
-                        != geometry(&demo).cells.lookup(cell).unwrap().rects)
-            );
-        }
-    }
-    demo.build(&[]).unwrap();
-    assert!(demo.is_converged());
-    assert_eq!(geometry(&demo).revision, 19);
-    assert!(
-        cells
-            .iter()
-            .zip(initial)
-            .all(|(&cell, old)| old.rects == geometry(&demo).cells.lookup(cell).unwrap().rects)
-    );
-    assert_eq!(demo.publication.rejected_groups, 0);
-}
-
-fn geometry(demo: &Demo) -> &EntityGeometry {
-    let handle = demo
-        .render
-        .instances
-        .get(demo.handles[SHIP_INDEX])
-        .unwrap()
-        .geometry
-        .unwrap();
-    demo.render.geometry(handle).unwrap()
 }

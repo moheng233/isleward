@@ -1,6 +1,6 @@
 # voxel_render — 网格实现契约
 
-后续工作以 [GPU Scene](../../GPU_SCENE.md) 和 [项目状态](../../STATUS.md) 为准。以下是 MeshCell 参考路径的设计契约，不代表正式渲染功能均已实现。
+后续工作以 [GPU Scene](../../GPU_SCENE.md) 和 [项目状态](../../STATUS.md) 为准。现行体素渲染入口为 [GpuScene](src/gpu/compiled/mod.rs) 与 [VoxelView](src/gpu/pipeline.rs)。以下 MeshCell 设计契约仅作历史记录，旧实现、测试与专用命令已移除。
 
 ## 1. 目标与已冻结决策
 
@@ -64,11 +64,11 @@
 
 当前控制路径位于：
 
-- [`src/bake.rs`](src/bake.rs)：`bake_tile`、`scan_layer` 在 CPU 的 `128³` tile 窗口内完成二维贪婪。
-- [`src/cache.rs`](src/cache.rs)：`MeshCache` 按 tile 保存 `TileMesh`。
-- [`src/mesh_types.rs`](src/mesh_types.rs)：`FaceRect` 是旧 CPU 增量索引。
+- `src/bake.rs`（旧版 `src/bake.rs`）：`bake_tile`、`scan_layer` 在 CPU 的 `128³` tile 窗口内完成二维贪婪。
+- `src/cache.rs`（旧版 `src/cache.rs`）：`MeshCache` 按 tile 保存 `TileMesh`。
+- `src/mesh_types.rs`（旧版 `src/mesh_types.rs`）：`FaceRect` 是旧 CPU 增量索引。
 - [`examples/bootstarp_demo.rs`](examples/bootstarp_demo.rs)：每个 tile 建立顶点/索引 buffer，然后调用 `draw_indexed`。
-- [`src/shaders/voxel.wgsl`](src/shaders/voxel.wgsl)：从顶点属性读取 CPU 已展开的顶点字。
+- `src/shaders/voxel.wgsl`（旧版 `src/shaders/voxel.wgsl`）：从顶点属性读取 CPU 已展开的顶点字。
 
 已完成 Phase 0-3（v1）的 CPU 侧基础设施：
 

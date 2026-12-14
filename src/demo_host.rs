@@ -14,50 +14,29 @@ use bootstarp_render::{
 };
 use bootstarp_tasks::TaskScheduler;
 use glam::DVec3;
-use voxel_render::{
-    gpu::{
-        GBuffer,
-        compiled::{GpuScene, SceneEntity, SceneStats},
-    },
-    scene::VoxelSceneError,
+use voxel_render::gpu::{
+    VoxelView,
+    compiled::{GpuScene, SceneEntity, SceneStats},
 };
 
-use crate::demo::{BuildDeadline, Camera, DEFAULT_SEED, Demo, DemoWorld, TICK_SECONDS, island};
-
-fn scene_error(error: VoxelSceneError) -> BootError {
-    BootError::Generic(format!("D1 scene: {error:?}"))
-}
-
-fn print_configuration(demo: &Demo) {
-    let limits = demo.scheduler.limits();
-    println!(
-        "configuration loading_mode={:?} metadata_hard_budget_bytes={} scheduler_cpu_hard_budgets={limits:?} queue_slot_limit={} result_slot_limit={} phase_soft_budget={:?} host_hard_limits={:?} source_model_lease_bytes=None rss_hard_upper_bound=not_claimed",
-        demo.loading_policy(),
-        demo.metadata_limit,
-        limits.queued,
-        limits.result_slots,
-        demo.phase_budget,
-        demo.host_budget_limits()
-    );
-}
+use crate::demo::{Camera, DEFAULT_SEED, DemoWorld, TICK_SECONDS, island};
 
 mod capture;
 mod gpu_replay;
 mod gs0;
 mod gs0_evidence;
-mod gs0_stats;
 mod gs0_timing;
-mod headless;
-mod metrics;
 mod options;
+mod overlay;
 pub mod workshop;
 use capture::{CaptureTarget, FrameReadbacks, SurfaceBlit};
 use gpu_replay::CompilePrepareSample;
-use options::{CameraMode, RunOptions};
+use options::RunOptions;
 
 const ISLAND_CAPTURE: &str = "island.ppm";
 
 pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
+    bootstarp_render::profile::start();
     let options = RunOptions::parse(arguments)?;
     if options.help {
         println!("{}", options::HELP);
@@ -69,12 +48,7 @@ pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
         DVec3::ZERO
     };
     if options.gs0 {
-        return if options.legacy_meshcell {
-            eprintln!("GS0: explicit legacy MeshCell CPU compilation + GPU rasterization");
-            gs0::run(options, origin)
-        } else {
-            gpu_replay::run(options, origin)
-        };
+        return gpu_replay::run(options, origin);
     }
     println!(
         "D1 seed={DEFAULT_SEED} origin_meters={:?} build={} replay={}",
@@ -90,10 +64,6 @@ pub fn run(arguments: impl Iterator<Item = String>) -> GameResult {
         "scene=floating_island island_envelope_meters=512x384x15 aircraft=4 camera_speed_mps={}",
         island::CRUISE_SPEED_MPS
     );
-    if options.headless {
-        println!("mode=legacy_cpu_diagnostic rendering=disabled (--headless)");
-        return headless::run(&options, origin);
-    }
     if let Some(directory) = &options.capture_dir {
         std::fs::create_dir_all(directory).map_err(|error| capture_error(directory, error))?;
         let output = directory.join(ISLAND_CAPTURE);
@@ -141,183 +111,19 @@ fn gpu_error(error: impl std::fmt::Debug) -> BootError {
     BootError::Generic(format!("D1 GPU scene: {error:?}"))
 }
 
-struct Resolve {
-    pipeline: wgpu::RenderPipeline,
-    bind: wgpu::BindGroup,
-}
-
-impl Resolve {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, target: &GBuffer) -> Self {
-        let pipeline = Self::lighting(
-            device,
-            format,
-            "fn ambient(p: vec2i, n: vec3f) -> f32 { return 0.42; }",
-        );
-        let bind = Self::bind(device, &pipeline, target);
-        Self { pipeline, bind }
-    }
-
-    fn lighting(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        ambient: &str,
-    ) -> wgpu::RenderPipeline {
-        let lighting = r#"
-@group(0) @binding(0) var albedo: texture_2d<f32>;
-@group(0) @binding(1) var normals: texture_2d<f32>;
-fn palette(material: u32, fallback: vec3f) -> vec3f {
-    switch material {
-        case 20u: { return vec3f(0.19, 0.43, 0.13); }
-        case 21u: { return vec3f(0.31, 0.36, 0.40); }
-        case 22u: { return vec3f(0.27, 0.16, 0.08); }
-        case 23u: { return vec3f(0.17, 0.22, 0.26); }
-        case 24u: { return vec3f(0.85, 0.17, 0.09); }
-        case 25u: { return vec3f(0.06, 0.41, 0.61); }
-        case 26u: { return vec3f(0.90, 0.65, 0.07); }
-        case 27u: { return vec3f(0.67, 0.75, 0.77); }
-        case 28u: { return vec3f(0.96, 0.85, 0.30); }
-        case 29u: { return vec3f(0.07, 0.28, 0.11); }
-        case 30u: { return vec3f(0.08, 0.60, 0.73); }
-        case 31u: { return vec3f(1.0, 0.45, 0.08); }
-        case 32u: { return vec3f(0.52, 0.62, 0.67); }
-        default: { return fallback; }
-    }
-}
-@fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
-    let coordinate = vec2i(pixel.xy);
-    let sample = textureLoad(albedo, coordinate, 0);
-    let normal = textureLoad(normals, coordinate, 0).xyz;
-    if dot(normal, normal) < 0.1 {
-        if any(sample.rgb != vec3f(0.0)) {
-            return vec4f(sample.rgb, 1.0);
-        }
-        let height = pixel.y / f32(textureDimensions(albedo).y);
-        return vec4f(mix(vec3f(0.22, 0.48, 0.67), vec3f(0.75, 0.86, 0.87), height), 1.0);
-    }
-    let material = u32(round(sample.a * 255.0));
-    let color = palette(material, sample.rgb);
-    let n = normalize(normal);
-    let light = ambient(coordinate, n) + 0.58 * max(dot(n, normalize(vec3f(-0.4, -0.6, 1.0))), 0.0);
-    return vec4f(color * light, 1.0);
-}
-"#;
-        Self::fullscreen(device, format, "D1 resolve", &[lighting, ambient].concat())
-    }
-
-    fn fullscreen(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        label: &str,
-        fragment: &str,
-    ) -> wgpu::RenderPipeline {
-        let vertex = r#"
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
-    return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
-}
-"#;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl([vertex, fragment].concat().into()),
-        });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
-    }
-    fn bind(
-        device: &wgpu::Device,
-        pipeline: &wgpu::RenderPipeline,
-        target: &GBuffer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("D1 resolve"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(target.color_views()[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(target.color_views()[1]),
-                },
-            ],
-        })
-    }
-    fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
-        self.draw_with_timestamp_writes(encoder, output, None);
-    }
-
-    fn draw_with_timestamp_writes(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-    ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Fullscreen pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind, &[]);
-        pass.draw(0..3, 0..1);
-    }
-}
-
 struct IslandCapture {
-    gbuffer: GBuffer,
+    view: VoxelView,
     output: CaptureTarget,
-    resolve: Resolve,
     blit: SurfaceBlit,
 }
 
 impl IslandCapture {
     fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> GameResult<Self> {
-        let gbuffer = GBuffer::new(device, capture::WIDTH, capture::HEIGHT);
+        let view = VoxelView::new(device, capture::FORMAT, capture::WIDTH, capture::HEIGHT);
         let output = CaptureTarget::new(device);
-        let resolve = Resolve::new(device, capture::FORMAT, &gbuffer);
         let blit = SurfaceBlit::new(device, &output, surface_format)
             .map_err(|error| BootError::Generic(format!("D1 capture blit: {error}")))?;
-        Ok(Self {
-            gbuffer,
-            output,
-            resolve,
-            blit,
-        })
+        Ok(Self { view, output, blit })
     }
 }
 
@@ -327,8 +133,8 @@ struct DemoHost {
     // The window factory is infallible; initialize in draw to return GPU failures.
     renderer: Option<GpuScene>,
     before_latest_prepare: SceneStats,
-    target: GBuffer,
-    resolve: Resolve,
+    gpu_track: bootstarp_render::profile::GpuTrack,
+    target: VoxelView,
     camera: Camera,
     options: RunOptions,
     world_start: Instant,
@@ -351,8 +157,12 @@ impl DemoHost {
         let size = ctx.gfx.window.inner_size();
         let mut camera = island::camera(world.origin);
         camera.resize(size.width, size.height);
-        let target = GBuffer::new(&ctx.gfx.device, size.width.max(1), size.height.max(1));
-        let resolve = Resolve::new(&ctx.gfx.device, ctx.gfx.surface_format, &target);
+        let target = VoxelView::new(
+            &ctx.gfx.device,
+            ctx.gfx.surface_format,
+            size.width.max(1),
+            size.height.max(1),
+        );
         println!(
             "GPU {:?} viewport={}x{} features={:?}",
             ctx.gfx.adapter_info,
@@ -366,7 +176,6 @@ impl DemoHost {
             renderer: None,
             before_latest_prepare: SceneStats::default(),
             target,
-            resolve,
             camera,
             options,
             world_start,
@@ -374,6 +183,7 @@ impl DemoHost {
             frames: 0,
             captured: false,
             wireframe: false,
+            gpu_track: Default::default(),
             window_check_step: 0,
             last_progress: Instant::now(),
         }
@@ -412,8 +222,8 @@ impl EventHandler for DemoHost {
             } else if self.window_check_step == 2 && self.frames >= 60 {
                 self.wireframe = false;
                 assert!(self.camera.view_projection().is_some());
-                assert_eq!(self.target.size().width, self.camera.width);
-                assert_eq!(self.target.size().height, self.camera.height);
+                assert_eq!(self.target.gbuffer().size().width, self.camera.width);
+                assert_eq!(self.target.gbuffer().size().height, self.camera.height);
                 println!(
                     "window_check=passed resize_zero_minimize_restore viewport={}x{} scale_factor={}",
                     self.camera.width,
@@ -520,6 +330,7 @@ impl EventHandler for DemoHost {
         };
         renderer.set_wireframe(self.wireframe);
         let prepare = |renderer: &mut GpuScene| {
+            bootstarp_render::profile_zone!("D1.Prepare");
             renderer
                 .prepare(
                     &gfx.device,
@@ -582,23 +393,37 @@ impl EventHandler for DemoHost {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("D1 GPU frame"),
             });
+        use bootstarp_render::profile::Pass;
+        let mut gpu = self.gpu_track.begin(&gfx.device, &gfx.queue, "D1");
+        let (target, output) = capture
+            .as_ref()
+            .map_or((&self.target, frame.view()), |c| (&c.view, c.output.view()));
+        target.encode(
+            renderer,
+            view_projection,
+            &gfx.queue,
+            &mut encoder,
+            output,
+            &mut gpu,
+            Default::default(),
+        );
         if let Some(capture) = &capture {
-            renderer.draw(&mut encoder, &capture.gbuffer);
-            capture.resolve.draw(&mut encoder, capture.output.view());
             capture.blit.encode(
                 &mut encoder,
                 frame.view(),
                 self.camera.width,
                 self.camera.height,
-                None,
+                gpu.render(Pass::Blit),
             );
-        } else {
-            renderer.draw(&mut encoder, &self.target);
-            self.resolve.draw(&mut encoder, frame.view());
         }
-        gfx.queue
-            .submit([encoder.finish()])
-            .ok_or_else(|| BootError::Generic("D1 frame submission failed".into()))?;
+        self.gpu_track.collect(&mut encoder);
+        gpu.seal(&mut encoder);
+        {
+            bootstarp_render::profile_zone!("D1.Submit");
+            gfx.queue
+                .submit([encoder.finish()])
+                .ok_or_else(|| BootError::Generic("D1 frame submission failed".into()))?;
+        }
         frame.present();
         if self.frames == 0 {
             println!(
@@ -645,8 +470,6 @@ impl EventHandler for DemoHost {
         if width > 0.0 && height > 0.0 {
             self.target
                 .resize(&ctx.gfx.device, width as u32, height as u32);
-            self.resolve.bind =
-                Resolve::bind(&ctx.gfx.device, &self.resolve.pipeline, &self.target);
         }
         println!(
             "viewport={}x{} suspended={}",
@@ -686,6 +509,7 @@ impl EventHandler for DemoHost {
         }
         match input.physical_key {
             PhysicalKey::Code(KeyCode::Escape) => self.release_mouse(ctx)?,
+            PhysicalKey::Code(KeyCode::KeyO) => self.target.ao_enabled = !self.target.ao_enabled,
             PhysicalKey::Code(KeyCode::KeyL) => {
                 self.wireframe = !self.wireframe;
                 println!("wireframe={}", self.wireframe);
@@ -706,7 +530,11 @@ impl EventHandler for DemoHost {
         }
         Ok(())
     }
-    fn quit_event(&mut self, _ctx: &mut Context) -> GameResult<bool> {
+    fn quit_event(&mut self, ctx: &mut Context) -> GameResult<bool> {
+        self.gpu_track.finish(&ctx.gfx.device, &ctx.gfx.queue);
+        if let Some(scene) = &self.renderer {
+            scene.finish_profile(&ctx.gfx.queue);
+        }
         if let Some(directory) = &self.options.capture_dir {
             return Err(capture_error(
                 directory,

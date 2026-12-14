@@ -2,15 +2,12 @@
 name = "voxel_render"
 version.workspace = true
 edition.workspace = true
-description = "体素网格化引擎：直接消费 voxel::VoxelModel 快照，复用 voxel 形状系统做面可见判定，区块级版本化增量烘焙"
+description = "GPU 体素表面编译、增量发布与工坊共享渲染管线"
 
 [dependencies]
-bootstarp_tasks = { path = "../bootstarp_tasks" }
 bootstarp_render = { path = "../bootstarp_render", default-features = false }
 glam.workspace = true
 voxel = { path = "../voxel" }
-rayon.workspace = true
-smallvec.workspace = true
 wgpu.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 
@@ -20,12 +17,3 @@ naga = { version = "31.0.1", features = ["wgsl-in"] }
 # headless GPU 测试基建（gpu::test_support）：驱动 request_adapter/request_device async。
 # bootstarp_render 有传递依赖，但 Rust 不消费传递依赖，需在此直接声明。
 pollster = "1"
-# 统计驱动微基准（Phase 0 基准护栏：`cargo bench -p voxel_render --bench surface_ir`）。
-criterion = "0.8"
-# bootstarp_demo 从 PNG 加载 Minecraft 方块纹理（仅需 png 解码）
-image = { version = "0.25", default-features = false, features = ["png"] }
-
-# Phase 0 基准护栏：criterion 基准使用独立 harness（禁用标准 bench harness）。
-[[bench]]
-name = "surface_ir"
-harness = false

@@ -482,10 +482,15 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
 
                 // 每帧更新
                 ctx.time.tick();
-                call_event!(fatal, state, ctx, state.update(ctx), Update);
+                {
+                    crate::profile_zone!("Host.Update");
+                    call_event!(fatal, state, ctx, state.update(ctx), Update);
+                }
                 if ctx.continuing {
+                    crate::profile_zone!("Host.Draw");
                     call_event!(fatal, state, ctx, state.draw(ctx), Draw);
                 }
+                crate::profile::frame();
 
                 // 帧结束重置状态
                 ctx.keyboard.end_frame();

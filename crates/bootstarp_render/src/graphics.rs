@@ -181,6 +181,10 @@ async fn request_gpu(
         }
         required_features |= feature;
     }
+    #[cfg(feature = "tracy")]
+    if crate::profile::gpu_allowed(adapter_info.backend) {
+        required_features |= supported & wgpu::Features::TIMESTAMP_QUERY;
+    }
     if options.timestamp_queries == TimestampQueries::IfSupported {
         let timestamp_feature = wgpu::Features::TIMESTAMP_QUERY;
         required_features |= supported & timestamp_feature;
@@ -350,6 +354,7 @@ impl GraphicsContext {
     /// 返回一个 [`Frame`]，通过 [`Frame::present`] 提交到屏幕。
     /// `present` 内部调用 `queue.present()`（wgpu 30 新 API）。
     pub fn acquire_frame(&self) -> Result<Frame<'_>, BootError> {
+        crate::profile_zone!("Surface.Acquire");
         let surface_tex = self.surface.get_current_texture();
         let surface_tex = extract_surface_texture(surface_tex)?;
         let view = surface_tex
@@ -438,6 +443,7 @@ impl Frame<'_> {
     ///
     /// wgpu 30: 调用 `Queue::present(surface_texture)`（替代 v29 的 `SurfaceTexture::present()`）。
     pub fn present(self) {
+        crate::profile_zone!("Surface.Present");
         self.queue.present(self.surface_tex);
     }
 }

@@ -346,6 +346,7 @@ impl GpuReplay {
     }
 
     fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> GameResult {
+        bootstarp_render::profile_zone!("GS0.Prepare");
         // The authoritative model and rigid pose are the only per-entity input.
         let mut entities: Vec<_> = self
             .scenario
@@ -428,22 +429,24 @@ impl GpuReplay {
     fn encode(
         &self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         surface: Option<&SurfaceFrame<'_>>,
         slot: Option<usize>,
     ) -> wgpu::CommandBuffer {
+        bootstarp_render::profile_zone!("GS0.Encode");
         self.fixed_output.encode(
-            device,
+            (device, queue),
             surface,
             self.timing.as_ref(),
             slot,
-            |encoder, gbuffer, stamps| {
-                self.renderer.draw_with_timestamps(encoder, gbuffer, stamps);
-            },
-            |encoder, gbuffer, view| {
-                if let Some(preview) = &self.preview {
-                    preview.draw(encoder, gbuffer, view);
-                }
-            },
+            (
+                &self.renderer,
+                self.scenario
+                    .camera
+                    .view_projection()
+                    .expect("fixed projection"),
+            ),
+            self.preview.as_ref().map(|p| &p.overlay),
         )
     }
 }
@@ -483,7 +486,7 @@ impl FixedReplay for GpuReplay {
             return Err(fail("initial GPU snapshot has no geometry"));
         }
         let submission = queue
-            .submit([self.encode(device, None, None)])
+            .submit([self.encode(device, queue, None, None)])
             .ok_or_else(|| fail("GPU warm-up submission was rejected"))?;
         self.last_submission = Some(submission.clone());
         let remaining = WARMUP_LIMIT.saturating_sub(self.warmup_start.elapsed());
@@ -501,6 +504,7 @@ impl FixedReplay for GpuReplay {
         queue: &wgpu::Queue,
         surface: Option<SurfaceFrame<'_>>,
     ) -> GameResult {
+        bootstarp_render::profile_zone!("GS0.Frame");
         let tick = self.frames.len() as u64;
         debug_assert!(self.more_frames() && self.warmup_ready_at.is_some());
         let start = Instant::now();
@@ -512,41 +516,46 @@ impl FixedReplay for GpuReplay {
             world,
             camera,
         } = &mut self.scenario;
-        let pressure = if let Some(orders) = &mut self.fleet_orders {
-            orders
-                .logic
-                .step(replay, world, camera, tick)
-                .map_err(fail)?;
-            None
-        } else if let Some(route) = self.staged {
-            placement::step(route, &mut self.order, replay, world, camera, tick).map_err(fail)?;
-            None
-        } else if let Some(work) = &self.pressure {
-            let sample = work.step(replay, world, camera, tick).map_err(fail)?;
-            if matches!(self.capture_plan, CapturePlan::PressureReverse) {
-                pressure::reverse_view(world, camera, tick);
-            }
-            Some(sample)
-        } else {
-            if tick <= LAST_TICK {
-                replay.step_world(world, camera, tick)
-            } else {
-                replay.extend_harbor(world, camera, tick, self.last_tick)
-            }
-            .map_err(fail)?;
-            None
-        };
-        let island_edit = if self.mode.has_catalogue() {
-            if tick > LAST_TICK {
-                if self.mode == IslandMode::Roam {
-                    roam::fly(world, camera, tick)?;
-                } else {
-                    tour::fly(world, camera, tick)?;
+        let (pressure, island_edit) = {
+            bootstarp_render::profile_zone!("GS0.Simulation");
+            let pressure = if let Some(orders) = &mut self.fleet_orders {
+                orders
+                    .logic
+                    .step(replay, world, camera, tick)
+                    .map_err(fail)?;
+                None
+            } else if let Some(route) = self.staged {
+                placement::step(route, &mut self.order, replay, world, camera, tick)
+                    .map_err(fail)?;
+                None
+            } else if let Some(work) = &self.pressure {
+                let sample = work.step(replay, world, camera, tick).map_err(fail)?;
+                if matches!(self.capture_plan, CapturePlan::PressureReverse) {
+                    pressure::reverse_view(world, camera, tick);
                 }
-            }
-            self.loader.as_mut().unwrap().tour_logic(tick)?
-        } else {
-            None
+                Some(sample)
+            } else {
+                if tick <= LAST_TICK {
+                    replay.step_world(world, camera, tick)
+                } else {
+                    replay.extend_harbor(world, camera, tick, self.last_tick)
+                }
+                .map_err(fail)?;
+                None
+            };
+            let island_edit = if self.mode.has_catalogue() {
+                if tick > LAST_TICK {
+                    if self.mode == IslandMode::Roam {
+                        roam::fly(world, camera, tick)?;
+                    } else {
+                        tour::fly(world, camera, tick)?;
+                    }
+                }
+                self.loader.as_mut().unwrap().tour_logic(tick)?
+            } else {
+                None
+            };
+            (pressure, island_edit)
         };
         let logic_done = Instant::now();
         let ship = self.scenario.ship();
@@ -702,6 +711,16 @@ impl FixedReplay for GpuReplay {
             (sample, unconfirmed)
         });
         let gpu = self.renderer.stats();
+        bootstarp_render::profile_plot!("Scene geometry bytes", gpu.geometry_bytes);
+        bootstarp_render::profile_plot!("Scene resident chunks", gpu.chunks);
+        bootstarp_render::profile_plot!(
+            "Compiled chunks / frame",
+            gpu.compiled_chunks - gpu_before_prepare.compiled_chunks
+        );
+        bootstarp_render::profile_plot!(
+            "Compile waits / frame",
+            gpu.compile_waits - gpu_before_prepare.compile_waits
+        );
         if self.mode.has_catalogue() {
             load.tour.third = self.renderer.published_revision(tour::THIRD);
             self.loader.as_mut().unwrap().tour_prepared(
@@ -715,11 +734,14 @@ impl FixedReplay for GpuReplay {
 
         self.incomplete_tick = Some((tick, "render_submit"));
         let encode_start = Instant::now();
-        let commands = self.encode(device, surface.as_ref(), Some(tick as usize));
+        let commands = self.encode(device, queue, surface.as_ref(), Some(tick as usize));
         let encoded = Instant::now();
-        let submission = queue
-            .submit([commands])
-            .ok_or_else(|| fail(format_args!("GPU frame {tick} submission was rejected")))?;
+        let submission = {
+            bootstarp_render::profile_zone!("GS0.Submit");
+            queue
+                .submit([commands])
+                .ok_or_else(|| fail(format_args!("GPU frame {tick} submission was rejected")))?
+        };
         let submitted = Instant::now();
         self.last_submission = Some(submission);
         let (endpoint, surface) = if let Some(surface) = surface {
@@ -843,6 +865,8 @@ impl FixedReplay for GpuReplay {
         // A rejected or missing receipt invalidates the affected frame(s), even
         // if the draw target appeared to match the logical revision at submit.
         let receipt = self.renderer.finish_edits(queue).map_err(fail);
+        self.fixed_output.profile.finish(device, queue);
+        self.renderer.finish_profile(queue);
         let scene = self.renderer.stats();
         for frame in self
             .frames

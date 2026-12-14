@@ -110,6 +110,7 @@ impl Workspace {
         ctx.stats.cpu_upload_encode_calls += 1;
         let EncodedWave {
             mut commands,
+            mut gpu,
             staging: tails,
             jobs,
             chunks,
@@ -153,6 +154,7 @@ impl Workspace {
                         records: records.as_entire_buffer_binding(),
                     },
                     true,
+                    gpu.compute(Pass::Compact),
                 )
                 .map_err(|e| job_error(job.key, e))?;
             let batch = ctx
@@ -176,7 +178,13 @@ impl Workspace {
             "Foreground capacities and fallback counts",
             &limits,
         );
-        ctx.draw.select_draws(&mut commands, &tails, &limits, &args);
+        ctx.draw.select_draws(
+            &mut commands,
+            &tails,
+            &limits,
+            &args,
+            gpu.compute(Pass::Select),
+        );
         let staging = buffer(
             ctx.device,
             "Foreground checked tails",
@@ -185,6 +193,7 @@ impl Workspace {
         );
         commands.copy_buffer_to_buffer(&tails, 0, &staging, 0, tails.size());
         commands.copy_buffer_to_buffer(&args, count * 64, &staging, tails.size(), META_BYTES);
+        gpu.seal(&mut commands);
         let commands = commands.finish();
         ctx.stats.cpu_upload_encode_ns +=
             elapsed_ns(now).saturating_sub(ctx.stats.cpu_pack_ns - pack_before);

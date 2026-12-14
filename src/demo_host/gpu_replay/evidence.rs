@@ -48,15 +48,16 @@ impl Start {
             (
                 "window",
                 "present_call_return",
-                "gbuffer_through_resolve_and_window_blit",
+                "gbuffer_ssao_lighting_through_window_blit",
             )
         } else {
             (
                 "offscreen",
                 "render_submit_return",
-                "gbuffer_through_resolve",
+                "gbuffer_ssao_through_lighting_before_overlay",
             )
         };
+        let ssao = voxel_render::gpu::VoxelView::DEFAULT_SSAO;
         let gpu_input = options.gpu_input_name();
         let gpu_workspace = options.gpu_workspace_name();
         let gpu_gate = options.gpu_gate;
@@ -90,7 +91,7 @@ impl Start {
             .sum();
         let mut json = format!(
             "{{\"record\":\"run_start\",\"schema\":\"gs0-gpu-1\",\"frontend\":\"gpu_compiled\",\
-             \"replay\":\"{replay}\",\"scene\":\"{scene}\",\"scene_version\":{scene_version},\
+             \"view\":\"workshop\",\"ssao\":{ssao},\"replay\":\"{replay}\",\"scene\":\"{scene}\",\"scene_version\":{scene_version},\
              \"scene_fingerprint_fnv1a64\":\"{:016x}\",\"seed\":{DEFAULT_SEED},\
              \"package_version\":{},\"build\":\"{build}\",\"origin_meters\":{:?},\
              \"entity_count\":{},\"fleet\":{},\"moving_craft\":{},\"main_ship_id\":{},\

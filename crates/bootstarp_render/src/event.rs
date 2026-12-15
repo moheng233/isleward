@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use winit::application::ApplicationHandler;
-use winit::event::{
-    DeviceEvent, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
-};
+use winit::event::{DeviceEvent, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::PhysicalKey;
 
@@ -442,11 +440,7 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x, y),
-                    MouseScrollDelta::PixelDelta(pos) => (pos.x as f32, pos.y as f32),
-                };
-                ctx.mouse.add_wheel(dx, dy);
+                let (dx, dy) = ctx.mouse.add_wheel(delta);
                 call_event!(
                     fatal,
                     state,

@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 
 const EXTRA_PAGES: i32 = 65;
-const SOLID: Symbol = Symbol::new(1, 0);
+const SOLID: Symbol = Symbol::from_geometry(1, 0);
 const MAX_STEPS: usize = 32;
 
 #[test]
@@ -12,7 +12,7 @@ fn precise_cross_entity_patches_preserve_geometry_and_atomicity() {
     scene.enable_precise_edits().unwrap();
     let (mut a, mut b) = (single_voxel(), single_voxel());
     let at = I3::new(-1, 1, 1);
-    let slope = Symbol::new(2, 3);
+    let slope = Symbol::from_geometry(2, 3);
     paint(
         &mut a,
         &[(I3::new(18, 1, 1), slope), (at, SOLID), (at + I3::X, SOLID)],

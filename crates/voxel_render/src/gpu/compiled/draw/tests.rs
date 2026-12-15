@@ -48,7 +48,11 @@ fn linear_dispatch_keeps_primitive_and_corner_order() {
 
 #[test]
 fn compiled_draw_wgsl_validates() {
-    for source in [COMPACT_WGSL, PULL_WGSL, include_str!("select.wgsl")] {
+    for source in [
+        COMPACT_WGSL,
+        &pull_shader_source(),
+        include_str!("select.wgsl"),
+    ] {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
             panic!("{}", e.emit_to_string(source));
         });
@@ -58,6 +62,91 @@ fn compiled_draw_wgsl_validates() {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    }
+}
+
+#[test]
+fn gpu_pulls_high_geometry_and_triangle_index_with_material_255() {
+    let ctx = HeadlessContext::create().unwrap();
+    let draw = Draw::new(&ctx.device).unwrap();
+    let shape = Shape::InnerCornerPosYSpin3.as_u8();
+    let (triangle, tri) = SHAPE_TEMPLATES[usize::from(shape)]
+        .triangles
+        .iter()
+        .enumerate()
+        .next_back()
+        .unwrap();
+    assert!(shape >= 32 && triangle >= 8);
+    let record = [
+        0u32,
+        0,
+        0,
+        (u32::from(shape) << 12) | ((triangle as u32) << 18) | 0xff80_0000,
+    ];
+    let records =
+        ctx.create_storage_buffer("high template draw record", bytemuck::cast_slice(&record));
+    let batch = draw
+        .bind_batch(
+            records.as_entire_buffer_binding(),
+            ChunkMeta {
+                slopes: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let normal = tri.normal_unscaled();
+    let forward = -normal.as_dvec3().normalize();
+    let up = if forward.z.abs() > 0.9 {
+        DVec3::Y
+    } else {
+        DVec3::Z
+    };
+    let center = tri
+        .vertices
+        .into_iter()
+        .map(|v| v.as_dvec3())
+        .sum::<DVec3>()
+        / 3.0;
+    let eye = center * METERS_PER_VOXEL - forward;
+    let mut entity = draw.create_entity();
+    entity.update(
+        &ctx.queue,
+        &FrameTransform::new(
+            RigidPose::default(),
+            eye,
+            camera_relative_ortho(forward, up),
+        )
+        .unwrap(),
+    );
+    let target = GBuffer::new(&ctx.device, 64, 64);
+    render(&ctx, &draw, &entity, &batch, &target);
+
+    let center = 32 * 64 + 32;
+    let albedo = texture(&ctx, &target, 0);
+    assert_eq!(&albedo[center * 4..][..4], &color(255));
+    let normals = texture(&ctx, &target, 1);
+    let magnitude = match normal.length_squared() as u32 {
+        1 => 0x3c00,
+        2 => 0x39a8,
+        3 => 0x389e,
+        _ => unreachable!(),
+    };
+    for (axis, component) in normal.to_array().into_iter().enumerate() {
+        let expected = if component == 0.0 {
+            0
+        } else {
+            magnitude | if component < 0.0 { 0x8000 } else { 0 }
+        };
+        let base = center * 8 + axis * 2;
+        let actual = u16::from_le_bytes([normals[base], normals[base + 1]]);
+        assert_eq!(
+            if component == 0.0 {
+                actual & 0x7fff
+            } else {
+                actual
+            },
+            expected
+        );
     }
 }
 
@@ -132,10 +221,10 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
                         continue;
                     }
                     let symbol = match a + x - 1 - X {
-                        -2 => Symbol::new(Shape::Full as u8, 7),
-                        -1 => Symbol::new(Shape::Full as u8, 31),
-                        0 => Symbol::new(Shape::Full as u8, 0),
-                        1 => Symbol::new(Shape::RampUpXPos as u8, 47),
+                        -2 => Symbol::from_geometry(Shape::Full as u8, 7),
+                        -1 => Symbol::from_geometry(Shape::Full as u8, 31),
+                        0 => Symbol::from_geometry(Shape::Full as u8, 0),
+                        1 => Symbol::from_geometry(Shape::RampUpXPos as u8, 47),
                         _ => continue,
                     };
                     halo[1 + (x + 10 * y + 100 * z) as usize] =

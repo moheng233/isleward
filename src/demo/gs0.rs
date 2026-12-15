@@ -2,7 +2,7 @@
 
 use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use glam::{DQuat, DVec3, IVec3};
-use voxel::{Shape, Symbol, VoxelModel, model::Aabb};
+use voxel::{StateId, Symbol, VoxelModel, model::Aabb};
 use voxel_render::scene::CellCoord;
 
 mod harbor;
@@ -49,7 +49,7 @@ pub const EDIT_TICKS: &[(u64, &str)] = &{
 
 const SHIP_SPEED_MPS: f64 = 4.0;
 const SHIP_YAW_RAD_PER_SEC: f64 = 0.025;
-const WALL: Symbol = Symbol::new(Shape::Full as u8, 27);
+const WALL: Symbol = Symbol::cube(27);
 const FULL_HOLE: Aabb = Aabb {
     min: IVec3::new(31, -8, 6),
     max: IVec3::new(32, 7, 21),
@@ -400,7 +400,7 @@ fn parse_asset(source: &str, asset: SceneAsset) -> Result<Scene, String> {
                 }
                 let symbol = match fields[7].parse::<u8>() {
                     Ok(0) => Symbol::AIR,
-                    Ok(material @ 20..=31) => Symbol::new(Shape::Full as u8, material),
+                    Ok(material @ 20..=31) => Symbol::cube(material),
                     _ => return Err(error("material must be 0 or 20..=31")),
                 };
                 let body = if record == moving_record {
@@ -515,7 +515,7 @@ fn logic_entity(index: usize, model: VoxelModel, pose: RigidPose) -> Result<Logi
             size,
             density_per_mille: (1000.0 * snapshot.occupied_voxels() as f64 / volume).round() as u32,
             material: 0, // The authored model is multi-material; this is not a generator.
-            shape: Shape::Full,
+            state: StateId::CUBE,
             position_meters: DVec3::ZERO,
             translation_amplitude: DVec3::ZERO,
             angular_speed: if index == SHIP_INDEX {

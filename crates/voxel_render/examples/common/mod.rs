@@ -181,7 +181,7 @@ impl EventHandler for Hills {
                     .as_ivec3();
                 let mat = [20, 21, 22, 29][self.model.version() as usize % 4];
                 let symbol = if key == KeyCode::KeyT {
-                    Symbol::new(Shape::Full as u8, mat)
+                    Symbol::from_geometry(Shape::Full as u8, mat)
                 } else {
                     Symbol::AIR
                 };

@@ -1,6 +1,6 @@
 use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use glam::{DQuat, DVec3, IVec3};
-use voxel::{Shape, Symbol, VoxelModel};
+use voxel::{MaterialId, Ramp, Spin, StateId, Symbol, VoxelModel};
 
 pub const DEFAULT_SEED: u32 = 0x5eed;
 pub const TICK_SECONDS: f64 = 1.0 / 60.0;
@@ -14,7 +14,7 @@ pub struct EntitySpec {
     pub size: IVec3,
     pub density_per_mille: u32,
     pub material: u8,
-    pub shape: Shape,
+    pub state: StateId,
     pub position_meters: DVec3,
     pub translation_amplitude: DVec3,
     pub angular_speed: f64,
@@ -26,7 +26,7 @@ pub fn scene_specs() -> Vec<EntitySpec> {
             size: IVec3::splat(8),
             density_per_mille: 1000,
             material: 1,
-            shape: Shape::Full,
+            state: StateId::CUBE,
             position_meters: DVec3::new(-2.0, 0.0, 0.5),
             translation_amplitude: DVec3::new(0.5, 0.0, 0.0),
             angular_speed: 0.35,
@@ -35,7 +35,7 @@ pub fn scene_specs() -> Vec<EntitySpec> {
             size: IVec3::new(40, 12, 8),
             density_per_mille: 1000,
             material: 2,
-            shape: Shape::Full,
+            state: StateId::CUBE,
             position_meters: DVec3::new(1.0, 2.0, 1.0),
             translation_amplitude: DVec3::new(0.0, 0.0, 0.3),
             angular_speed: -0.2,
@@ -44,7 +44,7 @@ pub fn scene_specs() -> Vec<EntitySpec> {
             size: IVec3::new(40, 12, 8),
             density_per_mille: 150,
             material: 5,
-            shape: Shape::Full,
+            state: StateId::CUBE,
             position_meters: DVec3::new(1.0, -2.0, 1.0),
             translation_amplitude: DVec3::new(0.0, 0.4, 0.0),
             angular_speed: 0.3,
@@ -53,7 +53,7 @@ pub fn scene_specs() -> Vec<EntitySpec> {
             size: IVec3::ONE,
             density_per_mille: 1000,
             material: 8,
-            shape: Shape::RampUpYPos,
+            state: Ramp::builder().spin(Spin::Deg90).build().id(),
             position_meters: DVec3::new(-0.5, 0.0, 1.8),
             translation_amplitude: DVec3::new(0.0, 0.0, 0.15),
             angular_speed: 0.5,
@@ -62,7 +62,7 @@ pub fn scene_specs() -> Vec<EntitySpec> {
             size: IVec3::splat(8),
             density_per_mille: 1000,
             material: 7,
-            shape: Shape::Full,
+            state: StateId::CUBE,
             position_meters: DVec3::new(-1.0, 0.0, 0.5),
             translation_amplitude: DVec3::new(-0.5, 0.0, 0.0),
             angular_speed: -0.35,
@@ -92,17 +92,15 @@ impl DemoWorld {
             .map(|(index, spec)| {
                 let mut model = VoxelModel::empty();
                 let mut edit = model.begin_edit();
+                let symbol = Symbol::new(spec.state, MaterialId(spec.material));
                 let min = -(spec.size / 2);
                 for z_coord in 0..spec.size.z {
                     for y_coord in 0..spec.size.y {
                         for x_coord in 0..spec.size.x {
                             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                             if random % 1000 < spec.density_per_mille {
-                                edit.set(
-                                    min + IVec3::new(x_coord, y_coord, z_coord),
-                                    Symbol::new(spec.shape as u8, spec.material),
-                                )
-                                .expect("fixed scene symbol palette fits");
+                                edit.set(min + IVec3::new(x_coord, y_coord, z_coord), symbol)
+                                    .expect("valid scene symbol");
                             }
                         }
                     }

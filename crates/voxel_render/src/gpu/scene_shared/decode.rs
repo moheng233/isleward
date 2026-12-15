@@ -4,9 +4,11 @@
 use super::{
     edges::{EdgeMasks, Primitive, Shape},
     material,
-    mesh::octant_word,
+    mesh::{
+        TEMPLATE_CELL_BITS, TEMPLATE_INDEX_MASK, TEMPLATE_SHAPE_BITS, TEMPLATE_SHAPES, octant_word,
+    },
 };
-use voxel::SHAPE_TEMPLATES;
+use voxel::{SHAPE_COUNT, SHAPE_TEMPLATES};
 
 fn checked(chunk: [i32; 3], word: u32, shape: Shape) -> Option<Primitive> {
     if word & 0x888 != octant_word(chunk) {
@@ -43,14 +45,14 @@ pub fn quad(chunk: [i32; 3], word: u32) -> Option<Primitive> {
 /// 模板流包括部分轴面，保留原始模板绕序，不按轴面重新生成顶点。
 pub fn template(chunk: [i32; 3], word: u32) -> Option<Primitive> {
     let g = material::geometry(word);
-    let shape = ((g >> 12) & 31) as usize;
-    if shape < 2 || g >> 21 != 0 {
+    let index = g >> TEMPLATE_CELL_BITS;
+    let shape = index as usize & (TEMPLATE_SHAPES - 1);
+    if !(2..SHAPE_COUNT).contains(&shape) || index & !TEMPLATE_INDEX_MASK != 0 {
         return None;
     }
-    let tri = SHAPE_TEMPLATES
-        .get(shape)?
+    let tri = SHAPE_TEMPLATES[shape]
         .triangles
-        .get(((g >> 17) & 15) as usize)?;
+        .get((index >> TEMPLATE_SHAPE_BITS) as usize)?;
     let mut points = [[0; 3]; 3];
     for (p, v) in points.iter_mut().zip(tri.vertices) {
         for (dst, x) in p.iter_mut().zip(v.to_array()) {
@@ -62,4 +64,24 @@ pub fn template(chunk: [i32; 3], word: u32) -> Option<Primitive> {
         }
     }
     checked(chunk, g, Shape::Template(points))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_accepts_high_indices_but_not_reserved_geometry_or_bits() {
+        let chunk = [-1, 0, 0];
+        let position = 11 | (2 << 4) | (7 << 8);
+        let tri = (SHAPE_TEMPLATES[61].triangles.len() - 1) as u32;
+        assert!(tri >= 8);
+        let word = position | (61 << 12) | (tri << 18) | 0xff80_0000;
+        assert_eq!(template(chunk, word).unwrap().source, [-5, 2, 7]);
+        assert!(template(chunk, word | (1 << 22)).is_none());
+        assert!(template([0; 3], word).is_none());
+        for unused in [62, 63] {
+            assert!(template(chunk, position | (unused << 12)).is_none());
+        }
+    }
 }

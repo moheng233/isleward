@@ -76,7 +76,7 @@ fn exercise_cold_motion_cross_page_edit_rollback_and_removal(mode: InputMode) {
     let left = I3::new(127, 1, 1);
     let right = I3::new(128, 1, 1);
     let distant = I3::new(512, 1, 1);
-    let full = Symbol::new(1, 0);
+    let full = Symbol::from_geometry(1, 0);
     paint(&mut ship, &[(left, full), (right, full), (distant, full)]);
     paint(&mut other, &[(I3::ZERO, full)]);
     let pose = RigidPose::default();
@@ -118,7 +118,7 @@ fn exercise_cold_motion_cross_page_edit_rollback_and_removal(mode: InputMode) {
     assert_eq!(scene.stats(), cold, "纯运动不能编译、读回或更换几何");
 
     let prior = ship.clone();
-    paint(&mut ship, &[(left, Symbol::new(1, 93))]);
+    paint(&mut ship, &[(left, Symbol::from_geometry(1, 93))]);
     scene.geometry_budget = cold.geometry_bytes + 9 * 16;
     let error = preparation(&gpu, &mut scene, &inputs(&ship, &other, pose)).unwrap_err();
     assert!(error.to_string().contains("geometry budget"));
@@ -201,7 +201,7 @@ fn exercise_same_number_different_snapshot_does_not_alias_geometry(mode: InputMo
     let mut first = VoxelModel::empty();
     let mut second = VoxelModel::empty();
     let empty = VoxelModel::empty();
-    let full = Symbol::new(1, 1);
+    let full = Symbol::from_geometry(1, 1);
     paint(&mut first, &[(I3::ZERO, full)]);
     paint(&mut second, &[(I3::X * 512, full), (I3::X * 1024, full)]);
     assert_eq!(first.version(), second.version());
@@ -230,7 +230,7 @@ fn gpu_compiler_fault_preserves_published_geometry_in_both_modes() {
         let mut scene = GpuScene::with_input_mode(&gpu.device, mode).unwrap();
         let mut ship = VoxelModel::empty();
         let empty = VoxelModel::empty();
-        let full = Symbol::new(1, 1);
+        let full = Symbol::from_geometry(1, 1);
         let pose = RigidPose::default();
         paint(&mut ship, &[(I3::ZERO, full)]);
         preparation(&gpu, &mut scene, &inputs(&ship, &empty, pose)).unwrap();
@@ -292,7 +292,7 @@ fn exercise_later_wave_failure(gpu: &HeadlessContext, depth: usize) {
     let mut other = VoxelModel::empty();
     let left = I3::new(127, 1, 1);
     let right = I3::new(128, 1, 1);
-    let full = Symbol::new(1, 0);
+    let full = Symbol::from_geometry(1, 0);
     let pose = RigidPose::default();
     paint(&mut ship, &[(left, full), (right, full)]);
     paint(&mut other, &[(I3::splat(1), full)]);
@@ -397,7 +397,7 @@ fn exercise_zero_output_wave(gpu: &HeadlessContext, scene: &mut GpuScene) {
     // halo 遮挡。直接走同一个 Workspace，以免构造整个无外表面的宏页。
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
-    edit.fill(I3::splat(-1), I3::splat(8), Symbol::new(1, 0))
+    edit.fill(I3::splat(-1), I3::splat(8), Symbol::from_geometry(1, 0))
         .unwrap();
     edit.publish();
     let key = [0; 3];
@@ -461,8 +461,8 @@ fn exercise_zero_output_wave(gpu: &HeadlessContext, scene: &mut GpuScene) {
 fn gpu_bounded_workspace_matches_worst_case_across_negative_boundary() {
     let gpu = HeadlessContext::create().expect("GPU compiled-scene device");
     let pose = RigidPose::default();
-    let full = Symbol::new(1, 0);
-    let ramp = Symbol::new(voxel::Shape::RampUpYPos.as_u8(), 47);
+    let full = Symbol::from_geometry(1, 0);
+    let ramp = Symbol::from_geometry(voxel::Shape::RampUpYPos.as_u8(), 47);
     let mut old_ship = VoxelModel::empty();
     let mut old_other = VoxelModel::empty();
     let edge = voxel::BLOCK_SIZE as i32;
@@ -471,7 +471,10 @@ fn gpu_bounded_workspace_matches_worst_case_across_negative_boundary() {
         for y in 0..edge {
             for x in 0..edge {
                 let material = if (x + y + z) % 2 == 0 { 0 } else { 255 };
-                checker.push((I3::new(-128 - edge + x, y, z), Symbol::new(1, material)));
+                checker.push((
+                    I3::new(-128 - edge + x, y, z),
+                    Symbol::from_geometry(1, material),
+                ));
             }
         }
     }

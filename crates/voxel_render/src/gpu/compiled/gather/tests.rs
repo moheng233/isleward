@@ -1,5 +1,6 @@
 use super::super::{
     draw::{CompactBuffers, Draw},
+    input::build_batch,
     packed::{DIRECTORY_START, PackedBatch},
 };
 use super::{Gather, HALO_WORDS, shader_source};
@@ -10,7 +11,10 @@ use crate::gpu::{
     },
     test_support::headless::HeadlessContext,
 };
-use voxel::{I3, ModelVersion, Symbol, VoxelModel, surface_ir::codec::RenderClass};
+use voxel::{
+    I3, MaterialId, ModelVersion, STATE_COUNT, StateId, Symbol, VoxelModel,
+    surface_ir::codec::RenderClass,
+};
 
 const GUARD: u32 = 0xdead_beef;
 
@@ -92,6 +96,57 @@ fn check_halos(
 }
 
 #[test]
+fn all_states_survive_snapshot_raw_and_packed_gpu_halos() {
+    let ctx = HeadlessContext::create().expect("GPU packed gather");
+    let gather = Gather::new(&ctx.device).unwrap();
+    let classes = std::array::from_fn(|m| match m % 3 {
+        0 => RenderClass::Opaque,
+        1 => RenderClass::Masked,
+        _ => RenderClass::Blend,
+    });
+    let chunks = [I3::new(-2, 0, 0), I3::new(-1, 0, 0)];
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    let (positions, symbols): (Vec<_>, Vec<_>) = (0..STATE_COUNT as u8)
+        .map(|id| {
+            let i = i32::from(id);
+            let p = I3::new(-9 - i % 8, i / 8 % 8, i / 64);
+            let material = match id {
+                0 => 0,
+                1 => 255,
+                _ => id.wrapping_mul(7),
+            };
+            let symbol = Symbol::new(StateId::from_u8(id).unwrap(), MaterialId(material));
+            edit.set(p, symbol).unwrap();
+            (p, symbol)
+        })
+        .unzip();
+    edit.publish();
+    let snapshot = model.snapshot();
+    let raw = build_batch(&snapshot, &chunks, &classes);
+    for (p, symbol) in positions.into_iter().zip(symbols) {
+        let local = p + I3::new(17, 1, 1);
+        let at = 1 + (local.x + 10 * local.y + 100 * local.z) as usize;
+        assert_eq!(snapshot.symbol_at(p), symbol);
+        assert_eq!(
+            raw.halo[at],
+            cell_word(symbol, classes[usize::from(symbol.material())])
+        );
+    }
+    let mut packed = PackedBatch::default();
+    packed.refill(&snapshot, &chunks, &classes).unwrap();
+    check_halos(&ctx, &gather, &packed, &snapshot, &chunks, &classes);
+    packed
+        .tiled(
+            chunks.into_iter().map(|key| (snapshot.as_ref(), key)),
+            chunks.len(),
+            &classes,
+        )
+        .unwrap();
+    check_halos(&ctx, &gather, &packed, &snapshot, &chunks, &classes);
+}
+
+#[test]
 #[ignore = "需要真实 GPU 设备"]
 fn packed_gather_matches_snapshot_halos() {
     let ctx = HeadlessContext::create().expect("真实 GPU packed gather");
@@ -117,14 +172,14 @@ fn packed_gather_matches_snapshot_halos() {
                     let b = p.div_euclid(I3::splat(4));
                     let symbol = match (b.x + 2 * b.y + 3 * b.z).rem_euclid(7) {
                         0 => Symbol::AIR,
-                        1 => Symbol::new(1, 255),
-                        2 => Symbol::new(1, 17),
+                        1 => Symbol::from_geometry(1, 255),
+                        2 => Symbol::from_geometry(1, 17),
                         _ => match (p.x + 3 * p.y + 7 * p.z).rem_euclid(5) {
                             0 => Symbol::AIR,
-                            1 => Symbol::new(1, 0),
-                            2 => Symbol::new(2, 255),
-                            3 => Symbol::new(1, 117),
-                            _ => Symbol::new(2, 17),
+                            1 => Symbol::from_geometry(1, 0),
+                            2 => Symbol::from_geometry(2, 255),
+                            3 => Symbol::from_geometry(1, 117),
+                            _ => Symbol::from_geometry(2, 17),
                         },
                     };
                     edit.set(p, symbol).unwrap();
@@ -139,7 +194,7 @@ fn packed_gather_matches_snapshot_halos() {
     assert_eq!(packed.words[..3], [6, 10, 8]);
     let directory = &packed.words[DIRECTORY_START..DIRECTORY_START + packed.words[3] as usize];
     assert!(directory.contains(&0));
-    assert!(directory.contains(&u32::from(Symbol::new(1, 255).0)));
+    assert!(directory.contains(&u32::from(Symbol::from_geometry(1, 255).0)));
     assert!(directory.iter().any(|&h| h != u32::MAX && h >> 31 != 0));
     assert!(directory.contains(&u32::MAX)); // 包围盒中的未请求间隙不能影响已覆盖邻域。
     check_halos(&ctx, &gather, &packed, &snapshot, &chunks, &classes);
@@ -147,9 +202,9 @@ fn packed_gather_matches_snapshot_halos() {
     // 单独取最负 Chunk8；x=-1 的 halo 列超出 i32 体素网格，但目录仍记录已知空气。
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
-    edit.set(I3::new(i32::MIN, 3, 2), Symbol::new(2, 255))
+    edit.set(I3::new(i32::MIN, 3, 2), Symbol::from_geometry(2, 255))
         .unwrap();
-    edit.set(I3::new(i32::MIN + 1, 3, 2), Symbol::new(1, 17))
+    edit.set(I3::new(i32::MIN + 1, 3, 2), Symbol::from_geometry(1, 17))
         .unwrap();
     edit.publish();
     let snapshot = model.snapshot();
@@ -169,7 +224,7 @@ fn packed_gather_fault_rejects_whole_compile_batch() {
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
     for p in chunks {
-        edit.set(p * 8, Symbol::new(1, 17)).unwrap();
+        edit.set(p * 8, Symbol::from_geometry(1, 17)).unwrap();
     }
     edit.publish();
     let mut packed = PackedBatch::default();
@@ -181,7 +236,7 @@ fn packed_gather_fault_rejects_whole_compile_batch() {
         quads: n * MAX_QUADS,
         slopes: n * MAX_SLOPES,
     };
-    let reject = |label: &str, words: &[u32], origins: &[[i32; 4]]| {
+    let reject = |label: &str, words: &[u32], origins: &[[i32; 4]], corner_word| {
         let words = ctx.create_storage_buffer("packed words", bytemuck::cast_slice(words));
         let origins = ctx.create_storage_buffer("packed origins", bytemuck::cast_slice(origins));
         let halo = guarded(&ctx, "gathered halo", n as usize * HALO_WORDS);
@@ -209,7 +264,7 @@ fn packed_gather_fault_rejects_whole_compile_batch() {
         // 两个 Chunk8 邻域不重叠；仅篡改第二个请求。角邻域也必须拒绝，不能当空气。
         assert_eq!(
             read::<u32>(&ctx, &halo)[2 * HALO_WORDS - 1],
-            u32::MAX,
+            corner_word,
             "{label}"
         );
         let metas = read::<ChunkMeta>(&ctx, &directory);
@@ -266,11 +321,18 @@ fn packed_gather_fault_rejects_whole_compile_batch() {
         let mut words = packed.words.clone();
         words[corner] = handle;
         words.resize(words.len() + padding, 0);
-        reject(label, &words, &packed.origins);
+        reject(label, &words, &packed.origins, u32::MAX);
     }
+    let mut words = packed.words.clone();
+    words[corner] = 0xffff;
+    reject("内联保留状态完整送入 halo", &words, &packed.origins, 0xffff);
+    words[corner] = dense | words.len() as u32;
+    words.push(0x8000);
+    words.extend([0; 31]);
+    reject("稠密非法空气完整送入 halo", &words, &packed.origins, 0x8000);
     let mut origins = packed.origins.clone();
     origins[1][3] = ((packed.words[3] as i32) << 3) | (origins[1][3] & 7);
-    reject("起始 Brick4 超出目录", &packed.words, &origins);
+    reject("起始 Brick4 超出目录", &packed.words, &origins, u32::MAX);
     origins[1][3] = packed.origins[1][3] + 8;
-    reject("目录行尾不能折回下一行", &packed.words, &origins);
+    reject("目录行尾不能折回下一行", &packed.words, &origins, u32::MAX);
 }

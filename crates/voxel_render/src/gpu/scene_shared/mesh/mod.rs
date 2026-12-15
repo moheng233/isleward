@@ -6,7 +6,7 @@
 //!
 //! - 轴向 quad：`x:4 y:4 z:4 width-1:3 height-1:3 dir:3 class:2`；方向为
 //!   `-X,+X,-Y,+Y,-Z,+Z`；对轴 `a`，宽、高分别沿 `(a+1)%3`、`(a+2)%3`。
-//! - 模板三角：`x:4 y:4 z:4 shape:5 triangle:4 0:2`；渲染类别取自对应源格。
+//! - 模板三角：`x:4 y:4 z:4 geometry:6 triangle:4 0:1`；材质取自对应源格。
 //!
 //! 两者的高 9 位使用 [`super::material`] 的摘要。完整轴面按类别贪婪合并，
 //! [`MeshCompiler::new_material_split`] 还按材质分割。只有全覆盖的 Opaque 邻面遮挡；
@@ -16,7 +16,7 @@ use super::material;
 use bytemuck::{Pod, Zeroable};
 use std::fmt;
 use voxel::{
-    Symbol,
+    MAX_SHAPES, Symbol,
     shape::{SHAPE_COUNT, SHAPE_FACES, SHAPE_TEMPLATES},
     surface_ir::codec::RenderClass,
 };
@@ -28,7 +28,16 @@ const OCTANT_MASK: u32 = 0x888;
 const AXIS_SLICES: u32 = 6 * 8;
 const SLICE_SCRATCH: u32 = 32;
 const LANES: u32 = 64;
-const TRIANGLES_PER_CELL: usize = 16;
+pub(crate) const TEMPLATE_CELL_BITS: u32 = 12;
+pub(crate) const TEMPLATE_SHAPE_BITS: u32 = 6;
+pub(crate) const TEMPLATE_SHAPES: usize = 1 << TEMPLATE_SHAPE_BITS;
+pub(crate) const TRIANGLES_PER_CELL: usize = 16;
+pub(crate) const TEMPLATE_INDEX_MASK: u32 = (TEMPLATE_SHAPES * TRIANGLES_PER_CELL - 1) as u32;
+const _: () = assert!(
+    SHAPE_COUNT <= MAX_SHAPES
+        && MAX_SHAPES == TEMPLATE_SHAPES
+        && TEMPLATE_INDEX_MASK << TEMPLATE_CELL_BITS & !material::GEOMETRY_MASK == 0
+);
 /// 每块最多 48 个切片，每个切片最多 64 个矩形。
 pub const MAX_QUADS: u32 = AXIS_SLICES * 64;
 /// 模板 ABI 允许的每块三角上界，不要求调用方按该上界分配。
@@ -71,7 +80,7 @@ pub struct ChunkMeta {
     pub overflow_slices: u32,
 }
 
-const _: () = assert!(size_of::<ChunkMeta>() == 32 && SHAPE_COUNT <= 32);
+const _: () = assert!(size_of::<ChunkMeta>() == 32);
 
 /// 两个输出绑定中的逻辑容量，单位为 u32 图元。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -461,8 +470,8 @@ fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     })
 }
 
-fn shape_lookup() -> Result<[[u32; 8]; 32], Error> {
-    let mut words = [[0; 8]; 32];
+fn shape_lookup() -> Result<[[u32; 8]; MAX_SHAPES], Error> {
+    let mut words = [[0; 8]; MAX_SHAPES];
     for (shape, (faces, template)) in SHAPE_FACES.iter().zip(SHAPE_TEMPLATES.iter()).enumerate() {
         let dest = &mut words[shape];
         for d in 0..6 {
@@ -498,9 +507,19 @@ fn shape_lookup() -> Result<[[u32; 8]; 32], Error> {
     Ok(words)
 }
 
+pub(crate) fn template_abi_wgsl() -> String {
+    format!(
+        "const TEMPLATE_CELL_BITS: u32 = {TEMPLATE_CELL_BITS}u;
+         const TEMPLATE_SHAPE_BITS: u32 = {TEMPLATE_SHAPE_BITS}u;
+         const TEMPLATE_SHAPE_MASK: u32 = {}u;
+         const TEMPLATE_INDEX_MASK: u32 = {TEMPLATE_INDEX_MASK}u;\n",
+        TEMPLATE_SHAPES - 1,
+    )
+}
+
 fn shader_source(material_split: bool) -> String {
     format!(
-        "{}
+        "{}{}
          const HALO_LEN: u32 = {HALO_LEN}u;
          const HALO_WORDS: u32 = {HALO_WORDS}u;
          const OCTANT_MASK: u32 = {OCTANT_MASK}u;
@@ -513,6 +532,7 @@ fn shader_source(material_split: bool) -> String {
          const INVALID_HALO_FAULT: u32 = {INVALID_HALO_FAULT}u;
          {}",
         material::abi_wgsl(),
+        template_abi_wgsl(),
         include_str!("mesh.wgsl"),
     )
 }
@@ -529,8 +549,11 @@ mod tests {
         assert_eq!(octant_word([i32::MIN, -1, i32::MAX]), 0x880);
         assert_eq!(octant_word([-3, -2, -4]), 0x008);
         assert_eq!(
-            cell_word(Symbol::new(25, 255), RenderClass::Blend),
-            0x2_1ff9
+            cell_word(
+                Symbol::new(voxel::StateId::from_u8(73).unwrap(), voxel::MaterialId(255)),
+                RenderClass::Blend,
+            ),
+            0x2_ff49
         );
         assert_eq!(cell_word(Symbol::AIR, RenderClass::Opaque), 0);
     }

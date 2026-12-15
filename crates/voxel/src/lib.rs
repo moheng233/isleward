@@ -14,9 +14,10 @@
 //! ```text
 //! src/
 //! ├── consts.rs      # 尺寸/位布局/面位/轴常量（各层共享）
-//! ├── symbol.rs      # 16 位符号 = 形状 5 位 × 材质 8 位（零号恒为空气）
-//! ├── shape/         # 形状系统：固定 25 种实体形状 + 空气
-//! │   ├── mod.rs     #   Shape 枚举 + 注册表 SHAPES（数值积分构建）
+//! ├── state.rs       # 有限属性、强类型构造和状态到几何的映射
+//! ├── symbol.rs      # 16 位符号 = 状态 8 位 × 材质 8 位（零号恒为空气）
+//! ├── shape/         # 61 种实体几何 + 空气
+//! │   ├── mod.rs     #   Shape 枚举 + 解析质量属性 SHAPES
 //! │   └── adjacency.rs#   形状对邻接表 ADJACENCY（接触面双向包含判定）
 //! ├── block/         # 单区块抽象与实现（统一接口预留，未实现）
 //! │   ├── dense/     #   直存形态（当前实现，64 KiB 主体 + 4 KiB 行掩码层）
@@ -30,13 +31,13 @@
 //!
 //! ## 解剖图
 //!
-//! 一个区块由**两次池化分配**组成——元数据组（小对象池）与主体
+//! 常见块由**两次分配**组成——元数据组与主体
 //! （64 KiB 池），二者通过引用关联，刻意不放在同一段内存里：
 //!
 //! ```text
 //! ┌─ 元数据组（约 10 KiB，一次小对象分配）────────────┐
 //! │  ① 块头（数十字节）：版本戳 · 占据计数 · 标志位     │  dense::header
-//! │  ② 符号槽位表（≤32 项）                           │  dense::slots
+//! │  ② 符号槽位表（≤32 项内联，超出时另分配宽表）      │  dense::slots
 //! │  ③ 配对发射表（≤3 KiB）                           │  dense::emission
 //! │  ④ 行掩码层（4 KiB）+ 平面汇总 + 非空行列表        │  dense::mask
 //! └──────────────────────────────────────────────────┘
@@ -56,7 +57,7 @@
 //!
 //! - **Mesh 化 job**：克隆快照引用 → 先读平面汇总与非空行列表圈定工作范围
 //!   → 逐轴成对加载相邻行（对齐宽加载）做比较 → 得到发射候选掩码后，仅对
-//!   置位处查配对发射表（一次位测试）→ 全程不触碰注册表。
+//!   置位处查配对发射表；宽槽表直接查询全局几何邻接。
 //! - **物理积分**：只遍历非空行列表；每个占据体素的贡献 = 材质表密度 ×
 //!   形状表体积分数 × 单格体积，质心加形状固有偏移。
 //! - **射线查询**：粗层拒绝后进入本块；平面汇总让 DDA 整平面跨越空层，
@@ -102,20 +103,23 @@ pub mod block;
 mod consts;
 pub mod model;
 pub mod shape;
+mod state;
 pub mod surface_ir;
 mod symbol;
 
 pub use block::dense::{
     BodyStorage, Chunk, ChunkEdit, ChunkHeader, EditError, EmissionTable, NonEmptyRows,
-    RowMaskLayer, SymbolTable, TableFull,
+    RowMaskLayer, SymbolTable,
 };
 pub use consts::*;
 pub use model::{
     Aabb, BlockChange, ChangeJournal, I3, ModelEdit, ModelVersion, RegionKey, Slot, StorageKind,
     VoxelModel,
 };
+pub use shape::Shape as GeometryId;
 pub use shape::{
     ADJACENCY, SHAPE_COUNT, SHAPE_FACES, SHAPE_TEMPLATES, SHAPES, Shape, ShapeAdjacency,
     ShapeFaces, ShapeInfo, ShapeTemplate, TemplateSurface, TemplateTriangle,
 };
-pub use symbol::{FullSymbol, Symbol};
+pub use state::*;
+pub use symbol::{FullSymbol, MaterialId, Symbol};

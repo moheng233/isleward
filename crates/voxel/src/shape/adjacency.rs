@@ -10,13 +10,6 @@
 //!   面积重叠；互补半格共享边界是零面积相切，不视为重叠）。
 //! - `BIT_UNION_FULL`：A ∪ B（闭）覆盖整个接触面 → 两侧覆盖互补为整格。
 //!
-//! 由接触面采样判定（[`super::OCCLUSION_N`]² 点）。无覆盖侧的包含位不置位
-//! （该面不存在，遮挡无意义），保证表项语义自洽。
-//!
-//! `DISJOINT` 用开内部判定（[`super::ShapeSpec::contains_open`]）：闭合采样
-//! 会把共享边界上的采样点计为重叠而漏判互补；严格内部无重叠才是"可升整格"
-//! 的几何前提。
-//!
 //! ## 四态查询（PLAN §7.2 第 4 步、§13 Phase 1 第 4 项）
 //!
 //! [`FaceOcclusion`] 把遮挡判定细化为四个状态：**完整覆盖**（面隐藏）、
@@ -35,9 +28,8 @@
 
 use std::sync::LazyLock;
 
-use simba::simd::{SimdBool, SimdValue, f32x8};
-
-use super::{OCCLUSION_N, SHAPE_COUNT, SPECS, ShapeSpec};
+use super::SHAPE_COUNT;
+use super::template::{AXIS_MASKS, FULL_AXIS_MASK};
 use crate::consts::*;
 
 /// 形状对邻接表：`[a][b][axis]` = 形状 a 与 b 在接触面上互相遮挡的判定位
@@ -78,19 +70,19 @@ pub enum FaceOcclusion {
     Complementary,
 }
 
-/// 形状对邻接表的存储形态（32×32×3 字节，26..=31 槽位恒为 0）。
+/// 形状对邻接表的存储形态（保留槽位恒为 0）。
 pub struct ShapeAdjacency {
     data: [[[u8; 3]; MAX_SHAPES]; MAX_SHAPES],
 }
 
 impl ShapeAdjacency {
-    /// 采样构建（全形状对 × 全轴，一次性）。
     fn build() -> Self {
         let mut data = [[[0u8; 3]; MAX_SHAPES]; MAX_SHAPES];
-        for a in 0..SHAPE_COUNT {
-            for b in 0..SHAPE_COUNT {
-                for axis in [AXIS_X, AXIS_Y, AXIS_Z] {
-                    data[a][b][axis] = occlusion_pair(&SPECS[a], &SPECS[b], axis);
+        let masks = &*AXIS_MASKS;
+        for (a, row) in data[..SHAPE_COUNT].iter_mut().enumerate() {
+            for (b, pair) in row[..SHAPE_COUNT].iter_mut().enumerate() {
+                for (axis, bits) in pair.iter_mut().enumerate() {
+                    *bits = occlusion_pair(masks[a][2 * axis + 1], masks[b][2 * axis]);
                 }
             }
         }
@@ -168,80 +160,24 @@ fn four_state(bits: u8, covered_bit: u8, neighbor_seen_bit: u8) -> FaceOcclusion
     }
 }
 
-/// 接触面（a 的 +axis 面 = b 的 -axis 面）上的**覆盖关系判定**：
-/// 采样判定 `a 覆盖 ⊆ b 覆盖`、`b 覆盖 ⊆ a 覆盖`、`a ∩ b = ∅` 与
-/// `a ∪ b = 全接触面`，返回对应位（见模块文档位表）。
-///
-/// 无覆盖侧不置位：该面不存在，遮挡无意义（保证空气等形状的表项自洽）。
-///
-/// SIMD：接触面 (u, v) 网格按 **u 方向 8 车道**成块、v 方向标量外循环，
-/// 覆盖全部 `96 × 96` 采样点（每个点恰好评估一次）。`in_a`/`in_b` 为车道
-/// 掩码；块内任一点违反关系即清位（`(in_a & !in_b).any()` 等），与逐点
-/// 扫描语义逐位一致。
-///
-/// `DISJOINT` 使用开内部判定（`contains_open`）：两个面只在边界相切时
-/// 视为不相交（互补半格的几何前提），闭合采样会把共享边界计为重叠。
-///
-/// ⚠️ 勿把 u/v 都做成 8 车道向量后直接 lane-wise 求交：u 与 v 共享车道索引
-/// 只会采样每个 8×8 块的对角线（1152/9216 点），`DISJOINT`/`UNION_FULL`
-/// 会漏采（曾致 SIMD 与标量神谕不一致）。
-fn occlusion_pair(a: &ShapeSpec, b: &ShapeSpec, axis: usize) -> u8 {
-    let lanes = f32x8::LANES;
-    let n = OCCLUSION_N;
-    let step = 1.0 / n as f32;
-    let (mut a_seen, mut b_seen) = (false, false);
-    let (mut a_subset_b, mut b_subset_a) = (true, true);
-    let (mut disjoint, mut union_full) = (true, true);
-    for i in (0..n).step_by(lanes) {
-        let u = f32x8::from(core::array::from_fn(|lane| {
-            ((i + lane) as f32 + 0.5) * step
-        }));
-        for j in 0..n {
-            let v = f32x8::splat((j as f32 + 0.5) * step);
-            let (pa, pb) = match axis {
-                AXIS_X => ((f32x8::splat(1.0), u, v), (f32x8::splat(0.0), u, v)),
-                AXIS_Y => ((u, f32x8::splat(1.0), v), (u, f32x8::splat(0.0), v)),
-                AXIS_Z => ((u, v, f32x8::splat(1.0)), (u, v, f32x8::splat(0.0))),
-                _ => unreachable!("轴越界"),
-            };
-            let in_a = a.contains(pa.0, pa.1, pa.2);
-            let in_b = b.contains(pb.0, pb.1, pb.2);
-            // 正面积重叠判定：开内部相交才算（边界相切不计）。
-            let in_a_open = a.contains_open(pa.0, pa.1, pa.2);
-            let in_b_open = b.contains_open(pb.0, pb.1, pb.2);
-            a_seen |= in_a.any();
-            b_seen |= in_b.any();
-            if (in_a & !in_b).any() {
-                a_subset_b = false;
-            }
-            if (in_b & !in_a).any() {
-                b_subset_a = false;
-            }
-            if (in_a_open & in_b_open).any() {
-                disjoint = false;
-            }
-            if (!(in_a | in_b)).any() {
-                union_full = false;
-            }
-        }
-    }
+fn occlusion_pair(a: u8, b: u8) -> u8 {
     let mut bits = 0;
-    if a_seen {
+    if a != 0 {
         bits |= BIT_A_SEEN;
-        if a_subset_b {
+        if a & !b == 0 {
             bits |= BIT_A_SUBSET_B;
         }
     }
-    if b_seen {
+    if b != 0 {
         bits |= BIT_B_SEEN;
-        if b_subset_a {
+        if b & !a == 0 {
             bits |= BIT_B_SUBSET_A;
         }
     }
-    if disjoint {
+    if a & b == 0 {
         bits |= BIT_DISJOINT;
     }
-    if union_full {
+    if a | b == FULL_AXIS_MASK {
         bits |= BIT_UNION_FULL;
     }
     bits
@@ -249,139 +185,109 @@ fn occlusion_pair(a: &ShapeSpec, b: &ShapeSpec, axis: usize) -> u8 {
 
 impl core::fmt::Debug for ShapeAdjacency {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "ShapeAdjacency(32×32×3)")
+        write!(f, "ShapeAdjacency({MAX_SHAPES}×{MAX_SHAPES}×3)")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shape::Shape;
+    use crate::shape::{SHAPE_FACES, Shape};
 
-    /// 标量参考实现（神谕）：逐点覆盖关系判定，用于 SIMD 版一致性对照。
-    fn occlusion_pair_scalar(a: &ShapeSpec, b: &ShapeSpec, axis: usize) -> u8 {
-        let n = OCCLUSION_N;
-        let step = 1.0 / n as f32;
-        let (mut a_seen, mut b_seen) = (false, false);
-        let (mut a_subset_b, mut b_subset_a) = (true, true);
-        let (mut disjoint, mut union_full) = (true, true);
-        for i in 0..n {
-            let u = (i as f32 + 0.5) * step;
-            for j in 0..n {
-                let v = (j as f32 + 0.5) * step;
-                let (pa, pb) = match axis {
-                    AXIS_X => ((1.0, u, v), (0.0, u, v)),
-                    AXIS_Y => ((u, 1.0, v), (u, 0.0, v)),
-                    AXIS_Z => ((u, v, 1.0), (u, v, 0.0)),
-                    _ => unreachable!("轴越界"),
+    #[derive(Clone, Copy)]
+    enum FacePolygon {
+        Empty,
+        Half { missing_corner: u8 },
+        Square,
+    }
+
+    fn face_polygon(shape: u8, face: usize) -> FacePolygon {
+        let triangles = &SHAPE_FACES[shape as usize].axis[face];
+        match triangles.as_slice() {
+            [] => FacePolygon::Empty,
+            [triangle] => {
+                let [u, v] = match face / 2 {
+                    0 => [1, 2],
+                    1 => [0, 2],
+                    2 => [0, 1],
+                    _ => unreachable!(),
                 };
-                let in_a = a.contains(pa.0, pa.1, pa.2);
-                let in_b = b.contains(pb.0, pb.1, pb.2);
-                // 正面积重叠判定：开内部相交才算（边界相切不计）。
-                let in_a_open = a.contains_open(pa.0, pa.1, pa.2);
-                let in_b_open = b.contains_open(pb.0, pb.1, pb.2);
-                if in_a {
-                    a_seen = true;
-                    if !in_b {
-                        a_subset_b = false;
-                    }
-                }
-                if in_b {
-                    b_seen = true;
-                    if !in_a {
-                        b_subset_a = false;
-                    }
-                }
-                if in_a_open && in_b_open {
-                    disjoint = false;
-                }
-                if !in_a && !in_b {
-                    union_full = false;
+                let present = triangle
+                    .vertices
+                    .iter()
+                    .fold(0, |mask, p| mask | (1u8 << (p[u] as u8 + 2 * p[v] as u8)));
+                FacePolygon::Half {
+                    missing_corner: (!present & 0b1111).trailing_zeros() as u8,
                 }
             }
+            [_, _] => FacePolygon::Square,
+            _ => panic!("轴面多边形不是空、三角形或正方形"),
         }
-        let mut bits = 0;
-        if a_seen {
-            bits |= BIT_A_SEEN;
-            if a_subset_b {
-                bits |= BIT_A_SUBSET_B;
+    }
+
+    fn expected_occlusion(face: FacePolygon, neighbor: FacePolygon) -> FaceOcclusion {
+        use FacePolygon::*;
+        match (face, neighbor) {
+            (Empty, _) | (_, Empty) => FaceOcclusion::None,
+            (_, Square) => FaceOcclusion::Full,
+            (Square, Half { .. }) => FaceOcclusion::Partial,
+            (Half { missing_corner: a }, Half { missing_corner: b }) if a == b => {
+                FaceOcclusion::Full
             }
-        }
-        if b_seen {
-            bits |= BIT_B_SEEN;
-            if b_subset_a {
-                bits |= BIT_B_SUBSET_A;
+            (Half { missing_corner: a }, Half { missing_corner: b }) if a ^ b == 3 => {
+                FaceOcclusion::Complementary
             }
+            (Half { .. }, Half { .. }) => FaceOcclusion::Partial,
         }
-        if disjoint {
-            bits |= BIT_DISJOINT;
-        }
-        if union_full {
-            bits |= BIT_UNION_FULL;
-        }
-        bits
     }
 
     #[test]
-    fn simd_occlusion_matches_scalar() {
-        // SIMD 版与标量神谕对照：全形状对 × 全轴必须精确一致。
-        for (a, spec_a) in SPECS.iter().enumerate() {
-            for (b, spec_b) in SPECS.iter().enumerate() {
-                for axis in [AXIS_X, AXIS_Y, AXIS_Z] {
+    fn every_shape_pair_matches_face_polygon_relations_in_six_directions() {
+        let polygons: [[FacePolygon; 6]; MAX_SHAPES] = std::array::from_fn(|shape| {
+            std::array::from_fn(|face| face_polygon(shape as u8, face))
+        });
+        for a in 0..MAX_SHAPES as u8 {
+            for b in 0..MAX_SHAPES as u8 {
+                for face in 0..6 {
+                    let expected = if usize::from(a) >= SHAPE_COUNT || usize::from(b) >= SHAPE_COUNT
+                    {
+                        FaceOcclusion::None
+                    } else {
+                        expected_occlusion(
+                            polygons[a as usize][face],
+                            polygons[b as usize][face ^ 1],
+                        )
+                    };
+                    let axis = face / 2;
+                    let (actual, full) = if face % 2 == 0 {
+                        (
+                            ADJACENCY.occlusion_four_state_neg(a, b, axis),
+                            ADJACENCY.occludes_neg(a, b, axis),
+                        )
+                    } else {
+                        let bits = ADJACENCY.occlusion(a, b, axis);
+                        assert!(bits == 0 || bits == pos_face(axis));
+                        (ADJACENCY.occlusion_four_state(a, b, axis), bits != 0)
+                    };
+                    assert_eq!(actual, expected, "a={a}, b={b}, face={face}");
                     assert_eq!(
-                        occlusion_pair(spec_a, spec_b, axis),
-                        occlusion_pair_scalar(spec_a, spec_b, axis),
-                        "遮挡判定不一致 (a={a}, b={b}, axis={axis})"
+                        full,
+                        expected == FaceOcclusion::Full,
+                        "a={a}, b={b}, face={face}"
                     );
                 }
             }
         }
     }
 
-    /// 基准报告：mean/min/加速比（SIMD 相对标量，基于 benchmark crate 采样）。
-    fn report(name: &str, simd: &[benchmark::Duration], scalar: &[benchmark::Duration]) {
-        let mean = |v: &[benchmark::Duration]| -> f64 {
-            v.iter().map(|d| d.as_nanos() as f64).sum::<f64>() / v.len() as f64
-        };
-        let min = |v: &[benchmark::Duration]| -> u128 {
-            v.iter().map(|d| d.as_nanos()).min().unwrap_or_default()
-        };
-        let ma = mean(simd);
-        let mb = mean(scalar);
-        println!(
-            "{name}: SIMD mean={ma:.0}ns min={}ns | 标量 mean={mb:.0}ns min={}ns | 加速 {:.2}×",
-            min(simd),
-            min(scalar),
-            mb / ma.max(1e-12)
-        );
-    }
-
-    /// SIMD 遮挡判定 vs 标量神谕的微基准（benchmark crate；默认忽略；release 运行）：
-    /// `cargo test --release -p voxel -- --ignored --nocapture`
     #[test]
     #[ignore = "性能基准（release 手动运行）"]
-    fn bench_occlusion_simd_vs_scalar() {
-        use benchmark::benchmark_block;
-        let rounds = 50usize;
-        let simd = benchmark_block!(rounds, {
-            for spec_a in SPECS.iter() {
-                for spec_b in SPECS.iter() {
-                    for axis in [AXIS_X, AXIS_Y, AXIS_Z] {
-                        std::hint::black_box(occlusion_pair(spec_a, spec_b, axis));
-                    }
-                }
-            }
+    fn bench_build_adjacency() {
+        let _ = &*AXIS_MASKS;
+        let samples = benchmark::benchmark_block!(50, {
+            std::hint::black_box(ShapeAdjacency::build());
         });
-        let scalar = benchmark_block!(rounds, {
-            for spec_a in SPECS.iter() {
-                for spec_b in SPECS.iter() {
-                    for axis in [AXIS_X, AXIS_Y, AXIS_Z] {
-                        std::hint::black_box(occlusion_pair_scalar(spec_a, spec_b, axis));
-                    }
-                }
-            }
-        });
-        report("occlusion_pair 26²×3 轴", &simd, &scalar);
+        println!("邻接表构建耗时：{:?}", samples.iter().min());
     }
 
     #[test]
@@ -503,6 +409,31 @@ mod tests {
             ADJACENCY.occlusion_four_state_neg(full, ic, AXIS_Y),
             FaceOcclusion::Partial
         );
+    }
+
+    #[test]
+    fn z_contact_distinguishes_intersecting_and_complementary_xy_faces() {
+        let ramp = Shape::RampXYXPosYPos.as_u8();
+        let intersecting = Shape::RampXYXNegYPos.as_u8();
+        let complementary = Shape::RampXYXNegYNeg.as_u8();
+        let full = Shape::Full.as_u8();
+        for occlusion in [
+            ShapeAdjacency::occlusion_four_state,
+            ShapeAdjacency::occlusion_four_state_neg,
+        ] {
+            assert_eq!(
+                occlusion(&ADJACENCY, full, ramp, AXIS_Z),
+                FaceOcclusion::Partial
+            );
+            assert_eq!(
+                occlusion(&ADJACENCY, ramp, intersecting, AXIS_Z),
+                FaceOcclusion::Partial
+            );
+            assert_eq!(
+                occlusion(&ADJACENCY, ramp, complementary, AXIS_Z),
+                FaceOcclusion::Complementary
+            );
+        }
     }
 
     #[test]

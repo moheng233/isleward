@@ -19,7 +19,7 @@ use voxel::model::I3Ops;
 use voxel::{I3, Symbol, VoxelModel};
 
 /// 石头：形状 1（完整方块）× 材质 2。
-const STONE: Symbol = Symbol::new(1, 2);
+const STONE: Symbol = Symbol::cube(2);
 
 fn main() {
     // 1) 空模型
@@ -34,7 +34,7 @@ fn main() {
     {
         let mut edit = model.begin_edit();
         edit.fill(I3::new(-20, -20, 0), I3::new(19, 19, 3), STONE)
-            .expect("单符号不会 TableFull");
+            .unwrap();
         edit.publish();
     }
     let snap = model.snapshot();
@@ -51,8 +51,7 @@ fn main() {
     let old = model.snapshot();
     {
         let mut edit = model.begin_edit();
-        edit.set(I3::new(0, 0, 4), STONE)
-            .expect("单符号不会 TableFull");
+        edit.set(I3::new(0, 0, 4), STONE).unwrap();
         edit.publish();
     }
     let new = model.snapshot();

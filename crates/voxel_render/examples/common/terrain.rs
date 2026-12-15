@@ -26,7 +26,7 @@ const TREE_SPOTS: [(i32, i32); 6] = [
 
 /// 符号构造（shape + material）。
 fn sym(shape: Shape, material: u8) -> Symbol {
-    Symbol::new(shape as u8, material)
+    Symbol::from_geometry(shape as u8, material)
 }
 
 /// 在 (x,y) 的表面种一棵树（事务内编辑：树干竖列 + 松散树冠，避开山丘体素）。
@@ -84,7 +84,7 @@ pub fn hills(large: bool) -> VoxelModel {
                     Symbol::AIR
                 }
             })
-            .expect("2 种符号不触发 TableFull");
+            .expect("地形生成器只产生有效符号");
             e.set_block(I3::new(bx, by, 0), chunk).unwrap();
         }
     }

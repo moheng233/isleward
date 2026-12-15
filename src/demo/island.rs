@@ -25,7 +25,7 @@ pub fn world(seed: u32, origin: DVec3) -> DemoWorld {
         size: ISLAND_SIZE,
         density_per_mille: 1000,
         material: 20,
-        shape: Shape::Full,
+        state: StateId::CUBE,
         position_meters: DVec3::ZERO,
         translation_amplitude: DVec3::ZERO,
         angular_speed: 0.0,
@@ -41,7 +41,7 @@ pub fn world(seed: u32, origin: DVec3) -> DemoWorld {
             size: IVec3::new(72, 96, 24),
             density_per_mille: 300,
             material: 24 + index,
-            shape: Shape::Full,
+            state: StateId::CUBE,
             position_meters: DVec3::ZERO,
             translation_amplitude: DVec3::new(
                 160.0 + f64::from(index) * 24.0,
@@ -142,7 +142,9 @@ pub(crate) fn source_reservation(seed: u32) -> u64 {
             }
         }
     }
-    blocks as u64 * (voxel::Chunk::MAX_REQUESTED_OWNED_BYTES + 2 * size_of::<usize>()) as u64
+    // Terrain and replay edits only use cubes with materials 20..=23, 28, 29.
+    const { assert!(voxel::MAX_SYMBOLS >= 6) };
+    blocks as u64 * (voxel::Chunk::BASE_REQUESTED_OWNED_BYTES + 2 * size_of::<usize>()) as u64
 }
 
 pub(crate) fn terrain_until(seed: u32, cancelled: impl Fn() -> bool) -> Option<VoxelModel> {
@@ -162,19 +164,19 @@ pub(crate) fn terrain_until(seed: u32, cancelled: impl Fn() -> bool) -> Option<V
             edit.fill(
                 IVec3::new(x, y, bottom),
                 IVec3::new(x + 63, y + 63, top - 5),
-                Symbol::new(1, 21),
+                Symbol::cube(21),
             )
             .unwrap();
             edit.fill(
                 IVec3::new(x, y, top - 4),
                 IVec3::new(x + 63, y + 63, top - 2),
-                Symbol::new(1, 22),
+                Symbol::cube(22),
             )
             .unwrap();
             edit.fill(
                 IVec3::new(x, y, top - 1),
                 IVec3::new(x + 63, y + 63, top),
-                Symbol::new(1, 20),
+                Symbol::cube(20),
             )
             .unwrap();
         }
@@ -182,14 +184,14 @@ pub(crate) fn terrain_until(seed: u32, cancelled: impl Fn() -> bool) -> Option<V
     edit.fill(
         IVec3::new(-64, -48, 20),
         IVec3::new(63, 47, 23),
-        Symbol::new(1, 23),
+        Symbol::cube(23),
     )
     .unwrap();
     for lane in [-40, 32] {
         edit.fill(
             IVec3::new(lane, -40, 24),
             IVec3::new(lane + 7, 39, 24),
-            Symbol::new(1, 28),
+            Symbol::cube(28),
         )
         .unwrap();
     }
@@ -197,13 +199,13 @@ pub(crate) fn terrain_until(seed: u32, cancelled: impl Fn() -> bool) -> Option<V
         edit.fill(
             IVec3::new(x, y, 0),
             IVec3::new(x + 15, y + 15, 47),
-            Symbol::new(1, 21),
+            Symbol::cube(21),
         )
         .unwrap();
         edit.fill(
             IVec3::new(x - 12, y - 12, 40),
             IVec3::new(x + 27, y + 27, 55),
-            Symbol::new(1, 29),
+            Symbol::cube(29),
         )
         .unwrap();
     }
@@ -229,7 +231,7 @@ fn aircraft(material: u8) -> VoxelModel {
         (IVec3::new(-27, -24, -6), IVec3::new(-20, -23, -3), 31),
         (IVec3::new(20, -24, -6), IVec3::new(27, -23, -3), 31),
     ] {
-        edit.fill(min, max, Symbol::new(1, color)).unwrap();
+        edit.fill(min, max, Symbol::cube(color)).unwrap();
     }
     edit.publish();
     model

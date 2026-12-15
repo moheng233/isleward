@@ -15,7 +15,7 @@ pub(crate) const DUE: u64 = START + DURATION;
 pub(crate) const REMOVE_START: u64 = 150;
 const PULSE_TICKS: u64 = 20;
 pub(crate) const CELL: IVec3 = IVec3::new(0, 4, 31);
-pub(crate) const BLOCK: Symbol = Symbol::new(Shape::Full as u8, 31);
+pub(crate) const BLOCK: Symbol = Symbol::cube(31);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {

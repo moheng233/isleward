@@ -90,7 +90,7 @@ fn quad_vertex(vi: u32, ii: u32) -> VsOut {
 
 fn template_vertex(vi: u32, ii: u32) -> VsOut {
     let rec = records[ii];
-    let shape_triangle = (rec.word >> 12u) & 511u;
+    let shape_triangle = (rec.word >> TEMPLATE_CELL_BITS) & TEMPLATE_INDEX_MASK;
     let t = templates[shape_triangle];
     if t == 0u {
         return degenerate();

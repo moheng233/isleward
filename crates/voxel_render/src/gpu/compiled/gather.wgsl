@@ -53,7 +53,7 @@ fn gs_brick(index: u32, coord: vec3i) -> u32 {
     }
     if (handle & GS_DENSE) == 0u {
         // 非稠密句柄仅有原始 u16 Symbol；其它位不能静默截断。
-        return select(handle, GS_MISSING, handle > 65535u);
+        return select(handle, GS_MISSING, handle > GS_RAW_MASK);
     }
     let offset = handle & ~GS_DENSE;
     let payload_start = GS_DIRECTORY_START + count;
@@ -70,8 +70,9 @@ fn gs_cell(handle: u32, local: vec3u) -> u32 {
     if (handle & GS_DENSE) != 0u {
         let cell = local.x + 4u * local.y + 16u * local.z;
         let word = gs_words[(handle & ~GS_DENSE) + (cell >> 1u)];
-        symbol = (word >> ((cell & 1u) * 16u)) & 65535u;
+        symbol = (word >> ((cell & 1u) * 16u)) & GS_RAW_MASK;
     }
-    let class_word = gs_words[GS_CLASS_START + ((symbol >> 5u) & 255u)];
-    return select(symbol | class_word, GS_MISSING, (class_word & 65535u) != 0u);
+    let material = (symbol & GS_MATERIAL_MASK) >> GS_SYMBOL_SHIFT;
+    let class_word = gs_words[GS_CLASS_START + material];
+    return select(symbol | class_word, GS_MISSING, (class_word & GS_RAW_MASK) != 0u);
 }

@@ -162,7 +162,7 @@ impl Cut {
             for y in self.min.y..=self.max.y {
                 for z in self.min.z..=self.max.z {
                     let p = IVec3::new(x, y, z);
-                    if edit.get(p) != Symbol::new(1, 23) {
+                    if edit.get(p) != Symbol::cube(23) {
                         return Err("unexpected platform material");
                     }
                 }
@@ -208,7 +208,7 @@ mod tests {
         e.fill(
             IVec3::new(-64, -48, 20),
             IVec3::new(63, 47, 23),
-            Symbol::new(1, 23),
+            Symbol::cube(23),
         )
         .unwrap();
         e.publish();
@@ -233,7 +233,7 @@ mod tests {
                     for z in 20..24 {
                         assert_eq!(
                             m.symbol_at(IVec3::new(x, y, z)),
-                            if cut { Symbol::AIR } else { Symbol::new(1, 23) }
+                            if cut { Symbol::AIR } else { Symbol::cube(23) }
                         );
                     }
                 }
@@ -260,7 +260,7 @@ mod tests {
         log.restore(&mut again).unwrap();
         assert_eq!(again.occupied_voxels(), 128 * 96 * 4 - 2 * 4096 - 1024);
         assert_eq!(again.symbol_at(hi), Symbol::AIR);
-        assert_eq!(again.symbol_at(hi + IVec3::Y), Symbol::new(1, 23));
+        assert_eq!(again.symbol_at(hi + IVec3::Y), Symbol::cube(23));
     }
 
     #[test]
@@ -270,11 +270,10 @@ mod tests {
         edit.fill(
             IVec3::new(-24, -32, 20),
             IVec3::new(-9, 31, 23),
-            Symbol::new(1, 23),
+            Symbol::cube(23),
         )
         .unwrap();
-        edit.set(IVec3::new(-9, 31, 23), Symbol::new(1, 22))
-            .unwrap();
+        edit.set(IVec3::new(-9, 31, 23), Symbol::cube(22)).unwrap();
         edit.publish();
         let mut log = Journal::default();
         assert_eq!(log.excavate(&mut m), Err("unexpected platform material"));

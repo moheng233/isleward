@@ -266,10 +266,10 @@ pub const VOXELS: usize = SIZE * SIZE * SIZE;
 pub const BODY_BYTES: usize = VOXELS * 2;
 /// 单行字节数（一条缓存线）。
 pub const ROW_BYTES: usize = ROW_LEN * 2;
-/// 符号槽位表上限（受调色板逻辑约束）。
+/// 小槽表和配对发射缓存的快路径上限。
 pub const MAX_SYMBOLS: usize = 32;
-/// 形状种类上限（形状位段 5 位，形状号 0..=31；形状 0 恒为空气形状）。
-pub const MAX_SHAPES: usize = 32;
+/// 图元模板几何号的 6 位容量，与逻辑状态数无关。
+pub const MAX_SHAPES: usize = 64;
 /// 空气符号值（恒为 0）。
 pub const SYMBOL_AIR: u16 = 0;
 

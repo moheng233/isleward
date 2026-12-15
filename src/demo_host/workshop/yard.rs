@@ -8,9 +8,9 @@ pub(super) fn yard() -> VoxelModel {
         edit.fill(
             IVec3::from_array(lo),
             IVec3::from_array(hi),
-            Symbol::new(1, material),
+            Symbol::cube(material),
         )
-        .expect("workshop palette");
+        .expect("valid workshop material");
     };
     // Stepped hull, ceramic deck, brass guides at one metre intervals.
     for i in 0..6 {
@@ -133,10 +133,11 @@ pub(super) fn yard() -> VoxelModel {
             }
         }
     }
+    let slope = voxel::Ramp::builder().spin(Spin::Deg270).build();
+    let step = Symbol::new(slope.id(), MaterialId(27));
     for x in -13..13 {
         for j in 0..6 {
-            edit.set(IVec3::new(x, 25 + j * 2, j), Symbol::new(5, 27))
-                .unwrap();
+            edit.set(IVec3::new(x, 25 + j * 2, j), step).unwrap();
         }
     }
     edit.publish();

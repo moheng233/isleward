@@ -1,12 +1,24 @@
 //! 四字节图元：低 23 位几何、8 位材质、最高位表示均质。材质 0 有效。
 //! 只对同一渲染类别、已确认覆盖的源格归约；不负责形状可见性或光照失效。
 
-use voxel::{SHAPE_COUNT, Symbol};
+use std::fmt::Write;
+
+use voxel::{SHAPE_COUNT, STATE_COUNT, STATE_GEOMETRY, Symbol};
 
 const MATERIAL_SHIFT: u32 = 23;
 pub const GEOMETRY_MASK: u32 = (1 << MATERIAL_SHIFT) - 1;
 const VALID: u32 = 1 << (MATERIAL_SHIFT + u8::BITS);
-const RESERVED: u16 = !(Symbol::SHAPE_MASK | Symbol::MATERIAL_MASK);
+const RAW_MASK: u16 = Symbol::STATE_MASK | Symbol::MATERIAL_MASK;
+const _: () = {
+    assert!(RAW_MASK == u16::MAX);
+    assert!(STATE_GEOMETRY[0] == 0);
+    let mut state = 1;
+    while state < STATE_COUNT {
+        let geometry = STATE_GEOMETRY[state] as usize;
+        assert!(geometry != 0 && geometry < SHAPE_COUNT);
+        state += 1;
+    }
+};
 
 pub const fn geometry(word: u32) -> u32 {
     word & GEOMETRY_MASK
@@ -27,8 +39,7 @@ pub fn recolor(word: u32, cells: impl IntoIterator<Item = Symbol>) -> u32 {
     let Some(first) = cells.next() else {
         return geom;
     };
-    let eligible =
-        |s: Symbol| s.0 & RESERVED == 0 && (1..SHAPE_COUNT).contains(&usize::from(s.shape()));
+    let eligible = |s: Symbol| s.is_valid() && !s.is_air();
     if eligible(first) && cells.all(|s| eligible(s) && s.material() == first.material()) {
         geom | VALID | (u32::from(first.material()) << MATERIAL_SHIFT)
     } else {
@@ -36,23 +47,37 @@ pub fn recolor(word: u32, cells: impl IntoIterator<Item = Symbol>) -> u32 {
     }
 }
 
+pub(crate) fn symbol_abi_wgsl() -> String {
+    format!(
+        "const GS_RAW_MASK: u32 = {RAW_MASK}u;
+         const GS_STATE_COUNT: u32 = {STATE_COUNT}u;
+         const GS_STATE_MASK: u32 = {}u;
+         const GS_MATERIAL_MASK: u32 = {}u;
+         const GS_SYMBOL_SHIFT: u32 = {}u;\n",
+        Symbol::STATE_MASK,
+        Symbol::MATERIAL_MASK,
+        Symbol::MATERIAL_MASK.trailing_zeros(),
+    )
+}
+
 /// 不绑定特定页表。用首格的 `gs_summary_bits` 初始化，后续格用 `gs_merge_bits`
 /// 归约；空集合传 0。读取 `gs_material` 前必须检查 `gs_has_summary`。
 pub fn abi_wgsl() -> String {
-    format!(
+    let mut source = symbol_abi_wgsl();
+    write!(
+        source,
         "const GS_GEOMETRY_MASK: u32 = {GEOMETRY_MASK}u;
          const GS_VALID: u32 = {VALID}u;
          const GS_SHIFT: u32 = {MATERIAL_SHIFT}u;
-         const GS_SHAPE_COUNT: u32 = {SHAPE_COUNT}u;
-         const GS_RESERVED: u32 = {RESERVED}u;
-         const GS_SHAPE_MASK: u32 = {}u;
-         const GS_MATERIAL_MASK: u32 = {}u;
-         const GS_SYMBOL_SHIFT: u32 = {}u;\n{}",
-        Symbol::SHAPE_MASK,
-        Symbol::MATERIAL_MASK,
-        Symbol::MATERIAL_MASK.trailing_zeros(),
-        include_str!("material.wgsl")
+         const GS_STATE_GEOMETRY: array<u32, GS_STATE_COUNT> = array("
     )
+    .unwrap();
+    for geometry in STATE_GEOMETRY {
+        write!(source, "{geometry}u,").unwrap();
+    }
+    source.push_str(");\n");
+    source.push_str(include_str!("material.wgsl"));
+    source
 }
 
 #[cfg(test)]
@@ -64,15 +89,15 @@ mod tests {
     fn recolor_preserves_geometry_and_clears_stale_bits() {
         let mut word = 0x456789;
         for m in 0..=255 {
-            let s = Symbol::new(1, m);
-            word = recolor(word, [s, Symbol::new(2, m)]);
+            let s = Symbol::from_geometry(1, m);
+            word = recolor(word, [s, Symbol::from_geometry(2, m)]);
             assert_eq!((geometry(word), summary(word)), (0x456789, Some(m)));
             for other in [
                 Symbol::AIR,
-                Symbol::new(0, m),
-                Symbol::new(31, m),
-                Symbol(s.0 | 0x2000),
-                Symbol::new(1, !m),
+                Symbol(u16::from(m | 1) << 8),
+                Symbol((u16::from(m) << 8) | STATE_COUNT as u16),
+                Symbol((u16::from(m) << 8) | 255),
+                Symbol::from_geometry(1, !m),
             ] {
                 assert_eq!(recolor(word, [s, other, s]), geometry(word));
             }
@@ -103,12 +128,14 @@ mod tests {
         let mut input = Vec::new();
         let mut expected = Vec::new();
         for m in 0..=255 {
-            let first = Symbol::new(1, m);
+            let first = Symbol::from_geometry(1, m);
             for other in [
-                Symbol::new(2, m),
-                Symbol::new(1, !m),
+                Symbol::from_geometry(2, m),
+                Symbol::from_geometry(1, !m),
                 Symbol::AIR,
-                Symbol(first.0 | 0x8000),
+                Symbol(u16::from(m | 1) << 8),
+                Symbol((u16::from(m) << 8) | STATE_COUNT as u16),
+                Symbol((u16::from(m) << 8) | 255),
             ] {
                 let old = 0xffab_cdef;
                 input.push([old, u32::from(first.0), u32::from(other.0)]);

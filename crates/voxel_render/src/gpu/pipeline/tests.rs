@@ -14,7 +14,7 @@ fn default_ao_and_resize_rebind_both_lighting_modes_without_recompilation() {
     let mut scene = GpuScene::new(d).unwrap();
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
-    edit.set(I3::ZERO, Symbol::new(1, 20)).unwrap();
+    edit.set(I3::ZERO, Symbol::from_geometry(1, 20)).unwrap();
     edit.publish();
     let mut camera = Camera::new(glam::DVec3::ZERO);
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;

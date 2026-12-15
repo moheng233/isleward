@@ -72,7 +72,7 @@
 
 已完成 Phase 0-3（v1）的 CPU 侧基础设施：
 
-- `voxel::surface_ir`：64 位 `SurfaceRecord`、`MergeKey`/`KeyTable`、`PlaneGrid`/`merge_plane`、`CpuRegionSurface`、14 族 `SurfaceFamily`。
+- `voxel::surface_ir`：64 位 `SurfaceRecord`、`MergeKey`/`KeyTable`、`PlaneGrid`/`merge_plane`、`CpuRegionSurface`、18 族 `SurfaceFamily`。
 - `voxel_render::cpu`：`RenderDirtyJournal`/`BuildToken`、`CpuStripeCache`（行级条带）、`StripeSourceArena`、`build_region_surface`/`expand_plane`（全量 oracle）。
 
 重构后的所有权变化：
@@ -229,7 +229,7 @@ impl MergeProfile {
 
 ### 4.2 表面族
 
-14 个族表示平面方向，不表示形状数量。定义与 v1 相同，见 [`voxel/src/surface_ir/family.rs`](../voxel/src/surface_ir/family.rs)。
+18 个族表示平面方向，不表示形状数量：6 个轴面，XZ、YZ、XY 各 4 个斜面。见 [`voxel/src/surface_ir/family.rs`](../voxel/src/surface_ir/family.rs)。
 
 每个族提供固定坐标映射 `PlaneMapping`；斜面层使用族相关有符号编码。任何将斜面方程常数直接转换为 `u16` 的代码都应在 code review 中拒绝。
 
@@ -241,18 +241,18 @@ impl MergeProfile {
 
 ### 5.2 64 位表面记录
 
-条带和矩形逻辑上都使用 64 位记录，GPU 只读取两个 32 位字。位段与 v1 相同：
+条带和矩形逻辑上都使用 64 位记录，GPU 只读取两个 32 位字。族号扩展使用原保留位 62，其他字段偏移不动；斜面使用有符号平面层，不能重读旧占位层值。
 
 | 位段 | 宽度 | 含义 |
 |---|---:|---|
-| `family` | 4 | 0..13 |
+| `family` | 5 | 0..17，低 4 位在 bit 0..3，高位在 bit 62 |
 | `layer_code` | 10 | 族相关偏置后的层常数 |
 | `row` | 8 | 平面内行坐标 |
 | `start` | 8 | 平面内起点 |
 | `width_minus_one` | 8 | 宽度减一，支持 1..256 |
 | `height_minus_one` | 8 | 高度减一；条带固定为 0 |
 | `key_id` | 16 | 当前批次的合并键 ID |
-| 保留 | 2 | 必须为 0 |
+| 保留 | 1 | bit 63 必须为 0 |
 
 坐标域按 `MergeProfile` 参数化：`start + width <= profile.voxels_axis()`、`row + height <= profile.voxels_axis()`。
 
@@ -892,7 +892,7 @@ cargo run -p voxel_render --example spatial_entities_demo
 | `bake_tile` / `rebake_region` | 替换为 `rect_builder` 直接矩形生成 |
 | `FaceRect` | 替换为共享 `SurfaceRecord` |
 | `TileMesh` | 替换为 `CpuRectCache`、`CpuTemplateMesh`、`GpuEntityBuffers` |
-| `[Vec<FaceRect>; 6]` | 替换为 14 族矩形/模板描述 |
+| `[Vec<FaceRect>; 6]` | 替换为 18 族矩形/模板描述 |
 | `VertexWord` / `FaceWord` | 删除旧顶点展开 ABI |
 | `rebuild_buckets` | 删除，改为 Vertex Pulling |
 | `MeshCache`（旧） | 替换为 `CpuRectCache` + `MeshScheduler` |

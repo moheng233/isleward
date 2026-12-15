@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bootstarp_render::scene::RigidPose;
 use glam::{DQuat, DVec3, IVec3};
-use voxel::{Shape, Symbol, model::Aabb};
+use voxel::{Symbol, model::Aabb};
 use voxel_render::scene::CellCoord;
 
 use super::{
@@ -164,7 +164,7 @@ fn cargo_writes(ordinal: usize) -> impl Iterator<Item = BoxWrite> {
                 min: IVec3::new(x, y, 3),
                 max: IVec3::new(x + 9, y + 8, 2 + height),
             },
-            symbol: Symbol::new(Shape::Full as u8, material),
+            symbol: Symbol::cube(material),
             line: 0,
         })
     })

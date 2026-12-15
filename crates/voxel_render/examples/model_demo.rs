@@ -2,7 +2,7 @@
 #[path = "common/render.rs"]
 mod render;
 use bootstarp_render::{GameResult, GraphicsOptions, OffscreenDevice};
-use voxel::{I3, Symbol, VoxelModel};
+use voxel::{I3, Shape, Symbol, VoxelModel};
 use voxel_render::camera::Camera;
 /// 确定性 LCG（与 voxel 测试同款，免 rand 依赖）。
 struct Rng(u32);
@@ -14,7 +14,7 @@ impl Rng {
 }
 
 fn sym(shape: u8, material: u8) -> Symbol {
-    Symbol::new(shape, material)
+    Symbol::from_geometry(shape, material)
 }
 fn main() -> GameResult {
     bootstarp_render::profile::start();
@@ -68,6 +68,11 @@ fn main() -> GameResult {
             // 树冠：斜坡形状演示（面存在性来自 SHAPES.faces）。
             e.set(I3::new(tx, ty, 8), sym(5, 7)).unwrap(); // RampUpYNeg
             e.set(I3::new(tx + 1, ty, 8), sym(9, 7)).unwrap(); // RampDownYNeg
+            e.set(
+                I3::new(tx, ty + 1, 8),
+                sym(Shape::InnerCornerPosYSpin3.as_u8(), 255),
+            )
+            .unwrap();
         }
         e.publish();
     }

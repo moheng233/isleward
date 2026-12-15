@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use voxel::VoxelModel;
+use voxel::{MaterialId, StateId, VoxelModel};
 
 use super::*;
 
 const OPAQUE: [RenderClass; 256] = [RenderClass::Opaque; 256];
-const FULL_0: Symbol = Symbol::new(1, 0);
-const FULL_255: Symbol = Symbol::new(1, 255);
-const SLOPE_255: Symbol = Symbol::new(2, 255);
+const FULL_0: Symbol = Symbol::from_geometry(1, 0);
+const FULL_255: Symbol = Symbol::from_geometry(1, 255);
+const SLOPE_255: Symbol = Symbol::from_geometry(2, 255);
 
 // 独立按设备端 ABI 解码，而非调用打包器的 Grid 寻址。
 fn entry(words: &[u32], [x, y, z]: [i32; 3]) -> u32 {
@@ -109,9 +109,9 @@ fn uniform_and_air_are_inline_even_at_a_negative_page_corner() {
 
 #[test]
 fn mixed_payload_is_shared_and_keeps_all_raw_bits_in_order() {
-    let reserved_bits = Symbol(0xe001);
-    let reserved_shape = Symbol(0x001f);
-    let nonzero_air_shape = Symbol(0x0020);
+    let high_material = Symbol::from_geometry(1, 224);
+    let high_geometry = Symbol::from_geometry(61, 128);
+    let high_state = Symbol::new(StateId::from_u8(73).unwrap(), MaterialId(254));
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
     edit.fill(I3::new(8, 0, 0), I3::new(11, 3, 3), SLOPE_255)
@@ -119,9 +119,9 @@ fn mixed_payload_is_shared_and_keeps_all_raw_bits_in_order() {
     for (p, s) in [
         (I3::new(4, 0, 0), FULL_0),
         (I3::new(5, 0, 0), FULL_255),
-        (I3::new(6, 0, 0), reserved_bits),
-        (I3::new(7, 0, 0), reserved_shape),
-        (I3::new(4, 1, 0), nonzero_air_shape),
+        (I3::new(6, 0, 0), high_material),
+        (I3::new(7, 0, 0), high_geometry),
+        (I3::new(4, 1, 0), high_state),
         (I3::new(4, 0, 1), SLOPE_255),
     ] {
         edit.set(p, s).unwrap();
@@ -149,9 +149,9 @@ fn mixed_payload_is_shared_and_keeps_all_raw_bits_in_order() {
     );
     assert_eq!(
         batch.words[offset + 1],
-        u32::from(reserved_bits.0) | u32::from(reserved_shape.0) << 16
+        u32::from(high_material.0) | u32::from(high_geometry.0) << 16
     );
-    assert_eq!(batch.words[offset + 2], u32::from(nonzero_air_shape.0));
+    assert_eq!(batch.words[offset + 2], u32::from(high_state.0));
     assert_eq!(batch.words[offset + 8], u32::from(SLOPE_255.0));
     assert_halos(&batch, &snapshot, &keys, &OPAQUE);
 }
@@ -160,7 +160,7 @@ fn mixed_payload_is_shared_and_keeps_all_raw_bits_in_order() {
 fn all_halo_faces_edges_and_corners_cross_actual_macro_pages() {
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
-    let symbols = [FULL_0, FULL_255, SLOPE_255, Symbol::new(3, 37)];
+    let symbols = [FULL_0, FULL_255, SLOPE_255, Symbol::from_geometry(3, 37)];
     let coords = [-9, -8, -5, -1, 0, 1, 4, 7, 8];
     for (iz, &z) in coords.iter().enumerate() {
         for (iy, &y) in coords.iter().enumerate() {

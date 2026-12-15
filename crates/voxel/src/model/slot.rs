@@ -180,7 +180,7 @@ mod tests {
         assert!(!s.is_empty());
         assert_eq!(s.occupied_voxels(), VOXELS as u32);
         for l in [I3::new(0, 0, 0), I3::new(31, 31, 31), I3::new(17, 3, 9)] {
-            assert_eq!(s.read(l), Symbol::new(1, 7));
+            assert_eq!(s.read(l), Symbol::from_geometry(1, 7));
         }
         // 整块 AABB。
         assert_eq!(
@@ -197,7 +197,7 @@ mod tests {
         // 只填一个体素 → 块级 AABB 恰为该点。
         let c = Chunk::from_fn(|x, y, z| {
             if (x, y, z) == (5, 6, 7) {
-                Symbol::new(1, 1)
+                Symbol::from_geometry(1, 1)
             } else {
                 Symbol::AIR
             }
@@ -210,7 +210,7 @@ mod tests {
         let s2 = Slot::Chunk(Arc::new(
             Chunk::from_fn(|x, y, z| {
                 if x == 0 && y == 0 && z == 0 {
-                    Symbol::new(1, 1)
+                    Symbol::from_geometry(1, 1)
                 } else {
                     Symbol::AIR
                 }

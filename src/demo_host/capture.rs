@@ -294,6 +294,10 @@ impl FrameReadbacks {
         }
     }
 
+    pub(super) fn is_full(&self) -> bool {
+        self.pending.len() >= MAX_PENDING_FRAMES
+    }
+
     /// 仅在视觉模式的选中帧调用：本帧 Resolve 已提交，且同队列尚未开始下一帧。
     /// 单独提交一次 copy；不映射、不等待 GPU、不访问文件系统。
     pub(super) fn enqueue(
@@ -304,7 +308,7 @@ impl FrameReadbacks {
         output: PathBuf,
     ) -> Result<(), CaptureError> {
         let enqueue_error = |why: &'static str| CaptureError::at(&output, "enqueue", why);
-        if self.pending.len() >= MAX_PENDING_FRAMES {
+        if self.is_full() {
             return Err(enqueue_error("too many pending keyframes"));
         }
         if output.extension() != Some(OsStr::new(EXTENSION)) {
@@ -365,7 +369,7 @@ impl FrameReadbacks {
         Ok(())
     }
 
-    /// 同步阻塞，只在视觉回放采样结束后调用。首错停止，已成功发布的帧保留。
+    /// 同步阻塞，只在一批视觉回放采样结束后调用。首错停止，已成功发布的帧保留。
     pub(super) fn finish_sync(self, device: &wgpu::Device) -> Result<(), CaptureError> {
         for frame in self.pending {
             frame.write_sync(device)?;

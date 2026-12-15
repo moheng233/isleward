@@ -3,6 +3,22 @@ use super::*;
 use bootstarp_render::{GraphicsOptions, OffscreenDevice};
 use capture::{CaptureTarget, FORMAT, FrameReadbacks, HEIGHT, WIDTH};
 
+fn check_revision(h: &Workshop, expected: u64) {
+    let scene = h.renderer.as_ref().unwrap();
+    assert_eq!(h.agenda.model.version(), expected);
+    assert_eq!(
+        scene.published_revision(ID),
+        Some(expected),
+        "tick={} candidate={:?} ready={} waves={} compacts={} meter={:?}",
+        h.tick,
+        h.plan.as_ref().map(|(v, _)| v.version()),
+        scene.awaiting_commit(ID),
+        scene.stats().stream_waves,
+        scene.stats().compact_waves,
+        h.meter.as_ref().map(|m| m.reading),
+    );
+}
+
 // Drive application callbacks, never synthesise OS input or grab the user's cursor.
 pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
     h.advance(n)?;
@@ -18,32 +34,107 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
         2 => {
             h.menu = false;
             h.captured = true;
-            // Choose a ramp that rises towards the camera so it is easy to hit.
-            h.brush.shape = 3;
+            h.brush.form = Form::Ramp;
+            h.camera.position = DVec3::new(33.5, -8., 3.5) / 8.;
+            h.camera.look_at(DVec3::new(33.5, 8., 3.5) / 8.);
+            let side = h.preview();
+            assert_eq!(side.pose.base, Face::PosY);
+            assert_eq!(side.axis, Some(1));
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            h.mouse_wheel_event(ctx, 0., 1.)?;
+            assert_eq!(h.preview().area.unwrap().size(), IVec3::new(1, 2, 1));
+            h.mouse_wheel_event(ctx, 0., 1.)?;
+            assert_eq!(h.preview().area.unwrap().size(), IVec3::new(1, 3, 1));
+            h.mouse_wheel_event(ctx, 0., -1.)?;
+            assert_eq!(overlay::instances(h, h.preview()).1, 2);
+            h.mouse_button_down_event(ctx, MouseButton::Left, 0., 0.)?;
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert!(h.captured && !h.brush.dragging());
+            assert_eq!(h.agenda.active().count(), 0);
+            h.home();
             h.camera.look_at(DVec3::new(0.0625, 0.3125, 0.));
             h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            let anchor = h.preview().area.unwrap();
+            assert_eq!(h.preview().pose.base, Face::NegZ);
+            assert!(h.meter.is_some());
+            h.press_key(ctx, KeyCode::F3, false)?;
+            h.press_key(ctx, KeyCode::F3, true)?;
+            assert!(h.meter.is_none());
+            assert!(h.brush.dragging() && h.captured);
+            assert_eq!(h.preview().area, Some(anchor));
+            h.press_key(ctx, KeyCode::KeyR, false)?;
+            let mut expected = Orientation::default().rotate();
+            for _ in Face::ALL {
+                if is_side(expected) {
+                    break;
+                }
+                h.press_key(ctx, KeyCode::KeyF, false)?;
+                expected = expected.cycle_base();
+            }
+            h.press_key(ctx, KeyCode::KeyR, true)?;
+            h.press_key(ctx, KeyCode::KeyF, true)?;
+            assert!(h.brush.dragging());
+            let preview = h.preview();
+            assert!(is_side(preview.pose));
+            assert_eq!(preview.pose, expected);
+            assert_eq!(anchor.lo, IVec3::new(0, 2, 0));
+            assert_eq!(preview.area, Some(anchor));
+            let (ghosts, count) = overlay::instances(h, preview);
+            assert_eq!(count, 1);
+            assert_eq!(
+                ghosts.data[ghosts.first as usize][1][3],
+                preview.symbol.shape() as f32
+            );
             h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
             assert_eq!(h.agenda.active().count(), 1);
+            assert_eq!(overlay::instances(h, h.preview()).1, 0);
+        }
+        3 => {
+            h.press_key(ctx, KeyCode::F3, false)?;
+            assert_eq!(
+                h.meter.as_ref().unwrap().reading,
+                performance::Reading::Sampling
+            );
         }
         36 => {
             assert_eq!(
                 h.agenda.model.symbol_at(IVec3::new(0, 2, 0)),
-                h.brush.symbol()
+                h.preview().symbol
             );
-            assert_eq!(h.renderer.as_ref().unwrap().published_revision(ID), Some(2));
-            h.scroll = None;
+            check_revision(h, 2);
             h.mouse_wheel_event(ctx, 0., 1.)?;
-            assert_eq!(h.brush.tool, Tool::Remove);
-            h.camera.look_at(DVec3::new(0.0625, 0.3125, 0.0625));
+            assert_eq!(
+                h.brush.tool,
+                Tool::Remove,
+                "captured={} dragging={} right={} wheel={:?}",
+                h.captured,
+                h.brush.dragging(),
+                ctx.mouse.is_button_down(MouseButton::Right),
+                ctx.mouse.last_wheel_delta,
+            );
+            let [x, _, z] = h
+                .preview()
+                .pose
+                .axes()
+                .map(|a| DVec3::from_array(a.map(f64::from)));
+            h.camera
+                .look_at((DVec3::new(0.5, 2.5, 0.5) - 0.25 * (x + z)) / 8.);
             h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
             h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert_eq!(h.agenda.active().count(), 1);
+            let pose = h.preview().pose;
+            h.press_key(ctx, KeyCode::KeyR, false)?;
+            assert_eq!(h.camera.position, DVec3::new(0.3, -3.75, 1.62));
+            assert_eq!(h.preview().pose, pose);
         }
         72 => {
             assert!(h.agenda.model.symbol_at(IVec3::new(0, 2, 0)).is_air());
-            assert_eq!(h.renderer.as_ref().unwrap().published_revision(ID), Some(3));
+            check_revision(h, 3);
             println!(
-                "workshop window check passed: {}x{}, 38 choices, placed/removed, revision 3",
-                h.camera.width, h.camera.height
+                "workshop window check passed: {}x{}, 17 choices, 73 solid states, auto face/wheel/cancel, reoriented/placed/removed, revision 3, F3 meter: {:?}",
+                h.camera.width,
+                h.camera.height,
+                h.meter.as_ref().unwrap().reading
             );
             ctx.request_quit();
         }
@@ -56,6 +147,10 @@ pub(super) enum Capture {
     Brush,
     Transactions,
     Occlusion,
+}
+
+fn is_side(pose: Orientation) -> bool {
+    !matches!(pose.base, Face::NegZ | Face::PosZ)
 }
 
 pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
@@ -81,6 +176,11 @@ pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
             h.tick
         );
         if !name.is_empty() {
+            if reads.is_full() {
+                std::mem::replace(&mut reads, FrameReadbacks::new())
+                    .finish_sync(d)
+                    .map_err(|e| capture_error(dir, e))?;
+            }
             reads
                 .enqueue(d, q, &target, dir.join(format!("{name}.ppm")))
                 .map_err(|e| capture_error(dir, e))?;
@@ -104,11 +204,11 @@ pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
         return reads.finish_sync(d).map_err(|e| capture_error(dir, e));
     }
     draw(&mut h, "start")?;
-    h.captured = true;
     h.brush.wheel(1);
     h.menu = true;
     draw(&mut h, "library")?;
     h.menu = false;
+    h.captured = true;
     let aim = |h: &mut Workshop, x: f64, y: f64, z: f64| h.camera.look_at(DVec3::new(x, y, z) / 8.);
     let press = |h: &mut Workshop| h.brush.press(&h.camera, &h.agenda.model, h.tick);
     aim(&mut h, -8.5, 1.5, 0.);
@@ -131,19 +231,44 @@ pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
         h.advance(t)?;
         draw(&mut h, if t == 43 { "pending" } else { "" })?;
     }
-    assert_eq!(h.agenda.model.symbol_at(first), h.brush.symbol());
+    assert_eq!(h.agenda.model.symbol_at(first), h.preview().symbol);
     assert_eq!(
         h.agenda.model.symbol_at(IVec3::new(5, 8, 0)),
-        h.brush.symbol()
+        h.preview().symbol
     );
     h.brush.cycle_plane();
-    h.brush.shape = 3;
+    h.brush.form = Form::Ramp;
     h.brush.material = 1;
     aim(&mut h, -6.5, 8.5, 1.);
     press(&mut h);
     h.advance(75)?;
     aim(&mut h, 5.5, 8.5, 7.5);
+    let area = h.preview().area.unwrap();
+    assert_eq!(area.size(), IVec3::new(13, 1, 7));
+    draw(&mut h, "wall-default")?;
+    assert!(
+        h.brush
+            .orientation_key(KeyCode::KeyR, true, &h.camera, &h.agenda.model)
+    );
+    draw(&mut h, "wall-turned")?;
+    for _ in Face::ALL {
+        if is_side(h.preview().pose) {
+            break;
+        }
+        assert!(
+            h.brush
+                .orientation_key(KeyCode::KeyF, true, &h.camera, &h.agenda.model)
+        );
+    }
+    let oriented = h.preview();
+    assert!(is_side(oriented.pose));
+    assert_eq!(oriented.area, Some(area));
     draw(&mut h, "wall")?;
+    h.captured = false;
+    h.menu = true;
+    draw(&mut h, "library-oriented")?;
+    h.menu = false;
+    h.captured = true;
     h.release()?;
     for t in 76..=108 {
         h.advance(t)?;
@@ -151,10 +276,16 @@ pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
     }
     assert_eq!(
         h.agenda.model.symbol_at(IVec3::new(0, 8, 3)),
-        h.brush.symbol()
+        oriented.symbol
     );
     h.brush.cycle_plane();
-    h.brush.shape = 0;
+    h.brush.cycle_plane();
+    assert_eq!(h.brush.plane, Plane::Auto);
+    assert!(
+        h.brush
+            .orientation_key(KeyCode::KeyG, true, &h.camera, &h.agenda.model)
+    );
+    h.brush.form = Form::Cube;
     h.brush.material = 2;
     aim(&mut h, -4.5, 1.5, 1.);
     press(&mut h);
@@ -168,16 +299,45 @@ pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
         draw(&mut h, "")?;
     }
     let cell = IVec3::new(0, 3, 4);
-    assert_eq!(h.agenda.model.symbol_at(cell), h.brush.symbol());
-    h.brush.wheel(1);
+    assert_eq!(h.agenda.model.symbol_at(cell), h.preview().symbol);
+    h.brush.form = Form::Ramp;
+    for (tool, tick, name, y) in [
+        (Tool::Place, 171, "side-place", -2),
+        (Tool::Remove, 184, "side-remove", 1),
+    ] {
+        if tool == Tool::Remove {
+            h.brush.wheel(1);
+        }
+        assert_eq!(h.brush.tool, tool);
+        aim(&mut h, -4.5, 1., 2.5);
+        press(&mut h);
+        h.brush.wheel(2);
+        h.advance(tick)?;
+        aim(&mut h, 1.5, 1., 4.5);
+        let preview = h.preview();
+        assert_eq!(preview.pose.base, Face::PosY);
+        assert_eq!(preview.axis, Some(1));
+        assert_eq!(
+            preview.area,
+            Some(Region {
+                lo: IVec3::new(-5, y, 2),
+                hi: IVec3::new(1, y + 2, 4)
+            })
+        );
+        assert_eq!(overlay::instances(&h, preview).1, 63);
+        draw(&mut h, name)?;
+        h.brush.cancel();
+    }
     aim(&mut h, -2.5, 1.5, 5.);
     press(&mut h);
-    h.brush.wheel(-3);
-    h.advance(174)?;
+    h.brush.wheel(3);
+    h.advance(200)?;
     aim(&mut h, 0.5, 3.5, 5.);
+    assert_eq!(h.preview().area.unwrap().size(), IVec3::new(4, 3, 4));
+    assert_eq!(overlay::instances(&h, h.preview()).1, 48);
     draw(&mut h, "remove")?;
     h.release()?;
-    for t in 175..=210 {
+    for t in 201..=236 {
         h.advance(t)?;
         draw(&mut h, "")?;
     }
@@ -213,7 +373,7 @@ fn occlusion_replay(
         .filter(|c| c.y == 2 || c.x == -12 || c.x == 11 || c.z == 0 || c.z == 17);
     let accepted = h
         .agenda
-        .request(1, Action::Place, Symbol::new(1, 31), shell)
+        .request(1, Action::Place, Symbol::cube(31), shell)
         .map_err(BootError::Generic)?;
     assert_eq!(accepted, 24 * 18 * 2 - 22 * 16);
     let center = DVec3::new(0., 0.375, 1.125);
@@ -251,7 +411,7 @@ fn transaction_replay(
         lo: IVec3::new(-2, 2, 0),
         hi: IVec3::new(1, 3, 7),
     };
-    let block = Symbol::new(1, 31);
+    let block = Symbol::cube(31);
     h.captured = true; // In-flight HUD only; no OS input or active brush.
     h.camera.look_at(DVec3::new(0., 0.375, 0.5));
     for tick in 0..=118 {

@@ -17,16 +17,10 @@ fn parser_validates_the_script_and_applies_inclusive_overwrites() {
     let dock = build_model(&scene.writes[DOCK_INDEX]).unwrap().snapshot();
     assert_eq!(ship.version(), 1);
     assert_eq!(dock.version(), 1);
-    assert_eq!(
-        ship.symbol_at(-IVec3::X),
-        Symbol::new(Shape::Full as u8, 20)
-    );
+    assert_eq!(ship.symbol_at(-IVec3::X), Symbol::cube(20));
     assert_eq!(ship.symbol_at(IVec3::ZERO), Symbol::AIR);
     assert_eq!(ship.symbol_at(IVec3::X), WALL);
-    assert_eq!(
-        dock.symbol_at(IVec3::ZERO),
-        Symbol::new(Shape::Full as u8, 31)
-    );
+    assert_eq!(dock.symbol_at(IVec3::ZERO), Symbol::cube(31));
     assert_eq!(
         camera_at(&scene.camera_keys, 90),
         (DVec3::new(0., 3., 4.), DVec3::new(3., 5., 7.))

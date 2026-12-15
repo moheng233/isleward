@@ -548,11 +548,12 @@ mod tests {
     fn dirty_predicate_streams_history_and_reports_missing_range() {
         let mut model = VoxelModel::with_history_capacity(1);
         let mut edit = model.begin_edit();
-        edit.set(I3::ZERO, Symbol::new(1, 1)).unwrap();
+        edit.set(I3::ZERO, Symbol::from_geometry(1, 1)).unwrap();
         edit.publish();
         let first = model.version();
         let mut edit = model.begin_edit();
-        edit.set(I3::new(64, 0, 0), Symbol::new(1, 1)).unwrap();
+        edit.set(I3::new(64, 0, 0), Symbol::from_geometry(1, 1))
+            .unwrap();
         edit.publish();
         let snapshot = model.snapshot();
         assert_eq!(
@@ -580,7 +581,7 @@ mod tests {
     }
 
     fn sym(shape: u8, material: u8) -> Symbol {
-        Symbol::new(shape, material)
+        Symbol::from_geometry(shape, material)
     }
 
     /// IVec3 无 `Ord`（glam 仅实现 PartialEq），测试排序按 `(x, y, z)` 元组。
@@ -1065,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn table_full_propagates_without_side_effects() {
+    fn thirty_third_symbol_publishes_without_touching_old_snapshot() {
         let mut m = VoxelModel::empty();
         // 填满 32 种符号。
         {
@@ -1075,16 +1076,104 @@ mod tests {
             }
             e.publish();
         }
-        let truth = truth_of(&m);
+        let mut truth = truth_of(&m);
+        let old = m.snapshot();
         let v = m.version();
-        // 第 33 种符号 → TableFull，且模型无副作用。
+        let added = sym(61, 200);
+        let p = I3::new(5, 5, 5);
         {
             let mut e = m.begin_edit();
-            let err = e.set(I3::new(5, 5, 5), sym(1, 200)).unwrap_err();
-            assert!(matches!(err, EditError::TableFull(_)));
+            e.set(p, added).unwrap();
+            assert_eq!(e.get(p), added);
             e.publish();
         }
-        assert_eq!(m.version(), v, "失败发布不得推进版本");
+        assert_eq!(m.version(), v + 1);
+        assert_eq!(old.symbol_at(p), Symbol::AIR);
+        assert_eq!(old.version(), v);
+        truth.insert((p.x, p.y, p.z), added);
+        assert_model_matches_truth(&m, &truth);
+        let Some(Slot::Chunk(wide)) = m.current.block_slot(I3::ZERO) else {
+            panic!("符号多样的槽位必须保留直存块");
+        };
+        assert_eq!(wide.slots().len(), MAX_SYMBOLS + 1);
+        assert!(wide.emission_table().is_none());
+    }
+
+    #[test]
+    fn wide_block_batch_replacement_fill_and_uniform_keep_old_leases() {
+        let mut m = VoxelModel::empty();
+        let symbol = |idx: usize| sym(1 + (idx / 256) as u8, idx as u8);
+        let wide = Arc::new(
+            Chunk::from_fn(|x, y, z| {
+                if z == 0 && y < 20 {
+                    symbol(x + 32 * y)
+                } else {
+                    Symbol::AIR
+                }
+            })
+            .unwrap(),
+        );
+        let mut e = m.begin_edit();
+        e.set_block(I3::ZERO, Arc::clone(&wide)).unwrap();
+        e.publish();
+        let old = m.snapshot();
+        let old_slot = old.block_slot(I3::ZERO).unwrap();
+        let wide_lease = wide.requested_owned_bytes() + 2 * size_of::<usize>();
+        assert_eq!(old_slot.retained_chunk_bytes(), wide_lease);
+        assert_eq!(wide.slots().len(), 640);
+
+        let fill = symbol(639);
+        let mut e = m.begin_edit();
+        e.fill(I3::ZERO, I3::new(31, 19, 0), fill).unwrap();
+        e.publish();
+        let filled = m.snapshot();
+        let Some(Slot::Chunk(small)) = filled.block_slot(I3::ZERO) else {
+            panic!("部分覆盖后仍必须保留直存块");
+        };
+        assert_eq!(small.occupied(), 640);
+        assert_eq!(small.slots().len(), 1);
+        assert_eq!(small.slots().count_of(0), 640);
+        assert!(small.emission_table().is_some());
+        assert_eq!(
+            small.requested_owned_bytes(),
+            Chunk::BASE_REQUESTED_OWNED_BYTES
+        );
+        assert_eq!(old_slot.retained_chunk_bytes(), wide_lease);
+        assert_eq!(old.symbol_at(I3::ZERO), symbol(0));
+        assert_eq!(filled.symbol_at(I3::ZERO), fill);
+
+        let mut e = m.begin_edit();
+        e.set_block_uniform(I3::ZERO, sym(1, 255)).unwrap();
+        e.publish();
+        let uniform = m.snapshot();
+        assert!(matches!(
+            uniform.block_slot(I3::ZERO),
+            Some(Slot::Uniform(_))
+        ));
+        assert_eq!(uniform.symbol_at(I3::splat(31)), sym(1, 255));
+        assert_eq!(filled.symbol_at(I3::splat(31)), Symbol::AIR);
+        assert_eq!(old.symbol_at(I3::new(31, 19, 0)), symbol(639));
+    }
+
+    #[test]
+    fn invalid_symbols_leave_model_unchanged_for_all_write_paths() {
+        let mut m = VoxelModel::empty();
+        let mut e = m.begin_edit();
+        e.set(I3::ZERO, sym(61, 255)).unwrap();
+        e.publish();
+        let old = m.snapshot();
+        let truth = truth_of(&m);
+        let invalid = Symbol(u16::MAX);
+        let err = Err(EditError::InvalidSymbol(invalid));
+        {
+            let mut e = m.begin_edit();
+            assert_eq!(e.set(I3::ZERO, invalid), err);
+            assert_eq!(e.fill(I3::splat(-65), I3::splat(65), invalid), err);
+            assert_eq!(e.set_block_uniform(I3::ZERO, invalid), err);
+            assert_eq!(e.get(I3::ZERO), sym(61, 255));
+            e.publish();
+        }
+        assert!(Arc::ptr_eq(&m.snapshot(), &old));
         assert_model_matches_truth(&m, &truth);
     }
 
@@ -1590,16 +1679,16 @@ mod tests {
             let p = I3::new(x, 3, 2);
             let q = p + I3::X;
             let mut edit = model.begin_edit();
-            edit.set(p, Symbol::new(2, 255)).unwrap();
-            edit.set(q, Symbol::new(1, 17)).unwrap();
+            edit.set(p, Symbol::from_geometry(2, 255)).unwrap();
+            edit.set(q, Symbol::from_geometry(1, 17)).unwrap();
             edit.publish();
 
             let snap = model.snapshot();
             assert!(matches!(&snap.storage, Storage::Slab(s) if s.extent() == I3::ONE));
             assert_eq!(snap.occupied_blocks(), 1);
             assert_eq!(snap.occupied_voxels(), 2);
-            assert_eq!(snap.symbol_at(p), Symbol::new(2, 255));
-            assert_eq!(snap.symbol_at(q), Symbol::new(1, 17));
+            assert_eq!(snap.symbol_at(p), Symbol::from_geometry(2, 255));
+            assert_eq!(snap.symbol_at(q), Symbol::from_geometry(1, 17));
             assert_eq!(snap.symbol_at(I3::new(0, 3, 2)), Symbol::AIR);
             assert_eq!(snap.aabb(), Some(Aabb { min: p, max: q }));
             assert_eq!(snap.dirty_blocks().collect::<Vec<_>>(), [p.block()]);
@@ -1977,8 +2066,7 @@ mod tests {
                             Symbol::AIR
                         });
                     }
-                    let chunk = Chunk::from_fn(|x, y, z| buf[z * 1024 + y * 32 + x])
-                        .expect("≤20 种符号不触发 TableFull");
+                    let chunk = Chunk::from_fn(|x, y, z| buf[z * 1024 + y * 32 + x]).unwrap();
                     let base = b * 32;
                     truth.retain(|&(x, y, z), _| {
                         !((base.x..base.x + 32).contains(&x)

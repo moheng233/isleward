@@ -1,6 +1,6 @@
 use super::*;
 
-const SOLID: Symbol = Symbol::new(1, 0);
+const SOLID: Symbol = Symbol::from_geometry(1, 0);
 const AT: I3 = I3::new(1, 1, 1);
 
 fn frame(
@@ -53,7 +53,7 @@ fn device_selects_whole_transaction_including_deleted_page_and_templates() {
         frame(&gpu, &mut scene, &ship, &other, None).unwrap();
         let old = scene.stats();
         let (v1, v2) = (ship.version(), other.version());
-        let ramp = Symbol::new(voxel::Shape::RampUpYPos.as_u8(), 47);
+        let ramp = Symbol::from_geometry(voxel::Shape::RampUpYPos.as_u8(), 47);
         paint(&mut ship, &[(I3::splat(4), ramp)]);
         paint(&mut other, &[(AT, Symbol::AIR)]);
 
@@ -165,7 +165,7 @@ fn consecutive_edits_confirm_prior_before_reusing_the_slot() {
     frame(&gpu, &mut scene, &ship, &other, None).unwrap();
     for i in 1..=4 {
         let old = ship.version();
-        paint(&mut ship, &[(AT, Symbol::new(1, i))]);
+        paint(&mut ship, &[(AT, Symbol::from_geometry(1, i))]);
         frame(&gpu, &mut scene, &ship, &other, None).unwrap();
         assert_eq!(scene.stats().gate_submitted, u64::from(i));
         assert_eq!(scene.stats().gate_confirmed, u64::from(i) - 1);

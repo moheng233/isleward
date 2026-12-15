@@ -15,7 +15,7 @@ fn link_ghosts(data: &mut [Item], cells: &HashMap<IVec3, usize>) {
     }
 }
 
-pub(super) fn instances(host: &Workshop, preview: Option<Region>, hud: Vec<Item>) -> Instances {
+pub(super) fn instances(host: &Workshop, preview: Preview) -> (Instances, usize) {
     let cam = &host.camera;
     let mut data = vec![cam.view_projection().unwrap().as_mat4().to_cols_array_2d()];
     let mut ghosts = HashMap::new();
@@ -56,7 +56,7 @@ pub(super) fn instances(host: &Workshop, preview: Option<Region>, hud: Vec<Item>
         // Only collapse a proven solid box. Neighbour clipping still applies
         // between distinct orders and between live stamps and brush previews.
         let single_box = effects.len() == 1
-            && preview.is_none_or(|p| {
+            && preview.area.is_none_or(|p| {
                 host.brush.tool != Tool::Place
                     || (p.lo.cmpge(region.lo).all() && p.hi.cmple(region.hi).all())
                     || (p.lo - region.hi).max_element() > 1
@@ -84,7 +84,8 @@ pub(super) fn instances(host: &Workshop, preview: Option<Region>, hud: Vec<Item>
             }
         }
     }
-    if let Some(area) = preview {
+    let mut editable = 0;
+    if let Some(area) = preview.area {
         let place = host.brush.tool == Tool::Place;
         let color = if area.volume() > brush::MAX_CELLS {
             [1., 0.03, 0.02]
@@ -93,16 +94,19 @@ pub(super) fn instances(host: &Workshop, preview: Option<Region>, hud: Vec<Item>
         } else {
             [1., 0.22, 0.045]
         };
-        if place && area.volume() <= brush::MAX_CELLS {
-            for cell in area
-                .cells()
-                .filter(|&c| host.agenda.model.symbol_at(c).is_air() && !host.agenda.reserved(c))
-            {
+        if (place || host.brush.dragging()) && area.volume() <= brush::MAX_CELLS {
+            for cell in area.cells().filter(|&c| {
+                host.agenda.model.symbol_at(c).is_air() == place && !host.agenda.reserved(c)
+            }) {
+                editable += 1;
+                if !place {
+                    continue;
+                }
                 ghosts.insert(cell, data.len());
                 data.push(bounds(
                     Region { lo: cell, hi: cell },
                     MATERIALS[host.brush.material].2,
-                    host.brush.symbol().shape(),
+                    preview.symbol.shape(),
                     2.,
                     0.,
                 ));
@@ -112,8 +116,7 @@ pub(super) fn instances(host: &Workshop, preview: Option<Region>, hud: Vec<Item>
     }
     link_ghosts(&mut data, &ghosts);
     let split = data.len() as u32;
-    data.extend(hud);
-    Instances { data, first, split }
+    (Instances { data, first, split }, editable)
 }
 
 #[cfg(test)]

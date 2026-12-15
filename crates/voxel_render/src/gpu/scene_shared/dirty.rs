@@ -162,14 +162,14 @@ pub fn affected(origins: &[I3]) -> AffectedChunks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voxel::VoxelModel;
+    use voxel::{MaterialId, STATE_GEOMETRY, StateId, VoxelModel};
 
     #[test]
     fn journal_candidates_are_filtered_by_raw_symbols() {
         let mut model = VoxelModel::empty();
         let a = I3::new(-31, 1, 1);
         let b = I3::new(-18, 1, 1);
-        let solid = Symbol::new(1, 7);
+        let solid = Symbol::from_geometry(1, 7);
         let mut edit = model.begin_edit();
         edit.set(a, solid).unwrap();
         edit.set(b, solid).unwrap();
@@ -177,8 +177,8 @@ mod tests {
         let before = model.snapshot();
 
         let mut edit = model.begin_edit();
-        edit.set(a, Symbol::new(1, 8)).unwrap(); // 仅换色
-        edit.set(b, Symbol::new(2, 7)).unwrap(); // 仅换形状
+        edit.set(a, Symbol::from_geometry(1, 8)).unwrap(); // 仅换色
+        edit.set(b, Symbol::from_geometry(2, 7)).unwrap(); // 仅换形状
         edit.publish();
         let diff = diff_bricks(&before, &model.snapshot()).unwrap();
         assert_eq!(diff.candidate_bricks, 4);
@@ -189,10 +189,41 @@ mod tests {
     }
 
     #[test]
+    fn changing_only_state_still_marks_the_brick() {
+        let (first, second) = (1..STATE_GEOMETRY.len())
+            .find_map(|b| {
+                (1..b)
+                    .find(|&a| STATE_GEOMETRY[a] == STATE_GEOMETRY[b])
+                    .map(|a| (a, b))
+            })
+            .expect("states share a geometry");
+        let symbol = |id| Symbol::new(StateId::from_u8(id).unwrap(), MaterialId(255));
+        let (first, second) = (symbol(first as u8), symbol(second as u8));
+        assert_eq!(first.shape(), second.shape());
+        assert_ne!(first, second);
+        let mut model = VoxelModel::empty();
+        let cell = I3::new(-1, 3, 7);
+        let mut edit = model.begin_edit();
+        edit.set(cell, first).unwrap();
+        edit.publish();
+        let before = model.snapshot();
+        let mut edit = model.begin_edit();
+        edit.set(cell, second).unwrap();
+        edit.publish();
+        let after = model.snapshot();
+        assert_eq!(before.symbol_at(cell), first);
+        assert_eq!(after.symbol_at(cell), second);
+        assert_eq!(
+            diff_bricks(&before, &after).unwrap().changed_origins,
+            [I3::new(-4, 0, 4)]
+        );
+    }
+
+    #[test]
     fn whole_block_checks_uniform_dense_and_clear_without_inventing_changes() {
         let mut model = VoxelModel::empty();
         let mut edit = model.begin_edit();
-        edit.fill(I3::ZERO, I3::splat(31), Symbol::new(1, 7))
+        edit.fill(I3::ZERO, I3::splat(31), Symbol::from_geometry(1, 7))
             .unwrap();
         edit.publish();
         let uniform = model.snapshot();
@@ -224,7 +255,8 @@ mod tests {
         assert_eq!(diff_bricks(&before, &before), Ok(BrickDiff::default()));
         for x in 0..2 {
             let mut edit = model.begin_edit();
-            edit.set(I3::new(x, 0, 0), Symbol::new(1, 7)).unwrap();
+            edit.set(I3::new(x, 0, 0), Symbol::from_geometry(1, 7))
+                .unwrap();
             edit.publish();
         }
         assert_eq!(

@@ -53,6 +53,9 @@ impl Agenda {
         cells: impl IntoIterator<Item = IVec3>,
     ) -> Result<usize, String> {
         let mut transaction = Modification::new(tick, action)?;
+        if !material.is_valid() {
+            return Err("invalid voxel symbol".into());
+        }
         if action == Action::Place && material.is_air() {
             return Err("empty placement".into());
         }
@@ -170,6 +173,7 @@ impl Agenda {
 mod tests {
     use super::super::BLOCK;
     use super::*;
+    use voxel::{Face, MaterialId, Ramp, Spin};
 
     #[test]
     fn animations_borrow_accepted_writes_not_input_boxes_or_deadline_cohorts() {
@@ -177,7 +181,10 @@ mod tests {
         let mut e = a.model.begin_edit();
         e.set(IVec3::X, BLOCK).unwrap();
         e.publish();
-        let slope = Symbol::new(2, 24);
+        let slope = Symbol::new(
+            Ramp::builder().base(Face::NegX).build().id(),
+            MaterialId(24),
+        );
         let cells = [IVec3::ZERO, IVec3::X, IVec3::X * 2, IVec3::ZERO];
         assert_eq!(a.request(10, Action::Place, slope, cells).unwrap(), 2);
         assert_eq!(a.request(10, Action::Place, BLOCK, [IVec3::Y]).unwrap(), 1);
@@ -205,7 +212,10 @@ mod tests {
     fn partial_preemption_transfers_only_the_actual_damage_and_never_restarts() {
         let mut a = Agenda::new(VoxelModel::empty());
         let mut e = a.model.begin_edit();
-        let slope = Symbol::new(3, 25);
+        let slope = Symbol::new(
+            Ramp::builder().spin(Spin::Deg180).build().id(),
+            MaterialId(25),
+        );
         for i in 0..10 {
             e.set(IVec3::X * i, slope).unwrap();
         }
@@ -245,17 +255,43 @@ mod tests {
     }
 
     #[test]
-    fn palette_overflow_cancels_whole_brush_not_its_sibling() {
+    fn promotion_to_wide_slots_commits_the_whole_cohort() {
         let mut a = Agenda::new(VoxelModel::empty());
         let mut e = a.model.begin_edit();
         for x in 0..32 {
-            e.set(IVec3::X * x, Symbol::new(1, x as u8)).unwrap();
+            e.set(IVec3::X * x, Symbol::cube(x as u8)).unwrap();
         }
         e.publish();
         let outside = IVec3::NEG_X;
         let inside = IVec3::Y;
-        a.request(2, Action::Place, Symbol::new(1, 200), [outside, inside])
+        let symbol = Symbol::cube(200);
+        a.request(2, Action::Place, symbol, [outside, inside])
             .unwrap();
+        a.request(2, Action::Place, BLOCK, [IVec3::X * 64]).unwrap();
+        assert_eq!(a.advance(2).unwrap(), 0);
+        assert_eq!(a.rejected, 0);
+        assert!(a.reserved(outside) && a.reserved(inside));
+        assert_eq!(a.active().len(), 2);
+        assert_eq!(a.advance(32).unwrap(), 3);
+        assert_eq!(a.model.symbol_at(outside), symbol);
+        assert_eq!(a.model.symbol_at(inside), symbol);
+        assert_eq!(a.model.symbol_at(IVec3::X * 64), BLOCK);
+        assert!(a.owner.is_empty());
+    }
+
+    #[test]
+    fn invalid_symbol_cannot_reserve_or_partially_commit_a_brush() {
+        let mut a = Agenda::new(VoxelModel::empty());
+        let [outside, inside] = [IVec3::NEG_X, IVec3::Y];
+        let invalid = Symbol(0xffff);
+        assert!(
+            a.request(2, Action::Place, invalid, [outside, inside])
+                .is_err()
+        );
+        assert!(a.owner.is_empty() && a.orders.is_empty());
+        a.request(2, Action::Place, BLOCK, [outside, inside])
+            .unwrap();
+        a.orders.values_mut().next().unwrap().changes[1].after = invalid;
         a.request(2, Action::Place, BLOCK, [IVec3::X * 64]).unwrap();
         a.advance(2).unwrap();
         assert_eq!(a.rejected, 1);
@@ -304,7 +340,7 @@ mod tests {
             0
         );
         a.advance(35).unwrap();
-        let other = Symbol::new(voxel::Shape::Full as u8, 4);
+        let other = Symbol::cube(4);
         let mut e = a.model.begin_edit();
         e.set(IVec3::Y, other).unwrap();
         e.prepare().unwrap().try_publish(&mut a.model);

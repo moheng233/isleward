@@ -2,12 +2,13 @@
 
 use super::*;
 use crate::gpu::test_support::headless::HeadlessContext;
+use voxel::{MaterialId, STATE_COUNT, StateId};
 
 const GUARD: u32 = 0xdead_beef;
 type Record = [u32; HALO_WORDS];
 
 fn set(record: &mut Record, [x, y, z]: [usize; 3], shape: u8, mat: u8, class: RenderClass) {
-    record[112 + x + 10 * y + 100 * z] = cell_word(Symbol::new(shape, mat), class);
+    record[112 + x + 10 * y + 100 * z] = cell_word(Symbol::from_geometry(shape, mat), class);
 }
 
 fn compile(
@@ -64,23 +65,24 @@ fn split_greedy_key_and_all_template_material_flags() {
     set(&mut panel, [5, 0, 0], 1, 0, Masked);
     set(&mut panel, [6, 0, 0], 1, 0, Blend);
 
-    let attributes = |shape: usize| {
+    let attributes = |state: usize| {
         (
-            if shape % 2 == 0 { 0 } else { 255 },
-            [Opaque, Masked, Blend][shape % 3],
+            if state == 0 || state % 2 == 0 { 0 } else { 255 },
+            [Opaque, Masked, Blend][state % 3],
         )
     };
     let mut records = vec![panel];
-    for shape in 2..SHAPE_COUNT {
-        let (mat, class) = attributes(shape);
+    for id in 0..STATE_COUNT {
+        let (mat, class) = attributes(id);
+        let symbol = Symbol::new(StateId::from_u8(id as u8).unwrap(), MaterialId(mat));
         let mut record = [0; HALO_WORDS];
         record[0] = octant_word([-1, 0, -1]);
-        set(&mut record, [1, 2, 3], shape as u8, mat, class);
+        record[112 + 1 + 20 + 300] = cell_word(symbol, class);
         records.push(record);
     }
     let cap = Capacity {
-        quads: 256,
-        slopes: 512,
+        quads: 512,
+        slopes: STATE_COUNT as u32 * 16,
     };
     let top_rectangles = |words: &[u32], n: u32| {
         words[..n as usize]
@@ -126,12 +128,24 @@ fn split_greedy_key_and_all_template_material_flags() {
             .iter()
             .all(|&w| material::summary(w).is_some())
     );
-    for (shape, c) in (2..SHAPE_COUNT).zip(&dir[1..records.len()]) {
-        let (mat, class) = attributes(shape);
-        assert!(c.slopes > 0, "shape {shape} omitted the template stream");
+    let mut seen = [false; SHAPE_COUNT];
+    for (id, c) in (0..STATE_COUNT).zip(&dir[1..records.len()]) {
+        let state = StateId::from_u8(id as u8).unwrap();
+        let shape = usize::from(state.geometry().as_u8());
+        seen[shape] = true;
+        let (mat, class) = attributes(id);
+        let full_faces = (0..6)
+            .filter(|&d| SHAPE_FACES[shape].axis_face_area(d) == 1.0)
+            .count();
+        assert_eq!(c.quads as usize, full_faces, "state {id}, shape {shape}");
+        assert_eq!(
+            c.slopes as usize,
+            SHAPE_TEMPLATES[shape].triangles.len() - 2 * full_faces,
+            "state {id}, shape {shape}"
+        );
         for &w in &s[c.slope_base as usize..(c.slope_base + c.slopes) as usize] {
-            assert_eq!((w >> 12) & 31, shape as u32);
-            assert_eq!((w >> 21) & 3, 0);
+            assert_eq!((w >> 12) & 63, shape as u32);
+            assert_eq!((w >> 22) & 1, 0);
             assert_eq!(material::summary(w), Some(mat));
         }
         for &w in &q[c.quad_base as usize..(c.quad_base + c.quads) as usize] {
@@ -139,6 +153,7 @@ fn split_greedy_key_and_all_template_material_flags() {
             assert_eq!(material::summary(w), Some(mat));
         }
     }
+    assert!(seen.into_iter().all(|covered| covered));
 }
 
 #[test]

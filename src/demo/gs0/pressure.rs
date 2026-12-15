@@ -76,7 +76,7 @@ impl Patch {
         }
         Self {
             cells,
-            material: Symbol::new(Shape::Full as u8, material),
+            material: Symbol::cube(material),
             affected: chunks.len(),
         }
     }

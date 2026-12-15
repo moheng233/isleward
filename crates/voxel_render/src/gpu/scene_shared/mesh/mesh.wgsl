@@ -45,7 +45,9 @@ const STRIDE: array<u32, 3> = array(1u, 10u, 100u);
 const DELTA: array<i32, 6> = array(-1, 1, -10, 10, -100, 100);
 const HALO_CENTER: u32 = 111u;
 
-// Shared cell: shape[4:0] + full-face bits[10:5] + class[12:11] + GS summary[31:23].
+// Shared cell: geometry[5:0] + full-face bits[11:6] + class[13:12] + GS summary[31:23].
+const HALO_FULL_SHIFT: u32 = TEMPLATE_SHAPE_BITS;
+const HALO_CLASS_SHIFT: u32 = HALO_FULL_SHIFT + 6u;
 var<workgroup> halo: array<u32, HALO_LEN>;
 var<workgroup> slice_quads: array<u32, AXIS_SLICES * SLICE_SCRATCH>;
 var<workgroup> scan_scratch: array<ScanValue, LANES>;
@@ -56,15 +58,15 @@ fn load_halo(chunk: u32, lane: u32) -> u32 {
     var faults = 0u;
     for (var i = lane; i < HALO_LEN; i += LANES) {
         let raw = input[base + i];
-        let shape = raw & GS_SHAPE_MASK;
         let cls = raw >> 16u;
-        if shape >= GS_SHAPE_COUNT || cls > 2u || (raw & GS_RESERVED) != 0u ||
-           (shape == 0u && (raw & 65535u) != 0u) {
+        if !gs_valid_symbol(raw) || cls > 2u {
             // 不允许非法分类成为 slab 下标；计数目录仍记录故障。
             faults = INVALID_HALO_FAULT;
             halo[i] = 0u;
         } else {
-            halo[i] = shape | (shapes[shape].full << 5u) | (cls << 11u) | gs_summary_bits(raw);
+            let shape = GS_STATE_GEOMETRY[raw & GS_STATE_MASK];
+            halo[i] = shape | (shapes[shape].full << HALO_FULL_SHIFT) |
+                      (cls << HALO_CLASS_SHIFT) | gs_summary_bits(raw);
         }
     }
     workgroupBarrier();
@@ -72,7 +74,7 @@ fn load_halo(chunk: u32, lane: u32) -> u32 {
 }
 
 fn render_class(cell: u32) -> u32 {
-    return (cell >> 11u) & 3u;
+    return (cell >> HALO_CLASS_SHIFT) & 3u;
 }
 
 fn material_bits(at: u32) -> u32 {
@@ -82,7 +84,7 @@ fn material_bits(at: u32) -> u32 {
 fn blocked(at: u32, dir: u32) -> bool {
     let other = halo[u32(i32(at) + DELTA[dir])];
     // 非 Opaque 或仅半覆盖的邻面都不遮挡。
-    return render_class(other) == 0u && (other & (32u << (dir ^ 1u))) != 0u;
+    return render_class(other) == 0u && (other & (1u << (HALO_FULL_SHIFT + (dir ^ 1u)))) != 0u;
 }
 
 fn slab(lane: u32) -> array<vec2<u32>, 3> {
@@ -97,7 +99,7 @@ fn slab(lane: u32) -> array<vec2<u32>, 3> {
         for (var u = 0u; u < 8u; u++) {
             let at = row_start + u * u_step;
             let own = halo[at];
-            if (own & (32u << dir)) != 0u && !blocked(at, dir) {
+            if (own & (1u << (HALO_FULL_SHIFT + dir))) != 0u && !blocked(at, dir) {
                 bits[render_class(own)][v >> 2u] |= 1u << ((v & 3u) * 8u + u);
             }
         }
@@ -241,7 +243,7 @@ fn count(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
     // lane-major 与每格升序模板三角号定义三角流的顺序。
     for (var k = 0u; k < 8u; k++) {
         let at = halo_index(cell_xyz8(lane * 8u + k));
-        s += countOneBits(slope_mask(halo[at] & GS_SHAPE_MASK, at));
+        s += countOneBits(slope_mask(halo[at] & TEMPLATE_SHAPE_MASK, at));
     }
     let spill = max(q, SLICE_SCRATCH) - SLICE_SCRATCH;
     let incl = scan(lane, ScanValue(q, s, q, spill, faults, u32(spill != 0u)));
@@ -307,13 +309,13 @@ fn emit(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
     for (var k = 0u; k < 8u; k++) {
         let p = cell_xyz8(lane * 8u + k);
         let at = halo_index(p);
-        let shape = halo[at] & GS_SHAPE_MASK;
+        let shape = halo[at] & TEMPLATE_SHAPE_MASK;
         var mask = slope_mask(shape, at);
-        let voxel = cell_word(p, origin) | (shape << 12u);
+        let voxel = cell_word(p, origin) | (shape << TEMPLATE_CELL_BITS);
         let summary = material_bits(at);
         while mask != 0u {
             let tri = firstTrailingBit(mask);
-            final_slopes[off] = gs_recolor(voxel | (tri << 17u), summary);
+            final_slopes[off] = gs_recolor(voxel | (tri << (TEMPLATE_CELL_BITS + TEMPLATE_SHAPE_BITS)), summary);
             off++;
             mask &= mask - 1u;
         }

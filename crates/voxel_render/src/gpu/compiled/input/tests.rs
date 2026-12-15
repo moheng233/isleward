@@ -6,7 +6,7 @@ const OPAQUE: [RenderClass; 256] = [RenderClass::Opaque; 256];
 fn sparse_pages_list_only_occupied_chunk8_keys() {
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
-    edit.fill(I3::splat(-32), I3::splat(-1), Symbol::new(1, 0))
+    edit.fill(I3::splat(-32), I3::splat(-1), Symbol::from_geometry(1, 0))
         .unwrap();
     for p in [
         I3::new(0, 0, 0),
@@ -16,7 +16,7 @@ fn sparse_pages_list_only_occupied_chunk8_keys() {
         I3::new(17, 31, 31),
         I3::new(4097, -3073, 65),
     ] {
-        edit.set(p, Symbol::new(2, 0)).unwrap();
+        edit.set(p, Symbol::from_geometry(2, 0)).unwrap();
     }
     edit.publish();
 
@@ -39,13 +39,13 @@ fn sparse_pages_list_only_occupied_chunk8_keys() {
 fn halos_preserve_negative_octants_cross_slot_samples_and_material_zero() {
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
-    edit.fill(I3::splat(-32), I3::splat(-1), Symbol::new(1, 0))
+    edit.fill(I3::splat(-32), I3::splat(-1), Symbol::from_geometry(1, 0))
         .unwrap();
     for i in 1..8 {
         let p = I3::new(i & 1, (i >> 1) & 1, i >> 2) - I3::ONE;
-        edit.set(p, Symbol::new(2, i as u8)).unwrap();
+        edit.set(p, Symbol::from_geometry(2, i as u8)).unwrap();
     }
-    edit.set(I3::X, Symbol::new(3, 0)).unwrap();
+    edit.set(I3::X, Symbol::from_geometry(3, 0)).unwrap();
     edit.publish();
 
     let snapshot = model.snapshot();
@@ -83,10 +83,10 @@ fn removing_last_voxel_drops_its_page_and_updates_the_face_halo() {
     let mut model = VoxelModel::empty();
     let left = I3::new(-1, 4, 7);
     let right = I3::new(0, 4, 7);
-    let solid = Symbol::new(1, 0);
+    let solid = Symbol::from_geometry(1, 0);
     let mut edit = model.begin_edit();
     edit.set(left, solid).unwrap();
-    edit.set(right, Symbol::new(2, 1)).unwrap();
+    edit.set(right, Symbol::from_geometry(2, 1)).unwrap();
     edit.publish();
     let before = model.snapshot();
 
@@ -113,12 +113,14 @@ fn removing_last_voxel_drops_its_page_and_updates_the_face_halo() {
 fn journal_limits_fast_path_to_touched_faces_and_falls_back_when_evicted() {
     let mut model = VoxelModel::with_history_capacity(2);
     let mut edit = model.begin_edit();
-    edit.set(I3::new(-28, 28, 8), Symbol::new(1, 0)).unwrap();
+    edit.set(I3::new(-28, 28, 8), Symbol::from_geometry(1, 0))
+        .unwrap();
     edit.publish();
     let first = model.version();
 
     let mut edit = model.begin_edit();
-    edit.set(I3::new(-32, 31, 7), Symbol::new(2, 0)).unwrap();
+    edit.set(I3::new(-32, 31, 7), Symbol::from_geometry(2, 0))
+        .unwrap();
     edit.publish();
     let second = model.snapshot();
     assert_eq!(
@@ -127,7 +129,7 @@ fn journal_limits_fast_path_to_touched_faces_and_falls_back_when_evicted() {
     );
 
     let mut edit = model.begin_edit();
-    edit.fill(I3::splat(64), I3::splat(95), Symbol::new(1, 8))
+    edit.fill(I3::splat(64), I3::splat(95), Symbol::from_geometry(1, 8))
         .unwrap();
     edit.publish();
     let third = model.snapshot();
@@ -168,7 +170,7 @@ fn journal_limits_fast_path_to_touched_faces_and_falls_back_when_evicted() {
 fn batch_storage_scales_with_requested_keys_and_can_be_reused() {
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
-    edit.fill(I3::ZERO, I3::new(63, 31, 31), Symbol::new(1, 0))
+    edit.fill(I3::ZERO, I3::new(63, 31, 31), Symbol::from_geometry(1, 0))
         .unwrap();
     edit.publish();
     let snapshot = model.snapshot();

@@ -1,5 +1,5 @@
 use super::CompiledSceneError;
-use crate::gpu::scene_shared::{halo::GATHER_WGSL, mesh::HALO_WORDS};
+use crate::gpu::scene_shared::{halo::GATHER_WGSL, material::symbol_abi_wgsl, mesh::HALO_WORDS};
 
 const PACKED_WGSL: &str = include_str!("gather.wgsl");
 const LANES: u32 = 64;
@@ -147,7 +147,7 @@ impl Gather {
 }
 
 fn shader_source() -> String {
-    format!("{PACKED_WGSL}\n{GATHER_WGSL}")
+    format!("{}{PACKED_WGSL}\n{GATHER_WGSL}", symbol_abi_wgsl())
 }
 
 #[cfg(test)]

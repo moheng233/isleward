@@ -2,33 +2,38 @@
 use super::*;
 use crate::demo::gs0::placement::{Action, agenda::Agenda};
 use bootstarp_render::scene::{LogicalEntityId, RigidPose};
-use brush::{Brush, Plane, Region, Tool};
+use bootstarp_render::winit::event::MouseScrollDelta;
+use brush::{Brush, Form, Plane, Preview, Region, Tool};
 use glam::IVec3;
 use std::sync::Arc;
-use voxel::{ModelVersion, Symbol, VoxelModel};
+use voxel::{
+    Face, MaterialId, ModelVersion, Orientation, Shape, ShapeKind, Spin, StateId, Symbol,
+    VoxelModel,
+};
 use voxel_render::gpu::compiled::StreamPlan;
 mod audit;
 mod brush;
 mod overlay;
 mod panel;
+mod performance;
 mod yard;
 
 const ID: LogicalEntityId = LogicalEntityId(1);
 // Linear RGB matches the resolve pass. The deck's secondary tile is also editable.
 const MATERIALS: [(u8, &str, [f32; 3]); 13] = [
-    (31, "AMBER", [1., 0.45, 0.08]),
-    (25, "OCEAN", [0.06, 0.41, 0.61]),
-    (24, "EMBER", [0.85, 0.17, 0.09]),
-    (27, "ICE", [0.67, 0.75, 0.77]),
-    (26, "GOLD", [0.90, 0.65, 0.07]),
-    (30, "CYAN", [0.08, 0.60, 0.73]),
-    (20, "MOSS", [0.19, 0.43, 0.13]),
-    (21, "STEEL", [0.31, 0.36, 0.40]),
-    (22, "OAK", [0.27, 0.16, 0.08]),
-    (23, "SLATE", [0.17, 0.22, 0.26]),
-    (28, "LEMON", [0.96, 0.85, 0.30]),
-    (29, "PINE", [0.07, 0.28, 0.11]),
-    (32, "MIST", [0.52, 0.62, 0.67]),
+    (31, "琥珀橙", [1., 0.45, 0.08]),
+    (25, "海蓝", [0.06, 0.41, 0.61]),
+    (24, "余烬红", [0.85, 0.17, 0.09]),
+    (27, "冰蓝", [0.67, 0.75, 0.77]),
+    (26, "金黄", [0.90, 0.65, 0.07]),
+    (30, "青蓝", [0.08, 0.60, 0.73]),
+    (20, "苔绿", [0.19, 0.43, 0.13]),
+    (21, "钢灰", [0.31, 0.36, 0.40]),
+    (22, "橡木棕", [0.27, 0.16, 0.08]),
+    (23, "板岩灰", [0.17, 0.22, 0.26]),
+    (28, "柠檬黄", [0.96, 0.85, 0.30]),
+    (29, "松绿", [0.07, 0.28, 0.11]),
+    (32, "雾灰", [0.52, 0.62, 0.67]),
 ];
 
 pub fn run() -> GameResult {
@@ -60,16 +65,49 @@ pub fn run() -> GameResult {
         .window_mode(
             WindowMode::default()
                 .dimensions(1280., 800.)
-                .title("ISLEWARD   /   Voxel Workshop"),
+                .title("Isleward   /   体素工坊"),
         )
         .build()?;
     event::run(config, events, move |ctx| {
         let g = &ctx.gfx;
         let s = g.window.inner_size();
         let mut host = Workshop::new(&g.device, g.surface_format, s.width.max(1), s.height.max(1));
+        host.meter = Some(performance::Meter::default());
         host.check = window_check.then_some(0);
         host
     })
+}
+
+#[derive(Default)]
+struct PixelScroll {
+    last: Option<Instant>,
+    editing: bool,
+    remainder: f64,
+}
+
+impl PixelScroll {
+    fn steps(&mut self, now: Instant, dy: f64, editing: bool) -> i32 {
+        let pause = self
+            .last
+            .replace(now)
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(150));
+        if pause {
+            self.editing = editing;
+            self.remainder = 0.;
+        }
+        // Momentum after releasing a selection must not switch tools.
+        if self.editing != editing {
+            return 0;
+        }
+        if self.remainder * dy < 0. {
+            self.remainder = 0.;
+        }
+        let stride = if editing { 24. } else { 48. };
+        self.remainder += dy;
+        let steps = (self.remainder / stride).trunc() as i32;
+        self.remainder %= stride;
+        steps
+    }
 }
 
 struct Workshop {
@@ -83,10 +121,12 @@ struct Workshop {
     menu: bool,
     wireframe: bool,
     gpu_track: bootstarp_render::profile::GpuTrack,
+    meter: Option<performance::Meter>,
     mouse: [f32; 2],
-    scroll: Option<(Instant, i32)>,
+    scroll: PixelScroll,
     notice: Option<(u64, &'static str)>,
     target: VoxelView,
+    panel: panel::Panel,
     overlay: super::overlay::Overlay,
     renderer: Option<GpuScene>,
     plan: Option<(Arc<ModelVersion>, StreamPlan)>,
@@ -108,10 +148,12 @@ impl Workshop {
             menu: false,
             wireframe: false,
             gpu_track: Default::default(),
+            meter: None,
             mouse: [-1.; 2],
-            scroll: None,
+            scroll: PixelScroll::default(),
             notice: None,
             target,
+            panel: panel::Panel::new(),
             overlay: super::overlay::Overlay::new(device, format),
             renderer: None,
             plan: None,
@@ -124,9 +166,46 @@ impl Workshop {
         self.camera.position = DVec3::new(0.3, -3.75, 1.62);
         self.camera.look_at(DVec3::new(0.03, 0.3, 0.));
     }
+    fn press_key(&mut self, ctx: &Context, key: KeyCode, repeat: bool) -> GameResult {
+        if repeat {
+            return Ok(());
+        }
+        if self.brush.orientation_key(
+            key,
+            self.captured || self.menu,
+            &self.camera,
+            &self.agenda.model,
+        ) {
+            return Ok(());
+        }
+        match key {
+            KeyCode::Escape => {
+                self.menu = false;
+                self.grab(ctx, false)?;
+            }
+            KeyCode::Tab if self.captured && self.brush.tool == Tool::Place => {
+                self.grab(ctx, false)?;
+                self.menu = true;
+            }
+            KeyCode::KeyV if self.captured && self.brush.tool != Tool::Hand => {
+                self.brush.cycle_plane()
+            }
+            KeyCode::F3 => self.meter = self.meter.is_none().then(performance::Meter::default),
+            KeyCode::KeyL => self.wireframe = !self.wireframe,
+            KeyCode::KeyO => self.target.ao_enabled = !self.target.ao_enabled,
+            KeyCode::KeyR if self.captured => self.home(),
+            _ => {}
+        }
+        Ok(())
+    }
+    fn reset_meter(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            *meter = performance::Meter::default();
+        }
+    }
     fn grab(&mut self, ctx: &Context, lock: bool) -> GameResult {
         self.brush.cancel();
-        self.scroll = None;
+        self.scroll = PixelScroll::default();
         let win = &ctx.gfx.window;
         if lock {
             win.set_cursor_grab(CursorGrabMode::Locked)
@@ -144,7 +223,7 @@ impl Workshop {
         self.tick = tick;
         self.agenda.advance(tick).map_err(BootError::Generic)?;
         if self.agenda.rejected != rejected {
-            self.notice = Some((tick + 160, "BLOCK PALETTE FULL"));
+            self.notice = Some((tick + 160, "体素状态无效，操作已取消"));
         }
         Ok(())
     }
@@ -154,6 +233,15 @@ impl Workshop {
             scene.finish_profile(q);
         }
     }
+    fn preview(&self) -> Preview {
+        let mut preview = self
+            .brush
+            .preview(&self.camera, &self.agenda.model, self.tick);
+        if !self.captured {
+            preview.area = None;
+        }
+        preview
+    }
     fn release(&mut self) -> GameResult {
         bootstarp_render::profile_zone!("Workshop.EditRequest");
         let n = self
@@ -161,7 +249,7 @@ impl Workshop {
             .release(&self.camera, &mut self.agenda, self.tick)
             .map_err(BootError::Generic)?;
         bootstarp_render::profile_plot!("Workshop accepted cells", n);
-        self.notice = (n == 0).then_some((self.tick + 65, "NO EDITABLE CELLS"));
+        self.notice = (n == 0).then_some((self.tick + 65, "没有可编辑的体素"));
         self.advance(self.tick)
     }
     fn prepare(&mut self, d: &wgpu::Device, q: &wgpu::Queue) -> GameResult {
@@ -261,15 +349,13 @@ impl Workshop {
         }
         {
             bootstarp_render::profile_zone!("Workshop.SelectionHUD");
-            let preview = if self.captured {
-                self.brush
-                    .preview(&self.camera, &self.agenda.model, self.tick)
-            } else {
-                None
-            };
-            let hud = panel::layout(self, preview);
+            let preview = self.preview();
+            let (mut instances, editable) = overlay::instances(self, preview);
+            let state = panel::State::new(self, preview, editable);
+            let reading = self.meter.as_ref().map(|m| m.reading);
+            let dirty_from = self.panel.append(state, reading, &mut instances.data);
             self.overlay
-                .upload(d, q, overlay::instances(self, preview, hud));
+                .upload(d, q, instances, self.panel.masks(), dirty_from);
             self.overlay
                 .draw(&mut encoder, view, self.target.gbuffer(), &mut gpu);
         }
@@ -324,23 +410,34 @@ impl EventHandler for Workshop {
         let g = &ctx.gfx;
         let frame = match g.acquire_frame() {
             Ok(f) => f,
-            Err(BootError::Wgpu(WgpuError::SurfaceTimeout | WgpuError::SurfaceOccluded)) => {
+            Err(BootError::Wgpu(WgpuError::SurfaceTimeout)) => return Ok(()),
+            Err(BootError::Wgpu(WgpuError::SurfaceOccluded)) => {
+                self.reset_meter();
                 return Ok(());
             }
             Err(BootError::Wgpu(WgpuError::SurfaceOutdated | WgpuError::SurfaceLost)) => {
+                self.reset_meter();
                 g.surface.configure(&g.device, &g.config);
                 return Ok(());
             }
             Err(e) => return Err(e),
         };
+        let start = self.meter.as_ref().map(|_| Instant::now());
         self.render(&g.device, &g.queue, frame.view())?;
+        let render = start.map(|t| t.elapsed());
         frame.present();
+        if let (Some(meter), Some(render)) = (&mut self.meter, render) {
+            meter.presented(Instant::now(), render, || {
+                self.renderer.as_ref().unwrap().stats()
+            });
+        }
         if let Some(n) = &mut self.check {
             *n += 1;
         }
         Ok(())
     }
     fn resize_event(&mut self, ctx: &mut Context, w: f32, h: f32) -> GameResult {
+        self.reset_meter();
         self.camera.resize(w as u32, h as u32);
         if w > 0. && h > 0. {
             self.target.resize(&ctx.gfx.device, w as u32, h as u32);
@@ -348,6 +445,7 @@ impl EventHandler for Workshop {
         Ok(())
     }
     fn focus_event(&mut self, ctx: &mut Context, gained: bool) -> GameResult {
+        self.reset_meter();
         if !gained {
             ctx.keyboard = Default::default();
             ctx.mouse = Default::default();
@@ -357,25 +455,8 @@ impl EventHandler for Workshop {
         Ok(())
     }
     fn key_down_event(&mut self, ctx: &mut Context, input: KeyEvent, repeat: bool) -> GameResult {
-        if repeat {
-            return Ok(());
-        }
         if let PhysicalKey::Code(key) = input.physical_key {
-            match key {
-                KeyCode::Escape => {
-                    self.menu = false;
-                    self.grab(ctx, false)?;
-                }
-                KeyCode::Tab if self.captured && self.brush.tool == Tool::Place => {
-                    self.grab(ctx, false)?;
-                    self.menu = true;
-                }
-                KeyCode::KeyV if self.captured => self.brush.cycle_plane(),
-                KeyCode::KeyL => self.wireframe = !self.wireframe,
-                KeyCode::KeyO => self.target.ao_enabled = !self.target.ao_enabled,
-                KeyCode::KeyR if self.captured => self.home(),
-                _ => {}
-            }
+            self.press_key(ctx, key, repeat)?;
         }
         Ok(())
     }
@@ -398,9 +479,14 @@ impl EventHandler for Workshop {
                 self.mouse = [x, y];
                 panel::click(self);
             }
-        } else if button == MouseButton::Left {
+        } else if button == MouseButton::Left && self.brush.dragging() {
+            self.brush.cancel();
+            self.notice = Some((self.tick + 45, "已取消选区"));
+        } else if button == MouseButton::Left && !self.captured {
             self.grab(ctx, true)?;
         } else if self.captured && button == MouseButton::Right {
+            self.scroll = PixelScroll::default();
+            self.notice = None;
             self.brush
                 .press(&self.camera, &self.agenda.model, self.tick);
         }
@@ -436,18 +522,22 @@ impl EventHandler for Workshop {
         self.mouse = [x, y];
         Ok(())
     }
-    fn mouse_wheel_event(&mut self, _: &mut Context, _: f32, y: f32) -> GameResult {
-        if self.captured && y != 0. {
-            let step = y.signum() as i32;
-            // Coalesce trackpad pixel bursts; keep opposite steps responsive.
-            if self
-                .scroll
-                .is_some_and(|(t, s)| s == step && t.elapsed() < Duration::from_millis(55))
-            {
-                return Ok(());
+    fn mouse_wheel_event(&mut self, ctx: &mut Context, _: f32, y: f32) -> GameResult {
+        if !self.captured || !y.is_finite() || y == 0. {
+            return Ok(());
+        }
+        let editing = self.brush.dragging();
+        let pressed = ctx.mouse.is_button_down(MouseButton::Right);
+        let steps = match ctx.mouse.last_wheel_delta {
+            Some(MouseScrollDelta::PixelDelta(p)) => {
+                let dy = p.y / ctx.gfx.window.scale_factor();
+                self.scroll.steps(Instant::now(), dy, editing || pressed)
             }
-            self.scroll = Some((Instant::now(), step));
-            self.brush.wheel(step);
+            _ => (y.signum() * y.abs().round().max(1.)) as i32,
+        };
+        if steps != 0 && (editing || !pressed) {
+            self.brush
+                .wheel(if editing { steps } else { steps.signum() });
         }
         Ok(())
     }
@@ -457,6 +547,21 @@ impl EventHandler for Workshop {
 mod tests {
     use super::*;
     use KeyCode::*;
+
+    #[test]
+    fn pixel_wheel_accumulates_motion_without_spilling_into_tool_selection() {
+        let mut scroll = PixelScroll::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(scroll.steps(at(0), 15., true), 0);
+        assert_eq!(scroll.steps(at(8), 10., true), 1);
+        assert_eq!(scroll.steps(at(16), 47., true), 2);
+        assert_eq!(scroll.steps(at(24), 20., true), 0);
+        assert_eq!(scroll.steps(at(32), -24., true), -1);
+        assert_eq!(scroll.steps(at(48), -70., false), 0);
+        assert_eq!(scroll.steps(at(160), -65., false), 0);
+        assert_eq!(scroll.steps(at(350), 48., false), 1);
+    }
 
     #[test]
     fn horizontal_flight_follows_heading_and_limits_diagonal_speed() {

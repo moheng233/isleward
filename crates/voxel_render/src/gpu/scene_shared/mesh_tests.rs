@@ -4,7 +4,10 @@ use super::{
     mesh::{CAPACITY_FAULT, Capacity, ChunkMeta, HALO_WORDS, MeshBuffers, MeshCompiler},
 };
 use crate::gpu::test_support::headless::HeadlessContext;
-use voxel::{I3, SHAPE_COUNT, SHAPE_TEMPLATES, Symbol, VoxelModel, surface_ir::codec::RenderClass};
+use voxel::{
+    I3, MaterialId, SHAPE_TEMPLATES, STATE_COUNT, StateId, Symbol, VoxelModel,
+    surface_ir::codec::RenderClass,
+};
 
 const SENTINEL: u32 = 0xdead_beef;
 type Record = [u32; HALO_WORDS];
@@ -95,7 +98,7 @@ fn gpu_gather_feeds_compiler_without_cpu_roundtrip() {
     let xyz4 = |i: usize| I3::new((i & 3) as i32, ((i >> 2) & 3) as i32, (i >> 4) as i32);
     for (i, word) in bricks.iter_mut().enumerate() {
         let p = I3::new(-12, -4, -4) + xyz4(i / 64) * 4 + xyz4(i % 64);
-        let symbol = Symbol::new(1, ((p.x + 13 * p.y + 67 * p.z) & 31) as u8);
+        let symbol = Symbol::from_geometry(1, ((p.x + 13 * p.y + 67 * p.z) & 31) as u8);
         if p.x < 0 {
             edit.set(p, symbol).unwrap();
             *word = u32::from(symbol.0);
@@ -247,34 +250,45 @@ fn fixtures() -> Vec<Record> {
     classes[2] = RenderClass::Blend;
     let mut edit = model.begin_edit();
     // 跨零点的两块：同类别混色合并，边界两个不透明面相消。
-    edit.fill(I3::new(-8, 0, 0), I3::new(7, 7, 7), Symbol::new(1, 0))
+    edit.fill(
+        I3::new(-8, 0, 0),
+        I3::new(7, 7, 7),
+        Symbol::from_geometry(1, 0),
+    )
+    .unwrap();
+    edit.set(I3::new(-4, 0, 3), Symbol::from_geometry(1, 255))
         .unwrap();
-    edit.set(I3::new(-4, 0, 3), Symbol::new(1, 255)).unwrap();
     // 非遮挡类别交错：单切片需要 64 个矩形，覆盖共享暂存之外的重放路径。
     for y in 0..8 {
         for x in 0..8 {
-            edit.set(I3::new(x, y, 16), Symbol::new(1, 1 + ((x + y) % 2) as u8))
-                .unwrap();
+            edit.set(
+                I3::new(x, y, 16),
+                Symbol::from_geometry(1, 1 + ((x + y) % 2) as u8),
+            )
+            .unwrap();
         }
     }
-    // 全模板密集混排，包含半轴面、斜面和相邻完整面遮挡。
+    // 全状态密集混排，包含半轴面、斜面和相邻完整面遮挡。
     for i in 0..512 {
         let p = I3::new(i % 8, (i / 8) % 8, 32 + i / 64);
-        let shape = (1 + i as usize % (SHAPE_COUNT - 1)) as u8;
-        edit.set(p, Symbol::new(shape, shape)).unwrap();
+        let id = (i as usize % STATE_COUNT) as u8;
+        let state = StateId::from_u8(id).unwrap();
+        let mat = if id == 0 { 0 } else { 255 - id };
+        edit.set(p, Symbol::new(state, MaterialId(mat))).unwrap();
     }
     edit.publish();
     let snapshot = model.snapshot();
     let mut records = [[-1, 0, 0], [0, 0, 0], [0, 0, 2], [0, 0, 4], [0, 0, 6]]
         .map(|c| halo::gather(&snapshot, c, &classes).unwrap())
         .to_vec();
-    // 独立 ABI 压力输入，不受 CPU 每块 32 个 Symbol 槽限制。
+    // 独立 ABI 压力输入覆盖所有材质。
     let mut checker = [0; HALO_WORDS];
     let mut materials = 0;
     for i in 0..512 {
         let (x, y, z) = (i % 8, (i / 8) % 8, i / 64);
         if (x + y + z) % 2 == 0 {
-            checker[112 + x + 10 * y + 100 * z] = u32::from(Symbol::new(1, materials as u8).0);
+            checker[112 + x + 10 * y + 100 * z] =
+                u32::from(Symbol::from_geometry(1, materials as u8).0);
             materials += 1;
         }
     }
@@ -321,9 +335,9 @@ fn verify(record: &Record, quads: &[u32], slopes: &[u32]) {
     for &word in slopes {
         let cell = local(word);
         let symbol = Symbol(at(record, cell) as u16);
-        assert_eq!((word >> 12) & 31, u32::from(symbol.shape()));
+        assert_eq!((word >> 12) & 63, u32::from(symbol.shape()));
         assert_eq!(material::summary(word), Some(symbol.material()));
-        triangles.push((cell, ((word >> 17) & 15) as usize));
+        triangles.push((cell, ((word >> 18) & 15) as usize));
     }
     // 单元格角模板的每个轴向三角形覆盖半格，两片才是完整遮挡面。
     let dirs: Vec<Vec<_>> = SHAPE_TEMPLATES
@@ -399,7 +413,7 @@ fn chunk8_geometry_and_capacity_are_batch_atomic() {
         let p = decode::template([0, 0, 4], word).unwrap();
         assert_eq!(p.source.map(|v| v.div_euclid(8)), [0, 0, 4]);
         let tri =
-            &SHAPE_TEMPLATES[((word >> 12) & 31) as usize].triangles[((word >> 17) & 15) as usize];
+            &SHAPE_TEMPLATES[((word >> 12) & 63) as usize].triangles[((word >> 18) & 15) as usize];
         let actual = p
             .triangulate(super::edges::EdgeMasks::NONE)
             .unwrap()
@@ -433,7 +447,13 @@ fn chunk8_geometry_and_capacity_are_batch_atomic() {
         );
         assert!(q.iter().chain(&s).all(|&w| w == SENTINEL));
     }
-    for (offset, invalid) in [(0, 1), (1000, 31), (112, 0x2001), (112, 32), (112, 3 << 16)] {
+    for (offset, invalid) in [
+        (0, 1),
+        (1000, STATE_COUNT as u32),
+        (112, 0xffff),
+        (112, 0x8000),
+        (112, 3 << 16),
+    ] {
         let mut bad = records.clone();
         bad.last_mut().unwrap()[offset] = invalid;
         let (dir, q, s) = compile(&ctx, &compiler, &bad, 8192, 8192);

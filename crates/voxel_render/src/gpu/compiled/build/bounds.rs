@@ -40,7 +40,7 @@ pub(super) fn capacity(
 
 fn slot_capacity(slot: &Slot, n: u32, classes: &[RenderClass; 256]) -> Capacity {
     let opaque_full = |sym: Symbol| {
-        sym == Symbol::new(Shape::Full as u8, sym.material())
+        sym.shape() == Shape::Full.as_u8()
             && classes[sym.material() as usize] == RenderClass::Opaque
     };
     let mut only_opaque_full = true;
@@ -50,7 +50,7 @@ fn slot_capacity(slot: &Slot, n: u32, classes: &[RenderClass; 256]) -> Capacity 
         Slot::Uniform(full) => only_opaque_full = opaque_full(full.symbol()),
         Slot::Chunk(chunk) => {
             let table = chunk.slots();
-            for i in 0..table.len() as u8 {
+            for i in 0..u16::try_from(table.len()).expect("Block32 symbol slot count fits u16") {
                 let sym = table.symbol_of(i).expect("live symbol slot");
                 only_opaque_full &= opaque_full(sym);
                 // 与 mesh.wgsl 的 slope_mask 同步；含斜面和半覆盖轴面。
@@ -87,7 +87,7 @@ mod tests {
         let mut classes = [RenderClass::Opaque; 256];
         let mut model = VoxelModel::empty();
         let mut edit = model.begin_edit();
-        edit.fill(I3::ZERO, I3::splat(31), Symbol::new(1, 0))
+        edit.fill(I3::ZERO, I3::splat(31), Symbol::from_geometry(1, 0))
             .unwrap();
         edit.publish();
         let source = model.snapshot();
@@ -116,7 +116,7 @@ mod tests {
         let classes = [RenderClass::Opaque; 256];
         let mut model = VoxelModel::empty();
         let mut edit = model.begin_edit();
-        edit.fill(I3::ZERO, I3::splat(31), Symbol::new(1, 255))
+        edit.fill(I3::ZERO, I3::splat(31), Symbol::from_geometry(1, 255))
             .unwrap();
         edit.set(I3::splat(8), Symbol::AIR).unwrap();
         edit.publish();
@@ -131,8 +131,11 @@ mod tests {
         let mut model = VoxelModel::empty();
         let mut edit = model.begin_edit();
         for x in [-32, -31, -1] {
-            edit.set(I3::new(x, 0, 0), Symbol::new(Shape::RampUpXPos as u8, 255))
-                .unwrap();
+            edit.set(
+                I3::new(x, 0, 0),
+                Symbol::from_geometry(Shape::RampUpXPos as u8, 255),
+            )
+            .unwrap();
         }
         edit.publish();
         let source = model.snapshot();
@@ -142,5 +145,22 @@ mod tests {
             let cap = capacity(WorkspaceMode::Bounded, &source, group, &classes);
             assert_eq!((cap.quads, cap.slopes), (18, 48));
         }
+    }
+
+    #[test]
+    fn wide_slot_counts_template_after_all_256_full_materials() {
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        for m in 0u8..=255 {
+            let p = I3::new(i32::from(m % 8), i32::from(m / 8 % 8), i32::from(m / 64));
+            edit.set(p, Symbol::from_geometry(1, m)).unwrap();
+        }
+        edit.set(I3::new(0, 0, 4), Symbol::from_geometry(61, 255))
+            .unwrap();
+        edit.publish();
+        let snapshot = model.snapshot();
+        let classes = [RenderClass::Opaque; 256];
+        let cap = capacity(WorkspaceMode::Bounded, &snapshot, &[I3::ZERO], &classes);
+        assert_eq!((cap.quads, cap.slopes), (6 * 257, MAX_SLOPES / CELLS));
     }
 }

@@ -85,7 +85,7 @@ impl CpuRegionSurface {
     /// [`TemplateInstance::position`] 经 [`SurfaceFamilyInfo::project`] 投影
     /// 到族平面，用返回的平面单元参与同一排序域（`layer/row/start` 对应
     /// `cell.layer/cell.row/cell.column`）。`profile` 决定投影坐标域。投影
-    /// 对全部 14 族在层与平面内坐标合法时必返回 `Some`，而模板位置约束为
+    /// 对全部 18 族在层与平面内坐标合法时必返回 `Some`，而模板位置约束为
     /// `0..profile.voxels_axis()`，因此合法输入永不触发兜底分支；兜底仅
     /// 防御越界/未知族数据，回退为固定大键保证排序仍确定。
     fn face_sort_key(
@@ -172,6 +172,31 @@ mod tests {
     }
 
     #[test]
+    fn canonicalize_orders_xy_templates_by_signed_plane_layer() {
+        let family = SurfaceFamily::SlopeXYNegNeg;
+        let mut surface = CpuRegionSurface {
+            region: RegionKey::encode(I3::new(0, 0, 0)),
+            target_revision: 0,
+            key_table: KeyTable::default(),
+            faces: vec![
+                template_face(family, [0, 0, 20], 2),
+                rect_face(family, -7, 5, 8, 1),
+                template_face(family, [3, 4, 0], 0),
+            ],
+            templates: Vec::new(),
+        };
+        surface.canonicalize(MergeProfile::Profile32);
+        assert_eq!(
+            surface
+                .faces
+                .iter()
+                .map(|face| face.key.0)
+                .collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
     fn cpu_region_face_full_rect_exposes_record() {
         let record = SurfaceRecord {
             family: SurfaceFamily::PosX,
@@ -202,7 +227,7 @@ mod tests {
         // 混合 FullRect 与 Template、不同 family/layer/row/start/key，故意乱序。
         // 排序键 (family, layer, row, start, key) 全部互异，保证排序结果唯一：
         //   f2 (NegX, 0, 1, 1, 1) < f0 (NegX, 0, 1, 2, 0) < f4 (NegX, 0, 1, 3, 3)
-        //   < f1 (PosX, 1, 2, 2, 4) < f5 (PosZ, 3, 4, 6, 5) < f3 (SlopeUpXPos, 9, 3, 7, 2)。
+        //   < f1 (PosX, 1, 2, 2, 4) < f5 (PosZ, 3, 4, 6, 5) < f3 (SlopeUpXPos, 13, 3, 7, 2)。
         let mut surface = CpuRegionSurface {
             region: RegionKey::encode(I3::new(1, 2, 3)),
             target_revision: 42,

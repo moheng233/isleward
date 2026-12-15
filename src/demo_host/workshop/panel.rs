@@ -1,6 +1,10 @@
 //! Virtual canvas shared by picking and drawing; physical pointer coordinates.
 use super::super::overlay::Item;
 use super::*;
+use performance::Reading;
+use text::{Line, Text};
+mod text;
+
 type Color = [f32; 4];
 const INK: Color = [0.009, 0.021, 0.039, 0.96];
 const TILE: Color = [0.027, 0.055, 0.083, 1.];
@@ -10,235 +14,365 @@ const WHITE: Color = [0.91, 0.96, 1., 1.];
 const MUTED: Color = [0.44, 0.61, 0.70, 1.];
 const CORAL: Color = [1., 0.28, 0.12, 1.];
 const BLACK: Color = [0.003, 0.009, 0.014, 0.73];
-const NAMES: [&str; 3] = ["HAND", "BUILD", "REMOVE"];
+const NAMES: [&str; 3] = ["空手", "放置", "拆除"];
+const LIBRARY_WIDTH: f32 = 780.;
+const LIBRARY_HEIGHT: f32 = 452.;
+const METER_HEIGHT: f32 = 172.;
 
-struct Canvas {
+fn form_name(form: Form) -> &'static str {
+    match form {
+        Form::Cube => "方块",
+        Form::Ramp => "斜坡",
+        Form::Outer => "外凸角",
+        Form::Inner => "内凹角",
+    }
+}
+
+fn pose_name(pose: Orientation) -> String {
+    let face = match pose.base {
+        Face::NegX => "−X",
+        Face::PosX => "+X",
+        Face::NegY => "−Y",
+        Face::PosY => "+Y",
+        Face::NegZ => "−Z",
+        Face::PosZ => "+Z",
+    };
+    let angle = match pose.spin {
+        Spin::Deg0 => 0,
+        Spin::Deg90 => 90,
+        Spin::Deg180 => 180,
+        Spin::Deg270 => 270,
+    };
+    format!("底面 {face}    转角 {angle}°")
+}
+
+fn plane_name(mode: Plane, axis: Option<usize>) -> &'static str {
+    match (mode, axis) {
+        (Plane::Auto, None) => "自动选面",
+        (Plane::Auto, Some(2)) => "自动 · 水平框选",
+        (Plane::Auto, Some(_)) => "自动 · 垂直框选",
+        (Plane::Wall, _) => "固定 · 垂直框选",
+        (Plane::Floor, _) => "固定 · 水平框选",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Viewport {
     w: f32,
     h: f32,
-    items: Vec<Item>,
+    scale: f32,
 }
-impl Canvas {
-    fn new(c: &Camera) -> Self {
-        let (w, h) = (c.width as f32, c.height as f32);
+impl Viewport {
+    fn new(camera: &Camera) -> Self {
+        let (w, h) = (camera.width as f32, camera.height as f32);
         let scale = (w / 1120.).min(h / 720.);
         Self {
             w: w / scale,
             h: h / scale,
-            items: vec![],
+            scale,
         }
     }
+    fn library_origin(self) -> [f32; 2] {
+        [
+            (self.w - LIBRARY_WIDTH) / 2.,
+            (self.h - LIBRARY_HEIGHT) / 2.,
+        ]
+    }
+    fn hover(self, mouse: [f32; 2]) -> Option<Choice> {
+        let [left, top] = self.library_origin();
+        let x = mouse[0] / self.scale - left;
+        let y = mouse[1] / self.scale - top;
+        choices()
+            .find(|(_, [u, v, w, h])| (*u..*u + *w).contains(&x) && (*v..*v + *h).contains(&y))
+            .map(|p| p.0)
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct State {
+    view: Viewport,
+    tool: Tool,
+    plane: &'static str,
+    dragging: bool,
+    fixed_base: bool,
+    material: usize,
+    form: Form,
+    orientation: Orientation,
+    menu: bool,
+    over: Option<Choice>,
+    captured: bool,
+    active: usize,
+    message: Option<String>,
+}
+impl State {
+    pub fn new(h: &Workshop, preview: Preview, editable: usize) -> Self {
+        let view = Viewport::new(&h.camera);
+        let b = &h.brush;
+        let message = if b.dragging() {
+            Some(match (preview.area, preview.axis) {
+                (Some(r), _) if r.volume() > brush::MAX_CELLS => "选区过大".into(),
+                (Some(r), Some(axis)) => {
+                    let (direction, action) = if b.tool == Tool::Place {
+                        ("向外", "放置")
+                    } else {
+                        ("向内", "拆除")
+                    };
+                    let s = r.size();
+                    format!(
+                        "{} × {} × {}    {direction} {} 层    {action} {editable} 格",
+                        s.x, s.y, s.z, s[axis]
+                    )
+                }
+                _ => "超出操作范围".into(),
+            })
+        } else {
+            h.notice
+                .filter(|(t, _)| *t > h.tick)
+                .map(|(_, s)| s.to_owned())
+        };
+        Self {
+            view,
+            tool: b.tool,
+            plane: plane_name(b.plane, preview.axis),
+            dragging: b.dragging(),
+            fixed_base: b.fixed_base.is_some(),
+            material: b.material,
+            form: b.form,
+            orientation: preview.pose,
+            menu: h.menu,
+            over: if h.menu { view.hover(h.mouse) } else { None },
+            captured: h.captured,
+            active: h.agenda.active().count(),
+            message,
+        }
+    }
+}
+
+pub(super) struct Panel {
+    previous: Option<State>,
+    meter: Option<(Viewport, Reading)>,
+    text: Text,
+    items: Vec<Item>,
+    meter_items: Vec<Item>,
+}
+impl Panel {
+    pub fn new() -> Self {
+        Self {
+            previous: None,
+            meter: None,
+            text: Text::new(),
+            items: Vec::new(),
+            meter_items: Vec::new(),
+        }
+    }
+    pub fn masks(&self) -> &[u8] {
+        &self.text.masks
+    }
+    pub fn append(&mut self, state: State, reading: Option<Reading>, out: &mut Vec<Item>) -> usize {
+        self.text.set_scale(state.view.scale);
+        let dirty_from = self.text.masks.len();
+        let meter = reading.filter(|_| !state.menu).map(|r| (state.view, r));
+        if self.previous.as_ref() != Some(&state) || self.meter.is_some() != meter.is_some() {
+            self.items.clear();
+            let mut c = Canvas {
+                view: state.view,
+                items: &mut self.items,
+                text: &mut self.text,
+            };
+            if state.menu {
+                library(&mut c, &state);
+            } else {
+                toolbar(&mut c, &state, meter.is_some());
+            }
+            self.previous = Some(state);
+        }
+        if self.meter != meter {
+            self.meter_items.clear();
+            if let Some((view, reading)) = meter {
+                let mut c = Canvas {
+                    view,
+                    items: &mut self.meter_items,
+                    text: &mut self.text,
+                };
+                performance_panel(&mut c, reading);
+            }
+            self.meter = meter;
+        }
+        out.extend_from_slice(&self.items);
+        out.extend_from_slice(&self.meter_items);
+        dirty_from
+    }
+}
+
+struct Canvas<'a> {
+    view: Viewport,
+    items: &'a mut Vec<Item>,
+    text: &'a mut Text,
+}
+impl Canvas<'_> {
     fn rect(&mut self, r: [f32; 4], color: Color, radius: f32) {
         let [x, y, w, h] = r;
         self.items.push([
             [
-                2. * x / self.w - 1.,
-                1. - 2. * y / self.h,
-                2. * w / self.w,
-                -2. * h / self.h,
+                2. * x / self.view.w - 1.,
+                1. - 2. * y / self.view.h,
+                2. * w / self.view.w,
+                -2. * h / self.view.h,
             ],
             color,
             [0., w, h, radius],
             [0.; 4],
         ]);
     }
-    fn icon(&mut self, x: f32, y: f32, size: f32, shape: usize, rgb: [f32; 3]) {
+    fn icon(&mut self, x: f32, y: f32, size: f32, shape: Shape, rgb: [f32; 3]) {
         self.rect([x, y, size, size], [rgb[0], rgb[1], rgb[2], 1.], 0.);
-        self.items.last_mut().unwrap()[2][0] = (shape + 1) as f32;
+        self.items.last_mut().unwrap()[2][0] = shape.as_u8() as f32;
     }
-    fn text(&mut self, x: f32, y: f32, s: f32, color: Color, message: &str) {
-        for (i, ch) in message.bytes().enumerate() {
-            let mask = glyph(ch);
-            for row in 0..7 {
-                let bits = (mask >> (5 * (6 - row))) & 31;
-                let mut start = 0;
-                while start < 5 {
-                    if bits & (16 >> start) == 0 {
-                        start += 1;
-                        continue;
-                    }
-                    let mut end = start + 1;
-                    while end < 5 && bits & (16 >> end) != 0 {
-                        end += 1;
-                    }
-                    self.rect(
-                        [
-                            x + (6 * i + start) as f32 * s,
-                            y + row as f32 * s,
-                            (end - start) as f32 * s,
-                            s,
-                        ],
-                        color,
-                        0.,
-                    );
-                    start = end;
-                }
-            }
+    fn line(&mut self, left: f32, center_y: f32, color: Color, line: Line) {
+        let scale = self.view.scale;
+        let x = (left * scale).round();
+        let y = (center_y * scale).round();
+        for glyph in line.glyphs {
+            let [dx, dy, w, h] = glyph.bounds;
+            self.rect(
+                [(x + dx) / scale, (y + dy) / scale, w / scale, h / scale],
+                color,
+                0.,
+            );
+            self.items.last_mut().unwrap()[2] = [-1., w, h, glyph.word as f32];
         }
     }
-    fn center(&mut self, y: f32, s: f32, color: Color, text: &str) {
-        self.text(
-            self.w * 0.5 - (text.len() * 3) as f32 * s,
-            y,
-            s,
-            color,
-            text,
-        );
+    fn text(&mut self, x: f32, y: f32, size: f32, color: Color, message: &str) {
+        let line = self.text.line(size, message);
+        self.line(x, y, color, line);
     }
-}
-
-// Five bits per scanline. No host fonts, atlas uploads or per-glyph bindings.
-fn glyph(ch: u8) -> u64 {
-    let rows = match ch {
-        b'A' => [14, 17, 17, 31, 17, 17, 17],
-        b'B' => [30, 17, 17, 30, 17, 17, 30],
-        b'C' => [15, 16, 16, 16, 16, 16, 15],
-        b'D' => [30, 17, 17, 17, 17, 17, 30],
-        b'E' => [31, 16, 16, 30, 16, 16, 31],
-        b'F' => [31, 16, 16, 30, 16, 16, 16],
-        b'G' => [15, 16, 16, 23, 17, 17, 15],
-        b'H' => [17, 17, 17, 31, 17, 17, 17],
-        b'I' => [31, 4, 4, 4, 4, 4, 31],
-        b'J' => [7, 2, 2, 2, 2, 18, 12],
-        b'K' => [17, 18, 20, 24, 20, 18, 17],
-        b'L' => [16, 16, 16, 16, 16, 16, 31],
-        b'M' => [17, 27, 21, 21, 17, 17, 17],
-        b'N' => [17, 25, 25, 21, 19, 19, 17],
-        b'O' => [14, 17, 17, 17, 17, 17, 14],
-        b'P' => [30, 17, 17, 30, 16, 16, 16],
-        b'Q' => [14, 17, 17, 17, 21, 18, 13],
-        b'R' => [30, 17, 17, 30, 20, 18, 17],
-        b'S' => [15, 16, 16, 14, 1, 1, 30],
-        b'T' => [31, 4, 4, 4, 4, 4, 4],
-        b'U' => [17, 17, 17, 17, 17, 17, 14],
-        b'V' => [17, 17, 17, 17, 17, 10, 4],
-        b'W' => [17, 17, 17, 21, 21, 21, 10],
-        b'X' => [17, 17, 10, 4, 10, 17, 17],
-        b'Y' => [17, 17, 10, 4, 4, 4, 4],
-        b'Z' => [31, 1, 2, 4, 8, 16, 31],
-        b'0' => [14, 17, 19, 21, 25, 17, 14],
-        b'1' => [4, 12, 4, 4, 4, 4, 14],
-        b'2' => [14, 17, 1, 2, 4, 8, 31],
-        b'3' => [30, 1, 1, 14, 1, 1, 30],
-        b'4' => [2, 6, 10, 18, 31, 2, 2],
-        b'5' => [31, 16, 16, 30, 1, 1, 30],
-        b'6' => [14, 16, 16, 30, 17, 17, 14],
-        b'7' => [31, 1, 2, 4, 8, 8, 8],
-        b'8' => [14, 17, 17, 14, 17, 17, 14],
-        b'9' => [14, 17, 17, 15, 1, 1, 14],
-        b'-' => [0, 0, 0, 31, 0, 0, 0],
-        b'+' => [0, 4, 4, 31, 4, 4, 0],
-        b'/' => [1, 1, 2, 4, 8, 16, 16],
-        b':' => [0, 4, 4, 0, 4, 4, 0],
-        b'.' => [0, 0, 0, 0, 0, 6, 6],
-        _ => [0; 7],
-    };
-    rows.into_iter().fold(0, |a, b| (a << 5) | b)
+    fn center(&mut self, x: f32, y: f32, size: f32, color: Color, message: &str) {
+        let line = self.text.line(size, message);
+        self.line(x - line.width / 2., y, color, line);
+    }
+    fn right(&mut self, x: f32, y: f32, size: f32, color: Color, message: &str) {
+        let line = self.text.line(size, message);
+        self.line(x - line.width, y, color, line);
+    }
+    fn banner(&mut self, y: f32, min_width: f32, size: f32, color: Color, message: &str) {
+        let line = self.text.line(size, message);
+        let w = min_width.max(line.width + 30.);
+        self.rect([(self.view.w - w) / 2., y - 16., w, 32.], INK, 6.);
+        self.line((self.view.w - line.width) / 2., y, color, line);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Material(usize),
-    Shape(usize),
+    Shape(Form),
 }
 fn choices() -> impl Iterator<Item = (Choice, [f32; 4])> {
     let mat =
         (0..MATERIALS.len()).map(|i| (Choice::Material(i), [30. + i as f32 * 56., 103., 48., 56.]));
-    let shapes = (0..25).map(|i| {
-        let mut r = [30., 231., 100., 100.];
-        if i > 0 {
-            r = [
-                194. + ((i - 1) % 8) as f32 * 70.,
-                224. + ((i - 1) / 8) as f32 * 80.,
-                62.,
-                68.,
-            ];
-        }
-        (Choice::Shape(i), r)
+    let shapes = Form::ALL.into_iter().enumerate().map(|(i, form)| {
+        (
+            Choice::Shape(form),
+            [30. + i as f32 * 184., 224., 168., 148.],
+        )
     });
     mat.chain(shapes)
 }
-fn hover(h: &Workshop, c: &Canvas) -> Option<Choice> {
-    let x = h.mouse[0] * c.w / h.camera.width as f32 - (c.w - 780.) / 2.;
-    let y = h.mouse[1] * c.h / h.camera.height as f32 - (c.h - 540.) / 2.;
-    choices()
-        .find(|(_, [u, v, w, h])| (*u..*u + *w).contains(&x) && (*v..*v + *h).contains(&y))
-        .map(|p| p.0)
-}
 pub(super) fn click(h: &mut Workshop) {
-    match hover(h, &Canvas::new(&h.camera)) {
+    match Viewport::new(&h.camera).hover(h.mouse) {
         Some(Choice::Material(i)) => h.brush.material = i,
-        Some(Choice::Shape(i)) => h.brush.shape = i,
+        Some(Choice::Shape(form)) => h.brush.form = form,
         None => {}
     }
 }
 pub(super) fn check_clicks(h: &mut Workshop, ctx: &mut Context) -> GameResult {
-    let c = Canvas::new(&h.camera);
+    let view = Viewport::new(&h.camera);
+    let [left, top] = view.library_origin();
+    let mut reached = std::collections::BTreeSet::new();
+    assert_eq!(choices().count(), 17);
     for (choice, [u, v, w, a]) in choices() {
-        let x = ((c.w - 780.) * 0.5 + u + w * 0.5) * h.camera.width as f32 / c.w;
-        let y = ((c.h - 540.) * 0.5 + v + a * 0.5) * h.camera.height as f32 / c.h;
+        let x = (left + u + w * 0.5) * view.scale;
+        let y = (top + v + a * 0.5) * view.scale;
         h.mouse_motion_event(ctx, x, y, 0., 0.)?;
-        assert_eq!(hover(h, &c), Some(choice));
+        assert_eq!(view.hover(h.mouse), Some(choice));
         h.mouse_button_down_event(ctx, MouseButton::Left, x, y)?;
         match choice {
-            Choice::Shape(i) => assert_eq!(h.brush.shape, i),
+            Choice::Shape(form) => {
+                assert_eq!(h.brush.form, form);
+                let first = h.preview().symbol;
+                if form == Form::Cube {
+                    assert!(reached.insert(first.state().as_u8()));
+                    h.press_key(ctx, KeyCode::KeyR, false)?;
+                    h.press_key(ctx, KeyCode::KeyF, false)?;
+                } else {
+                    for _ in Face::ALL {
+                        let base = h.preview().pose;
+                        for _ in Spin::ALL {
+                            assert!(reached.insert(h.preview().symbol.state().as_u8()));
+                            h.press_key(ctx, KeyCode::KeyR, false)?;
+                            assert_eq!(h.preview().pose.base, base.base);
+                        }
+                        assert_eq!(h.preview().pose, base);
+                        h.press_key(ctx, KeyCode::KeyF, false)?;
+                        assert_eq!(h.preview().pose.spin, base.spin);
+                    }
+                }
+                assert_eq!(h.preview().symbol, first);
+                h.press_key(ctx, KeyCode::KeyG, false)?;
+                assert_eq!(h.brush.fixed_base, None);
+                assert_eq!(h.preview().symbol, first);
+            }
             Choice::Material(i) => assert_eq!(h.brush.material, i),
         }
     }
+    assert!(reached.into_iter().eq(1..voxel::STATE_COUNT as u8));
     Ok(())
 }
-fn shape_name(i: usize) -> String {
-    if i == 0 {
-        return "CUBE".into();
-    }
-    let code = i - 1;
-    let name = ["RAMP", "OUTER", "INNER"][code / 8];
-    let facing = if code & 4 == 0 { "UP" } else { "DOWN" };
-    let side = if code < 8 {
-        ["+X", "-X", "+Y", "-Y"][code % 4]
-    } else {
-        ["+X +Y", "-X +Y", "+X -Y", "-X -Y"][code % 4]
-    };
-    format!("{name} {facing} {side}")
-}
 
-fn library(c: &mut Canvas, h: &Workshop) {
-    let x = (c.w - 780.) / 2.;
-    let y = (c.h - 540.) / 2.;
-    let b = &h.brush;
-    let over = hover(h, c);
-    let mat = if let Some(Choice::Material(i)) = over {
+fn library(c: &mut Canvas, b: &State) {
+    let [x, y] = c.view.library_origin();
+    let mat = if let Some(Choice::Material(i)) = b.over {
         i
     } else {
         b.material
     };
-    let shape = if let Some(Choice::Shape(i)) = over {
-        i
+    let form = if let Some(Choice::Shape(form)) = b.over {
+        form
     } else {
-        b.shape
+        b.form
     };
-    c.rect([0., 0., c.w, c.h], [0.005, 0.015, 0.035, 0.51], 0.);
-    c.rect([x, y + 7., 780., 540.], BLACK, 18.);
-    c.rect([x, y, 780., 540.], INK, 18.);
+    c.rect(
+        [0., 0., c.view.w, c.view.h],
+        [0.005, 0.015, 0.035, 0.51],
+        0.,
+    );
+    c.rect([x, y + 7., LIBRARY_WIDTH, LIBRARY_HEIGHT], BLACK, 18.);
+    c.rect([x, y, LIBRARY_WIDTH, LIBRARY_HEIGHT], INK, 18.);
     c.rect([x + 30., y + 26., 5., 23.], TEAL, 2.);
-    c.text(x + 50., y + 27., 3., WHITE, "BUILD LIBRARY");
-    c.text(x + 532., y + 31., 1.8, MUTED, "RELEASE TAB TO CLOSE");
-    c.text(x + 30., y + 77., 1.9, TEAL, "01  MATERIAL");
-    c.text(x + 219., y + 77., 1.9, WHITE, MATERIALS[mat].1);
-    c.text(x + 30., y + 188., 1.9, TEAL, "02  SHAPE");
-    c.text(x + 219., y + 188., 1.9, WHITE, &shape_name(shape));
+    c.text(x + 50., y + 37., 24., WHITE, "建造库");
+    let close = c.text.line(16., "松开 Tab 关闭");
+    c.line(x + 750. - close.width, y + 37., MUTED, close);
+    c.text(x + 30., y + 82., 17., TEAL, "01   材质");
+    c.text(x + 194., y + 82., 17., WHITE, MATERIALS[mat].1);
+    c.text(x + 30., y + 195., 17., TEAL, "02   形状");
+    c.text(x + 194., y + 195., 17., WHITE, form_name(form));
+    if form != Form::Cube {
+        let pose = c.text.line(17., &pose_name(b.orientation));
+        c.line(x + 750. - pose.width, y + 195., TEAL, pose);
+    }
     for (choice, [u, v, w, a]) in choices() {
         let l = x + u;
         let t = y + v;
         let selected = match choice {
             Choice::Material(i) => b.material == i,
-            Choice::Shape(i) => b.shape == i,
+            Choice::Shape(form) => b.form == form,
         };
         if selected {
             c.rect([l - 2., t - 2., w + 4., a + 4.], TEAL, 9.);
         }
         c.rect(
             [l, t, w, a],
-            if over == Some(choice) { HOVER } else { TILE },
+            if b.over == Some(choice) { HOVER } else { TILE },
             7.,
         );
         match choice {
@@ -247,39 +381,109 @@ fn library(c: &mut Canvas, h: &Workshop) {
                 [MATERIALS[i].2[0], MATERIALS[i].2[1], MATERIALS[i].2[2], 1.],
                 4.,
             ),
-            Choice::Shape(i) => c.icon(l + 2., t + (a - w) / 2. + 2., w - 4., i, MATERIALS[mat].2),
+            Choice::Shape(form) => {
+                let center = l + w / 2.;
+                c.icon(
+                    center - 54.,
+                    t + 6.,
+                    108.,
+                    form.state(b.orientation).geometry(),
+                    MATERIALS[mat].2,
+                );
+                c.center(
+                    center,
+                    t + 124.,
+                    17.,
+                    if selected { TEAL } else { WHITE },
+                    form_name(form),
+                );
+            }
         }
     }
-    c.text(x + 59., y + 346., 1.8, MUTED, "CUBE");
-    for (i, title) in ["RAMP", "OUT", "IN"].iter().enumerate() {
-        c.text(x + 146., y + 253. + 80. * i as f32, 1.6, MUTED, title);
-    }
-    c.rect([x + 30., y + 475., 720., 1.], HOVER, 0.);
-    c.text(x + 30., y + 500., 1.7, MUTED, "CLICK TO SELECT");
-    c.text(x + 255., y + 500., 1.7, WHITE, "UP   /   1 - 4");
-    c.text(x + 545., y + 500., 1.7, WHITE, "DOWN   /   5 - 8");
+    c.rect([x + 30., y + 394., 720., 1.], HOVER, 0.);
+    c.text(x + 30., y + 423., 16., MUTED, "单击左键选择");
+    c.right(
+        x + 750.,
+        y + 423.,
+        16.,
+        WHITE,
+        "R 绕底面旋转    F 切换并固定底面    G 自动贴面",
+    );
 }
 
-pub(super) fn layout(h: &Workshop, preview: Option<Region>) -> Vec<Item> {
-    let mut c = Canvas::new(&h.camera);
-    let x = c.w / 2.;
-    let y = c.h / 2.;
-    let b = &h.brush;
-    if h.menu {
-        library(&mut c, h);
-        return c.items;
+fn performance_panel(c: &mut Canvas, reading: Reading) {
+    let (rate, values) = match reading {
+        Reading::Sampling => ("采样中".into(), std::array::from_fn(|_| "—".into())),
+        Reading::Live {
+            fps,
+            mean_ms,
+            worst_ms,
+            render_ms,
+            triangles,
+            geometry_bytes,
+        } => {
+            let kib = geometry_bytes as f64 / 1024.;
+            let geometry = if kib < 1024. {
+                format!("{kib:.1} KiB")
+            } else {
+                format!("{:.2} MiB", kib / 1024.)
+            };
+            (
+                format!("{fps:.1} FPS"),
+                [
+                    format!("{mean_ms:.2} ms"),
+                    format!("{worst_ms:.2} ms"),
+                    format!("{render_ms:.2} ms"),
+                    triangles.to_string(),
+                    geometry,
+                ],
+            )
+        }
+    };
+    c.rect([22., 68., 235., METER_HEIGHT], INK, 7.);
+    c.text(36., 90., 17., WHITE, "性能");
+    c.rect([79., 79., 31., 22.], TILE, 4.);
+    c.center(94.5, 90., 14., MUTED, "F3");
+    c.right(243., 90., 19., TEAL, &rate);
+    c.rect([36., 181., 207., 1.], HOVER, 0.);
+    let rows = [
+        ("平均帧时", 118.),
+        ("最慢帧", 141.),
+        ("CPU 渲染", 164.),
+        ("场景三角形", 199.),
+        ("几何缓冲", 221.),
+    ];
+    for ((label, y), value) in rows.into_iter().zip(values) {
+        c.text(36., y, 16., MUTED, label);
+        c.right(243., y, 16., WHITE, &value);
     }
+}
+
+fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
+    let Viewport { w, h, .. } = c.view;
+    let x = w / 2.;
+    let y = h / 2.;
     let accent = if b.tool == Tool::Remove { CORAL } else { TEAL };
-    let active = h.agenda.active().count();
     c.rect([22., 22., 235., 40.], INK, 7.);
-    c.rect([35., 35., 5., 14.], accent, 2.);
-    c.text(50., 36., 1.9, WHITE, "ISLEWARD");
-    c.text(155., 36., 1.65, TEAL, "WORKSHOP");
-    if active > 0 {
-        c.rect([22., 68., 235., 32.], INK, 6.);
-        c.text(36., 78., 1.65, TEAL, &format!("ORDERS  {active}"));
+    c.rect([35., 34., 5., 16.], accent, 2.);
+    c.text(50., 42., 19., WHITE, "体素工坊");
+    c.text(158., 42., 16., TEAL, "自由建造");
+    if b.active > 0 {
+        let top = if show_meter {
+            68. + METER_HEIGHT + 6.
+        } else {
+            68.
+        };
+        c.rect([22., top, 235., 32.], INK, 6.);
+        c.text(
+            36.,
+            top + 16.,
+            16.,
+            TEAL,
+            &format!("进行中的订单  {}", b.active),
+        );
     }
-    if h.captured {
+    if b.captured {
         for (size, color) in [(3.5, BLACK), (1.5, WHITE)] {
             for d in [-1., 1.] {
                 c.rect([x - 3.5 + d * 8., y - size / 2., 7., size], color, 0.);
@@ -287,45 +491,29 @@ pub(super) fn layout(h: &Workshop, preview: Option<Region>) -> Vec<Item> {
             }
         }
         c.rect([x - 1., y - 1., 2., 2.], WHITE, 0.);
-        let message = if let Some(r) = preview.filter(|_| b.held(h.tick)) {
-            let s = r.size();
-            Some(if r.volume() > brush::MAX_CELLS {
-                "TOO LARGE".into()
-            } else {
-                format!("{} X {} X {}", s.x, s.y, s.z)
-            })
-        } else if b.held(h.tick) {
-            Some("OUT OF RANGE".into())
-        } else {
-            h.notice
-                .filter(|(t, _)| *t > h.tick)
-                .map(|(_, s)| s.to_owned())
-        };
-        if let Some(s) = message {
-            let w = 12. * s.len() as f32 + 22.;
-            c.rect([x - w / 2., c.h - 152., w, 30.], INK, 5.);
-            c.center(c.h - 144., 2., WHITE, &s);
+        if let Some(message) = &b.message {
+            c.banner(h - 142., 0., 17., WHITE, message);
         }
     } else {
-        c.rect([x - 219., y - 38., 438., 76.], INK, 10.);
-        c.center(y - 21., 2.4, TEAL, "CLICK TO FLY");
+        c.rect([x - 219., y - 40., 438., 80.], INK, 10.);
+        c.center(x, y - 15., 20., TEAL, "单击左键进入飞行模式");
         c.center(
-            y + 9.,
-            1.65,
+            x,
+            y + 15.,
+            16.,
             WHITE,
-            "WASD MOVE  SPACE UP  CTRL DOWN  SHIFT FAST",
+            "WASD 移动    空格 上升    Ctrl 下降    Shift 加速",
         );
     }
-    let bar = c.h - 78.;
+    let bar = h - 78.;
     let help = match b.tool {
-        Tool::Hand => "WHEEL TOOLS  O AO  L WIRE  R HOME  ESC FREE",
-        Tool::Place if b.plane == Plane::Volume => "HOLD RMB + WHEEL  HEIGHT     TAB  LIBRARY",
-        Tool::Place => "RMB  PLACE     HOLD  BOX     TAB  LIBRARY",
-        Tool::Remove if b.plane == Plane::Volume => "HOLD RMB + WHEEL  HEIGHT     V  MODE",
-        Tool::Remove => "RMB  REMOVE     HOLD  BOX     V  MODE",
+        Tool::Hand => "滚轮切换工具   O 环境光遮蔽   L 线框   R 复位   Esc 释放鼠标",
+        Tool::Place if b.dragging => "滚轮增减层数    松开右键放置    左键取消",
+        Tool::Remove if b.dragging => "滚轮增减层数    松开右键拆除    左键取消",
+        Tool::Place => "右键放置    按住拖动框选、滚轮调厚度    Tab 建造库",
+        Tool::Remove => "右键拆除    按住拖动框选、滚轮调深度    R 复位",
     };
-    c.rect([x - 219., bar - 36., 438., 28.], INK, 6.);
-    c.center(bar - 28., 1.65, MUTED, help);
+    c.banner(bar - 24., 438., 15., MUTED, help);
     c.rect([x - 219., bar, 438., 54.], INK, 10.);
     for (i, title) in NAMES.iter().enumerate() {
         let left = x - 212. + i as f32 * 144.;
@@ -337,37 +525,194 @@ pub(super) fn layout(h: &Workshop, preview: Option<Region>) -> Vec<Item> {
         );
         let tint = if selected { INK } else { MUTED };
         if i == 1 {
-            c.icon(left + 7., bar + 8., 38., b.shape, MATERIALS[b.material].2);
-        } else {
-            c.text(
+            c.icon(
                 left + 18.,
-                bar + 19.,
-                2.2,
+                bar + 8.,
+                38.,
+                b.form.state(b.orientation).geometry(),
+                MATERIALS[b.material].2,
+            );
+        } else {
+            c.center(
+                left + 37.,
+                bar + 27.,
+                22.,
                 tint,
-                if i == 0 { "/" } else { "-" },
+                if i == 0 { "/" } else { "−" },
             );
         }
-        c.text(left + 48., bar + 20., 2., tint, title);
+        c.center(left + 86., bar + 27., 18., tint, title);
     }
     if b.tool != Tool::Hand {
-        c.rect([c.w - 224., 22., 202., 40.], INK, 7.);
-        c.text(c.w - 209., 36., 1.9, accent, "V");
-        c.text(
-            c.w - 179.,
-            36.,
-            1.9,
-            WHITE,
-            match b.plane {
-                Plane::Floor => "HORIZONTAL",
-                Plane::Wall => "VERTICAL",
-                Plane::Volume => "VOLUME",
-            },
-        );
+        c.rect([w - 224., 22., 202., 40.], INK, 7.);
+        c.text(w - 209., 42., 18., accent, "V");
+        c.text(w - 179., 42., 17., WHITE, b.plane);
         if b.tool == Tool::Place {
-            c.rect([c.w - 224., 68., 202., 55.], INK, 7.);
-            c.text(c.w - 209., 78., 1.65, MUTED, MATERIALS[b.material].1);
-            c.text(c.w - 209., 100., 1.65, WHITE, &shape_name(b.shape));
+            let oriented = b.form != Form::Cube;
+            c.rect(
+                [w - 224., 68., 202., if oriented { 103. } else { 55. }],
+                INK,
+                7.,
+            );
+            c.text(w - 209., 84., 16., MUTED, MATERIALS[b.material].1);
+            c.text(w - 209., 106., 16., WHITE, form_name(b.form));
+            if oriented {
+                let base = if b.fixed_base {
+                    "固定底面"
+                } else {
+                    "自动贴面"
+                };
+                c.text(w - 101., 106., 16., TEAL, base);
+                c.text(w - 209., 128., 16., WHITE, &pose_name(b.orientation));
+                let keys = if b.fixed_base {
+                    "R 旋转   F 换面   G 贴面"
+                } else {
+                    "R 旋转    F 换底面"
+                };
+                c.text(w - 209., 152., 15., TEAL, keys);
+            }
         }
     }
-    c.items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shaped_labels_fit_their_panels() {
+        let mut text = Text::new();
+        text.set_scale(1.);
+        assert_eq!(text.line(16., "体素工坊").width, 64.);
+        for base in Face::ALL {
+            for spin in Spin::ALL {
+                let label = pose_name(Orientation { base, spin });
+                assert!(text.line(16., &label).width <= 172., "{label}");
+            }
+        }
+        for (_, name, _) in MATERIALS {
+            assert!(text.line(16., name).width <= 172., "{name}");
+        }
+    }
+
+    #[test]
+    fn hit_targets_follow_the_virtual_canvas() {
+        let mut camera = Camera::new(DVec3::ZERO);
+        for (w, h) in [(1120, 720), (1280, 800), (2560, 1440), (720, 1080)] {
+            camera.resize(w, h);
+            let view = Viewport::new(&camera);
+            assert_eq!(choices().count(), 17);
+            for (choice, [u, v, width, height]) in choices() {
+                let x = w as f32 / 2. + (u + width / 2. - 390.) * view.scale;
+                let y = h as f32 / 2. + (v + height / 2. - 226.) * view.scale;
+                assert_eq!(view.hover([x, y]), Some(choice));
+            }
+        }
+    }
+
+    fn state(view: Viewport, menu: bool) -> State {
+        State {
+            view,
+            tool: Tool::Place,
+            plane: plane_name(Plane::Auto, Some(1)),
+            dragging: true,
+            fixed_base: true,
+            material: 2,
+            form: Form::Inner,
+            orientation: Orientation {
+                base: Face::PosY,
+                spin: Spin::Deg270,
+            },
+            menu,
+            over: None,
+            captured: true,
+            active: 1,
+            message: Some("128 × 8 × 32".into()),
+        }
+    }
+
+    #[test]
+    fn meter_fits_beside_labels_and_clears_on_hide_or_library() {
+        let mut panel = Panel::new();
+        let mut camera = Camera::new(DVec3::ZERO);
+        let live = Reading::Live {
+            fps: 1234.5,
+            mean_ms: 16.67,
+            worst_ms: 1234.56,
+            render_ms: 7.89,
+            triangles: 123_456_789,
+            geometry_bytes: 1024 * 1024 * 1024,
+        };
+        for (w, h) in [(1120, 720), (1280, 800), (2560, 1440), (720, 1080)] {
+            camera.resize(w, h);
+            let view = Viewport::new(&camera);
+            let mut items = Vec::new();
+            for reading in [Reading::Sampling, live] {
+                items.clear();
+                panel.append(state(view, false), Some(reading), &mut items);
+                assert!(!panel.meter_items.is_empty());
+                for &[rect, _, [kind, ..], _] in &panel.meter_items {
+                    if kind >= 0. {
+                        continue;
+                    }
+                    let left = (1. + rect[0]) * view.w / 2.;
+                    let right = left + rect[2] * view.w / 2.;
+                    let top = (1. - rect[1]) * view.h / 2.;
+                    let bottom = top - rect[3] * view.h / 2.;
+                    assert!(left > 22. && right < 257. && (right < 120. || left > 120.));
+                    assert!(top > 68. && bottom < 68. + METER_HEIGHT);
+                }
+                let order = panel
+                    .items
+                    .iter()
+                    .find(|i| i[2] == [0., 235., 32., 6.])
+                    .unwrap();
+                assert!((1. - order[0][1]) * view.h / 2. > 68. + METER_HEIGHT);
+            }
+            let mut repeated = Vec::new();
+            let masks = panel.masks().len();
+            assert_eq!(
+                panel.append(state(view, false), Some(live), &mut repeated),
+                masks
+            );
+            assert_eq!(items, repeated);
+            assert_eq!(masks, panel.masks().len());
+            for (menu, reading) in [(true, Some(live)), (false, None)] {
+                items.clear();
+                panel.append(state(view, menu), reading, &mut items);
+                assert!(panel.meter_items.is_empty());
+                assert_eq!(items, panel.items);
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_frames_reuse_masks_and_resizing_replaces_them() {
+        let mut panel = Panel::new();
+        let mut camera = Camera::new(DVec3::ZERO);
+        for (w, h) in [(1120, 720), (1280, 800), (2560, 1440)] {
+            camera.resize(w, h);
+            let view = Viewport::new(&camera);
+            let mut items = Vec::new();
+            assert_eq!(panel.append(state(view, false), None, &mut items), 0);
+            let first = panel.masks().len();
+            assert!(first > 0 && first.is_multiple_of(4));
+            items.clear();
+            assert_eq!(panel.append(state(view, false), None, &mut items), first);
+            items.clear();
+            assert_eq!(panel.append(state(view, true), None, &mut items), first);
+            let both = panel.masks().len();
+            assert!(both > first);
+            items.clear();
+            assert_eq!(panel.append(state(view, false), None, &mut items), both);
+            assert_eq!(panel.masks().len(), both);
+            for &[rect, _, [kind, width, height, word], _] in &items {
+                if kind < 0. {
+                    assert!(word * 4. + width * height <= both as f32);
+                    assert!((rect[2] * w as f32 / 2. - width).abs() < 0.001);
+                    assert!((rect[3] * h as f32 / 2. + height).abs() < 0.001);
+                }
+            }
+        }
+    }
 }

@@ -1,30 +1,13 @@
-//! 形状的孤立几何模板：把每个形状的边界曲面解析三角化，锁定"外向法线、
-//! 三角形不退化、体积比例"三件套（PLAN §13 Phase 1 第 5 项）。
-//!
-//! 形状是 z-高度场 `{l(x,y) ≤ z ≤ u(x,y)}`（单位正方形域），其边界 = 底面
-//! `z = l(x,y)` ∪ 顶面 `z = u(x,y)` ∪ 四条侧壁。`l`/`u` 是 x、y 一次函数的
-//! min/max 组合 ⇒ 每张图都是分段平面：要么是扁平四边形，要么沿一条对角线
-//! 折成两个平面三角形（折痕由图形中点值唯一确定）。侧壁在相邻格角之间是
-//! 平面四边形（端点处 `l == u` 时退化为三角形或线段）。因此本模板是**解析
-//! 精确**的——顶点恒为格角坐标（f32 精确值 0/1），没有数值积分误差。
-//!
-//! 测试锁定（独立于 [`super::SHAPES`] 的数值积分注册表）：
-//!
-//! - `shape_template_is_closed`：每条无向边恰好被两个三角形共享（闭流形）。
-//! - `shape_template_has_outward_normals`：每个三角形法线朝外（与质心同向）。
-//! - `shape_template_has_no_degenerate_triangles`：无零面积三角形。
-//! - `shape_template_volume_matches_analytic`：网格体积 ≈ 解析体积
-//!   （完整方块 1、斜坡 1/2、外凸角 1/3、内凹角 2/3）。
-//!
-//! 零面积退化面被**跳过**：如斜坡的低侧墙 `l == u` 只是一条线段。跳过退化
-//! 面后网格仍然闭合——退化墙的边由底面/顶面共享（闭流形不变量不依赖零面积面）。
-
 use std::sync::LazyLock;
 
 use glam::Vec3;
 
-use super::{SHAPE_COUNT, SPECS, Shape, ShapeSpec};
+use super::{Shape, rotation};
 use crate::consts::MAX_SHAPES;
+use crate::{ShapeKind, geometry_frame, geometry_kind};
+
+#[cfg(test)]
+use super::SHAPE_COUNT;
 
 /// 模板三角形：三个格坐标顶点，顶点顺序满足右手定则（法线朝外）。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,7 +49,7 @@ impl TemplateTriangle {
 /// 单个形状的孤立几何模板。
 #[derive(Clone, Debug)]
 pub struct ShapeTemplate {
-    /// 形状（26..=31 保留区条目为 [`Shape::Air`] 占位，模板为空）。
+    /// 形状（保留区条目为 [`Shape::Air`] 占位，模板为空）。
     pub shape: Shape,
     /// 边界三角形（闭流形；空气/保留形状为空）。
     pub triangles: Vec<TemplateTriangle>,
@@ -101,41 +84,35 @@ impl ShapeTemplate {
     }
 }
 
-/// 每个形状的孤立几何模板（形状号下标；26..=31 保留区为空模板）。
+/// 每个形状的孤立几何模板（形状号下标；保留区为空模板）。
 pub static SHAPE_TEMPLATES: LazyLock<[ShapeTemplate; MAX_SHAPES]> = LazyLock::new(build_templates);
 
 fn build_templates() -> [ShapeTemplate; MAX_SHAPES] {
-    let mut out: Vec<ShapeTemplate> = Vec::with_capacity(MAX_SHAPES);
-    for (i, spec) in SPECS.iter().enumerate() {
-        let shape = Shape::from_u8(i as u8).expect("形状号合法");
-        // 空气（形状 0）无体积：SPECS[0] 的 l=1 > u=0 是"空集"约定，
-        // 若按正常边界构建会得到倒置的空壳，必须特判。
-        let triangles = if i == 0 {
-            Vec::new()
-        } else {
-            build_boundary(spec)
+    let cube = canonical_boundary([1.0; 4]);
+    let ramp = canonical_boundary([1.0, 0.0, 0.0, 1.0]);
+    let outer = canonical_boundary([1.0, 0.0, 0.0, 0.0]);
+    let inner = canonical_boundary([1.0, 1.0, 0.0, 1.0]);
+    std::array::from_fn(|id| {
+        let shape = Shape::from_u8(id as u8).unwrap_or(Shape::Air);
+        let canonical = match geometry_kind(shape) {
+            ShapeKind::Air => &[][..],
+            ShapeKind::Cube => &cube,
+            ShapeKind::Ramp => &ramp,
+            ShapeKind::OuterCorner => &outer,
+            ShapeKind::InnerCorner => &inner,
         };
-        out.push(ShapeTemplate { shape, triangles });
-    }
-    for _ in SHAPE_COUNT..MAX_SHAPES {
-        out.push(ShapeTemplate {
-            shape: Shape::Air,
-            triangles: Vec::new(),
-        });
-    }
-    out.try_into().expect("形状模板数量正确")
+        let frame = rotation(geometry_frame(shape));
+        let center = Vec3::splat(0.5);
+        let triangles = canonical
+            .iter()
+            .map(|tri| TemplateTriangle {
+                vertices: tri.vertices.map(|p| frame * (p - center) + center),
+            })
+            .collect();
+        ShapeTemplate { shape, triangles }
+    })
 }
 
-// ---------------------------------------------------------------------------
-// 模板面划分（SHAPE_FACES）：条带/模板发射的稳定面清单
-// ---------------------------------------------------------------------------
-
-/// 非轴面模板面：法线方向聚类的三角形组（PLAN §5.4 的"模板面"）。
-///
-/// 本形状系统是 z-高度场（`l`/`u` 为 x、y 一次函数的 min/max 组合），因此
-/// 非轴面恒为 45 度斜面（法线 `(±1,0,±1)/√2` 或 `(0,±1,±1)/√2`）；角形
-/// 面表现为两个斜面三角形沿对角线拼接，不是独立法线方向。`other` 分支
-/// 保留为防御（意外法线方向独立成簇）。
 #[derive(Clone, Debug)]
 pub struct TemplateSurface {
     /// 形状内稳定编号（位 0..=5 为轴面；本结构从 6 起）。
@@ -154,11 +131,11 @@ pub struct TemplateSurface {
 /// - [`Self::axis`]：6 个轴面的覆盖三角形（按 voxel 面位序
 ///   `NEG_X, POS_X, NEG_Y, POS_Y, NEG_Z, POS_Z`）。完整格面 = 2 个对角三角
 ///   （面积 1.0）；半格 = 1 个三角（面积 0.5）；无覆盖 = 空。
-/// - [`Self::non_axis`]：非轴面簇（45 度斜面，按 [`crate::surface_ir::SurfaceFamily`]
-///   规范序），掩码位从 6 起。
+/// - [`Self::non_axis`]：非轴面簇（45 度斜面，XZ/YZ 方向保持旧排序，XY 方向在后），
+///   掩码位从 6 起。
 ///
 /// `visible_face_mask` 的位 0..=5 对应轴面覆盖（互补半格 / 半格面可见时
-/// 置位），位 6.. 对应非轴面簇。`[Self::triangle_mask_bits]` 提供与模板
+/// 置位），位 6.. 对应非轴面簇。[`Self::triangle_mask_bits`] 提供与模板
 /// 三角形平行同序的逐三角形掩码位，供下游（voxel_render 模板预展开）按
 /// `visible_face_mask` 逐三角形过滤。
 #[derive(Clone, Debug)]
@@ -192,86 +169,51 @@ impl ShapeFaces {
     }
 }
 
-/// 每个形状的模板面划分（形状号下标；26..=31 保留区为空面清单）。
+/// 每个形状的模板面划分（形状号下标；保留区为空面清单）。
 pub static SHAPE_FACES: LazyLock<[ShapeFaces; MAX_SHAPES]> = LazyLock::new(build_shape_faces);
 
 fn build_shape_faces() -> [ShapeFaces; MAX_SHAPES] {
-    let mut out: Vec<ShapeFaces> = Vec::with_capacity(MAX_SHAPES);
-    for (i, tpl) in SHAPE_TEMPLATES.iter().take(SHAPE_COUNT).enumerate() {
-        let shape = Shape::from_u8(i as u8).expect("形状号合法");
-        out.push(classify_faces(shape, tpl));
-    }
-    for _ in SHAPE_COUNT..MAX_SHAPES {
-        out.push(ShapeFaces {
-            shape: Shape::Air,
-            axis: std::array::from_fn(|_| Vec::new()),
-            non_axis: Vec::new(),
-            triangle_mask_bits: Vec::new(),
-        });
-    }
-    out.try_into().expect("形状面清单数量正确")
+    std::array::from_fn(|id| {
+        let template = &SHAPE_TEMPLATES[id];
+        classify_faces(template.shape, template)
+    })
 }
 
-/// 把形状的边界三角形按法线方向划分为轴面覆盖 + 非轴面簇。
 fn classify_faces(shape: Shape, tpl: &ShapeTemplate) -> ShapeFaces {
     let mut axis: [Vec<TemplateTriangle>; 6] = std::array::from_fn(|_| Vec::new());
-    let mut slopes: [Vec<TemplateTriangle>; 8] = std::array::from_fn(|_| Vec::new());
-    let mut other: Vec<TemplateTriangle> = Vec::new();
-    // 与 `tpl.triangles` 平行同序的桶号：0..=5 轴面桶，6..=13 斜面桶，14 =
-    // 防御桶。非轴面桶的簇掩码在下方 id 分配后换算（桶 6..=13 → 簇序 0..=7，
-    // 桶 14 → 防御簇序 8）。
-    let mut buckets: Vec<u8> = Vec::with_capacity(tpl.triangles.len());
+    let mut slopes: [Vec<TemplateTriangle>; 12] = std::array::from_fn(|_| Vec::new());
+    let mut buckets = Vec::with_capacity(tpl.triangles.len());
     for tri in &tpl.triangles {
-        let n = tri.normal();
-        if let Some(idx) = axis_face_index(n) {
+        let normal = tri.normal_unscaled();
+        if let Some(idx) = axis_face_index(normal) {
             axis[idx].push(*tri);
-            buckets.push(idx as u8);
-        } else if let Some(idx) = slope_face_index(n) {
-            slopes[idx].push(*tri);
-            buckets.push((idx + 6) as u8);
+            buckets.push(idx);
         } else {
-            // 防御分支：意外法线方向独立成簇（本形状系统不应触达）。
-            other.push(*tri);
-            buckets.push(14);
+            let idx = slope_face_index(normal);
+            slopes[idx].push(*tri);
+            buckets.push(idx + 6);
         }
     }
-    // 非轴面簇：8 个斜面族序 + 防御簇。
-    let mut non_axis: Vec<TemplateSurface> = Vec::new();
-    let mut next_id: u16 = 6;
-    // 桶 → 簇掩码位（下标 0..=7 = 斜面桶，8 = 防御桶；空桶恒为 0）。
-    let mut bucket_mask = [0u16; 9];
-    for (i, tris) in slopes.iter().chain([&other]).enumerate() {
-        if tris.is_empty() {
+    let mut non_axis = Vec::new();
+    let mut bucket_mask = [0u16; 12];
+    for (i, triangles) in slopes.into_iter().enumerate() {
+        if triangles.is_empty() {
             continue;
         }
-        let normal = mean_normal(tris);
-        bucket_mask[i] = 1u16 << next_id;
+        let id = (6 + non_axis.len()) as u16;
+        let mask_bit = 1u16 << id;
+        bucket_mask[i] = mask_bit;
         non_axis.push(TemplateSurface {
-            id: next_id,
-            mask_bit: bucket_mask[i],
-            normal,
-            triangles: tris.clone(),
+            id,
+            mask_bit,
+            normal: mean_normal(&triangles),
+            triangles,
         });
-        next_id += 1;
-        assert!(
-            next_id < 16,
-            "{} 非轴面簇超过 10 个（掩码位溢出）",
-            shape.name()
-        );
     }
-    // 与模板三角形平行同序同长的掩码表：轴面三角形 `1 << axis_idx`，
-    // 非轴面三角形 = 所在簇 `mask_bit`（分类保证每个三角形恰好一个掩码位）。
-    let triangle_mask_bits: Vec<u16> = buckets
+    let triangle_mask_bits = buckets
         .into_iter()
-        .map(|b| {
-            if b < 6 {
-                1u16 << b
-            } else {
-                bucket_mask[(b - 6) as usize]
-            }
-        })
+        .map(|b| if b < 6 { 1 << b } else { bucket_mask[b - 6] })
         .collect();
-    debug_assert_eq!(triangle_mask_bits.len(), tpl.triangles.len());
     ShapeFaces {
         shape,
         axis,
@@ -280,58 +222,28 @@ fn classify_faces(shape: Shape, tpl: &ShapeTemplate) -> ShapeFaces {
     }
 }
 
-/// 法线 → 轴面下标（0=NEG_X, 1=POS_X, 2=NEG_Y, 3=POS_Y, 4=NEG_Z, 5=POS_Z）。
-///
-/// 阈值取 0.9：45 度斜面法线主分量 = √2/2 ≈ 0.707，不得误判为轴面。
-#[inline]
 fn axis_face_index(n: Vec3) -> Option<usize> {
-    let ax = if n.x.abs() > 0.9 {
-        0
-    } else if n.y.abs() > 0.9 {
-        1
-    } else if n.z.abs() > 0.9 {
-        2
-    } else {
-        return None;
-    };
-    Some(match (ax, n[ax] > 0.0) {
-        (0, false) => 0, // NEG_X
-        (0, true) => 1,  // POS_X
-        (1, false) => 2, // NEG_Y
-        (1, true) => 3,  // POS_Y
-        (2, false) => 4, // NEG_Z
-        (2, true) => 5,  // POS_Z
-        _ => unreachable!(),
-    })
+    let components = n.to_array();
+    let axis = components.iter().position(|&c| c != 0.0)?;
+    components[axis + 1..]
+        .iter()
+        .all(|&c| c == 0.0)
+        .then_some(2 * axis + usize::from(components[axis] > 0.0))
 }
 
-/// 45 度斜面法线 → 斜面簇下标（0..=7，按
-/// `SlopeUpXPos, SlopeUpXNeg, SlopeUpYPos, SlopeUpYNeg,
-/// SlopeDownXPos, SlopeDownXNeg, SlopeDownYPos, SlopeDownYNeg` 序）。
-#[inline]
-fn slope_face_index(n: Vec3) -> Option<usize> {
-    let up = n.z > 0.0;
-    let diagonal = core::f32::consts::FRAC_1_SQRT_2;
-    // 斜面法线特征：X 类 (|nx|, |nz|) ≈ (√2/2, √2/2)；Y 类 (|ny|, |nz|) 同。
-    if (n.x.abs() - diagonal).abs() < 0.05 && (n.z.abs() - diagonal).abs() < 0.05 {
-        return Some(if up {
-            if n.x > 0.0 { 0 } else { 1 } // SlopeUpXPos / SlopeUpXNeg
-        } else if n.x > 0.0 {
-            4
-        } else {
-            5
-        });
+fn slope_face_index(n: Vec3) -> usize {
+    if n.z == 0.0 {
+        assert!(n.x.abs() == n.y.abs() && n.x != 0.0);
+        return 8 + usize::from(n.x < 0.0) + 2 * usize::from(n.y < 0.0);
     }
-    if (n.y.abs() - diagonal).abs() < 0.05 && (n.z.abs() - diagonal).abs() < 0.05 {
-        return Some(if up {
-            if n.y > 0.0 { 2 } else { 3 } // SlopeUpYPos / SlopeUpYNeg
-        } else if n.y > 0.0 {
-            6
-        } else {
-            7
-        });
-    }
-    None
+    let direction = if n.y == 0.0 {
+        assert_eq!(n.x.abs(), n.z.abs());
+        usize::from(n.x < 0.0)
+    } else {
+        assert!(n.x == 0.0 && n.y.abs() == n.z.abs());
+        2 + usize::from(n.y < 0.0)
+    };
+    direction + 4 * usize::from(n.z < 0.0)
 }
 
 /// 簇内三角形法线均值（归一化；1e-12 阈值见 [`TemplateTriangle::normal`]）。
@@ -347,34 +259,47 @@ fn mean_normal(tris: &[TemplateTriangle]) -> Vec3 {
     acc / len
 }
 
-/// 三角形投影到其法线轴切向平面的 2D 面积（去掉 `abs 最大的分量`）。
-///
-/// 用于轴面覆盖面积判定（完整格面 = 1.0，半格 = 0.5）。法线轴分量为
-/// 常数（轴面三角形法线 = ±unit axis），投影 = 在切向平面上的 2D 叉积一半。
 fn projected_area(tri: &TemplateTriangle) -> f32 {
-    let [a, b, c] = tri.vertices;
-    let n = tri.normal();
-    let drop = if n.x.abs() > 0.9 {
-        0
-    } else if n.y.abs() > 0.9 {
-        1
-    } else {
-        2
-    };
-    let uv = |p: Vec3| {
-        let mut q = [0.0f32; 2];
-        let mut k = 0;
-        for (i, component) in [p.x, p.y, p.z].into_iter().enumerate() {
-            if i != drop {
-                q[k] = component;
-                k += 1;
-            }
-        }
-        q
-    };
-    let (a2, b2, c2) = (uv(a), uv(b), uv(c));
-    // 2D 叉积面积。
-    0.5 * ((b2[0] - a2[0]) * (c2[1] - a2[1]) - (b2[1] - a2[1]) * (c2[0] - a2[0])).abs()
+    tri.normal_unscaled().abs().max_element() * 0.5
+}
+
+pub(super) const FULL_AXIS_MASK: u8 = 0b1111;
+
+pub(super) static AXIS_MASKS: LazyLock<[[u8; 6]; MAX_SHAPES]> = LazyLock::new(|| {
+    std::array::from_fn(|id| {
+        std::array::from_fn(|face| {
+            SHAPE_FACES[id].axis[face].iter().fold(0, |mask, triangle| {
+                mask | triangle_axis_mask(triangle, face / 2)
+            })
+        })
+    })
+});
+
+fn axis_tangents(axis: usize) -> [usize; 2] {
+    match axis {
+        0 => [1, 2],
+        1 => [0, 2],
+        2 => [0, 1],
+        _ => unreachable!("轴越界"),
+    }
+}
+
+fn triangle_axis_mask(tri: &TemplateTriangle, axis: usize) -> u8 {
+    let [u, v] = axis_tangents(axis);
+    let corners = tri.vertices.iter().fold(0, |mask, p| {
+        let corner = match (p[u], p[v]) {
+            (0.0, 0.0) => 0,
+            (1.0, 0.0) => 1,
+            (1.0, 1.0) => 2,
+            (0.0, 1.0) => 3,
+            _ => unreachable!("轴面顶点不在格角"),
+        };
+        mask | (1 << corner)
+    });
+    assert_eq!(u8::count_ones(corners), 3);
+    // 两条对角线将方形切成四个扇区；三格角三角形包含中心，恰好覆盖其两条方形外边对应的扇区。
+    let next = (corners >> 1) | ((corners & 1) << 3);
+    corners & next
 }
 
 /// 轴面覆盖类型：完整格面 / 半格 / 无覆盖（供条带-模板分流）。
@@ -402,127 +327,33 @@ impl AxisCoverage {
     }
 }
 
-/// 构建形状的边界三角形：底面 + 顶面 + 四条侧壁。
-fn build_boundary(spec: &ShapeSpec) -> Vec<TemplateTriangle> {
-    let mut tris = Vec::new();
-    // 底面：z = l(x,y)，外向法线 -z。
-    append_graph(spec, Graph::Lower, Vec3::NEG_Z, &mut tris);
-    // 顶面：z = u(x,y)，外向法线 +z。
-    append_graph(spec, Graph::Upper, Vec3::Z, &mut tris);
-    // 四条侧壁。
-    append_wall(spec, Wall::X0, &mut tris);
-    append_wall(spec, Wall::X1, &mut tris);
-    append_wall(spec, Wall::Y0, &mut tris);
-    append_wall(spec, Wall::Y1, &mut tris);
-    tris
-}
-
-/// 图形的选择（底面 `Lower` / 顶面 `Upper`）。
-#[derive(Clone, Copy)]
-enum Graph {
-    Lower,
-    Upper,
-}
-
-#[inline]
-fn graph_value(spec: &ShapeSpec, g: Graph, x: f32, y: f32) -> f32 {
-    match g {
-        Graph::Lower => spec.l(x, y),
-        Graph::Upper => spec.u(x, y),
-    }
-}
-
-/// 把 `z = f(x,y)` 在单位正方形上的图形三角化并追加。
-///
-/// 图形是分段平面：先算四格角值，若四个点在同一个平面（扁平四边形）则任意
-/// 对角拆两个三角；否则图形沿一条对角线折叠——折痕由中点值唯一确定
-/// （`f(0.5,0.5)` 等于哪条对角的 3D 中点高度即取哪条）。`outward` 指定外向
-/// 法线，自然绕向不符时翻转。
-fn append_graph(spec: &ShapeSpec, g: Graph, outward: Vec3, tris: &mut Vec<TemplateTriangle>) {
-    let z00 = graph_value(spec, g, 0.0, 0.0);
-    let z10 = graph_value(spec, g, 1.0, 0.0);
-    let z11 = graph_value(spec, g, 1.0, 1.0);
-    let z01 = graph_value(spec, g, 0.0, 1.0);
-    let p00 = Vec3::new(0.0, 0.0, z00);
-    let p10 = Vec3::new(1.0, 0.0, z10);
-    let p11 = Vec3::new(1.0, 1.0, z11);
-    let p01 = Vec3::new(0.0, 1.0, z01);
-    // 折痕判定：中点值匹配哪条对角（扁平四边形时二者相等，任取 p00-p11）。
-    let z_mid = graph_value(spec, g, 0.5, 0.5);
-    let crease_a = (z00 + z11) * 0.5;
-    let crease_b = (z01 + z10) * 0.5;
-    if (z_mid - crease_a).abs() <= (z_mid - crease_b).abs() {
-        push_tri_oriented(tris, p00, p10, p11, outward);
-        push_tri_oriented(tris, p00, p11, p01, outward);
-    } else {
-        push_tri_oriented(tris, p00, p10, p01, outward);
-        push_tri_oriented(tris, p10, p11, p01, outward);
-    }
-}
-
-/// 侧壁选择：固定坐标平面上的墙。
-#[derive(Clone, Copy)]
-enum Wall {
-    X0,
-    X1,
-    Y0,
-    Y1,
-}
-
-/// 追加一条侧壁：区域 `{t ∈ [0,1], z ∈ [l(·,t), u(·,t)]}` 的四边形（或退化
-/// 三角形），法线为 `outward`。零面积（`l == u` 全线）直接跳过。
-fn append_wall(spec: &ShapeSpec, wall: Wall, tris: &mut Vec<TemplateTriangle>) {
-    // 四边形顶点：A=(端点0, l)、B=(端点0, u)、C=(端点1, u)、D=(端点1, l)。
-    let (a, b, c, d, outward) = match wall {
-        Wall::X0 => (
-            Vec3::new(0.0, 0.0, spec.l(0.0, 0.0)),
-            Vec3::new(0.0, 0.0, spec.u(0.0, 0.0)),
-            Vec3::new(0.0, 1.0, spec.u(0.0, 1.0)),
-            Vec3::new(0.0, 1.0, spec.l(0.0, 1.0)),
-            Vec3::NEG_X,
-        ),
-        Wall::X1 => (
-            Vec3::new(1.0, 0.0, spec.l(1.0, 0.0)),
-            Vec3::new(1.0, 0.0, spec.u(1.0, 0.0)),
-            Vec3::new(1.0, 1.0, spec.u(1.0, 1.0)),
-            Vec3::new(1.0, 1.0, spec.l(1.0, 1.0)),
-            Vec3::X,
-        ),
-        Wall::Y0 => (
-            Vec3::new(0.0, 0.0, spec.l(0.0, 0.0)),
-            Vec3::new(0.0, 0.0, spec.u(0.0, 0.0)),
-            Vec3::new(1.0, 0.0, spec.u(1.0, 0.0)),
-            Vec3::new(1.0, 0.0, spec.l(1.0, 0.0)),
-            Vec3::NEG_Y,
-        ),
-        Wall::Y1 => (
-            Vec3::new(0.0, 1.0, spec.l(0.0, 1.0)),
-            Vec3::new(0.0, 1.0, spec.u(0.0, 1.0)),
-            Vec3::new(1.0, 1.0, spec.u(1.0, 1.0)),
-            Vec3::new(1.0, 1.0, spec.l(1.0, 1.0)),
-            Vec3::Y,
-        ),
-    };
-    push_tri_oriented(tris, a, b, c, outward);
-    push_tri_oriented(tris, a, c, d, outward);
-}
-
-/// 追加三角形：零面积跳过；法线（右手定则）与 `outward` 反向时翻转绕向。
-fn push_tri_oriented(tris: &mut Vec<TemplateTriangle>, a: Vec3, b: Vec3, c: Vec3, outward: Vec3) {
-    let n = (b - a).cross(c - a);
-    if n.length_squared() <= 1e-12 {
-        return;
-    }
-    let dot = n.dot(outward);
-    if dot >= 0.0 {
-        tris.push(TemplateTriangle {
-            vertices: [a, b, c],
+fn canonical_boundary(heights: [f32; 4]) -> Vec<TemplateTriangle> {
+    let bottom = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+    let top = std::array::from_fn::<_, 4, _>(|i| bottom[i] + Vec3::Z * heights[i]);
+    let mut triangles = Vec::with_capacity(12);
+    // min/max 的折痕是 x=y；统一使用该对角线也能三角化平面顶盖。
+    for [i, j, k] in [[0, 1, 2], [0, 2, 3]] {
+        triangles.push(TemplateTriangle {
+            vertices: [bottom[i], bottom[k], bottom[j]],
         });
-    } else {
-        tris.push(TemplateTriangle {
-            vertices: [a, c, b],
+        triangles.push(TemplateTriangle {
+            vertices: [top[i], top[j], top[k]],
         });
     }
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        if heights[j] != 0.0 {
+            triangles.push(TemplateTriangle {
+                vertices: [bottom[i], bottom[j], top[j]],
+            });
+        }
+        if heights[i] != 0.0 {
+            triangles.push(TemplateTriangle {
+                vertices: [bottom[i], top[j], top[i]],
+            });
+        }
+    }
+    triangles
 }
 
 /// 有符号四面体 (原点, a, b, c) 体积 = `a · (b × c) / 6`。
@@ -655,7 +486,7 @@ mod tests {
     fn shape_faces_are_deterministic() {
         for s in Shape::solids() {
             let a = &SHAPE_FACES[s as usize];
-            let b = &SHAPE_FACES[s as usize];
+            let b = classify_faces(s, &SHAPE_TEMPLATES[s as usize]);
             assert_eq!(
                 a.non_axis.len(),
                 b.non_axis.len(),
@@ -811,37 +642,132 @@ mod tests {
         for s in Shape::solids() {
             let t = &SHAPE_TEMPLATES[s as usize];
             assert!(!t.triangles.is_empty(), "{} 模板不应为空", s.name());
-            let mut edges: std::collections::HashMap<_, u32> = std::collections::HashMap::new();
+            let mut edges: std::collections::HashMap<_, (u32, i32)> =
+                std::collections::HashMap::new();
             for tri in &t.triangles {
                 for (ia, ib) in [(0, 1), (1, 2), (2, 0)] {
-                    *edges
-                        .entry(edge_key(tri.vertices[ia], tri.vertices[ib]))
-                        .or_insert(0) += 1;
+                    let a = tri.vertices[ia];
+                    let b = tri.vertices[ib];
+                    let (count, orientation) = edges.entry(edge_key(a, b)).or_default();
+                    *count += 1;
+                    *orientation += if a.to_array() < b.to_array() { 1 } else { -1 };
                 }
             }
-            for (e, count) in &edges {
-                assert_eq!(
-                    *count,
-                    2,
-                    "{} 的边 {e:?} 被共享 {count} 次（应为 2，闭流形）",
-                    s.name()
-                );
+            for (e, &pair) in &edges {
+                assert_eq!(pair, (2, 0), "{s:?} 的边 {e:?} 应由一对反向半边共享");
             }
         }
+    }
+
+    fn canonical_contains_open(kind: ShapeKind, p: Vec3) -> bool {
+        let [x, y, z] = p.to_array();
+        if p.min_element() <= 0.0 || p.max_element() >= 1.0 {
+            return false;
+        }
+        match kind {
+            ShapeKind::Air => false,
+            ShapeKind::Cube => true,
+            ShapeKind::Ramp => x + z < 1.0,
+            ShapeKind::OuterCorner => x + z < 1.0 && y + z < 1.0,
+            ShapeKind::InnerCorner => x + z < 1.0 || y + z < 1.0,
+        }
+    }
+
+    #[test]
+    fn canonical_half_spaces_match_all_axis_sectors() {
+        for shape in Shape::solids() {
+            let inverse = rotation(geometry_frame(shape)).transpose();
+            let center = Vec3::splat(0.5);
+            for (face, &mask) in AXIS_MASKS[shape as usize].iter().enumerate() {
+                let axis = face / 2;
+                let [u, v] = axis_tangents(axis);
+                let mut expected = 0;
+                // 每个扇区的内部点到任一对角线均有余量；稍向格内移动不改变所在半平面。
+                for (bit, (s, t)) in [(0.5, 0.125), (0.875, 0.5), (0.5, 0.875), (0.125, 0.5)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut p = Vec3::ZERO;
+                    p[u] = s;
+                    p[v] = t;
+                    p[axis] = if face % 2 == 0 {
+                        1.0 / 64.0
+                    } else {
+                        63.0 / 64.0
+                    };
+                    if canonical_contains_open(
+                        geometry_kind(shape),
+                        inverse * (p - center) + center,
+                    ) {
+                        expected |= 1 << bit;
+                    }
+                }
+                assert_eq!(mask, expected, "{shape:?}, {face}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_geometric_orientation_is_distinct_within_its_kind() {
+        let mut seen = std::array::from_fn::<_, 3, _>(|_| std::collections::HashSet::new());
+        for shape in Shape::solids() {
+            let group = match geometry_kind(shape) {
+                ShapeKind::Air => unreachable!(),
+                ShapeKind::Cube => continue,
+                ShapeKind::Ramp => 0,
+                ShapeKind::OuterCorner => 1,
+                ShapeKind::InnerCorner => 2,
+            };
+            let surfaces = &SHAPE_FACES[shape as usize].non_axis;
+            assert_eq!(surfaces.len(), if group == 0 { 1 } else { 2 });
+            let normal_mask = surfaces.iter().fold(0u16, |mask, surface| {
+                mask | (1 << slope_face_index(surface.triangles[0].normal_unscaled()))
+            });
+            assert!(seen[group].insert(normal_mask), "重复的几何朝向：{shape:?}");
+        }
+        assert_eq!(seen.map(|group| group.len()), [12, 24, 24]);
     }
 
     #[test]
     fn shape_template_has_outward_normals() {
         for s in Shape::solids() {
             let t = &SHAPE_TEMPLATES[s as usize];
-            let c = t.centroid();
-            assert!(c != Vec3::ZERO, "{} 质心不应为零", s.name());
+            let inverse = rotation(geometry_frame(s)).transpose();
+            let center = Vec3::splat(0.5);
+            let local = |p| inverse * (p - center) + center;
             for tri in &t.triangles {
-                let n = tri.normal();
                 let tc = tri.centroid();
-                let d = (tc - c).dot(n);
-                assert!(d > 1e-5, "{} 三角形法线朝内（dot={d:.6}）", s.name());
+                let step = tri.normal() * (1.0 / 64.0);
+                assert!(
+                    canonical_contains_open(geometry_kind(s), local(tc - step)),
+                    "{s:?}, {tri:?}"
+                );
+                assert!(
+                    !canonical_contains_open(geometry_kind(s), local(tc + step)),
+                    "{s:?}, {tri:?}"
+                );
             }
+        }
+    }
+
+    #[test]
+    fn xy_ramp_normals_match_id_signs() {
+        for i in 0..4 {
+            let faces = &SHAPE_FACES[26 + i];
+            let [surface] = faces.non_axis.as_slice() else {
+                panic!("形状 {} 应有唯一斜面", faces.shape.name());
+            };
+            let expected = Vec3::new(
+                if i & 1 == 0 { 1.0 } else { -1.0 },
+                if i & 2 == 0 { 1.0 } else { -1.0 },
+                0.0,
+            ) * core::f32::consts::FRAC_1_SQRT_2;
+            assert!(
+                surface.normal.abs_diff_eq(expected, 1e-6),
+                "{:?}",
+                faces.shape
+            );
+            assert_eq!(surface.mask_bit, 1 << 6);
         }
     }
 
@@ -861,14 +787,12 @@ mod tests {
     fn shape_template_volume_matches_analytic() {
         for s in Shape::solids() {
             let t = &SHAPE_TEMPLATES[s as usize];
-            let expect = if s == Shape::Full {
-                1.0
-            } else if Shape::ramps().contains(&s) {
-                0.5
-            } else if Shape::outer_corners().contains(&s) {
-                1.0 / 3.0
-            } else {
-                2.0 / 3.0
+            let expect = match geometry_kind(s) {
+                ShapeKind::Air => unreachable!(),
+                ShapeKind::Cube => 1.0,
+                ShapeKind::Ramp => 0.5,
+                ShapeKind::OuterCorner => 1.0 / 3.0,
+                ShapeKind::InnerCorner => 2.0 / 3.0,
             };
             assert_close(t.volume(), expect, 1e-4, &format!("{} 体积", s.name()));
         }

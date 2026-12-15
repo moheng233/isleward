@@ -5,11 +5,15 @@ use std::{fmt, num::NonZeroU64};
 use bootstarp_render::scene::RigidPose;
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec3, Vec3};
-use voxel::shape::SHAPE_TEMPLATES;
+use voxel::shape::{SHAPE_COUNT, SHAPE_TEMPLATES};
 use wgpu::{BufferUsages as U, ShaderStages as S, util::DeviceExt};
 
 use crate::{
-    gpu::{GBuffer, gbuffer::*, scene_shared::mesh::ChunkMeta},
+    gpu::{
+        GBuffer,
+        gbuffer::*,
+        scene_shared::mesh::{ChunkMeta, TEMPLATE_SHAPES, TRIANGLES_PER_CELL, template_abi_wgsl},
+    },
     scene::METERS_PER_VOXEL,
 };
 
@@ -24,7 +28,7 @@ mod tests;
 pub(super) const RECORD_BYTES: u64 = 16;
 pub(super) const ENTITY_UNIFORM_BYTES: u64 = size_of::<FrameTransform>() as u64;
 const WORKGROUP_LANES: u32 = 64;
-const TEMPLATE_LUT_WORDS: usize = 32 * 16;
+const TEMPLATE_LUT_WORDS: usize = TEMPLATE_SHAPES * TRIANGLES_PER_CELL;
 const COMPACT_WGSL: &str = include_str!("draw/compact.wgsl");
 const PULL_WGSL: &str = include_str!("draw/pull.wgsl");
 
@@ -202,7 +206,7 @@ impl Draw {
                 bind_group_layouts: &[Some(&compact_layout)],
                 immediate_size: 0,
             });
-        let device_shader = |label, code: &'static str| {
+        let device_shader = |label, code: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(code.into()),
@@ -236,7 +240,12 @@ impl Draw {
                     wgpu::BufferBindingType::Uniform,
                     ENTITY_UNIFORM_BYTES,
                 ),
-                buffer_entry(1, S::VERTEX, read_storage, 4),
+                buffer_entry(
+                    1,
+                    S::VERTEX,
+                    read_storage,
+                    (TEMPLATE_LUT_WORDS * size_of::<u32>()) as u64,
+                ),
             ],
         });
         let batch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -248,7 +257,7 @@ impl Draw {
             bind_group_layouts: &[Some(&entity_layout), Some(&batch_layout)],
             immediate_size: 0,
         });
-        let pull = device_shader("Chunk8 vertex pulling", PULL_WGSL);
+        let pull = device_shader("Chunk8 vertex pulling", &pull_shader_source());
         let template_lut = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Canonical template triangle LUT"),
             contents: bytemuck::cast_slice(&template_lut()?),
@@ -585,11 +594,15 @@ fn bind_group<const N: usize>(
     })
 }
 
-/// Only the fixed canonical shape library (2 KiB), never per-scene vertices or indices.
+fn pull_shader_source() -> String {
+    template_abi_wgsl() + PULL_WGSL
+}
+
+/// Only the fixed canonical shape library (4 KiB), never per-scene vertices or indices.
 fn template_lut() -> Result<[u32; TEMPLATE_LUT_WORDS], DrawError> {
     let mut lut = [0; TEMPLATE_LUT_WORDS];
-    for (shape, template) in SHAPE_TEMPLATES.iter().enumerate() {
-        if shape >= 32 || template.triangles.len() > 16 {
+    for (shape, template) in SHAPE_TEMPLATES[..SHAPE_COUNT].iter().enumerate() {
+        if template.triangles.len() > TRIANGLES_PER_CELL {
             return Err(DrawError(
                 "template table exceeds the compiler index width".into(),
             ));
@@ -618,7 +631,7 @@ fn template_lut() -> Result<[u32; TEMPLATE_LUT_WORDS], DrawError> {
                 }
                 word |= ((n as i32 + 1) as u32) << (9 + axis * 2);
             }
-            lut[shape + 32 * tri_index] = word;
+            lut[shape + TEMPLATE_SHAPES * tri_index] = word;
         }
     }
     Ok(lut)

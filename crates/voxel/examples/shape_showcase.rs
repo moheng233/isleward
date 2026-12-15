@@ -1,29 +1,27 @@
 //! # 形状系统——Symbol 编码、形状注册表与遮挡判定
 //!
-//! 体素形状是 **z-高度场**（`{l(x,y) ≤ z ≤ u(x,y)}`），固定 26 个形状号：
-//! 空气、完整方块、8 种斜坡、8 种外凸角、8 种内凹角。
-//!
-//! - [`Symbol`]：16 位 = 形状 5 位 × 材质 8 位（零号恒为空气）；
-//! - [`SHAPES`] 注册表：每形状的 6 面覆盖掩码 / 体积分数 / 质心偏移
-//!   （运行时数值积分生成，只读）；
-//! - [`ADJACENCY`] 邻接表：形状对在接触面上的**双向包含判定**，回答
-//!   「a 的 +axis 面是否被 b 完全遮挡」（方向约定：b 在 a 的 +axis 侧）；
-//! - 区块 [`EmissionTable`]：把遮挡判定按槽位对预计算成 6 位面掩码，
-//!   mesh 化热循环只做一次字节级表加载 + 一次位测试。
+//! 74 个状态共享 62 种几何；查几何表时使用几何号，不用状态号。
 //!
 //! 运行：`cargo run -p voxel --example shape_showcase`
 
-use voxel::{ADJACENCY, AXIS_X, Chunk, FACE_ALL, FACE_POS_X, SHAPES, Shape, Symbol};
+use voxel::{
+    ADJACENCY, AXIS_X, Chunk, FACE_ALL, FACE_POS_X, Face, MaterialId, Ramp, SHAPES, Shape, Spin,
+    State, Symbol,
+};
 
 /// 泥土：完整方块 × 材质 1。
-const DIRT: Symbol = Symbol::new(Shape::Full as u8, 1);
+const DIRT: Symbol = Symbol::cube(1);
+const SIDE: State<Ramp> = Ramp::builder().base(Face::NegX).spin(Spin::Deg0).build();
 
 fn main() {
-    // 1) 符号编码：形状（低 5 位）× 材质（bit5..=12）
-    let s = Symbol::new(Shape::RampUpXPos as u8, 7);
+    let s = Symbol::new(SIDE.id(), MaterialId(7));
+    let floor = Symbol::new(Ramp::builder().build().id(), MaterialId(7));
+    assert_ne!(s.state(), floor.state());
+    assert_eq!(s.shape(), floor.shape());
     println!(
-        "[1] Symbol 编码: 0x{:04x} → shape={} material={}",
+        "[1] Symbol 编码: 0x{:04x} → {:?} geometry={} material={}",
         s.0,
+        s.state().properties(),
         s.shape(),
         s.material()
     );
@@ -31,8 +29,7 @@ fn main() {
     assert_eq!(s.material(), 7);
     assert!(Symbol::AIR.is_air() && Symbol::AIR.0 == 0, "零号恒为空气");
 
-    // 2) 形状注册表（数值积分结果）：体积 / 质心 / 面覆盖掩码
-    println!("[2] 形状注册表（数值积分，只读）:");
+    println!("[2] 几何注册表（解析质量属性、面覆盖）:");
     for shape in Shape::solids() {
         let info = &SHAPES[shape as usize];
         println!(
@@ -64,8 +61,8 @@ fn main() {
     // 4) 区块发射表：两个紧邻实心方块 → 接触面被完全遮挡，+X 位清零
     let chunk = {
         let mut edit = Chunk::empty().begin_edit();
-        edit.set(0, 0, 0, DIRT).expect("单符号不会 TableFull");
-        edit.set(1, 0, 0, DIRT).expect("单符号不会 TableFull");
+        edit.set(0, 0, 0, DIRT).unwrap();
+        edit.set(1, 0, 0, DIRT).unwrap();
         edit.publish()
     };
     let slot = chunk.slot_of(DIRT).expect("DIRT 已在槽位表");
@@ -75,17 +72,18 @@ fn main() {
     assert_ne!(emit & (FACE_ALL & !FACE_POS_X), 0, "其余 5 面仍发射");
 
     // 5) 部分覆盖不遮挡：立方体 +X 侧是斜坡的低侧贴面（RampUpXNeg 在 x=0 仅底线）
+    let ramp = Symbol::new(
+        Ramp::builder().spin(Spin::Deg180).build().id(),
+        MaterialId(2),
+    );
     let chunk = {
         let mut edit = Chunk::empty().begin_edit();
-        edit.set(0, 0, 0, DIRT).expect("单符号不会 TableFull");
-        edit.set(1, 0, 0, Symbol::new(Shape::RampUpXNeg as u8, 2))
-            .expect("单符号不会 TableFull");
+        edit.set(0, 0, 0, DIRT).unwrap();
+        edit.set(1, 0, 0, ramp).unwrap();
         edit.publish()
     };
     let s_dirt = chunk.slot_of(DIRT).expect("DIRT 已在槽位表");
-    let s_ramp = chunk
-        .slot_of(Symbol::new(Shape::RampUpXNeg as u8, 2))
-        .expect("斜坡已在槽位表");
+    let s_ramp = chunk.slot_of(ramp).expect("斜坡已在槽位表");
     let emit = chunk.emission(s_dirt, s_ramp, AXIS_X);
     println!("[5] DIRT（+X 侧斜坡低侧）的 +X 面发射掩码: {emit:#010b}");
     assert_ne!(emit & FACE_POS_X, 0, "斜坡低侧贴面：仅底线覆盖，不遮挡");

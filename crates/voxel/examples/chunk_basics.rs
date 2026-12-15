@@ -15,7 +15,7 @@
 use voxel::{Chunk, Symbol};
 
 /// 泥土：形状 1（完整方块）× 材质 1。
-const DIRT: Symbol = Symbol::new(1, 1);
+const DIRT: Symbol = Symbol::cube(1);
 
 fn main() {
     // 1) 全空气区块（零号符号恒为空气 → 整段字节全零）
@@ -34,8 +34,7 @@ fn main() {
         for z in 0..3 {
             for y in 0..3 {
                 for x in 0..3 {
-                    // 只有 1 种符号，槽位表（≤32 项）不可能满。
-                    edit.set(x, y, z, DIRT).expect("单符号不会 TableFull");
+                    edit.set(x, y, z, DIRT).unwrap();
                 }
             }
         }
@@ -71,7 +70,7 @@ fn main() {
     let before = chunk.version();
     {
         let mut edit = chunk.begin_edit();
-        edit.set(31, 31, 31, DIRT).expect("单符号不会 TableFull");
+        edit.set(31, 31, 31, DIRT).unwrap();
         edit.discard();
     }
     assert_eq!(chunk.version(), before, "discard 不递增版本戳");

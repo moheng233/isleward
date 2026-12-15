@@ -5,8 +5,8 @@
 //! 1. **快照**：[`VoxelModel::begin_edit`] 克隆当前版本的 `Arc`（O(1)），
 //!    事务从该快照出发——旧版本被所有在途读者自由持有。
 //! 2. **修改**：[`ModelEdit::set`] 批量写入任意坐标的体素；首次触及某区块
-//!    时复制其 74 KiB（**每块每事务至多一次**，`edited` 簿记保证）；Uniform
-//!    槽位升态、空槽建块、空块销槽全部在事务内记账，从不扫描。
+//!    时复制其主体、元数据与宽槽位索引（**每块每事务至多一次**）；Uniform
+//!    槽位升态、空槽建块、空块销槽全部在事务内记账，不重扫主体。
 //! 3. **发布**：[`ModelEdit::publish`] 一次性结算——所有被编辑区块发布新
 //!    版本、槽位原子替换、摘要与 AABB 重算，然后 `Arc` 替换当前版本。
 //!    读者要么看到旧版本要么看到新版本，**不可能看到中间态**（原子性）。
@@ -28,9 +28,8 @@ use crate::model::{
 use crate::symbol::{FullSymbol, Symbol};
 use crate::{BLOCK_SIZE, Chunk, ChunkEdit, EditError};
 
-/// 均匀区块构造：整个 32³ 为单一符号（单符号永不触发 `TableFull`）。
 fn uniform_chunk(u: Symbol) -> Chunk {
-    Chunk::from_fn(|_, _, _| u).expect("单符号永不触发 TableFull")
+    Chunk::from_fn(|_, _, _| u).expect("均匀块的符号已验证")
 }
 
 /// 工作存储形态（惰性启动：空事务不产生任何工作副本）。
@@ -137,7 +136,7 @@ impl ModelWork {
     /// 发布结算：`None` = 无实际写入（事务为空，不产生新版本）。
     fn finalize(mut self, base: &ModelVersion) -> Option<ModelVersion> {
         // 空事务判定：storage 未启动，或启动了但没有任何实际写入
-        // （如 set 失败回滚、全部 no-op）——`touched_aabb` 仅在实际
+        // （全部 no-op）——`touched_aabb` 仅在实际
         // 写入时被记账。
         if matches!(self.storage, WorkStorage::Unstarted) || self.ledger.touched_aabb.is_none() {
             return None;
@@ -350,7 +349,7 @@ fn write_slot(
     v: I3,
     sym: Symbol,
     removed: bool,
-) -> Result<(), EditError> {
+) {
     // Uniform -> Chunk 会改变槽位表示，即使实际改的是单个体素，也必须让
     // renderer 走整块回退（PLAN §6.1 whole_block 逃逸阀）。
     let was_uniform = matches!(slot, Slot::Uniform(_));
@@ -358,13 +357,13 @@ fn write_slot(
         Slot::Empty => {
             // 空气已被 set 开头的同符号短路排除。
             let mut edit = Chunk::empty().begin_edit();
-            edit.set(l.x as usize, l.y as usize, l.z as usize, sym)?;
+            edit.set_valid(l.x as usize, l.y as usize, l.z as usize, sym);
             *slot = Slot::Chunk(Arc::new(edit.publish()));
         }
         Slot::Uniform(u) => {
             // 升态：物化为均匀块后编辑（Uniform → Chunk 与事务同结算）。
             let mut edit = uniform_chunk(u.symbol()).begin_edit();
-            edit.set(l.x as usize, l.y as usize, l.z as usize, sym)?;
+            edit.set_valid(l.x as usize, l.y as usize, l.z as usize, sym);
             let new = edit.publish();
             *slot = if new.is_empty() {
                 Slot::Empty
@@ -374,12 +373,12 @@ fn write_slot(
         }
         Slot::Chunk(arc) => {
             if let Some(edit) = ledger.edited.get_mut(&b) {
-                // 本事务已复制过该块（每块每事务至多一次 74 KiB 复制）。
+                // 本事务已复制过该块。
                 debug_assert!(edit.symbol(l.x as usize, l.y as usize, l.z as usize) != sym);
-                edit.set(l.x as usize, l.y as usize, l.z as usize, sym)?;
+                edit.set_valid(l.x as usize, l.y as usize, l.z as usize, sym);
             } else {
                 let mut edit = arc.begin_edit();
-                edit.set(l.x as usize, l.y as usize, l.z as usize, sym)?;
+                edit.set_valid(l.x as usize, l.y as usize, l.z as usize, sym);
                 ledger.edited.insert(b, edit);
             }
         }
@@ -389,7 +388,6 @@ fn write_slot(
     if was_uniform {
         mark_whole_block(ledger, b, removed);
     }
-    Ok(())
 }
 
 /// 槽位级批量填充（三态槽位的部分覆盖路径，见 [`ModelEdit::fill`]）。
@@ -397,26 +395,19 @@ fn write_slot(
 /// 语义与 [`write_slot`] 一致：`slot`（借 `storage`）与 `ledger` 来自
 /// `ModelWork` 的不同字段；本事务已编辑过的块直接续写（不重复 COW）。
 /// 无实际变化时（重叠内全部已是目标符号）不产生任何修改与记账。
-fn fill_slot(
-    slot: &mut Slot,
-    ledger: &mut WorkLedger,
-    b: I3,
-    lmin: I3,
-    lmax: I3,
-    sym: Symbol,
-) -> Result<(), EditError> {
+fn fill_slot(slot: &mut Slot, ledger: &mut WorkLedger, b: I3, lmin: I3, lmax: I3, sym: Symbol) {
     // 本事务已编辑过该块：直接续写（每块每事务至多一次 COW 复制）。
     if let Some(edit) = ledger.edited.get_mut(&b) {
-        if let Some((mn, mx)) = write_range(edit, lmin, lmax, sym)? {
+        if let Some((mn, mx)) = write_range(edit, lmin, lmax, sym) {
             ledger.dirty.insert(b);
             note_range(ledger, b, mn, mx, sym.is_air());
         }
-        return Ok(());
+        return;
     }
     match slot {
         Slot::Empty => {
             let mut edit = Chunk::empty().begin_edit();
-            if let Some((mn, mx)) = write_range(&mut edit, lmin, lmax, sym)? {
+            if let Some((mn, mx)) = write_range(&mut edit, lmin, lmax, sym) {
                 let new = edit.publish();
                 *slot = if new.is_empty() {
                     Slot::Empty
@@ -432,7 +423,7 @@ fn fill_slot(
         Slot::Uniform(u) => {
             // 升态：物化为均匀块后编辑（Uniform → Chunk 与事务同结算）。
             let mut edit = uniform_chunk(u.symbol()).begin_edit();
-            if let Some((mn, mx)) = write_range(&mut edit, lmin, lmax, sym)? {
+            if let Some((mn, mx)) = write_range(&mut edit, lmin, lmax, sym) {
                 let new = edit.publish();
                 *slot = if new.is_empty() {
                     Slot::Empty
@@ -446,33 +437,26 @@ fn fill_slot(
         }
         Slot::Chunk(arc) => {
             let mut edit = arc.begin_edit();
-            if let Some((mn, mx)) = write_range(&mut edit, lmin, lmax, sym)? {
+            if let Some((mn, mx)) = write_range(&mut edit, lmin, lmax, sym) {
                 ledger.edited.insert(b, edit);
                 ledger.dirty.insert(b);
                 note_range(ledger, b, mn, mx, sym.is_air());
             }
         }
     }
-    Ok(())
 }
 
 /// 块内子区域批量写：`[lmin, lmax]`（含边界，块内坐标）全部设为 `sym`。
 ///
 /// 已有同符号体素跳过（与 [`ChunkEdit::set`] 的 no-op 语义一致）；
 /// 返回**实际变化体素**的块内边界（`None` = 无变化），供精确 AABB 记账。
-fn write_range(
-    edit: &mut ChunkEdit,
-    lmin: I3,
-    lmax: I3,
-    sym: Symbol,
-) -> Result<Option<(I3, I3)>, EditError> {
+fn write_range(edit: &mut ChunkEdit, lmin: I3, lmax: I3, sym: Symbol) -> Option<(I3, I3)> {
     let mut changed_min: Option<I3> = None;
     let mut changed_max: Option<I3> = None;
     for z in lmin.z..=lmax.z {
         for y in lmin.y..=lmax.y {
             for x in lmin.x..=lmax.x {
-                if edit.symbol(x as usize, y as usize, z as usize) != sym {
-                    edit.set(x as usize, y as usize, z as usize, sym)?;
+                if edit.set_valid(x as usize, y as usize, z as usize, sym) {
                     let p = I3::new(x, y, z);
                     changed_min = Some(match changed_min {
                         None => p,
@@ -486,7 +470,7 @@ fn write_range(
             }
         }
     }
-    Ok(changed_min.zip(changed_max))
+    changed_min.zip(changed_max)
 }
 
 /// 块内子区域记账：实际变化的体素边界并入 touched AABB；删除置 `cleared`；
@@ -635,8 +619,9 @@ impl PreparedEdit {
 impl<'m> ModelEdit<'m> {
     /// 写入单个体素：任意实体局部坐标；同符号写入为无操作。
     ///
-    /// 失败（区块槽位表满）时**无副作用**：状态不变，可继续后续编辑。
+    /// 非法符号不会启动或修改事务。
     pub fn set(&mut self, v: I3, sym: Symbol) -> Result<(), EditError> {
+        EditError::validate(sym)?;
         // 同符号短路（不启动事务；"空槽写空气"走这里）。
         if self.get(v) == sym {
             return Ok(());
@@ -670,7 +655,8 @@ impl<'m> ModelEdit<'m> {
                     removed,
                 )
             }
-        }
+        };
+        Ok(())
     }
 
     /// 用同一符号覆盖全部 32768 格。仅完整方块折叠为 `Uniform`；
@@ -679,11 +665,12 @@ impl<'m> ModelEdit<'m> {
     /// 这是 Uniform 槽位的产生路径（商超地基、同材质舱壁等大平面的快速
     /// 构造）；空气符号即整块清空（等价 [`ModelEdit::clear_block`]）。
     pub fn set_block_uniform(&mut self, b: I3, sym: Symbol) -> Result<(), EditError> {
+        EditError::validate(sym)?;
         if sym.is_air() {
             return self.clear_block(b);
         }
         let Some(full) = FullSymbol::new(sym) else {
-            // 整块填一种斜面不受旧块调色板是否已满影响。重填相同内容也不换版。
+            // 重填相同状态和材质不换版。
             if !self.work.ledger.edited.contains_key(&b)
                 && self.slot_visible(b).is_some_and(|s| matches!(s, Slot::Chunk(c)
                     if c.slot_of(sym).is_some_and(|i| usize::from(c.slots().count_of(i)) == crate::VOXELS)))
@@ -746,9 +733,7 @@ impl<'m> ModelEdit<'m> {
     ///   [`chunk_aabb`]（O(块) 微秒级），移除过内容则置 `cleared`——触碰
     ///   模型边界或 base 为空时发布走全量重算，保持最小包围盒不变量；
     /// - 传入与当前槽位**同一区块对象**（`Arc` 指针相同）→ 无操作，
-    ///   不启动事务；
-    /// - 区块内符号种类上限（32）由生成器保证（`from_fn` 超限返回
-    ///   `TableFull`），本方法不再检查。
+    ///   不启动事务。
     pub fn set_block(&mut self, b: I3, chunk: impl Into<Arc<Chunk>>) -> Result<(), EditError> {
         let chunk = chunk.into();
         if chunk.is_empty() {
@@ -807,8 +792,9 @@ impl<'m> ModelEdit<'m> {
     /// - `sym` 为空气等价于**清除该范围**；
     /// - AABB 按**实际变化的体素**精确记账，不破坏最小包围盒不变量。
     ///
-    /// 失败（任一触及区块槽位表满）时**无副作用**：状态不变，可继续编辑。
+    /// 非法符号不会启动或修改事务。
     pub fn fill(&mut self, min: I3, max: I3, sym: Symbol) -> Result<(), EditError> {
+        EditError::validate(sym)?;
         debug_assert!(
             min.x <= max.x && min.y <= max.y && min.z <= max.z,
             "填充范围无效：min 必须逐轴 ≤ max"
@@ -862,7 +848,8 @@ impl<'m> ModelEdit<'m> {
                     sym,
                 )
             }
-        }
+        };
+        Ok(())
     }
 
     /// 槽位定位（必要时先扩档/迁移）。
@@ -974,7 +961,7 @@ mod prepared_tests {
 
     fn place(model: &mut VoxelModel, p: I3) -> PreparedEdit {
         let mut edit = model.begin_edit();
-        edit.set(p, Symbol::new(1, 1)).unwrap();
+        edit.set(p, Symbol::from_geometry(1, 1)).unwrap();
         edit.prepare().unwrap()
     }
 

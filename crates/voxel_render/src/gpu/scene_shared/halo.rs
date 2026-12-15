@@ -77,11 +77,11 @@ mod tests {
     fn eight_slots_match_point_queries_in_negative_octant() {
         let mut model = VoxelModel::empty();
         let mut edit = model.begin_edit();
-        edit.fill(I3::splat(-32), I3::splat(-1), Symbol::new(1, 7))
+        edit.fill(I3::splat(-32), I3::splat(-1), Symbol::from_geometry(1, 7))
             .unwrap();
         for i in 1..8 {
             let p = I3::new(i & 1, (i >> 1) & 1, i >> 2) - I3::ONE;
-            edit.set(p, Symbol::new(2, i as u8)).unwrap();
+            edit.set(p, Symbol::from_geometry(2, i as u8)).unwrap();
         }
         edit.publish();
         let snapshot = model.snapshot();

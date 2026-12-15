@@ -35,14 +35,13 @@ fn shape_hit(p:vec3f,dir:vec3f,id:u32)->Hit {
     let near=min(a,b);let far=max(a,b);
     let t=max(max(near.x,near.y),near.z);
     var h=Hit(t,min(min(far.x,far.y),far.z),-sign(v)*select(vec3f(0),vec3f(1),near==vec3f(t)));
-    if id<=1u {return h;}
-    let code=id-2u;
-    let z=select(1.,-1.,(code&4u)!=0u);
-    let x=vec3f(select(1.,-1.,(code&1u)!=0u),0,z);
-    let y=vec3f(0,select(1.,-1.,(code&2u)!=0u),z);
-    if code<8u {return clip(h,p,v,select(x,vec3f(0,x.x,z),(code&2u)!=0u));}
-    let hx=clip(h,p,v,x);
-    if code<16u {return clip(hx,p,v,y);}
+    if id==0u {return Hit(1.,0.,vec3f(0.));}
+    let x=PLANES[2u*id];
+    if x.w==CUBE {return h;}
+    let hx=clip(h,p,v,x.xyz);
+    if x.w==RAMP {return hx;}
+    let y=PLANES[2u*id+1u].xyz;
+    if x.w==OUTER {return clip(hx,p,v,y);}
     let hy=clip(h,p,v,y);
     if hx.far<=hx.t || (hy.far>hy.t && hy.t<hx.t) {return hy;}
     return hx;
@@ -135,12 +134,19 @@ fn corner(i:u32)->vec3f {
     let sweep=1.-smoothstep(0.,0.075,abs(w.scan.x-w.tint.a));
     return vec4f(w.tint.rgb*shade+0.52*sweep,0.42+0.54*sweep);
 }
-struct Hud { @builtin(position) pos:vec4f,@location(0) uv:vec2f,@location(1) tint:vec4f,@location(2) style:vec4f }
+@group(1) @binding(0) var<storage,read> glyph_masks:array<u32>;
+struct Hud { @builtin(position) pos:vec4f,@location(0) uv:vec2f,@location(1) tint:vec4f,@location(2) @interpolate(flat) style:vec4f }
 @vertex fn hud_vs(@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32)->Hud {
     let item=item_at(j);let uv=quad(i);
     return Hud(vec4f(item.a.xy+uv*item.a.zw,0.,1.),uv,item.b,item.c);
 }
 @fragment fn hud_fs(in:Hud)->@location(0) vec4f {
+    if in.style.x<0. {
+        let pixel=vec2u(in.uv*in.style.yz);
+        let index=pixel.y*u32(in.style.y)+pixel.x;
+        let coverage=unpack4x8unorm(glyph_masks[u32(in.style.w)+index/4u])[index%4u];
+        return vec4f(in.tint.rgb,in.tint.a*coverage);
+    }
     if in.style.x>0.5 {
         let eye=normalize(vec3f(1.15,-1.5,1.18));
         let right=normalize(cross(-eye,vec3f(0,0,1)));
@@ -148,7 +154,7 @@ struct Hud { @builtin(position) pos:vec4f,@location(0) uv:vec2f,@location(1) tin
         let p=vec3f(0.5)+eye*2.+1.8*(right*(in.uv.x-0.5)+up*(0.5-in.uv.y));
         let h=shape_hit(p,-eye,u32(round(in.style.x)));
         if h.t>=h.far {discard;}
-        let light=0.42+0.58*max(0.,dot(h.n,normalize(vec3f(-0.18,-0.58,1.0))));
+        let light=0.36+0.64*max(0.,dot(h.n,normalize(vec3f(0.08,-0.34,1.0))));
         return vec4f(in.tint.rgb*light,1.);
     }
     let radius=in.style.w;

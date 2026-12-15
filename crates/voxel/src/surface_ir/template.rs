@@ -28,9 +28,9 @@ use crate::surface_ir::codec::{MergeKey, MergeKeyId};
 pub struct TemplateInstance {
     /// 模板 ID（形状 → 模板映射的稳定 ID）。
     pub template_id: u16,
-    /// 形状编号（0..=25，见 [`crate::Shape`]）。
+    /// 几何编号（`0..SHAPE_COUNT`，见 [`crate::Shape`]）。
     pub shape: u8,
-    /// 可见面掩码（具体位定义由形状模板确定，PLAN §5.4）。
+    /// 形状局部可见面掩码：6 个轴向槽和至多 2 个非轴面槽。
     pub visible_face_mask: u16,
     /// 区域局部体素坐标 `[0, REGION_VOXELS]`。
     pub position: [u16; 3],

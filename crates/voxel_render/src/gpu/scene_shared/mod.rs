@@ -123,7 +123,7 @@ mod tests {
         let cells = [I3::new(-2, 1, 1), I3::new(-1, 1, 1)];
         let mut edit = model.begin_edit();
         for cell in cells {
-            edit.set(cell, Symbol::new(1, 0)).unwrap();
+            edit.set(cell, Symbol::from_geometry(1, 0)).unwrap();
         }
         edit.publish();
         let original = model.snapshot();
@@ -133,7 +133,7 @@ mod tests {
         let word = color(&original, 123);
         assert_eq!(material::summary(word), Some(0));
         let mut edit = model.begin_edit();
-        edit.set(cells[1], Symbol::new(1, 255)).unwrap();
+        edit.set(cells[1], Symbol::from_geometry(1, 255)).unwrap();
         edit.publish();
         let mixed = model.snapshot();
         let delta = dirty::diff_bricks(&original, &mixed).unwrap();
@@ -143,7 +143,7 @@ mod tests {
         let cleared = color(&mixed, word);
         assert_eq!(cleared, 123);
         let mut edit = model.begin_edit();
-        edit.set(cells[0], Symbol::new(1, 255)).unwrap();
+        edit.set(cells[0], Symbol::from_geometry(1, 255)).unwrap();
         edit.publish();
         assert_eq!(
             material::summary(color(&model.snapshot(), cleared)),

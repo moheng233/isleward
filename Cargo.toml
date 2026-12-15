@@ -26,6 +26,7 @@ tracy = ["bootstarp_render/tracy", "bootstarp_tasks/tracy"]
 [dependencies]
 bootstarp_tasks = { path = "crates/bootstarp_tasks" }
 bootstarp_render = { path = "crates/bootstarp_render", default-features = false }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 voxel = { path = "crates/voxel" }
 voxel_render = { path = "crates/voxel_render" }
 hecs.workspace = true

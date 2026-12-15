@@ -250,6 +250,7 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
                 return;
             }
         };
+        window.set_ime_allowed(false);
 
         if self.conf.window_mode.fullscreen {
             window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
@@ -335,6 +336,9 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             }
 
             WindowEvent::Focused(gained) => {
+                if gained {
+                    ctx.gfx.window.set_ime_allowed(false);
+                }
                 call_event!(fatal, state, ctx, state.focus_event(ctx, gained), Focus);
             }
 

@@ -46,6 +46,56 @@ fn compile(
 }
 
 #[test]
+fn shared_scratch_matches_separate_batches_after_size_and_content_changes() {
+    let ctx = HeadlessContext::create().unwrap();
+    let compiler = MeshCompiler::new_material_split(&ctx.device).unwrap();
+    let scratch = compiler.scratch(3).unwrap();
+    let mut records = [[0; HALO_WORDS]; 3];
+    set(&mut records[0], [3, 4, 5], 2, 42, RenderClass::Opaque);
+    set(&mut records[2], [6, 5, 4], 1, 255, RenderClass::Masked);
+    let cap = Capacity {
+        quads: 32,
+        slopes: 32,
+    };
+    let batches = [&records[..], &records[1..2], &records[2..], &records[0..2]];
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    let output =
+        |label, words| ctx.create_storage_buffer(label, bytemuck::cast_slice(&vec![GUARD; words]));
+    let halo = output("wave halo", 3 * HALO_WORDS);
+    let results = batches.map(|batch| {
+        let source = ctx.create_storage_buffer("batch", bytemuck::cast_slice(batch));
+        encoder.copy_buffer_to_buffer(&source, 0, &halo, 0, source.size());
+        let directory = output("directory", (batch.len() + 1) * size_of::<ChunkMeta>() / 4);
+        let q = output("quads", cap.quads as usize + 1);
+        let s = output("templates", cap.slopes as usize + 1);
+        compiler
+            .encode_batch(
+                &mut encoder,
+                batch.len() as u32,
+                cap,
+                MeshBuffers::new(&halo, &directory, &q, &s),
+                None,
+                Some(&scratch),
+            )
+            .unwrap();
+        (directory, q, s)
+    });
+    ctx.submit([encoder.finish()]);
+    for (batch, (directory, q, s)) in batches.into_iter().zip(results) {
+        let (meta, quads, slopes) = compile(&ctx, &compiler, batch, cap);
+        assert_eq!(meta.last().unwrap().faults, 0);
+        for (buf, expected) in [
+            (directory, bytemuck::cast_slice(&meta)),
+            (q, bytemuck::cast_slice(&quads)),
+            (s, bytemuck::cast_slice(&slopes)),
+        ] {
+            let bytes = ctx.read_back(&buf, buf.size()).unwrap();
+            assert_eq!(bytes.as_slice(), expected);
+        }
+    }
+}
+
+#[test]
 fn split_greedy_key_and_all_template_material_flags() {
     use RenderClass::{Blend, Masked, Opaque};
 

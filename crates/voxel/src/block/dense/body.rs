@@ -95,6 +95,12 @@ impl BodyStorage {
     pub(crate) fn set_voxel(&mut self, offset: usize, sym: Symbol) {
         self.voxels[offset] = sym.0;
     }
+
+    #[inline]
+    pub(crate) fn fill_row(&mut self, row: usize, sym: Symbol) {
+        let base = row * ROW_LEN;
+        self.voxels[base..base + ROW_LEN].fill(sym.0);
+    }
 }
 
 impl fmt::Debug for BodyStorage {

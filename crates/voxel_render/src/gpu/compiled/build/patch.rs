@@ -34,6 +34,12 @@ pub(super) struct Part {
     entries: Vec<(I3, [u32; 4])>, // first quad, count, first slope, count (absolute records)
 }
 
+fn segments(page: &ResidentPage) -> impl Iterator<Item = (I3, &Part, [u32; 4])> {
+    page.index
+        .iter()
+        .flat_map(|part| part.entries.iter().map(move |&(c, r)| (c, part, r)))
+}
+
 pub(super) fn index(
     pages: &mut BTreeMap<JobKey, ResidentPage>,
     job: &RawGeometry,
@@ -135,21 +141,23 @@ impl Workspace {
             }
             let old = entities.get(&key.0).and_then(|e| e.pages.get(&key.1));
             let new = build.candidate.remove(&key).unwrap_or_default();
-            let mut chunks = BTreeMap::new();
-            for part in old.into_iter().chain([&new]).flat_map(|p| &p.index) {
-                for &(c, r) in &part.entries {
-                    chunks.insert(c.to_array(), (part, r));
-                }
-            }
+            // plan() fixes slot and Chunk8 order. Updates form a subsequence of the new layout;
+            // unchanged chunks retain their relative order even across insertions and deletions.
+            let mut prior = old.into_iter().flat_map(segments);
+            let mut updates = segments(&new).peekable();
             let mut ordered = Vec::with_capacity(layout.len());
             let mut total = ChunkMeta::default();
             for c in layout {
-                let (part, r) = chunks
-                    .remove(&c.to_array())
+                let (_, part, r) = updates
+                    .next_if(|(chunk, ..)| chunk == c)
+                    .or_else(|| prior.find(|(chunk, ..)| chunk == c))
                     .ok_or_else(|| job_error(key, "missing patch chunk"))?;
                 total.quads += r[1];
                 total.slopes += r[3];
                 ordered.push((*c, part, r));
+            }
+            if updates.next().is_some() {
+                return Err(job_error(key, "patch chunks outside target layout"));
             }
             let bytes = record_bytes(total);
             build.geometry_bytes += bytes;
@@ -242,5 +250,87 @@ impl Workspace {
         build.geometry_bytes -= retiring;
         ctx.geometry_budget -= retiring;
         Ok(())
+    }
+}
+
+#[test]
+fn splicing_interleaved_insertions_replacements_and_removals_matches_full_gpu_rebuild() {
+    use crate::gpu::{
+        compiled::{GpuScene, SceneEntity},
+        test_support::headless::HeadlessContext,
+    };
+    use bootstarp_render::scene::LogicalEntityId;
+    use voxel::{Symbol, VoxelModel};
+
+    let gpu = HeadlessContext::create().unwrap();
+    let new_scene = || {
+        let mut scene = GpuScene::new(&gpu.device).unwrap();
+        scene.enable_precise_edits().unwrap();
+        scene
+    };
+    let prepare = |scene: &mut GpuScene, model: &VoxelModel| {
+        let entity = SceneEntity {
+            id: LogicalEntityId(1),
+            model,
+            pose: Default::default(),
+        };
+        scene
+            .prepare(
+                &gpu.device,
+                &gpu.queue,
+                &[entity],
+                glam::DVec3::ZERO,
+                glam::DMat4::IDENTITY,
+            )
+            .unwrap();
+    };
+    let read = |scene: &GpuScene| {
+        let page = &scene.entities[&1].pages[&[-1, 0, 0]];
+        let [part] = page.index.as_slice() else {
+            panic!("expected a single page part")
+        };
+        let buffer = part.records.as_ref().unwrap();
+        (
+            part.entries.clone(),
+            gpu.read_back(buffer, buffer.size()).unwrap(),
+        )
+    };
+    let mut scene = new_scene();
+    let mut model = VoxelModel::empty();
+    let cube = Symbol::cube(20);
+    let slope = Symbol::from_geometry(2, 21);
+    let at = |x, y| I3::new(x * 8 + 3, y * 8 + 3, 3);
+    let mut edit = model.begin_edit();
+    for x in [-16, -14, -13, -12, -8, -2] {
+        edit.set(at(x, 0), cube).unwrap();
+        edit.set(at(x, 1), slope).unwrap();
+    }
+    edit.publish();
+    prepare(&mut scene, &model);
+    for changes in [
+        [
+            (-16, 0, Symbol::AIR),
+            (-15, 1, cube),
+            (-12, 0, slope),
+            (-3, 1, slope),
+        ],
+        [
+            (-16, 0, slope),
+            (-14, 1, cube),
+            (-13, 0, Symbol::AIR),
+            (-2, 1, cube),
+        ],
+    ] {
+        let mut edit = model.begin_edit();
+        for (x, y, sym) in changes {
+            edit.set(at(x, y), sym).unwrap();
+        }
+        edit.publish();
+        let before = scene.stats().compiled_chunks;
+        prepare(&mut scene, &model);
+        assert_eq!(scene.stats().compiled_chunks - before, 3);
+        let mut full = new_scene();
+        prepare(&mut full, &model);
+        assert_eq!(read(&scene), read(&full));
     }
 }

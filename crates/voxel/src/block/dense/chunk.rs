@@ -317,6 +317,19 @@ impl Chunk {
         changed
     }
 
+    #[inline]
+    pub(crate) fn try_fill_empty_row(&mut self, row: usize, sym: Symbol) -> Option<bool> {
+        debug_assert!(!sym.is_air());
+        let meta = &mut self.meta;
+        if meta.mask.row_mask(row) != 0 {
+            return None;
+        }
+        self.body.fill_row(row, sym);
+        meta.mask.mark_row_nonempty(row, u32::MAX);
+        meta.header.occupied += ROW_LEN as u32;
+        Some(meta.slots.add_valid(sym, ROW_LEN as u16).1)
+    }
+
     /// 发布结算：版本戳 +1；必要时重建发射表（符号组成变化才重建，微秒级）。
     pub(crate) fn finalize(&mut self, rebuild_emission: bool) {
         self.meta.header.version = self.meta.header.version.wrapping_add(1);

@@ -269,6 +269,32 @@ mod tests {
     }
 
     #[test]
+    fn terrain_cancellation_checks_every_tile_and_before_publication() {
+        use std::cell::Cell;
+
+        let checks = Cell::new(0);
+        for stop in [1, 24 * 64 + 32, 48 * 64 + 1] {
+            checks.set(0);
+            assert!(
+                terrain_until(DEFAULT_SEED, || {
+                    checks.update(|n| n + 1);
+                    checks.get() == stop
+                })
+                .is_none()
+            );
+            assert_eq!(checks.get(), stop);
+        }
+        checks.set(0);
+        let model = terrain_until(DEFAULT_SEED, || {
+            checks.update(|n| n + 1);
+            false
+        })
+        .unwrap();
+        assert_eq!(checks.get(), 48 * 64 + 1);
+        assert_eq!(model.version(), 1);
+    }
+
+    #[test]
     fn island_scale_aircraft_routes_and_frozen_content() {
         let mut world = world(DEFAULT_SEED, DVec3::ZERO);
         assert_eq!(world.entities.len(), 5);

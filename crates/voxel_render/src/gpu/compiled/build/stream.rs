@@ -113,6 +113,22 @@ pub(super) struct Stream {
     build: Build,
 }
 
+fn admits_batch(used: u64, next: u64, yield_to_edit: bool) -> bool {
+    // One indivisible batch must progress, but always reserve a full wave for the foreground.
+    used + next < WAVE_BYTES && (!yield_to_edit || used == 0 || used + next <= WAVE_BYTES / 4)
+}
+
+#[test]
+fn edit_yields_only_whole_batches_and_preserves_the_hard_limit() {
+    let step = WAVE_BYTES / 4;
+    assert!(admits_batch(0, step + 1, true));
+    assert!(admits_batch(1, step - 1, true));
+    assert!(!admits_batch(step, 1, true));
+    assert!(admits_batch(step, 1, false));
+    assert!(!admits_batch(0, WAVE_BYTES, true));
+    assert!(!admits_batch(step, WAVE_BYTES - step, false));
+}
+
 type Completed = BTreeMap<u64, BTreeMap<DrawPageKey, ResidentPage>>;
 
 // Deadline-ordered prefixes: later work must not dilute earlier demand.
@@ -218,10 +234,11 @@ impl Workspace {
         mut ctx: BuildContext<'_>,
         targets: &Targets<'_>,
         entities: &BTreeMap<u64, super::super::ResidentEntity>,
+        foreground: bool,
     ) -> Result<Completed, CompiledSceneError> {
         // 取出后，当前 build 的几何和临时字节不会作为另一事务的预留重复计入。
         let mut stream = self.stream.take().unwrap_or_default();
-        let result = self.step(&mut ctx, &mut stream, targets, entities);
+        let result = self.step(&mut ctx, &mut stream, targets, entities, foreground);
         if result.is_err() {
             self.isolate(stream.build.waves);
         } else if !stream.entries.is_empty() {
@@ -261,6 +278,7 @@ impl Workspace {
         stream: &mut Stream,
         targets: &Targets<'_>,
         entities: &BTreeMap<u64, super::super::ResidentEntity>,
+        foreground: bool,
     ) -> Result<Completed, CompiledSceneError> {
         let idle = self.poll_stream(ctx, stream)?;
         let build = &mut stream.build;
@@ -343,6 +361,7 @@ impl Workspace {
             return Ok(completed);
         }
         pending.sort_unstable();
+        let yield_to_edit = foreground && targets[&pending[0].2].plan.predecessor.is_none();
         let limit = if targets[&pending[0].2].ticks_left.is_some() {
             let mut batches = 0;
             paced_limit(pending.iter().map(|&(_, _, id)| {
@@ -367,8 +386,7 @@ impl Workspace {
                 let end = (cursor.chunk + self.batch_chunks).min(chunks.len());
                 let (recipe, next) =
                     self.recipe((id, *key), &plan.source, &chunks[cursor.chunk..end], packed)?;
-                // 严格给前台留一个完整 64 MiB 波，避免两个满波刚好触及排他上限。
-                if bytes + next >= WAVE_BYTES {
+                if !admits_batch(bytes, next, yield_to_edit) {
                     break 'wave;
                 }
                 bytes += next;

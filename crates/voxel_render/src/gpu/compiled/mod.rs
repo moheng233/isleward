@@ -613,6 +613,7 @@ impl GpuScene {
             },
             targets,
             &self.entities,
+            changed,
         );
         self.stats.stream_waves += self.stats.compile_waves - before;
         self.stats.stream_batches += self.stats.compile_batches - batches;

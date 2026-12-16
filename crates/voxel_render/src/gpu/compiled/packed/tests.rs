@@ -76,6 +76,41 @@ fn mixed_block() -> Chunk {
 }
 
 #[test]
+fn tiled_neighbors_share_dense_bricks_only_within_the_same_snapshot() {
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    edit.set_block(I3::ZERO, Arc::new(mixed_block())).unwrap();
+    edit.publish();
+    let source = model.snapshot();
+    let mut batch = PackedBatch::default();
+    for axis in [I3::X, I3::Y, I3::Z] {
+        let keys = [I3::ONE + axis, I3::ONE];
+        batch
+            .tiled(keys.into_iter().map(|k| (source.as_ref(), k)), 2, &OPAQUE)
+            .unwrap();
+        assert_halos(&batch, &source, &keys, &OPAQUE);
+        assert_eq!(batch.payload_bytes(), (64 + 32) * 128);
+    }
+
+    let mut other = VoxelModel::empty();
+    let mut edit = other.begin_edit();
+    edit.set(I3::new(16, 8, 8), SLOPE_255).unwrap();
+    edit.publish();
+    let sibling = other.snapshot();
+    assert_eq!(source.version(), sibling.version());
+    let tiles = [
+        (source.as_ref(), I3::ONE),
+        (sibling.as_ref(), I3::ONE + I3::X),
+    ];
+    batch
+        .tiled(tiles.into_iter(), tiles.len(), &OPAQUE)
+        .unwrap();
+    assert_eq!(batch.payload_bytes(), (64 + 1) * 128);
+    assert_eq!(sample(&batch, 0, I3::X * 8), Some(FULL_0));
+    assert_eq!(sample(&batch, 1, I3::ZERO), Some(SLOPE_255));
+}
+
+#[test]
 fn uniform_and_air_are_inline_even_at_a_negative_page_corner() {
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();

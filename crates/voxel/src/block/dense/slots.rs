@@ -188,10 +188,15 @@ impl SymbolTable {
     }
 
     pub(crate) fn inc_valid(&mut self, sym: Symbol) -> (u16, bool) {
+        self.add_valid(sym, 1)
+    }
+
+    pub(crate) fn add_valid(&mut self, sym: Symbol, count: u16) -> (u16, bool) {
+        debug_assert!(count > 0);
         let Some(slot) = self.slot_of_valid(sym) else {
-            return (self.push_new((sym, 1)), true);
+            return (self.push_new((sym, count)), true);
         };
-        self.entry_mut(slot).1 += 1;
+        self.entry_mut(slot).1 += count;
         (slot, false)
     }
 

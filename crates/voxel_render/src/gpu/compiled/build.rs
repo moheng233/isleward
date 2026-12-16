@@ -17,7 +17,7 @@ use super::{
 use crate::{
     gpu::scene_shared::mesh::{
         Capacity, ChunkMeta, HALO_WORDS, MAX_QUADS, MAX_SLOPES, MeshBuffers, MeshCompiler,
-        MeshTimestampWrites,
+        MeshScratch, MeshTimestampWrites,
     },
     scene::MaterialBuildRules,
 };
@@ -120,6 +120,7 @@ pub(super) struct Workspace {
     batch_chunks: usize,
     max_binding: u64,
     input: BatchInput,
+    edit_scratch: Option<WaveScratch>,
     mode: WorkspaceMode,
     classes: [RenderClass; 256],
     wave_depth: usize,
@@ -133,6 +134,12 @@ pub(super) struct Workspace {
     isolated: Option<(u64, SubmissionTicket)>,
     #[cfg(test)]
     pub(super) force_capacity_fault: bool,
+}
+
+struct WaveScratch {
+    chunks: usize,
+    mesh: MeshScratch,
+    halo: Option<wgpu::Buffer>,
 }
 
 #[derive(Default)]
@@ -187,6 +194,7 @@ impl Workspace {
             batch_chunks,
             max_binding,
             input,
+            edit_scratch: None,
             mode: workspace_mode,
             classes: MaterialBuildRules::default().classes,
             wave_depth,
@@ -467,6 +475,30 @@ impl Workspace {
             }
         }
 
+        // Emit is the last reader on this queue. Compact still owns each batch's outputs.
+        let largest = recipes.iter().map(Recipe::len).max().unwrap();
+        let scratch = if let Some(saved) = self.edit_scratch.take().filter(|s| s.chunks == largest)
+        {
+            saved
+        } else {
+            let mesh = ctx
+                .compiler
+                .scratch(largest as u32)
+                .map_err(|e| CompiledSceneError::new(e.to_string()))?;
+            let halo = matches!(self.input, BatchInput::Packed { .. }).then(|| {
+                buffer(
+                    ctx.device,
+                    "GPU scene wave halo",
+                    largest as u64 * HALO_WORDS as u64 * WORD_BYTES,
+                    U::STORAGE,
+                )
+            });
+            WaveScratch {
+                chunks: largest,
+                mesh,
+                halo,
+            }
+        };
         let indexed = self.precise && !gated;
         let extra = if indexed {
             recipes.iter().map(Recipe::len).sum()
@@ -508,7 +540,14 @@ impl Workspace {
                 payload_bytes,
             } = self
                 .input
-                .encode(ctx.device, &mut compile, recipe, self.max_binding, &mut gpu)
+                .encode(
+                    ctx.device,
+                    &mut compile,
+                    recipe,
+                    self.max_binding,
+                    &mut gpu,
+                    scratch.halo.as_ref(),
+                )
                 .map_err(|error| job_error(recipe.key, error.0))?;
             let directory = buffer(
                 ctx.device,
@@ -540,7 +579,7 @@ impl Workspace {
                 capacity
             };
             ctx.compiler
-                .encode_with_timestamps(
+                .encode_batch(
                     &mut compile,
                     n,
                     capacity,
@@ -553,6 +592,7 @@ impl Workspace {
                                 emit_end_index,
                             }
                         }),
+                    Some(&scratch.mesh),
                 )
                 .map_err(|error| job_error(recipe.key, error))?;
             compile.copy_buffer_to_buffer(
@@ -591,6 +631,10 @@ impl Workspace {
                 n,
                 capacity,
             });
+        }
+        // Retain only pooled edits, never the much larger full-load working set.
+        if recipes.iter().all(|r| !r.tiles.is_empty()) {
+            self.edit_scratch = Some(scratch);
         }
         Ok(EncodedWave {
             commands: compile,
@@ -952,6 +996,7 @@ impl BatchInput {
         recipe: &Recipe<'_>,
         max_binding: u64,
         gpu: &mut GpuBatch,
+        gathered: Option<&wgpu::Buffer>,
     ) -> Result<InputBuffers, CompiledSceneError> {
         let n = recipe.len();
         let halo_words = n * HALO_WORDS;
@@ -986,25 +1031,20 @@ impl BatchInput {
                 }
                 let words = upload(device, "GPU scene packed Brick4", &batch.words);
                 let origins = upload(device, "GPU scene Node16 origins and tags", &batch.origins);
-                let halo = buffer(
-                    device,
-                    "GPU scene gathered halo",
-                    halo_words as u64 * WORD_BYTES,
-                    U::STORAGE,
-                );
+                let halo = gathered.expect("packed wave has a gather target");
                 // 同一命令流直接把 Gather 的输出交给 Compiler，不引入中间读回。
                 gather.encode(
                     encoder,
                     n as u32,
                     &words,
                     &origins,
-                    &halo,
+                    halo,
                     gpu.compute(Pass::Gather),
                 )?;
                 Ok(InputBuffers {
                     input_bytes: words.size() + origins.size(),
                     payload_bytes: batch.payload_bytes(),
-                    halo,
+                    halo: halo.clone(),
                     origins,
                 })
             }

@@ -57,6 +57,7 @@ impl PackedBatch {
         for (dst, &class) in self.words[4..DIRECTORY_START].iter_mut().zip(classes) {
             *dst = cell_word(Symbol::AIR, class);
         }
+        let mut previous: Option<(&ModelVersion, I3, I3)> = None;
         for (i, (snapshot, chunk)) in input.enumerate() {
             Draw::chunk_origin(chunk.to_array())
                 .map_err(|e| CompiledSceneError::new(e.to_string()))?;
@@ -71,11 +72,23 @@ impl PackedBatch {
                 ((grid.index(center) as i32) << 3) | a | b << 1 | c << 2,
             ]);
             let source = chunk * 2 - I3::ONE;
+            // A seam often dirties adjacent tiles. Only share their common bricks within the same snapshot.
+            let neighbor = previous.filter(|&(model, _, _)| std::ptr::eq(model, snapshot));
+            previous = Some((snapshot, source, tile));
             for z in 0..4 {
                 for y in 0..4 {
                     for x in 0..4 {
                         let d = I3::new(x, y, z);
                         let brick = source + d;
+                        let index = DIRECTORY_START + grid.index(tile + d);
+                        if let Some((_, base, prior)) = neighbor {
+                            let offset = brick - base;
+                            if offset.as_uvec3().max_element() < COVER_EDGE as u32 {
+                                self.words[index] =
+                                    self.words[DIRECTORY_START + grid.index(prior + offset)];
+                                continue;
+                            }
+                        }
                         let slot = brick.div_euclid(I3::splat(SLOT_BRICKS));
                         let word = match Source::lookup(snapshot, slot) {
                             Source::Inline(sym) => u32::from(sym),
@@ -85,7 +98,7 @@ impl PackedBatch {
                                 &mut self.words,
                             ),
                         };
-                        self.words[DIRECTORY_START + grid.index(tile + d)] = word;
+                        self.words[index] = word;
                     }
                 }
             }

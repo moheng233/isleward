@@ -451,26 +451,26 @@ fn fill_slot(slot: &mut Slot, ledger: &mut WorkLedger, b: I3, lmin: I3, lmax: I3
 /// 已有同符号体素跳过（与 [`ChunkEdit::set`] 的 no-op 语义一致）；
 /// 返回**实际变化体素**的块内边界（`None` = 无变化），供精确 AABB 记账。
 fn write_range(edit: &mut ChunkEdit, lmin: I3, lmax: I3, sym: Symbol) -> Option<(I3, I3)> {
-    let mut changed_min: Option<I3> = None;
-    let mut changed_max: Option<I3> = None;
+    let mut changed_min = I3::splat(i32::MAX);
+    let mut changed_max = I3::splat(i32::MIN);
+    let full_non_air_row = lmin.x == 0 && lmax.x == BLOCK_SIZE as i32 - 1 && !sym.is_air();
     for z in lmin.z..=lmax.z {
         for y in lmin.y..=lmax.y {
+            if full_non_air_row && edit.try_fill_empty_row(y as usize, z as usize, sym) {
+                changed_min = changed_min.min(I3::new(lmin.x, y, z));
+                changed_max = changed_max.max(I3::new(lmax.x, y, z));
+                continue;
+            }
             for x in lmin.x..=lmax.x {
                 if edit.set_valid(x as usize, y as usize, z as usize, sym) {
                     let p = I3::new(x, y, z);
-                    changed_min = Some(match changed_min {
-                        None => p,
-                        Some(m) => m.min(p),
-                    });
-                    changed_max = Some(match changed_max {
-                        None => p,
-                        Some(m) => m.max(p),
-                    });
+                    changed_min = changed_min.min(p);
+                    changed_max = changed_max.max(p);
                 }
             }
         }
     }
-    changed_min.zip(changed_max)
+    (changed_min.x <= changed_max.x).then_some((changed_min, changed_max))
 }
 
 /// 块内子区域记账：实际变化的体素边界并入 touched AABB；删除置 `cleared`；
@@ -953,6 +953,53 @@ impl<'m> ModelEdit<'m> {
 
     /// 放弃编辑：不发布，base 版本原样保留。
     pub fn discard(self) {}
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+    use crate::{MaterialId, STATE_COUNT, StateId};
+
+    #[test]
+    fn write_range_matches_scalar_edits_and_exact_changed_bounds() {
+        let base = Chunk::empty();
+        let mut batch = base.begin_edit();
+        let mut scalar = base.begin_edit();
+        let layers = (1..STATE_COUNT as u8)
+            .flat_map(|id| [0, 255].map(|material| (id, material)))
+            .enumerate()
+            .map(|(row, (id, material))| {
+                let y = (row % BLOCK_SIZE) as i32;
+                let z = (row / BLOCK_SIZE) as i32;
+                let sym = Symbol::new(StateId::from_u8(id).unwrap(), MaterialId(material));
+                (I3::new(0, y, z), I3::new(31, y, z), sym)
+            });
+        let edge = I3::new(0, 30, 31);
+        let after_layers = [
+            (edge + I3::X, edge + I3::X * 30, Symbol::cube(42)),
+            (edge, edge + I3::new(31, 1, 0), Symbol::cube(42)),
+            (edge, edge + I3::new(31, 1, 0), Symbol::cube(42)),
+            (I3::ZERO, I3::new(31, 0, 0), Symbol::AIR),
+            (edge + I3::X, edge + I3::X * 30, Symbol::AIR),
+        ];
+        for (min, max, sym) in layers.chain(after_layers) {
+            let mut expected: Option<(I3, I3)> = None;
+            for z in min.z..=max.z {
+                for y in min.y..=max.y {
+                    for x in min.x..=max.x {
+                        if scalar.set_valid(x as usize, y as usize, z as usize, sym) {
+                            let p = I3::new(x, y, z);
+                            expected =
+                                Some(expected.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
+                        }
+                    }
+                }
+            }
+            assert_eq!(write_range(&mut batch, min, max, sym), expected);
+            assert_eq!(batch.occupied(), scalar.occupied());
+        }
+        assert_eq!(batch.publish(), scalar.publish());
+    }
 }
 
 #[cfg(test)]

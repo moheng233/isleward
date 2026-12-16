@@ -102,6 +102,15 @@ impl ChunkEdit {
         true
     }
 
+    #[inline]
+    pub(crate) fn try_fill_empty_row(&mut self, y: usize, z: usize, sym: Symbol) -> bool {
+        let Some(inserted) = self.chunk.try_fill_empty_row(row_index(y, z), sym) else {
+            return false;
+        };
+        self.slots_dirty |= inserted;
+        true
+    }
+
     /// 复制—修改—发布 的"**发布**"步：版本戳 +1；若符号组成变化则重建
     /// 发射表。返回新的**不可变快照**——由区域表以引用计数指针原子交换进
     /// 槽位（本类型不持有该职责）。

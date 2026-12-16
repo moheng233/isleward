@@ -116,7 +116,7 @@ impl<'a> MeshBuffers<'a> {
     }
 }
 
-/// 调用方所有的查询槽：分别写在实际 count pass 开头和 emit pass 末尾。
+/// 调用方所有的查询槽：覆盖 count 到 emit 的三次派发。
 #[derive(Clone, Copy, Debug)]
 pub struct MeshTimestampWrites<'a> {
     pub query_set: &'a wgpu::QuerySet,
@@ -144,6 +144,11 @@ pub struct MeshCompiler {
     count: wgpu::ComputePipeline,
     allocate: wgpu::ComputePipeline,
     emit: wgpu::ComputePipeline,
+}
+
+pub(in crate::gpu) struct MeshScratch {
+    axis: wgpu::Buffer,
+    lanes: wgpu::Buffer,
 }
 
 impl MeshCompiler {
@@ -296,6 +301,30 @@ impl MeshCompiler {
         buffers: MeshBuffers<'_>,
         timestamps: Option<MeshTimestampWrites<'_>>,
     ) -> Result<(), Error> {
+        self.encode_batch(encoder, chunk_count, capacity, buffers, timestamps, None)
+    }
+
+    pub(in crate::gpu) fn scratch(&self, chunks: u32) -> Result<MeshScratch, Error> {
+        let n = u64::from(chunks);
+        let axis = words(n * u64::from(MAX_QUADS));
+        let lanes = words(n * u64::from(LANES));
+        check_storage_size(&self.limits, "axis scratch", axis)?;
+        check_storage_size(&self.limits, "lane scratch", lanes)?;
+        Ok(MeshScratch {
+            axis: storage(&self.device, "Chunk8 axis scratch", axis),
+            lanes: storage(&self.device, "Chunk8 slope lane prefixes", lanes),
+        })
+    }
+
+    pub(in crate::gpu) fn encode_batch(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        chunk_count: u32,
+        capacity: Capacity,
+        buffers: MeshBuffers<'_>,
+        timestamps: Option<MeshTimestampWrites<'_>>,
+        scratch: Option<&MeshScratch>,
+    ) -> Result<(), Error> {
         if chunk_count == 0 && timestamps.is_some() {
             return Err(Error("timestamp writes require a non-empty batch".into()));
         }
@@ -345,12 +374,26 @@ impl MeshCompiler {
             }
         }
 
-        let axis_bytes = words(n * u64::from(MAX_QUADS));
-        let lane_bytes = words(n * u64::from(LANES));
-        check_storage_size(limits, "axis scratch", axis_bytes)?;
-        check_storage_size(limits, "lane scratch", lane_bytes)?;
-        let scratch = storage(&self.device, "Chunk8 axis scratch", axis_bytes);
-        let lanes = storage(&self.device, "Chunk8 slope lane prefixes", lane_bytes);
+        let private;
+        let scratch = match scratch {
+            Some(shared) => shared,
+            None => {
+                private = self.scratch(chunk_count)?;
+                &private
+            }
+        };
+        let axis = checked_binding(
+            limits,
+            "axis scratch",
+            scratch.axis.as_entire_buffer_binding(),
+            words(n * u64::from(MAX_QUADS)),
+        )?;
+        let lanes = checked_binding(
+            limits,
+            "lane scratch",
+            scratch.lanes.as_entire_buffer_binding(),
+            words(n * u64::from(LANES)),
+        )?;
         let params = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -361,8 +404,8 @@ impl MeshCompiler {
         let bindings = [
             halo,
             self.lookup.as_entire_buffer_binding(),
-            scratch.as_entire_buffer_binding(),
-            lanes.as_entire_buffer_binding(),
+            axis,
+            lanes,
             directory,
             quads,
             slopes,
@@ -381,36 +424,25 @@ impl MeshCompiler {
             entries: &entries,
         });
 
-        let count_writes = timestamps.map(|writes| wgpu::ComputePassTimestampWrites {
+        let timestamp_writes = timestamps.map(|writes| wgpu::ComputePassTimestampWrites {
             query_set: writes.query_set,
             beginning_of_pass_write_index: Some(writes.count_begin_index),
-            end_of_pass_write_index: None,
-        });
-        let emit_writes = timestamps.map(|writes| wgpu::ComputePassTimestampWrites {
-            query_set: writes.query_set,
-            beginning_of_pass_write_index: None,
             end_of_pass_write_index: Some(writes.emit_end_index),
         });
-        for (label, pipeline, dispatch, timestamp_writes) in [
-            (
-                "Chunk8 count and axis scratch",
-                &self.count,
-                chunk_count,
-                count_writes,
-            ),
-            ("Chunk8 allocate exact ranges", &self.allocate, 1, None),
-            ("Chunk8 emit", &self.emit, chunk_count, emit_writes),
-        ] {
-            if dispatch == 0 {
-                continue;
-            }
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(dispatch, 1, 1);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Chunk8 count, allocate and emit"),
+            timestamp_writes,
+        });
+        pass.set_bind_group(0, &group, &[]);
+        if chunk_count != 0 {
+            pass.set_pipeline(&self.count);
+            pass.dispatch_workgroups(chunk_count, 1, 1);
+        }
+        pass.set_pipeline(&self.allocate);
+        pass.dispatch_workgroups(1, 1, 1);
+        if chunk_count != 0 {
+            pass.set_pipeline(&self.emit);
+            pass.dispatch_workgroups(chunk_count, 1, 1);
         }
         Ok(())
     }

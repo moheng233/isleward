@@ -15,6 +15,22 @@ struct Entity {
 @group(0) @binding(0) var<uniform> entity: Entity;
 @group(0) @binding(1) var<storage, read> templates: array<u32>;
 @group(1) @binding(0) var<storage, read> records: array<DrawRecord>;
+@group(1) @binding(1) var<storage, read> page1: array<DrawRecord>;
+@group(1) @binding(2) var<storage, read> page2: array<DrawRecord>;
+@group(1) @binding(3) var<storage, read> page3: array<DrawRecord>;
+
+// Only pure quad streams are concatenated. Exact binding sizes supply the prefix sums.
+fn load_quad(i: u32) -> DrawRecord {
+    let a = arrayLength(&records);
+    let b = a + arrayLength(&page1);
+    let c = b + arrayLength(&page2);
+    if i < b {
+        if i < a { return records[i]; }
+        return page1[i - a];
+    }
+    if i < c { return page2[i - b]; }
+    return page3[i - c];
+}
 
 struct VsOut {
     @builtin(position) @invariant clip: vec4f,
@@ -65,7 +81,7 @@ const REVERSED: array<u32, 6> = array<u32, 6>(0u, 2u, 1u, 3u, 5u, 4u);
 const LINE_VERTICES: array<u32, 6> = array<u32, 6>(0u, 1u, 1u, 2u, 2u, 0u);
 
 fn quad_vertex(vi: u32, ii: u32) -> VsOut {
-    let rec = records[ii];
+    let rec = load_quad(ii);
     let dir = (rec.word >> 18u) & 7u;
     if dir >= 6u {
         return degenerate();

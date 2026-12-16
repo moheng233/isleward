@@ -20,6 +20,8 @@ use crate::{
 mod frustum;
 #[cfg(test)]
 mod frustum_tests;
+mod packet;
+pub(super) use packet::pack;
 #[cfg(test)]
 #[path = "draw/tests.rs"]
 mod tests;
@@ -28,6 +30,7 @@ mod tests;
 pub(super) const RECORD_BYTES: u64 = 16;
 pub(super) const ENTITY_UNIFORM_BYTES: u64 = size_of::<FrameTransform>() as u64;
 const WORKGROUP_LANES: u32 = 64;
+const TRANSFORM_BANK_BYTES: u64 = 64 << 10;
 const TEMPLATE_LUT_WORDS: usize = TEMPLATE_SHAPES * TRIANGLES_PER_CELL;
 const COMPACT_WGSL: &str = include_str!("draw/compact.wgsl");
 const PULL_WGSL: &str = include_str!("draw/pull.wgsl");
@@ -56,7 +59,7 @@ pub(super) struct CompactBuffers<'a> {
 
 /// Per-entity camera-rebasing parameters; preflight does not enqueue any GPU writes.
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub(super) struct FrameTransform {
     relative_voxel_to_clip: [[f32; 4]; 4],
     local_to_world_normal: [[f32; 4]; 3],
@@ -99,28 +102,83 @@ impl FrameTransform {
     }
 }
 
+#[derive(Default)]
 pub(super) struct EntityDraw {
-    uniform: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    slot: usize,
     transform: FrameTransform,
 }
 
 impl EntityDraw {
-    pub(super) fn update(&mut self, queue: &wgpu::Queue, transform: &FrameTransform) {
-        self.transform = *transform;
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(transform));
-    }
-
     pub(super) fn page_test(&self, cull: bool) -> impl Fn([i32; 3]) -> bool {
         let planes = cull.then(|| frustum::Frustum::new(&self.transform));
         move |key| planes.as_ref().is_none_or(|f| f.intersects(key))
     }
 }
 
-/// The bind group retains the compact storage buffer for this immutable page.
+struct TransformTable {
+    stride: usize,
+    capacity: usize,
+    banks: Vec<wgpu::Buffer>,
+    bindings: Vec<wgpu::BindGroup>,
+    bytes: Vec<u8>,
+}
+
+impl TransformTable {
+    fn new(limits: &wgpu::Limits) -> Self {
+        let alignment = u64::from(limits.min_uniform_buffer_offset_alignment);
+        let stride = ENTITY_UNIFORM_BYTES.next_multiple_of(alignment);
+        let size = TRANSFORM_BANK_BYTES.min(limits.max_buffer_size);
+        Self {
+            stride: stride as usize,
+            capacity: (1 + (size - ENTITY_UNIFORM_BYTES) / stride) as usize,
+            banks: Vec::new(),
+            bindings: Vec::new(),
+            bytes: Vec::new(),
+        }
+    }
+
+    fn span(&self, slots: usize) -> usize {
+        (slots - 1) * self.stride + size_of::<FrameTransform>()
+    }
+
+    fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        template_lut: &wgpu::Buffer,
+        len: usize,
+    ) {
+        let count = len.div_ceil(self.capacity);
+        let size = self.span(self.capacity) as u64;
+        // Bindings follow physical slots, not entity identities. Keep the last bank's hot slots.
+        self.bindings.truncate(count * self.capacity);
+        self.banks.resize_with(count, || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Chunk8 camera rebases"),
+                size,
+                usage: U::UNIFORM | U::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        for slot in self.bindings.len()..len {
+            let binding = wgpu::BufferBinding {
+                buffer: &self.banks[slot / self.capacity],
+                offset: (slot % self.capacity * self.stride) as u64,
+                size: NonZeroU64::new(ENTITY_UNIFORM_BYTES),
+            };
+            self.bindings.push(bind_group(
+                device,
+                "Chunk8 entity draw",
+                layout,
+                [binding, template_lut.as_entire_buffer_binding()],
+            ));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct BatchDraw {
-    bind: wgpu::BindGroup,
+    span: packet::Span,
     quads: u32,
     records: u32,
     indirect: Option<(wgpu::Buffer, u64)>,
@@ -139,8 +197,11 @@ impl BatchDraw {
 
     pub(super) fn gated(&self, args: &wgpu::Buffer, index: usize) -> Self {
         Self {
+            // Indirect selection addresses this page from zero, even for a packed predecessor.
+            span: self.span.isolated(),
+            quads: self.quads,
+            records: self.records,
             indirect: Some((args.clone(), index as u64 * 64)),
-            ..self.clone()
         }
     }
 }
@@ -160,6 +221,7 @@ pub(super) struct Draw {
     compact: wgpu::ComputePipeline,
     select: wgpu::ComputePipeline,
     entity_layout: wgpu::BindGroupLayout,
+    transforms: TransformTable,
     batch_layout: wgpu::BindGroupLayout,
     render_layout: wgpu::PipelineLayout,
     pull: wgpu::ShaderModule,
@@ -250,7 +312,9 @@ impl Draw {
         });
         let batch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Chunk8 batch draw bindings"),
-            entries: &[buffer_entry(0, S::VERTEX, read_storage, RECORD_BYTES)],
+            entries: &std::array::from_fn::<_, { packet::WIDTH }, _>(|i| {
+                buffer_entry(i as u32, S::VERTEX, read_storage, RECORD_BYTES)
+            }),
         });
         let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Chunk8 draw pipeline layout"),
@@ -266,6 +330,7 @@ impl Draw {
         let fill = pipelines(device, &render_layout, &pull, false);
         Ok(Self {
             device: device.clone(),
+            transforms: TransformTable::new(&limits),
             limits,
             compact_layout,
             compact,
@@ -294,26 +359,39 @@ impl Draw {
         self.wire_enabled = enabled;
     }
 
-    pub(super) fn create_entity(&self) -> EntityDraw {
-        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Chunk8 entity camera rebase"),
-            size: ENTITY_UNIFORM_BYTES,
-            usage: U::UNIFORM | U::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind = bind_group(
+    pub(super) fn upload_transforms<'a>(
+        &mut self,
+        queue: &wgpu::Queue,
+        mut entities: impl ExactSizeIterator<Item = (&'a mut EntityDraw, &'a FrameTransform)>,
+    ) {
+        bootstarp_render::profile_zone!("Scene.UploadTransforms");
+        let table = &mut self.transforms;
+        table.resize(
             &self.device,
-            "Chunk8 entity draw",
             &self.entity_layout,
-            [
-                uniform.as_entire_buffer_binding(),
-                self.template_lut.as_entire_buffer_binding(),
-            ],
+            &self.template_lut,
+            entities.len(),
         );
-        EntityDraw {
-            uniform,
-            bind,
-            transform: FrameTransform::zeroed(),
+        bootstarp_render::profile_plot!("Transform writes", table.banks.len());
+        bootstarp_render::profile_plot!(
+            "Transform upload bytes",
+            entities.len() * table.stride
+                - table.banks.len() * (table.stride - size_of::<FrameTransform>())
+        );
+        for (bank, uniform) in table.banks.iter().enumerate() {
+            let n = entities.len().min(table.capacity);
+            let bytes = table.span(n);
+            if table.bytes.len() < bytes {
+                table.bytes.resize(bytes, 0);
+            }
+            for (i, (entity, transform)) in entities.by_ref().take(n).enumerate() {
+                entity.slot = bank * table.capacity + i;
+                entity.transform = *transform;
+                let offset = i * table.stride;
+                table.bytes[offset..offset + size_of::<FrameTransform>()]
+                    .copy_from_slice(bytemuck::bytes_of(transform));
+            }
+            queue.write_buffer(uniform, 0, &table.bytes[..bytes]);
         }
     }
 
@@ -474,12 +552,7 @@ impl Draw {
             u64::from(n.max(1)) * RECORD_BYTES,
         )?;
         Ok(BatchDraw {
-            bind: bind_group(
-                &self.device,
-                "Chunk8 draw batch",
-                &self.batch_layout,
-                [records],
-            ),
+            span: packet::Span::new(records),
             quads: totals.quads,
             records: n,
             indirect: None,
@@ -492,7 +565,7 @@ impl Draw {
         target: &GBuffer,
         batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-    ) {
+    ) -> (usize, usize) {
         let colors = target.color_attachments(wgpu::Color::BLACK);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Compiled voxel scene"),
@@ -503,15 +576,19 @@ impl Draw {
             multiview_mask: None,
         });
         let linear = matches!(self.mode, super::DrawMode::Linear | super::DrawMode::Both);
-        draw_streams(&mut pass, &self.fill, batches.clone(), linear);
+        let (direct, bindings) = draw_streams(&mut pass, &self.fill, self, batches.clone(), linear);
+        bootstarp_render::profile_plot!("Draw direct calls", direct);
+        bootstarp_render::profile_plot!("Draw record bindings", bindings);
         if self.wire_enabled {
             draw_streams(
                 &mut pass,
                 self.wire.as_ref().expect("enabled wireframe"),
+                self,
                 batches,
                 linear,
             );
         }
+        (direct, bindings)
     }
 }
 
@@ -757,10 +834,13 @@ fn direct_quads(vertices: u32, quads: u32, linear: bool) -> (u32, u32) {
 
 fn draw_streams<'a>(
     pass: &mut wgpu::RenderPass<'_>,
-    pipelines: &'a Pipelines,
+    pipelines: &Pipelines,
+    draw: &Draw,
     batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
     linear: bool,
-) {
+) -> (usize, usize) {
+    let mut direct = 0;
+    let mut bindings = 0;
     for template in [false, true] {
         let (pipeline, vertices) = if template {
             (&pipelines.template, pipelines.template_vertices)
@@ -769,9 +849,10 @@ fn draw_streams<'a>(
         } else {
             (&pipelines.quad, pipelines.quad_vertices)
         };
-        pass.set_pipeline(pipeline);
         let mut previous = None;
-        for (entity, batch) in batches.clone() {
+        let mut bound = None;
+        let mut stream = batches.clone().peekable();
+        while let Some((entity, batch)) = stream.next() {
             let instances = if template {
                 batch.quads..batch.records
             } else {
@@ -780,23 +861,44 @@ fn draw_streams<'a>(
             if instances.is_empty() {
                 continue;
             }
-            if !previous.is_some_and(|prior| std::ptr::eq(prior, entity)) {
-                pass.set_bind_group(0, &entity.bind, &[]);
-                previous = Some(entity);
+            if previous.is_none() {
+                pass.set_pipeline(pipeline);
             }
-            pass.set_bind_group(1, &batch.bind, &[]);
+            if previous != Some(entity.slot) {
+                pass.set_bind_group(0, &draw.transforms.bindings[entity.slot], &[]);
+                previous = Some(entity.slot);
+            }
+            let bind = batch.span.binding(draw);
+            if bound != Some(bind) {
+                pass.set_bind_group(1, bind, &[]);
+                bound = Some(bind);
+                bindings += 1;
+            }
             if let Some((args, start)) = &batch.indirect {
                 let edges = pipelines.quad_vertices == 12;
                 pass.draw_indirect(
                     args,
                     start + u64::from(edges) * 32 + u64::from(template) * 16,
                 );
-            } else if template {
-                pass.draw(0..vertices, instances);
-            } else {
-                let (count, n) = direct_quads(vertices, batch.quads, linear);
-                pass.draw(0..count, 0..n);
+                continue;
             }
+            direct += 1;
+            if template {
+                pass.draw(0..vertices, instances);
+                continue;
+            }
+            let first = batch.span.first;
+            let mut end = first + batch.quads;
+            while let Some((next_entity, next)) = stream.peek()
+                && entity.slot == next_entity.slot
+                && batch.span.continues(&next.span, end)
+            {
+                end += next.quads;
+                stream.next();
+            }
+            let (count, n) = direct_quads(vertices, end - first, linear);
+            pass.draw(0..count, first..first + n);
         }
     }
+    (direct, bindings)
 }

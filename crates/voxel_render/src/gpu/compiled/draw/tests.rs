@@ -1,12 +1,17 @@
 use super::*;
 use crate::gpu::{
+    compiled::{GpuScene, SceneEntity, StreamPlan},
     scene_shared::mesh::{
         CAPACITY_FAULT, Capacity, HALO_WORDS, MeshBuffers, MeshCompiler, cell_word, octant_word,
     },
     test_support::headless::HeadlessContext,
 };
+use bootstarp_render::scene::LogicalEntityId;
 use glam::DQuat;
-use voxel::{Shape, Symbol, surface_ir::codec::RenderClass};
+use voxel::{I3, Shape, Symbol, VoxelModel, surface_ir::codec::RenderClass};
+
+#[path = "tests/packets.rs"]
+mod packets;
 
 #[test]
 fn signed_grid_camera_preflight() {
@@ -68,7 +73,7 @@ fn compiled_draw_wgsl_validates() {
 #[test]
 fn gpu_pulls_high_geometry_and_triangle_index_with_material_255() {
     let ctx = HeadlessContext::create().unwrap();
-    let draw = Draw::new(&ctx.device).unwrap();
+    let mut draw = Draw::new(&ctx.device).unwrap();
     let shape = Shape::InnerCornerPosYSpin3.as_u8();
     let (triangle, tri) = SHAPE_TEMPLATES[usize::from(shape)]
         .triangles
@@ -108,16 +113,14 @@ fn gpu_pulls_high_geometry_and_triangle_index_with_material_255() {
         .sum::<DVec3>()
         / 3.0;
     let eye = center * METERS_PER_VOXEL - forward;
-    let mut entity = draw.create_entity();
-    entity.update(
-        &ctx.queue,
-        &FrameTransform::new(
-            RigidPose::default(),
-            eye,
-            camera_relative_ortho(forward, up),
-        )
-        .unwrap(),
-    );
+    let mut entity = EntityDraw::default();
+    let transform = FrameTransform::new(
+        RigidPose::default(),
+        eye,
+        camera_relative_ortho(forward, up),
+    )
+    .unwrap();
+    draw.upload_transforms(&ctx.queue, std::iter::once((&mut entity, &transform)));
     let target = GBuffer::new(&ctx.device, 64, 64);
     render(&ctx, &draw, &entity, &batch, &target);
 
@@ -174,6 +177,149 @@ fn camera_relative_ortho(forward: DVec3, up: DVec3) -> DMat4 {
         (-forward / 16.0).extend(1.0),
         DVec3::ZERO.extend(1.0),
     )
+}
+
+fn cube(material: u8) -> VoxelModel {
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    edit.set(I3::ZERO, Symbol::from_geometry(1, material))
+        .unwrap();
+    edit.publish();
+    model
+}
+
+fn pose(x: f64) -> RigidPose {
+    RigidPose::new(DVec3::X * (x * METERS_PER_VOXEL), DQuat::IDENTITY).unwrap()
+}
+
+fn materials(ctx: &HeadlessContext, scene: &GpuScene) -> [u8; 4] {
+    let target = GBuffer::new(&ctx.device, 64, 64);
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    scene.draw(&mut enc, &target);
+    ctx.submit([enc.finish()]);
+    let albedo = texture(ctx, &target, 0);
+    [12, 28, 44, 60].map(|x| albedo[(32 * 64 + x) * 4 + 3])
+}
+
+#[test]
+fn transform_slots_follow_residents_across_banks_reordering_and_removal() {
+    let ctx = HeadlessContext::create().unwrap();
+    let mut scene = GpuScene::new(&ctx.device).unwrap();
+    let capacity = scene.draw.transforms.capacity;
+    let (shared, other, empty) = (cube(7), cube(47), VoxelModel::empty());
+    let mut entities: Vec<_> = (0..=capacity)
+        .map(|i| SceneEntity {
+            id: LogicalEntityId(i as u64 + 1),
+            model: &empty,
+            pose: RigidPose::default(),
+        })
+        .collect();
+    for (i, model, x) in [
+        (0, &shared, -3.),
+        (capacity - 1, &other, -1.),
+        (capacity, &shared, 1.),
+    ] {
+        entities[i].model = model;
+        entities[i].pose = pose(x);
+    }
+    let prepare = |scene: &mut GpuScene, entities: &[SceneEntity<'_>]| {
+        scene.prepare(
+            &ctx.device,
+            &ctx.queue,
+            entities,
+            DVec3::new(0., 0.0625, 1.),
+            camera_relative_ortho(-DVec3::Z, DVec3::Y),
+        )
+    };
+    prepare(&mut scene, &entities).unwrap();
+    assert_eq!(scene.draw.transforms.banks.len(), 2);
+    assert_eq!(materials(&ctx, &scene), [7, 47, 7, 255]);
+    let cold = scene.stats();
+    entities.reverse();
+    entities[0].pose = pose(3.);
+    entities[1].pose = pose(1.);
+    prepare(&mut scene, &entities).unwrap();
+    assert_eq!(scene.stats(), cold);
+    assert_eq!(materials(&ctx, &scene), [7, 255, 47, 7]);
+
+    prepare(&mut scene, &entities[..capacity]).unwrap();
+    assert_eq!(scene.draw.transforms.banks.len(), 1);
+    assert_eq!(materials(&ctx, &scene), [255, 255, 47, 7]);
+    entities[0].pose = pose(-1.);
+    scene.geometry_budget = 0;
+    assert!(
+        prepare(&mut scene, &entities)
+            .unwrap_err()
+            .to_string()
+            .contains("geometry budget")
+    );
+    assert_eq!(materials(&ctx, &scene), [255, 255, 47, 7]);
+    scene.geometry_budget = super::super::GEOMETRY_BUDGET;
+    scene.retry_failed();
+    prepare(&mut scene, &entities).unwrap();
+    assert_eq!(materials(&ctx, &scene), [7, 7, 47, 255]);
+    prepare(&mut scene, &[]).unwrap();
+    assert!(scene.draw.transforms.banks.is_empty());
+    assert!(scene.draw.transforms.bindings.is_empty());
+    assert_eq!(materials(&ctx, &scene), [255; 4]);
+}
+
+#[test]
+fn failed_stream_keeps_old_geometry_at_current_pose_then_rebinds_on_publication() {
+    let ctx = HeadlessContext::create().unwrap();
+    let mut scene = GpuScene::new(&ctx.device).unwrap();
+    let eye = DVec3::new(0., 0.0625, 1.);
+    let projection = camera_relative_ortho(-DVec3::Z, DVec3::Y);
+    let old = cube(7);
+    let mut next = old.clone();
+    let mut edit = next.begin_edit();
+    edit.set(I3::ZERO, Symbol::from_geometry(1, 47)).unwrap();
+    edit.publish();
+    let id = LogicalEntityId(12);
+    let mut entity = SceneEntity {
+        id,
+        model: &old,
+        pose: pose(-3.),
+    };
+    scene
+        .prepare(
+            &ctx.device,
+            &ctx.queue,
+            std::slice::from_ref(&entity),
+            eye,
+            projection,
+        )
+        .unwrap();
+    let plan = StreamPlan::new(&next);
+    entity.model = &next;
+    let step = |scene: &mut GpuScene, entity: &SceneEntity<'_>| {
+        scene.prepare_streaming(
+            &ctx.device,
+            &ctx.queue,
+            std::slice::from_ref(entity),
+            eye,
+            projection,
+            (id, &plan),
+        )
+    };
+    scene.workspace.force_capacity_fault = true;
+    entity.pose = pose(-1.);
+    assert!(!step(&mut scene, &entity).unwrap());
+    assert_eq!(materials(&ctx, &scene), [255, 7, 255, 255]);
+    entity.pose = pose(1.);
+    let fault = step(&mut scene, &entity).unwrap_err();
+    assert_eq!(scene.stats().last_gpu_faults, CAPACITY_FAULT);
+    assert_eq!(materials(&ctx, &scene), [255, 255, 7, 255]);
+    entity.pose = pose(3.);
+    assert_eq!(step(&mut scene, &entity), Err(fault));
+    assert_eq!(materials(&ctx, &scene), [255, 255, 255, 7]);
+    scene.workspace.force_capacity_fault = false;
+    scene.retry_failed();
+    assert!(!step(&mut scene, &entity).unwrap());
+    assert_eq!(materials(&ctx, &scene), [255, 255, 255, 7]);
+    entity.pose = pose(-3.);
+    assert!(step(&mut scene, &entity).unwrap());
+    assert_eq!(materials(&ctx, &scene), [47, 255, 255, 255]);
 }
 
 fn storage(ctx: &HeadlessContext, label: &str, size: u64, extra: U) -> wgpu::Buffer {
@@ -316,11 +462,9 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
     let pose = RigidPose::new(DVec3::new(1e12, -1e12, 1e12), rotation).unwrap();
     let eye = pose.transform_point(DVec3::new(f64::from(X), -7.5, 5.25) * METERS_PER_VOXEL);
     let view_projection = camera_relative_ortho(-DVec3::Z, rotation * DVec3::Y);
-    let mut entity = draw.create_entity();
-    entity.update(
-        &ctx.queue,
-        &FrameTransform::new(pose, eye, view_projection).unwrap(),
-    );
+    let mut entity = EntityDraw::default();
+    let transform = FrameTransform::new(pose, eye, view_projection).unwrap();
+    draw.upload_transforms(&ctx.queue, std::iter::once((&mut entity, &transform)));
     let mut target = GBuffer::new(&ctx.device, 64, 64);
     render(&ctx, &draw, &entity, &batch, &target);
 
@@ -356,10 +500,8 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
     // A high pixel in its low-X half is inside; the high-X half is empty there.
     let eye = pose.transform_point(DVec3::new(f64::from(X), -13.25, 0.5) * METERS_PER_VOXEL);
     let view_projection = camera_relative_ortho(rotation * DVec3::Y, DVec3::Z);
-    entity.update(
-        &ctx.queue,
-        &FrameTransform::new(pose, eye, view_projection).unwrap(),
-    );
+    let transform = FrameTransform::new(pose, eye, view_projection).unwrap();
+    draw.upload_transforms(&ctx.queue, std::iter::once((&mut entity, &transform)));
     render(&ctx, &draw, &entity, &batch, &target);
     let a = texture(&ctx, &target, 0);
     let pixel = |x: usize, y: usize| &a[(y * 64 + x) * 4..][..4];

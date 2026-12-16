@@ -237,12 +237,8 @@ impl Workspace {
         ctx: &mut BuildContext<'_>,
         stream: &mut Stream,
     ) -> Result<bool, CompiledSceneError> {
-        if let Some((_, ticket)) = &mut self.isolated {
-            ticket.track(ctx.queue);
-            if !ticket.try_complete() && !poll(ctx)? && !ticket.try_complete() {
-                return Ok(false);
-            }
-            self.isolated = None;
+        if !self.poll_isolation(ctx)? {
+            return Ok(false);
         }
         self.poll_compacts(ctx)?;
         let build = &mut stream.build;

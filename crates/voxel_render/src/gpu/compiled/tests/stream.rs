@@ -289,6 +289,47 @@ fn staged_edit_holds_until_exact_cpu_commit_then_merges_without_recompile() {
 }
 
 #[test]
+fn completed_cancelled_stream_does_not_force_the_next_edit_to_wait() {
+    let gpu = HeadlessContext::create().unwrap();
+    let mut scene = GpuScene::new(&gpu.device).unwrap();
+    let (mut ship, mut other) = (single_voxel(), single_voxel());
+    let pose = RigidPose::default();
+    preparation(&gpu, &mut scene, &inputs(&ship, &other, pose)).unwrap();
+
+    let mut edit = ship.begin_edit();
+    edit.set(I3::splat(4), SOLID).unwrap();
+    let plan = StreamPlan::for_edit(SHIP, &edit.prepare().unwrap());
+    assert!(!background_step(&gpu, &mut scene, &ship, &other, &plan).unwrap());
+    device_wait(&gpu);
+    assert!(!background_step(&gpu, &mut scene, &ship, &other, &plan).unwrap());
+    assert!(scene.awaiting_commit(SHIP));
+    preparation(&gpu, &mut scene, &inputs(&ship, &other, pose)).unwrap();
+    assert!(!scene.awaiting_commit(SHIP));
+    device_wait(&gpu);
+
+    let before = scene.stats();
+    paint(&mut other, &[(I3::splat(4), SOLID)]);
+    scene
+        .prepare_gated(
+            &gpu.device,
+            &gpu.queue,
+            &inputs(&ship, &other, pose),
+            DVec3::ZERO,
+            DMat4::IDENTITY,
+            None,
+        )
+        .unwrap();
+    let after = scene.stats();
+    assert_eq!(after.gate_fallback, None);
+    assert_eq!(after.gate_submitted, before.gate_submitted + 1);
+    assert_eq!(after.compile_waits, before.compile_waits);
+    assert_eq!(scene.draw_revision(OTHER), Some(other.version()));
+    scene.finish_edits(&gpu.queue).unwrap();
+    assert_eq!(scene.published_revision(OTHER), Some(other.version()));
+    assert_eq!(scene.published_revision(SHIP), Some(ship.version()));
+}
+
+#[test]
 fn staged_edit_cancel_rejects_sibling_and_late_removal_keeps_unmodified_pages() {
     let gpu = HeadlessContext::create().unwrap();
     let mut scene = GpuScene::new(&gpu.device).unwrap();

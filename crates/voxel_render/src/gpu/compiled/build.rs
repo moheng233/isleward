@@ -816,6 +816,18 @@ impl Workspace {
         Ok(())
     }
 
+    fn poll_isolation(&mut self, ctx: &mut BuildContext<'_>) -> Result<bool, CompiledSceneError> {
+        let Some((_, ticket)) = &mut self.isolated else {
+            return Ok(true);
+        };
+        ticket.track(ctx.queue);
+        if !ticket.try_complete() && !poll(ctx)? && !ticket.try_complete() {
+            return Ok(false);
+        }
+        self.isolated = None;
+        Ok(true)
+    }
+
     fn isolate(&mut self, waves: VecDeque<InFlight<SubmittedWave>>) {
         let mut last = self
             .compacts

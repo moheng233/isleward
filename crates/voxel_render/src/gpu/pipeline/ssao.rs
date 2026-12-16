@@ -1,6 +1,9 @@
 //! Half-resolution, frame-local ambient occlusion. No history or geometry inputs.
 use super::*;
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;
+
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 pub(super) struct Ssao {

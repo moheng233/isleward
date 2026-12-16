@@ -202,6 +202,10 @@ struct ResidentEntity {
 }
 
 impl ResidentEntity {
+    fn pack_draws(&mut self) {
+        draw::pack(self.pages.values_mut().flat_map(|page| &mut page.batches));
+    }
+
     fn matches(&self, source: &Arc<ModelVersion>) -> bool {
         self.revision == source.version() && self.source.as_ptr() == Arc::as_ptr(source)
     }
@@ -557,13 +561,24 @@ impl GpuScene {
                 self.stream_failed = Some(FailedRequest::for_stream(&targets, error));
             }
             self.prepare_foreground(queue, &frame, &targets, gated)?;
-        } else {
-            for (id, request) in &frame {
-                if let Some(entity) = self.entities.get_mut(id) {
-                    entity.draw.update(queue, &request.transform);
-                }
-            }
         }
+        // A stream failure still leaves the foreground and old residents drawable at today's poses.
+        let result = self.advance_stream(queue, &targets, changed);
+        self.draw.upload_transforms(
+            queue,
+            self.entities
+                .iter_mut()
+                .map(|(id, entity)| (&mut entity.draw, &frame[id].transform)),
+        );
+        result
+    }
+
+    fn advance_stream(
+        &mut self,
+        queue: &wgpu::Queue,
+        targets: &Targets<'_>,
+        changed: bool,
+    ) -> Result<bool, CompiledSceneError> {
         if targets.is_empty() {
             return Ok(true);
         }
@@ -587,7 +602,7 @@ impl GpuScene {
         }
         let result = self.workspace.advance(
             BuildContext {
-                device,
+                device: &self.device,
                 queue,
                 compiler: &self.compiler,
                 draw: &self.draw,
@@ -596,7 +611,7 @@ impl GpuScene {
                     - self.workspace.trim_bytes()
                     - self.gate.as_ref().map_or(0, |g| g.bytes * 2),
             },
-            &targets,
+            targets,
             &self.entities,
         );
         self.stats.stream_waves += self.stats.compile_waves - before;
@@ -604,7 +619,7 @@ impl GpuScene {
         self.stats.stream_chunks += self.stats.compiled_chunks - chunks;
         let completed = result.inspect_err(|error| {
             self.stats.faults += 1;
-            self.stream_failed = Some(FailedRequest::for_stream(&targets, error.clone()));
+            self.stream_failed = Some(FailedRequest::for_stream(targets, error.clone()));
         })?;
         if completed.is_empty() {
             return Ok(false);
@@ -622,8 +637,6 @@ impl GpuScene {
                 resident.retained = self.workspace.precise.then(|| plan.source.clone());
                 resident.revision = plan.source.version();
             } else {
-                let mut draw = self.draw.create_entity();
-                draw.update(queue, &frame[&id].transform);
                 self.entities.insert(
                     id,
                     ResidentEntity {
@@ -631,10 +644,11 @@ impl GpuScene {
                         source: Arc::downgrade(&plan.source),
                         revision: plan.source.version(),
                         pages,
-                        draw,
+                        draw: EntityDraw::default(),
                     },
                 );
             }
+            self.entities.get_mut(&id).unwrap().pack_draws();
         }
         self.refresh_stats();
         self.stream_failed = None;
@@ -660,9 +674,6 @@ impl GpuScene {
                 if self.gate.is_none() {
                     self.entities.retain(|id, _| frame.contains_key(id));
                     self.publish(changes);
-                }
-                for (id, entity) in &mut self.entities {
-                    entity.draw.update(queue, &frame[id].transform);
                 }
                 self.failed = None;
                 Ok(())
@@ -847,7 +858,7 @@ impl GpuScene {
                 source: Arc::downgrade(&change.source),
                 revision: change.source.version(),
                 pages: BTreeMap::new(),
-                draw: self.draw.create_entity(),
+                draw: EntityDraw::default(),
             });
             if change.replace {
                 resident.pages.clear();
@@ -862,6 +873,7 @@ impl GpuScene {
             resident.source = Arc::downgrade(&change.source);
             resident.retained = self.workspace.precise.then(|| change.source.clone());
             resident.revision = change.source.version();
+            resident.pack_draws();
         }
         self.refresh_stats();
     }

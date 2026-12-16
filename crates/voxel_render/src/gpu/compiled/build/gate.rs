@@ -43,7 +43,7 @@ impl Workspace {
             Ok(None)
         };
         let (slots, background) = self.stream_reservation();
-        if self.isolated.is_some() {
+        if !self.poll_isolation(&mut ctx)? {
             return fallback(ctx.stats, GateFallback::Isolated);
         }
         if slots >= self.wave_depth {

@@ -20,7 +20,7 @@ use bootstarp_render::{
         keyboard::{KeyCode, PhysicalKey},
     },
 };
-use voxel_render::gpu::{ViewTiming, VoxelView, compiled::GpuScene};
+use voxel_render::gpu::{AntiAliasing, ViewTiming, VoxelView, compiled::GpuScene};
 pub(super) const WARMUP_LIMIT: Duration = Duration::from_secs(120);
 const SURFACE_STALL_LIMIT: Duration = Duration::from_secs(120);
 pub(super) const FINAL_GPU_WAIT: Duration = Duration::from_secs(10);
@@ -118,12 +118,16 @@ pub(super) struct FixedOutput {
 }
 
 impl FixedOutput {
-    pub fn new(device: &wgpu::Device, target: CaptureTarget) -> Self {
+    pub fn new(device: &wgpu::Device, target: CaptureTarget, aa: AntiAliasing) -> Self {
         Self {
-            view: VoxelView::new(device, FORMAT, WIDTH, HEIGHT),
+            view: VoxelView::new_with_aa(device, FORMAT, WIDTH, HEIGHT, aa),
             profile: Default::default(),
             target,
         }
+    }
+
+    pub fn anti_aliasing(&self) -> AntiAliasing {
+        self.view.anti_aliasing()
     }
 
     pub fn encode(
@@ -140,9 +144,9 @@ impl FixedOutput {
         });
         let begin = timing.and_then(|timing| timing.render_begin(frame_slot));
         let end = timing.and_then(|timing| timing.render_end(frame_slot));
-        // Offscreen and final warmup end at lighting, before optional overlays.
+        // Offscreen and final warmup end at the voxel view output, before optional overlays.
         // A window frame also measures the overlay and final blit.
-        let (lighting_end, blit_end) = if surface.is_some() {
+        let (view_end, blit_end) = if surface.is_some() {
             (None, end)
         } else {
             (end, None)
@@ -164,7 +168,7 @@ impl FixedOutput {
             &mut gpu,
             ViewTiming {
                 begin,
-                end: lighting_end,
+                end: view_end,
             },
         );
         if let Some(overlay) = overlay {

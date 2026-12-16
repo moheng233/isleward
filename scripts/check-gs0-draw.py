@@ -48,6 +48,12 @@ def read_run(root, key):
         gpu[row['name']].append(float(row['GPU execution time']) / 1e6)
     for name in ('GPU.GBuffer', 'GPU.SSAO', 'GPU.LightingAO', 'GPU.Select'):
         require(len(gpu[name]) == (18 if name == 'GPU.Select' else 362), name)
+    aa = header.get('aa', 'off')  # Older captures predate the AA passes.
+    require(aa in ('off', 'fxaa', 'smaa'), 'unrecognized AA mode')
+    for mode, names in [('fxaa', ['GPU.FXAA']),
+                        ('smaa', ['GPU.SMAA.Edges', 'GPU.SMAA.Weights', 'GPU.SMAA.Blend'])]:
+        for name in names:
+            require(len(gpu[name]) == (362 if aa == mode else 0), f'{aa}: {name}')
     plots = {p: [] for p in PLOTS}
     for row in csv.DictReader(text('-plots.csv').splitlines()):
         if row['name'] in plots:

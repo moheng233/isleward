@@ -40,16 +40,26 @@ fn default_ao_and_resize_rebind_both_lighting_modes_without_recompilation() {
     let format = TextureFormat::Rgba8UnormSrgb;
     let mut view = VoxelView::new(d, format, 65, 47);
     assert!(view.ao_enabled);
-    for (w, h, ao) in [
-        (65, 47, true),
-        (32, 21, false),
-        (32, 21, true),
-        (1, 1, true),
-        (65, 47, false),
+    assert_eq!(view.anti_aliasing(), AntiAliasing::default());
+    use AntiAliasing::{Fxaa, Off, Smaa};
+    for (w, h, ao, aa) in [
+        (65, 47, true, Off),
+        (65, 47, true, Smaa),
+        (32, 21, false, Smaa),
+        (1, 1, true, Smaa),
+        (1, 1, false, Fxaa),
+        (32, 21, true, Fxaa),
+        (65, 47, false, Off),
     ] {
         camera.resize(w, h);
+        view.set_anti_aliasing(d, aa);
         view.resize(d, w, h);
         view.ao_enabled = ao;
+        assert_eq!(view.anti_aliasing(), aa);
+        assert_eq!(view.aa.is_none(), aa == Off);
+        if let Some(filter) = &view.aa {
+            assert_eq!(filter.scene.texture().size(), view.gbuffer().size());
+        }
         let guide = view.ao.output().texture();
         assert_eq!(
             (guide.width(), guide.height()),
@@ -96,6 +106,84 @@ fn default_ao_and_resize_rebind_both_lighting_modes_without_recompilation() {
         })
         .unwrap();
         assert_eq!(scene.stats().compiled_chunks, 1);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn aa_smooths_equal_luma_stairs_in_linear_light_and_preserves_flat_surfaces() {
+    let gpu = HeadlessContext::create().unwrap();
+    let d = &gpu.device;
+    let size = wgpu::Extent3d {
+        width: 97,
+        height: 65,
+        depth_or_array_layers: 1,
+    };
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let pattern = Resolve::fullscreen(
+        d,
+        format,
+        "equal luma stairs",
+        r#"
+        @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            let red = 4 * i32(p.y) - i32(p.x) >= 64;
+            return select(vec4f(0., 0.072272, 0., 1.), vec4f(1., 0., 0., 1.), red);
+        }"#,
+    );
+    let output = d.create_texture(&texture_desc(
+        "AA readback",
+        size,
+        format,
+        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+    ));
+    let linear = |v: u8| {
+        let c = f32::from(v) / 255.;
+        if c < 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    for mode in [AntiAliasing::Smaa, AntiAliasing::Fxaa] {
+        let filter = aa::Filter::new(d, format, size, mode).unwrap();
+        let mut enc = d.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &filter.scene,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Default::default(),
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pattern);
+            pass.draw(0..3, 0..1);
+        }
+        filter.encode(
+            &mut enc,
+            &output.create_view(&Default::default()),
+            &mut GpuBatch::default(),
+            None,
+        );
+        gpu.submit([enc.finish()]);
+        let pixels = gpu.read_back_texture(&output, size, 4).unwrap();
+        let mut squared = 0.;
+        let mut original = 0.;
+        for (i, &[r, g, b, a]) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i as i32 % 97, i as i32 / 97);
+            let distance = 4 * y - x - 64;
+            assert_eq!((b, a), (0, 255));
+            assert!((linear(r) + linear(g) / linear(76) - 1.).abs() < 0.03);
+            if distance.abs() > 8 {
+                assert_eq!((r, g), if distance > 0 { (255, 0) } else { (0, 76) });
+            }
+            // A centre-sampled step lies halfway between the last green and first red pixel.
+            let coverage = (0.5 + (distance as f32 + 0.5) / 4.).clamp(0., 1.);
+            squared += (linear(r) - coverage).powi(2);
+            original += (f32::from(distance >= 0) - coverage).powi(2);
+        }
+        assert!(squared < original, "{mode:?}: {squared} >= {original}");
     }
 }
 

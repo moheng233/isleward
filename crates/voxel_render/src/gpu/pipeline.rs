@@ -1,8 +1,10 @@
-//! The workshop view: reverse-Z geometry, optional half-resolution AO, then lighting.
+//! The workshop view: reverse-Z geometry, optional half-resolution AO, lighting and AA.
 //! Allocate one per output extent/format; overlays run afterwards with the same depth.
 use super::{GBuffer, compiled::GpuScene};
 use bootstarp_render::profile::{GpuBatch, Pass};
+mod aa;
 mod ssao;
+pub use aa::AntiAliasing;
 
 pub struct VoxelView {
     target: GBuffer,
@@ -10,6 +12,8 @@ pub struct VoxelView {
     resolve: Resolve,
     lighting: Resolve,
     ao: ssao::Ssao,
+    format: wgpu::TextureFormat,
+    aa: Option<aa::Filter>,
     pub ao_enabled: bool,
 }
 
@@ -28,6 +32,16 @@ impl VoxelView {
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+    ) -> Self {
+        Self::new_with_aa(device, format, width, height, AntiAliasing::default())
+    }
+
+    pub fn new_with_aa(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        mode: AntiAliasing,
     ) -> Self {
         let target = GBuffer::with_sampled_depth(device, width, height);
         let inverse_view_projection = device.create_buffer(&wgpu::BufferDescriptor {
@@ -50,6 +64,8 @@ impl VoxelView {
             lighting: Resolve { pipeline, bind },
             inverse_view_projection,
             ao,
+            format,
+            aa: aa::Filter::new(device, format, target.size(), mode),
             target,
             ao_enabled: Self::DEFAULT_SSAO,
         }
@@ -57,6 +73,17 @@ impl VoxelView {
     pub fn gbuffer(&self) -> &GBuffer {
         &self.target
     }
+
+    pub fn anti_aliasing(&self) -> AntiAliasing {
+        self.aa.as_ref().map_or(AntiAliasing::Off, aa::Filter::mode)
+    }
+
+    pub fn set_anti_aliasing(&mut self, d: &wgpu::Device, mode: AntiAliasing) {
+        if mode != self.anti_aliasing() {
+            self.aa = aa::Filter::new(d, self.format, self.target.size(), mode);
+        }
+    }
+
     pub fn resize(&mut self, d: &wgpu::Device, width: u32, height: u32) {
         let old = self.target.size();
         if old.width == width && old.height == height {
@@ -73,6 +100,9 @@ impl VoxelView {
             self.ao.output(),
         );
         self.resolve.bind = Resolve::bind(d, &self.resolve.pipeline, &self.target);
+        if let Some(aa) = &mut self.aa {
+            aa.resize(d, self.target.size());
+        }
     }
     /// Pass exactly the camera-relative matrix used for scene preparation.
     #[allow(clippy::too_many_arguments)]
@@ -101,11 +131,16 @@ impl VoxelView {
         } else {
             (&self.resolve, Pass::Resolve)
         };
-        lighting.draw_with_timestamp_writes(
-            encoder,
-            output,
-            timing.end.or_else(|| gpu.render(pass)),
-        );
+        if let Some(aa) = &self.aa {
+            lighting.draw_with_timestamp_writes(encoder, &aa.scene, gpu.render(pass));
+            aa.encode(encoder, output, gpu, timing.end);
+        } else {
+            lighting.draw_with_timestamp_writes(
+                encoder,
+                output,
+                timing.end.or_else(|| gpu.render(pass)),
+            );
+        }
     }
 }
 

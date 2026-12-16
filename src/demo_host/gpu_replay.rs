@@ -266,14 +266,15 @@ impl GpuReplay {
             }
         };
         let output = JsonLines::reserve(options.capture_dir.as_deref(), "GS0 GPU")?;
+        let fixed_output = FixedOutput::new(device, target, options.aa);
         let start = Start::new(
             &scenario,
             &options,
             requested_frames,
             capture_plan,
-            adapter,
-            device.features(),
+            (adapter, device.features()),
             window,
+            fixed_output.anti_aliasing(),
         );
         let mut renderer = match GpuScene::with_workspace(
             device,
@@ -298,7 +299,6 @@ impl GpuReplay {
         if options.precise {
             renderer.enable_precise_edits().map_err(fail)?;
         }
-        let fixed_output = FixedOutput::new(device, target);
         let timing = options
             .gpu_timing
             .then(|| GpuTiming::new(device, adapter, requested_frames));

@@ -15,7 +15,7 @@ use bootstarp_render::{
 use bootstarp_tasks::TaskScheduler;
 use glam::DVec3;
 use voxel_render::gpu::{
-    VoxelView,
+    AntiAliasing, VoxelView,
     compiled::{GpuScene, SceneEntity, SceneStats},
 };
 
@@ -118,8 +118,13 @@ struct IslandCapture {
 }
 
 impl IslandCapture {
-    fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> GameResult<Self> {
-        let view = VoxelView::new(device, capture::FORMAT, capture::WIDTH, capture::HEIGHT);
+    fn new(
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+        aa: AntiAliasing,
+    ) -> GameResult<Self> {
+        let view =
+            VoxelView::new_with_aa(device, capture::FORMAT, capture::WIDTH, capture::HEIGHT, aa);
         let output = CaptureTarget::new(device);
         let blit = SurfaceBlit::new(device, &output, surface_format)
             .map_err(|error| BootError::Generic(format!("D1 capture blit: {error}")))?;
@@ -157,18 +162,20 @@ impl DemoHost {
         let size = ctx.gfx.window.inner_size();
         let mut camera = island::camera(world.origin);
         camera.resize(size.width, size.height);
-        let target = VoxelView::new(
+        let target = VoxelView::new_with_aa(
             &ctx.gfx.device,
             ctx.gfx.surface_format,
             size.width.max(1),
             size.height.max(1),
+            options.aa,
         );
         println!(
-            "GPU {:?} viewport={}x{} features={:?}",
+            "GPU {:?} viewport={}x{} features={:?} aa={}",
             ctx.gfx.adapter_info,
             size.width,
             size.height,
-            ctx.gfx.device.features()
+            ctx.gfx.device.features(),
+            target.anti_aliasing().as_str(),
         );
         Self {
             world,
@@ -386,7 +393,9 @@ impl EventHandler for DemoHost {
             .options
             .capture_dir
             .as_ref()
-            .map(|_| IslandCapture::new(&gfx.device, gfx.surface_format))
+            .map(|_| {
+                IslandCapture::new(&gfx.device, gfx.surface_format, self.target.anti_aliasing())
+            })
             .transpose()?;
         let mut encoder = gfx
             .device
@@ -510,6 +519,11 @@ impl EventHandler for DemoHost {
         match input.physical_key {
             PhysicalKey::Code(KeyCode::Escape) => self.release_mouse(ctx)?,
             PhysicalKey::Code(KeyCode::KeyO) => self.target.ao_enabled = !self.target.ao_enabled,
+            PhysicalKey::Code(KeyCode::F6) => {
+                let aa = self.target.anti_aliasing().next();
+                self.target.set_anti_aliasing(&ctx.gfx.device, aa);
+                println!("aa={}", aa.as_str());
+            }
             PhysicalKey::Code(KeyCode::KeyL) => {
                 self.wireframe = !self.wireframe;
                 println!("wireframe={}", self.wireframe);

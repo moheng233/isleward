@@ -60,6 +60,10 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             h.press_key(ctx, KeyCode::F3, false)?;
             h.press_key(ctx, KeyCode::F3, true)?;
             assert!(h.meter.is_none());
+            let next = h.target.anti_aliasing().next();
+            h.press_key(ctx, KeyCode::F6, false)?;
+            h.press_key(ctx, KeyCode::F6, true)?;
+            assert_eq!(h.target.anti_aliasing(), next);
             assert!(h.brush.dragging() && h.captured);
             assert_eq!(h.preview().area, Some(anchor));
             h.press_key(ctx, KeyCode::KeyR, false)?;
@@ -153,13 +157,13 @@ fn is_side(pose: Orientation) -> bool {
     !matches!(pose.base, Face::NegZ | Face::PosZ)
 }
 
-pub(super) fn run(dir: &Path, mode: Capture) -> GameResult {
+pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     std::fs::create_dir(dir).map_err(|e| capture_error(dir, e))?;
     let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default())?;
     let (d, q) = (&gpu.device, &gpu.queue);
     let target = CaptureTarget::new(d);
     let mut reads = FrameReadbacks::new();
-    let mut h = Workshop::new(d, FORMAT, WIDTH, HEIGHT);
+    let mut h = Workshop::new(d, FORMAT, WIDTH, HEIGHT, aa);
     // Offscreen targets have no swapchain backpressure. Bound outstanding draws
     // here, not in the interactive renderer or the authority/commit path.
     let mut submitted = std::collections::VecDeque::new();

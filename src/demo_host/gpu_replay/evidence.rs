@@ -6,7 +6,10 @@ use std::{
 };
 
 use bootstarp_render::GameResult;
-use voxel_render::gpu::compiled::{InputMode, SceneStats};
+use voxel_render::gpu::{
+    AntiAliasing, VoxelView,
+    compiled::{InputMode, SceneStats},
+};
 
 use crate::demo::{
     DEFAULT_SEED,
@@ -28,9 +31,9 @@ impl Start {
         options: &RunOptions,
         requested_frames: u64,
         capture: CapturePlan,
-        adapter: &wgpu::AdapterInfo,
-        features: wgpu::Features,
+        (adapter, features): (&wgpu::AdapterInfo, wgpu::Features),
         surface: Option<&wgpu::SurfaceConfiguration>,
+        aa: AntiAliasing,
     ) -> Self {
         let world = &scenario.world;
         let ship = scenario.ship();
@@ -48,16 +51,17 @@ impl Start {
             (
                 "window",
                 "present_call_return",
-                "gbuffer_ssao_lighting_through_window_blit",
+                "gbuffer_ssao_lighting_optional_aa_optional_overlay_through_window_blit",
             )
         } else {
             (
                 "offscreen",
                 "render_submit_return",
-                "gbuffer_ssao_through_lighting_before_overlay",
+                "gbuffer_ssao_lighting_optional_aa_through_voxel_view_output_before_overlay",
             )
         };
-        let ssao = voxel_render::gpu::VoxelView::DEFAULT_SSAO;
+        let ssao = VoxelView::DEFAULT_SSAO;
+        let aa = aa.as_str();
         let gpu_input = options.gpu_input_name();
         let gpu_workspace = options.gpu_workspace_name();
         let gpu_gate = options.gpu_gate;
@@ -92,7 +96,7 @@ impl Start {
             .sum();
         let mut json = format!(
             "{{\"record\":\"run_start\",\"schema\":\"gs0-gpu-1\",\"frontend\":\"gpu_compiled\",\
-             \"view\":\"workshop\",\"ssao\":{ssao},\"replay\":\"{replay}\",\"scene\":\"{scene}\",\"scene_version\":{scene_version},\
+             \"view\":\"workshop\",\"ssao\":{ssao},\"aa\":\"{aa}\",\"replay\":\"{replay}\",\"scene\":\"{scene}\",\"scene_version\":{scene_version},\
              \"draw_mode\":\"{draw_mode:?}\",\"scene_fingerprint_fnv1a64\":\"{:016x}\",\"seed\":{DEFAULT_SEED},\
              \"package_version\":{},\"build\":\"{build}\",\"origin_meters\":{:?},\
              \"entity_count\":{},\"fleet\":{},\"moving_craft\":{},\"main_ship_id\":{},\
@@ -858,6 +862,8 @@ mod tests {
                     mode,
                     "--gpu-wave-depth",
                     depth,
+                    "--aa",
+                    "off",
                 ]
                 .into_iter()
                 .map(str::to_owned),
@@ -868,10 +874,14 @@ mod tests {
                 &options,
                 1,
                 CapturePlan::Disabled,
-                &adapter,
-                wgpu::Features::empty(),
+                (&adapter, wgpu::Features::empty()),
                 None,
+                AntiAliasing::Smaa,
             );
+            assert!(start.0.contains("\"aa\":\"smaa\""));
+            assert!(start.0.contains(
+                "\"gpu_render_scope\":\"gbuffer_ssao_lighting_optional_aa_through_voxel_view_output_before_overlay; excludes_compile_and_capture_copy\""
+            ));
             let before = SceneStats {
                 compile_batches: 2,
                 dispatches: 8 + 2 * gather,

@@ -5,7 +5,7 @@ use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use bootstarp_render::winit::event::MouseScrollDelta;
 use brush::{Brush, Form, Plane, Preview, Region, Tool};
 use glam::IVec3;
-use std::sync::Arc;
+use std::{ffi::OsString, path::PathBuf, sync::Arc};
 use voxel::{
     Face, MaterialId, ModelVersion, Orientation, Shape, ShapeKind, Spin, StateId, Symbol,
     VoxelModel,
@@ -36,42 +36,85 @@ const MATERIALS: [(u8, &str, [f32; 3]); 13] = [
     (32, "雾灰", [0.52, 0.62, 0.67]),
 ];
 
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --window-check]; F6 cycles AA";
+
+enum Mode {
+    WindowCheck,
+    Capture(audit::Capture, PathBuf),
+}
+
+fn parse_args(
+    mut args: impl Iterator<Item = OsString>,
+) -> GameResult<(Option<Mode>, AntiAliasing)> {
+    let usage = || BootError::Config(USAGE.into());
+    let mut mode = None;
+    let mut aa = None;
+    while let Some(flag) = args.next() {
+        let name = flag.to_str().ok_or_else(usage)?;
+        if name == "--aa" {
+            if aa.is_some() {
+                return Err(BootError::Config("duplicate --aa".into()));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| BootError::Config("--aa requires a value".into()))?;
+            let value = value
+                .to_str()
+                .ok_or_else(|| BootError::Config("--aa expects off|fxaa|smaa".into()))?;
+            aa = Some(options::parse_aa(value)?);
+            continue;
+        }
+        if mode.is_some() {
+            return Err(usage());
+        }
+        if name == "--window-check" {
+            mode = Some(Mode::WindowCheck);
+            continue;
+        }
+        let capture = match name {
+            "--capture-dir" => audit::Capture::Brush,
+            "--capture-transactions" => audit::Capture::Transactions,
+            "--capture-ao" => audit::Capture::Occlusion,
+            _ => return Err(usage()),
+        };
+        let dir = args.next().ok_or_else(usage)?;
+        if dir.to_string_lossy().starts_with("--") {
+            return Err(usage());
+        }
+        mode = Some(Mode::Capture(capture, dir.into()));
+    }
+    Ok((mode, aa.unwrap_or_default()))
+}
+
+fn window_title(aa: AntiAliasing) -> String {
+    format!("Isleward   /   体素工坊   /   AA: {} (F6)", aa.as_str())
+}
+
 pub fn run() -> GameResult {
     bootstarp_render::profile::start();
-    let mut args = std::env::args_os().skip(1);
-    let mut window_check = false;
-    if let Some(flag) = args.next() {
-        let capture = match flag.to_str() {
-            Some("--capture-dir") => Some(audit::Capture::Brush),
-            Some("--capture-transactions") => Some(audit::Capture::Transactions),
-            Some("--capture-ao") => Some(audit::Capture::Occlusion),
-            _ => None,
-        };
-        if let Some(mode) = capture
-            && let Some(path) = args.next()
-            && args.next().is_none()
-        {
-            return audit::run(Path::new(&path), mode);
-        }
-        if flag == "--window-check" && args.next().is_none() {
-            window_check = true;
-        } else {
-            return Err(BootError::Generic(
-                "usage: workshop [--capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --window-check]".into(),
-            ));
-        }
-    }
+    let (mode, aa) = parse_args(std::env::args_os().skip(1))?;
+    let window_check = match mode {
+        Some(Mode::Capture(capture, dir)) => return audit::run(&dir, capture, aa),
+        Some(Mode::WindowCheck) => true,
+        None => false,
+    };
     let (config, events) = ContextBuilder::new("workshop", "isleward")
         .window_mode(
             WindowMode::default()
                 .dimensions(1280., 800.)
-                .title("Isleward   /   体素工坊"),
+                .title(&window_title(aa)),
         )
         .build()?;
     event::run(config, events, move |ctx| {
         let g = &ctx.gfx;
         let s = g.window.inner_size();
-        let mut host = Workshop::new(&g.device, g.surface_format, s.width.max(1), s.height.max(1));
+        let mut host = Workshop::new(
+            &g.device,
+            g.surface_format,
+            s.width.max(1),
+            s.height.max(1),
+            aa,
+        );
         host.meter = Some(performance::Meter::default());
         host.check = window_check.then_some(0);
         host
@@ -133,10 +176,16 @@ struct Workshop {
 }
 
 impl Workshop {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        aa: AntiAliasing,
+    ) -> Self {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
-        let target = VoxelView::new(device, format, w, h);
+        let target = VoxelView::new_with_aa(device, format, w, h, aa);
         let mut host = Self {
             check: None,
             agenda: Agenda::new(yard::yard()),
@@ -191,6 +240,13 @@ impl Workshop {
                 self.brush.cycle_plane()
             }
             KeyCode::F3 => self.meter = self.meter.is_none().then(performance::Meter::default),
+            KeyCode::F6 => {
+                let aa = self.target.anti_aliasing().next();
+                self.target.set_anti_aliasing(&ctx.gfx.device, aa);
+                ctx.gfx.window.set_title(&window_title(aa));
+                println!("workshop aa={}", aa.as_str());
+                self.reset_meter();
+            }
             KeyCode::KeyL => self.wireframe = !self.wireframe,
             KeyCode::KeyO => self.target.ao_enabled = !self.target.ao_enabled,
             KeyCode::KeyR if self.captured => self.home(),
@@ -547,6 +603,44 @@ impl EventHandler for Workshop {
 mod tests {
     use super::*;
     use KeyCode::*;
+
+    #[test]
+    fn aa_preserves_workshop_window_and_capture_modes() {
+        let parse = |args: &[&str]| parse_args(args.iter().copied().map(OsString::from));
+        let (mode, aa) = parse(&[]).unwrap();
+        assert!(mode.is_none());
+        assert_eq!(aa, AntiAliasing::default());
+
+        let (mode, aa) = parse(&["--aa", "off", "--window-check"]).unwrap();
+        assert!(matches!(mode, Some(Mode::WindowCheck)));
+        assert_eq!(aa, AntiAliasing::Off);
+
+        for flag in ["--capture-dir", "--capture-transactions", "--capture-ao"] {
+            let (mode, aa) = parse(&[flag, "out dir", "--aa", "smaa"]).unwrap();
+            assert_eq!(aa, AntiAliasing::Smaa);
+            let Some(Mode::Capture(capture, path)) = mode else {
+                panic!("expected capture for {flag}");
+            };
+            assert_eq!(path, Path::new("out dir"));
+            assert!(matches!(
+                (flag, capture),
+                ("--capture-dir", audit::Capture::Brush)
+                    | ("--capture-transactions", audit::Capture::Transactions)
+                    | ("--capture-ao", audit::Capture::Occlusion)
+            ));
+        }
+
+        for args in [
+            &["--capture-dir"][..],
+            &["--capture-dir", "--aa"],
+            &["--capture-dir", "out", "--window-check"],
+            &["--aa"],
+            &["--aa", "bad"],
+            &["--aa", "smaa", "--aa", "fxaa"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
 
     #[test]
     fn pixel_wheel_accumulates_motion_without_spilling_into_tool_selection() {

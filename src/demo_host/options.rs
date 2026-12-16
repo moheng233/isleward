@@ -1,6 +1,9 @@
 use bootstarp_render::BootError;
 use std::path::PathBuf;
-use voxel_render::gpu::compiled::{DEFAULT_WAVE_DEPTH, DrawMode, InputMode, WorkspaceMode};
+use voxel_render::gpu::{
+    AntiAliasing,
+    compiled::{DEFAULT_WAVE_DEPTH, DrawMode, InputMode, WorkspaceMode},
+};
 
 use crate::demo::gs0::{LAST_TICK, placement::Action};
 
@@ -54,6 +57,7 @@ pub(super) struct RunOptions {
     pub island: IslandMode,
     pub fleet: Option<usize>,
     pub gpu_timing: bool,
+    pub aa: AntiAliasing,
     pub offscreen: bool,
     pub capture_dir: Option<PathBuf>,
     pub capture_edits: bool,
@@ -80,6 +84,7 @@ impl Default for RunOptions {
             island: IslandMode::Off,
             fleet: None,
             gpu_timing: false,
+            aa: AntiAliasing::default(),
             offscreen: false,
             capture_dir: None,
             capture_edits: false,
@@ -104,6 +109,7 @@ pub(super) const HELP: &str = "Isleward GPU voxel demo\n\
   --island-tour                       GPU harbor: two A-B-C-A laps with edits and eviction, ticks 0..9240\n\
   --island-roam                       GPU harbor: motion-driven residency and reversals, ticks 0..4232\n\
   --gs0 --offscreen                   same GPU passes without a window or present\n\
+  --aa off|fxaa|smaa                  D1 and GS0 anti-aliasing, including captures (default smaa)\n\
   --gpu-gate                          GS0: device-selected incremental draws, deferred receipts\n\
   --draw-mode base|cull|linear|both   GS0: page frustum and/or linear quad vertices (default both)\n\
   --place-voxel                       GPU GS0: 30-tick roof placement, precompile then commit\n\
@@ -120,7 +126,16 @@ pub(super) const HELP: &str = "Isleward GPU voxel demo\n\
   --gpu-timing                        GS0.2 only; calibrated GPU render timestamps, incompatible with capture\n\
                                         omit for the no-query control run\n\
   --fleet-orders[-sync|-burst]          GS0 fleet 100: scheduled placement / removal / damage
-  SSAO defaults on. D1: O toggles SSAO, L toggles wireframe.";
+  SSAO defaults on. D1: O toggles SSAO, F6 cycles AA, L toggles wireframe.";
+
+pub(super) fn parse_aa(value: &str) -> Result<AntiAliasing, BootError> {
+    if value.starts_with("--") || value == "-h" {
+        return Err(BootError::Config("--aa requires a value".into()));
+    }
+    value
+        .parse()
+        .map_err(|error| BootError::Config(format!("--aa: {error}")))
+}
 
 impl RunOptions {
     pub fn last_tick(&self) -> u64 {
@@ -150,6 +165,7 @@ impl RunOptions {
         let mut explicit_gpu_input = false;
         let mut explicit_gpu_wave_depth = false;
         let mut explicit_gpu_workspace = false;
+        let mut aa = None;
         while let Some(argument) = arguments.next() {
             let mut value = || {
                 arguments
@@ -306,6 +322,12 @@ impl RunOptions {
                     });
                 }
                 "--gpu-timing" => options.gpu_timing = true,
+                "--aa" => {
+                    if aa.is_some() {
+                        return Err(BootError::Config("duplicate --aa".into()));
+                    }
+                    aa = Some(parse_aa(&value()?)?);
+                }
                 "--offscreen" => options.offscreen = true,
                 "--capture-dir" => {
                     let path = value()?;
@@ -415,6 +437,7 @@ impl RunOptions {
                 )));
             }
         }
+        options.aa = aa.unwrap_or(options.aa);
         Ok(options)
     }
 }
@@ -425,6 +448,43 @@ mod tests {
     fn parse(args: &[&str]) -> Result<RunOptions, BootError> {
         RunOptions::parse(args.iter().map(|s| (*s).to_owned()))
     }
+
+    #[test]
+    fn aa_applies_to_d1_and_gs0_window_offscreen_and_captures() {
+        for base in [
+            &[][..],
+            &["--capture-dir", "D1 capture"],
+            &["--gs0"],
+            &["--gs0", "--offscreen", "--capture-dir", "GS0 capture"],
+            &["--gs0", "--fleet", "10", "--offscreen", "--gpu-timing"],
+        ] {
+            assert_eq!(parse(base).unwrap().aa, AntiAliasing::default());
+            for mode in [AntiAliasing::Off, AntiAliasing::Fxaa, AntiAliasing::Smaa] {
+                assert_eq!(
+                    parse(&[base, &["--aa", mode.as_str()]].concat())
+                        .unwrap()
+                        .aa,
+                    mode
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aa_rejects_missing_invalid_or_duplicate_values() {
+        for args in [
+            &["--aa"][..],
+            &["--aa", "--gs0"],
+            &["--aa", "msaa"],
+            &["--aa", "off", "--aa", "fxaa"],
+        ] {
+            assert!(
+                parse(args).unwrap_err().to_string().contains("--aa"),
+                "{args:?}"
+            );
+        }
+    }
+
     #[test]
     fn draw_comparison_is_explicit_and_gs0_only() {
         assert_eq!(

@@ -1,4 +1,4 @@
-//! Opt-in, same-queue GS0 draw → SSAO → lighting → optional window blit timing.
+//! Opt-in, same-queue GS0 timing through voxel view output or window blit.
 //!
 //! Sample the real first and last render passes using `TIMESTAMP_QUERY`;
 //! there are no extra passes or dispatches in the frame. The interval includes
@@ -121,7 +121,7 @@ impl GpuTiming {
         Some(render_writes(&batch.queries, Some(index), None))
     }
 
-    /// Attach only to the final pass: resolve offscreen, blit on a window.
+    /// Attach only to the final pass: voxel view output offscreen, blit on a window.
     pub(super) fn render_end(
         &self,
         frame_slot: Option<usize>,
@@ -701,7 +701,7 @@ impl fmt::Display for GpuTimingReport {
         }
         write!(
             out,
-            ",\"scope\":\"scene_draw_ssao_lighting_and_optional_window_blit\",\
+            ",\"scope\":\"scene_draw_ssao_lighting_optional_aa; window_adds_optional_overlay_and_blit\",\
              \"method\":\"first_scene_render_pass_begin_to_terminal_render_pass_end\",\
              \"extra_frame_passes\":0,\"timestamp_sampling_overhead_not_subtracted\":true,\
              \"gpu_dependency_stalls_included\":true,\

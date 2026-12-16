@@ -8,4 +8,4 @@ mod test_support;
 pub use gbuffer::{
     GBUFFER_FORMAT_A, GBUFFER_FORMAT_B, GBUFFER_FORMAT_C, GBUFFER_FORMAT_DEPTH, GBuffer,
 };
-pub use pipeline::{ViewTiming, VoxelView};
+pub use pipeline::{AntiAliasing, ViewTiming, VoxelView};

@@ -1,84 +1,92 @@
-# voxel_render 重构实施计划
+# voxel_render — 网格实现契约
 
-> 状态：架构实施计划
->
-> 目标：把当前“CPU 在 render tile 内直接二维贪婪、GPU 按 tile 直接绘制”的实现，重构为“不可变体素快照 → CPU 区块条带 IR → GPU 区域平面重建 → GPU 矩形 IR → 压紧、剔除、间接绘制”。
->
-> 本文是后续实现的工作契约。每个阶段都规定了文件落点、数据结构、控制流、测试和进入下一阶段的门槛。示意代码用于固定接口和所有权，不保证可以直接复制编译；真正实现时必须以本计划中的不变量和测试为准。
+后续工作以 [GPU Scene](../../GPU_SCENE.md) 和 [项目状态](../../STATUS.md) 为准。现行体素渲染入口为 [GpuScene](src/gpu/compiled/mod.rs) 与 [VoxelView](src/gpu/pipeline.rs)。以下 MeshCell 设计契约仅作历史记录，旧实现、测试与专用命令已移除。
 
 ## 1. 目标与已冻结决策
 
 ### 1.1 目标管线
 
 ```text
-不可变 ModelVersion 快照 + RenderDirtyJournal
-        |
-        v
-CPU 区块任务：遮挡判定 -> 面分类 -> 行内极大段
-        |
-        v
-规范化 Stripe IR + TemplateInstance IR
-        |
-        | 只上传脏段；平面任务引用完整当前来源
-        v
-GPU 条带源堆 + 区域平面任务
-        |
-        v
-G0 展开面键网格
-G1 复杂度统计
-G2 矩形计数
-G3 稳定前缀和
-G4 确定地址发射
-G5 族段压紧
-G6 族段和间接参数
-        |
-        v
-Compute 剔除 -> indirect 参数 -> Vertex Pulling -> 光栅化
+每个空间实体（hecs Entity，含动态空岛/载具/门）
+  ├─ Transform（世界位姿，每帧从 hecs World 查询）
+  ├─ VoxelModel（voxel crate，Slab/RegionTable）
+  │     └─ ModelVersion + ChangeJournal
+  └─ 体素渲染组件（本计划新增）
+        ├─ MergeProfile（按实体 AABB 自适应选择 32³/64³/128³/256³）
+        ├─ CpuRectCache（区块/平面级矩形缓存，由编辑增量驱动）
+        ├─ CpuTemplateMesh（CPU 预展开三角形，随实体变化更新）
+        └─ GpuEntityBuffers（矩形/三角形/key 表 buffer，双缓冲 active/building）
+
+全局调度层（本计划新增，手写管理器 + 手动调度）
+  ├─ MeshScheduler：接收实体编辑/注册 → 任务队列（优先级/去重/预算）
+  │   → 并行工作池执行矩形/模板/LOD 生成 → 产出 CpuRectCache/CpuTemplateMesh
+  └─ RenderScheduler：接收 MeshScheduler 产出 → 实体剔除/排序/LOD 选择
+      → GPU 缓冲调度/批次合并 → 提交 indirect draw
+
+渲染管线（全局）
+  1. RenderScheduler 实体级视锥剔除 → 可见实体列表
+  2. 双向反馈：RenderScheduler 把可见性/LOD 需求反馈给 MeshScheduler，指导优先重建
+  3. 每实体：区块级 LOD 选择（按相机距离/屏幕面积）
+  4. 矩形：Vertex Pulling 解码 → GBuffer
+  5. 模板三角形：预展开 VBO/IBO → GBuffer
+  6. 延迟光照/后处理
 ```
 
 ### 1.2 决策
 
 以下决策在本轮已经确定，后续实现不得重新引入相反的所有权模型：
 
-1. **区域尺寸由编译常量决定**。首个 profile 使用 `8 x 8 x 8` 个 `32^3` 区块，即 `256^3` 体素。运行时不动态改变区域尺寸；后续通过遥测决定是否编译新的 profile。
-2. **完整几何语义是最终目标**。目标包含 6 个轴向族、8 个 45 度斜面族、斜面/角形模板以及互补半格升整格规则。可以先实现轴向面和 `RunMerge`，但不得把当前“斜面近似为整格轴面”当成最终契约。
-3. **共享逻辑 IR 放在 `voxel`**。条带 IR、模板实例 IR 和 CPU 区域面片 IR 不依赖 wgpu，可以被渲染和碰撞适配共同消费。
-4. **GPU 矩形 IR 只属于 `voxel_render`**。它是区域级可丢弃派生缓存，不进入网络、碰撞、存档或内容指纹。
-5. **`voxel_render` 直接依赖 wgpu**。它是客户端体素渲染库；服务器/headless 通过不依赖 `voxel_render`，而直接依赖 `voxel` 的方式保持无 GPU 栈。
-6. **一次性切换公共 API**。不长期保留 `TileMesh`、`FaceRect`、`TILE_SIZE` 和每瓦片 VBO 的兼容层。迁移期间可以保留 CPU oracle 和临时条带路径，但它们必须属于新架构。
-7. **单队列、跨帧流水**。wgpu 的 Compute 和 Graphics 按同一队列提交；架构不假设存在可移植的独立异步计算队列。
-8. **确定性优先**。最终 IR 顺序由任务排序、固定锚点和前缀和决定，不能由竞争式原子追加、线程调度或物理分配地址决定。
-9. **旧代优先可见**。已有区域重建时继续绘制旧 active generation；首次流入区域先绘制完整临时条带代，再切换到矩形代。
+1. **跳过 GPU 平面展开/合并**。GPU 不再执行 G0-G6 compute 网格化；合并逻辑全部留在 CPU。
+2. **去掉条带中间层与 PlaneGrid 展开**。CPU 编辑时直接从体素生成矩形 IR，不再生成 `CpuStripeCache` 行级条带，不再 `expand_plane` 到 256×256 PlaneGrid。
+3. **模板实例 CPU 预展开**。不再上传 `SHAPE_TEMPLATES` 到 GPU 做解析重建；CPU 侧把 `TemplateInstance` 展开为三角形顶点/索引，GPU 直接绘制。
+4. **合并 profile 按空间实体大小自适应**。小实体 32³、中型 64³/128³、巨型 256³+多区域，不再全局固定 256³；Profile 上限 256，SurfaceRecord 64 位 ABI 保持不变。
+5. **区块级 LOD**。每实体按距离选择 LOD0/LOD1/LOD2，首期实现 LOD0 + LOD1（降采样矩形）。
+6. **矩形/模板输出到 GBuffer**。采用延迟渲染；透明材质（Blend）保留前向 pass 或 OIT 扩展。
+7. **每空间实体一个渲染单元**。实体级视锥剔除、距离排序、LOD 选择、buffer 提交。
+8. **新增全局调度器**。`MeshScheduler`（网格化）与 `RenderScheduler`（渲染）双向反馈，异步网格化；游戏层通过实体注册/注销/编辑通知交互。
+9. **调度器为手写管理器，手动调度**。游戏不直接使用 ECS 调度；hecs World 仅作实体/组件存储。`MeshScheduler`/`RenderScheduler` 是普通管理器结构体，由游戏层手动调用其 `tick`/`begin_frame`/`end_frame` 等方法驱动；每实体渲染状态用 hecs 组件承载。bootstarp_ecs 后续重构时调度器不受影响。
+10. **继续使用工作区 `voxel` crate**。废弃 voxelis 迁移计划；渲染层接口保持与 `voxel::ModelVersion`/`ChangeJournal` 对齐。
+11. **空岛动态性**。空岛不是静态的，也是可移动/旋转的空间实体；渲染管线与载具同构处理。
+12. **旧代优先可见**。已有区域重建时继续绘制旧 active generation；首次流入区域先绘制占位 LOD，数据就绪后异步升级。
+13. **网络同步边界**。游戏层完成体素数据同步/差分应用后调用 `register_entity`/`notify_edit`；渲染管线不直接感知网络。
+14. **装饰管线预留**。在 `entity_renderer` 中预留装饰组件字段与渲染钩子，当前版本只渲染体素。
+15. **超小型实体实例化**。仅数个体素的实体合并到全局小实体池，用实例化渲染共享矩形数据，减少独立 buffer 开销。
 
 ### 1.3 不属于本计划的内容
 
-- 网络协议、体素差分格式和空间实体兴趣管理。
-- 碰撞求解器本身。本文只规定碰撞可以读取 `voxel` 中的 CPU 表面 IR。
-- 完整 OIT、复杂透明排序算法和级联阴影算法。它们可以复用矩形 IR，但不应阻塞条带和矩形管线。
-- 整个 `bootstarp_render` ECS 六阶段框架的重写。只在现有 device/queue/frame 生命周期无法满足统一提交时做最小适配。
+- 网络协议、体素差分格式和空间实体兴趣管理（`bootstarp_net` 负责）。
+- 碰撞求解器本身。碰撞可读取 `voxel` 中的 CPU 表面 IR。
+- 装饰管线的具体实现（仅预留接口）。
+- 完整 OIT、复杂透明排序算法和级联阴影算法。
+- 整个 `bootstarp_render` ECS 六阶段框架的重写。调度器为手写管理器，不依赖 bootstarp_ecs 的 system 调度（bootstarp_ecs 后续也会重构）。
 
 ## 2. 当前实现与重构边界
 
 当前控制路径位于：
 
-- [`src/bake.rs`](src/bake.rs)：`bake_tile`、`scan_layer` 在 CPU 的 `128^3` tile 窗口内完成二维贪婪。
-- [`src/cache.rs`](src/cache.rs)：`MeshCache` 按 tile 保存 `TileMesh`，并用 tile 作为增量和删除单位。
-- [`src/mesh_types.rs`](src/mesh_types.rs)：`FaceRect` 是旧 CPU 增量索引，不是稳定的 GPU ABI。
-- [`examples/bootstarp_demo.rs`](examples/bootstarp_demo.rs)：每个 tile 建立顶点/索引 buffer，然后调用 `draw_indexed`。
-- [`src/shaders/voxel.wgsl`](src/shaders/voxel.wgsl)：从顶点属性读取 CPU 已经展开的顶点字，不是 storage-buffer vertex pulling。
+- `src/bake.rs`（旧版 `src/bake.rs`）：`bake_tile`、`scan_layer` 在 CPU 的 `128³` tile 窗口内完成二维贪婪。
+- `src/cache.rs`（旧版 `src/cache.rs`）：`MeshCache` 按 tile 保存 `TileMesh`。
+- `src/mesh_types.rs`（旧版 `src/mesh_types.rs`）：`FaceRect` 是旧 CPU 增量索引。
+- 旧版 `examples/bootstarp_demo.rs`：每个 tile 建立顶点/索引 buffer，然后调用 `draw_indexed`。
+- `src/shaders/voxel.wgsl`（旧版 `src/shaders/voxel.wgsl`）：从顶点属性读取 CPU 已展开的顶点字。
 
-重构后的所有权变化如下：
+已完成 Phase 0-3（v1）的 CPU 侧基础设施：
+
+- `voxel::surface_ir`：64 位 `SurfaceRecord`、`MergeKey`/`KeyTable`、`PlaneGrid`/`merge_plane`、`CpuRegionSurface`、18 族 `SurfaceFamily`。
+- `voxel_render::cpu`：`RenderDirtyJournal`/`BuildToken`、`CpuStripeCache`（行级条带）、`StripeSourceArena`、`build_region_surface`/`expand_plane`（全量 oracle）。
+
+重构后的所有权变化：
 
 | 数据 | 新权威方 | 生命周期 | 允许的消费者 |
 |---|---|---|---|
 | 体素快照 | `voxel::ModelVersion` | 版本快照 | 网络、碰撞、CPU 渲染任务 |
-| CPU 条带记录 | `voxel::surface_ir` + `voxel_render::cpu` | 区块/扫描线缓存 | GPU 上传、CPU oracle、碰撞适配 |
-| 模板实例 | `voxel::surface_ir` + CPU 缓存 | 区块/区域构建周期 | GPU 模板绘制、CPU 几何回退 |
-| CPU 区域面片 | `voxel::surface_ir` | 任务或 oracle 生命周期 | 碰撞适配、GPU 对照、无 GPU 回退 |
-| GPU 矩形记录 | `voxel_render::gpu` | build/active generation | 剔除、阴影、Vertex Pulling |
+| CPU 矩形记录 | `voxel_render::cpu::rect_cache` | 区块/区域缓存 | GPU 上传、CPU oracle、碰撞适配 |
+| CPU 模板网格 | `voxel_render::cpu::template_mesh` | 实体缓存 | GPU 模板 VBO/IBO、CPU 几何回退 |
+| CPU 区域面片 IR | `voxel::surface_ir::region` | 任务或 oracle 生命周期 | 碰撞适配、全量对照 |
+| GPU 矩形/模板缓冲 | `voxel_render::gpu` | build/active generation | 剔除、Vertex Pulling、GBuffer |
 | 间接参数 | `voxel_render::gpu` | 当前帧或 active generation | Graphics indirect draw |
 
-核心规则：**最终矩形不保存来源区块所有权**。CPU 条带可以保存来源区块和版本依赖；GPU 展开到完整区域平面后，区块边界必须消失。
+核心规则：**最终矩形不保存来源区块所有权**。CPU 矩形可以保存来源区块和版本依赖；GPU 展开到实体级缓冲后，区块边界必须消失。
 
 ## 3. 目标模块布局
 
@@ -86,22 +94,19 @@ Compute 剔除 -> indirect 参数 -> Vertex Pulling -> 光栅化
 
 ```text
 crates/voxel/src/
-├── consts.rs
-├── model/
-│   ├── mod.rs              # ModelVersion、Revision、变更日志
-│   └── edit.rs             # AABB、删除标记和区块版本发布
+├── consts.rs              # RegionProfile 泛型化（Profile32/64/128/256）
+├── model/                 # ModelVersion、Revision、ChangeJournal（不变）
 ├── shape/
-│   ├── mod.rs              # Shape、精确表面模板
-│   └── adjacency.rs        # 完整覆盖与部分覆盖关系
+│   ├── mod.rs
+│   ├── adjacency.rs
+│   └── template.rs        # 补充三角形法线/UV/簇位标注
 └── surface_ir/
-    ├── mod.rs              # 公共 IR、区域 profile、导出接口
-    ├── codec.rs            # 64 位记录编解码和范围检查
-    ├── family.rs           # 14 个表面族和坐标映射
-    ├── template.rs         # 斜面/角形模板和互补半格
-    └── merge.rs             # CPU 区域面片 oracle
+    ├── mod.rs
+    ├── codec.rs           # SurfaceRecord 按 profile 参数化（≤256）
+    ├── family.rs
+    ├── template.rs        # TemplateInstance（position 域按 profile）
+    └── merge.rs           # PlaneGrid/merge_plane 保留为全量 oracle
 ```
-
-`surface_ir` 只能依赖 `voxel` 自身已有的数学和存储类型，不依赖 wgpu、rayon、serde 或网络库。若将来碰撞需要三角面，应该复用这里的 CPU 几何描述，而不是读取 GPU buffer。
 
 ### 3.2 `voxel_render` 客户端层
 
@@ -110,37 +115,53 @@ crates/voxel_render/src/
 ├── lib.rs
 ├── cpu/
 │   ├── mod.rs
-│   ├── journal.rs          # RenderDirtyJournal 和任务去重
-│   ├── strips.rs           # 不可变快照 -> 区块条带/模板
-│   ├── cache.rs            # CpuStripeCache
-│   ├── source_arena.rs     # 不可变源段和延迟回收
-│   └── oracle.rs           # CPU 区域展开/对照封装
+│   ├── journal.rs          # RenderDirtyJournal（保留，消费方式改）
+│   ├── rect_builder.rs     # 【新增】编辑 AABB → 四态遮挡 → 直接矩形生成
+│   ├── rect_cache.rs       # 【新增】平面级矩形缓存，增量重建
+│   ├── template_mesh.rs    # 【新增】TemplateInstance → CpuTemplateMesh
+│   ├── lod.rs              # 【新增】降采样体素、LOD 矩形生成
+│   ├── oracle.rs           # 保留为全量对照
+│   └── source_arena.rs     # 保留 SubmissionId，用于 GPU buffer 回收
 ├── gpu/
 │   ├── mod.rs
-│   ├── abi.rs              # CPU/WGSL 共享 POD 布局
-│   ├── source_heap.rs      # 条带源堆、key 表、模板表
-│   ├── workspace.rs        # 面键网格、覆盖位图和计数 scratch
-│   ├── mesher.rs           # G0-G6 compute 编排
-│   ├── generation.rs       # build/active/retired 代
-│   ├── cull.rs             # 区域/族/实体剔除
-│   ├── draw.rs             # Vertex Pulling、indirect draw
-│   └── scheduler.rs        # 预算、优先级、取消和提交组
-└── shaders/
-    ├── expand.wgsl
-    ├── stats.wgsl
-    ├── merge_count.wgsl
-    ├── merge_emit.wgsl
-    ├── compact.wgsl
-    ├── cull.wgsl
-    ├── voxel_pull.wgsl
-    └── voxel.wgsl           # 迁移期间保留片元逻辑，逐步拆分
+│   ├── abi.rs              # 【新增】POD ABI（RecordWords 复用 voxel::surface_ir、GpuTemplateVertex、EntityTransformUniform、DrawIndirectArgs）
+│   ├── entity_buffers.rs   # 【新增】每实体矩形/模板/key 表 buffer 管理
+│   ├── merge_profile.rs    # 【新增】按实体 AABB 选择 profile，计算区域划分
+│   ├── gbuffer.rs          # 【新增】GBuffer 创建/绑定/清除
+│   ├── draw_rect.rs        # 【新增】矩形 Vertex Pulling 管线
+│   ├── draw_template.rs    # 【新增】模板三角形管线
+│   ├── cull.rs             # 【新增】compute 剔除 + indirect
+│   └── lod.rs              # 【新增】LOD 选择执行
+├── scheduler/
+│   ├── mod.rs              # 【新增】调度器模块导出
+│   ├── mesh.rs             # 【新增】MeshScheduler（手写管理器）
+│   ├── render.rs           # 【新增】RenderScheduler（手写管理器）
+│   └── feedback.rs         # 【新增】双向反馈通道
+├── entity_renderer.rs      # 【新增】实体注册/注销/编辑通知 API，装饰管线钩子
+├── shaders/
+│   ├── rect_pull.wgsl      # 【新增】矩形解码 → GBuffer
+│   ├── template_mesh.wgsl  # 【新增】预展开三角形 → GBuffer
+│   ├── cull.wgsl           # 【新增】剔除 compute
+│   └── voxel.wgsl          # 片元逻辑保留，顶点阶段被替代
+└── ...
+
+旧的 `bake.rs`、`cache.rs`（旧 MeshCache）、`encode.rs`、`mesh_types.rs`、`cpu/strips.rs`、`cpu/cache.rs` 条带路径在迁移完成后删除。
 ```
 
-旧的 `bake.rs`、`mesh_types.rs`、`encode.rs` 和 tile 版 `cache.rs` 在迁移完成后删除。迁移阶段可以先把 CPU oracle 从旧实现复制成新模块，再删去旧类型，避免把旧类型继续扩展为 14 族 ABI。
+### 3.3 调度器与 EC 存储集成
 
-### 3.3 Cargo 依赖边界
+游戏架构为「ECS 仅作存储（EC）+ 手写管理器 + 手动调度」：hecs World 仅承载实体与组件，不存在 Resource 概念，system 不由框架调度。
 
-最终 `crates/voxel_render/Cargo.toml` 的方向如下：
+- `MeshScheduler`：普通管理器结构体（自有状态 `MeshSchedulerState`），由游戏层在客户端 tick（如 30Hz）中手动按序调用 `mesh_intake()` → `mesh_dispatch()` → `mesh_finalize()`。
+- `RenderScheduler`：普通管理器结构体（自有状态 `RenderSchedulerState`），由游戏层在主线程渲染帧中手动按序调用 `entity_cull()` → `lod_select()` → `gpu_upload()` → `draw_submit()`。
+- 每实体渲染状态组件（hecs 仅作存储）：
+  - 逻辑侧：`VoxelEntity { model: Arc<VoxelModel>, profile: MergeProfile, dirty: bool, last_synced_revision: u64 }` + `DecorationList`（预留）。
+  - 渲染侧：`RenderVoxelEntity { transform: Mat4, profile: MergeProfile, active_buffers: Option<GpuEntityBuffers>, building_buffers: Option<GpuEntityBuffers>, lod_level: LodLevel, visible: bool }`。
+- 逻辑→渲染同步：由游戏层在固定同步点手动把 `VoxelEntity` + `Transform` 拷贝/派生为 `RenderVoxelEntity`（同步窗口由游戏层管理器决定，不依赖 Extract 框架机制）。
+
+### 3.4 Cargo 依赖边界
+
+最终 `crates/voxel_render/Cargo.toml` 的方向：
 
 ```toml
 [dependencies]
@@ -148,18 +169,24 @@ voxel = { path = "../voxel" }
 rayon.workspace = true
 wgpu.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
+smallvec = { version = "1", features = ["union", "const_generics"] }
+bootstarp_ecs = { path = "../bootstarp_ecs" }
+hecs.workspace = true
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
+criterion = "0.8"
+bootstarp_render = { path = "../bootstarp_render", default-features = false }
+glam.workspace = true
 ```
 
-`bootstarp_render` 只提供通用的 `Device`、`Queue`、surface 和帧生命周期，不反向依赖体素语义。窗口示例依赖 `bootstarp_render`，正式的 GPU 资源和 pass 编排必须位于 `voxel_render::gpu`，不能继续堆在 example 的 `MainState` 中。
+`bootstarp_render` 只提供通用的 `Device`、`Queue`、surface 和帧生命周期，不反向依赖体素语义。示例依赖 `bootstarp_render`，正式的 GPU 资源和 pass 编排必须位于 `voxel_render::gpu`。
 
 ## 4. 空间与坐标契约
 
-### 4.1 编译期区域 profile
+### 4.1 自适应合并 profile
 
-存储区块固定为 `32^3`。渲染区域通过编译期 profile 选择，首个 profile 为 8 个区块/轴：
+存储区块固定为 `32³`。合并区域通过 `MergeProfile` 按空间实体大小选择：
 
 ```rust
 pub const BLOCK_SIZE: usize = 32;
@@ -171,618 +198,248 @@ pub trait RegionProfile {
     const REGION_SHIFT: u32;
 }
 
-pub enum Profile8 {}
-
-impl RegionProfile for Profile8 {
-    const BLOCKS_AXIS: usize = 8;
-    const VOXELS_AXIS: usize = BLOCK_SIZE * Self::BLOCKS_AXIS;
-    const BLOCK_SHIFT: u32 = 5;
-    const REGION_SHIFT: u32 = 3;
-}
+pub enum Profile1 {}   // 32³
+pub enum Profile2 {}   // 64³
+pub enum Profile4 {}   // 128³
+pub enum Profile8 {}   // 256³
 
 pub type DefaultRegionProfile = Profile8;
 
-const _: () = assert!(<Profile8 as RegionProfile>::VOXELS_AXIS <= 256);
-const _: () = assert!(<Profile8 as RegionProfile>::BLOCKS_AXIS.is_power_of_two());
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MergeProfile {
+    Profile32,
+    Profile64,
+    Profile128,
+    Profile256,
+}
+
+impl MergeProfile {
+    pub fn voxels_axis(self) -> u16 { ... }
+    pub fn blocks_axis(self) -> u16 { ... }
+    pub fn from_aabb(aabb: Aabb, storage_kind: StorageKind) -> Self { ... }
+}
 ```
 
 实现注意：
 
 - 不能把 `>> 3`、`* 32`、`255` 散落到渲染代码中。
-- 如果遥测后选择 4 或 2 个区块/轴，应编译出新的 profile，并重新运行全部 IR/GPU 验收。
-- 如果渲染 profile 不再等于 `voxel` 存储层的 8^3 区域，新增 `RenderRegionKey` 适配层；不要偷偷改变 `voxel::RegionKey` 的语义。
-- 记录编码最多支持 256 格/轴。若未来 profile 超过 256，必须先设计新 ABI，不能静默溢出。
+- `SurfaceRecord`/`TemplateInstance` 坐标域按 profile 参数化；Profile≤256 时 64 位 ABI 不变。
+- 巨型实体用多个 256³ 区域拆分；渲染 profile 不再与存储层 `RegionKey` 恒等，渲染代码使用 `MergeProfile`，不得借用存储层 `I3Ops::region()`。
+- 记录编码最多支持 256 格/轴。
 
 ### 4.2 表面族
 
-14 个族表示平面方向，不表示形状数量：
+18 个族表示平面方向，不表示形状数量：6 个轴面，XZ、YZ、XY 各 4 个斜面。见 [`voxel/src/surface_ir/family.rs`](../voxel/src/surface_ir/family.rs)。
 
-```rust
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum SurfaceFamily {
-    NegX,
-    PosX,
-    NegY,
-    PosY,
-    NegZ,
-    PosZ,
-    SlopeUpXPos,
-    SlopeUpXNeg,
-    SlopeUpYPos,
-    SlopeUpYNeg,
-    SlopeDownXPos,
-    SlopeDownXNeg,
-    SlopeDownYPos,
-    SlopeDownYNeg,
-}
-
-pub const SURFACE_FAMILY_COUNT: usize = 14;
-```
-
-约定：
-
-- 前 6 个族是轴向完整格面。
-- 后 8 个族是四个水平朝向乘以 `Up/Down` 的 45 度斜面。
-- 外凸角和内凹角不是额外的平面族。它们由两个或多个斜面模板面组合，并通过 `TemplateInstance` 保存形状特有的面掩码。
-- 族编号是规范顺序的一部分，不能依赖 Rust 枚举当前排列以外的隐式排序。GPU 和 CPU 都使用显式族参数表。
-
-每个族必须提供固定坐标映射：
-
-```rust
-pub struct PlaneMapping {
-    pub normal_axis: u8,
-    pub u_axis: u8,
-    pub v_axis: u8,
-    pub layer_bias: i16,
-    pub layer_min: i16,
-    pub layer_max: i16,
-}
-
-pub trait SurfaceFamilyInfo {
-    fn mapping(self) -> PlaneMapping;
-    fn project(self, voxel: [i32; 3]) -> Option<PlaneCell>;
-    fn valid_layer(self, layer: i16) -> bool;
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PlaneCell {
-    pub layer: i16,
-    pub row: u16,
-    pub column: u16,
-}
-```
-
-斜面层使用族相关的有符号编码。任何将斜面方程常数直接转换为 `u16` 的代码都应在 code review 中拒绝。
+每个族提供固定坐标映射 `PlaneMapping`；斜面层使用族相关有符号编码。任何将斜面方程常数直接转换为 `u16` 的代码都应在 code review 中拒绝。
 
 ## 5. 共享 IR 契约
 
 ### 5.1 合并键
 
-面是否可以合并，不只由材质决定。键必须包含所有影响几何、法线、纹理连续性或渲染队列的字段：
-
-```rust
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum RenderClass {
-    Opaque,
-    Masked,
-    Blend,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct MergeKey {
-    pub material: u8,
-    pub render_class: RenderClass,
-    pub family_variant: u8,
-    pub uv_mode: u8,
-    pub uv_flags: u16,
-    pub geometry_flags: u16,
-    pub sample_flags: u16,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct MergeKeyId(pub u16);
-```
-
-每个批次先建立 `Vec<MergeKey>`，按 `MergeKey` 的规范字典序排序、去重，再分配 `MergeKeyId`。不要用 `HashMap` 的迭代顺序直接分配 ID。
-
-```rust
-pub struct KeyTable {
-    pub keys: Vec<MergeKey>,
-}
-
-impl KeyTable {
-    pub fn canonicalize(input: impl IntoIterator<Item = MergeKey>) -> Self {
-        let mut keys: Vec<_> = input.into_iter().collect();
-        keys.sort_unstable();
-        keys.dedup();
-        Self { keys }
-    }
-
-    pub fn id(&self, key: MergeKey) -> Option<MergeKeyId> {
-        self.keys.binary_search(&key).ok()
-            .map(|i| MergeKeyId(i as u16))
-    }
-}
-```
-
-`MergeKeyId` 只在一个规范构建批次内有意义。它不是网络 ID，也不是材质永久 ID。GPU 上传时同时上传规范排序后的 key 表。
+`MergeKey` 与 v1 相同：决定两条面能否并入同一矩形。`KeyTable::canonicalize` 必须排序后去重再分配 ID，禁止 `HashMap` 迭代顺序。
 
 ### 5.2 64 位表面记录
 
-条带和矩形逻辑上都使用 64 位记录，GPU 只读取两个 32 位字。建议使用同一套字段布局：
+条带和矩形逻辑上都使用 64 位记录，GPU 只读取两个 32 位字。族号扩展使用原保留位 62，其他字段偏移不动；斜面使用有符号平面层，不能重读旧占位层值。
 
 | 位段 | 宽度 | 含义 |
 |---|---:|---|
-| `family` | 4 | 0..13 |
+| `family` | 5 | 0..17，低 4 位在 bit 0..3，高位在 bit 62 |
 | `layer_code` | 10 | 族相关偏置后的层常数 |
 | `row` | 8 | 平面内行坐标 |
 | `start` | 8 | 平面内起点 |
 | `width_minus_one` | 8 | 宽度减一，支持 1..256 |
 | `height_minus_one` | 8 | 高度减一；条带固定为 0 |
 | `key_id` | 16 | 当前批次的合并键 ID |
-| 保留 | 2 | 必须为 0 |
+| 保留 | 1 | bit 63 必须为 0 |
 
-总计 64 位。逻辑 Rust 类型和编码入口如下：
+坐标域按 `MergeProfile` 参数化：`start + width <= profile.voxels_axis()`、`row + height <= profile.voxels_axis()`。
 
-```rust
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SurfaceRecord {
-    pub family: SurfaceFamily,
-    pub layer: i16,
-    pub row: u16,
-    pub start: u16,
-    pub width: u16,
-    pub height: u16,
-    pub key: MergeKeyId,
-}
+### 5.3 模板实例
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct RecordWords {
-    pub lo: u32,
-    pub hi: u32,
-}
+`TemplateInstance` 定义与 v1 相同，但 `position` 的域按 `MergeProfile` 确定（`0..profile.voxels_axis()`）。
 
-impl SurfaceRecord {
-    pub fn encode(self) -> Result<RecordWords, RecordError> {
-        if self.width == 0 || self.height == 0 {
-            return Err(RecordError::ZeroExtent);
-        }
-        if self.width > 256 || self.height > 256 {
-            return Err(RecordError::ExtentOverflow);
-        }
-        if self.row > 255 || self.start > 255 {
-            return Err(RecordError::CoordinateOverflow);
-        }
-        let layer_code = encode_layer(self.family, self.layer)?;
-        let bits = pack_fields(
-            self.family as u64,
-            layer_code as u64,
-            self.row as u64,
-            self.start as u64,
-            (self.width - 1) as u64,
-            (self.height - 1) as u64,
-            self.key.0 as u64,
-        );
-        Ok(RecordWords {
-            lo: bits as u32,
-            hi: (bits >> 32) as u32,
-        })
-    }
+### 5.4 CPU 区域面片 IR
 
-    pub fn decode(words: RecordWords) -> Result<Self, RecordError> {
-        let bits = (words.lo as u64) | ((words.hi as u64) << 32);
-        let record = unpack_fields(bits)?;
-        validate_record(record)
-    }
-}
-```
-
-编码实现必须额外验证半开区间：`start + width <= REGION_VOXELS`、`row + height <= REGION_VOXELS`。记录字段的物理布局属于 ABI，必须通过 round-trip 测试和编译期尺寸断言锁定。
-
-### 5.3 条带来源元数据
-
-64 位记录本身不塞入区块坐标和版本。来源信息放在条带行/源段描述中，避免破坏记录位宽：
-
-```rust
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct StripeSource {
-    pub owner_block: I3,
-    pub block_revision: u64,
-    pub dependency_revision: u64,
-    pub region: RegionKey,
-    pub source_epoch: u64,
-}
-
-pub struct StripeLine {
-    pub source: StripeSource,
-    pub family: SurfaceFamily,
-    pub layer: i16,
-    pub row: u16,
-    pub records: Vec<RecordWords>,
-}
-
-pub struct StripeBatch {
-    pub source: StripeSource,
-    pub lines: Vec<StripeLine>,
-    pub templates: Vec<TemplateInstance>,
-    pub key_table: KeyTable,
-}
-```
-
-排序规则固定为：
-
-```text
-region -> owner_block -> family -> layer -> row -> start -> key
-```
-
-如果需要记录原始体素用于调试，应放在 debug-only provenance buffer；不得把来源区块写入最终 GPU 矩形。
-
-### 5.4 模板实例
-
-半格三角面、角形面和无法表达为完整连续格面的几何进入模板池：
-
-```rust
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct TemplateInstance {
-    pub template_id: u16,
-    pub shape: u8,
-    pub visible_face_mask: u16,
-    pub position: [u16; 3],
-    pub key: MergeKeyId,
-    pub flags: u16,
-}
-```
-
-模板实例必须满足：
-
-- 位置是区域局部体素坐标，范围为 `0..REGION_VOXELS`。
-- 完整格面与半格模板面互不重复。
-- `visible_face_mask` 由形状模板和邻接覆盖关系共同决定，不能只复制 `ShapeInfo::faces`。
-- 模板排序使用 `template_id -> position.z -> position.y -> position.x -> key`，不能使用 `HashMap` 顺序。
-
-### 5.5 CPU 区域面片 IR
-
-CPU 区域面片 IR 是共享逻辑输出，既可以供碰撞适配，也可以作为 GPU 神谕。它不是 GPU 矩形缓存：
-
-```rust
-pub enum CpuFaceGeometry {
-    FullRect(SurfaceRecord),
-    Template(TemplateInstance),
-}
-
-pub struct CpuRegionFace {
-    pub region: RegionKey,
-    pub family: SurfaceFamily,
-    pub geometry: CpuFaceGeometry,
-    pub key: MergeKeyId,
-}
-
-pub struct CpuRegionSurface {
-    pub region: RegionKey,
-    pub target_revision: u64,
-    pub key_table: KeyTable,
-    pub faces: Vec<CpuRegionFace>,
-    pub templates: Vec<TemplateInstance>,
-}
-```
-
-`CpuRegionSurface` 的规范顺序与 GPU `CanonicalGreedy` 对照顺序相同；它的记录不得包含 GPU 地址、页号、submission 序号或分配时间。
+`CpuRegionSurface` 保留为全量对照 oracle 输出格式，与 v1 相同。
 
 ## 6. 版本、脏日志与过期规则
 
 ### 6.1 voxel 版本变更记录
 
-当前 `ModelVersion` 只有脏区块集合，`ModelEdit::WorkLedger` 中的 `touched_aabb` 在发布后不可见。阶段 0/1 要把必要信息发布为不可变日志：
-
-```rust
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct BlockChange {
-    pub block: I3,
-    pub local_aabb: Aabb,
-    pub block_revision: u64,
-    pub cleared: bool,
-    pub whole_block: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct ChangeJournal {
-    pub source_revision: u64,
-    pub changes: Vec<BlockChange>,
-}
-
-pub struct ModelVersion {
-    pub(crate) storage: Storage,
-    pub(crate) header: ModelHeader,
-    pub(crate) journal: ChangeJournal,
-}
-```
-
-**字段语义**（三者并存是有意为之，不是过渡设计）：
-
-- `block: I3` 是**分层键**，不是性能妥协。它对齐 `voxel::Slot`/`RegionKey` 的存储组织，用于：① 条带缓存的 `LineKey.block` 索引基（§7.3）；② 六面邻居光晕来源定位（§7.2 第 3 步）；③ 历史淘汰或无法精确归档时的回退单位（整个区块全族平面标脏）。
-- `local_aabb: Aabb` 是**精确投影输入**。单点编辑产生 `1×1×1`，沿长条编辑产生连续盒；renderer 把它向 14 个族做保守扩张+投影，得到精确的脏 `PlaneCell` 集合，避免整区块全平面重扫。
-- `whole_block: bool` 是**逃逸阀**。`work_storage` 迁移、slab 扩档、整块清空、`Uniform` 升降态等无法用单 AABB 精确描述的修改置 `true`，renderer 把该区块可能贡献的全部族平面标脏，不再使用 `local_aabb`。
-
-**分层纪律（核心铁律）**：`voxel::ModelVersion` 只存「体素粒度变更」，`voxel_render::cpu::journal` 派生「面粒度变更」。
-
-| 拒绝的反模式 | 原因 | 正确做法 |
-|---|---|---|
-| 把变更记录改成**纯脏 AABB**（世界坐标连续盒，丢弃区块键） | 条带缓存按 `LineKey.block` 索引、邻居光晕按区块取、历史淘汰按区块回退，三者都需要区块粒度；AABB 无法表达"这个区块我全忘了改了哪里" | 区块键做主键 + AABB 做附属精确字段（即当前 `BlockChange`） |
-| 把**脏面簇**（14 族 `PlaneKey`/`PlaneCell`）下沉到 `voxel::ModelVersion` | 让纯存储 crate 反向依赖渲染几何（族/层/邻接），迫使其在发布时跑遮挡判定；网络、碰撞、存档消费不了面粒度；违反 §6.1 既定的 renderer-neutral 契约 | 脏面簇作为 §6.2 `RenderChange.affected_planes` 的派生，留在 `voxel_render::cpu` |
-| 在 voxel 侧预计算"哪些面真的可见了" | 半格互补、部分遮挡依赖邻接表 `ADJACENCY`，属于 §7.2 面分类职责 | voxel 只发布"符号变了哪些体素"，可见面判定全部在 renderer 条带任务内完成 |
-
-`DirtySet`（区块坐标集合）可继续服务存储和网络的粗粒度场景，但渲染不得从脏区块坐标猜测精确平面影响——必须读 `ChangeJournal.local_aabb`，否则按整区块全族平面回退。历史淘汰（版本日志被环形缓冲逐出的条目）也必须回退到整区块可能贡献的全部族平面，不得假设更小影响范围。
+`ModelVersion`/`ChangeJournal`/`BlockChange` 与 v1 相同。**分层纪律不变**：`voxel::ModelVersion` 只存「体素粒度变更」，渲染侧派生「面粒度变更」。
 
 ### 6.2 RenderDirtyJournal
 
-`voxel_render::cpu` 将 `ChangeJournal` 变成渲染任务：
-
-```rust
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct BuildToken {
-    pub source_id: u64,
-    pub target_revision: u64,
-    pub dependency_revision: u64,
-    pub build_epoch: u64,
-}
-
-pub struct RenderChange {
-    pub block: I3,
-    pub local_aabb: Aabb,
-    pub affected_planes: Vec<PlaneKey>,
-    pub halo_dependencies: Vec<BlockDependency>,
-    pub commit_group: CommitGroupId,
-}
-
-pub struct RenderDirtyJournal {
-    pub token: BuildToken,
-    pub changes: Vec<RenderChange>,
-    pub affected_regions: Vec<RegionKey>,
-    pub commit_groups: Vec<CommitGroup>,
-}
-```
-
-推导规则：
-
-1. 编辑 AABB 先按正交方向扩张一格。
-2. 投影到 14 个族的层和扫描行。
-3. 中心区块负责生成自身面；六个正交邻居只提供边界光晕遮挡数据。
-4. 同一个区域、族、层的多个变化合并为一个 plane task。
-5. 当只能取得脏区块时，标记该区块可能贡献的全部族平面，不推断更小范围。
-6. 相邻区域依赖同一光晕快照时，归入同一个 `CommitGroup`。
+`voxel_render::cpu::journal` 与 v1 相同，负责把 `ChangeJournal` 变成渲染任务。`affected_planes` 供 `rect_builder` 直接消费。
 
 ### 6.3 过期检查
 
-所有 CPU job、GPU task 和提交结果都带 `BuildToken`。提交前必须检查：
+所有 CPU job、GPU task 和提交结果都带 `BuildToken`。提交前必须检查 `source_id`、`target_revision`、`dependency_revision`、`build_epoch` 全匹配，否则作废。
 
-```rust
-fn can_commit(current: &CurrentSource, result: &BuildResult) -> bool {
-    current.source_id == result.token.source_id
-        && current.revision == result.token.target_revision
-        && current.dependency_revision == result.token.dependency_revision
-        && current.build_epoch == result.token.build_epoch
-}
-```
-
-不匹配、取消、容量溢出或设备 epoch 不一致时，结果作废。作废结果不能修改 active generation，也不能推进缓存版本。
-
-## 7. CPU 条带生成
+## 7. CPU 直接矩形生成
 
 ### 7.1 任务边界
 
-建议的 CPU API：
-
 ```rust
-pub struct StripeTask {
+pub struct RectBuildTask {
     pub snapshot: Arc<ModelVersion>,
     pub token: BuildToken,
+    pub profile: MergeProfile,
     pub block: I3,
     pub local_aabb: Aabb,
     pub affected_planes: Vec<PlaneKey>,
 }
-
-pub fn build_stripes(task: StripeTask) -> Result<StripeBatch, CpuBuildError>;
 ```
 
-任务只持有不可变快照。它不接受 `&mut VoxelModel`，也不允许通过全局单例读取编辑工作区。
+任务只持有不可变快照，不接受 `&mut VoxelModel`。
 
-### 7.2 面分类顺序
-
-每个受影响体素按以下顺序处理：
-
-1. 从 `Slot`/稀疏掩码判断空气；`Uniform` 可以走壳层快路径，`Chunk` 优先使用 `plane_summary`、`nonempty_rows` 和行掩码。
-2. 从公开形状模板读取完整轴面、斜面和模板面候选。
-3. 从中心区块读取邻接体素的形状；邻居跨块时只读取一格边界光晕。
-4. 使用有方向的覆盖查询：正向面使用 `occlusion(a, b, axis)`，负向面使用 `occludes_neg(a, b, axis)`。禁止用对称查询替代。
-5. 完整格面写入对应族的扫描线键；半格面写入模板候选；互补半格只有在覆盖、材质、采样和几何标志全部匹配时才能升整格。
-6. 运行长度编码，仅把相同 `MergeKey` 的连续完整面压成一维极大段。
-
-伪代码：
+**读取层**：`RectBuilder` 不使用 `TileReader` 的 `HashMap` 逐体素查找，改用**平面预取数组**（`PlaneReader`）：
 
 ```rust
-for voxel in task.local_aabb.iter() {
-    let symbol = snapshot.symbol_at(voxel);
-    if symbol.is_air() {
-        continue;
-    }
-
-    let shape = shapes.info(symbol.shape());
-    for surface in shape.surfaces() {
-        let neighbor = snapshot.symbol_at(voxel + surface.normal_offset());
-        let visibility = adjacency.visible(surface, shape, neighbor.shape());
-        if !visibility.visible {
-            continue;
-        }
-
-        if let Some(full_face) = visibility.full_face {
-            lines[full_face.family()][full_face.layer()][full_face.row()]
-                .push(full_face.column(), merge_key(symbol, full_face));
-        } else {
-            templates.push(template_instance(symbol, surface, visibility));
-        }
-    }
+struct PlaneReader<'a> {
+    /// 切向区块槽数组（SmallVec 栈上存储，依 MergeProfile 定长：
+    /// Profile32=1×1、Profile64=3×3、Profile128=5×5、Profile256=9×9，含 halo。
+    /// 栈上容量取最大 9×9=81，小 profile 不触发堆分配）。
+    slots: SmallVec<[Option<&'a Slot>; 81]>,
+    /// 区块坐标原点（切向 u/v 轴的区块起点）。
+    block_origin: I3,
+    /// 切向区块数（u/v 轴各 blocks_axis + halo）。
+    blocks_uv: usize,
 }
 
-for line in lines.in_stable_order() {
-    output.extend(line.maximal_runs());
+impl<'a> PlaneReader<'a> {
+    /// 预取受影响平面涉及的全部区块：一次性调用 `ModelVersion::block_slot`
+    /// 填充 `slots`（O(区块数)，而非 O(w×h) 次哈希查找）。
+    fn prefetch(
+        version: &'a ModelVersion,
+        profile: MergeProfile,
+        region: MergeRegionKey,
+        family: SurfaceFamily,
+        layer: i16,
+    ) -> Self;
+
+    /// 读单个体素（区域局部坐标）：`u >> BLOCK_SHIFT` 直接索引 `slots`，
+    /// 零哈希、零分支（数组连续内存，CPU 预取器友好）。
+    #[inline]
+    fn read(&self, u: i32, v: i32, n: i32) -> Symbol;
+
+    /// 预取整行 + halo（左 1 + blocks_axis*32 + 右 1），供行扫描批量处理。
+    /// 返回行切片与左右端点，邻居查询零成本（数组偏移，不重复查找区块）。
+    fn read_row_with_halo(&self, v: i32, n: i32) -> RowWithHalo<'a>;
 }
 ```
 
-### 7.3 CPU 缓存
+### 7.2 直接矩形生成流程
 
-`CpuStripeCache` 以区块和扫描线为索引，不以最终矩形为索引：
+算法以现有 `bake.rs::scan_layer` 的**二维贪婪网格合并**为参考实现（键矩阵 + 行扩展 + 列扩展 + 已用标记），差异仅在于：扫描窗口从 tile 内窗口改为 `MergeProfile` 区域，键从旧 `FaceRect` 材质号改为 `MergeKey`，输出从 `FaceRect` 改为 `SurfaceRecord`，并叠加四态遮挡与半格分流。
+
+1. **平面枚举**：对 `affected_planes` 中每个 `(family, layer)` 平面，在 `MergeProfile` 区域内建立 `voxels_axis × voxels_axis` 的平面窗口（内存临时结构，不持久化 256×256 网格）。**空段跳过**：`PlaneReader::prefetch` 时查询各区块 `Slot::plane_summary`，全空气/全遮挡的 `(family, layer)` 平面直接跳过，不构建键矩阵、不进入合并循环。
+2. **键矩阵构建**：按 `PlaneMapping` 把平面格 `(row, start)` 映射回体素坐标，逐格计算面键：
+   - 从 `PlaneReader::read_row_with_halo` 一次取一行（含左右 halo），邻居查询零成本。
+   - 从 `Slot`/稀疏掩码判断空气；`Uniform` 走壳层快路径，`Chunk` 优先使用 `plane_summary`、`nonempty_rows` 和行掩码跳过空行/空段。
+   - 使用有方向的覆盖查询（`occlusion_four_state`/`occlusion_four_state_neg`）判定面是否发射。
+   - 完整格面键 = `MergeKey`（材质/渲染类/纹理/采样/几何标志）；半格面写入模板候选，键置空。
+   - **键压缩**：键矩阵用 `u16`（`MergeKey` 哈希或 `KeyTable` 临时 ID ≤ 65535）而非 `u32`，内存减半（256×256×2B = 128KiB → 64KiB），缓存行利用率翻倍。
+3. **二维贪婪合并**（与 `scan_layer` 同构）：
+   - **行 RLE 预压缩**：对每行键矩阵先做 Run-Length Encoding（同键连续段），合并时以「段」为单位而非「格」为单位；行扩展直接跳到段尾，列扩展用位掩码批量比较（`u64` AND）。
+   - 按 `row → start` 扫描顺序找首个未覆盖且键非空的段为锚点。
+   - **行扩展**（宽度方向）：沿 `start` 轴延伸，直到遇到已用段、空键或不同 `MergeKey`。
+   - **列扩展**（高度方向）：沿 `row` 轴延伸，整行内所有段必须键相同且未用，否则停止。
+   - 标记矩形覆盖的所有格为已用，生成一个 `SurfaceRecord`（`width_minus_one`/`height_minus_one` 记录宽高）。
+   - 重复直到平面扫描完。
+4. **跨区块合并**：键矩阵在 `MergeProfile` 区域整域构建，区块边界不硬分割；只有 `MergeProfile` 区域边界是合并硬边界。
+5. **半格与斜面**：互补半格同区块升整格参与合并；不可升面与斜面写入模板候选列表，进入 §8 的 CPU 预展开流程。
+6. **covered 矩形列表**（增量重建时）：保留矩形用 `SmallVec<[(u0, u1, v0, v1); N]>` 矩形列表表示（而非 w×h 位图），合并时检查锚点是否在任一矩形内；稀疏增量编辑避免位图分配与填充。
+7. **平面级并行**：不同 `(family, layer)` 平面独立，用 rayon `par_iter` 并行构建键矩阵和合并；行 RLE 阶段也可行内并行（列扩展需顺序）。
+
+`PlaneGrid`/`merge_plane` 保留为全量对照 oracle（`CanonicalGreedy`），`RectBuilder` 的增量结果必须与其逐矩形一致。
+
+### 7.3 CPU 矩形缓存
 
 ```rust
-pub struct LineKey {
-    pub block: I3,
+pub struct RectPlaneKey {
+    pub merge_region: MergeRegionKey,
     pub family: SurfaceFamily,
     pub layer: i16,
-    pub row: u16,
 }
 
-pub struct CachedLine {
-    pub source: StripeSource,
-    pub records: Arc<[RecordWords]>,
+pub struct CachedRectPlane {
+    pub rects: Vec<SurfaceRecord>,
+    pub source_revision: u64,
+    pub merge_mode: MergeMode,
 }
 
-pub struct CpuStripeCache {
-    pub lines: BTreeMap<LineKey, CachedLine>,
-    pub templates: BTreeMap<TemplateKey, TemplateInstance>,
+pub struct CpuRectCache {
+    pub planes: BTreeMap<RectPlaneKey, CachedRectPlane>,
     pub target_revision: u64,
 }
 ```
 
 更新规则：
 
-- 脏扫描线写入新的 `Arc<[RecordWords]>`，旧线保持不变。
-- 模板实例按受影响体素重建；不通过 GPU 矩形反查删除。
+- 脏编辑只重建受影响 `(family, layer)` 平面的矩形，未受影响平面复用。
 - 同一版本内多次编辑先合并到最新目标 revision；尚未提交的中间 CPU 结果可以取消。
-- 结算时按确定顺序生成区域平面的完整来源描述。
+- 结算时按确定顺序生成实体级完整矩形描述。
 
-### 7.4 不可变源段
+### 7.4 不可变源段与延迟回收
 
-GPU 上传使用不可变源段，避免在 GPU 仍引用旧段时覆盖其内容：
+`StripeSourceArena` 保留，用于管理 CPU 矩形段的不可变引用与 `SubmissionId` 延迟回收。
+
+## 8. 模板实例 CPU 预展开
+
+### 8.1 展开流程
+
+每个 `TemplateInstance` 按 `SHAPE_TEMPLATES[shape]` 展开为三角形列表：
+
+- 顶点坐标 = 区域局部 `position` + 模板三角形单位立方体顶点。
+- 顶点包含位置、法线、UV、材质索引。
+- 按 `visible_face_mask` 过滤三角形（需 `shape/template.rs` 补充三角形→簇位标注）。
+
+### 8.2 输出
 
 ```rust
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct SegmentId(pub u32);
-
-pub struct ImmutableSegment<T> {
-    pub id: SegmentId,
-    pub data: Arc<[T]>,
-    pub logical_order: u64,
-    pub created_revision: u64,
-    pub retire_after: Option<SubmissionId>,
+pub struct TemplateVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub material: u8,
 }
 
-pub struct StripeSourceArena {
-    pub segments: BTreeMap<SegmentId, ImmutableSegment<RecordWords>>,
-    pub next_id: u32,
+pub struct CpuTemplateMesh {
+    pub vertices: Vec<TemplateVertex>,
+    pub indices: Vec<u32>,
 }
 ```
 
-整理只改变物理段地址，不改变逻辑顺序、记录内容和版本。小段数或碎片率超过阈值时，可以为同一区块/区域创建新连续页；旧页等待 GPU submission 完成后再回收。
-
-## 8. CPU 区域平面 oracle
-
-### 8.1 平面工作区
-
-每个 plane task 逻辑上拥有一个 `REGION_VOXELS x REGION_VOXELS` 面键网格：
-
-```rust
-pub struct PlaneGrid {
-    pub family: SurfaceFamily,
-    pub layer: i16,
-    pub keys: Vec<MergeKeyId>,
-    pub occupied: BitVec,
-    pub conflict_count: u32,
-}
-```
-
-首个 profile 下：
-
-- `256 x 256` 个 `u32` 面键约为 `256 KiB`。
-- 覆盖位图约为 `8 KiB`。
-- 工作区按固定波次复用，不为所有潜在区域/族/层永久分配。
-
-展开条带时必须先清空网格：
-
-```rust
-for cell in grid.keys.iter_mut() {
-    *cell = MergeKeyId::EMPTY;
-}
-for word in grid.occupied.words_mut() {
-    *word = 0;
-}
-```
-
-重复写入是错误，不是“后写覆盖前写”的合法更新机制。调试构建应记录两次写入的来源区块、扫描线和记录位置。
-
-### 8.2 两种合并模式
-
-#### `RunMerge`
-
-1. 每一行按 `u` 顺序生成极大连续段。
-2. 相邻行中字段完全相同、且 `u0/u1/key/family/layer` 相同的段纵向合并。
-3. 结果确定，适合 GPU 并行和实时降级。
-
-#### `CanonicalGreedy`
-
-1. 按 `row -> column` 找到第一个未覆盖单元。
-2. 先向 `u` 方向扩展最大宽度。
-3. 在宽度固定后向 `v` 方向扩展最大高度。
-4. 写入覆盖位图，继续寻找下一个锚点。
-
-CPU oracle 必须提供：
-
-```rust
-pub fn merge_plane(
-    grid: &PlaneGrid,
-    mode: MergeMode,
-) -> Vec<SurfaceRecord>;
-```
-
-`CanonicalGreedy` 是 GPU 逐矩形对照标准；`RunMerge` 只要求覆盖和字段等价，不要求矩形数量等于 canonical 结果。
+GPU 每实体一个模板 VBO/IBO，直接 `draw_indexed` 或并入 GBuffer 管线。
 
 ## 9. GPU ABI 与资源所有权
 
 ### 9.1 GPU POD
 
-GPU ABI 只使用标量和 `[u32; N]`，避免 `vec3` 对齐差异：
+GPU ABI 只使用标量和 `[u32; N]`/`[f32; N]`，避免 `vec3` 对齐差异：
 
 ```rust
+// 矩形记录 64 位位段：直接复用 voxel::surface_ir::RecordWords（已派生
+// bytemuck::Pod/Zeroable），渲染侧不再定义 GpuRecordWords 薄包装。
+pub struct RecordWords { pub lo: u32, pub hi: u32 } // voxel::surface_ir，已派生 Pod
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct GpuSourceSegment {
-    pub word_offset: u32,
-    pub word_count: u32,
-    pub owner_block_id: u32,
-    pub flags: u32,
+pub struct GpuTemplateVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub material: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct GpuPlaneTask {
-    pub segment_begin: u32,
-    pub segment_count: u32,
-    pub template_begin: u32,
-    pub template_count: u32,
-    pub family: u32,
-    pub layer_code: u32,
-    pub plane_order: u32,
-    pub build_epoch: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct GpuFamilySegment {
-    pub rect_begin: u32,
-    pub rect_count: u32,
-    pub visible_begin: u32,
-    pub visible_count: u32,
+pub struct EntityTransformUniform {
+    pub transform: [[f32; 4]; 4],
+    pub profile_scale: [f32; 4],
 }
 
 #[repr(C)]
@@ -793,729 +450,417 @@ pub struct DrawIndirectArgs {
     pub first_vertex: u32,
     pub first_instance: u32,
 }
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct GpuBuildStatus {
-    pub rect_count: u32,
-    pub overflow: u32,
-    pub conflict_count: u32,
-    pub build_epoch: u32,
-}
 ```
-
-`GpuRectRecord` 和 `GpuStripeRecord` 都是 `RecordWords` 的 `[u32; 2]`。最终矩形不包含 `owner_block_id`；来源段只在展开和调试阶段使用。
 
 ### 9.2 缓冲区清单
 
 | 缓冲 | Usage | 生命周期 | 所有者 |
 |---|---|---|---|
-| 条带源堆 | `STORAGE + COPY_DST`，调试可加 `COPY_SRC` | 持久不可变段 | `SourceHeap` |
-| 模板源堆 | `STORAGE + COPY_DST` | 持久不可变段 | `SourceHeap` |
-| key 表 | `STORAGE + COPY_DST` | 构建批次 | `SourceHeap` |
-| 平面任务 | `STORAGE + COPY_DST` | 每批次 | `Mesher` |
-| 面键网格 | `STORAGE` | 工作波次 | `Workspace` |
-| 覆盖位图 | `STORAGE` | 工作波次 | `Workspace` |
-| 平面计数/偏移 | `STORAGE` | 工作波次 | `Workspace` |
-| build rect | `STORAGE + COPY_SRC` | build generation | `Generation` |
-| active rect | `STORAGE` | active generation | `Generation` |
+| 矩形缓冲 | `STORAGE + COPY_DST` | 每实体 active/building | `GpuEntityBuffers` |
+| 模板 VBO/IBO | `VERTEX + INDEX + COPY_DST` | 每实体 active/building | `GpuEntityBuffers` |
+| key 表 | `STORAGE + COPY_DST` | 每实体构建批次 | `GpuEntityBuffers` |
+| GBuffer A/B/C | `RENDER_ATTACHMENT` | 每帧 | `GBuffer` |
 | 可见 ID | `STORAGE` | 当前帧 | `Cull` |
 | indirect 参数 | `STORAGE + INDIRECT` | 当前帧/代 | `Draw` |
-| 状态/溢出 | `STORAGE + COPY_SRC` | 低频诊断 | `Scheduler` |
+| 状态/溢出 | `STORAGE + COPY_SRC` | 低频诊断 | `RenderScheduler` |
 
-上表中的 `+` 表示多个 wgpu usage 的按位组合。所有 GPU buffer 的大小都要和 `device.limits()` 对照，超过单 binding 限制时按页拆分。
-
-### 9.3 G0-G6 pass 契约
+### 9.3 渲染 pass 契约
 
 | Pass | 输入 | 输出 | 必须保证 |
 |---|---|---|---|
-| G0 | 完整 `PlaneTask`、条带源段、key 表 | 面键网格、占用位图 | 工作区先清空；区块边界不参与合并 |
-| G1 | 面键网格 | 密度、行程数、材料切换数、merge mode | 选择结果确定并写入 plane descriptor |
-| G2 | 面键网格、merge mode | 每 plane 矩形数量 | 只计数，不写最终记录；顺序规则固定 |
-| G3 | plane counts | prefix offsets、总容量 | 任务排序稳定；输出区间不重叠 |
-| G4 | 面键网格、prefix offsets | build rect buffer | 重放 G2 的同一合并逻辑，写确定地址 |
-| G5 | build rect buffer | family segment | 按族、层、行压紧，不能改变规范顺序 |
-| G6 | family segments、计数 | active descriptor、indirect args | 溢出则拒绝提交，不裁剪几何 |
+| Cull Compute | 矩形缓冲、key 表、相机 uniform、区域变换表 | visible_rect_ids、DrawIndirectArgs | 只读矩形源数据；剔除不修改内容 |
+| Rect GBuffer | 矩形缓冲、visible 列表、族参数表 | GBuffer A/B/C | Vertex Pulling 解码；无顶点属性 |
+| Template GBuffer | 模板 VBO/IBO、实体变换 | GBuffer A/B/C | 预展开三角形直接绘制 |
+| Deferred Lighting | GBuffer | 最终颜色 | 统一光照/阴影/后处理 |
 
-示意的 G0 WGSL：
+## 10. 区块级 LOD
 
-```wgsl
-struct PlaneTask {
-    segment_begin: u32,
-    segment_count: u32,
-    template_begin: u32,
-    template_count: u32,
-    family: u32,
-    layer_code: u32,
-    plane_order: u32,
-    build_epoch: u32,
-};
+### 10.1 LOD 层级
 
-@group(0) @binding(0)
-var<storage, read> plane_tasks: array<PlaneTask>;
+- LOD0：全分辨率矩形 + 模板三角形。
+- LOD1：降采样体素（如 2×2×2 合并为单一体素）后重新矩形化，或直接用更粗 `MergeProfile` 生成。
+- LOD2：实体包围盒/公告牌（后续）。
 
-@group(0) @binding(1)
-var<storage, read_write> plane_keys: array<u32>;
+### 10.2 LOD 选择与切换
 
-@group(0) @binding(2)
-var<storage, read_write> coverage_words: array<atomic<u32>>;
+- 每区域/区块计算屏幕空间误差或相机距离。
+- `RenderScheduler` 按距离/屏幕面积选择当前帧 LOD；切换用 hysteresis 避免抖动。
+- 每区域维护多个 LOD 的 `CpuRectCache` 版本；`MeshScheduler` 调度 LOD 生成。
 
-@compute @workgroup_size(64)
-fn g0(@builtin(global_invocation_id) id: vec3<u32>) {
-    let cell = id.x;
-    if (cell >= REGION_VOXELS * REGION_VOXELS) {
-        return;
-    }
-    plane_keys[cell] = EMPTY_KEY;
-    if ((cell & 31u) == 0u) {
-        atomicStore(&coverage_words[cell >> 5u], 0u);
-    }
-}
+## 11. 多空间实体渲染组织
+
+### 11.1 实体渲染单元
+
+- 实体级视锥剔除（用实体 AABB + Transform）。
+- 可见实体按距离排序（近→远，透明远→近）。
+- 每实体提交其 LOD 后的矩形 buffer + 模板 VBO。
+- 变换：每实体一个 256B 动态偏移 uniform（`entity_transform` + `profile_scale`）。
+
+### 11.2 超小型实体实例化
+
+- 识别仅数个体素的实体，合并到全局小实体池。
+- 用实例化渲染共享矩形数据，减少独立 buffer 开销。
+
+### 11.3 流式加载
+
+- 实体注册后立即可渲染，初始 LOD 为占位（包围盒/空）。
+- 体素数据就绪后由 `MeshScheduler` 异步升级为完整 LOD。
+
+## 12. 全局调度器
+
+### 12.1 MeshScheduler（网格化调度器）
+
+- **职责**：任务队列（优先级/去重/预算）、并行工作池、增量合并、LOD 生成调度、内存/缓存压力控制。
+- **异步模型**：后台线程执行，渲染帧继续绘制旧数据；完成后双缓冲原子交换。
+- **API**：`register_entity(entity, voxel_model)` / `unregister_entity(entity)` / `notify_edit(entity, journal)` / `request_lod(entity, lod_level)`。
+- **EC 集成**：`MeshScheduler` 为手写管理器结构体，由游戏层在客户端 tick 中手动按序调用 `mesh_intake()` → `mesh_dispatch()` → `mesh_finalize()`；状态为自有字段，不存 Resource。
+
+### 12.2 RenderScheduler（渲染调度器）
+
+- **职责**：实体剔除与排序、GPU 缓冲/资源调度、渲染批次与 indirect 合并、LOD 选择执行、帧 pacing 与预算。
+- **双向反馈**：把可见性/LOD 需求实时反馈给 MeshScheduler。
+- **Transform 获取**：每帧直接查询 hecs World 获取注册实体的 Transform 组件。
+- **API**：`begin_frame(camera)` / `submit_entity(entity, buffers)` / `end_frame(encoder)` / `get_visibility_feedback()`。
+- **EC 集成**：`RenderScheduler` 为手写管理器结构体，由游戏层在主线程渲染帧中手动按序调用 `entity_cull()` → `lod_select()` → `gpu_upload()` → `draw_submit()`；状态为自有字段，不存 Resource。
+
+### 12.3 调度器协作流程
+
+```text
+游戏层：register_entity / notify_edit（网络同步完成后调用）
+    ↓
+MeshScheduler：合并/去重/排队 → 后台线程生成矩形/模板
+    ↓ 完成通知 + 双缓冲交换
+RenderScheduler：可见性反馈 → 指导 MeshScheduler 优先级
+    ↓
+RenderScheduler：剔除/排序/LOD 选择 → GPU 上传/绘制
 ```
 
-实际实现必须避免多个 invocation 同时清空同一个位图字导致竞态。可以由每个字唯一负责一个 invocation，或使用固定的单写者映射。上述代码只用于说明资源关系。
+## 13. 构建代与区域生命周期
 
-### 9.4 物理 workgroup 与确定性
-
-“一个 workgroup 负责一个 plane”是逻辑任务粒度，不意味着把 `256 x 256` 个 cell 放进一个 workgroup。wgpu 设备通常只支持有限的 workgroup invocation 数：
-
-- `RunMerge` 首版可以按 tile 分片并使用固定 tile 顺序，再用 prefix sum 合并边界段。
-- `CanonicalGreedy` 首版允许一个 workgroup 的单个 invocation 按规范顺序串行扫描完整 plane，先锁定正确性；后续再做固定分块的确定性并行化。
-- 任何并行优化都必须保持相同的逻辑锚点顺序，不能把调度顺序当作规范顺序。
-
-## 10. GPU Vertex Pulling 与间接绘制
-
-### 10.1 矩形 pulling
-
-矩形顶点阶段不再使用 `@location(0/1)` 顶点属性：
-
-```wgsl
-@group(1) @binding(0)
-var<storage, read> rect_words: array<vec2<u32>>;
-
-@group(1) @binding(1)
-var<storage, read> visible_rect_ids: array<u32>;
-
-struct PullParams {
-    visible_begin: u32,
-    rect_begin: u32,
-    region_origin_x: i32,
-    region_origin_y: i32,
-    region_origin_z: i32,
-};
-
-@group(1) @binding(2)
-var<uniform> pull: PullParams;
-
-@vertex
-fn vs_main(
-    @builtin(vertex_index) vertex_index: u32,
-    @builtin(instance_index) instance_index: u32,
-) -> VertexOutput {
-    let visible_index = pull.visible_begin + instance_index;
-    let local_rect = visible_rect_ids[visible_index];
-    let rect_index = pull.rect_begin + local_rect;
-    let record = decode_rect(rect_words[rect_index]);
-    let corner = QUAD_CORNERS[vertex_index];
-    return make_rect_vertex(record, corner, pull);
-}
-```
-
-固定 quad 顶点顺序为 `[0, 1, 2, 0, 2, 3]`。族参数表现场提供：
-
-- 四角位置。
-- 几何法线。
-- 面内 `u/v` 坐标。
-- 纹理投影和旋转。
-- 材质/key 表索引。
-
-模板实例使用独立入口或独立族段，不能将斜面三角模板假装成完整矩形。
-
-### 10.2 剔除和 indirect
-
-剔除分三级：
-
-1. 实体级：模型矩阵和整体 AABB。
-2. 区域级：区域 AABB 与相机六平面。
-3. 族/段级：族法向和区域平面范围。
-
-普通能力的基线是每个区域、每个族一个 `draw_indirect`：
-
-```rust
-pub struct IndirectBatch {
-    pub family: SurfaceFamily,
-    pub args_offset: u64,
-    pub visible_offset: u64,
-    pub rect_offset: u64,
-}
-```
-
-`multi_draw_indirect` 和 `multi_draw_indirect_count` 只在能力探测通过时启用。缺少能力时逐族提交，不改变矩形 ABI、排序和 generation 所有权。
-
-Blend 材质必须和 opaque/masked 分开分段。无序 GPU 压紧可以用于 opaque/masked；透明需要远到近排序或明确的后续透明 fallback，不能把原子追加的随机顺序当成正确透明顺序。
-
-## 11. 构建代与区域生命周期
-
-### 11.1 状态机
+### 13.1 状态机
 
 ```text
 Absent
-  -> CpuStripsBuilding
-  -> StripsReady
-  -> GpuMeshing
-  -> RectanglesReady
+  -> Placeholder（流式加载，占位 LOD）
+  -> CpuBuilding（MeshScheduler 后台生成矩形/模板）
+  -> GpuUploading（RenderScheduler 上传 buffer）
   -> Active
-  -> StaleRebuilding
-  -> GpuMeshing / Active
+  -> StaleRebuilding（编辑触发重建）
+  -> Active（新代原子交换）
 ```
 
-已有 active 区域收到编辑时直接进入 `StaleRebuilding`，但 active generation 继续只读绘制。首次流入区域没有 active 时，必须先达到 `StripsReady`，然后创建临时条带 draw list。
-
-### 11.2 generation 数据结构
+### 13.2 generation 数据结构
 
 ```rust
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct GenerationId(pub u64);
-
-pub struct BuildGeneration {
-    pub id: GenerationId,
-    pub token: BuildToken,
-    pub region: RegionKey,
+pub struct GpuEntityBuffers {
     pub rect_buffer: wgpu::Buffer,
-    pub family_segments: wgpu::Buffer,
-    pub indirect_args: wgpu::Buffer,
-    pub status: wgpu::Buffer,
-}
-
-pub struct ActiveGeneration {
-    pub id: GenerationId,
+    pub template_vbo: wgpu::Buffer,
+    pub template_ibo: wgpu::Buffer,
+    pub key_table_buffer: wgpu::Buffer,
+    pub rect_count: u32,
+    pub template_index_count: u32,
     pub token: BuildToken,
-    pub region: RegionKey,
-    pub rect_buffer: wgpu::Buffer,
-    pub family_segments: wgpu::Buffer,
-    pub indirect_args: wgpu::Buffer,
 }
 
-pub struct RetiredGeneration {
-    pub generation: ActiveGeneration,
-    pub retire_after: SubmissionId,
-}
-
-pub struct RegionSlot {
-    pub active: Option<ActiveGeneration>,
-    pub building: Option<BuildGeneration>,
-    pub retired: Vec<RetiredGeneration>,
-    pub state: RegionState,
+pub struct EntityRenderState {
+    pub active: Option<GpuEntityBuffers>,
+    pub building: Option<GpuEntityBuffers>,
+    pub state: EntityRenderStateKind,
+    pub lod_level: LodLevel,
 }
 ```
 
-Compute 只能写 `building`。提交 pass 只在以下条件全部成立时交换 active 描述：
+### 13.3 提交规则
 
-- G0-G6 全部完成。
-- `overflow == 0` 且 `conflict_count == 0`。
-- 所有来源段和模板段已上传。
+Compute/上传只能写 `building`。提交 pass 只在以下条件全部成立时交换 active：
+
+- 矩形/模板构建完成且无溢出/冲突。
+- 所有源段已上传。
 - `BuildToken` 仍匹配当前 source。
-- 同一 `CommitGroup` 中所有相关区域均 ready。
+- 旧 active 进入 retired 队列，按真实 GPU submission 完成序号回收。
 
-旧 active 进入 retired 队列，按照真实 GPU submission 完成序号回收。不能用固定帧数代替完成证明。
+## 14. 调度、预算与提交顺序
 
-### 11.3 首次区域与已有区域
+### 14.1 单帧阶段
 
-首次区域：
+`RenderScheduler::begin_frame` → `entity_cull()` → `lod_select()` → `gpu_upload()` → `draw_submit()` → `end_frame`，全部由游戏层在主线程手动按序调用。
 
-```text
-CPU strips ready
-    -> upload strips
-    -> build temporary strip list
-    -> draw complete height=1 strips
-    -> G0-G6
-    -> swap to rectangle generation
-```
+`MeshScheduler` 在客户端 tick 中由游戏层手动运行 `mesh_intake()` → `mesh_dispatch()` → `mesh_finalize()`；后台 rayon 任务异步完成矩形/模板构建，完成后通过双缓冲交换提交给 RenderScheduler。
 
-已有区域：
+### 14.2 预算
 
-```text
-active generation N remains drawable
-    -> build strips N+1
-    -> upload immutable source segments
-    -> build rectangles N+1
-    -> validate token and commit group
-    -> atomic descriptor swap to N+1
-    -> retire N after submission completion
-```
+`MeshScheduler` 维护：CPU 脏平面数、上传字节、矩形发射数、并发任务数上限。
 
-任何阶段失败都保持旧 active 或完整临时条带代，不暴露半更新数据。
+`RenderScheduler` 维护：每帧 GPU 上传字节、绘制实体数、矩形/三角形数、indirect draw call 数上限。
 
-## 12. 调度、预算与提交顺序
+任务优先级按以下因素组合：首次可见、屏幕面积、相机距离、旧 active 版本年龄、当前编辑交互性、实体类型（载具 > 静态岛）。
 
-### 12.1 单帧阶段
-
-`voxel_render::gpu::Renderer::prepare_frame` 建议按以下顺序调用：
-
-```rust
-pub fn prepare_frame(&mut self, input: FrameInput<'_>) -> PrepareReport {
-    self.scheduler.collect_latest_journal(input.journal);
-    self.scheduler.run_cpu_budget(input.cpu_budget);
-    self.source_heap.upload_dirty_segments(input.device, input.queue);
-    self.mesher.encode_g0_to_g6(input.encoder, input.gpu_budget);
-    self.culler.encode(input.encoder, input.camera);
-    self.generation.finalize_ready_groups(input.queue);
-    self.retire.poll_completed(input.device);
-}
-
-pub fn render<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-    self.draw.encode_active_indirect(pass);
-    self.draw.encode_template_fallback(pass);
-}
-```
-
-正式代码需要根据 wgpu 的生命周期调整借用，但阶段职责不能混淆：
-
-- CPU worker 不直接调用 wgpu。
-- Upload 只发布不可变源段和 build 资源。
-- Compute 只写 build/workspace/indirect scratch。
-- Graphics 只读 active generation 和当前帧可见列表。
-- Cleanup 只处理完成回收和低频状态。
-
-### 12.2 预算
-
-至少维护以下计数器：
-
-```rust
-pub struct RenderBudget {
-    pub cpu_dirty_lines: usize,
-    pub upload_bytes: usize,
-    pub plane_cells: usize,
-    pub estimated_runs: usize,
-    pub rect_emissions: usize,
-    pub compact_bytes: usize,
-}
-```
-
-任务优先级按以下整数化因素组合：
-
-1. 首次可见区域。
-2. 屏幕面积。
-3. 相机距离。
-4. 旧 active 版本年龄。
-5. 当前编辑交互性。
-6. 预计面键格数和矩形发射数。
-
-新区域优先达到“条带可见”，已有区域优先保持旧代稳定。连续编辑合并到最新 revision，中间 build 可以取消。
-
-## 13. 分阶段实施清单
+## 15. 分阶段实施清单
 
 以下阶段严格按顺序推进。每阶段都必须先通过“退出条件”，再进入下一阶段。
 
-### Phase 0：基线和契约冻结
+### 15.0 迁移策略：骨架前置（skeleton-first）
 
-**目的**：消除当前 128/64/256 语义漂移，冻结共享坐标、版本和依赖边界。
+为避免 C/D/E/F 五个 GPU 阶段在无可视化验证的情况下憋到 Phase H 一次性重写，本计划采用**骨架前置**路线：从 Phase C 起，把 demo 的 CPU 数据生产与 GPU 渲染逐步切到新链路，让每一步都有可渲染的对照物，尽早暴露 ABI/解码错误。最终 Phase H 的 `spatial_entities_demo` 是这条骨架线的收官与扩写，而非另起炉灶。
+
+```text
+Phase C 完成时：demo 骨架先把 CPU 数据生产从 MeshCache::bake 切到
+  journal → rect_cache → region_surface（矩形 dump 断言验证，尚无 GPU 管线）
+Phase D 完成时：接 rect_pull.wgsl Vertex Pulling →【最小矩形 demo】（单实体、
+  仅矩形、无模板/剔除/调度），与旧 bootstarp_demo 同场景对照画面正确性
+Phase E 完成时：补模板三角形 → 视觉 parity（斜坡/半格/斜面可显示）
+Phase F 完成时：补 compute 剔除 + indirect → 目标渲染形态
+Phase H：骨架扩写为 spatial_entities_demo（多实体 + 调度器），删除旧代码
+```
+
+约束：
+
+- 骨架 demo 复用 `bootstarp_render` 宿主（窗口/帧循环/输入），v1 的 `BucketGpu`/`BlockGpu` 每瓦片 buffer 管理不进骨架，直接以 Phase C 的 `GpuEntityBuffers` 为准。
+- 骨架 demo 只消费新 `cpu`/`gpu` 公共 API，不回退调用 v1 的 `bake`/`cache`/`encode`/`mesh_types`。
+- 每个骨架阶段都必须能通过对应阶段的退出条件测试；可视化对照为附加冒烟，不替代 headless 断言（§16.3）。
+
+### Phase A：自适应 MergeProfile 与 CPU 直接矩形
+
+**目的**：泛型化 RegionProfile，实现编辑驱动直接矩形生成与增量缓存。
 
 **修改落点**：
 
 - `crates/voxel/src/consts.rs`
-- `crates/voxel/src/model/mod.rs`
-- `crates/voxel/src/model/edit.rs`
-- `crates/voxel_render/Cargo.toml`
+- `crates/voxel/src/surface_ir/codec.rs`
+- `crates/voxel_render/src/cpu/rect_builder.rs`【新增】
+- `crates/voxel_render/src/cpu/rect_cache.rs`【新增】
+- `crates/voxel_render/src/cpu/mod.rs`
+
+**具体工作**：
+
+1. `RegionProfile` 泛型化，新增 `Profile1`/`Profile2`/`Profile4`/`Profile8`。
+2. `SurfaceRecord` 坐标域按 profile 参数化，保留 64 位 ABI（≤256）。
+3. `rect_builder`：编辑 AABB → 四态遮挡 → 直接矩形生成（以 `bake.rs::scan_layer` 二维贪婪合并为参考：键矩阵 + 行扩展 + 列扩展 + 已用标记，跨区块在 `MergeProfile` 区域整域合并）。**读取层用 `PlaneReader` 替代 `TileReader`**：平面预取区块槽数组（`SmallVec<[Option<&Slot>; 81]>` 栈上存储，一次性 `block_slot`，数组索引零哈希），行内 halo 预取（邻居查询零成本），`Slot::plane_summary`/`nonempty_rows` 跳过空段。**合并优化**：键矩阵 `u16` 压缩（内存减半）、行 RLE 预压缩（段为单位合并，均匀大平面 O(w×h) → O(h)）、covered 矩形列表（替代位图，稀疏增量无分配）、平面级 rayon 并行。
+4. `rect_cache`：按 `(MergeRegionKey, family, layer)` 缓存矩形，增量重建。
+5. 删除 `cpu/strips.rs`、`cpu/cache.rs` 条带相关代码（保留 `source_arena.rs`、`journal.rs`）。
+
+**测试**：随机编辑后增量矩形 == 全量 oracle；不同 profile 下坐标正确；跨区块合并无缝。
+
+**退出条件**：
+
+- 增量矩形与 `build_region_surface` 全量结果逐字节一致（各 profile）。
+- `CpuRectCache` 内存占用显著低于旧 `CpuStripeCache` + `PlaneGrid` 组合。
+- `cargo test -p voxel_render --lib cpu::rect` 全绿。
+
+### Phase B：模板 CPU 预展开
+
+**目的**：把 `TemplateInstance` 展开为 CPU 三角形网格。
+
+**修改落点**：
+
+- `crates/voxel_render/src/cpu/template_mesh.rs`【新增】
+- `crates/voxel/src/shape/template.rs`
+
+**具体工作**：
+
+1. `shape/template.rs` 补充三角形法线/UV/簇位标注。
+2. `template_mesh`：`TemplateInstance` → `CpuTemplateMesh`（顶点/索引）。
+3. 按 `visible_face_mask` 过滤三角形。
+
+**测试**：模板三角形与神谕几何一致；法线外向；无退化。
+
+**退出条件**：`cargo test -p voxel_render --lib cpu::template_mesh` 全绿。
+
+### Phase C：GPU ABI 与实体缓冲
+
+**目的**：固定 CPU/WGSL POD ABI，实现每实体 GPU buffer 管理。
+
+**修改落点**：
+
+- `crates/voxel_render/src/gpu/abi.rs`【新增】
+- `crates/voxel_render/src/gpu/entity_buffers.rs`【新增】
+- `crates/voxel_render/src/gpu/merge_profile.rs`【新增】
+
+**具体工作**：
+
+1. POD 定义（`RecordWords` 复用 voxel、`GpuTemplateVertex`、`EntityTransformUniform`、`DrawIndirectArgs`）。
+2. 每实体矩形/模板/key 表 buffer 创建/更新/回收。
+3. 按实体 AABB 选择 profile，计算区域划分。
+
+**测试**：POD 大小/对齐断言；buffer 上传/读回正确。
+
+**骨架前置（§15.0）**：本阶段完成后，demo 骨架把 CPU 数据生产从 `MeshCache::bake` 切到 `journal → rect_cache → region_surface`；尚无 GPU 绘制管线，先把矩形/模板 dump 出做断言验证（数量、键表、坐标域正确）。骨架不复用 v1 的 `BucketGpu`/`BlockGpu`，buffer 管理直接以 `GpuEntityBuffers` 为准。
+
+**退出条件**：`cargo test -p voxel_render --lib gpu::abi` 全绿；骨架数据链路断言通过。
+
+### Phase D：矩形 Vertex Pulling + GBuffer ✅（2026-08-09 完成）
+
+**目的**：矩形渲染管线输出到 GBuffer；落地【最小矩形 demo】作为 GPU 管线首个可视化对照。
+
+**修改落点**：
+
+- `crates/voxel_render/src/shaders/rect_pull.wgsl`【新增】
+- `crates/voxel_render/src/gpu/draw_rect.rs`【新增】
+- `crates/voxel_render/src/gpu/gbuffer.rs`【新增】
+- `crates/voxel_render/examples/rect_demo.rs`【新增，骨架前置最小 demo】
+
+**具体工作**：
+
+1. 族参数常量表 + 矩形解码 → GBuffer 输出。
+2. 矩形渲染管线，每实体/每区域 draw。
+3. GBuffer 创建/绑定/清除。
+4. 【骨架前置】`rect_demo.rs`：单空间实体、仅矩形（完整方块墙面等）、无模板/无剔除/无调度器；数据走 `journal → rect_cache → region_surface → GpuEntityBuffers → rect_pull`，与旧 `bootstarp_demo` 同场景对照画面正确性。它是 Phase H `spatial_entities_demo` 的前身骨架，后续阶段在其上增量补模板/剔除/调度，不重复建设。
+
+**测试**：headless 读回 GBuffer，矩形四角/法线/材质正确；`rect_demo` 与 `bootstarp_demo` 同场景矩形区域像素一致（冒烟）。
+
+**退出条件**：`cargo test -p voxel_render --lib gpu::draw_rect` 全绿；naga 校验通过；`rect_demo` 可运行且矩形渲染正确。
+
+### Phase E：模板三角形渲染 + GBuffer
+
+**目的**：模板三角形渲染管线输出到 GBuffer。
+
+**修改落点**：
+
+- `crates/voxel_render/src/shaders/template_mesh.wgsl`【新增】
+- `crates/voxel_render/src/gpu/draw_template.rs`【新增】
+
+**具体工作**：
+
+1. 预展开三角形 → GBuffer。
+2. 模板 VBO/IBO 管线。
+
+**测试**：模板三角形与 CPU 展开一致；GBuffer 输出正确。
+
+**退出条件**：`cargo test -p voxel_render --lib gpu::draw_template` 全绿。
+
+### Phase F：Compute 剔除 + Indirect
+
+**目的**：实现实体级 + 矩形级剔除，生成 indirect draw。
+
+**修改落点**：
+
+- `crates/voxel_render/src/gpu/cull.rs`【新增】
+- `crates/voxel_render/src/shaders/cull.wgsl`【新增】
+- `crates/voxel_render/src/gpu/draw_rect.rs`
+
+**具体工作**：
+
+1. 矩形 AABB 计算、视锥/背面/渲染类剔除。
+2. visible 列表 + indirect args 生成。
+3. 使用 indirect draw。
+
+**测试**：剔除结果与 CPU 参考一致；无额外 feature 下工作。
+
+**退出条件**：`cargo test -p voxel_render --lib gpu::cull` 全绿。
+
+### Phase G：区块级 LOD
+
+**目的**：实现 LOD0 + LOD1 生成与选择。
+
+**修改落点**：
+
+- `crates/voxel_render/src/cpu/lod.rs`【新增】
+- `crates/voxel_render/src/gpu/lod.rs`【新增】
+
+**具体工作**：
+
+1. 降采样体素、LOD 矩形生成。
+2. 按距离/屏幕面积选择 LOD，hysteresis。
+
+**测试**：LOD 切换无裂缝；远处 LOD1 矩形数显著减少。
+
+**退出条件**：`cargo test -p voxel_render --lib lod` 全绿。
+
+### Phase H：全局调度器与多空间实体集成
+
+**目的**：实现 MeshScheduler、RenderScheduler、多实体 Demo，删除旧代码。
+
+**修改落点**：
+
+- `crates/voxel_render/src/scheduler/mesh.rs`【新增】
+- `crates/voxel_render/src/scheduler/render.rs`【新增】
+- `crates/voxel_render/src/scheduler/feedback.rs`【新增】
+- `crates/voxel_render/src/scheduler/mod.rs`【新增】
+- `crates/voxel_render/src/entity_renderer.rs`【新增】
+- `examples/spatial_entities_demo.rs`【新增】
 - `crates/voxel_render/src/lib.rs`
-- `DESIGN.md`
 
 **具体工作**：
 
-1. 运行并保存当前基线：
+1. MeshScheduler（手写管理器：`mesh_intake`/`mesh_dispatch`/`mesh_finalize` 方法，游戏层手动调用）。
+2. RenderScheduler（手写管理器：`entity_cull`/`lod_select`/`gpu_upload`/`draw_submit` 方法，游戏层手动调用）。
+3. 双向反馈通道。
+4. 实体注册/注销/编辑通知 API；预留装饰管线钩子。
+5. 多实体 Demo（空岛/载具/门，支持编辑/移动）：在 Phase D 的 `rect_demo` 骨架上扩写为 `spatial_entities_demo`，接入 MeshScheduler/RenderScheduler 双向反馈与多实体管理，**不另起炉灶**。
+6. 删除旧模块：`bake.rs`、`cache.rs`（旧 MeshCache）、`encode.rs`、`mesh_types.rs`、`cpu/strips.rs`、`cpu/cache.rs` 条带路径；同时删除 v1 示例 `bootstarp_demo.rs` 与纯 CPU 的 `model_demo.rs`（其神谕自检角色由 `cpu` 链路测试承接）。
+7. 更新 `lib.rs` re-export 与文档。
 
-   ```powershell
-   cargo test -p voxel --all-targets
-   cargo test -p voxel_render --all-targets
-   cargo clippy -p voxel --all-targets -- -D warnings
-   cargo clippy -p voxel_render --all-targets -- -D warnings
-   cargo run -p voxel_render --example model_demo
-   ```
-
-2. 把阻断迁移的旧 tile 语义单独归因并修正。不要通过改变测试参数掩盖 `TILE_SIZE`、`BakeMode` 或 dirty 摘要问题。
-3. 添加 `BLOCK_SIZE` 和 `RegionProfile`，首个 profile 固定为 `Profile8`。
-4. 将 `ModelVersion` 的内部 revision 规划为 `u64`，并补上 source/build token 的边界说明。
-5. 把 `wgpu`、`bytemuck` 移入 `voxel_render` 正式依赖，但此阶段不启用新 GPU pass。
-6. 更新 crate 顶层文档，删除“最终按 tile 所有”的描述。
-
-**测试**：常量 round-trip、负坐标 block/region 换算、revision 单调性、旧基线测试。
+**测试**：多实体渲染正确；异步网格化不阻塞帧；反馈影响优先级；编辑/移动/LOD 切换正常；性能达标。
 
 **退出条件**：
 
-- 能明确区分既有失败和本阶段回归。
-- 所有新坐标换算测试通过。
-- 后续代码不再需要硬编码 `>> 3`、`>> 2`、`128` 或 `256`。
-- `voxel_render` 能在未创建 GPU device 的情况下编译其 CPU 模块。
+- 新 demo 渲染与预期一致（无缺失面/裂缝）。
+- 旧 API 不再存在。
+- `cargo test -p voxel -p voxel_render --all-targets`、`cargo clippy -- -D warnings` 全绿。
 
-**禁止推进**：如果区域 profile、版本语义或 `voxel` 与 `voxel_render` 的依赖边界仍未冻结，不进入 Phase 1。
+### Phase I：延迟渲染光照与优化（后续）
 
-### Phase 1：共享形状表面和 IR
-
-**目的**：先把 14 族、精确模板、编码和部分遮挡定义清楚，避免 GPU 先实现错误几何。
+**目的**：完成延迟光照、透明、跨区域合并等优化。
 
 **修改落点**：
 
-- `crates/voxel/src/shape/mod.rs`
-- `crates/voxel/src/shape/adjacency.rs`
-- 新增 `crates/voxel/src/surface_ir/`
-- `crates/voxel/src/lib.rs`
+- `crates/voxel_render/src/gpu/lighting.rs`【新增】
+- `crates/voxel_render/src/gpu/transparent.rs`【新增】
+- `crates/voxel_render/src/gpu/merge_group.rs`【新增】
 
 **具体工作**：
 
-1. 实现 `SurfaceFamily`、`PlaneMapping` 和族相关层编码。
-2. 实现 `MergeKey`、规范 key 表和 `RecordWords` 编解码。
-3. 实现 `TemplateInstance` 和形状到模板面的稳定映射。
-4. 扩展遮挡 API，明确完整覆盖、部分覆盖、互补半格和无覆盖四种结果。
-5. 对每个形状建立孤立几何模板，验证外向法线、三角形不退化和体积比例。
+1. 延迟光照 pass、阴影、后处理。
+2. 透明材质前向/OIT。
+3. 跨区域静态合并、GPU 驱动 LOD、遮挡剔除。
 
-**测试入口**：
+**退出条件**：光照正确；透明无排序错误；合并组接缝消除。
 
-```text
-surface_record_roundtrip_all_boundaries
-surface_record_rejects_zero_extent
-surface_record_accepts_length_256
-surface_family_layer_bias_roundtrip
-shape_template_is_closed
-shape_template_has_outward_normals
-shape_pair_partial_occlusion_is_directional
-complementary_half_faces_upgrade_only_when_compatible
-```
+## 16. 测试与验收矩阵
 
-**退出条件**：
-
-- 所有记录都能逐字节 round-trip。
-- 任意记录宽高始终大于零。
-- 轴向层边界 `0` 和 `256` 通过，斜面有符号层不会溢出。
-- 26 个形状的模板语义由独立测试锁定。
-- `voxel` 不依赖 `voxel_render` 或 wgpu。
-
-### Phase 2：CPU 条带、模板池和 RenderDirtyJournal
-
-**目的**：让 CPU 条带成为渲染侧输入权威，并建立不可变源段发布。
-
-**修改落点**：
-
-- `crates/voxel/src/model/mod.rs`
-- `crates/voxel/src/model/edit.rs`
-- `crates/voxel_render/src/cpu/journal.rs`
-- `crates/voxel_render/src/cpu/strips.rs`
-- `crates/voxel_render/src/cpu/cache.rs`
-- `crates/voxel_render/src/cpu/source_arena.rs`
-
-**具体工作**：
-
-1. 发布 `ChangeJournal`，让编辑 AABB、删除和区块 revision 随不可变版本可读。
-2. 实现 dirty AABB 扩张和 14 族平面去重。
-3. 实现只读快照任务、边界光晕读取和区块独立条带生成。
-4. 对每条扫描线稳定 RLE，禁止跨区块二维合并。
-5. 建立 `CpuStripeCache` 和 `StripeSourceArena`。
-6. 生成引用完整平面当前条带的 `PlaneSource`；plane task 不能只携带本次变化的段。
-7. 增加源段碎片整理和 submission 延迟回收接口，但此阶段可以先使用 CPU completion 模拟。
-
-**推荐接口**：
-
-```rust
-pub struct PlaneSource {
-    pub region: RegionKey,
-    pub family: SurfaceFamily,
-    pub layer: i16,
-    pub stripe_segments: Vec<SegmentId>,
-    pub template_segments: Vec<SegmentId>,
-    pub target_revision: u64,
-}
-
-pub fn build_render_dirty_journal(
-    previous: Option<&ModelVersion>,
-    target: Arc<ModelVersion>,
-    source_id: u64,
-) -> RenderDirtyJournal;
-
-pub fn rebuild_dirty_lines(
-    cache: &mut CpuStripeCache,
-    tasks: impl IntoIterator<Item = StripeTask>,
-) -> Result<StripeDelta, CpuBuildError>;
-```
-
-**退出条件**：
-
-- 同一快照重复构建得到逐字节相同的条带和模板序列。
-- 单点编辑只影响自身和正交邻居的保守集合。
-- 区块边界只影响来源条带，不成为条带之外的二维合并边界。
-- 随机编辑的增量条带缓存等于同 revision 全量条带扫描。
-- 旧段不会在逻辑上被覆盖；新段发布后旧段仍可被引用。
-
-### Phase 3：CPU 区域展开和合并 oracle
-
-**目的**：在没有 GPU 的情况下锁定区域平面真值和两种合并规则。
-
-**修改落点**：
-
-- `crates/voxel/src/surface_ir/merge.rs`
-- `crates/voxel_render/src/cpu/oracle.rs`
-- `crates/voxel_render/examples/model_demo.rs`
-
-**具体工作**：
-
-1. 从每个 plane 的完整来源段展开 `PlaneGrid`。
-2. 开启 debug 冲突检测；重复写入输出来源信息。
-3. 实现 `RunMerge`。
-4. 实现 `CanonicalGreedy`。
-5. 实现覆盖栅格化和逐字节比较工具。
-6. 用旧 `bake_tile` 的测试场景重写为区域场景，不保留旧 `FaceRect` 类型。
-
-**必须先通过的验收**：
-
-```text
-one_material_wall_across_8x8_blocks_is_one_rect
-block_boundary_is_not_a_rect_boundary
-region_boundary_is_a_hard_boundary
-incremental_region_surface_equals_full_rebuild
-stripe_pool_and_template_pool_partition_surface_set
-canonical_greedy_matches_cpu_oracle_rect_by_rect
-```
-
-**退出条件**：
-
-- `256 x 256` 单材质墙在同区域得到一个矩形。
-- 相邻区域允许额外矩形，但同区域内不能按区块切断。
-- 增量结果和同配置全量结果逐字节一致。
-- `RunMerge` 与 `CanonicalGreedy` 的差异只体现在矩形数量，不体现在覆盖和字段。
-
-### Phase 4：GPU ABI、源堆和 G0-G6 RunMerge
-
-**目的**：先打通 GPU 区域平面重建和稳定输出，不接入最终绘制切换。
-
-**修改落点**：
-
-- `crates/voxel_render/src/gpu/abi.rs`
-- `crates/voxel_render/src/gpu/source_heap.rs`
-- `crates/voxel_render/src/gpu/workspace.rs`
-- `crates/voxel_render/src/gpu/mesher.rs`
-- `crates/voxel_render/src/shaders/expand.wgsl`
-- `crates/voxel_render/src/shaders/stats.wgsl`
-- `crates/voxel_render/src/shaders/merge_count.wgsl`
-- `crates/voxel_render/src/shaders/merge_emit.wgsl`
-- `crates/voxel_render/src/shaders/compact.wgsl`
-
-**具体工作**：
-
-1. 固定 CPU/WGSL POD ABI 和 buffer usage。
-2. 将脏源段上传到持久 source heap。
-3. 每个 plane task 引用完整当前段列表。
-4. 实现 G0 清空和条带展开。
-5. 实现 G1 统计并选择 `RunMerge`。
-6. 实现 G2/G3/G4 的 count/prefix/emit。
-7. 实现 G5/G6 族段和状态输出。
-8. 先用固定容量；溢出只设置状态并拒绝提交。
-9. 通过 naga 和 headless wgpu 读回测试验证输出。
-
-**headless 测试框架示意**：
-
-```rust
-fn run_mesher_case(case: &PlaneCase) -> GpuReadback {
-    let (device, queue) = test_device_or_skip();
-    let mut renderer = GpuMesher::new(&device, Profile8);
-    let upload = renderer.upload_case(&queue, case);
-    let mut encoder = device.create_command_encoder(&Default::default());
-    renderer.encode_g0_to_g6(&mut encoder, upload);
-    queue.submit([encoder.finish()]);
-    renderer.readback_for_test(&device)
-}
-```
-
-测试可以同步等待 GPU；正常帧路径禁止为取得矩形数量而同步回读。
-
-**退出条件**：
-
-- 所有 WGSL 通过 naga。
-- 跨区块长墙的 GPU 面键网格连续。
-- GPU `RunMerge` 输出与 CPU oracle 覆盖等价。
-- 计数、前缀和和发射不使用竞争式原子决定记录顺序。
-- 固定容量不足时只产生 overflow，不污染 active 数据。
-
-### Phase 5：CanonicalGreedy 和 GPU/CPU 逐矩形一致
-
-**目的**：建立确定性质量基准，并验证 GPU 合并不是只在面积上“看起来相同”。
-
-**修改落点**：
-
-- `crates/voxel/src/surface_ir/merge.rs`
-- `crates/voxel_render/src/gpu/mesher.rs`
-- `crates/voxel_render/src/shaders/merge_count.wgsl`
-- `crates/voxel_render/src/shaders/merge_emit.wgsl`
-
-**具体工作**：
-
-1. CPU 和 GPU 使用相同的 anchor、宽度扩展、高度扩展规则。
-2. G2 计数和 G4 发射使用同一逻辑判定。
-3. 为复杂度阈值建立确定的 `MergeMode` 选择函数。
-4. 对碎片平面验证降级不改变面覆盖、key、族和模板。
-5. 随机改变任务提交顺序、源段物理地址和工作区容量，比较规范输出而不是物理地址。
-
-**退出条件**：
-
-- `CanonicalGreedy` CPU/GPU 逐矩形字段和顺序相同。
-- 同一面键网格多次 GPU 构建输出相同。
-- `RunMerge` 与 canonical 的差异有明确测试覆盖。
-- V1 至 V5 通过后，才允许引入 active generation 切换。
-
-### Phase 6：构建代、活跃代、提交组和渐进式渲染
-
-**目的**：让重建过程中画面始终完整，并解决跨区域边界的一致切换。
-
-**修改落点**：
-
-- `crates/voxel_render/src/gpu/generation.rs`
-- `crates/voxel_render/src/gpu/scheduler.rs`
-- `crates/voxel_render/src/gpu/source_heap.rs`
-- `crates/voxel_render/src/gpu/mesher.rs`
-
-**具体工作**：
-
-1. 实现区域状态机和 `BuildToken` 检查。
-2. build buffer 与 active buffer 完全分离。
-3. 首次区域建立临时条带 draw list。
-4. 已有区域保留旧矩形直到目标矩形完整。
-5. 相邻区域由 `CommitGroup` 原子切换。
-6. 连续编辑合并到最新 epoch；中间 build 可取消。
-7. 使用真实 submission completion 驱动 retired generation 和 source segment 回收。
-8. 增加 CPU、上传和 GPU 预算，按优先级取任务。
-
-**测试**：
-
-```text
-stale_build_cannot_replace_new_active
-cancelled_build_does_not_change_active
-overflow_keeps_old_active
-first_region_draws_complete_strip_fallback
-commit_group_switches_regions_together
-retired_generation_waits_for_submission_completion
-```
-
-**退出条件**：
-
-- V6：过期、溢出和取消结果不修改 active。
-- V7：已有区域重建期间旧代持续可绘制，首次区域有完整临时条带代。
-- V8：提交组切换无跨区域短暂裂缝。
-
-### Phase 7：Vertex Pulling、剔除和 indirect draw
-
-**目的**：切换到最终矩形 IR 绘制路径，去除每瓦片 CPU 顶点/索引扩展。
-
-**修改落点**：
-
-- `crates/voxel_render/src/gpu/cull.rs`
-- `crates/voxel_render/src/gpu/draw.rs`
-- `crates/voxel_render/src/shaders/cull.wgsl`
-- `crates/voxel_render/src/shaders/voxel_pull.wgsl`
-- `crates/voxel_render/src/shaders/voxel.wgsl`
-- `examples/bootstarp_demo.rs`
-
-**具体工作**：
-
-1. 顶点状态不再声明旧 `@location(0/1)` buffer。
-2. 顶点阶段从 storage buffer 解码两个 `u32`。
-3. 使用 14 个族参数表现场推导四角、法线、UV 和材质。
-4. 模板实例使用第 15 个段和独立模板绘制逻辑。
-5. Compute 生成可见 rect ID 和 `DrawIndirectArgs`。
-6. 基线使用逐族普通 indirect；有能力时再启用 multi-draw。
-7. Opaque、masked、blend 分开分段；blend 保留明确的排序 fallback。
-8. 从 example 移除 `BucketGpu`、`BlockGpu` 和全量 rebuild，把 GPU 资源交给正式 `VoxelRenderer`。
-
-**退出条件**：
-
-- CPU 解码的矩形四角与 Vertex Pulling 输出一致。
-- 空区域、单矩形、跨区域、模板实例均可绘制。
-- 剔除不会修改矩形源数据。
-- 普通 indirect 在缺少 multi-draw 能力时仍正确工作。
-- V9：最终 IR 顺序不依赖原子竞争、线程调度或物理地址。
-
-### Phase 8：容量、设备恢复和清理
-
-**目的**：完成正式运行时的容量治理、设备丢失恢复和旧代码删除。
-
-**修改落点**：
-
-- `crates/voxel_render/src/gpu/source_heap.rs`
-- `crates/voxel_render/src/gpu/generation.rs`
-- `crates/voxel_render/src/gpu/scheduler.rs`
-- `crates/voxel_render/src/lib.rs`
-- `examples/model_demo.rs`
-- `examples/bootstarp_demo.rs`
-- `Cargo.toml`
-- `DESIGN.md`
-
-**具体工作**：
-
-1. 按设备 limits 分页 storage buffer 和族段。
-2. 处理 build 容量扩展、重试和 overflow 状态。
-3. 设备丢失时递增 `device_epoch`，重建 pipeline、bind group、source heap 和所有 generation。
-4. 从 CPU 条带/模板缓存全量恢复，不从 GPU 矩形回读。
-5. 记录区域 profile、merge mode、面密度、上传字节、矩形数、可见数、draw call 和 frame time。
-6. 删除旧 tile API 和每 tile VBO/IBO 路径。
-7. 更新 crate 文档、示例和根设计文档，使所有描述与最终所有权一致。
-
-**退出条件**：
-
-- 设备丢失恢复后与 CPU source 重新构建出的 active 结果一致。
-- 超容量不会静默裁剪几何。
-- 旧 `TileMesh`/`FaceRect`/`TILE_SIZE` 公共路径已删除。
-- 所有 V1 至 V9 验收和 release 基准完成。
-
-## 14. 测试与验收矩阵
-
-### 14.1 逻辑 IR
+### 16.1 逻辑 IR
 
 | 测试 | 覆盖 |
 |---|---|
-| `surface_record_roundtrip_all_boundaries` | 所有族、层、行、起点、宽高边界 |
+| `surface_record_roundtrip_all_boundaries` | 所有族、层、行、起点、宽高边界（各 profile） |
 | `surface_record_rejects_zero_extent` | 宽高为零拒绝 |
-| `surface_record_accepts_256_extent` | 长度 256 可编码 |
-| `negative_slope_layer_is_not_unsigned_region_coord` | 斜面层偏置 |
+| `merge_profile_from_aabb` | 自适应 profile 选择 |
 | `key_table_is_canonical` | key 表不依赖 HashMap 顺序 |
-| `template_and_stripe_cover_partition` | 条带/模板不交不漏 |
+| `template_mesh_matches_oracle` | 模板 CPU 展开几何一致 |
 
-### 14.2 CPU 生成
+### 16.2 CPU 生成
 
 | 测试 | 对应不变量 |
 |---|---|
 | `single_edit_marks_orthogonal_halo` | dirty AABB 和邻居影响 |
-| `halo_only_reads_neighbor_boundary` | 邻居不替中心生成面 |
-| `same_snapshot_has_byte_identical_stripes` | CPU 确定性 |
-| `incremental_stripes_equal_full_stripes` | 增量等于全量 |
-| `wall_crossing_eight_by_eight_blocks` | V1 |
-| `block_boundary_does_not_split_plane` | V2 |
-| `region_boundary_is_hard` | V2 |
-| `negative_coordinates_round_trip` | 负坐标 |
-| `history_eviction_falls_back_to_full` | 日志淘汰 |
+| `incremental_rects_equal_full_rects` | 增量等于全量 |
+| `wall_across_blocks_is_one_rect` | 跨区块合并 |
+| `merge_region_boundary_is_hard` | 区域边界硬分割 |
+| `same_snapshot_has_byte_identical_rects` | CPU 确定性 |
 
-### 14.3 GPU compute
+### 16.3 GPU compute
 
 | 测试 | 对应不变量 |
 |---|---|
 | `all_wgsl_modules_validate_with_naga` | WGSL ABI |
-| `gpu_expand_matches_cpu_plane_grid` | G0 |
-| `gpu_run_merge_matches_cpu_coverage` | RunMerge 覆盖 |
-| `gpu_canonical_matches_cpu_rect_by_rect` | V3 |
-| `gpu_order_is_stable_across_repeated_runs` | V9 |
-| `gpu_conflict_sets_diagnostic` | 面归属正确性 |
-| `gpu_overflow_rejects_generation` | V6 |
+| `gpu_rect_pull_matches_cpu_decode` | Vertex Pulling |
+| `gpu_cull_matches_cpu_reference` | 剔除正确性 |
+| `gpu_order_is_stable_across_repeated_runs` | 确定性 |
 | `gpu_does_not_modify_active_buffer` | 代际隔离 |
 
-### 14.4 generation 和绘制
+### 16.4 调度与绘制
 
 | 测试 | 对应不变量 |
 |---|---|
-| `old_generation_remains_drawable_while_rebuilding` | V7 |
-| `first_region_has_strip_fallback` | 首次渐进渲染 |
-| `commit_group_switch_is_atomic` | V8 |
-| `stale_result_cannot_overwrite_new_revision` | V6 |
-| `retirement_waits_for_gpu_completion` | 延迟回收 |
-| `pulling_matches_cpu_rect_vertices` | Vertex Pulling |
-| `indirect_fallback_without_multi_draw` | 能力退化 |
+| `mesh_scheduler_async_does_not_block_frame` | 异步网格化 |
+| `render_scheduler_visibility_feedback_guides_priority` | 双向反馈 |
+| `old_generation_remains_drawable_while_rebuilding` | 旧代可见 |
+| `placeholder_lod_for_streaming_entity` | 流式加载 |
+| `small_entity_instancing_shares_rect_data` | 小实体优化 |
+| `entity_transform_updates_render_position` | 动态空岛/载具 |
 | `device_epoch_rebuilds_from_cpu_source` | 设备恢复 |
 
-### 14.5 必跑命令
+### 16.5 必跑命令
 
 阶段性 CPU 验证：
 
@@ -1536,78 +881,75 @@ cargo test -p voxel_render --lib shader -- --nocapture
 窗口 smoke test：
 
 ```powershell
-cargo run -p voxel_render --example bootstarp_demo
+cargo run -p voxel_render --example spatial_entities_demo
 ```
 
-无 adapter 的 CI 环境可以跳过实际 GPU 读回，但必须仍执行 naga 校验和 CPU oracle；GPU skip 必须被报告为 capability skip，不能统计为逻辑通过。
-
-## 15. 旧代码迁移表
+## 17. 旧代码迁移表
 
 | 旧项 | 处理方式 |
 |---|---|
-| `TILE_SIZE` / `TILE_SHIFT` | Phase 0 后删除，改用 `RegionProfile` |
-| `bake_tile` | 替换为 snapshot -> stripes -> plane source |
-| `rebake_region` | 删除；增量改为脏扫描线缓存 |
-| `FaceRect` | 替换为共享 `SurfaceRecord` 和 CPU/GPU rect 类型 |
-| `TileMesh` | 替换为 `CpuStripeCache`、`CpuRegionSurface`、GPU generation |
-| `[Vec<FaceRect>; 6]` | 替换为 14 族平面/段描述 |
-| `VertexWord` / `FaceWord` | 删除旧顶点展开 ABI，保留必要片元表逻辑 |
+| `TILE_SIZE` / `TILE_SHIFT` | Phase A 后删除，改用 `MergeProfile` |
+| `bake_tile` / `rebake_region` | 替换为 `rect_builder` 直接矩形生成 |
+| `FaceRect` | 替换为共享 `SurfaceRecord` |
+| `TileMesh` | 替换为 `CpuRectCache`、`CpuTemplateMesh`、`GpuEntityBuffers` |
+| `[Vec<FaceRect>; 6]` | 替换为 18 族矩形/模板描述 |
+| `VertexWord` / `FaceWord` | 删除旧顶点展开 ABI |
 | `rebuild_buckets` | 删除，改为 Vertex Pulling |
-| `MeshCache` | 替换为 `CpuStripeCache + SourceArena + RegionGeneration` |
+| `MeshCache`（旧） | 替换为 `CpuRectCache` + `MeshScheduler` |
+| `CpuStripeCache` / 条带路径 | Phase A 后删除，改为直接矩形 |
 | example 中的 `BucketGpu` / `BlockGpu` | 移入正式 renderer 或删除 |
-| 每 tile `draw_indexed` | 替换为族段 `draw_indirect` |
-| GPU 最终矩形按来源 tile 删除 | 禁止；只按区域 generation 整体替换 |
+| 每 tile `draw_indexed` | 替换为实体级 indirect draw |
+| GPU 最终矩形按来源 tile 删除 | 禁止；只按实体 generation 整体替换 |
 
-迁移期间的原则是“一次性新 API，内部阶段性验证”：不要为了暂时兼容而把旧 `FaceRect` 扩成 14 族，也不要让旧 tile 所有权继续渗入新 generation。
+## 18. 故障处理和不可妥协的不变量
 
-## 16. 故障处理和不可妥协的不变量
-
-### 16.1 容量不足
+### 18.1 容量不足
 
 - 设置 `overflow` 和诊断计数。
 - build generation 标记失败。
-- 保留旧 active 或临时条带代。
+- 保留旧 active 或占位 LOD。
 - 在后续预算窗口扩容并重试。
 - 正常帧不等待 GPU 回读。
 
-### 16.2 版本过期
+### 18.2 版本过期
 
 - 比较 `source_id`、目标 revision、依赖 revision 和 build epoch。
 - 任何一项不匹配都丢弃结果。
 - 不允许“因为结果大部分没变”而部分提交旧结果。
 
-### 16.3 设备丢失
+### 18.3 设备丢失
 
 - 增加 `device_epoch`。
 - 丢弃所有 GPU handle、bind group、pipeline 和 generation。
-- 以 CPU 条带/模板缓存为唯一恢复源。
-- 重新上传完整 plane source，再按正常 G0-G6 流程重建。
+- 以 CPU 矩形/模板缓存为唯一恢复源。
+- 重新上传完整实体数据，再按正常流程重建。
 
-### 16.4 不变量清单
+### 18.4 不变量清单
 
-1. 同一不可变快照生成相同 CPU 条带序列。
-2. 条带记录和模板实例覆盖发射面全集，且互不重叠。
+1. 同一不可变快照生成相同 CPU 矩形序列。
+2. 矩形记录和模板实例覆盖发射面全集，且互不重叠。
 3. 区块边界不阻止最终区域内合并。
-4. 区域边界是最终合并硬边界。
-5. GPU 每次从完整当前平面来源重建，不修补旧矩形。
+4. 合并区域边界是最终合并硬边界。
+5. GPU 每次从完整当前实体数据重建，不修补旧矩形。
 6. GPU 最终顺序不依赖原子竞争、线程调度或物理地址。
-7. Compute 不能覆盖正在绘制的 active generation。
+7. Compute/上传不能覆盖正在绘制的 active generation。
 8. 过期、取消、溢出结果不能改变 active。
-9. 重建期间始终有旧代或完整临时条带代可绘制。
+9. 重建期间始终有旧代或占位 LOD 可绘制。
 10. 网络、碰撞和内容指纹不读取 GPU 矩形。
 
-## 17. 完成定义
+## 19. 完成定义
 
 只有以下条件全部满足，才认为本次重构完成：
 
-- CPU 条带、模板和 CPU 区域面片 IR 已在 `voxel` 中稳定公开，并有独立测试。
-- `voxel_render` 已从 tile mesh API 切换到 snapshot/stripe/region renderer API。
-- GPU 已完成 G0-G6、`RunMerge`、`CanonicalGreedy` 对照和 Vertex Pulling。
-- active/build/retired generation、提交组、过期拒绝、溢出回退和设备恢复可用。
-- 普通 indirect 在缺少 multi-draw 能力时仍可绘制。
-- V1 至 V9 验收测试通过：跨块合并、区域边界、CPU/GPU 确定性、增量等于全量、池覆盖互斥、旧代可见和无裂缝切换。
-- `bootstarp_demo` 不再自己管理每 tile 顶点/索引缓冲。
-- 旧 `TileMesh`、`FaceRect`、`TILE_SIZE` 和 direct draw 路径已删除或仅存在于明确标记的测试 oracle 中。
+- CPU 矩形、模板和 CPU 区域面片 IR 已在 `voxel`/`voxel_render` 中稳定公开，并有独立测试。
+- `voxel_render` 已从 tile mesh API 切换到实体级矩形/模板渲染 API。
+- GPU 已完成 Vertex Pulling、模板三角形、compute 剔除、indirect draw、GBuffer 输出。
+- MeshScheduler/RenderScheduler 以手写管理器运行（hecs 仅作存储，无 Resource 依赖），双向反馈、异步网格化可用。
+- active/building generation、过期拒绝、溢出回退和设备恢复可用。
+- 区块级 LOD0 + LOD1 可用，切换无裂缝。
+- 多空间实体（动态空岛/载具/门）渲染正确，Transform 变化实时反映。
+- `spatial_entities_demo` 不再自己管理每 tile 顶点/索引缓冲。
+- 旧 `TileMesh`、`FaceRect`、`TILE_SIZE`、条带路径和 direct draw 路径已删除或仅存在于明确标记的测试 oracle 中。
 - `DESIGN.md`、crate 文档和示例描述与实际所有权一致。
 
 后续每次实现提交都应在提交说明中标注：
@@ -1616,5 +958,5 @@ cargo run -p voxel_render --example bootstarp_demo
 Phase: <阶段号>
 Invariants: <受影响的不变量编号>
 Tests: <本阶段新增/运行的测试>
-Fallback: <失败时保持的旧代或临时条带路径>
+Fallback: <失败时保持的旧代或占位 LOD 路径>
 ```

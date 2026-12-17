@@ -1,0 +1,11 @@
+[package]
+name = "bootstarp_tasks"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rayon.workspace = true
+tracy-client = { workspace = true, optional = true }
+
+[features]
+tracy = ["dep:tracy-client"]

@@ -1,12 +1,12 @@
-//! 区块主体与元数据组：**两次池化分配**的内容容器。
+//! 区块主体与元数据组：小表块只需两次分配，宽表另有派生索引。
 //!
-//! 一个区块对象由两次分配组成——元数据组（小对象池）与主体（64 KiB 池，
+//! 一个区块对象由两部分组成——元数据组与主体（64 KiB，
 //! 基址 64 字节对齐），二者通过引用关联，刻意不放在同一段内存里：
 //!
 //! ```text
 //! ┌─ 元数据组（约 10 KiB，一次小对象分配）────────────┐
 //! │  ① 块头：版本戳 · 占据体素计数 · 标志位             │
-//! │  ② 符号槽位表（≤32 项）                           │
+//! │  ② 符号槽位表（内联 32 项，或宽槽位）               │
 //! │  ③ 配对发射表（≤3 KiB）                           │
 //! │  ④ 行掩码层（4 KiB）+ 平面汇总 + 非空行列表        │
 //! └──────────────────────────────────────────────────┘
@@ -31,10 +31,11 @@
 use core::fmt;
 
 use super::body::BodyStorage;
-use super::emission::EmissionTable;
+use super::edit::EditError;
+use super::emission::{EmissionTable, emission_mask};
 use super::header::ChunkHeader;
 use super::mask::{NonEmptyRows, RowMaskLayer};
-use super::slots::{SymbolTable, TableFull};
+use super::slots::SymbolTable;
 use crate::consts::*;
 use crate::shape::ADJACENCY;
 use crate::symbol::Symbol;
@@ -44,7 +45,7 @@ use crate::symbol::Symbol;
 struct ChunkMeta {
     header: ChunkHeader,
     slots: SymbolTable,
-    emission: EmissionTable,
+    emission: Option<EmissionTable>,
     mask: RowMaskLayer,
 }
 
@@ -62,6 +63,17 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// 不含 Arc 计数器、分配器开销的固定布局（小表块的全部自有存储）。
+    pub const BASE_REQUESTED_OWNED_BYTES: usize = core::mem::size_of::<Self>()
+        + core::mem::size_of::<ChunkMeta>()
+        + core::mem::size_of::<BodyStorage>();
+    pub const MAX_REQUESTED_OWNED_BYTES: usize =
+        Self::BASE_REQUESTED_OWNED_BYTES + SymbolTable::MAX_EXTRA_BYTES;
+
+    pub fn requested_owned_bytes(&self) -> usize {
+        Self::BASE_REQUESTED_OWNED_BYTES + self.meta.slots.extra_requested_bytes()
+    }
+
     /// 全空气区块（版本 0、占用 0、索引全空）。
     pub fn empty() -> Self {
         let slots = SymbolTable::new();
@@ -79,9 +91,8 @@ impl Chunk {
 
     /// 由坐标函数批量构建（一次扫描重建全部索引，微秒级）。
     ///
-    /// 槽位表按符号首次出现顺序填充；超过 32 种符号返回 [`TableFull`]
-    /// （无部分结果）。
-    pub fn from_fn<F>(f: F) -> Result<Self, TableFull>
+    /// 槽位表按符号首次出现顺序填充；非法符号返回错误，不发布部分结果。
+    pub fn from_fn<F>(f: F) -> Result<Self, EditError>
     where
         F: Fn(usize, usize, usize) -> Symbol,
     {
@@ -92,9 +103,10 @@ impl Chunk {
             for y in 0..SIZE {
                 for x in 0..SIZE {
                     let sym = f(x, y, z);
+                    EditError::validate(sym)?;
                     body.set_voxel(voxel_offset(x, y, z), sym);
                     if !sym.is_air() {
-                        freq.inc(sym)?;
+                        freq.inc_valid(sym);
                     }
                 }
             }
@@ -232,62 +244,47 @@ impl Chunk {
 
     /// 符号 → 槽位编号。
     #[inline]
-    pub fn slot_of(&self, sym: Symbol) -> Option<u8> {
+    pub fn slot_of(&self, sym: Symbol) -> Option<u16> {
         self.meta.slots.slot_of(sym)
     }
 
     /// 槽位 → 符号。
     #[inline]
-    pub fn symbol_of_slot(&self, slot: u8) -> Option<Symbol> {
+    pub fn symbol_of_slot(&self, slot: u16) -> Option<Symbol> {
         self.meta.slots.symbol_of(slot)
     }
 
     /// 配对发射表查询（槽位 A 沿 axis 紧邻槽位 B、B 在 A 的 +axis 侧时
     /// A 的剩余发射面掩码）。方向约定见 [`EmissionTable`]。
     #[inline]
-    pub fn emission(&self, a: u8, b: u8, axis: usize) -> u8 {
-        self.meta.emission.get(a, b, axis)
+    pub fn emission(&self, a: u16, b: u16, axis: usize) -> u8 {
+        if let Some(table) = &self.meta.emission {
+            return table.get(a, b, axis);
+        }
+        let (Some(a), Some(b)) = (self.symbol_of_slot(a), self.symbol_of_slot(b)) else {
+            return 0;
+        };
+        emission_mask(a.shape(), b.shape(), axis, &ADJACENCY)
     }
 
-    /// 配对发射表整体引用（消费方批量读取）。
+    /// 小表的配对发射缓存；宽表通过 [`Self::emission`] 查询。
     #[inline]
-    pub fn emission_table(&self) -> &EmissionTable {
-        &self.meta.emission
+    pub fn emission_table(&self) -> Option<&EmissionTable> {
+        self.meta.emission.as_ref()
     }
 
     // -----------------------------------------------------------------------
     // 编辑事务的内部通道（由 super::edit::ChunkEdit 调用）
     // -----------------------------------------------------------------------
 
-    /// 预检：写入 `(old → sym)` 是否会被槽位表容量拒绝（无副作用）。
-    ///
-    /// 语义：空气恒可写；新符号已占槽位则恒可写；否则需要空位——
-    /// 若 `old` 的计数为 1（dec 后腾出槽位）则空位 +1。
-    pub(crate) fn can_insert(&self, old: Symbol, sym: Symbol) -> bool {
-        if sym.is_air() {
-            return true;
-        }
-        let slots = &self.meta.slots;
-        if slots.slot_of(sym).is_some() {
-            return true;
-        }
-        let freed = !old.is_air() && {
-            let s = slots.slot_of(old).expect("非空气符号必在槽位表中");
-            slots.count_of(s) == 1
-        };
-        slots.len() + 1 - usize::from(freed) <= MAX_SYMBOLS
-    }
-
     /// 写入单个体素并增量记账（主体 → 行掩码层 → 占据计数 → 槽位表）。
     ///
     /// 与行掩码在**同一个事务内**维护：改主体 → 置位/清除行掩码 → 行
-    /// "空↔非空"转变则更新非空行列表与平面汇总 → 修正占据计数。全部 O(1)，
-    /// 从不扫描。
+    /// "空↔非空"转变则更新非空行列表与平面汇总 → 修正占据计数。槽位表
+    /// 扩容按摊销 O(1) 计；不重扫主体。
     ///
-    /// 调用方须先经 [`Self::can_insert`] 预检；此处 `inc` 失败不可达。
     /// 返回：**符号组成是否发生变化**（槽位增/删）→ 发布时须重建发射表。
-    pub(crate) fn apply_write(&mut self, offset: usize, sym: Symbol) -> bool {
-        let old = self.body.symbol_at(offset);
+    pub(crate) fn apply_write(&mut self, offset: usize, old: Symbol, sym: Symbol) -> bool {
         debug_assert!(old != sym, "apply_write 要求实际变更");
 
         let meta = &mut self.meta;
@@ -310,21 +307,35 @@ impl Chunk {
 
         // 4) 槽位表（符号组成变化 → 发射表失效标记）。
         let mut changed = false;
-        if !old.is_air() && meta.slots.dec(old) {
+        if !old.is_air() && meta.slots.dec_valid(old) {
             changed = true;
         }
         if !sym.is_air() {
-            let (_, inserted) = meta.slots.inc(sym).expect("can_insert 预检保证可插入");
+            let (_, inserted) = meta.slots.inc_valid(sym);
             changed |= inserted;
         }
         changed
+    }
+
+    #[inline]
+    pub(crate) fn try_fill_empty_row(&mut self, row: usize, sym: Symbol) -> Option<bool> {
+        debug_assert!(!sym.is_air());
+        let meta = &mut self.meta;
+        if meta.mask.row_mask(row) != 0 {
+            return None;
+        }
+        self.body.fill_row(row, sym);
+        meta.mask.mark_row_nonempty(row, u32::MAX);
+        meta.header.occupied += ROW_LEN as u32;
+        Some(meta.slots.add_valid(sym, ROW_LEN as u16).1)
     }
 
     /// 发布结算：版本戳 +1；必要时重建发射表（符号组成变化才重建，微秒级）。
     pub(crate) fn finalize(&mut self, rebuild_emission: bool) {
         self.meta.header.version = self.meta.header.version.wrapping_add(1);
         if rebuild_emission {
-            self.meta.emission.rebuild(&self.meta.slots, &ADJACENCY);
+            self.meta.slots.compact();
+            self.meta.emission = EmissionTable::build(&self.meta.slots, &ADJACENCY);
         }
     }
 }
@@ -345,6 +356,7 @@ impl fmt::Debug for Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{MaterialId, STATE_COUNT, StateId};
 
     /// 独立重扫描主体，返回 (行掩码, 平面汇总, 占据计数, 非空行集合)。
     /// 测试专用的朴素"神谕"，用于校验增量记账与索引结构逐位一致。
@@ -409,7 +421,7 @@ mod tests {
         // 行掩码第 x 位 ↔ 主体行切片第 x 项 ↔ 坐标 (x, y, z)。
         let c = Chunk::from_fn(|x, y, z| {
             if (x + y + z) % 3 == 0 {
-                Symbol::new(1, 7)
+                Symbol::from_geometry(1, 7)
             } else {
                 Symbol::AIR
             }
@@ -434,7 +446,7 @@ mod tests {
         // 一半填充、一半空气的棋盘。
         let c = Chunk::from_fn(|x, y, z| {
             if (x ^ y ^ z) & 1 == 0 {
-                Symbol::new(1, 3)
+                Symbol::from_geometry(1, 3)
             } else {
                 Symbol::AIR
             }
@@ -451,77 +463,94 @@ mod tests {
             assert!(c.nonempty_rows().contains(row));
         }
         // 槽位表与符号组成一致。
-        assert_eq!(c.slot_of(Symbol::new(1, 3)), Some(0));
+        assert_eq!(c.slot_of(Symbol::from_geometry(1, 3)), Some(0));
         assert_eq!(c.slots().len(), 1);
         assert_eq!(c.slots().count_of(0), occupied as u16);
     }
 
     #[test]
-    fn from_fn_rejects_too_many_symbols() {
-        // 33 种符号 → TableFull（无部分结果）。
-        let r = Chunk::from_fn(|x, y, _z| {
-            let idx = x + y * SIZE;
-            if idx < MAX_SYMBOLS + 1 {
-                Symbol::new(1, idx as u8)
-            } else {
-                Symbol::AIR
-            }
-        });
-        assert!(r.is_err());
-    }
-
-    /// 基准报告：mean/min/加速比（SIMD 相对标量，基于 benchmark crate 采样）。
-    fn report(name: &str, simd: &[benchmark::Duration], scalar: &[benchmark::Duration]) {
-        let mean = |v: &[benchmark::Duration]| -> f64 {
-            v.iter().map(|d| d.as_nanos() as f64).sum::<f64>() / v.len() as f64
-        };
-        let min = |v: &[benchmark::Duration]| -> u128 {
-            v.iter().map(|d| d.as_nanos()).min().unwrap_or_default()
-        };
-        let ma = mean(simd);
-        let mb = mean(scalar);
-        println!(
-            "{name}: SIMD mean={ma:.0}ns min={}ns | 标量 mean={mb:.0}ns min={}ns | 加速 {:.2}×",
-            min(simd),
-            min(scalar),
-            mb / ma.max(1e-12)
-        );
-    }
-
-    /// `row_mask_simd` 独立内核的微基准（`from_fn` 已用标量；本基准证明该
-    /// 内核本身对批量消费方按行使用时仍有收益）：
-    /// `cargo test --release -p voxel -- --ignored --nocapture`
-    #[test]
-    #[ignore = "性能基准（release 手动运行）"]
-    fn bench_row_mask_simd_vs_scalar() {
-        use benchmark::benchmark_block;
+    fn from_fn_uses_wide_slots_for_thirty_three_symbols() {
         let c = Chunk::from_fn(|x, y, z| {
-            if (x + y + z) % 3 == 0 {
-                Symbol::AIR
+            let idx = voxel_offset(x, y, z);
+            if idx < MAX_SYMBOLS + 1 {
+                Symbol::from_geometry(1, idx as u8)
             } else {
-                Symbol::new(1, 1)
+                Symbol::AIR
             }
         })
         .unwrap();
-        let body = c.body();
-        let rounds = 20_000usize;
-        let simd = benchmark_block!(rounds, {
-            for row in 0..ROWS {
-                std::hint::black_box(body.row_mask_simd(row));
-            }
-        });
-        let scalar = benchmark_block!(rounds, {
-            for row in 0..ROWS {
-                let mut m = 0u32;
-                let r = body.row(row);
-                for (x, &s) in r.iter().enumerate() {
-                    if s != 0 {
-                        m |= 1u32 << x;
-                    }
+        assert_eq!(c.occupied(), MAX_SYMBOLS as u32 + 1);
+        assert_eq!(c.slots().len(), MAX_SYMBOLS + 1);
+        assert_eq!(c.slot_of(Symbol::from_geometry(1, 32)), Some(32));
+        assert_eq!(c.slots().count_of(32), 1);
+        assert!(c.emission_table().is_none());
+        assert!(c.requested_owned_bytes() > Chunk::BASE_REQUESTED_OWNED_BYTES);
+        assert!(c.requested_owned_bytes() <= Chunk::MAX_REQUESTED_OWNED_BYTES);
+    }
+
+    #[test]
+    fn from_fn_preserves_all_state_material_combinations_at_full_occupancy() {
+        let combinations = (STATE_COUNT - 1) * 256;
+        let symbol = |idx: usize| {
+            let n = idx % combinations;
+            Symbol::new(
+                StateId::from_u8(1 + (n / 256) as u8).unwrap(),
+                MaterialId(n as u8),
+            )
+        };
+        let c = Chunk::from_fn(|x, y, z| symbol(voxel_offset(x, y, z))).unwrap();
+        assert_eq!(c.occupied(), VOXELS as u32);
+        assert_eq!(c.slots().len(), combinations);
+        assert_eq!(c.nonempty_rows().len(), ROWS);
+        for offset in 0..VOXELS {
+            assert_eq!(c.symbol_at(offset), symbol(offset));
+        }
+        for idx in 0..combinations {
+            let slot = idx as u16;
+            assert_eq!(c.slot_of(symbol(idx)), Some(slot));
+            assert_eq!(c.symbol_of_slot(slot), Some(symbol(idx)));
+            let count = VOXELS / combinations + usize::from(idx < VOXELS % combinations);
+            assert_eq!(usize::from(c.slots().count_of(slot)), count);
+        }
+        assert!(c.emission_table().is_none());
+        assert!(c.requested_owned_bytes() <= Chunk::MAX_REQUESTED_OWNED_BYTES);
+
+        let target = symbol(combinations - 1);
+        let mut edit = c.begin_edit();
+        for z in 0..SIZE {
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    edit.set(x, y, z, target).unwrap();
                 }
-                std::hint::black_box(m);
+            }
+        }
+        let compact = edit.publish();
+        assert_eq!(compact.version(), c.version() + 1);
+        assert_eq!(compact.occupied(), VOXELS as u32);
+        assert_eq!(compact.slots().len(), 1);
+        assert_eq!(compact.symbol_of_slot(0), Some(target));
+        assert_eq!(usize::from(compact.slots().count_of(0)), VOXELS);
+        assert_eq!(
+            compact.requested_owned_bytes(),
+            Chunk::BASE_REQUESTED_OWNED_BYTES
+        );
+        assert!(compact.emission_table().is_some());
+        assert_eq!(c.slots().len(), combinations);
+        assert_eq!(c.slot_of(target), Some((combinations - 1) as u16));
+        assert_eq!(c.symbol(0, 0, 0), symbol(0));
+    }
+
+    #[test]
+    fn from_fn_rejects_invalid_raw_symbol_after_valid_prefix() {
+        let invalid = Symbol(u16::MAX);
+        assert!(!invalid.is_valid());
+        let result = Chunk::from_fn(|x, _, _| {
+            if x == 31 {
+                invalid
+            } else {
+                Symbol::from_geometry(61, 255)
             }
         });
-        report("row_mask 1024 行", &simd, &scalar);
+        assert_eq!(result, Err(EditError::InvalidSymbol(invalid)));
     }
 }

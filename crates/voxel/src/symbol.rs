@@ -1,49 +1,84 @@
-//! 体素符号：形状（5 位）× 材质（8 位）的组合编码，打包进一个 16 位值。
-//!
-//! 材质不与形状打包进同一个编码位段之外——没有第二份数据流，一次读取同时
-//! 得到物理查询和渲染查询所需的全部信息。
+use crate::{GeometryId, STATE_COUNT, STATE_GEOMETRY, SYMBOL_AIR, StateId};
 
-use crate::consts::SYMBOL_AIR;
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(transparent)]
+pub struct MaterialId(pub u8);
 
-/// 一个体素的完整身份。**零号符号恒为空气**（[`Symbol::AIR`]），
-/// 这让"整行/整平面是否为空"退化为"该段字节是否全零"，可用单条宽比较完成。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct Symbol(pub u16);
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(transparent)]
+pub struct FullSymbol(Symbol);
+
+impl FullSymbol {
+    pub const fn new(symbol: Symbol) -> Option<Self> {
+        if symbol.0 as u8 == StateId::CUBE.as_u8() {
+            Some(Self(symbol))
+        } else {
+            None
+        }
+    }
+
+    pub const fn with_material(material: u8) -> Self {
+        Self(Symbol::cube(material))
+    }
+
+    pub const fn symbol(self) -> Symbol {
+        self.0
+    }
+}
+
 impl Symbol {
-    /// 空气符号（恒等于 0）。
-    pub const AIR: Symbol = Symbol(SYMBOL_AIR);
-    /// 形状位段掩码（低 5 位，上限 31 种形状）。
-    pub const SHAPE_MASK: u16 = 0x1F;
-    /// 材质位段掩码（bit5..=12，上限 256 种材质）。
-    pub const MATERIAL_MASK: u16 = 0xFF << 5;
-    /// 位 13..=15 保留。
-    ///
-    /// 组合形状与材质。
-    ///
-    /// 注意：形状 0 是空气形状（体积与面覆盖均为 0，见 [`crate::shape`]），
-    /// 正常情况下不应构造 `shape = 0 且 material ≠ 0` 的符号——它会被计入
-    /// 占据体素（符号非零），但网格化不发射任何面。
-    #[inline]
-    pub const fn new(shape: u8, material: u8) -> Symbol {
-        Symbol(((material as u16) << 5) | ((shape as u16) & Self::SHAPE_MASK))
+    pub const AIR: Self = Self(SYMBOL_AIR);
+    pub const STATE_MASK: u16 = 0xff;
+    pub const MATERIAL_MASK: u16 = 0xff00;
+
+    pub const fn new(state: StateId, material: MaterialId) -> Self {
+        assert!(
+            state.as_u8() != StateId::AIR.as_u8() || material.0 == 0,
+            "空气不能带材质"
+        );
+        Self(((material.0 as u16) << 8) | state.as_u8() as u16)
     }
 
-    /// 形状号（0..32）。
-    #[inline]
+    pub const fn cube(material: u8) -> Self {
+        Self::new(StateId::CUBE, MaterialId(material))
+    }
+
+    pub const fn from_geometry(geometry: u8, material: u8) -> Self {
+        let shape = GeometryId::from_u8(geometry).expect("几何号未注册");
+        Self::new(StateId::canonical(shape), MaterialId(material))
+    }
+
+    pub const fn try_from_raw(raw: u16) -> Option<Self> {
+        let symbol = Self(raw);
+        if symbol.is_valid() {
+            Some(symbol)
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_valid(self) -> bool {
+        let id = self.0 as u8;
+        self.is_air() || (id != 0 && (id as usize) < STATE_COUNT)
+    }
+
+    pub const fn state(self) -> StateId {
+        assert!(self.is_valid(), "非法体素符号");
+        StateId::from_u8(self.0 as u8).unwrap()
+    }
+
     pub const fn shape(self) -> u8 {
-        (self.0 & Self::SHAPE_MASK) as u8
+        STATE_GEOMETRY[self.state().as_u8() as usize]
     }
 
-    /// 材质号（0..256）。
-    #[inline]
     pub const fn material(self) -> u8 {
-        ((self.0 >> 5) & 0xFF) as u8
+        (self.0 >> 8) as u8
     }
 
-    /// 是否空气（恒等于符号 0）。
-    #[inline]
     pub const fn is_air(self) -> bool {
         self.0 == SYMBOL_AIR
     }
@@ -52,39 +87,67 @@ impl Symbol {
 impl core::fmt::Debug for Symbol {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         if self.is_air() {
-            write!(f, "Symbol(AIR)")
-        } else {
-            write!(f, "Symbol(shape={}, material={})", self.shape(), self.material())
+            return f.write_str("Symbol(AIR)");
         }
+        if !self.is_valid() {
+            return write!(f, "Symbol(invalid={:#06x})", self.0);
+        }
+        f.debug_tuple("Symbol")
+            .field(&self.state().properties())
+            .field(&self.material())
+            .finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Face, Ramp, Shape, Spin};
 
     #[test]
     fn air_is_zero() {
         assert_eq!(Symbol::AIR, Symbol(0));
         assert!(Symbol::AIR.is_air());
         assert_eq!(Symbol::default(), Symbol::AIR);
+        assert_eq!(Symbol::new(StateId::AIR, MaterialId(0)), Symbol::AIR);
     }
 
     #[test]
-    fn shape_material_roundtrip() {
-        for shape in [0u8, 1, 7, 31] {
-            for material in [0u8, 1, 100, 255] {
-                let s = Symbol::new(shape, material);
-                assert_eq!(s.shape(), shape, "形状位段回环失败");
-                assert_eq!(s.material(), material, "材质位段回环失败");
+    fn every_word_preserves_both_bytes_or_is_rejected() {
+        assert_eq!(size_of::<Symbol>(), 2);
+        for raw in 0..=u16::MAX {
+            let [id, material] = raw.to_le_bytes();
+            let valid = raw == 0 || (1..=73).contains(&id);
+            assert_eq!(Symbol::try_from_raw(raw), valid.then_some(Symbol(raw)));
+            assert_eq!(
+                FullSymbol::new(Symbol(raw)).map(FullSymbol::symbol),
+                (id == 1).then_some(Symbol(raw))
+            );
+            if !valid {
+                continue;
             }
+            let symbol = Symbol::new(StateId::from_u8(id).unwrap(), MaterialId(material));
+            assert_eq!(symbol.0, raw);
+            assert_eq!(symbol.material(), material);
+            assert_eq!(symbol.state().as_u8(), id);
+            assert_eq!(symbol.shape(), symbol.state().geometry().as_u8());
         }
     }
 
     #[test]
-    fn material_shift_is_within_bits() {
-        // 材质 255 的最高位不越过 bit12（保留位 13..=15 不被动）。
-        let s = Symbol::new(31, 255);
-        assert_eq!(s.0 & !(Symbol::SHAPE_MASK | Symbol::MATERIAL_MASK), 0);
+    fn distinct_ramp_states_survive_shared_geometry() {
+        let a = Ramp::builder().build();
+        let b = Ramp::builder().base(Face::NegX).spin(Spin::Deg0).build();
+        let [a, b] = [a, b].map(|r| Symbol::new(r.id(), MaterialId(255)));
+        assert_ne!(a, b);
+        assert_eq!(a.shape(), b.shape());
+        assert_eq!(a, Symbol::from_geometry(Shape::RampUpXPos.as_u8(), 255));
+        assert_eq!(a.0, 0xff02);
+    }
+
+    #[test]
+    #[should_panic(expected = "空气不能带材质")]
+    fn air_with_material_is_not_constructible() {
+        let _ = Symbol::new(StateId::AIR, MaterialId(1));
     }
 }

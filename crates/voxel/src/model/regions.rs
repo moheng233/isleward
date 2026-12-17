@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! RegionTable
-//! ├─ 哈希表: RegionKey → Region        ← 唯一的哈希点，粒度 8 区块（256 体素）
-//! │    RegionKey = 区域坐标打包（每轴 21 位，见 coord.rs）
+//! ├─ 哈希表: RegionCoord → Region      ← 粒度 8 区块（256 体素）
+//! │    RegionCoord 保留完整坐标，不使用对外兼容编码 RegionKey
 //! ├─ 非空区块总数（occupied_blocks）
 //! └─ Region（仅非全空区域才实例化）
 //!      ├─ 槽位数组: Box<[Slot; 512]>   ← 8×8×8 平铺，纯下标寻址
@@ -14,12 +14,15 @@
 //! 移位。空区域折叠（§3.1）：区域内 512 槽全空时整个 `Region` 从表移除，
 //! 判定由 `occupied` 计数 O(1) 完成。
 
+use core::hash::{BuildHasherDefault, Hash, Hasher};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use crate::model::coord::{new_region_map, I3, RegionKey, RegionMap};
-use crate::model::slot::Slot;
-use crate::model::Storage;
 use crate::STORAGE_REGION_BLOCKS_AXIS;
+use crate::model::Storage;
+use crate::model::coord::{I3, MixHasher, mix};
+use crate::model::slot::Slot;
 
 /// 区域每轴区块数（8）。
 pub(crate) const REGION_BLOCKS: i32 = STORAGE_REGION_BLOCKS_AXIS as i32;
@@ -48,7 +51,9 @@ impl Region {
     /// 区域内槽位下标（`local` 须已 `& 7`）。
     #[inline]
     pub(crate) fn slot_index(local: I3) -> usize {
-        (local.x as usize) + REGION_BLOCKS as usize * ((local.y as usize) + REGION_BLOCKS as usize * (local.z as usize))
+        (local.x as usize)
+            + REGION_BLOCKS as usize
+                * ((local.y as usize) + REGION_BLOCKS as usize * (local.z as usize))
     }
 
     /// 槽位引用。
@@ -72,6 +77,19 @@ impl Region {
     }
 }
 
+/// 区域表内部键；相等性比较完整的三个有符号坐标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RegionCoord(I3);
+
+impl Hash for RegionCoord {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let [x, y, z] = self.0.to_array().map(|axis| u64::from(axis as u32));
+        // 先混合 x/y 的全部位，再纳入 z；MixHasher 对结果做最终混合。
+        state.write_u64(mix((x << 32) | y) ^ z);
+    }
+}
+
 /// 区域哈希表（两级稀疏结构的第一级）。
 ///
 /// 区域以 `Arc<Region>` 共享（设计报告 §3.1"读者快照的是 Arc 引用"）：
@@ -80,9 +98,9 @@ impl Region {
 #[derive(Clone, Debug)]
 pub(crate) struct RegionTable {
     /// 区域键 → 区域（仅非全空区域实例化；`Arc` 跨版本共享）。
-    regions: RegionMap<Arc<Region>>,
+    regions: HashMap<RegionCoord, Arc<Region>, BuildHasherDefault<MixHasher>>,
     /// 本事务 touch 过的区域键（consolidate 的重扫范围）。
-    touched: Vec<RegionKey>,
+    touched: Vec<RegionCoord>,
     /// 非空区块总数（发布时由 [`Self::consolidate`] 重算）。
     occupied_blocks: u32,
 }
@@ -91,7 +109,7 @@ impl RegionTable {
     /// 空工作表：`occupied_blocks` 继承 base（consolidate 会重算）。
     pub(crate) fn from_storage(base: &Storage) -> Self {
         Self {
-            regions: new_region_map(),
+            regions: HashMap::default(),
             touched: Vec::new(),
             occupied_blocks: base.occupied_blocks(),
         }
@@ -105,8 +123,8 @@ impl RegionTable {
 
     /// 区域引用（不存在返回 `None`）。
     #[inline]
-    pub(crate) fn region(&self, rk: RegionKey) -> Option<&Region> {
-        self.regions.get(&rk).map(|a| a.as_ref())
+    pub(crate) fn region(&self, coord: I3) -> Option<&Region> {
+        self.regions.get(&RegionCoord(coord)).map(Arc::as_ref)
     }
 
     /// 区域数（调试/剪枝；当前仅测试与诊断使用）。
@@ -119,20 +137,24 @@ impl RegionTable {
     /// 区域槽位可变引用：**懒拷贝 COW**——首次 touch 时把 base 区域以
     /// `Arc` 引入（未编辑区域跨版本共享），再 `make_mut` 独占（首次编辑
     /// 深拷贝 8.2 KiB）；后续编辑零拷贝。
-    pub(crate) fn region_mut(&mut self, rk: RegionKey, base: &Storage) -> &mut Region {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.regions.entry(rk) {
-            let arc = match base {
-                Storage::RegionTable(rt) => rt
-                    .regions
-                    .get(&rk)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(Region::empty())),
-                _ => Arc::new(Region::empty()),
-            };
-            e.insert(arc);
-            self.touched.push(rk);
-        }
-        Arc::make_mut(self.regions.get_mut(&rk).expect("刚插入的区域必存在"))
+    pub(crate) fn region_mut(&mut self, coord: I3, base: &Storage) -> &mut Region {
+        let rk = RegionCoord(coord);
+        let arc = match self.regions.entry(rk) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let arc = match base {
+                    Storage::RegionTable(rt) => rt
+                        .regions
+                        .get(&rk)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(Region::empty())),
+                    _ => Arc::new(Region::empty()),
+                };
+                self.touched.push(rk);
+                e.insert(arc)
+            }
+        };
+        Arc::make_mut(arc)
     }
 
     /// 发布前合并：把 base 中**本事务未 touch** 的区域以 `Arc` 共享并入
@@ -171,7 +193,7 @@ impl RegionTable {
     /// 顺序遍历非空槽（区域迭代 + 区域内顺序扫；回调 `(区块坐标, &Slot)`）。
     pub(crate) fn for_each_block(&self, mut f: impl FnMut(I3, &Slot)) {
         for (rk, region) in &self.regions {
-            let base = rk.decode() * REGION_BLOCKS;
+            let base = rk.0 * REGION_BLOCKS;
             for (i, slot) in region.slots.iter().enumerate() {
                 if !slot.is_empty() {
                     let local = I3::new(
@@ -193,11 +215,24 @@ impl RegionTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::coord::Aabb;
-    use crate::model::slot::Slot;
     use crate::model::Storage;
+    use crate::model::coord::Aabb;
     use crate::model::slab::Slab;
-    use crate::symbol::Symbol;
+    use crate::model::slot::Slot;
+    use crate::symbol::FullSymbol;
+    use core::hash::BuildHasher;
+
+    #[test]
+    fn region_hash_mixes_all_axes_and_legacy_period_bits() {
+        let hasher = BuildHasherDefault::<MixHasher>::default();
+        let hash = |p| hasher.hash_one(RegionCoord(p));
+        let base = I3::new(-12, 34, -56);
+        let h = hash(base);
+        for axis in [I3::X, I3::Y, I3::Z] {
+            assert_ne!(h, hash(base + axis));
+            assert_ne!(h, hash(base - axis * (1 << 21)));
+        }
+    }
 
     #[test]
     fn region_slot_index_row_major() {
@@ -212,8 +247,8 @@ mod tests {
     fn region_recount_and_empty() {
         let mut r = Region::empty();
         assert_eq!(r.occupied, 0);
-        *r.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
-        *r.slot_mut(I3::new(7, 7, 7)) = Slot::Uniform(Symbol::new(2, 2));
+        *r.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
+        *r.slot_mut(I3::new(7, 7, 7)) = Slot::Uniform(FullSymbol::with_material(2));
         assert_eq!(r.recount(), 2);
         // 清空 → 0（折叠判定）。
         *r.slot_mut(I3::new(0, 0, 0)) = Slot::Empty;
@@ -230,27 +265,32 @@ mod tests {
     fn lazy_region_clone_from_base() {
         // base：区域 (0,0,0) 有两个槽。
         let mut base_region = Region::empty();
-        *base_region.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
+        *base_region.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
         let mut base_rt = RegionTable::from_storage(&Storage::Slab(Slab::empty()));
-        base_rt.regions.insert(RegionKey::encode(I3::ZERO), Arc::new(base_region));
+        base_rt
+            .regions
+            .insert(RegionCoord(I3::ZERO), Arc::new(base_region));
         base_rt.occupied_blocks = 1;
         let base = Storage::RegionTable(base_rt);
 
         let mut work = table_with(&base);
         // 懒克隆：touch 已存在的区域 → 内容继承。
-        let rk = RegionKey::encode(I3::ZERO);
+        let rk = I3::ZERO;
         {
             let r = work.region_mut(rk, &base);
             assert!(matches!(r.slot(I3::new(1, 0, 0)), Slot::Uniform(_)));
             *r.slot_mut(I3::new(1, 0, 0)) = Slot::Empty; // 修改不波及 base
         }
-        assert!(work.regions.contains_key(&rk));
+        assert!(work.regions.contains_key(&RegionCoord(rk)));
         // base 未受影响。
         if let Storage::RegionTable(rt) = &base {
-            assert!(matches!(rt.region(rk).unwrap().slot(I3::new(1, 0, 0)), Slot::Uniform(_)));
+            assert!(matches!(
+                rt.region(rk).unwrap().slot(I3::new(1, 0, 0)),
+                Slot::Uniform(_)
+            ));
         }
         // 新增区域：base 无 → 空区域。
-        let rk2 = RegionKey::encode(I3::new(1, 0, 0));
+        let rk2 = I3::new(1, 0, 0);
         assert!(work.region_mut(rk2, &base).occupied == 0);
     }
 
@@ -259,46 +299,55 @@ mod tests {
         // base：区域 A 有 2 槽、区域 B 有 1 槽；总数 3。
         let mut base_rt = RegionTable::from_storage(&Storage::Slab(Slab::empty()));
         let mut a = Region::empty();
-        *a.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
-        *a.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
+        *a.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
+        *a.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
         a.occupied = 2;
         let mut b = Region::empty();
-        *b.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(Symbol::new(2, 2));
+        *b.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(FullSymbol::with_material(2));
         b.occupied = 1;
-        base_rt.regions.insert(RegionKey::encode(I3::ZERO), Arc::new(a));
-        base_rt.regions.insert(RegionKey::encode(I3::new(1, 0, 0)), Arc::new(b));
+        base_rt.regions.insert(RegionCoord(I3::ZERO), Arc::new(a));
+        base_rt
+            .regions
+            .insert(RegionCoord(I3::new(1, 0, 0)), Arc::new(b));
         base_rt.occupied_blocks = 3;
         let base = Storage::RegionTable(base_rt);
 
         let mut work = table_with(&base);
         // touch 区域 A：清空 2 槽 → occupied 0 → 折叠移除；delta = -2。
-        let rk_a = RegionKey::encode(I3::ZERO);
+        let rk_a = I3::ZERO;
         {
             let r = work.region_mut(rk_a, &base);
             *r.slot_mut(I3::new(0, 0, 0)) = Slot::Empty;
             *r.slot_mut(I3::new(1, 0, 0)) = Slot::Empty;
         }
         // touch 区域 B：加 1 槽 → occupied 2；delta = +1。
-        let rk_b = RegionKey::encode(I3::new(1, 0, 0));
+        let rk_b = I3::new(1, 0, 0);
         {
             let r = work.region_mut(rk_b, &base);
-            *r.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(Symbol::new(2, 2));
+            *r.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(FullSymbol::with_material(2));
         }
         work.merge_base(&base);
         work.consolidate();
-        assert_eq!(work.occupied_blocks(), 2, "A 折叠（-2）、B 加一（+1）→ 3-2+1");
-        assert!(!work.regions.contains_key(&rk_a), "空区域必须折叠");
-        assert!(work.regions.contains_key(&rk_b));
+        assert_eq!(
+            work.occupied_blocks(),
+            2,
+            "A 折叠（-2）、B 加一（+1）→ 3-2+1"
+        );
+        assert!(
+            !work.regions.contains_key(&RegionCoord(rk_a)),
+            "空区域必须折叠"
+        );
+        assert!(work.regions.contains_key(&RegionCoord(rk_b)));
     }
 
     #[test]
     fn traversal_and_aabb_from_slab_migration_shape() {
         // 构造一个"迁移后的"区域表：一个区域含两个均匀槽。
         let mut rt = RegionTable::from_storage(&Storage::Slab(Slab::empty()));
-        let rk = RegionKey::encode(I3::ZERO);
+        let rk = RegionCoord(I3::ZERO);
         let mut region = Region::empty();
-        *region.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
-        *region.slot_mut(I3::new(5, 3, 2)) = Slot::Uniform(Symbol::new(2, 2));
+        *region.slot_mut(I3::new(0, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
+        *region.slot_mut(I3::new(5, 3, 2)) = Slot::Uniform(FullSymbol::with_material(2));
         region.occupied = 2;
         rt.regions.insert(rk, Arc::new(region));
         let storage = Storage::RegionTable(rt);
@@ -319,10 +368,13 @@ mod tests {
                 Some(a) => a.union(ba),
             });
         });
-        assert_eq!(acc, Some(Aabb {
-            min: I3::new(0, 0, 0),
-            max: I3::new(5 * 32 + 31, 3 * 32 + 31, 2 * 32 + 31),
-        }));
+        assert_eq!(
+            acc,
+            Some(Aabb {
+                min: I3::new(0, 0, 0),
+                max: I3::new(5 * 32 + 31, 3 * 32 + 31, 2 * 32 + 31),
+            })
+        );
 
         // 占位 slab 引用（防未使用警告）。
         let _ = Slab::empty();

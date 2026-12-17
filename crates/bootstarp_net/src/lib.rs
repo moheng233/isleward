@@ -65,13 +65,17 @@ pub mod prelude {
         Anchored, ClientControlled, ColliderHandle, Interpolated, NetTransform, NetVelocity,
         RigidBodyHandle,
     };
-    pub use crate::endpoint::{ClientTransport, NetClientEndpoint, NetServerEndpoint, ServerTransport};
+    pub use crate::endpoint::{
+        ClientTransport, NetClientEndpoint, NetServerEndpoint, ServerTransport,
+    };
     #[cfg(feature = "local")]
     pub use crate::loopback::{LoopbackClient, LoopbackServer, loopback_pair, loopback_pair_with};
     pub use crate::messages::{HandshakeRequest, HandshakeResponse};
     pub use crate::netid::{NetId, NetIdAllocator, NetIdMap};
     pub use crate::quant::{PackedPose, QuantizedQuat, QuantizedVec3};
     #[cfg(feature = "renet")]
-    pub use crate::renet_transport::{RenetClientEndpoint, RenetEndpointConfig, RenetServerEndpoint};
+    pub use crate::renet_transport::{
+        RenetClientEndpoint, RenetEndpointConfig, RenetServerEndpoint,
+    };
     pub use crate::snapshot::{SnapshotData, SnapshotReader, SnapshotWriter, snapshot_pair};
 }

@@ -24,10 +24,10 @@
 //!
 //! 世界之间只许消息 + Extract 拷贝，不许共享内存（铁律一）。
 
+use bootstarp_ecs::World;
 use bootstarp_ecs::prelude::{
     ErasedSystem, IntoSystemConfigs, Schedule, ScheduleError, SystemConfig, TickClock,
 };
-use bootstarp_ecs::World;
 
 use crate::RenderFrame;
 use crate::net::{ClientChannels, ServerChannels};
@@ -169,11 +169,19 @@ impl<S: LogicSystem> LogicSystemExt for S {}
 pub trait ClientSystemExt: ClientSystem + Sized {
     /// 声明本系统先于 `T` 执行。
     fn before<T: ClientSystem>(self) -> SystemConfig<ClientCtx> {
-        SystemConfig::new(Box::new(ClientErased(self)), vec![TypeId::of::<T>()], vec![])
+        SystemConfig::new(
+            Box::new(ClientErased(self)),
+            vec![TypeId::of::<T>()],
+            vec![],
+        )
     }
     /// 声明本系统后于 `T` 执行。
     fn after<T: ClientSystem>(self) -> SystemConfig<ClientCtx> {
-        SystemConfig::new(Box::new(ClientErased(self)), vec![], vec![TypeId::of::<T>()])
+        SystemConfig::new(
+            Box::new(ClientErased(self)),
+            vec![],
+            vec![TypeId::of::<T>()],
+        )
     }
     /// 默认配置（无拓扑约束）。
     fn config(self) -> SystemConfig<ClientCtx> {
@@ -186,11 +194,19 @@ impl<S: ClientSystem> ClientSystemExt for S {}
 pub trait RenderSystemExt: RenderSystem + Sized {
     /// 声明本系统先于 `T` 执行。
     fn before<T: RenderSystem>(self) -> SystemConfig<RenderCtx> {
-        SystemConfig::new(Box::new(RenderErased(self)), vec![TypeId::of::<T>()], vec![])
+        SystemConfig::new(
+            Box::new(RenderErased(self)),
+            vec![TypeId::of::<T>()],
+            vec![],
+        )
     }
     /// 声明本系统后于 `T` 执行。
     fn after<T: RenderSystem>(self) -> SystemConfig<RenderCtx> {
-        SystemConfig::new(Box::new(RenderErased(self)), vec![], vec![TypeId::of::<T>()])
+        SystemConfig::new(
+            Box::new(RenderErased(self)),
+            vec![],
+            vec![TypeId::of::<T>()],
+        )
     }
     /// 默认配置（无拓扑约束）。
     fn config(self) -> SystemConfig<RenderCtx> {
@@ -255,7 +271,9 @@ impl ServerAppBuilder {
     }
 
     /// 追加游戏自定义网络通道（build 前、与客户端同序调用，§13）。
-    pub fn register_channel<M: bootstarp_net::bincode_next::Fingerprint<bootstarp_net::channel::WireConfig>>(
+    pub fn register_channel<
+        M: bootstarp_net::bincode_next::Fingerprint<bootstarp_net::channel::WireConfig>,
+    >(
         &mut self,
         direction: bootstarp_net::channel::Direction,
         reliability: bootstarp_net::channel::Reliability,
@@ -346,7 +364,10 @@ impl ServerApp {
 
     /// 会话清单（无端点返回空）。
     pub fn sessions(&mut self) -> Vec<u64> {
-        self.endpoint.as_mut().map(|e| e.sessions()).unwrap_or_default()
+        self.endpoint
+            .as_mut()
+            .map(|e| e.sessions())
+            .unwrap_or_default()
     }
 
     /// 模拟主循环（自驱，独立模拟线程内调用）。
@@ -478,7 +499,9 @@ impl ClientAppBuilder {
     }
 
     /// 追加游戏自定义网络通道（build 前、与服务器同序调用，§13）。
-    pub fn register_channel<M: bootstarp_net::bincode_next::Fingerprint<bootstarp_net::channel::WireConfig>>(
+    pub fn register_channel<
+        M: bootstarp_net::bincode_next::Fingerprint<bootstarp_net::channel::WireConfig>,
+    >(
         &mut self,
         direction: bootstarp_net::channel::Direction,
         reliability: bootstarp_net::channel::Reliability,
@@ -578,7 +601,10 @@ impl ClientApp {
 
     /// 是否已连接（无端点返回 false）。
     pub fn is_connected(&mut self) -> bool {
-        self.endpoint.as_mut().map(|e| e.is_connected()).unwrap_or(false)
+        self.endpoint
+            .as_mut()
+            .map(|e| e.is_connected())
+            .unwrap_or(false)
     }
 
     /// 运行 RenderWorld 一帧（渲染系统）。

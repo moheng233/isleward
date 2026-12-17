@@ -137,7 +137,11 @@ impl Slab {
                 continue;
             }
             occupied += 1;
-            let (x, y, z) = (i & (sx - 1), (i >> self.log2[0]) & (sy - 1), i >> (self.log2[0] + self.log2[1]));
+            let (x, y, z) = (
+                i & (sx - 1),
+                (i >> self.log2[0]) & (sy - 1),
+                i >> (self.log2[0] + self.log2[1]),
+            );
             self.axis_occ[0][x] += 1;
             self.axis_occ[1][y] += 1;
             self.axis_occ[2][z] += 1;
@@ -208,7 +212,7 @@ impl Slab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::symbol::Symbol;
+    use crate::symbol::FullSymbol;
 
     #[test]
     fn empty_slab_layout() {
@@ -261,10 +265,10 @@ mod tests {
     #[test]
     fn rebuild_and_grow_preserve_content() {
         let mut s = Slab::empty();
-        *s.slot_mut(I3::ZERO) = Slot::Uniform(Symbol::new(1, 1));
+        *s.slot_mut(I3::ZERO) = Slot::Uniform(FullSymbol::with_material(1));
         // 扩档到 2×2×2 后再写第二块（空 slab 只有 1 个槽）。
         s = s.grow(I3::ZERO, [1, 1, 1]);
-        *s.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(Symbol::new(2, 2));
+        *s.slot_mut(I3::new(1, 0, 0)) = Slot::Uniform(FullSymbol::with_material(2));
         s.rebuild_summary();
         assert_eq!(s.occupied(), 2);
         assert_eq!(s.axis_occ(0), &[1, 1]);
@@ -293,8 +297,8 @@ mod tests {
         // 4×4×1 slab（覆盖 (2,0,0) 与 (0,3,0)）。
         let mut s = Slab::empty();
         s = s.grow(I3::ZERO, [2, 2, 0]);
-        *s.slot_mut(I3::new(2, 0, 0)) = Slot::Uniform(Symbol::new(1, 1));
-        *s.slot_mut(I3::new(0, 3, 0)) = Slot::Uniform(Symbol::new(2, 2));
+        *s.slot_mut(I3::new(2, 0, 0)) = Slot::Uniform(FullSymbol::with_material(1));
+        *s.slot_mut(I3::new(0, 3, 0)) = Slot::Uniform(FullSymbol::with_material(2));
         s.rebuild_summary();
         let mut found = Vec::new();
         s.for_each_block(|b, slot| found.push((b, slot.occupied_voxels())));

@@ -28,7 +28,10 @@ impl Default for Transform {
 impl Transform {
     /// 从位置构造（单位旋转、单位缩放）。
     pub fn from_position(position: Vec3) -> Self {
-        Transform { position, ..Default::default() }
+        Transform {
+            position,
+            ..Default::default()
+        }
     }
 
     /// 计算模型矩阵。
@@ -69,7 +72,10 @@ pub struct Velocity {
 impl Velocity {
     /// 仅线速度。
     pub fn linear(linvel: Vec3) -> Self {
-        Velocity { linvel, angvel: Vec3::ZERO }
+        Velocity {
+            linvel,
+            angvel: Vec3::ZERO,
+        }
     }
 }
 
@@ -101,12 +107,7 @@ impl Camera {
     /// 投影矩阵（右手系，深度 [0,1]，适配 wgpu）。
     pub fn projection(&self) -> Mat4 {
         // wgpu 深度范围 [0,1]，与 DirectX 一致（glam 0.33 新 API）。
-        glam::camera::rh::proj::directx::perspective(
-            self.fov_y,
-            self.aspect,
-            self.near,
-            self.far,
-        )
+        glam::camera::rh::proj::directx::perspective(self.fov_y, self.aspect, self.near, self.far)
     }
 
     /// 视图矩阵（由 Transform 计算）。

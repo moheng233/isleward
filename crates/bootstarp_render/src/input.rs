@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use winit::event::{ElementState, MouseButton};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 use winit::keyboard::{KeyCode, ModifiersState};
 
 /// 键盘输入上下文。
@@ -104,6 +104,7 @@ pub struct MouseContext {
     pub delta: (f32, f32),
     /// 本帧滚轮增量
     pub wheel: (f32, f32),
+    pub last_wheel_delta: Option<MouseScrollDelta>,
     /// 当前帧按住的按钮
     pub pressed: HashSet<MouseButton>,
     /// 本帧刚按下的按钮
@@ -121,6 +122,7 @@ impl MouseContext {
             position: (0.0, 0.0),
             delta: (0.0, 0.0),
             wheel: (0.0, 0.0),
+            last_wheel_delta: None,
             pressed: HashSet::new(),
             just_pressed: HashSet::new(),
             just_released: HashSet::new(),
@@ -153,9 +155,15 @@ impl MouseContext {
         self.delta.1 += dy;
     }
 
-    pub(crate) fn add_wheel(&mut self, dx: f32, dy: f32) {
+    pub(crate) fn add_wheel(&mut self, delta: MouseScrollDelta) -> (f32, f32) {
+        let (dx, dy) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (x, y),
+            MouseScrollDelta::PixelDelta(pos) => (pos.x as f32, pos.y as f32),
+        };
+        self.last_wheel_delta = Some(delta);
         self.wheel.0 += dx;
         self.wheel.1 += dy;
+        (dx, dy)
     }
 
     pub(crate) fn set_button(&mut self, button: MouseButton, state: ElementState) {
@@ -175,6 +183,7 @@ impl MouseContext {
     pub(crate) fn end_frame(&mut self) {
         self.delta = (0.0, 0.0);
         self.wheel = (0.0, 0.0);
+        self.last_wheel_delta = None;
         self.just_pressed.retain(|k| !self.prev_pressed.contains(k));
         self.prev_pressed = self.pressed.clone();
         self.just_released.clear();
@@ -184,5 +193,26 @@ impl MouseContext {
 impl Default for MouseContext {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::PhysicalPosition;
+
+    #[test]
+    fn wheel_preserves_event_units_and_frame_totals() {
+        let mut mouse = MouseContext::default();
+        let lines = MouseScrollDelta::LineDelta(0., 1.);
+        let pixels = MouseScrollDelta::PixelDelta(PhysicalPosition::new(2., -8.5));
+        assert_eq!(mouse.add_wheel(lines), (0., 1.));
+        assert_eq!(mouse.last_wheel_delta, Some(lines));
+        assert_eq!(mouse.add_wheel(pixels), (2., -8.5));
+        assert_eq!(mouse.last_wheel_delta, Some(pixels));
+        assert_eq!(mouse.wheel, (2., -7.5));
+        mouse.end_frame();
+        assert_eq!(mouse.last_wheel_delta, None);
+        assert_eq!(mouse.wheel, (0., 0.));
     }
 }

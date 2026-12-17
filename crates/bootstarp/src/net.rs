@@ -21,8 +21,8 @@
 //! 序列化/反序列化在调用点完成；入站字节经 [`bootstarp_net::channel::decode_message`]
 //! 从 `&[u8]` 直接解码，不留中间缓冲。
 
-use bootstarp_net::bincode_next::{Decode, Encode, Fingerprint};
 use bootstarp_net::authority::{ForceMovementPacket, PlayerMovePacket};
+use bootstarp_net::bincode_next::{Decode, Encode, Fingerprint};
 use bootstarp_net::channel::{
     ChannelId, ChannelRegistry, Direction, Reliability, WireConfig, decode_message, encode_message,
 };
@@ -52,15 +52,25 @@ impl ServerChannels {
     /// 注册内置通道（固定顺序，两端一致）。
     pub fn new() -> Self {
         let mut registry = ChannelRegistry::new();
-        let handshake_req =
-            registry.register::<HandshakeRequest, WireConfig>(Direction::C2S, Reliability::ReliableOrdered);
-        let handshake_resp =
-            registry.register::<HandshakeResponse, WireConfig>(Direction::S2C, Reliability::ReliableOrdered);
-        let player_move =
-            registry.register::<PlayerMovePacket, WireConfig>(Direction::C2S, Reliability::Unreliable);
-        let force_movement =
-            registry.register::<ForceMovementPacket, WireConfig>(Direction::S2C, Reliability::ReliableOrdered);
-        ServerChannels { registry, handshake_req, handshake_resp, player_move, force_movement }
+        let handshake_req = registry
+            .register::<HandshakeRequest, WireConfig>(Direction::C2S, Reliability::ReliableOrdered);
+        let handshake_resp = registry.register::<HandshakeResponse, WireConfig>(
+            Direction::S2C,
+            Reliability::ReliableOrdered,
+        );
+        let player_move = registry
+            .register::<PlayerMovePacket, WireConfig>(Direction::C2S, Reliability::Unreliable);
+        let force_movement = registry.register::<ForceMovementPacket, WireConfig>(
+            Direction::S2C,
+            Reliability::ReliableOrdered,
+        );
+        ServerChannels {
+            registry,
+            handshake_req,
+            handshake_resp,
+            player_move,
+            force_movement,
+        }
     }
 
     /// 追加游戏自定义通道（build 前、两端同序调用，§13）。
@@ -69,7 +79,8 @@ impl ServerChannels {
         direction: Direction,
         reliability: Reliability,
     ) -> ChannelId {
-        self.registry.register::<M, WireConfig>(direction, reliability)
+        self.registry
+            .register::<M, WireConfig>(direction, reliability)
     }
 
     /// 注册表字节（握手比对用，§13）。
@@ -108,15 +119,25 @@ impl ClientChannels {
     /// 注册内置通道（与服务器同序）。
     pub fn new() -> Self {
         let mut registry = ChannelRegistry::new();
-        let handshake_req =
-            registry.register::<HandshakeRequest, WireConfig>(Direction::C2S, Reliability::ReliableOrdered);
-        let handshake_resp =
-            registry.register::<HandshakeResponse, WireConfig>(Direction::S2C, Reliability::ReliableOrdered);
-        let player_move =
-            registry.register::<PlayerMovePacket, WireConfig>(Direction::C2S, Reliability::Unreliable);
-        let force_movement =
-            registry.register::<ForceMovementPacket, WireConfig>(Direction::S2C, Reliability::ReliableOrdered);
-        ClientChannels { registry, handshake_req, handshake_resp, player_move, force_movement }
+        let handshake_req = registry
+            .register::<HandshakeRequest, WireConfig>(Direction::C2S, Reliability::ReliableOrdered);
+        let handshake_resp = registry.register::<HandshakeResponse, WireConfig>(
+            Direction::S2C,
+            Reliability::ReliableOrdered,
+        );
+        let player_move = registry
+            .register::<PlayerMovePacket, WireConfig>(Direction::C2S, Reliability::Unreliable);
+        let force_movement = registry.register::<ForceMovementPacket, WireConfig>(
+            Direction::S2C,
+            Reliability::ReliableOrdered,
+        );
+        ClientChannels {
+            registry,
+            handshake_req,
+            handshake_resp,
+            player_move,
+            force_movement,
+        }
     }
 
     /// 追加游戏自定义通道（build 前、与服务器同序调用，§13）。
@@ -125,7 +146,8 @@ impl ClientChannels {
         direction: Direction,
         reliability: Reliability,
     ) -> ChannelId {
-        self.registry.register::<M, WireConfig>(direction, reliability)
+        self.registry
+            .register::<M, WireConfig>(direction, reliability)
     }
 
     /// 注册表字节（握手比对用，§13）。
@@ -215,12 +237,17 @@ pub fn handle_server_handshakes(endpoint: &mut NetServerEndpoint, channels: &Ser
 
 /// 客户端 tick 内置：首 tick 发起握手（上送本地注册表，§13）。
 pub fn begin_client_handshake(endpoint: &mut NetClientEndpoint, channels: &ClientChannels) {
-    let request = HandshakeRequest { registry_bytes: channels.entry_bytes() };
+    let request = HandshakeRequest {
+        registry_bytes: channels.entry_bytes(),
+    };
     client_send(endpoint, channels.handshake_req, &request);
 }
 
 /// 客户端 tick 内置：处理握手响应（协议不一致记日志；断开由游戏侧决定）。
-pub fn handle_client_handshake_response(endpoint: &mut NetClientEndpoint, channels: &ClientChannels) {
+pub fn handle_client_handshake_response(
+    endpoint: &mut NetClientEndpoint,
+    channels: &ClientChannels,
+) {
     for response in client_drain::<HandshakeResponse>(endpoint, channels.handshake_resp) {
         if !response.mismatched_fingerprints.is_empty() {
             log::warn!(

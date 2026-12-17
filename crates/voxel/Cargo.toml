@@ -6,10 +6,4 @@ edition.workspace = true
 [dependencies]
 simba.workspace = true
 glam.workspace = true
-bitvec = "1.1.1"
-# 纯内存布局标记库（仅 RecordWords 派生 Pod/Zeroable），不引入渲染/并行/
-# 序列化/网络依赖，不违反 PLAN §3.1 renderer-neutral 契约。
 bytemuck = { version = "1", features = ["derive"] }
-
-[dev-dependencies]
-benchmark = "0.8.0"

@@ -1,3 +1,3 @@
-fn main() {
-    println!("Hello, world!");
+fn main() -> bootstarp_render::GameResult {
+    isleward::workshop::run()
 }

@@ -4,14 +4,15 @@
 //!
 //! | 位段 | 宽度 | 含义 |
 //! |---|---:|---:|
-//! | `family` | 4 | `0..14` |
+//! | `family[3:0]` | 4 | 族编号低四位 |
 //! | `layer_code` | 10 | 族相关偏置后的层常数 |
 //! | `row` | 8 | 平面内行坐标 |
 //! | `start` | 8 | 平面内起点 |
 //! | `width_minus_one` | 8 | 宽度减一，支持 1..256 |
 //! | `height_minus_one` | 8 | 高度减一；条带固定为 0 |
 //! | `key_id` | 16 | 当前批次的合并键 ID |
-//! | 保留 | 2 | 必须为 0 |
+//! | `family[4]` | 1 | 族编号最高位（bit 62） |
+//! | 保留 | 1 | 必须为 0 |
 //!
 //! 物理布局属于 ABI，必须通过 round-trip 测试与编译期尺寸断言锁定。
 //!
@@ -22,7 +23,10 @@
 //! [`MergeKeyId`]——见 [`KeyTable::canonicalize`]。**禁止**用 `HashMap`
 //! 迭代顺序直接设 ID（PLAN §5.1 不可妥协点）。
 
-use crate::surface_ir::family::{SurfaceFamily, SurfaceFamilyInfo, SURFACE_FAMILY_COUNT};
+use crate::consts::MergeProfile;
+use crate::surface_ir::family::{
+    PlaneMapping, SURFACE_FAMILY_COUNT, SurfaceFamily, SurfaceFamilyInfo,
+};
 
 /// 渲染批次：决定绘制队列与透明排序走向（PLAN §5.1）。
 #[repr(u8)]
@@ -131,13 +135,13 @@ impl KeyTable {
     }
 }
 
-/// 64 位记录的物理两个字布局（CPU↔GPU 通用 POD）。
+/// 64 位记录的物理两个字布局（CPU↔GPU 共享 POD）。
 ///
-/// 派生 `bytemuck::Pod`/`Zeroable`：bytemuck 是纯内存布局标记库，不引入
-/// 渲染/并行/序列化/网络依赖，不违反 PLAN §3.1 renderer-neutral 契约。
-/// 只对本类型派生——`MergeKey`/`SurfaceRecord`/`KeyTable`/`MergeKeyId`
-/// 含枚举、Vec 或语义不明确，均不派生 Pod。字段顺序与 `#[repr(C)]` 是
-/// ABI 的一部分，`voxel_render::gpu::abi` 直接以 `pub use` 复用本类型。
+/// 直接派生 `bytemuck::Pod`/`Zeroable`：`RecordWords` 是 CPU↔GPU 共享的
+/// POD，上传/读回直接用 `bytemuck::cast_slice`/`bytes_of`，无需渲染侧
+/// 薄包装或转换拷贝。bytemuck 是零成本序列化依赖（非渲染依赖，与
+/// wgpu/rayon 不同类），voxel 保持**零渲染依赖**纪律不变（PLAN §3.1
+/// surface_ir 不依赖 wgpu/rayon/serde/网络）。
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RecordWords {
@@ -149,9 +153,12 @@ pub struct RecordWords {
 
 /// 逻辑表面记录（族相关层 + 矩形 + 合并键 ID）。
 ///
-/// 编解码字段：见模块级位段表。`width`/`height` 必须满足 `1..=256`
-///（条带 `height` 固定为 1）。半开区间约束：`start + width <= REGION_VOXELS`、
-/// `row + height <= REGION_VOXELS`（半开区间，PLAN §5.2 末尾）。
+/// 编解码字段：见模块级位段表。`width`/`height` 必须满足
+/// `1..=profile.voxels_axis()`（条带 `height` 固定为 1）。半开区间约束：
+/// `start + width <= profile.voxels_axis()`、
+/// `row + height <= profile.voxels_axis()`（半开区间，PLAN §5.2 末尾，
+/// `profile` 为编解码时传入的 [`MergeProfile`]）。值在 64 位位段域（256³）
+/// 内但超出 profile 区域域时返回 [`RecordError::ProfileMismatch`]。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SurfaceRecord {
     /// 表面族。
@@ -160,11 +167,11 @@ pub struct SurfaceRecord {
     pub layer: i16,
     /// 平面内行坐标。
     pub row: u16,
-    /// 矩形起点（平面内 `u` 轴）。
+    /// 矩形起点（平面内 `v` 轴）。
     pub start: u16,
-    /// 矩形宽度（半开：`start + width <= REGION_VOXELS`）。
+    /// 矩形宽度（半开：`start + width <= profile.voxels_axis()`）。
     pub width: u16,
-    /// 矩形高度（半开：`row + height <= REGION_VOXELS`；条带固定 = 1）。
+    /// 矩形高度（半开：`row + height <= profile.voxels_axis()`；条带固定 = 1）。
     pub height: u16,
     /// 批内合并键 ID。
     pub key: MergeKeyId,
@@ -175,44 +182,61 @@ pub struct SurfaceRecord {
 pub enum RecordError {
     /// 宽或高为零。
     ZeroExtent,
-    /// 宽或高超过 256。
+    /// 宽或高超过 256（超出 64 位位段域）。
     ExtentOverflow,
-    /// 行列或起点超过 255。
+    /// 行列或起点超过 255（超出 64 位位段域）。
     CoordinateOverflow,
-    /// 半开区间越界（`start + width` 或 `row + height` 超出区域范围）。
+    /// 半开区间越界（`start + width` 或 `row + height` 超出 64 位位段域 256）。
     HalfOpenOverflow,
     /// 族编号非法。
     FamilyOutOfRange,
-    /// 层越出族范围。
+    /// 层越出族在最大域（256³）下的范围。
     LayerOutOfRange,
     /// 保留位被污染（必须为 0）。
     ReservedBitsNonZero,
+    /// 坐标/层在 64 位位段域（256³）内，但超出所给 profile 的区域域——
+    /// 记录是为更大 profile（或不同 profile）生成的。区别于
+    /// [`RecordError::CoordinateOverflow`]/[`RecordError::ExtentOverflow`]/[
+    /// `RecordError::LayerOutOfRange`]：后者表示值连位段域都装不下。
+    ProfileMismatch,
 }
 
-/// 当前区域 profile 的体素轴长度（记录半开区间上界）。
+/// 位段 ABI 上界：`width`/`height` 各 8 位（存 `n-1`），最大 256。
 ///
-/// 编码只做边界检查不重新换算——区域范围由调用方传入（PLAN §5.2 末尾：
-/// `start + width <= REGION_VOXELS`）。当前固定为 [`crate::BLOCK_SIZE`] 的
-/// 8 倍，即 256（[`crate::consts::DefaultRegionProfile`]）。
-const REGION_VOXELS: u16 = (crate::BLOCK_SIZE * 8) as u16;
+/// 这是 64 位记录位段的硬上限，与 profile 无关；任何 [`MergeProfile`] 的
+/// 区域域 ≤ 256（编译期断言见 [`crate::consts`]）。
+const MAX_EXTENT: u16 = 1 << WIDTH_BITS;
+/// 位段 ABI 上界：`row`/`start` 各 8 位，最大坐标 255。
+const MAX_COORD: u16 = (1 << ROW_BITS) - 1;
 
 // 位段定义（按模块级位段表）。
-const FAMILY_BITS: u32 = 4;
+const FAMILY_LOW_BITS: u32 = 4;
+const FAMILY_HIGH_BITS: u32 = 1;
 const LAYER_BITS: u32 = 10;
 const ROW_BITS: u32 = 8;
 const START_BITS: u32 = 8;
 const WIDTH_BITS: u32 = 8;
 const HEIGHT_BITS: u32 = 8;
 const KEY_BITS: u32 = 16;
-const RESERVED_BITS: u32 = 2;
+const RESERVED_BITS: u32 = 1;
 
 const _: () = assert!(
-    FAMILY_BITS + LAYER_BITS + ROW_BITS + START_BITS + WIDTH_BITS + HEIGHT_BITS + KEY_BITS + RESERVED_BITS
+    FAMILY_LOW_BITS
+        + FAMILY_HIGH_BITS
+        + LAYER_BITS
+        + ROW_BITS
+        + START_BITS
+        + WIDTH_BITS
+        + HEIGHT_BITS
+        + KEY_BITS
+        + RESERVED_BITS
         == 64,
     "位段总和必须 == 64"
 );
 
-const FAMILY_MASK: u64 = (1 << FAMILY_BITS) - 1;
+const _: () = assert!(SURFACE_FAMILY_COUNT <= 1 << (FAMILY_LOW_BITS + FAMILY_HIGH_BITS));
+const FAMILY_LOW_MASK: u64 = (1 << FAMILY_LOW_BITS) - 1;
+const FAMILY_HIGH_MASK: u64 = (1 << FAMILY_HIGH_BITS) - 1;
 const LAYER_MASK: u64 = (1 << LAYER_BITS) - 1;
 const ROW_MASK: u64 = (1 << ROW_BITS) - 1;
 const START_MASK: u64 = (1 << START_BITS) - 1;
@@ -222,68 +246,84 @@ const KEY_MASK: u64 = (1 << KEY_BITS) - 1;
 const RESERVED_MASK: u64 = (1 << RESERVED_BITS) - 1;
 
 const FAMILY_SHIFT: u32 = 0;
-const LAYER_SHIFT: u32 = FAMILY_SHIFT + FAMILY_BITS;
+const LAYER_SHIFT: u32 = FAMILY_SHIFT + FAMILY_LOW_BITS;
 const ROW_SHIFT: u32 = LAYER_SHIFT + LAYER_BITS;
 const START_SHIFT: u32 = ROW_SHIFT + ROW_BITS;
 const WIDTH_SHIFT: u32 = START_SHIFT + START_BITS;
 const HEIGHT_SHIFT: u32 = WIDTH_SHIFT + WIDTH_BITS;
 const KEY_SHIFT: u32 = HEIGHT_SHIFT + HEIGHT_BITS;
-const RESERVED_SHIFT: u32 = KEY_SHIFT + KEY_BITS;
+const FAMILY_HIGH_SHIFT: u32 = KEY_SHIFT + KEY_BITS;
+const RESERVED_SHIFT: u32 = FAMILY_HIGH_SHIFT + FAMILY_HIGH_BITS;
+
+/// 层域检查：层在给定 profile 区域域下是否合法（区分位段域溢出与 profile
+/// 域收窄）。
+///
+/// 层超出族的 `[layer_min, layer_max]`（位段域，最大 256 域）→
+/// [`RecordError::LayerOutOfRange`]；在位段域内但超出 `voxels_axis` 收窄域
+/// → [`RecordError::ProfileMismatch`]（记录属于更大 profile）。
+fn check_layer_domain(
+    mapping: PlaneMapping,
+    layer: i16,
+    voxels_axis: i16,
+) -> Result<(), RecordError> {
+    if layer < mapping.layer_min || layer > mapping.layer_max {
+        return Err(RecordError::LayerOutOfRange);
+    }
+    if !mapping.valid_layer_in(layer, voxels_axis) {
+        return Err(RecordError::ProfileMismatch);
+    }
+    Ok(())
+}
 
 /// 把有符号层映射为非负 `layer_code`（10 位，族相关偏置）。
 ///
-/// 当前轴向面偏置 0（层已是 [0, 256] 非负）；斜面族 Phase 1 续期由模板
-/// 几何决定精确偏置。返回 `Err` 表示层超出 `[0, LAYER_MASK]` 范围。
-fn encode_layer(family: SurfaceFamily, layer: i16) -> Result<u64, RecordError> {
+/// 层偏置由族决定，不随 profile 变化。
+fn encode_layer(
+    family: SurfaceFamily,
+    layer: i16,
+    profile: MergeProfile,
+) -> Result<u64, RecordError> {
     let mapping = family.mapping();
-    let biased = layer.checked_sub(mapping.layer_bias).ok_or(RecordError::LayerOutOfRange)?;
+    check_layer_domain(mapping, layer, profile.voxels_axis() as i16)?;
+    let biased = layer
+        .checked_sub(mapping.layer_bias)
+        .ok_or(RecordError::LayerOutOfRange)?;
     if biased < 0 || biased > LAYER_MASK as i16 {
         return Err(RecordError::LayerOutOfRange);
     }
     Ok(biased as u64 & LAYER_MASK)
 }
 
-/// 把非负 `layer_code` 还原为族相关有符号层。
-fn decode_layer(family: SurfaceFamily, layer_code: u64) -> Result<i16, RecordError> {
+/// 把非负 `layer_code` 还原为族相关有符号层，并按 `profile` 校验层域。
+fn decode_layer(
+    family: SurfaceFamily,
+    layer_code: u64,
+    profile: MergeProfile,
+) -> Result<i16, RecordError> {
     if layer_code > LAYER_MASK {
         return Err(RecordError::LayerOutOfRange);
     }
     let mapping = family.mapping();
-    let layer = (layer_code as i16).checked_add(mapping.layer_bias).ok_or(RecordError::LayerOutOfRange)?;
+    let layer = (layer_code as i16)
+        .checked_add(mapping.layer_bias)
+        .ok_or(RecordError::LayerOutOfRange)?;
+    check_layer_domain(mapping, layer, profile.voxels_axis() as i16)?;
     Ok(layer)
 }
 
 impl SurfaceRecord {
     /// 编码为两个字（64 位）。
     ///
-    /// 校验：宽高 1..=256、起止与行列半开 ≤ [`REGION_VOXELS`]、族合法、
-    /// 层在族范围内。任一失败返回 [`RecordError`]，**不**静默截断。
-    pub fn encode(self) -> Result<RecordWords, RecordError> {
-        if self.width == 0 || self.height == 0 {
-            return Err(RecordError::ZeroExtent);
-        }
-        if self.width > 256 || self.height > 256 {
-            return Err(RecordError::ExtentOverflow);
-        }
-        if self.row > 255 || self.start > 255 {
-            return Err(RecordError::CoordinateOverflow);
-        }
-        if (self.family as u8) as usize >= SURFACE_FAMILY_COUNT {
-            return Err(RecordError::FamilyOutOfRange);
-        }
-        if !self.family.valid_layer(self.layer) {
-            return Err(RecordError::LayerOutOfRange);
-        }
-        let start_end = self.start.checked_add(self.width).ok_or(RecordError::HalfOpenOverflow)?;
-        if start_end > REGION_VOXELS {
-            return Err(RecordError::HalfOpenOverflow);
-        }
-        let row_end = self.row.checked_add(self.height).ok_or(RecordError::HalfOpenOverflow)?;
-        if row_end > REGION_VOXELS {
-            return Err(RecordError::HalfOpenOverflow);
-        }
-        let layer_code = encode_layer(self.family, self.layer)?;
-        let bits = ((self.family.as_u8() as u64 & FAMILY_MASK) << FAMILY_SHIFT)
+    /// 校验（顺序即错误优先级）：宽高零 → 宽高/坐标/半开区间超出 64 位位段
+    /// 域（256³）→ 层在族与该 profile 的合法域内。值在 256 域内但
+    /// 超出 `profile` 区域域时返回 [`RecordError::ProfileMismatch`]。任一失败
+    /// 返回 [`RecordError`]，**不**静默截断。
+    pub fn encode(self, profile: MergeProfile) -> Result<RecordWords, RecordError> {
+        self.validate_bounds(profile)?;
+        let layer_code = encode_layer(self.family, self.layer, profile)?;
+        let family = u64::from(self.family.as_u8());
+        let bits = ((family & FAMILY_LOW_MASK) << FAMILY_SHIFT)
+            | ((family >> FAMILY_LOW_BITS) << FAMILY_HIGH_SHIFT)
             | (layer_code << LAYER_SHIFT)
             | ((self.row as u64 & ROW_MASK) << ROW_SHIFT)
             | ((self.start as u64 & START_MASK) << START_SHIFT)
@@ -297,16 +337,22 @@ impl SurfaceRecord {
     }
 
     /// 从两个字解码（64 位）。失败返回 [`RecordError`]。
-    pub fn decode(words: RecordWords) -> Result<Self, RecordError> {
+    ///
+    /// 位段值按 `profile` 的区域域校验：层/坐标在 256 位段域内但超出
+    /// profile 域时返回 [`RecordError::ProfileMismatch`]。
+    pub fn decode(words: RecordWords, profile: MergeProfile) -> Result<Self, RecordError> {
         let bits = (words.lo as u64) | ((words.hi as u64) << 32);
         // 保留位必须为 0。
         if (bits >> RESERVED_SHIFT) & RESERVED_MASK != 0 {
             return Err(RecordError::ReservedBitsNonZero);
         }
-        let family_u8 = ((bits >> FAMILY_SHIFT) & FAMILY_MASK) as u8;
+        let family_low = (bits >> FAMILY_SHIFT) & FAMILY_LOW_MASK;
+        let family_high = (bits >> FAMILY_HIGH_SHIFT) & FAMILY_HIGH_MASK;
+        let family_u8 = (family_low | (family_high << FAMILY_LOW_BITS)) as u8;
         let family = SurfaceFamily::from_u8(family_u8).ok_or(RecordError::FamilyOutOfRange)?;
         let layer_code = (bits >> LAYER_SHIFT) & LAYER_MASK;
-        let layer = decode_layer(family, layer_code)?;
+        // decode_layer 已还原族相关有符号层并按 profile 校验层域。
+        let layer = decode_layer(family, layer_code, profile)?;
         let row = ((bits >> ROW_SHIFT) & ROW_MASK) as u16;
         let start = ((bits >> START_SHIFT) & START_MASK) as u16;
         let width = ((bits >> WIDTH_SHIFT) & WIDTH_MASK) as u16 + 1;
@@ -322,38 +368,47 @@ impl SurfaceRecord {
             key: MergeKeyId(key_id),
         };
         // 复用 encode 的边界校验，保证 decode 不产出越界记录。
-        // 层范围：decode_layer 已产出族相关有符号层，这里再校验避免位段越界。
-        if !record.family.valid_layer(record.layer) {
-            return Err(RecordError::LayerOutOfRange);
-        }
-        record.validate_bounds()?;
+        record.validate_bounds(profile)?;
         Ok(record)
     }
 
-    /// 内部边界校验（decode 路径复用 encode 的约束）。
-    fn validate_bounds(&self) -> Result<(), RecordError> {
+    /// 内部边界校验（encode 与 decode 共用）。
+    ///
+    /// 先按 64 位位段域（256³）判溢出（[`RecordError::ExtentOverflow`]/[
+    /// `RecordError::CoordinateOverflow`]/[`RecordError::HalfOpenOverflow`]），
+    /// 再按 `profile` 区域域判收窄——值在位段域内但超出 profile 域时返回
+    /// [`RecordError::ProfileMismatch`]（记录属于更大 profile）。
+    fn validate_bounds(&self, profile: MergeProfile) -> Result<(), RecordError> {
+        let axis = profile.voxels_axis();
         if self.width == 0 || self.height == 0 {
             return Err(RecordError::ZeroExtent);
         }
-        if self.width > 256 || self.height > 256 {
+        if self.width > MAX_EXTENT || self.height > MAX_EXTENT {
             return Err(RecordError::ExtentOverflow);
         }
-        if self.row > 255 || self.start > 255 {
+        if self.row > MAX_COORD || self.start > MAX_COORD {
             return Err(RecordError::CoordinateOverflow);
         }
         let start_end = self
             .start
             .checked_add(self.width)
             .ok_or(RecordError::HalfOpenOverflow)?;
-        if start_end > REGION_VOXELS {
-            return Err(RecordError::HalfOpenOverflow);
-        }
         let row_end = self
             .row
             .checked_add(self.height)
             .ok_or(RecordError::HalfOpenOverflow)?;
-        if row_end > REGION_VOXELS {
+        if start_end > MAX_EXTENT || row_end > MAX_EXTENT {
             return Err(RecordError::HalfOpenOverflow);
+        }
+        // 以下：位段域（256³）内合法，但超出该 profile 的区域域。
+        if self.width > axis || self.height > axis {
+            return Err(RecordError::ProfileMismatch);
+        }
+        if self.row >= axis || self.start >= axis {
+            return Err(RecordError::ProfileMismatch);
+        }
+        if start_end > axis || row_end > axis {
+            return Err(RecordError::ProfileMismatch);
         }
         Ok(())
     }
@@ -371,6 +426,7 @@ impl RecordWords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytemuck::Zeroable;
 
     fn sample_key() -> MergeKey {
         MergeKey {
@@ -427,8 +483,25 @@ mod tests {
         assert_eq!(std::mem::size_of::<[RecordWords; 4]>(), 32);
     }
 
+    /// `bytemuck::Pod` 字节级往返：`bytes_of` → `from_bytes` 无损，且
+    /// 字节序假设（小端）与 `Zeroable::zeroed()` 一并锁定。
     #[test]
-    fn surface_record_roundtrip_all_boundaries() {
+    fn record_words_bytemuck_bytes_roundtrip() {
+        let words = RecordWords {
+            lo: 0xDEAD_BEEF,
+            hi: 0x0123_4567,
+        };
+        let bytes = bytemuck::bytes_of(&words);
+        assert_eq!(bytes, [0xEF, 0xBE, 0xAD, 0xDE, 0x67, 0x45, 0x23, 0x01]);
+        let back: RecordWords = *bytemuck::from_bytes(bytes);
+        assert_eq!(back, words);
+        assert_eq!(RecordWords::zeroed(), RecordWords { lo: 0, hi: 0 });
+    }
+
+    /// Profile256（默认路径）的 256 边界 roundtrip：起点/行列/宽高/层边界。
+    #[test]
+    fn surface_record_roundtrip_profile8_boundaries() {
+        let profile = MergeProfile::Profile256;
         let cases = [
             // 起点边界 + 宽高边界。
             SurfaceRecord {
@@ -493,10 +566,214 @@ mod tests {
             },
         ];
         for r in cases {
-            let words = r.encode().expect("encode 失败");
-            let back = SurfaceRecord::decode(words).expect("decode 失败");
+            let words = r.encode(profile).expect("encode 失败");
+            let back = SurfaceRecord::decode(words, profile).expect("decode 失败");
             assert_eq!(back, r, "roundtrip 失败：{r:?}");
         }
+    }
+
+    /// 4 个 profile 参数化 roundtrip：族 × 层 × 行 × 起点 × 宽高边界，profile
+    /// 域内 encode→decode 恒等（半开区间约束由坐标组合保证不越界）。
+    #[test]
+    fn surface_record_roundtrip_all_boundaries() {
+        let profiles = [
+            MergeProfile::Profile32,
+            MergeProfile::Profile64,
+            MergeProfile::Profile128,
+            MergeProfile::Profile256,
+        ];
+        for profile in profiles {
+            let axis = profile.voxels_axis();
+            for family_u8 in 0..SURFACE_FAMILY_COUNT as u8 {
+                let family = SurfaceFamily::from_u8(family_u8).unwrap();
+                let m = family.mapping();
+                let min = m.layer_min_in(axis as i16);
+                let max = m.layer_max_in(axis as i16);
+                let layers = [min, max - 1, max];
+                // (坐标, 延伸) 组合须满足半开不越界：
+                // (0, 1)、(0, axis)、(axis-1, 1)。
+                let extents = [(0u16, 1u16), (0, axis), (axis - 1, 1)];
+                for &layer in &layers {
+                    for &(row, height) in &extents {
+                        for &(start, width) in &extents {
+                            let r = SurfaceRecord {
+                                family,
+                                layer,
+                                row,
+                                start,
+                                width,
+                                height,
+                                key: MergeKeyId(7),
+                            };
+                            let words = r.encode(profile).expect("域内记录编码失败");
+                            let back =
+                                SurfaceRecord::decode(words, profile).expect("域内记录解码失败");
+                            assert_eq!(back, r, "{profile:?} {family:?} roundtrip 失败：{r:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Profile 收窄：值在 64 位位段域（256³）内但超出 profile 区域域 →
+    /// [`RecordError::ProfileMismatch`]；Profile256 下同值合法；位段域溢出仍
+    /// 走旧错误。
+    #[test]
+    fn record_rejects_out_of_profile_domain() {
+        let p = MergeProfile::Profile32;
+        // 行越 profile 域（100 ≤ 255 但 ≥ 32）。
+        let r = SurfaceRecord {
+            family: SurfaceFamily::NegX,
+            layer: 0,
+            row: 100,
+            start: 0,
+            width: 1,
+            height: 1,
+            key: MergeKeyId(0),
+        };
+        assert_eq!(r.encode(p).unwrap_err(), RecordError::ProfileMismatch);
+        // 宽度越 profile 域（100 ≤ 256 但 > 32）。
+        let r = SurfaceRecord {
+            family: SurfaceFamily::NegX,
+            layer: 0,
+            row: 0,
+            start: 0,
+            width: 100,
+            height: 1,
+            key: MergeKeyId(0),
+        };
+        assert_eq!(r.encode(p).unwrap_err(), RecordError::ProfileMismatch);
+        // 半开越 profile 域：start=31、width=2 → start+width=33 > 32。
+        let r = SurfaceRecord {
+            family: SurfaceFamily::NegX,
+            layer: 0,
+            row: 0,
+            start: 31,
+            width: 2,
+            height: 1,
+            key: MergeKeyId(0),
+        };
+        assert_eq!(r.encode(p).unwrap_err(), RecordError::ProfileMismatch);
+        // 层越 profile 域（100 在 [0,256] 内但 > 32）。
+        let r = SurfaceRecord {
+            family: SurfaceFamily::PosZ,
+            layer: 100,
+            row: 0,
+            start: 0,
+            width: 1,
+            height: 1,
+            key: MergeKeyId(0),
+        };
+        assert_eq!(r.encode(p).unwrap_err(), RecordError::ProfileMismatch);
+        // Profile256 下这些值都在域内（可编码）。
+        for r in [
+            SurfaceRecord {
+                family: SurfaceFamily::NegX,
+                layer: 0,
+                row: 100,
+                start: 0,
+                width: 1,
+                height: 1,
+                key: MergeKeyId(0),
+            },
+            SurfaceRecord {
+                family: SurfaceFamily::NegX,
+                layer: 0,
+                row: 0,
+                start: 0,
+                width: 100,
+                height: 1,
+                key: MergeKeyId(0),
+            },
+            SurfaceRecord {
+                family: SurfaceFamily::PosZ,
+                layer: 100,
+                row: 0,
+                start: 0,
+                width: 1,
+                height: 1,
+                key: MergeKeyId(0),
+            },
+        ] {
+            r.encode(MergeProfile::Profile256)
+                .expect("Profile256 下应合法");
+        }
+        // 位段域溢出仍走旧错误：row=300 → CoordinateOverflow；width=300 →
+        // ExtentOverflow。
+        let r = SurfaceRecord {
+            family: SurfaceFamily::NegX,
+            layer: 0,
+            row: 300,
+            start: 0,
+            width: 1,
+            height: 1,
+            key: MergeKeyId(0),
+        };
+        assert_eq!(r.encode(p).unwrap_err(), RecordError::CoordinateOverflow);
+        let r = SurfaceRecord {
+            family: SurfaceFamily::NegX,
+            layer: 0,
+            row: 0,
+            start: 0,
+            width: 300,
+            height: 1,
+            key: MergeKeyId(0),
+        };
+        assert_eq!(r.encode(p).unwrap_err(), RecordError::ExtentOverflow);
+    }
+
+    /// decode 同样按 profile 收窄：用 Profile256 编码的记录在 Profile32 下
+    /// 解码 → [`RecordError::ProfileMismatch`]（坐标或层越域）。
+    #[test]
+    fn decode_rejects_out_of_profile_domain() {
+        // 坐标越 profile 域。
+        let words = SurfaceRecord {
+            family: SurfaceFamily::NegX,
+            layer: 0,
+            row: 100,
+            start: 0,
+            width: 1,
+            height: 1,
+            key: MergeKeyId(0),
+        }
+        .encode(MergeProfile::Profile256)
+        .expect("Profile256 编码应成功");
+        assert_eq!(
+            SurfaceRecord::decode(words, MergeProfile::Profile32).unwrap_err(),
+            RecordError::ProfileMismatch
+        );
+        // 层越 profile 域。
+        let words = SurfaceRecord {
+            family: SurfaceFamily::PosZ,
+            layer: 100,
+            row: 0,
+            start: 0,
+            width: 1,
+            height: 1,
+            key: MergeKeyId(0),
+        }
+        .encode(MergeProfile::Profile256)
+        .expect("Profile256 编码应成功");
+        assert_eq!(
+            SurfaceRecord::decode(words, MergeProfile::Profile32).unwrap_err(),
+            RecordError::ProfileMismatch
+        );
+        // 同 profile 解码成功。
+        let words = SurfaceRecord {
+            family: SurfaceFamily::NegX,
+            layer: 0,
+            row: 100,
+            start: 0,
+            width: 1,
+            height: 1,
+            key: MergeKeyId(0),
+        }
+        .encode(MergeProfile::Profile256)
+        .expect("Profile256 编码应成功");
+        let back =
+            SurfaceRecord::decode(words, MergeProfile::Profile256).expect("Profile256 解码应成功");
+        assert_eq!(back.row, 100);
     }
 
     #[test]
@@ -511,7 +788,10 @@ mod tests {
             height: 1,
             key: MergeKeyId(0),
         };
-        assert_eq!(r.encode().unwrap_err(), RecordError::ZeroExtent);
+        assert_eq!(
+            r.encode(MergeProfile::Profile256).unwrap_err(),
+            RecordError::ZeroExtent
+        );
         // 高=0。
         let r = SurfaceRecord {
             family: SurfaceFamily::NegX,
@@ -522,7 +802,10 @@ mod tests {
             height: 0,
             key: MergeKeyId(0),
         };
-        assert_eq!(r.encode().unwrap_err(), RecordError::ZeroExtent);
+        assert_eq!(
+            r.encode(MergeProfile::Profile256).unwrap_err(),
+            RecordError::ZeroExtent
+        );
     }
 
     #[test]
@@ -537,12 +820,15 @@ mod tests {
             height: 1,
             key: MergeKeyId(0),
         };
-        assert_eq!(r.encode().unwrap_err(), RecordError::ExtentOverflow);
+        assert_eq!(
+            r.encode(MergeProfile::Profile256).unwrap_err(),
+            RecordError::ExtentOverflow
+        );
     }
 
     #[test]
     fn record_rejects_half_open_overflow() {
-        // start=255、width=2 → start+width=257 > REGION_VOXELS=256。
+        // start=255、width=2 → start+width=257 > 位段域 256。
         let r = SurfaceRecord {
             family: SurfaceFamily::NegX,
             layer: 0,
@@ -552,7 +838,10 @@ mod tests {
             height: 1,
             key: MergeKeyId(0),
         };
-        assert_eq!(r.encode().unwrap_err(), RecordError::HalfOpenOverflow);
+        assert_eq!(
+            r.encode(MergeProfile::Profile256).unwrap_err(),
+            RecordError::HalfOpenOverflow
+        );
         // 高侧同样。
         let r = SurfaceRecord {
             family: SurfaceFamily::NegX,
@@ -563,7 +852,10 @@ mod tests {
             height: 2,
             key: MergeKeyId(0),
         };
-        assert_eq!(r.encode().unwrap_err(), RecordError::HalfOpenOverflow);
+        assert_eq!(
+            r.encode(MergeProfile::Profile256).unwrap_err(),
+            RecordError::HalfOpenOverflow
+        );
     }
 
     #[test]
@@ -578,8 +870,11 @@ mod tests {
             height: 1,
             key: MergeKeyId(0),
         };
-        assert_eq!(r.encode().unwrap_err(), RecordError::LayerOutOfRange);
-        // 正向面层超出 BLOCK_SIZE。
+        assert_eq!(
+            r.encode(MergeProfile::Profile256).unwrap_err(),
+            RecordError::LayerOutOfRange
+        );
+        // 正向面层超出 256 域。
         let r = SurfaceRecord {
             family: SurfaceFamily::PosZ,
             layer: 257,
@@ -589,7 +884,10 @@ mod tests {
             height: 1,
             key: MergeKeyId(0),
         };
-        assert_eq!(r.encode().unwrap_err(), RecordError::LayerOutOfRange);
+        assert_eq!(
+            r.encode(MergeProfile::Profile256).unwrap_err(),
+            RecordError::LayerOutOfRange
+        );
     }
 
     #[test]
@@ -597,24 +895,69 @@ mod tests {
         // 手工构造保留位非零（高位）。
         let words = RecordWords {
             lo: 0,
-            hi: 1u32 << (RESERVED_SHIFT - 32),
+            hi: 0x8000_0000,
         };
         assert_eq!(
-            SurfaceRecord::decode(words).unwrap_err(),
+            SurfaceRecord::decode(words, MergeProfile::Profile256).unwrap_err(),
             RecordError::ReservedBitsNonZero
         );
     }
 
     #[test]
+    fn family_fifth_bit_uses_former_reserved_bit_without_shifting_fields() {
+        let profile = MergeProfile::Profile256;
+        let template = SurfaceRecord {
+            family: SurfaceFamily::NegX,
+            layer: 0,
+            row: 1,
+            start: 2,
+            width: 2,
+            height: 3,
+            key: MergeKeyId(0x5a5a),
+        };
+        let other_fields = (1u64 << 14) | (2 << 22) | (1 << 30) | (2 << 38) | (0x5a5a << 46);
+        for (family, family_bits) in [
+            (SurfaceFamily::NegX, 0),
+            (SurfaceFamily::SlopeXYPosNeg, 1 << 62),
+        ] {
+            let r = SurfaceRecord {
+                family,
+                layer: family.mapping().layer_bias,
+                ..template
+            };
+            let bits = other_fields | family_bits;
+            let words = RecordWords {
+                lo: bits as u32,
+                hi: (bits >> 32) as u32,
+            };
+            assert_eq!(r.encode(profile), Ok(words));
+            assert_eq!(SurfaceRecord::decode(words, profile), Ok(r));
+        }
+
+        for low in 2..16 {
+            let words = RecordWords {
+                lo: low,
+                hi: 0x4000_0000,
+            };
+            assert_eq!(
+                SurfaceRecord::decode(words, profile),
+                Err(RecordError::FamilyOutOfRange)
+            );
+        }
+    }
+
+    #[test]
     fn surface_family_layer_bias_roundtrip() {
-        // 每个族在其合法层闭区间内逐层 roundtrip：层码经过偏置后必须还原。
+        // 每个族在其合法层闭区间内逐层 roundtrip：层码经过偏置后必须还原
+        //（按最大域 Profile256 判定）。
+        let profile = MergeProfile::Profile256;
         for f in 0..SURFACE_FAMILY_COUNT as u8 {
             let family = SurfaceFamily::from_u8(f).unwrap();
             let m = family.mapping();
             for layer in m.layer_min..=m.layer_max {
-                let code = encode_layer(family, layer).expect("合法层编码失败");
+                let code = encode_layer(family, layer, profile).expect("合法层编码失败");
                 assert!(code <= LAYER_MASK, "{family:?} 层码超 10 位");
-                let back = decode_layer(family, code).expect("层码解码失败");
+                let back = decode_layer(family, code, profile).expect("层码解码失败");
                 assert_eq!(back, layer, "{family:?} 层 {layer} roundtrip 失败");
             }
         }
@@ -622,36 +965,48 @@ mod tests {
 
     #[test]
     fn negative_slope_layer_is_not_unsigned_region_coord() {
-        // 层是族相关的有符号量：负层必须被拒绝，不得被当作无符号区域坐标
-        // 截断（PLAN 14.1 测试；斜面层偏置当前为 0，未来加偏置后该机制不变）。
-        for f in 0..SURFACE_FAMILY_COUNT as u8 {
-            let family = SurfaceFamily::from_u8(f).unwrap();
-            assert!(
-                encode_layer(family, -1).is_err(),
-                "{family:?} 负层应拒绝"
-            );
+        let small = MergeProfile::Profile32;
+        let large = MergeProfile::Profile256;
+        let sample = SurfaceRecord {
+            family: SurfaceFamily::SlopeXYNegNeg,
+            layer: -63,
+            row: 0,
+            start: 0,
+            width: 1,
+            height: 1,
+            key: MergeKeyId(0),
+        };
+        assert_eq!(sample.encode(small), sample.encode(large));
+        assert_eq!(
+            SurfaceRecord::decode(sample.encode(small).unwrap(), small),
+            Ok(sample)
+        );
+        for family in SurfaceFamily::ALL {
+            let m = family.mapping();
+            for layer in [m.layer_min - 1, m.layer_max + 1] {
+                let record = SurfaceRecord {
+                    family,
+                    layer,
+                    ..sample
+                };
+                assert_eq!(record.encode(large), Err(RecordError::LayerOutOfRange));
+            }
+            for layer in [m.layer_min_in(32) - 1, m.layer_max_in(32) + 1] {
+                if family.valid_layer(layer) {
+                    let record = SurfaceRecord {
+                        family,
+                        layer,
+                        ..sample
+                    };
+                    let words = record.encode(large).unwrap();
+                    assert_eq!(record.encode(small), Err(RecordError::ProfileMismatch));
+                    assert_eq!(
+                        SurfaceRecord::decode(words, small),
+                        Err(RecordError::ProfileMismatch)
+                    );
+                }
+            }
         }
-        // 记录编码同样拒绝负层与超上界层。
-        let neg = SurfaceRecord {
-            family: SurfaceFamily::SlopeUpXPos,
-            layer: -1,
-            row: 0,
-            start: 0,
-            width: 1,
-            height: 1,
-            key: MergeKeyId(0),
-        };
-        assert_eq!(neg.encode().unwrap_err(), RecordError::LayerOutOfRange);
-        let over = SurfaceRecord {
-            family: SurfaceFamily::SlopeUpXPos,
-            layer: 257,
-            row: 0,
-            start: 0,
-            width: 1,
-            height: 1,
-            key: MergeKeyId(0),
-        };
-        assert_eq!(over.encode().unwrap_err(), RecordError::LayerOutOfRange);
     }
 
     // 测试专用辅助。

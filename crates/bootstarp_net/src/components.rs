@@ -24,7 +24,10 @@ pub struct NetTransform {
 impl NetTransform {
     /// 从位置构造（单位旋转）。
     pub fn from_position(position: Vec3) -> Self {
-        NetTransform { position, rotation: Quat::IDENTITY }
+        NetTransform {
+            position,
+            rotation: Quat::IDENTITY,
+        }
     }
 }
 

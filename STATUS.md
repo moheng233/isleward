@@ -1,273 +1,1130 @@
-# STATUS — voxel_render 重构进度
+# STATUS — 项目状态与后续计划
 
-> 更新于 2026-08-08
-> 契约文档：[`crates/voxel_render/PLAN.md`](crates/voxel_render/PLAN.md)（分阶段实施清单 §13）
+> **更新：2026-12-17。** [正式渲染架构与验收目标](<RENDERING.md>) · [游戏架构、逻辑权威与渲染边界](<DESIGN.md>) · [Tracy CPU/GPU 采集](TRACY.md)。
 
-## 当前阶段
+[空间域与工业家园](DESIGN.md#domain-rules)、[工程设计与自动化](DESIGN.md#industrial-play)为玩法设计，尚未实现。星图边是高维通路；GS 跨岛飞行是域内负载。跃迁另验「源域 → 空的独立跃迁域 → 目标域」两次切换、随船资产复用、船内活动与历史失效，不构造域间连续地图。跨域遥测、控制及视频按需订阅，不改变玩家角色的实际归属。
 
-**Phase 4 进行中**（切片一+二完成）——切片一冻结 `gpu::abi` POD 与位段常量、`RecordWords` 派生 `bytemuck::Pod`、5 个 G0-G6 WGSL 接口骨架通过 naga；切片二落地持久 `SourceHeap`、key/模板上传、稳定 `GpuPlaneTask` 构造、固定容量拒绝与延迟回收，并把用户提议的区块位掩码落在 `GpuSourceSegment.column_block_mask`。剩余切片（workspace+mesher G0-G6 RunMerge / headless 读回 + CPU oracle 覆盖等价）见下文"Phase 4 剩余子切片"。
+## 当前入口：工坊与工坊基准
 
-```text
-Phase 0 基线与契约冻结 ......... ✅ 完成
-Phase 1 共享形状表面和 IR ....... ✅ 完成
-Phase 2 CPU 条带/模板池/脏日志 ... ✅ 完成
-Phase 3 CPU 区域展开和合并 oracle . ✅ 完成
-Phase 4 GPU ABI/源堆/G0-G6 ....... 🟡 进行中（切片一 ✅ / 切片二 ✅ / 切片三⬜ / 切片四⬜）
-Phase 5 CanonicalGreedy 对照 ..... ⬜ 未开始
-Phase 6 构建代/活跃代/提交组 ...... ⬜ 未开始
-Phase 7 Vertex Pulling/剔除/indirect ⬜ 未开始
-Phase 8 容量/设备恢复/清理 ....... ⬜ 未开始
+`cargo run --locked --release --bin isleward` 启动第一人称工坊。窗口与[离屏基准](examples/benchmark/main.rs)共用 [Workshop](src/workshop.rs) 的编辑事务、GPU 编译、[VoxelView](crates/voxel_render/src/gpu/pipeline.rs) 和[叠加器](src/workshop/compositor.rs)。默认开启 SSAO 和 SMAA 1x。窗口 `O` 切换 AO、`L` 切换线框、`F6` 切换抗锯齿。
+
+| 入口 | 用途 |
+|---|---|
+| `cargo run --locked --release --example workshop` | 与主程序相同；可用 `-- --window-check` 跑窗口回归 |
+| `cargo run --locked --release --example benchmark` | 离屏预热 30 帧，默认 3 轮，每轮静止 60 帧、环绕 120 帧、放置／拆除／破坏 120 帧；`-- --help` 查看参数 |
+
+默认最多两帧在途；`-- --gpu-timing --jsonl` 逐帧隔离，校准并记录 G-Buffer 至光照或抗锯齿结束的设备时间，不含编译、HUD、呈现。两种模式的离屏吞吐不能直接比较，也不是窗口帧率。
+
+## 历史实验与验证记录
+
+以下 D1、GS0、百艇、旧示例及对应检查脚本已移除。旧命令和数据仅用于追溯，请按记录的提交复现；撤除前的代码快照为 `b462386`。工坊基准不替代这些历史负载。
+
+**验证记录**：Apple M4 原生 Metal，工坊窗口放拆与 38 个面板选项、D1、两个山丘窗口和离屏模型通过。远原点百艇 Gate 361 帧、18 次编辑通过；百艇分摊回放 400 笔提交、零显式编译等待。Tracy 工坊 73 帧、岛屿 12 帧、百艇含暖机 362 帧，各帧均记录 `GPU.GBuffer`、`GPU.SSAO` 和 `GPU.LightingAO`。合并事务叠加器后复测百艇，另有 190 个 `GPU.Overlay`，渲染与计算查询均无丢批、异常或残留。目视抽查凹槽、扩孔、放拆和红闪；不以旧渲染器或像素比图作为判据。
+
+**性能口径**：以下历史计时保留原实验条件。统一前 D1/GS0 不含 SSAO；新结果需使用相同的输出、AO 和采集配置重测，不与旧总耗时直接比较。旧 MeshCell 执行器及专属命令已删除。
+
+**统一后的首项实验**：[宏页视锥剔除与连续顶点分发](GPU_SCENE.md#draw-front-end)已接入 `GpuScene`，开发默认两者开启，SSAO 保持开启。GS0 可用 `--draw-mode base|linear|cull|both` 独立对照，其他演示共用默认绘制路径。以下为统一后的新测量，不沿用旧原型总时长。
+
+<a id="draw-measurement"></a>
+
+### 百艇绘制前端对照（2026-12-14）
+
+Apple M4 原生 Metal，Tracy 0.15.0，2560×1440 离屏。四组使用同一 release 二进制，正序、反序各一次。每轮另有 1 帧暖机；361 刻分为 343 个普通帧和 18 个 Gate 选版帧。下表只列普通帧，计时单位 ms，斜线两侧为两轮独立结果；显示直接批次和矩形数量的中位数，不把间接预留容量算作发射量。场景无模板三角形，模板与线框另做正确性回归。
+
+| 模式 | 直接批次 / 矩形 | G-Buffer p50 | G-Buffer p95 | GPU 绘制跨度 p50 | CPU 编码 p50 |
+|---|---:|---:|---:|---:|---:|
+| `base` 原分发，不剔除 | 1,280 / 453,492 | 6.731 / 6.557 | 8.386 / 8.872 | 11.710 / 11.446 | 3.545 / 3.574 |
+| `linear` 仅连续顶点 | 1,280 / 453,492 | 4.191 / 3.954 | 6.229 / 6.263 | 11.313 / 11.148 | 3.642 / 3.505 |
+| `cull` 仅视锥剔除 | 281 / 139,908 | 2.826 / 3.021 | 7.061 / 6.817 | 10.223 / 9.888 | 1.014 / 0.754 |
+| `both` 组合 | 281 / 139,908 | 1.564 / 1.563 | 5.287 / 5.108 | 7.776 / 7.808 | 1.039 / 1.343 |
+
+组合降低普通帧 G-Buffer p50 约 76–77%，同批 GPU 绘制跨度 p50 降低 32–34%。跨度按设备最早开始至最晚结束计算，包含 SSAO 和光照，不累加重叠 pass。全程帧间隔 p50 从 18.373 / 18.309 变为 18.428 / 18.512，p95 从 21.399 / 22.184 变为 21.462 / 21.063；回放限速且带采集，不能推导无上限 FPS。
+
+八轮共 144 次编辑均当刻选版。仅看每轮 18 个 Gate 帧，组合的帧间隔 p95（最近秩即最大值）从 21.297 / 22.184 升至 22.604 / 23.351；逻辑完成至离屏提交返回 p95 反而从 11.325 / 10.831 降至 9.757 / 9.002。两轮组合最慢间隔均在第 210 刻，前一提交到逻辑完成已占 15.747 / 17.510，未发生显式编译等待或选版回退。该小样本不足以判定交互尾延迟改善。
+
+另测默认组合远原点百艇 361 帧和 `--edit-pressure 100:seam --precise-edits` 连续 600 刻，后者 960,000 次体素改变、必要与实编均为 120,000 块、绘制滞后 0 刻，仍有 600 次同步编译等待。目视抽查远原点进港、舱内扩孔、飞离和工坊线框，无明显整页缺失。未测桌面独显收益。
+
+复跑需 [Tracy 工具](TRACY.md)，在仓库根目录用 Bash 执行（macOS 不开启 MoltenVK 时间戳）：
+
+```bash
+set -eu
+unset BOOTSTARP_GPU_TIMESTAMPS BOOTSTARP_GPU_BACKEND
+cargo build --locked --release --features tracy --example d1_demo
+d=$(mktemp -d target/draw.XXXXXX)
+shasum -a 256 target/release/examples/d1_demo > "$d/hash"
+for m in base1 linear1 both1 cull1 cull2 both2 linear2 base2; do
+  python3 scripts/record-tracy.py "$d/$m.tracy" d1_demo --gs0 --fleet 100 --offscreen \
+    --gpu-gate --draw-mode "${m%?}" >"$d/$m.out" 2>"$d/$m.log"
+  shasum -a 256 -c "$d/hash"
+  tracy-csvexport -u -p "$d/$m.tracy" > "$d/$m-plots.csv"
+  tracy-csvexport -g "$d/$m.tracy" > "$d/$m-gpu.csv"
+done
+python3 scripts/check-gs0-draw.py "$d" > "$d/draw.csv"
 ```
 
-## 已完成
+<a id="ao-reconstruction"></a>
+### 遮蔽估计与重建对照（2026-12-14）
 
-### Phase 0：基线与契约冻结 ✅
+**主线只解耦职责，不改变默认效果。** [共享视图](crates/voxel_render/src/gpu/pipeline.rs) 负责相机参数及一次全分辨率光照合成，SSAO 只写原有半分辨率遮蔽和引导。开启时仍用九点保边重建，关闭时跳过估计；没有增加常驻纹理、Pass 或历史。下表为 `7785b0d` 上的隔离实验，非主线选项。实验结束后主线把环境光系数 0.42 移到合成端，公式等价，未把实验计时当作最终二进制的耗时。
 
-**目标**：消除旧 tile 语义漂移，冻结共享坐标、版本和依赖边界。
+Apple M4 / 原生 Metal，Tracy 0.15.0，2560×1440 离屏，`--gs0 --fleet 100 --offscreen --gpu-gate`，默认组合绘制。六组共用同一程序，正反序各一轮。每轮排除暖机，343 个普通帧和 18 个 Gate 编辑帧分报。绘制跨度取同次提交 GPU 最晚结束减最早开始，不累加重叠区间。增量先逐刻减同轮关闭组，再取 p50（最近秩）；单位 ms，斜线分隔两轮。
 
-落点：
+| 估计 / 重建 | 普通帧跨度 p50 | 普通帧增量 p50 | 编辑帧增量 p50 |
+|---|---:|---:|---:|
+| 关闭 | 3.30 / 3.10 | — | — |
+| SSAO / 九点（基线） | 8.70 / 9.29 | 4.43 / 5.47 | 3.62 / 4.36 |
+| SSAO / 预滤四点 | 6.25 / 5.91 | 2.84 / 2.50 | 3.63 / 7.04 |
+| GTAO 3×2 / 九点 | 8.77 / 10.02 | 4.62 / 6.42 | 4.18 / 8.43 |
+| GTAO 3×2 / 预滤四点 | 6.01 / 6.06 | 2.45 / 2.70 | 7.48 / 7.10 |
+| GTAO 2×2 / 预滤四点 | 5.45 / 5.57 | 2.08 / 2.36 | 6.24 / 5.12 |
 
-- `crates/voxel/src/consts.rs`
-  - 新增 `BLOCK_SIZE` / `BLOCK_SHIFT`（存储区块尺寸统一入口）
-  - 新增 `STORAGE_REGION_BLOCKS_AXIS=8` / `STORAGE_REGION_SHIFT=3`（存储层 `RegionKey` 组织契约，独立于渲染 profile）
-  - 新增 `RegionProfile` trait / `Profile8` / `DefaultRegionProfile`（渲染区域 profile，`8×8×8` 区块 = `256³` 体素）
-  - 编译期断言：`VOXELS_AXIS <= 256`、`BLOCKS_AXIS` 为 2 的幂、渲染 profile 与存储区域当前恒等
-- `crates/voxel/src/model/{mod,coord,edit,regions}.rs`
-  - 模型 revision 全面 `u32 → u64`：`ModelHeader.version`、`VersionLog`、`ModelVersion::version`、`VoxelModel::version`、`ModelEdit::version`、`dirty_blocks_between`
-  - 版本溢出语义：`wrapping_add` → `checked_add().expect()`（不静默绕回）
-  - 坐标换算改用 `BLOCK_SIZE` / `STORAGE_REGION_*` 常量，不再散落硬编码 `32`/`>>3`/`&7`
-- `crates/voxel_render/Cargo.toml`
-  - `wgpu` / `bytemuck` 移入正式依赖（GPU 模块的依赖边界就绪）
-- `crates/voxel_render/src/{cache,bake}.rs`
-  - `MeshCache::version` / `baked_version` 与测试辅助 `edit()` 全部 `u64`
+半径均为 0.375 m，无时间历史；GTAO 按切片数 × 每侧步数标记，正反向搜索后积分。预滤在半宽高执行 3×3 保边去噪，再做全分辨率四点保边重建，多一遍处理和一张约 7.03 MiB 的 RGBA16F 纹理。普通帧上，保持 SSAO 只改滤波与重建，逐刻配对节省 1.51 / 2.47 ms；相同预滤下 GTAO 3×2 相对 SSAO 的配对差为 −0.013 / −0.010 ms，未见算法替换带来稳定优势。两切片仍未达到 ≤2 ms 研究目标。编辑帧样本少且波动大，不能把普通帧收益外推到持续编辑；回放限速，不能换算 FPS。
 
-归因并修复的旧问题：
+目视抽查同色凹槽、立柱、箱脚、船舱扩孔和相机移动。预滤后没再看到直接四点重建的明显重复斑纹；GTAO 内角更深窄，部分箱脚旁有额外暗斑。放拆和致毁抽帧中未见旧墙残影；未以离散帧判定连续运动无闪烁。下一步优先复测 SSAO 预滤四点在密集编辑下的联合跨度和尾延迟，再决定是否值得增加中间写入。实验资料在本机 `target/gtao.iChwwg/`，非版本库依赖。
 
-- **旧 tile 语义漂移**（pre-existing bug）：`cache::neighbor_tile_rebaked_with_dirty` 测试参数按过时的 `TILE_SIZE=64` 写死且取瓦片 `(4,0,0)`，与当前 `TILE_SIZE=128` 不符 → `cache.tile().unwrap()` 在 `None` 上 panic。修正为取瓦片 `(1,0,0)`、体素 `(127,128)` 跨瓦片 `(0,1)` 边界。
-- 关键换算公式（写入仓库记忆）：**瓦片坐标 =（体素 >> 5）>> TILE_SHIFT**，不是 体素/TILE_SIZE（`TILE_SIZE=128` 时 `TILE_SHIFT=2`）。
-- clippy 新 lint：`manual_is_multiple_of`（`x % N == 0` → `x.is_multiple_of(N)`，fuzz 测试两处）。
+历史基线：[前台编辑的 GPU 整组选择](#t7-gate)。在[运动驱动的驻留、撤回与重访](#t6-roam)中对照同步与设备选择。另见[双圈巡航对照](#t5-residency)、[飞行中生成](#t4-load)与[暖机预生成对照](#t3-stream)。
 
-### Phase 1 第二切片：四态遮挡 + 孤立几何模板 + 互补升整格 ✅
+> **把复杂度用在玩家能够创造的世界规模上，而不是用在玩家根本不会注意到的光学/物理细节上。**
 
-**目标**：把遮挡判定细化为四态，用独立于数值积分的解析几何模板锁定 26 个形状的边界语义，并确定互补半格升整格的兼容规则。
+[正式渲染规范](RENDERING.md)采用规模优先的工业卡通路线。当前 wgpu/Naga 31.0.1。本次在原 D1、船坞与工业港验证 [Chunk8 编译器](crates/voxel_render/src/gpu/scene_shared/mesh/mod.rs)直接生成可绘制表面，不再用 CPU 网格验证画面。下面的 [GS0–GS6](GPU_SCENE.md#gs-roadmap) 仍是产品建设与验收计划，演示入口的变更不代表全部阶段通过。
 
-落点：
+**后续设计评审模板（全项目）**：① 哪个玩家操作或可建造规模受益？② 必须保持哪些可观察结果，最简单的对照是什么？③ 在相同内容、画质和玩法规则下，如何验证收益与代价（帧时/逻辑刻尾延迟、峰值内存、维护成本）？④ 哪种结果会让我们撤回方案？例如，省去逐齿碰撞可以评估，但不能让过载的机械无条件运转；取消玻璃折射可以接受，但不能让驾驶员看不清航标。
 
-- `crates/voxel/src/shape/adjacency.rs`
-  - 表项位扩为 6 位：`A_SEEN`/`B_SEEN`/`A_SUBSET_B`/`B_SUBSET_A`/`DISJOINT`/`UNION_FULL`
-  - 新增 `FaceOcclusion` 四态枚举 + `occlusion_four_state` / `occlusion_four_state_neg`（±axis 方向严格分离，禁止对称查询推断 -axis 面）
-  - ★ **互补半格语义**：`DISJOINT` 用**开内部**判定（新增 `ShapeSpec::contains_open`，严格不等）——闭合采样会把共享边界（如斜面接触面对角线）计为重叠而漏判互补；开内部无重叠 + 闭并集完整才是"可升整格"的几何前提
-  - ★ **修复 SIMD 采样覆盖 bug**（pre-existing）：原 `occlusion_pair` 的 u/v 都是 8 车道向量，lane-wise 求交只采样每个 8×8 块的对角线（1152/9216 点），`DISJOINT`/`UNION_FULL` 会漏采。改为 u 方向 8 车道 + v 方向标量外循环，覆盖全部 96² 点，与标量神谕逐位一致
-- `crates/voxel/src/shape/mod.rs`：新增 `ShapeSpec::contains_open`（开内部判定）
-- `crates/voxel/src/shape/template.rs`（新增）
-  - `TemplateTriangle` / `ShapeTemplate` / `SHAPE_TEMPLATES`：把每个形状的边界曲面**解析三角化**（底面/顶面图形 + 四条侧壁，顶点恒为格角精确值），零面积退化面跳过
-  - 图形折痕判定：`f(0.5,0.5)` 中点值匹配哪条对角即取哪条（扁平四边形任取）
-  - 测试锁定：闭流形（每条边恰好 2 个三角形共享）、外向法线、无退化三角形、体积≈解析值（1/½/⅓/⅔）
-- `crates/voxel/src/surface_ir/template.rs`
-  - 新增 `complementary_can_upgrade`：两侧都是 `Complementary` 且合并键兼容才升整格
-- `crates/voxel/src/surface_ir/codec.rs`
-  - 新增 `MergeKey::complementary_compatible`（材质/渲染类/纹理/采样/几何标志一致；`family_variant` 不参与）
-  - 新增 `surface_family_layer_bias_roundtrip`（全族合法层逐层偏置 roundtrip）与 `negative_slope_layer_is_not_unsigned_region_coord`（负层拒绝，不作无符号区域坐标截断）
-
-## 验证状态
-
-| 项 | 结果 |
+| 阶段 | 交付与判定 |
 |---|---|
-| `cargo test -p voxel --lib` | 全绿（124，含四态遮挡/模板/层偏置新增 12 个） |
-| `cargo test -p voxel --lib shape::template` | 5 passed（闭流形/外向法线/非退化/体积/空气空模板） |
-### Phase 2：CPU 条带、模板池与 RenderDirtyJournal ✅
+| **GS0 先做** | 从 D1 建立可长期复跑的虚空工业船坞；冻结镜头、输出和成本基线，普查真实资产、[局部调色板](GPU_SCENE.md#palette-contract)、合并率与端点稀疏度。 |
+| GS1 | 全局资源池、按域隔离的实例和运动组；验证共享率降至零及单体分叉。 |
+| GS2 | GPU-only 增量编译、持久几何与[统一整数坐标 + 相机局部重定位](RENDERING.md#integer-projection)（暂不做 T 接点切分）；利用[多帧编辑窗口](DESIGN.md#edit-transition)并行准备体素、装饰与破坏结果，GPU Gate 整组切换、异步确认和安全回收。 |
+| GS3 | 层级可见性、绘制包和真实 UV；优先紧凑 G-Buffer，按同终点比较 A/B/C/D。 |
+| GS4 | 可读性基础光、方向阴影、低分辨率白色照明、彩色自发光、无色玻璃、灵能虚空与后处理。 |
+| GS5 | 装饰、打印、工程与远程视图、流体和特效、LOD、流式与跃迁。 |
+| GS6 | 完整工业负载双卡验收；增强效果按可见收益与规模成本决定，不以实现技术清单为目标。 |
 
-**目标**：让 CPU 条带成为渲染侧输入权威，发布不可变源段，并保证增量缓存与全量扫描逐字节一致。
+### GPU 构建 · 开发演示
 
-落点：
+```sh
+cargo build --locked --release --example d1_demo
+demo=target/release/examples/d1_demo
+# 默认窗口：浮空岛与四架飞行器。R 切换巡航，L 切换线框，O 切换 SSAO。默认 --gpu-input packed --gpu-workspace bounded --gpu-wave-depth 2。
+"$demo"
+# 原船坞；增加 --fleet 1、10 或 100 选择工业港，船数包括主船。
+"$demo" --gs0
+"$demo" --gs0 --fleet 100
+```
 
-- `crates/voxel/src/model/{mod,edit}.rs`
-  - 发布 `ChangeJournal` / `BlockChange`：**体素粒度**变更日志（PLAN §6.1 铁律——不发布面粒度）
-  - `local_aabb` 精确投影输入（单点 `1×1×1`、连续盒取并集）；`whole_block` 逃逸阀覆盖整块清空 / `Uniform` 升降态 / `set_block` 整块替换 / Uniform→Chunk 升态
-  - 事务内逐区块 `BlockJournal` 簿记（`note`/`note_block`/`note_range` 三路径统一记账）；发布时排序去重
-- `crates/voxel/src/shape/template.rs`：`SHAPE_FACES` 模板面划分——6 轴面覆盖三角形（完整/半格/无覆盖，面积 0/0.5/1）+ 非轴面法线簇（45 度斜面，掩码位 6..）；`AxisCoverage` 供条带/模板分流
-- `crates/voxel_render/src/cpu/journal.rs`（新增）：`RenderDirtyJournal`
-  - `BuildToken`（source/target/dependency/epoch）与 `full_rebuild` 缓存删除语义
-  - **正交脏任务投影**：中心区块 + 最多 6 个正交邻居 slab；角点编辑绝不产生棱/对角任务
-  - 14 族 `PlaneKey` 面粒度去重；**区域局部**层编码（负区域不产生负层）
-  - 版本关系分派：直接前驱→精确增量；多版本间隙→脏区块整块回退；历史淘汰/首次/倒退→全量重建
-  - Phase 2 保守提交组：整个 journal 一个组，跨区域光晕原子提交
-- `crates/voxel_render/src/cpu/strips.rs`（新增）：`StripeTask` → `StripeBatch`
-  - 四态遮挡（`occlusion_four_state` / `_neg`）+ `SHAPE_FACES` 覆盖分流；互补半格同区块升整格、跨区块/不可升保留模板
-  - 行内 RLE 仅同 `MergeKey` 一维极大段，**区块 32 列内合并**（跨块记录首尾相接，Phase 3 平面展开无缝合并）
-  - 记录坐标**区域局部**；斜面族不伪装为轴向完整格条带
-- `crates/voxel_render/src/cpu/cache.rs`（新增）：`CpuStripeCache`
-  - 区块/扫描线索引（`LineKey`），空行销槽；模板按受影响体素重建
-  - **Phase 2 固定键空间**（256 材质，ID=材质号）：增量与全量逐字节一致的关键（追加式键表会让旧行 key_id 漂移）
-  - `rebuild_journal`：`full_rebuild` 先清空旧行/模板，再从目标快照全量重建（删除块清除 + 未变化块保留）
-  - `plane_surfaces` / `pack_plane_segment` / `unpack_plane_segment`：完整平面来源描述
-- `crates/voxel_render/src/cpu/source_arena.rs`（新增）：不可变源段 + 延迟回收 + 碎片整理（旧段不被覆盖，`SubmissionId` 驱动回收）
+```sh
+# 使用新目录，输出 2560×1440 的 P6 PPM。近远原点与编辑时刻分别查看，不做逐像素判分。
+demo=target/release/examples/d1_demo
+out=$(mktemp -d "$PWD/target/gpu-scene.XXXXXX")
+"$demo" --replay --frames 2 --capture-dir "$out/island"
+"$demo" --gs0 --offscreen --capture-dir "$out/shipyard"
+"$demo" --gs0 --offscreen --fleet 100 --capture-dir "$out/harbor"
+"$demo" --gs0 --offscreen --fleet 100 --capture-edits --capture-dir "$out/edits"
+"$demo" --gs0 --offscreen --fleet 100 --far-origin --capture-dir "$out/far"
+```
 
-### Phase 3：CPU 区域展开和合并 oracle ✅
+`--capture-edits` 将常规八帧换成首次挖掘前后（119/120）、连续扩孔（149/150/157/165）与修复前后（209/210），不叠加占用读回缓冲。要指定 Vulkan，在上述命令的 `"$demo"` 前加 `scripts/run-with-vulkan.sh`。`--offscreen` 使用真实 GPU，不调用 `present()`；旧 CPU 诊断参数 `--headless` 不再支持。
 
-**目标**：在没有 GPU 的情况下锁定区域平面真值和两种合并规则，为 GPU 实现提供逐矩形对照基准。
+#### 构建边界
 
-落点：
+- D1 岛屿窗口（`b462386:examples/d1_demo/demo_host.rs`）与船坞、工业港（`b462386:examples/d1_demo/demo_host/gpu_replay.rs`）都从权威世界直接向 [GpuScene](crates/voxel_render/src/gpu/compiled/mod.rs) 提交模型和位姿。CPU 按占用信息列举非空 Chunk8，提供不可变快照的符号、类别和 Node16 格点原点。两种[邻域装配方式](GPU_SCENE.md#编译输入同一几何算法的两种装配方式)都不在 CPU 做面消除、矩形合并或场景三角化。纯运动不重新编译网格。
+- GPU 做遮挡判断、按材质与类别合并、计数、分配、图元写出，再将格点原点与图元字[紧凑化](crates/voxel_render/src/gpu/compiled/draw/compact.wgsl)为每项 16 B 的绘制记录。[顶点着色器](crates/voxel_render/src/gpu/compiled/draw/pull.wgsl)从驻留缓冲直接取数，先减局部相机整数锚点再转换为浮点，统一通过 VoxelView 输出。固定形状模板表不是逐实体网格。
+- 首次构建和编辑仍有同步点。每个编译批只回传末尾的 32 B 计数与故障，不回传图元；多个批次合成一波提交，每波统一映射一次。先消费已就绪回执，必要时才限时等待。`compile_batches` 决定批尾数据量，`compile_waves` 不含紧凑化提交，`compile_waits` 才是显式等待调用次数（含背压及异常恢复）。整组候选成功才替换目录，失败报错，不回退到 CPU 构网。编辑按受影响页更新，不声称已经只重编最小脏 Chunk8。一个实体 ID 对应一条模型版本链，独立换模必须换 ID。
+- 最初基线没有常驻 GPU 体素树、全局共享池或层级可见性；可选设备选版见 [T7](#t7-gate)。首帧会等待冷构建。`gpu_prepare_host_ns` 包含主机准备和等待；可选 GS0 校准时间戳覆盖 G-Buffer 到光照合成（窗口还含叠加与 blit，离屏不含合成后的叠加），不能当作包括构建的整帧 GPU 时间。实景主要是不同颜色的实心不透明方块，不能据此宣布玻璃或全部异形面视觉通过。
 
-- `crates/voxel/src/surface_ir/merge.rs`（新增）
-  - `PlaneGrid`：256×256 面键网格 + 覆盖位图 + 冲突诊断（`clear` → `set_cell` 逐单元展开 → `merge_plane`）
-  - `MergeMode::{RunMerge, CanonicalGreedy}` + `merge_plane`：`CanonicalGreedy` 按 row→column 找首个未覆盖单元为锚点、先宽后高扩展，输出顺序 = 锚点发现顺序（row→column 升序）；`RunMerge` 行内同 key 极大连续段 + 纵向合并，输出按 `(row, start)` 升序
-  - 重复写入返回 `PlaneCellError::AlreadyOccupied`，首写保留并记录冲突（诊断信息，不吞错）
-- `crates/voxel/src/surface_ir/region.rs`（新增）
-  - `CpuFaceGeometry` / `CpuRegionFace` / `CpuRegionSurface` + `canonicalize`：faces 按 family→layer→row→start→key 稳定排序，与 GPU `CanonicalGreedy` 对照顺序一致
-- `crates/voxel_render/src/cpu/oracle.rs`（新增）：区域展开与合并 oracle
-  - `expand_plane`：逐段 unpack + 侧车 zip 校验（行数/记录数/记录 family·layer·row/高度=1）+ 逐格写入 provenance（首写保存来源，重复写入生成 `OracleConflict`）
-  - `build_region_surface`：region/revision/template 校验、重复 plane key 拒绝、冲突升级为 `OracleError::Conflicts`，输出 `CpuRegionSurface`
-  - `OracleError` 结构化错误；错误路径 7 变体单点测试 + 负区域全链路测试
-- `crates/voxel_render/src/cpu/cache.rs`
-  - `PlaneSource.stripe_line_sources`：行来源侧车（与 `stripe_segments` 外层成对）
-  - `PlaneSurface.line_sources`：`plane_surfaces` 行表与来源元数据**成对同键排序**，键固定 `(row, owner_block.x, owner_block.y, owner_block.z)`，同 row 跨区块多条按索引各自保留，不得按 row 去重
-  - `templates_for_region`：用 `REGION_SHIFT` 算术右移推导区域坐标（负区块正确 floor），不借用存储层 `I3Ops::region()`
-- 加固：`unpack_plane_segment` 防御校验（行表项 `offset < table_end` → None，损坏段不得把行表区当记录解出）
+#### 视觉检查口径
 
-## 验证状态
+用正常机位看最终着色结果，不做 MeshCell 比图。先看岛屿地表、飞行器、码头、吊架和不同颜色的货物，再沿原镜头走进船舱。看清舷墙是否完整、开口是否真能看见运动中的外景、连续扩孔是否只移除目标区域、修复是否恢复舷墙；到驾驶舱或交会外景检查运动和遮挡。另在远原点检查同样的场景。对明显漏面、错色、跳变、整船消失保留现场；不追逐仅放大或逐像素比较才能找到的差异。
 
-| 项 | 结果 |
+画面和执行证据回答不同问题。检查主船权威版本、实际使用的几何版本、GPU 编译批次和容量故障，确认编辑没有丢失、纯位姿变化没有引起重编；这些计数不能代替对画面的判断。离散截图不能证明所有中间帧都无闪烁。开发机实测也不是桌面双卡的产品验收。
+
+#### 实机结果 · GPU 网格构建（2026-12-13）
+
+Apple M4，release SHA-256 `9f46a8b29aca66346ad79e64ff1d9409cf822876be5a6a0172b428fa52876849`。本机记录在 `target/gpu-main-02/`，含 `hashes.txt`、逐帧 JSONL、原始 PPM 与 PNG；属于可重生成的构建产物。**画面按实机目视判断，没有构建 CPU 参考网格。**
+
+| 场景与设备 | 目视结果 |
 |---|---|
-| `cargo test -p voxel --lib` | 全绿（147） |
-| `cargo test -p voxel_render --lib` | 全绿（62，含 oracle 集成测试 16 个与 PLAN 六个验收测试） |
-| `cargo test -p voxel -p voxel_render --all-targets` | 全绿（示例/集成目标无回归） |
-| `cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` | 零告警 |
+| 浮空岛 · Metal 远原点窗口 | 草地与四架飞行器可辨。单独运行 `--replay --far-origin --window-check --frames 61`，通过缩放、零尺寸和最小化恢复；悬挂期间出现大量不推进画面的更新回调，仍待处理。 |
+| 船坞 · Vulkan | 入舱时仪表台和右舷墙同时可见；扩孔后看得见墙厚、管线与码头；驾驶舱正前方灯塔轮廓清楚。 |
+| 工业港百艇 · Vulkan 近、远原点 | 开场和交会时可辨桥架、货物与对向编队；远原点透过开口可见装卸区。所查帧未见明显错色、整船丢失或大块漏面。 |
+| 工业港百艇 · Metal 编辑时刻 | 第 119→120 刻从完整舷墙变成有厚度的开口，第 150、157、165 刻开口逐步扩大，外景变化，黄橙护框和蓝柱保留；第 209→210 刻舷墙恢复。 |
 
-PLAN §Phase 3 六个验收测试全部通过：`one_material_wall_across_8x8_blocks_is_one_rect` / `block_boundary_is_not_a_rect_boundary` / `region_boundary_is_a_hard_boundary` / `incremental_region_surface_equals_full_rebuild` / `stripe_pool_and_template_pool_partition_surface_set` / `canonical_greedy_matches_cpu_oracle_rect_by_rect`。
+**运行证据**：Metal 百艇窗口、1/10/100 艘离屏、百艇编辑采集，以及 Vulkan 船坞和近远原点百艇采集，各 361 帧，共 2,888 帧。每组 18 次编辑从版本 1 推进至 19，144 次均在逻辑操作当帧使用对应的几何版本，编译故障为零。预热后非编辑帧的编译批次与体素输入上传均为零，仍需更新位姿与相机。另有 12 项编译器、输入、驻留与绘制测试和 18 项宿主、参数与纯世界测试通过。
 
-### Phase 4 切片一：ABI 与 WGSL 接口框架冻结 ✅
+**百艇窗口**：2560×1440，无采集、无时间戳查询、零取帧跳过。初始 33,403,793 个体素，编译 162,172 个 Chunk8，输出 453,492 个矩形，图元缓冲 7,255,872 B。初次累计上传 651,931,440 B 原始输入；18 次编辑合计再编译 2,466 个 Chunk8，上传 9,913,320 B。累计上传量不是常驻显存。
 
-**目标**：冻结 CPU/WGSL 共享 POD ABI（PLAN §9.1）与 64 位记录位段（§5.2），落地 G0-G6 计算 WGSL 的接口骨架（资源绑定 + 入口签名），全部通过 naga 校验。不实现 buffer 分配、mesher 或合并算法——那些归后续子切片。
+| 主机测量区间 | 样本数 | p50 / p95（ms，最近秩） |
+|---|---:|---:|
+| 非编辑帧准备 | 343 | 1.31 / 2.16 |
+| 编辑帧准备（含等待编译批尾） | 18 | 6.35 / 16.41 |
+| 逻辑编辑完成至当帧 `present()` 返回 | 18 | 8.83 / 19.75 |
+| 相邻 `present()` 返回间隔（含限速与取帧） | 360 | 17.77 / 19.23 |
 
-落点：
+当帧提交不等于零延迟。上表不是显示扫描时间，也不是 GPU 独占执行时间。18 次编辑的 p95 是该次运行的最大值，不能据此宣布稳定 60 FPS。
 
-- `crates/voxel/Cargo.toml`：`[dependencies]` 新增 `bytemuck = { version = "1", features = ["derive"] }`（renderer-neutral 依据：bytemuck 是纯内存布局标记宏库，不引入渲染/并行/序列化/网络语义，不违反 PLAN §3.1）
-- `crates/voxel/src/surface_ir/codec.rs`：`RecordWords` 派生追加 `bytemuck::Pod, bytemuck::Zeroable`；原"不派生 Pod"注释更新为派生依据；**未动**字段顺序/`#[repr(C)]`/size_of/align_of 断言/encode/decode/位段值/其他类型派生
-- `crates/voxel_render/src/gpu/mod.rs`（新增）：`pub mod abi;` + 模块文档
-- `crates/voxel_render/src/gpu/abi.rs`（新增）：CPU/WGSL 共享 POD ABI 唯一权威
-  - 类型别名：`pub use voxel::surface_ir::RecordWords;` + `GpuRecord`/`GpuStripeRecord` 直接复用（无薄包装）；`TemplateInstance` 未派生 Pod，留 TODO 指向后续切片
-  - 64 位位段常量组（`*_BITS/_SHIFT/_MASK`，逐字段对齐 codec.rs 内联实现）+ 编译期断言（总宽 64、`RecordWords` size/align、`REGION_VOXELS==256`、`PLANE_CELL_COUNT % 32 == 0`、`is_power_of_two`）
-  - 几何常量：`REGION_VOXELS=256`、`PLANE_CELL_COUNT=65536`、`COVERAGE_WORDS=2048`、`PLANE_KEY_COUNT=65536`
-  - PLAN §9.1 POD 结构（全部 `#[repr(C)]` + `bytemuck::Pod` + `Zeroable`）：`GpuSourceSegment`(16B)、`GpuPlaneTask`(32B)、`GpuFamilySegment`(16B)、`DrawIndirectArgs`(16B)、`GpuBuildStatus`(16B)
-  - 占位常量：`EMPTY_KEY=0xFFFF`、`MERGE_MODE_RUN_MERGE=0`、`MERGE_MODE_CANONICAL_GREEDY=1`（G1 mode 核定逻辑随 mesher 切片）
-  - 7 个测试：位段总宽、位段与 `SurfaceRecord::encode` 一致性（构造全字段非零边界记录 encode 后用 abi 常量解位逐字段比对）、几何常量、POD 尺寸/对齐、`RecordWords` Pod cast round-trip、`EMPTY_KEY` 与 `MergeKeyId::EMPTY` 一致、mode 编码稳定
-- `crates/voxel_render/src/lib.rs`：新增 `pub mod gpu;`
-- `crates/voxel_render/src/shaders/expand.wgsl`（新增，G0）：`@workgroup_size(64)` cell 粒度，6 binding；骨架复用 PLAN §9.3 G0 示意（清空 `plane_keys` + 每 32 cell `atomicStore` 清覆盖字），竞态注释标注留 mesher 切片固定单写者
-- `crates/voxel_render/src/shaders/stats.wgsl`（新增，G1）：`@workgroup_size(1)` plane 粒度，4 binding；`PlaneStats{density,run_count,material_switches,merge_mode}` 占位 0/0/0/RUN_MERGE，mode 核定按 density 阈值留 mesher 切片；`TaskCount{value:u32}` uniform
-- `crates/voxel_render/src/shaders/merge_count.wgsl`（新增，G2）：`@workgroup_size(1)` plane 粒度，5 binding；`plane_rect_counts[plane]=0` 占位
-- `crates/voxel_render/src/shaders/merge_emit.wgsl`（新增，G4）：`@workgroup_size(1)` plane 粒度（按 PLAN §9.4 一个 workgroup 处理一个 plane），7 binding；early return + TODO 冻结 binding
-- `crates/voxel_render/src/shaders/compact.wgsl`（新增，G5+G6 双入口）：`@workgroup_size(1)` family 粒度，4 binding；两个入口 early return + TODO
-- `crates/voxel_render/src/lib.rs` `mod tests`：新增 `wgsl_compute_modules_validate` 测试，对 5 个新 WGSL 文件用 `include_str!` 嵌入后逐个 naga parse + validate（naga 30 前端不支持跨文件组合）；**保留旧 `wgsl_shaders_parse_and_validate` 不动**
+**原始输入基线**：岛屿与四架飞行器首次编译 818,160 个 Chunk8，累计输入 3,289,003,200 B，输出 339,024 个矩形；主机冷构建 3.92 s，另有世界生成 1.65 s 和 GPU 初始化 0.22 s。每个 Chunk8 都重复上传完整邻域和原点：`(1 + 10³) × 4 + 16 = 4,020 B`。这是同一 GPU 编译器的第一版接入结果。
 
-### Phase 4 切片二：持久 SourceHeap 与稳定 PlaneTask 构造 ✅
+#### 紧凑输入与 GPU 邻域装配 · 对照口径
 
-**目标**：落地 `gpu/source_heap.rs`——持久条带/源段/模板/key 四缓冲、稳定 `GpuPlaneTask` 构造、固定容量拒绝、延迟回收，并把用户提议的"Profile8 用 u8 位掩码表示条带跨过的区块"落在 `GpuSourceSegment.column_block_mask`。不接入 mesher/workspace/headless 读回（切片三/四）。
+两种输入都由 GPU 生成网格。`raw` 直接上传每块的完整邻域；`packed` 从同一不可变模型版本按批共享 4³ 体素砖，GPU 在编译前重建 10³ 个样本。均质砖只在目录内保存一个原始符号，混合砖保存 64 个完整的 16 位符号。按批计入头、类别表、目录、混合砖和每块 16 B 原点，不把 GPU 内部写入的展开邻域计作主机上传，也不能从工作区里扣掉它。批间不共享体素，不能声称已经常驻。
 
-落点：
+- 同一 release、设备与种子，按 `raw → packed → packed → raw` 顺序重启进程。岛屿分开记世界生成、GPU 初始化和 `window_cold_build_seconds`；后者是首次准备几何的主机时间，在首次取帧之前结束。另计 `window_first_present_seconds`：从开始生成世界到首次 `present()` 返回，包括窗口初始化，不含显示扫描。工业港另看包含首次实际绘制与等待的暖机区间。正常采样不截图、不开时间戳；单独采集目视检查。
+- 不减载具、可见范围、有效块或编辑次数。检查每次操作的权威版和绘制版、非编辑帧编译量、上传和工作区峰值、故障保旧；检查近远原点、完整舷墙、开孔后外景和修复。百艇每轮 361 帧、18 次编辑，分轮报告端点，不合并尾分位。
+- 只有实际传输明显降低、冷构建未持续变慢、编辑响应无可复现退化、预算和实景均通过，才推荐紧凑路径。若某项负载不适合，明示使用范围，不能因编译失败静默改走另一条路径。异步发布另测：本轮不改变批尾同步点、整组发布条件和回收语义。
 
-- `crates/voxel_render/src/gpu/abi.rs`：
-  - `GpuSourceSegment` 第三字段 `owner_block_id: u32` → `column_block_mask: u32`（物理仍 u32；低 `REGION_BLOCKS_AXIS` 位有效）
-  - 新增 `REGION_BLOCKS_AXIS=8`、`REGION_COLUMN_BLOCK_MASK=0xFF`、`SOURCE_SEGMENT_FLAG_PACKED_PLANE=1`、`SOURCE_SEGMENT_FLAG_COLUMN_MASK_VALID=2`；编译期断言 `1<=REGION_BLOCKS_AXIS<=32`，文档明确"Profile16 需新 `SurfaceRecord` ABI（16×32=512 超 row/start 8 位与 `REGION_VOXELS<=256`），不能只换掩码类型就启用"
-  - 新增 `GpuMergeKey`(32B, Pod) + `From<MergeKey>`（`render_class` 显式 match，不 transmute；reserved 恒 0）
-  - 新增 `GpuTemplateInstance`(32B, Pod) + `From<TemplateInstance>`（position 展开为三标量；**不修改** voxel 侧 `TemplateInstance` 派生）
-  - 新增 `GpuTaskCount`(4B, Pod) 以对齐 `stats/merge_count/merge_emit.wgsl` 的 `TaskCount{value:u32}`
-- `crates/voxel_render/src/gpu/source_heap.rs`（新增，~2335 行）：`SourceHeap` + `SourceHeapState` + `RangeAllocator` + `PlannedUpload`
-  - 4 缓冲：`stripe_records`/`source_segments`/`templates`/`keys`，全部 `STORAGE | COPY_DST`（前两个 debug 可加 `COPY_SRC`）；`validate_config` 逐个检查零容量、`checked_mul` 字节、`max_storage_buffer_binding_size`、`max_buffer_size`
-  - 事务性：`plan_upload` 在可 Clone 的 `RangeAllocator` 副本上 dry-run，任一校验/分配失败返回 `SourceHeapError`，不修改 state、不产生 upload id、不调用 `queue.write_buffer`；只有 plan 全成功才 commit + 写入
-  - 稳定 `GpuPlaneTask`：按 `(family, layer)` 规范排序 source（不信任调用方顺序），`plane_order` 连续；`build_epoch` u64→u32 用 `try_into`（溢出显式拒绝）；`layer_code` 用 dummy `SurfaceRecord::encode` 提取位段（与 codec 一致，正族 `layer=32` 边界不做有符号 cast）
-  - 校验全路径：`TokenRevisionMismatch`/`PlaneRegionMismatch`/`PlaneRevisionMismatch`/`DuplicatePlane`/`BuildEpochOverflow`/`LayerOutOfRange`/`StripesMismatch`/`MissingSegment`/`TemplateSegmentsUnsupported`/`KeyTableMismatch`/`Capacity`/`ColumnBlockOutOfRange`/`ColumnBlockCoordinateOverflow`/`CountOverflow`
-  - 回收纪律：`SourceHeap` **不主动**调用 `arena.retire_after`（同 SegmentId 可能仍是当前 CPU source）；descriptor/template range 经 `retire_upload`+`collect_completed_uploads` 释放；条带物理 range 仅在 `arena.collect_retired` 返回该 ID 后才释放（`collect_retired_segments`）；`retire_upload` 单调（只能推迟，不能调早）
-  - key 表：首次上传后保留 CPU shadow，相同复用、不同返回 `KeyTableMismatch`（不静默覆盖在途 key buffer）；空 key 表不分配、不建 shadow（不锁死后续非空表）；key offset 恒 0 已文档化
-  - 边界加固：所有 `usize→u32` 经 `count_to_u32` checked；mask `world - origin` 用 `checked_sub`（i32 溢出返回结构化错误而非 UB/wrap）
-- `crates/voxel_render/src/gpu/mod.rs`：追加 `pub mod source_heap;` + 模块文档
-- `crates/voxel_render/src/shaders/expand.wgsl`：`SourceSegment` 字段名同步为 `column_block_mask`（仅字段名/注释，binding 与 struct 大小不变）
+```sh
+# macOS 原生 Metal，独占运行。首尾为 raw，中间两次为 packed。
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+demo=target/release/examples/d1_demo
+out=$(mktemp -d "$PWD/target/gpu-input.XXXXXX")
+for run in 1-raw 2-packed 3-packed 4-raw; do
+  "$demo" --replay --frames 2 --gpu-workspace worst --gpu-wave-depth 1 --gpu-input "${run#*-}" >"$out/island-$run.log" 2>&1 || exit 1
+done
+# 百艇另做一次反序复测，不跨轮拼接分位数。
+for run in 1-raw 2-packed 3-packed 4-raw 5-packed 6-raw 7-raw 8-packed; do
+  "$demo" --gs0 --fleet 100 --gpu-workspace worst --gpu-wave-depth 1 --gpu-input "${run#*-}" >"$out/port-$run.jsonl" 2>"$out/port-$run.stderr" || exit 1
+done
+```
 
-**用户位掩码设计落地**（已写入仓库记忆 `voxel-render-phase4-slice2.md`）：
+#### 紧凑输入实测 · Apple M4 / 原生 Metal
 
-- 一个固定 `family/layer` 的整面段最多含 $1×8×8=64$ 个 owner block（法向轴固定 1、row 轴 8、column 轴 8）；单 `u8` 不能表达整面全部 owner block，只能精确表达"沿 plane column/u 轴覆盖哪些区块"
-- `column_block_mask` 低 `REGION_BLOCKS_AXIS` 位有效：bit `b` 置位 = 该段沿 `family.mapping().u_axis` 覆盖区域第 `b` 个区块；全跨=`0xFF`、跨 block 4/5/6=`0x70`、负区域 `world -8..-1`→LSB 0..7
-- 物理字段仍 `u32`：WGSL storage ABI 不使用 u8/u16 标量（避免对齐/打包差异）；Profile16 的低 16 位可容纳 mask，但启用前必须先设计新 `SurfaceRecord` ABI
-- 精确 provenance 不丢：法向 block 由 `(family, layer)` 推导（正族先 `layer-1` 再除 32），row block 由 `row / 32` 推导，column block 由每条记录 `start / 32` 推导；mask 是快速摘要/诊断，**不替代** CPU `PlaneSource.stripe_line_sources` 侧车的逐行 provenance
-- `flags` 有 `PACKED_PLANE` 与 `COLUMN_MASK_VALID`；mask==0 不置 `COLUMN_MASK_VALID`
+**保留 `packed` 作为开发默认，`--gpu-input raw` 用于显式对照。** 岛屿首帧更早，百艇上传减少，但编辑尾延迟未证明改善。两种模式都运行同一 GPU 构网与绘制路径，不做 CPU 网格比图。正式 release SHA-256 `11c8054bf26cfc2b5a1e4521771b6633a918c998592f5b9e9db014cdd1bbf228`。本机证据目录 `target/gpu-packed-final-01/`：`hashes.txt`、`island-{轮次}-{模式}.log`、`port-{轮次}-{模式}.jsonl`。下列计时不含截图作业。
 
-## 验证状态
+| 编译工作 | raw 输入 B | packed 输入 B | 减少 | raw → packed 编译波次 |
+|---|---:|---:|---:|---:|
+| 浮空岛与四架飞行器，818,160 块 / 1,396 批 | 3,289,003,200 | 289,471,264 | 91.2% | 987 → 1,011 |
+| 百艇工业港，162,172 块 / 1,280 批 | 651,931,440 | 126,784,192 | 80.6% | 189 → 205 |
+| 百艇 18 次编辑合计，2,466 块 / 28 批 | 9,913,320 | 2,343,392 | 76.4% | 18 → 18 |
 
-| 项 | 结果 |
+岛屿输出均为 339,024 个矩形，首帧前编译临时缓冲峰值上界 108.02 → 106.97 MiB；百艇初始 453,492 个矩形，全程临时缓冲峰值上界 107.96 → 101.46 MiB。两种模式全程百艇几何缓冲峰值同为 7,281,264 B。这里的输入量是提交给 GPU 的逻辑字节，既不是物理总线流量，也不是显存容量。岛屿紧凑输入中，混合砖占 230,167,936 B（79.5%）。
+
+| 岛屿轮次 | 输入 | 世界生成 s | GPU 初始化 s | 冷构建 s | 启动至首次 present 返回 s |
+|---:|---|---:|---:|---:|---:|
+| 1 | raw | 1.624 | 0.234 | 3.703 | 6.068 |
+| 2 | packed | 1.677 | 0.255 | 3.281 | 5.677 |
+| 3 | packed | 1.725 | 0.245 | 3.291 | 5.722 |
+| 4 | raw | 1.678 | 0.236 | 4.534 | 6.913 |
+
+两对相邻样本的首帧分别提前 0.39 s、1.19 s。原始模式两轮本身相差 0.85 s，不把单次收益外推为稳态提速比例。
+
+| 百艇窗口轮次 | 输入 | 暖机 s | 编辑到 present 返回 p50 / p95 ms | 帧间隔 p95 ms | 编辑超过 16.67 ms 次数 |
+|---:|---|---:|---|---:|---:|
+| 1 | raw | 1.031 | 6.62 / 11.43 | 19.17 | 0 |
+| 2 | packed | 0.952 | 7.61 / 19.15 | 19.41 | 1 |
+| 3 | packed | 0.997 | 10.37 / 16.05 | 19.29 | 0 |
+| 4 | raw | 1.040 | 11.47 / 18.37 | 19.38 | 2 |
+| 5 | packed | 1.116 | 11.15 / 25.11 | 19.74 | 3 |
+| 6 | raw | 1.097 | 15.31 / 22.61 | 19.62 | 8 |
+| 7 | raw | 0.993 | 7.04 / 12.43 | 19.35 | 0 |
+| 8 | packed | 0.996 | 9.21 / 19.26 | 19.68 | 1 |
+
+**不要把当帧发布解读为低延迟保证。** 每轮 18 次编辑，按最近秩计算，p95 恰为最慢一笔。四组相邻对照有三组 packed 的最大值更高，p50 则各有两组更高；未见一致的编辑响应收益。工业港暖机前四轮较快，反序两对没有复现。对编辑密集或极稀疏资产保留 raw 对照，尤其注意[稀疏目录反例](GPU_SCENE.md#编译输入同一几何算法的两种装配方式)。本轮不设未经验证的自动切换阈值。
+
+**后续实验的起点**：岛屿共 1,011 个编译波次，原版每次提交后马上等待读回，计数和故障加起来只有 44,672 B。不能据此推断等待占比，须与实际打包、编码、提交和消费开销分开测量。
+
+**首次边界失败及修复**：`packed_gather_matches_snapshot_halos` 在构造最负格点时，`ModelEdit::publish` 访问了单槽 slab 的索引 67,108,864，尚未派发 GPU。体素 `i32::MIN` 对应块坐标 −67,108,864，原事务账本按每轴 21 位截断，解码成 0。另一个独立用例在相隔 2²⁹ 格的区域写入不同材质，原点应为 1 却读到 4。原始回溯保存在本机 `target/gpu-packed-probe-01/halo-trace.log`。
+
+[事务账本](crates/voxel/src/model/edit.rs)、[稀疏区域表](crates/voxel/src/model/regions.rs)和[版本脏集](crates/voxel/src/model/mod.rs)现按完整三轴坐标识别，日志按有符号 x、y、z 排序。公开 `RegionKey` 编码未改变，每轴只在 `[-2²⁰, 2²⁰−1]` 可逆，不再用于内部寻址。原边界用例、跨区域删除、旧快照和脏集回归均通过。`gpu::compiled::` 在物理 Vulkan 设备上 25/25 通过，含未驻留目录拒绝、故障保旧与实际邻域内容验证。上述检查不扩大资产局部顶点的可表示范围。
+
+**视觉复核**：原生 Metal 复核浮空岛、飞行器和驾驶舱外的灯塔。独立 Vulkan 百艇采集，近原点看开场编队、入舱和近距交会，十亿米远原点看第 120、165、210 刻。小开口能看见舱外，扩孔保留支撑和框架，修复后舷墙闭合；抽查画面未见明显错色、整船缺失或漏面。8 组窗口和 3 组离屏回放共 3,971 帧，198 次编辑均在操作当帧使用对应版本，非编辑帧无几何重编，编译故障和跳帧均为 0。离屏端点为提交返回，不与窗口延迟混算。
+
+#### 有界编译流水 · 对照口径
+
+两个深度都用同一 GPU 编译器、`packed` 输入和原始宏页划分。深度指已提交但主机还没有消费批尾的波次数上限，不等于 GPU 同时执行的内核数。编译工作区仍按[波次与紧凑化输入的共同上限](GPU_SCENE.md#编译调度完成票据与场景事务)准入。单笔编辑只有一波，不以推迟发布换取较短的当前帧。
+
+主对照同一 release、同一原生 Metal 设备、无采集、无查询，逐个启动进程。用相邻两组正反序判断冷构建和首次 `present()` 返回能否同时改善；百艇另跑反序，分轮记录 18 次编辑的最近秩 p50/p95（p95 为该轮最大值），不跨轮合并。若无重复收益，或输入量、工作量、资源上限、当帧版本和实景任一不符合，不把双波推广为默认。计时分项为主机墙钟区间，不能当成 GPU 独占时间或简单相加推出可节省的上限。
+
+- **主机端点**：首次 `prepare` 连同发布版本检查计入冷构建，随后才取帧。首次 `present()` 返回计入世界生成、初始化、准备和首次绘制提交，不是显示扫描。另报打包、上传与编码、提交、非阻塞轮询、显式等待、批尾验证与紧凑化准备。等待减少须结合轮询、提交耗时和总时长判断，不能只看等待次数。
+- **容量**：区分在途票据已满与临时字节不足。`compile_waves` 与 `compact_waves` 分别统计成功提交的编译和紧凑化波次；无图元时不提交空的紧凑化工作。无编译的运动帧不借用冷启动时的单帧高水。临时字节为预留上界，不是物理显存读数。
+- **设备探针**：只测独立编译批的 count 开始到 emit 结束，含分配，不含输入传输、Gather、批尾读回、紧凑化或绘制。用独立的 0/1/8 校准判断时钟可用性；无效批保留原始值并标为缺测。不可将局部样本按块数放大为全岛 GPU 时间。
+
+```sh
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+demo=target/release/examples/d1_demo
+out=$(mktemp -d "$PWD/target/gpu-waves.XXXXXX")
+for run in 1-1 2-2 3-2 4-1; do
+  "$demo" --replay --frames 2 --gpu-input packed --gpu-workspace worst --gpu-wave-depth "${run#*-}" >"$out/island-$run.log" 2>&1 || exit 1
+done
+for run in 1-1 2-2 3-2 4-1 5-2 6-1 7-1 8-2; do
+  "$demo" --gs0 --fleet 100 --gpu-input packed --gpu-workspace worst --gpu-wave-depth "${run#*-}" >"$out/port-$run.jsonl" 2>"$out/port-$run.stderr" || exit 1
+done
+```
+
+**设备端单批探针**（独立运行，禁止和上面的窗口试验同时跑）：
+
+```sh
+env -u BOOTSTARP_GPU_BACKEND -u BOOTSTARP_GPU_TIMESTAMPS \
+  cargo test --locked --release -p isleward --example d1_demo \
+  demo_host::gs0_timing::compile_probe::metal_island_mat_split_compile_probe \
+  -- --exact --ignored --nocapture
+```
+
+Apple M4 原生 Metal，种子 24301。取岛心横纵各 32 列 Chunk8，每列取中心线最高实格所在块，128 块组按横纵步长 4、2 抽取。无查询预检分别产生 172 / 1,385 个矩形，均无模板三角形或故障。首轮 0/1/8 校准通过，128 块与 1,024 块交错各 3 次，设备区间分别为 **1.329 / 0.423 / 0.460 ms** 和 **2.991 / 2.887 / 2.976 ms**（按执行顺序，未扣查询开销）。样本是岛表面非空块，不代表大量内部遮挡块，更不是全岛同步等待的成本。macOS Vulkan 禁用时间戳。
+
+#### T0–T2 实测与决策 · Apple M4 / 原生 Metal
+
+**全额预留时期的结论：保留单波。** 同一 release `34393a389fd00927b883b12fac459eba0d4e7818c71e2f8f0dd0bedf212d397f`，种子 24301。双波在百艇工业港的四个相邻配对中均缩短暖机，但浮空岛两对的冷构建和首次呈现都变慢。此结论不适用于下文的按槽预留。下列数据按运行顺序列出；窗口时延终点都是 `present()` 调用返回。
+
+**浮空岛与四架飞行器**：每轮 818,160 个 Chunk8、1,396 批、1,011 个编译波、289,471,264 B 输入、339,024 个矩形。主机分段单位为 ms，顺序为打包 / 上传与编码 / 提交 / 轮询 / 显式等待 / 消费与紧凑化准备。轮询小于 1 ms 时保留小数。
+
+| 轮次 / 深度 | 冷构建 s | 首帧 s | 主机分段 ms | 等待次数 | 槽位 / 字节退让 |
+|---|---:|---:|---|---:|---:|
+| 1 / 1 | 3.508 | 5.949 | 205 / 188 / 60 / 0 / 2,972 / 55 | 1,011 | 0 / 0 |
+| 2 / 2 | 3.755 | 6.164 | 224 / 201 / 83 / 0.158 / 3,151 / 67 | 1,280 | 653 / 442 |
+| 3 / 2 | 3.729 | 6.136 | 224 / 197 / 81 / 0.159 / 3,131 / 69 | 1,273 | 653 / 441 |
+| 4 / 1 | 3.302 | 5.678 | 192 / 176 / 55 / 0 / 2,808 / 49 | 1,011 | 0 / 0 |
+
+双波冷构建分别慢 7.05% 和 12.94%，首帧分别晚 214 和 458 ms，未达到 2.5 s 冷构建目标。工作区预留峰值从 112,165,952 B 增至 133,938,544 B，距 128 MiB 上限仅余 279,184 B。显式等待也含等待额度回收，并非纯读回开销。数据证明双波有预算竞争，不能据此断言全部回退都来自分配器，或认为等待时间全能靠流水重叠省掉。
+
+**百艇工业港**：每轮暖机 162,172 个 Chunk8、1,280 批、205 个编译波、126,784,192 B 输入、453,492 个矩形。每轮编辑共 2,466 个 Chunk8、28 批、18 个编译波、2,343,392 B 输入。暖机显式等待按主机计时；其余延迟仅取暖机结束后的窗口回放。
+
+| 轮次 / 深度 | 暖机 ms | 暖机等待 ms / 次数 | 编辑 p50 / p95 ms | 帧间隔 p95 ms |
+|---|---:|---:|---:|---:|
+| 1 / 1 | 1,047.42 | 736 / 205 | 7.95 / 19.19 | 19.34 |
+| 2 / 2 | 915.23 | 565 / 229 | 11.02 / 21.28 | 19.95 |
+| 3 / 2 | 856.94 | 525 / 227 | 10.71 / 20.24 | 19.55 |
+| 4 / 1 | 994.80 | 704 / 205 | 11.83 / 18.50 | 19.19 |
+| 5 / 2 | 824.27 | 491 / 227 | 9.22 / 15.54 | 19.33 |
+| 6 / 1 | 1,027.02 | 742 / 205 | 9.93 / 20.98 | 19.29 |
+| 7 / 1 | 982.04 | 696 / 205 | 6.98 / 11.83 | 19.16 |
+| 8 / 2 | 817.37 | 486 / 229 | 9.30 / 18.14 | 19.22 |
+
+按相邻两轮、以各对单波时间为分母，双波暖机缩短 12.62%、13.86%、19.74%、16.77%。工作区预留峰值由 106,392,720 B 增至 133,292,424 B。每次小编辑只有一波、一次等待、零轮询；没有证据表明双波改善了编辑尾延迟。两种深度都在本次 `prepare` 内完成批尾校验，不是跨帧异步发布。
+
+**验收**：八轮窗口另加两轮双波 Vulkan 离屏采集，共 3,610 帧、180 笔编辑，逻辑版和绘制版在操作当帧一致，纯运动无几何重编，无编译故障。单独目视检查 Metal 浮空岛和飞行器、Vulkan 近原点百艇编队和交会、远原点第 120 / 165 / 210 刻；挖开后可见码头，扩孔保留边框，修复后舷墙闭合。未用 CPU 网格进行画面对照。物理 Vulkan 编译路径 32 项、场景发布 22 项和根包 144 项常规测试通过，含次波故障保旧、显式重试及票据回收。根包另有 2 项默认忽略，其中设备探针按上方命令单独执行。
+
+#### 输出预留实验 · 全额与按槽上界
+
+[按槽预留](GPU_SCENE.md#编译工作区由源槽约束两条输出流)只用已有占用数、符号频数与类别计算安全上界。不另发计数命令、不增加读回、不删减内部块、不改变几何版本或可见范围。四种配置共用一份 release 和 `packed` 输入。每个场景正序后逆序，分开记录冷构建、首次呈现、百艇暖机和逐笔编辑。`worst` 是此前的全额预留，`bounded` 为按槽预留；末尾数字是深度上限。上面两节的历史复跑命令已显式指定全额预留，适用于当前源码。
+
+```sh
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+demo=target/release/examples/d1_demo
+out=$(mktemp -d "$PWD/target/gpu-bounds.XXXXXX")
+for scene in island port; do
+  for run in 1-worst-1 2-bounded-1 3-bounded-2 4-worst-2 5-worst-2 6-bounded-2 7-bounded-1 8-worst-1; do
+    mode=${run#*-}; mode=${mode%-*}; depth=${run##*-}
+    if [ "$scene" = island ]; then
+      "$demo" --replay --frames 2 --gpu-input packed --gpu-workspace "$mode" --gpu-wave-depth "$depth" >"$out/$scene-$run.log" 2>&1 || exit 1
+    else
+      "$demo" --gs0 --fleet 100 --gpu-input packed --gpu-workspace "$mode" --gpu-wave-depth "$depth" >"$out/$scene-$run.jsonl" 2>"$out/$scene-$run.stderr" || exit 1
+    fi
+  done
+done
+```
+
+`validated_output.reserved_bytes` 是通过整波预检的两条临时输出流累计分配字节（岛屿日志见 `output`），包括零流最小绑定。`density_bins` 按每批图元数除以该批 Chunk8 数分为 0、(0,1]、(1,8]、(8,64]、>64。累计字节与同帧在途工作区预留峰值、实际图元占用及物理显存均不同。所有配置仍采用单波 ≤64 MiB、在途合计 <128 MiB，旧几何与候选合计 ≤256 MiB。
+
+#### 按槽预留实测 · Apple M4 / 原生 Metal
+
+**开发默认改为 `packed + bounded + 2`。** 显式参数对照使用同一 release（SHA-256 `736b8ed8bcd20bdfddcce1adebe4cc65c0e296340d112fae5e71f4cdb1d7e827`），种子 24301，无时间戳、无采集。下表斜线分隔正序、逆序两轮，不是分位数。岛屿首帧从世界生成开始计至首次 `present()` 返回；百艇暖机包含初次实绘及等待，两个端点不可直接比较。
+
+| 预留 / 深度 | 岛屿冷构建 s | 岛屿首帧 s | 岛屿工作区峰值 B | 百艇暖机 ms | 百艇编辑至呈现返回 p95 ms |
+|---|---:|---:|---:|---:|---:|
+| 全额 / 1 | 3.273 / 3.426 | 5.662 / 5.822 | 112,165,952 | 992.97 / 987.91 | 17.65 / 10.03 |
+| 按槽 / 1 | 1.840 / 1.859 | 4.249 / 4.235 | 82,873,600 | 761.44 / 705.15 | 13.88 / 15.10 |
+| 按槽 / 2 | 1.367 / 1.384 | 3.757 / 3.780 | 134,098,424 | 550.47 / 601.90 | 10.72 / 13.97 |
+| 全额 / 2 | 3.773 / 3.666 | 6.154 / 6.035 | 133,938,544 | 849.88 / 828.82 | 18.93 / 15.89 |
+
+按槽单波已经达到 2.5 s 冷构建目标。按槽双波相对原全额单波冷构建缩短 58.2% / 59.6%，首帧提前 1.91 / 2.04 s，百艇暖机缩短 44.6% / 39.1%。岛屿显式等待从 2.78 / 2.90 s 降至 0.86 / 0.88 s（主机时间，非 GPU 执行时间）。全额双波仍比全额单波慢，不能只改并发深度。按槽双波岛屿两轮均有 68 次工作区预算退让，峰值距 128 MiB 仅 119,304 B；更重视峰值时用 `--gpu-wave-depth 1`，无需改预留模式。
+
+| 负载 | 有效 Chunk8 / 批 | 全额 → 按槽编译波数 | 全额 → 按槽累计输出预留 B | 降幅 |
+|---|---:|---:|---:|---:|
+| 浮空岛与四架飞行器 | 818,160 / 1,396 | 1,011 → 315 | 36,863,016,960 → 3,284,509,552 | 91.1% |
+| 百艇工业港 | 162,172 / 1,280 | 205 → 82 | 7,306,821,632 → 721,478,504 | 90.1% |
+| 百艇 18 次编辑合计 | 2,466 / 28 | 18 → 18 | 111,108,096 → 7,912,192 | 92.9% |
+
+岛屿和港口初始密度分桶分别为 `[3,1177,216,0,0]`、`[0,0,1276,4,0]`，单批最多 535 / 1,836 个图元，分别产出 339,024 / 453,492 个矩形和 0 个模板三角。只有 3 个整批为空，因此未引入额外的整批遮挡扫描。没有据实景把模板能力删掉；独立设备回归覆盖混合斜面、负坐标和棋盘材质开孔。
+
+八轮百艇窗口共 2,888 帧、144 次编辑，当帧逻辑版和绘制版一致，纯运动零重编、编译故障和跳帧均为零。每笔编辑仍只有一波，18 笔的最近秩 p95 即该轮最大值；帧间隔 p95 为 20.00–20.46 ms，不能据此宣布稳定 60 FPS 或编辑尾延迟改善。另行目视检查浮空岛、近原点百艇编队及远原点首挖、扩孔、修复：开口能看到码头，周围舷墙保留，修复当帧闭合。未使用 CPU 网格比图。
+
+**切换默认后的独立复验**（release SHA-256 `f3573d901c58b0753f567b2598dd1b09fa97f33d9029cd298b93f31e60142c3d`）：不指定输入、预留或深度选项，岛屿与港口均报告 `packed / bounded / 2`。岛屿冷构建 1.449 s，首帧 3.878 s，315 波，峰值 134,098,424 B。百艇暖机 611.30 ms，82 波；361 帧无跳帧，18 次编辑均在当帧以一波发布（版本 2–19），编辑至 `present()` 返回 p50 / p95 为 8.53 / 16.43 ms。该次独立复验未并入上表。Vulkan 编译路径 37 项、发布路径 22 项、根包常规单测 145 项通过（另 2 项忽略），全工作区格式和严格 Clippy 通过。
+
+<a id="t3-stream"></a>
+
+### T3 · 百艇工业港并发构建 D1 地形
+
+`--stream-island` 显式启用[单目标跨帧事务](GPU_SCENE.md#t3单实体跨帧构建)。回放宿主（`b462386:examples/d1_demo/demo_host/gpu_replay.rs`）用现有任务池生成 D1 地形（355,311,360 个体素，不含另四架飞行器）和源块索引，暖机等到计划可用。tick 0 才开始分波构建 GPU 几何。前台仍是同一条 361 帧百艇航线，含首挖、连续扩孔与修复。
+
+**Apple M4，原生 Metal，2560×1440**。同一 release 二进制 SHA-256 `01962a67aa8751aabc38f5c8fed8419a7f17b00458d39fe2be3a52204da653fd`，按表中顺序串行测量窗口，不截图、不启用 GPU 时间戳。单位 ms；三元组为最近秩 p50 / p95 / 最大值。帧间隔包含限速与窗口开销，准备是主机墙钟；编辑端点是逻辑生效至首次使用精确几何版本的 `present()` 返回，不是显示器扫描输出。
+
+| 窗口 | 暖机 | 帧间隔 | 主机准备 | 编辑端点 | 首次绘制岛屿 tick |
+|---|---:|---:|---:|---:|---:|
+| 基线 1 | 546.29 | 18.479 / 20.323 / 65.974 | 1.374 / 2.764 / 8.203 | 6.581 / 11.131 / 11.131 | — |
+| 加载 1 | 1442.19 | 18.462 / 20.076 / 22.271 | 3.083 / 4.416 / 8.078 | 5.163 / 9.284 / 9.284 | 314 |
+| 加载 2 | 1456.66 | 18.374 / 20.148 / 27.377 | 3.083 / 4.939 / 7.449 | 5.914 / 8.608 / 8.608 | 315 |
+| 基线 2 | 547.65 | 18.473 / 20.177 / 35.051 | 1.365 / 2.319 / 8.270 | 9.256 / 11.244 / 11.244 | — |
+
+- **前台**：四轮窗口加远原点截图和单槽离屏，共 2,166 帧、108 次编辑，所有编辑当帧使用精确版本，非编辑帧没有前台重编或显式编译等待，零编译故障、零跳帧。两轮加载窗口各有 18 次前台编辑等待。主机准备中位数增加约 1.71 ms；帧间隔 p95 接近基线，仍高于 16.67 ms，不能据此认定稳定 60 FPS 或尾延迟改善。
+- **发布**：加载窗口均为 314 波，航线约 5.776 / 5.785 s 后整组可绘制，发布帧准备 1.240 / 1.476 ms。实体 101 → 102，源块 162,172 → 979,788，矩形 453,492 → 790,716。单槽离屏共 323 波，tick 324 发布，允许撤回重派。两轮加载窗口测量段编译工作峰值 82,873,600 B，含暖机 134,015,964 B；后台候选峰值 5,376,128 B，几何总峰值 12,651,456 B。这是预算记账，不是物理显存占用。
+- **视觉**：另跑远原点离屏，目视 tick 144 可透过开孔看到港区，185 扩孔后边框保留，240 修复后墙面闭合，360 可见港后绿色岛面。只检查关键帧，不做 CPU 构网或像素比对。旧代替换与失效由[专项测试](crates/voxel_render/src/gpu/compiled/tests/stream.rs)覆盖，不把首次加载当作替换测试。
+- **剩余成本**：两轮地形生成 1,744 / 1,751 ms，计划 27.82 / 26.89 ms，部分与启动重叠。暖机仍增加约 0.9 s。下一步应在港口可操作后再发起 CPU 任务，分别记录请求、计划就绪、首次派发与发布，并验证中途取消；不要把当前结果当作端到端无等待加载。
+
+复跑（Bash，使用新目录；离屏两轮不混入窗口统计）：
+
+```bash
+set -eu
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+cargo build --locked --release --example d1_demo
+out=$(mktemp -d target/t3-metal-XXXXXX)
+cp target/release/examples/d1_demo "$out/d1_demo"
+run() { "$out/d1_demo" --gs0 --fleet 100 "$@"; }
+run >"$out/base1.jsonl"
+run --stream-island >"$out/load1.jsonl"
+run --stream-island >"$out/load2.jsonl"
+run >"$out/base2.jsonl"
+run --stream-island --offscreen --far-origin --capture-dir "$out/far" >"$out/far.out"
+run --stream-island --offscreen --gpu-wave-depth 1 >"$out/depth1.jsonl"
+python3 scripts/check-gs0-stream.py "$out"/{base1,load1,load2,base2,far/evidence,depth1}.jsonl
+```
+
+证据检查器（`b462386:scripts/check-gs0-stream.py`）验证完整航线、编辑版本、每帧派发、目录切换、预算及故障计数。Vulkan 编译套件含忽略用例 42/42，根包常规单测 146 通过、2 忽略，严格 Clippy 与格式检查通过。
+
+<a id="t4-load"></a>
+
+### T4 · 港口先行，飞行中生成与加载浮空岛
+
+`--load-island` 在 tick 30 才请求生成 355,311,360 体素的 D1 地形。回放宿主只轮询任务，取得完整源块索引后沿用 T3 的 GPU 事务。基线与 `--stream-island` 仍为 361 帧，T4 延长到 541 帧以观察发布后的画面。[调度、取消及证据字段](GPU_SCENE.md#t4-load) · 加载器（`b462386:examples/d1_demo/demo_host/gpu_replay/loading.rs`） · 时序检查器（`b462386:scripts/check-gs0-stream.py`）。
+
+**Apple M4，原生 Metal，2560×1440**。同一 release 二进制 SHA-256 `3914776217c4b6f3fa63c423dac0318cdc9adcf365cd2c465490c35ff52c6219`，按表中顺序串行跑窗口，不截图、不启用 GPU 时间戳。耗时单位 ms，沿用 T3 的计时端点。帧间隔、主机准备只比较前 361 帧，船位、相机位置、船体修订一致；首次绘制取各自完整航线。每轮 18 次编辑，最近秩 p95 等于最大值。
+
+| 窗口 | 暖机 | 帧间隔 p50 / p95 | 主机准备 p50 / p95 | 编辑端点 p95 | 岛屿首次绘制 tick |
+|---|---:|---:|---:|---:|---:|
+| 百艇 1 | 548.56 | 17.746 / 19.165 | 1.306 / 2.276 | 10.612 | — |
+| T3 预生成 1 | 1411.13 | 17.605 / 19.098 | 2.770 / 4.508 | 7.317 | 316 |
+| T4 途中请求 1 | 535.70 | 17.624 / 18.538 | 2.469 / 4.284 | 7.850 | 440 |
+| T4 途中请求 2 | 549.99 | 17.660 / 18.598 | 2.487 / 4.177 | 7.441 | 439 |
+| T3 预生成 2 | 1371.24 | 17.651 / 19.160 | 2.862 / 4.822 | 10.701 | 314 |
+| 百艇 2 | 582.75 | 18.419 / 20.325 | 1.304 / 2.247 | 12.248 | — |
+
+- **启动与可见时间**：相对配对 T3，暖机缩短 875 / 821 ms，回到百艇基线附近；代价是从回放开始到岛屿首次绘制由 5.57 / 5.54 s 延后到约 7.75 s。暖机不是进程启动至首帧的总时间。T4 从请求刻逻辑结束到首次绘制端点为 7.221 / 7.214 s；地形生成 1646 / 1630 ms，索引 27.57 / 27.88 ms，tick 126 / 125 取到计划并派出首波，共 314 波。整岛发布帧主机准备 1.389 / 1.367 ms。
+- **前台**：T4 窗口全程帧间隔 p95 为 18.929 / 19.264 ms，最大 23.940 / 25.229 ms。两轮未看到持续恶化，但不能推断稳定 60 FPS 或编辑变快。六轮窗口和三轮离屏共 4,809 帧、162 次编辑，全部当帧绘制精确版本；每轮 18 次显式编译等待只出现在编辑帧，非编辑帧零前台重编，零编译故障、零跳帧。单槽离屏 321 波，tick 433 发布，编辑端点最大 33.104 ms；离屏读回不与窗口比较。
+- **取消与背压**：`--load-island-stress` 离屏 1,201 帧。生成中的 10002 于 tick 12 取消、13 确认退役；10003 已派 8 波，于 99 撤回、100 确认宿主退役，两者均未发布。10000 在 99 请求、100 启动、493 发布；10001 在 101 排队，494 才启动、888 发布，请求至首次绘制 **15.61 s**（含排队）。最终 103 实体、1,797,404 个 Chunk8。两座岛独立生成、种子相同；仅一个活动加载加一个等待 ID，不是多岛并行。宿主退役不代替 GPU 完成票据。
+- **资源与画面**：九轮编译工作区记账峰值 134,015,964 B（含暖机），后台候选峰值 5,376,128 B，双岛几何总峰值 18,047,040 B，均在原预算内；不代表进程 RSS 或物理显存，也未验证已发布世界卸载。远原点离屏 tick 144 开孔见港区、185 扩孔保留边框、240 修复闭合、360 港后尚无岛；426 发布，540 可见绿色阶梯地形。只目视关键帧，不做 CPU 构网或像素比对。
+
+复跑（Bash，新目录；完整回放时限是验收条件，不要截短）：
+
+```bash
+set -eu
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+cargo build --locked --release --example d1_demo
+out=$(mktemp -d target/t4-metal-XXXXXX)
+cp target/release/examples/d1_demo "$out/d1_demo"
+run() { "$out/d1_demo" --gs0 --fleet 100 "$@"; }
+run >"$out/base1.out"
+run --stream-island >"$out/pre1.out"
+run --load-island >"$out/live1.out"
+run --load-island >"$out/live2.out"
+run --stream-island >"$out/pre2.out"
+run >"$out/base2.out"
+run --load-island --offscreen --far-origin --capture-dir "$out/far" >"$out/far.out"
+run --load-island --gpu-wave-depth 1 --offscreen >"$out/single.out"
+run --load-island-stress --offscreen >"$out/stress.out"
+python3 scripts/check-gs0-stream.py "$out"/{base1,pre1,live1,live2,pre2,base2,single,stress}.out "$out/far/evidence.jsonl"
+```
+
+根包 release 常规单测 149 通过、2 忽略，严格 Clippy 和格式检查通过。检查器另以过期计划、错误退役、提前发布、预算越界、错误启动五类反例验证，均拒绝。
+
+<a id="t5-residency"></a>
+
+### T5 · 两个大岛槽，三座岛，两圈重访
+
+`--gs0 --fleet 100 --island-tour` 从工业港飞往 A，再以 40 m/s 绕行 B → C → A 两圈。三座岛各有独立 ID、位置和种子。预取依赖已知航线；退出等下一座完整发布，且旧岛在视锥外、距相机至少 490 m。模型在任务池释放，最后一次引用它的绘制由同队列回执确认；两者都完成才可复用槽位。[驻留契约](GPU_SCENE.md#t5-residency) · 退役实现（`b462386:examples/d1_demo/demo_host/gpu_replay/loading/residency.rs`） · 航线与会话内日志（`b462386:examples/d1_demo/demo_host/gpu_replay/tour.rs`）。
+
+**Apple M4，原生 Metal，2560×1440**。先远原点离屏，再近原点窗口，均为完整 9,241 帧；性能样本 SHA-256 `5fdda712406590b9550133e0e14588c276bb8a53b72092bded884a484223bad7`。下表仅取不截图的窗口，沿用 T3 端点，单位 ms。退出和双回执各只有 6 帧，最近秩 p95 即最大值。
+
+| 窗口样本 | 帧间隔 p50 / p95 / 最大 | 主机准备 p50 / p95 / 最大 |
+|---|---:|---:|
+| 全程 | 17.676 / 19.883 / 31.715 | 1.070 / 3.284 / 9.126 |
+| 移出绘制目录 | 19.218 / 21.200 / 21.200 | 1.238 / 1.653 / 1.653 |
+| 收齐双回执 | 13.605 / 19.163 / 19.163 | 0.699 / 1.472 / 1.472 |
+
+- **可见性**：窗口在 tick 436、1667、2990、4309、5628、6951、8268 整岛发布，距各自包围盒首入巡航视锥还有 302、358、310、295、357、309 刻。tick 420 起逐帧检查覆盖；不保证自由转向或更慢设备也能按时完成。两圈各 3,960 帧，帧间隔 p95 为 19.719 / 19.725 ms。全程最大帧间隔发生于 tick 9，不是卸载帧，也不代表稳定 60 FPS。
+- **退役**：窗口在 tick 2047、3367、4687、6007、7327、8647 移出旧岛，分别在 1、1、2、1、1、1 帧后收齐双回执；远原点为 3、1、2、1、1、2 帧。每轮 2,198 个后台波次，非编辑帧零前台重编、零显式编译等待，零编译故障、零跳帧。窗口 18 次船体编辑均当帧绘制对应版本，逻辑完成至 present 调用返回最大 9.471 ms；两次地形挖掘为 11.058 / 8.884 ms，不是屏幕显示延迟。
+- **收敛**：两圈逐帧统计的活动、候选与退出在途几何合计峰值均为 **18,209,504 B**（17.37 MiB），工作区记账峰值 **134,015,964 B**（127.81 MiB，含暖机）。B、C 单岛加港口及船队时，两圈分别回到 979,020 / 980,096 个 Chunk8、12,657,216 / 12,808,160 B 几何。`/usr/bin/time -l` 窗口 / 离屏最大 RSS 为 2.70 / 2.83 GiB；只有进程峰值，没有逐圈 RSS，不能推断物理内存稳定或排除泄漏。两槽只约束同量级静态岛，不是通用 CPU 字节预算。
+- **编辑**：tick 1200、5160 各挖去 4,096 个体素。A 岛三次加载的源体素数为 355,311,360 → 355,307,264 → 355,303,168，修订 1 → 2 → 3；最后一次退役后只驻留 A 及港区船队。重放只恢复地形，不重复结算收益。这里只验证会话内固定编辑序列，不是落盘存档或动态实体模拟卸载。
+
+**目视与回归**：原 tick 9150 的右侧沟槽被船体挡住。仅调整截帧刻，重新完整跑远原点离屏（SHA-256 `532e4e6d7953235a777767dacaa4ea7d7c0afbe334f3166e8de36fa474d45742`，不混入上表）。A 岛距中心还有 61 刻时，1199 / 5159 / 9119 分别看到完整平台、左沟、双沟，两侧黄线保留；1201 / 5161 确认各次挖掘后的结果。B / C 的 2519 / 3839 仍为完整平台，185 船舱扩孔可见港区。三轮合计 27,723 帧，54 次船体编辑、6 次地形编辑均当帧绘制对应版本。根包 release 单测 153 通过、2 忽略；严格 Clippy、格式检查通过。检查器拒绝在途漏计、分别缺 GPU / CPU 回执、槽位漏计、旧版复活、视锥缺岛、工作区越界和同版几何漂移八类反例。
+
+复跑（Bash，新目录，完整双圈；窗口与离屏分开，不开启 GPU 时间戳）：
+
+```bash
+set -eu
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+out=target/t5-repro
+mkdir "$out"
+cargo build --locked --release --example d1_demo
+cp target/release/examples/d1_demo "$out/d1_demo"
+shasum -a 256 "$out/d1_demo"
+run() { /usr/bin/time -l "$out/d1_demo" --gs0 --fleet 100 --island-tour "$@"; }
+run --offscreen --far-origin --capture-dir "$out/far" >"$out/far.out" 2>"$out/far.err"
+run >"$out/window.jsonl" 2>"$out/window.err"
+python3 scripts/check-gs0-stream.py "$out/far/evidence.jsonl" "$out/window.jsonl"
+```
+
+<a id="t6-roam"></a>
+
+### T6：运动驱动的静态岛驻留（2026-12-13）
+
+`--island-roam` 用同一组百艇与三岛，按空间策略（`b462386:examples/d1_demo/demo_host/gpu_replay/roam.rs`）而非航点时钟选择请求、撤回和退出。固定运动回放 0..4232 刻，最高 40 m/s；不是键鼠自由飞行。首次远原点试跑按直线距离挑中了横向更近的 C，挤占唯一活动任务，第 399 刻才请求 A，第 738 刻因视锥内缺 A 失败（`target/t6-dev/first/evidence.jsonl`）。改为首刻不单凭远景启动、近场优先、按 12 秒预测最近距离排序，保留原参数和第 420 刻起的覆盖断言。
+
+实机证据 `target/t6-metal-01/`，同一 release 程序（SHA-256 前缀 `21c28f6a710c`），Apple M4 / Metal，2560×1440，packed / bounded / 深度 2，未开 GPU 时间戳。窗口反馈从逻辑结束到对应版本的 `present` 调用返回，非屏幕点亮；离屏终点是提交返回，不混算。各轮对应 `window.jsonl`、`far/evidence.jsonl`、`repeat.jsonl`。
+
+| 轮次 | 帧间隔 p50 / p95 / max (ms) | 准备 p50 / p95 (ms) | 船体反馈 p50 / max (ms) | A / C / 再访 A 发布刻 |
+|---|---:|---:|---:|---:|
+| 窗口 | 17.938 / 23.394 / 46.069 | 1.252 / 4.791 | 7.062 / 32.069 | 418 / 2150 / 3395 |
+| 远原点离屏 | 18.450 / 22.184 / 37.235 | 1.252 / 5.318 | 6.157 / 25.169 | 402 / 2152 / 3382 |
+| 窗口复测 | 17.623 / 19.656 / 42.765 | 1.078 / 3.348 | 4.766 / 7.022 | 421 / 2156 / 3394 |
+
+三轮 12,699 帧，54 次船体与 9 次地形编辑均当帧绘制对应版本，无跳帧、编译故障或非编辑帧前台重编、显式编译等待。最小发布提前量为首轮重访的 54 刻（0.90 模拟秒）；不保证任意转向或同时看见三岛时仍有覆盖。两轮窗口退出及释放帧的准备耗时均 ≤1.224 ms。
+
+**同帧不等于低延迟。** 首轮窗口第 153 刻扩孔反馈 32.069 ms，显式编译等待 17.225 ms，当帧另有一波后台派发；复测船体最大仅 7.022 ms，但第 4112 刻挖横槽反馈 31.398 ms，等待 14.753 ms，当帧无后台派发。两轮窗口三次地形反馈分别为 16.451 / 15.075 / 16.878 和 9.683 / 8.444 / 31.398 ms。不能把尖峰全部归因于后台任务，亦不宣称稳定 60 FPS。
+
+- 请求顺序 A、B、C、A（1、1266、1746、2982）。1500 折返，1512 撤回 B，首轮窗口已派发 157 波，1513 收到 GPU 回执并退役，从未发布 B。覆盖检查期内 A、C、再访 A 首次进入保守视锥分别在 738、2235、3449。
+- 2640、2665、2688、2713、2736、2761、2784 七次穿越 A 的 600 m 边界，没有反复退出或重启。2819 才撤出 A，3912 撤出 C，首轮窗口均在 3 刻后收齐双回执。源块预留峰值 3,246,224,400 B（3.023 GiB / 4 GiB），几何记账 17.36 MiB / 256 MiB，编译工作区 127.81 MiB / 128 MiB。源块不含索引和其他实体，不能当作进程内存上限。
+- A 在 1190、1200 各挖 4096 个体素。卸载重建后恢复版本 3、355,303,168 个体素；4112 追加 1024 个体素的横槽至版本 4。`far/cuts.png` 是 1189、1199、1201、4111、4113 的原尺寸局部拼接，目视依次为完整、一沟、两沟、重访两沟、H 形。185 扩孔可见港区，1500 转向处船体和岛岸可见；2976 的 C 平台中央被船遮挡，完整性不能只凭该图判断，发布版本为 1。只覆盖会话内静态平台挖掘，不是存档或动态工业模拟卸载。
+- 检查器（`b462386:scripts/check-gs0-stream.py`）从连续船位独立复算速度、预测与滞回，视锥掩码来自宿主。对首轮证据在内存单点注错，拒绝错误目标、速度、提前撤回、撤回缺 GPU 回执、提前退出、退出缺 GPU 回执、旧版重现、漏挖掘、源块记账错误、工作区越界、几何越界、视锥内缺岛。T4、T5 历史证据复验通过；根包 release 单测 159 过、2 忽略，格式和严格 Clippy 通过。
+
+复跑（使用新目录，窗口与离屏串行）：
+
+```sh
+set -eu
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+out=target/t6-repro
+mkdir "$out"
+cargo build --locked --release --example d1_demo
+cp target/release/examples/d1_demo "$out/d1_demo"
+shasum -a 256 "$out/d1_demo"
+run() { /usr/bin/time -l "$out/d1_demo" --gs0 --fleet 100 --island-roam "$@"; }
+run >"$out/window.jsonl" 2>"$out/window.err"
+run --offscreen --far-origin --capture-dir "$out/far" >"$out/far.out" 2>"$out/far.err"
+run >"$out/repeat.jsonl" 2>"$out/repeat.err"
+python3 scripts/check-gs0-stream.py "$out/window.jsonl" "$out/far/evidence.jsonl" "$out/repeat.jsonl"
+```
+
+<a id="t7-gate"></a>
+
+### T7：同帧提交前台编辑，不等本笔 GPU 批尾
+
+`--gpu-gate` 是可选路径，默认同步。把紧凑缓冲长度从“实际数”改为“设备校验前的安全上界”，换取本次编辑无需在提交绘制前等映射。设备整组选择新旧页，主机事后核销并收紧；[准入、故障与回执](GPU_SCENE.md#t7-device-selection)。不改变权威编辑、原有 T6 航线、可见范围、画质和预算。
+
+**窗口**：Apple M4、原生 Metal、百艇、2560×1440，`target/t7-metal-02/d1_demo` SHA-256 `9817adb3c44e6ccd096529cc639648bc31843654ccb9c5941e9e5a814818240b`。同一 release 二进制按表中顺序运行，不截图。每轮 4,233 帧、18 次船体编辑和 3 次地形挖掘。单位 ms；p95 按升序第 `ceil(0.95N)` 项计算。
+
+| 指标 | 同步 s1 | 设备 g1 | 设备 g2 | 同步 s2 |
+|---|---:|---:|---:|---:|
+| 帧间隔 p50 / p95 | 18.182 / 21.009 | 17.626 / 19.800 | 17.628 / 19.752 | 17.626 / 19.921 |
+| 21 次编辑反馈 p50 / p95 / 最大 | 5.904 / 9.321 / 21.197 | 4.700 / 6.559 / 7.564 | 4.609 / 6.267 / 6.826 | 5.701 / 11.745 / 16.916 |
+| 编辑帧准备 p95 | 7.444 | 4.661 | 4.902 | 8.780 |
+| 编辑后下一帧间隔 p95 | 19.550 | 18.424 | 18.594 | 18.602 |
+| 三次地形反馈，按发生顺序 | 9.321 / 8.694 / 21.197 | 6.559 / 4.700 / 7.564 | 6.267 / 5.594 / 6.826 | 9.299 / 11.745 / 16.916 |
+| 编辑显式编译等待次数 / 合计 | 21 / 40.763 | 0 / 0 | 0 / 0 | 21 / 43.913 |
+| 几何记账峰值 MiB | 17.36 | 68.95 | 68.95 | 17.36 |
+
+反馈从逻辑完成量至窗口 `present` 调用返回，不是屏幕点亮时间。两轮设备路径 42 笔均在当帧提交目标版本，41 笔下一刻确认、1 笔隔两刻确认，无回退、无等待前序事务。四轮均无编译故障、无跳帧，非编辑帧无前台重编和显式编译等待。编译工作区峰值均为 127.81 MiB；最大单笔候选 56.86 MiB。没有证据表明能稳定 60 FPS。单波以外仍可能同步，靠近几何预算时不保证同样的结果。
+
+**验证边界**：诊断版曾在后台紧凑化时漏算并存候选，实际记账最多比报告峰值高 36,608 B；已修正，旧样本第 120 刻被新版检查器拒绝。另在内存中注入漏交、提前确认、同步回退、漏计候选、超预算、缺末回执、隐藏等待和无前序等待八类错误，均被拒绝。Vulkan `gpu::compiled` 48 项（含需设备的两项）通过，根包 161 项通过、2 项忽略。设备测试只读取间接参数，画面单独目视。
+
+**截图**：首次远原点离屏 `target/t7-metal-02/far` 在第 1201 刻排入第九张截图，触发 `too many pending keyframes`，不计入通过样本。原队列严格限制 8 张，未调大上限。后续将普通巡航和 `--capture-edits` 拆成两趟，各 8 张；对照窗口没有启用截图。
+
+分组后 `target/t7-metal-03/d1_demo`（SHA-256 `5ff16f125240c19a593a174860d6420cb12622addb1eb620d137ea1fb92ab712`）完成两趟远原点离屏，`edits` 与 `roam` 各 4,233 帧，42 笔全确认、零显式编译等待、零回退，16 张截图均与清单相符。目视 `edits` 的 120 / 165 / 210 刻：小孔、扩孔、墙面闭合，边框保留；1189 / 1190 / 1200 / 4111 / 4112 刻：平台完整、单沟、双沟、重访双沟、当帧连成 H 形（原尺寸局部拼图 `target/t7-metal-03/platform.png`）。离屏终点是提交返回，不混入窗口统计。
+
+复跑（新目录、串行）：
+
+```sh
+set -eu
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+out=target/t7-repro
+mkdir "$out"
+cargo build --locked --release --example d1_demo
+cp target/release/examples/d1_demo "$out/d1_demo"
+shasum -a 256 "$out/d1_demo"
+run() { "$out/d1_demo" --gs0 --fleet 100 --island-roam "$@"; }
+run >"$out/s1.jsonl"
+run --gpu-gate >"$out/g1.jsonl"
+run --gpu-gate >"$out/g2.jsonl"
+run >"$out/s2.jsonl"
+run --gpu-gate --offscreen --far-origin --capture-dir "$out/edits" --capture-edits
+run --gpu-gate --offscreen --far-origin --capture-dir "$out/roam"
+python3 scripts/check-gs0-stream.py "$out"/*.jsonl "$out"/edits/evidence.jsonl "$out"/roam/evidence.jsonl
+```
+
+<a id="t81-pressure"></a>
+
+### T8.1　百艇连续编辑压力基线
+
+**范围**：只增加[载荷及计量](GPU_SCENE.md#t81-workload)与回归，未实施子页编译、全局池或多事务调度。`42f3bbe` 上的 T8.1 实测版，冻结 release 样本 `target/t8-metal-01/d1_demo`，SHA-256 `163e62d0964e62bc7ca793fc4980a7e7a0a852d70510febad06f82d26ea7069e`。Apple M4 原生 Metal，2560×1440，100 艘独立运动载具，packed / bounded / 深度 2。同一二进制串行运行。T7 Gate 仍为显式选项；**请求 Gate 不等于实际进入 Gate**。
+
+#### 离屏：先固定空间分布，再比较同步与设备选版
+
+36 组各 661 帧，含第 0 刻、600 刻连续编辑、60 刻停手。共 23,796 帧、21,600 个编辑刻、15,897,600 次体素改变。全体实体绘制目标与本刻权威版本一致，回执收齐，零跳帧和编译故障。Gate 请求 10,800 次，其中 4,800 次提交并确认（17 次显式等待前驱），其余 6,000 次均为 `BatchLimit` 整组同步回退；不是工作区或几何超限。真正进入 Gate 的组最多积压 1 笔、32 艘未确认，停手后 1 刻确认；其余组当刻确认。没有独立于渲染的开环生产者，不能据此断言 60 Hz 输入不会积压。
+
+下表按 `local / spread / seam` 顺序，必要块和实际块均为**每刻前台**。实测页内块数与独立占用普查一致。分母为本夹具中表面确实变化的 Chunk8，不是改变的体素数。第 33 批是首个确定的准入断点，不是首个慢帧。
+
+| 编辑艇数 | 必要块 | 实编块 | 放大率（倍） | 批数 | 前台波数 | 进入 Gate 的模式 |
+|---:|---|---|---|---|---|---|
+| 1 | 1/2/2 | 74/74/142 | 74/37/71 | 1/1/2 | 1/1/1 | 全部 |
+| 10 | 10/20/20 | 335/335/668 | 33.5/16.75/33.4 | 10/10/20 | 1/1/1 | 全部 |
+| 32 | 32/64/64 | 989/989/1976 | 30.91/15.45/30.88 | 32/32/64 | 1/1/2 | 单页两组 |
+| 33 | 33/66/66 | 1020/1020/2036 | 30.91/15.45/30.85 | 33/33/66 | 2/2/3 | 无 |
+| 100，含加岛对照 | 100/200/200 | 3005/3005/6010 | 30.05/15.03/30.05 | 100/100/200 | 4/4/7 | 无 |
+
+第 1–600 刻，最近秩 p95，单位 ms。反馈 = 逻辑完成至离屏渲染提交返回；帧间隔 = 相邻端点差，含节拍等待。每格 **同步 / 请求 Gate**。末列为请求 Gate 的实际编辑刻率（600 除以墙钟秒数）。不同组各一次，不能将小差异解读为稳定收益。完整 `p50/p95/p99/max`、下一帧间隔、逻辑、准备、编译主机分项与预算见检查器输出。
+
+| 艇数 | 模式 | 反馈 p95 | 帧间隔 p95 | 刻/s |
+|---:|---|---:|---:|---:|
+| 1 | local | 12.65 / 8.45 | 24.16 / 24.15 | 50.29 |
+| 1 | spread | 14.01 / 8.22 | 23.66 / 24.03 | 50.28 |
+| 1 | seam | 12.70 / 9.31 | 22.93 / 23.64 | 50.97 |
+| 10 | local | 9.84 / 10.89 | 24.35 / 27.35 | 50.41 |
+| 10 | spread | 8.99 / 9.44 | 21.48 / 23.09 | 53.79 |
+| 10 | seam | 11.40 / 6.42 | 20.73 / 19.97 | 53.87 |
+| 32 | local | 14.17 / 7.82 | 20.84 / 22.45 | 50.08 |
+| 32 | spread | 13.97 / 7.86 | 20.76 / 22.23 | 50.61 |
+| 32 | seam | 20.59 / 20.85 | 20.89 / 21.15 | 51.57 |
+| 33 | local | 13.85 / 14.04 | 20.93 / 20.93 | 54.42 |
+| 33 | spread | 14.39 / 13.90 | 20.77 / 20.76 | 54.34 |
+| 33 | seam | 20.56 / 20.42 | 20.95 / 20.75 | 52.14 |
+| 100 | local | 30.18 / 30.27 | 30.81 / 30.94 | 35.60 |
+| 100 | spread | 30.60 / 29.77 | 31.15 / 30.32 | 35.82 |
+| 100 | seam | 53.29 / 54.50 | 54.38 / 55.41 | 19.51 |
+| 100+岛 | local | 43.27 / 43.16 | 44.06 / 43.81 | 28.16 |
+| 100+岛 | spread | 43.39 / 43.38 | 44.20 / 44.08 | 28.13 |
+| 100+岛 | seam | 77.02 / 76.85 | 78.23 / 78.13 | 15.45 |
+
+- 等量反例：百艇 `spread` 与 `seam` 每刻同改 1,600 个体素、200 块。请求 Gate 均回退；跨页使批数和块数翻倍，主机准备 p95 从 28.73 增至 53.29 ms，其中显式等待 p95 从 11.87 增至 20.15 ms，上传编码从 5.00 增至 9.99 ms。`local` 和 `spread` 分母相差一倍，实际工作量却相同。**不能把放大率直接换算成可获得的加速比**，页、批、块一起变，需分开对照。
+- 六组加岛分别额外派发 817,616 块、314 波，均于 375–400 刻整岛发布；不计入前台放大率。百艇跨页请求 Gate，只取同时派发岛屿的 314 刻，帧间隔 p50/p95/p99 为 75.38/80.29/82.63 ms，等待 p95 43.43 ms。主机等待不是 GPU 纯编译耗时，分位数不相加。
+- 全程工作区峰值 127.81 MiB（含暖机），仅编辑期 `prepare` 观测峰值最高 92.01 MiB；几何记账最高 46.13 MiB，仍满足严格小于 128 MiB 和不超过 256 MiB。32 艘 `local` Gate 候选上界 20,578,368 B，对照同步紧凑记录最多 119,072 B（每图元 16 B，按已校验输出差分计算），全程几何峰值 46.13 / 7.03 MiB。不是物理显存或进程 RSS。百艇候选走同步，不能用较低显存峰值外推百艇设备选版能放得下。
+
+#### 窗口：主机反馈与整帧吞吐分开看
+
+另跑 8 组不带抓帧的窗口，反馈终点为 `present()` 返回，不是扫描输出。前四组采用同步、Gate、Gate、同步的顺序，其余为单次边界抽查。各列时间为编辑期 p50 / p95 / p99（ms），等待数是调用次数而非慢帧数。
+
+| 样本 | 逻辑完成至呈现调用返回 | 帧间隔 | 刻/s | 显式等待 |
+|---|---|---|---:|---:|
+| 32 local 同步 1 | 13.56 / 16.65 / 17.67 | 17.36 / 19.88 / 21.13 | 56.61 | 600 |
+| 32 local Gate 1 | 8.44 / 9.28 / 10.06 | 18.39 / 19.67 / 20.43 | 54.27 | 22 |
+| 32 local Gate 2 | 8.60 / 10.05 / 11.64 | 18.27 / 19.84 / 21.59 | 54.53 | 37 |
+| 32 local 同步 2 | 14.00 / 16.82 / 19.83 | 17.29 / 19.77 / 24.34 | 56.89 | 600 |
+| 33 local 回退 | 14.36 / 16.97 / 18.06 | 17.20 / 19.54 / 21.40 | 57.41 | 605 |
+| 100 spread 回退 | 32.20 / 33.75 / 37.27 | 32.80 / 34.36 / 38.48 | 30.57 | 1,469 |
+| 100 seam 回退 | 56.04 / 66.23 / 75.59 | 57.16 / 67.16 / 76.78 | 17.05 | 3,450 |
+| 100 seam 加岛回退 | 82.67 / 95.94 / 99.77 | 84.24 / 97.62 / 101.47 | 13.16 | 3,602 |
+
+32 批 Gate 确实缩短主机反馈，但整帧 p95 没有稳定优势，刻率反而下降；下一次编辑也可能等上一次确认。33 批回退后反馈变慢而整帧并未同步变慢。百艇跨页加岛窗口第 382 刻发布，编辑期工作区峰值 99.15 MiB；仅看 314 个重叠派发刻，帧间隔 p95 为 99.78 ms。时序检查通过不等于达到 60 FPS。建议下个对照分别测缩小重编范围和减少每页批次固定开销；本轮不更改默认路径、批上限或预算。
+
+#### 远原点目视与复跑
+
+计时 36 组离屏与 8 组窗口均不抓帧，合计 29,084 帧，26,400 个编辑刻，20,323,200 次体素改变。另有 3 组远原点抓帧，不并入计时。首组 `target/t8-metal-01/far` 从船尾看，桅杆遮住部分凹槽，不能据此判定跨页两侧。保留原镜头和证据，增加仅抓帧可用的 `--capture-edits` 反向视角（`edit_pressure_reverse`，110–150 刻从船首回看）。补拍版 `target/t8-visual-01/d1_demo` SHA-256 `0fd7a8c44d8a22841c654ecc9b1c101e84f61fead7bd948704ff4e2d1c5f79ee`。10 艘跨页 600 次设备确认，100 艘跨页 600 次批上限回退。主船顶板下层与顶层同色，目视可见 119 刻有连续的深色内壁、120 刻闭合、121 刻再现。只目视抽查主船，不据此断言所有船每帧都无视觉瑕疵。
+
+```bash
+set -eu
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+out=target/t8-repro
+mkdir "$out" "$out/window"
+cargo build --locked --release --example d1_demo
+cp target/release/examples/d1_demo "$out/d1_demo"
+shasum -a 256 "$out/d1_demo"
+run() { "$out/d1_demo" --gs0 --fleet 100 --edit-pressure "$@"; }
+i=0
+for count in 32 33 1 10 100 live; do
+  for layout in local spread seam; do
+    n=$count; island=''
+    if test "$count" = live; then n=100; island=--load-island; fi
+    pair='gate sync'; if ((i%2)); then pair='sync gate'; fi
+    for path in $pair; do
+      gate=''; if test "$path" = gate; then gate=--gpu-gate; fi
+      run "$n:$layout" --offscreen $gate $island >"$out/$count-$layout-$path.jsonl"
+    done
+    i=$((i+1))
+  done
+done
+python3 scripts/check-gs0-pressure.py --matrix "$out"/*.jsonl >"$out/summary.ndjson"
+win() { label=$1; shift; run "$@" >"$out/window/$label.jsonl"; }
+win s1 32:local; win g1 32:local --gpu-gate
+win g2 32:local --gpu-gate; win s2 32:local
+win limit 33:local --gpu-gate; win spread 100:spread --gpu-gate
+win seam 100:seam --gpu-gate; win live 100:seam --gpu-gate --load-island
+run 10:seam --gpu-gate --offscreen --far-origin --capture-dir "$out/far"
+python3 scripts/check-gs0-pressure.py "$out/window"/*.jsonl "$out/far/evidence.jsonl" >"$out/window.ndjson"
+for n in 10 100; do
+  run "$n:seam" --gpu-gate --offscreen --far-origin --capture-dir "$out/far$n" --capture-edits
+  python3 scripts/check-gs0-pressure.py "$out/far$n/evidence.jsonl"
+done
+```
+
+<a id="staged-placement"></a>
+
+### 定刻放置 · 单笔事务的隐藏预编译与提交后切换
+
+`--gs0 --place-voxel` 替代脚本挖墙，在主船局部格 `(0,4,31)` 放置一个完整方块。第 90 刻受理，施工 30 逻辑刻，第 120 刻复核并一次生效。此时长是实验参数，不是统一玩法定值。模拟 60 Hz，即 0.5 模拟秒；当前每刻一帧回放不保证墙钟等长。不是键鼠输入延迟或百艇同时施工测试。[三阶段与限制](GPU_SCENE.md#staged-placement)。
+
+Apple M4，原生 Metal，2560×1440，百艇，`target/place-metal-02`，release SHA-256 `fbb59d998e5fb4b9a67ecaf18ad673807831816f3bd326f036e415060e6e746b`。窗口与远原点离屏各 361 帧、各一笔放置：
+
+| 样本 | 预览 / 候选待命 / 权威提交 / 首次新实景（刻） | 受理刻逻辑结束至提交刻逻辑结束 | 提交刻逻辑结束至绘制端点 | 提交刻渲染准备 |
+|---|---|---:|---:|---:|
+| 窗口 | 90 / 91 / 120 / 120 | 550.44 ms | 5.32 ms（present 返回） | 1.26 ms |
+| 远原点离屏 | 90 / 91 / 120 / 120 | 596.15 ms | 6.36 ms（提交返回） | 1.67 ms |
+
+两组均在 90 刻按现有宏页编译 142 个 Chunk8、2 批、1 波。91–119 刻保留 21,216 B 候选几何，CPU 目标仍为空气，实景仍为 v1。120 刻 CPU 和实景切至 v2，重编 0 块；暖机后无显式编译等待。远原点 90、105、119、120 刻目视见扫描线向上推进后替换为实心方块。端点非屏幕点亮；这两次提前就绪不证明复杂建造也能准时。GPU 迟到、取消与错源分支由设备测试覆盖。即时百艇 Gate 回放 18 次编辑、`32:local` 600 次 Gate 确认均通过原检查器。
+
+```sh
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+cargo build --locked --release --example d1_demo
+out=$(mktemp -d target/placement.XXXXXX)
+demo=target/release/examples/d1_demo
+"$demo" --gs0 --fleet 100 --place-voxel >"$out/window.jsonl"
+"$demo" --gs0 --fleet 100 --place-voxel --offscreen --far-origin --capture-dir "$out/far"
+python3 scripts/check-gs0-placement.py "$out/window.jsonl" "$out/far/evidence.jsonl"
+```
+
+<a id="staged-removal"></a>
+
+### 定刻移除 · 玩家拆除与受损销毁
+
+两条独立 GS0 航线都在主船放置同一格（90 刻受理，120 刻生效，v1 → v2），150 刻开始移除。`--dismantle-voxel` 用 30 刻回收扫描；`--damage-voxel` 注入已达到销毁条件的事件，60 刻内三次红闪，峰值在 150、170、190 刻。时间为 60 Hz 逻辑时钟的实验值，不是墙钟或最终平衡参数。直到截止刻前，权威格和实景仍为 v2；到期一次提交空气并切换 v3。未实现耐久计算、库存返料或多格并发。抢占和重复命中由无渲染器测试覆盖，不是这两条实机航线的输入。
+
+M4 原生 Metal，百艇，2560×1440，`target/removal-metal-01`，release SHA-256 `86fc9698cfea3a54f7c8696c3b0ae0e426598bd26ef81d896f5665fe71fc5e99`。每个样本 361 帧：
+
+| 移除动作 | 预编译 / 隐藏待命 / CPU 提交 / 实景切换（刻） | 窗口提交刻逻辑结束到 present 返回 | 远原点离屏逻辑结束到提交返回 |
+|---|---|---:|---:|
+| 拆除 | 150 / 151 / 180 / 180 | 5.41 ms | 6.27 ms |
+| 受损销毁 | 150 / 151 / 210 / 210 | 4.57 ms | 7.54 ms |
+
+四次移除均在 150 刻预编译 142 个 Chunk8，待命候选 21,104 B；之后扫描、红闪及移除当刻无重编，暖机后无显式编译等待。远原点原尺寸裁切目视确认扫描下移、三个红闪峰值和间隔原色，截止刻旧方块消失。各端点仅单次观测，不是屏幕点亮时间。检查器另复验新旧放置三份证据，九类错误注入均被拒绝。原即时 Gate 航线 18 次编辑正常。
+
+```sh
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+cargo build --locked --release --example d1_demo
+out=$(mktemp -d target/removal.XXXXXX)
+demo=target/release/examples/d1_demo
+for op in dismantle damage; do
+  "$demo" --gs0 --fleet 100 "--$op-voxel" >"$out/$op.jsonl"
+  "$demo" --gs0 --fleet 100 "--$op-voxel" --far-origin --offscreen --capture-dir "$out/$op"
+  python3 scripts/check-gs0-placement.py "$out/$op.jsonl" "$out/$op/evidence.jsonl"
+done
+```
+
+<a id="fleet-orders"></a>
+
+### 百艇三阶段事务 · 到期同步、满波预编译与按期分摊
+
+同一 权威脚本（`b462386:examples/d1_demo/demo/gs0/placement/fleet.rs`）、百艇工业港、同一镜头和动画。4×4 顶板跨两宏页，逐艇预备精确 CPU 快照，到期原子提交 16 格。每轮 400 次生效、6,400 格变更。三组仅改变 GPU 构建调度，不延迟权威写入。和 T8.1 每刻即时改写 600 刻的负载不同，不能按 FPS 直接对比。
+
+| 受理刻 | 操作与冲突 | 到期刻 → 生效艇数 |
+|---|---|---|
+| 60 | 全部放置一层 | 90 → 100 |
+| 120 | 34 拆、33 致毁、33 加盖；130 刻 9 笔拆除被致毁取代，140 刻全部 42 艘致毁艇再次受击，不续期 | 150 → 58，180 → 33，190 → 9 |
+| 210 | 67 补回第一层、33 拆第二层 | 240 → 100 |
+| 270 | 全部红闪三次，致毁 | 330 → 100 |
+
+Apple M4 Metal，2560×1440 FIFO，同一 release 程序 `target/orders-metal-02/d1_demo`，SHA-256 `66855a0c619a3afdf987d401752bb932e9fd5546eb70cf4578cefb9f6e3c47d7`。六轮正反序，每轮 361 帧；下表是两轮各自统计的范围，帧间隔取 360 个相邻端点，分位数用最近秩。生效端点为逻辑处理完成至该帧 `present()` 返回，不是扫屏；每轮只有六个生效帧，报每轮最大值，不按艇重复计样本。
+
+| 指标 | 到期同步 | 满波预编译 | 按期分摊 |
+|---|---:|---:|---:|
+| 帧间隔 p50 / ms | 17.65–17.70 | 17.68–17.70 | 17.65–17.67 |
+| p95 / ms | 20.08–20.28 | 20.30–20.77 | 19.40–19.72 |
+| p99 / ms | 66.56–68.16 | 32.73–37.73 | 24.59–26.38 |
+| 最慢帧间隔 / ms | 98.05–103.24 | 47.92–48.42 | 25.88–29.29 |
+| 生效至呈现调用返回最大 / ms | 85.65–90.88 | 5.49–8.02 | 6.08–6.94 |
+| 受理帧主机准备最大 / ms | 1.19–1.22 | 16.12–16.76 | 6.24–9.46 |
+| 暖机后显式编译等待次数 | 25–27 | 0 | 0 |
+| 每轮批数 / 波数 | 800 / 29 | 818 / 29 | 810 / 95–96 |
+| 每轮编译 Chunk8 | 24,040 | 24,572 | 24,340 |
+| 最小待命提前量 / 刻 | — | 20 | 8 |
+
+满波把慢帧移到受理后（两轮最慢均在 62 刻）。[分摊规则](GPU_SCENE.md#独立实体的按期准备)用更多小波降低尾延迟，实测每刻最多 10 批。满波在撤单前已做完 9 艘的 18 批；分摊仅多做 10 批。两种预编译的待命几何峰值均为 683,888 B；含暖机的工作区与几何记账峰值分别为 134,015,964 B 和 7,946,096 B，并非物理显存上限。仍不满足稳定 60 FPS；每模拟刻一帧，不证明独立 60 Hz 输入下持续服务能力。
+
+另跑远原点分摊离屏（只计至渲染提交返回）。七轮合计 2,527 帧、2,800 次版本按期切换，未早显、未逾期；预编译组生效帧零编译、全程暖机后零显式编译等待。目视检查 `far/stages.png` 原尺寸局部：59/75/90/135/150/270/325/330 刻依次为裸顶、全息、实体、回收扫描、裸顶、红闪、恢复原色、消失。八类错误证据注入均被拒绝。另复跑单格三动作、即时 Gate、真实大岛加载。即时 Gate 与全岛仍保持独立入口。
+
+```sh
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+cargo build --locked --release --example d1_demo
+out=$(mktemp -d target/orders.XXXXXX)
+demo=target/release/examples/d1_demo
+for run in sync1 burst1 paced1 paced2 burst2 sync2; do
+  case "$run" in
+    sync*) mode=--fleet-orders-sync;; burst*) mode=--fleet-orders-burst;; *) mode=--fleet-orders;;
+  esac
+  "$demo" --gs0 --fleet 100 "$mode" > "$out/$run.jsonl"
+done
+"$demo" --gs0 --fleet 100 --fleet-orders --far-origin --offscreen --capture-dir "$out/far"
+python3 scripts/check-gs0-orders.py "$out"/*.jsonl "$out/far/evidence.jsonl"
+```
+
+<a id="workshop"></a>
+
+### 第一人称体素工坊 · 同实体订单与 T8.2 精确增量
+
+```sh
+cargo run --locked --release --example workshop
+```
+
+[工坊入口](examples/workshop.rs) 使用独立的原生窗口。甲板、货箱、吊机和周边小岛都在同一个可编辑体素实体内；不模拟碰撞，不存盘，退出重开恢复初始场景。中文 HUD 由 cosmic-text 排版和栅格化，内嵌 Noto Sans SC 字体子集，不依赖系统字体或抓帧目录。
+
+| 输入 | 行为 |
 |---|---|
-| `cargo test -p voxel --lib` | 全绿（160） |
-| `cargo test -p voxel_render --lib` | 全绿（112，含 abi 12 + source_heap 33；切片一 73 基线上 +39） |
-| `cargo test -p voxel_render --lib gpu::` | 46 passed（abi 12 + source_heap 33，新增 4 加固测试） |
-| `cargo test -p voxel_render --lib wgsl` | 2 passed（旧 voxel.wgsl + 新 5 模块） |
-| `cargo test -p voxel -p voxel_render --all-targets` | 全绿（voxel 160 / voxel_render 112 + perf_determinism 1） |
-| `cargo clippy -p voxel -p voxel_render --all-targets -- -D warnings` | 零告警 |
-| `rustfmt --check --edition 2024 gpu/source_heap.rs gpu/abi.rs` | 通过（全仓 `cargo fmt --check` 有 pre-existing 格式债，非本切片引入） |
+| 左键进入 / Esc 释放 | 鼠标转向。拖框时单击左键只取消选区，不退出飞行。Esc、失焦、打开面板或换框选模式也会取消未提交的拖框，不撤销已受理的操作。 |
+| WASD、空格 / Ctrl、Shift | 按相机朝向水平移动（俯仰不影响高度）、上升 / 下降、按住加速。左右 Ctrl 和 Shift 均可用。 |
+| L | 切换实体三角线框叠加，默认关闭。黄色为合并矩形的三角边（含对角线），品红为模板三角边；不影响框选、动画或编辑。 |
+| O | 切换工坊 SSAO，默认开启。只调节实体环境光，独立于 L；全息动画、准星和面板在合成后绘制。 |
+| 未按右键时滚轮 | 默认空手，循环切换放置、拆除；反向滚动逆序切换。 |
+| 放置时按住 Tab | 左键分别选择 13 种材质和 4 种形状（方块、斜坡、外凸角、内凹角），松开 Tab 回到视角。同一形状只占一张卡片。 |
+| 放置时 R / F / G | 斜坡和两种角块默认底面贴合准星所指的面，换面保留转角。R 绕底面转 90°；F 按 −Z、+Z、−X、+X、−Y、+Y 切换并固定底面；G 恢复自动贴面。建造库和拖框中均可操作，不改变选区。每种异形块有 24 种姿态，方块无朝向。 |
+| 空手或拆除时 R | 回到初始视点，不清除建造。 |
+| 右键点按 | 放置在命中面外侧的相邻格，拆除命中格。按下时锁定起始格和命中面，移过棱边不会跳面。 |
+| 按住右键约 0.2 秒后拖动 | 顶面和底面水平框选，侧面沿对应墙面垂直框选。松开右键提交；预览显示格线、XYZ 尺寸、层数及排除占用或冲突后的可编辑格数。 |
+| 按住右键滚动 | 上滚加层、下滚减层，建造向外，拆除向内。水平框选调高度，垂直框选调深度。不必等到长按生效，快速滚动后松手可直接建柱或打孔。每笔从一层开始，减至一层停止，不反向越过起始面。触控板按位移累积，松开右键后同一手势的惯性滚动不会切换工具。 |
+| 放置或拆除时 V | 在自动、固定垂直、固定水平之间循环。可在地面上直接立墙；强制换轴时按视线确定朝向，底面仍独立控制。三种模式都能滚动调层数。 |
 
-切片一关键决策（写入仓库记忆 `voxel-render-phase4-slice1.md`）：
+同材质凹槽对照：`cargo run --locked --release --example workshop -- --capture-ao target/workshop-ao-check`（指定新目录）。比较 `recess-off/on`、`side-off/on` 与 `yard-off/on`，另有 `wire` 叠加。工坊以半宽半高采样反向深度，8 个方向各取近远两点，半径 0.375 m；用深度和法线做 3×3 保边上采样。2560×1440 时 RGBA16F 中间纹理约 7.03 MiB。无时间历史，不处理屏外或深度层后方的遮挡，也不替代方向光阴影。关闭时跳过遮蔽 pass，保留中间纹理供再次开启。D1/GS0 和体素示例共用这一实现，默认开启。
 
-- **`voxel` 侧加 bytemuck 依赖 + `RecordWords` 派生 Pod**：避免在 abi.rs 重复定义薄包装；`RecordWords` 已是 `#[repr(C)] { lo, hi }` 8B，派生 Pod 后 `bytemuck::cast_slice` 直接可用。bytemuck 是纯内存布局标记库，不违反 renderer-neutral 契约
-- **`gpu/abi` 是 CPU/WGSL POD 唯一权威**：位段常量组以 abi.rs 为单一来源，codec.rs 的 encode/decode 不变；WGSL 内硬编码数值 + `// 对应 gpu::abi::<NAME>` 注释对齐，漂移由 abi 测试 + 未来上传代码锁定
-- **WGSL 文件自包含**（naga 30 不支持跨文件组合）：每个文件独立 parse + validate；共享 struct 按 abi 字段顺序重声明
-- **G4 选 plane 粒度**（`@workgroup_size(1)` + `let plane = id.x`）：与 G2 计数粒度一致，符合 PLAN §9.4 "RunMerge 首版一个 workgroup 处理一个 plane"；若 mesher 切片改用 tile 分片，binding 布局不受影响
-- **`TaskCount{value:u32}` uniform 占位**：stats/merge_count/merge_emit 三文件统一 binding 布局，mesher 切片需新增 Rust 侧 `GpuTaskCount` POD
-- **G0 coverage_words 竞态**：PLAN §9.3 示意已知竞态，mesher 切片须固定单写者映射（每字唯一 invocation 或固定单写者映射）
+[笔刷](src/workshop/brush.rs) 的准星射线范围为 16 m，按真实坡面与角形判定；斜面以逻辑姿态的局部上轴确定邻格与框选方向。面内每轴至多 128 格，厚度 1–64 层，单笔至多 32,768 格。放置跳过已有格，拆除跳过空格，重叠预约不重复受理。放置和拆除先显示约 0.5 秒扫描动画，再写入权威模型。一个 32³ 块中第 33 种非空状态与材质组合会触发索引升级，不再拒绝合法笔刷。详见[同实体订单与精确脏块](GPU_SCENE.md#precise-edits)。
 
-## Phase 4 剩余子切片
+**实机检查。** Apple M4 / Metal，`--window-check` 在 1280×800 原生窗口验证 17 个选项的中心命中、73 个实体状态可达、侧面自动贴合、快速增减层、左键取消、拖框换向以及斜坡放置和拆除（版本 1 → 3）。自检直接调用应用事件，不注入系统输入，不代替人工体验鼠标锁定、触控板和 Tab 手感。
 
-切片一+二已完成（ABI/WGSL 框架 + SourceHeap）。剩余 Phase 4 工作按依赖顺序细分（每切片独立验收，依赖前一切片）：
+`--capture-dir 新目录` 在 2560×1440 离屏完成单格、水平片、垂直坡面、立体放置与立体拆除五笔，逐绘制帧核对权威版本，最终为 6。共 13 张关键帧：`wall-default`、`wall-turned`、`wall` 展示同一 13×1×7 选区的 −Z / 0°、−Z / 90°、−X / 90°，`library-oriented` 展示对应卡片；`side-place` 和 `side-remove` 对照同一侧面向外建造和向内拆除，均为 7×3×3、可编辑 63 格，只预览不提交。离屏回放限制两帧绘制在途，关键帧每批至多八张；交互窗口不加入这些等待。
 
-### 切片三：workspace 与 G0-G6 RunMerge 编排（`gpu/workspace.rs` + `gpu/mesher.rs`）
+**事务派生动画。** `--capture-transactions` 全程空手，无绘制指令以外的动画控制，直接提交权威修改。Metal 离屏 0–118 刻逐格、逐帧检查：第 1 刻受理整墙 256 格，第 31 刻写入；第 40 刻全墙拆除，第 50 刻中央 64 格改由致毁事务接管，第 55 刻重复命中未续期。第 70 刻两侧 192 格一起拆除，中央 50/70/90 刻为红闪峰值，第 110 刻才移除。目视确认同一条扫描线跨过两侧，中央无旧扫描。原笔刷 104 格铺面由一个事务驱动；单格三动作与百艇分摊 400 笔回放均通过。这里的 `pending` 计数为事务数而非体素数。
 
-**目标**：打通 GPU 区域平面重建闭环，G0-G6 全 pass 编码，RunMerge 输出与 CPU oracle 覆盖等价。
+**精确更新对照。** 同一 release 二进制、Metal 离屏、百艇 `100:seam`、无 Gate、不加载岛，每组 600 编辑刻，960,000 格变化。以下来自 `target/precise-ab-01/checked.ndjson`，每种配置各一轮；终点为渲染提交返回，不是扫描输出。
 
-落点：`crates/voxel_render/src/gpu/workspace.rs`（新增）、`crates/voxel_render/src/gpu/mesher.rs`（新增）、`gpu/mod.rs` 追加模块声明、5 个 WGSL 文件填充实际逻辑。
+| 指标 | 整宏页 | 精确增量 |
+|---|---:|---:|
+| 必要 / 实编 Chunk8 每刻 | 200 / 6,010 | 200 / 200 |
+| 编译批次 / 波次每刻 | 200 / 7 | 1 / 1 |
+| 重编放大 | 30.05× | 1.00× |
+| 编辑期吞吐（刻/秒） | 19.666 | 56.271 |
+| 帧间隔 p50 / p95 / p99（ms） | 50.263 / 54.767 / 61.048 | 17.247 / 23.630 / 26.091 |
+| 显式编译等待次数 | 4,110 | 600 |
+| 编辑期工作区峰值（B） | 58,633,216 | 6,259,476 |
+| 整场几何记账峰值（B） | 7,939,760 | 7,965,904 |
 
-工作：
-1. `Workspace`：面键网格 + 覆盖位图 + 计数 scratch（`STORAGE`，工作波次复用，按固定波次分配而非永久）
-2. `Mesher`：G0-G6 compute 编排，单 `CommandEncoder` 顺序提交；bind group 按 pass 切换
-3. G0 清空 + 条带展开：**修复 G0 coverage_words 竞态**（固定单写者映射，每字唯一 invocation）
-4. G1 统计 + mode 选择：按 density 阈值在 `MERGE_MODE_RUN_MERGE`/`CANONICAL_GREEDY` 间核定（首版可恒选 RunMerge，Phase 5 引入 CanonicalGreedy GPU 路径）
-5. G2 计数、G3 稳定前缀和、G4 emit：RunMerge 行内极大段 + 纵向合并，等离子体不补逻辑（CanonicalGreedy GPU 留 Phase 5）
-6. G5 族段压紧、G6 状态/溢出输出（构建代描述符，indirect args 占位，DrawIndirectArgs 写入留 Phase 7）
-7. 固定容量：溢出只设 `GpuBuildStatus.overflow`，拒绝提交，不污染 active（本切片无 active，仅 build buffer）
-8. 填充 5 个 WGSL 的实际算法（骨架 early return 替换为真实逻辑）
+另验 `target/precise-01` 的 1:local、10:spread、32:seam、33:local、100 三布局、百艇跨页加大岛与远原点抓帧，共九轮。每轮前台均为每刻一批、放大 1.00×，包括后台加载在内工作区记账峰值 134,184,860 B、几何记账峰值 13,358,016 B。不是完整 36 组复测，不能把同步路径的每刻等待或离屏吞吐解释成稳定 60 FPS。工坊本身用动画窗口跨帧准备，不走该即时基准的每刻等待。
 
-完成条件：跨区块长墙 GPU 面键网格连续；GPU RunMerge 输出与 CPU oracle 覆盖等价；计数/前缀和/发射不使用竞争式原子决定记录顺序；固定容量不足只产生 overflow。
+```sh
+unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+cargo build --locked --release --example workshop --example d1_demo
+out=$(mktemp -d target/workshop.XXXXXX)
+target/release/examples/workshop --window-check
+target/release/examples/workshop --capture-dir "$out/frames"
+target/release/examples/workshop --capture-transactions "$out/orders"
+demo=target/release/examples/d1_demo
+"$demo" --gs0 --fleet 100 --edit-pressure 100:seam --offscreen > "$out/macro.jsonl"
+"$demo" --gs0 --fleet 100 --edit-pressure 100:seam --offscreen --precise-edits > "$out/precise.jsonl"
+python3 scripts/check-gs0-pressure.py "$out"/*.jsonl
+```
 
-### 切片四：headless 读回测试框架 + CPU oracle 覆盖等价
+## 历史记录：CPU MeshCell 构建与 GPU 光栅化
 
-**目标**：建立 headless wgpu 读回测试，验证 GPU 输出与 CPU oracle 逐矩形对照（PLAN §14.3 `gpu_*` 测试矩阵）。
+以下 GS0.1–GS0.4 的时间、内存、CPU 发布和像素检查都属于旧路径。本节命令仅在历史版本（如 `0237cb8`）可用；当前版本拒绝 `--legacy-meshcell`、`--headless` 和旧 CPU 实验参数。这些章节里的“默认”和“下一步”指当时的决定。
 
-落点：`crates/voxel_render/src/gpu/mesher.rs` 内测试模块或 `tests/gpu_readback.rs`（新增集成测试）。
+### GS0.1 · 运动船舱回放（开发验证）
 
-工作：
-1. headless 适配器创建：`Instance::new(InstanceDescriptor::new_without_display_handle())` + `request_adapter(compatible_surface=None)` + `request_device`（参考 `bootstarp_render/src/graphics.rs`）；无 Vulkan 适配器时测试失败（用户已批准硬性要求真实 GPU）
-2. `test_device_or_skip` 工具函数：探测 Vulkan adapter，失败则 panic（非 skip，按用户决策）
-3. 读回辅助：`buffer.slice(..).map_async` + `device.poll(Maintain::Wait)` 同步等待
-4. 测试用例：`gpu_expand_matches_cpu_plane_grid`（G0）、`gpu_run_merge_matches_cpu_coverage`（RunMerge 覆盖等价）、`gpu_order_is_stable_across_repeated_runs`（V9 确定性）、`gpu_overflow_rejects_generation`（V6 容量）、`gpu_conflict_sets_diagnostic`（重复写入诊断）
+复用 D1 的 MeshCell、G-Buffer 与基础着色。[船坞样板](assets/gs0/shipyard.scene)使用完整体素搭建运输船与固定码头；舷窗和货门是实际开口，不代表玻璃、机械关节或玩家碰撞已实现。相机按船体局部坐标回放，船以 4 m/s 平移并以 0.025 rad/s 偏航；这是近景编辑对照，不是 40 m/s 飞行或 80 m/s 交会压测。
 
-完成条件：所有 `gpu_*` 测试通过；GPU 与 CPU oracle 覆盖逐 cell 一致；同网格多次构建输出逐字节相同；溢出只设状态不裁剪几何。**Phase 4 完成定义**：切片二三四全部通过，STATUS 移至"Phase 4 完成"。
+```sh
+cargo build --locked --release --example d1_demo
+# 历史船坞窗口回放
+scripts/run-with-vulkan.sh target/release/examples/d1_demo --gs0 --legacy-meshcell
+# 真实 GPU 离屏，无窗口呈现。每次采集指定新的目录，保留首次失败。
+out=$(mktemp -d "$PWD/target/gs0-run.XXXXXX")
+scripts/run-with-vulkan.sh target/release/examples/d1_demo --gs0 --legacy-meshcell --offscreen --capture-dir "$out"
+# 独立检查已采集的四张舱壁画面，不重新运行 GPU
+GS0_CAPTURE_DIR="$out" cargo test --locked --release --test gs0_pixels gs0_gpu_capture_pixels -- --ignored --exact --nocapture
+```
 
-## 下一步（Phase 4）
+固定 60 Hz 逻辑时间，tick 0–360。相机经船尾货门入舱，在 115–248 锁定右舷。编辑区横跨 `x=32` 和 `y=0` 两条边界，涉及四个 MeshCell。观察 tick 115 完整舱壁、120 首挖后在 144 的小洞、150–165 连续扩孔后在 185 的大洞、210 修复后在 240 的完整舱壁。关键帧按时采集，不等构建完成再补拍。
 
-按上方"Phase 4 剩余子切片"顺序推进：切片三（workspace + mesher G0-G6 RunMerge）→ 切片四（headless 读回 + CPU oracle 覆盖等价）。
+完整采集产生逐帧 `evidence.jsonl` 与 8 张 2560×1440 无损 RGB8 sRGB PPM。选中帧另行提交复制，最多占用 112.5 MiB 读回缓冲，结束后才映射并写盘；目标文件系统须支持同目录硬链接。测时不带 `--capture-dir`，不复制关键帧，JSONL 输出到标准输出。可用 `--frames N` 截取前 1–361 帧；`--far-origin` 在远原点复跑。
 
-切片二已就绪的契约供切片三消费：`SourceHeap` 的 4 个 buffer getter + `SourceUpload.plane_tasks`/`segment_begin/count` + `GpuTaskCount`/`GpuMergeKey`/`GpuTemplateInstance` POD + fixed 容量溢出语义。
+比较时区分逻辑版本、CPU 发布、GPU 绘制列表中的 Cell 产物版本和像素结果，不能以提交成功替代可见性验证。离屏提交不是 `present()`，窗口 `present()` 返回也不代表屏幕已显示；限速帧间隔不是 GPU 耗时。当时 `--headless` 仅验证 D1 的 CPU 路径。该切片不代替 [GS0 完整退出条件](GPU_SCENE.md#gs-roadmap)。
 
-CPU oracle（`build_region_surface` + `merge_plane`）已就绪，作为 Phase 4 切片三/四 GPU 输出的覆盖等价与逐矩形对照基准。
+**实机记录**（场景 v1，FNV-1a 64 `8e25a37977214017`；Apple M4，Vulkan / MoltenVK 1.4.2，release）：窗口、近原点离屏、远原点离屏各完成 361 帧及 8 张采集。预热后 tick 0–119 纯运动的几何上传为 0 B；tick 115 / 144 / 185 / 240 的逻辑、CPU 几何和四个受测 GPU Cell 版本分别为 1 / 2 / 18 / 19，四阶段像素检查通过。扩孔第一条边只影响 +Y 侧，旧侧产物复用是预期行为。窗口和近原点离屏的固定目标逐字节一致，未测 GPU 时间或扫描输出。
 
-## 已知坑（勿重犯）
+**已搁置，不阻塞后续工作**：GS0.1 的近远原点对照在 tick 300 有一个肉眼未察觉的差异像素（零基 `257,105`）。保留原始采集，不为此调整镜头、增加几何复杂度或安排专项排查。优先处理正常游玩中可见的缺陷、编辑响应与规模问题。
 
-- 瓦片/区块换算：一律用 `TILE_SHIFT` 或 profile 常量，禁止硬编码位移；`TILE_SIZE` 改动须复核全部坐标断言（见仓库记忆 `voxel-render-tile-greedy.md` / `voxel-render-phase0-refactor.md`）
-- 轴向面层上界是区域体素长度（256），不是区块内层（32）
-- 存储层 `RegionKey` 与渲染 `RegionProfile` 语义分离：未来渲染 profile 改变时，渲染代码用 `DefaultRegionProfile`，不得借用存储层 `I3Ops::region()`
-- **互补半格判定必须用开内部（`contains_open`）**：闭合采样把共享边界（斜面接触面对角线）计为重叠，`DISJOINT` 漏判 → 互补降级为 Partial
-- **SIMD 双车道共享索引只采样块对角线**：u/v 都是 8 车道向量时 lane-wise 求交只覆盖 8×8 块的 8 个对角点（1152/9216）。覆盖类位（DISJOINT/UNION_FULL）会漏采，必须一轴车道 + 另一轴标量外循环
-- **增量缓存键表禁止追加式累积**：`MergeKeyId` 只在批次内有意义；按“已见过的键”累积会让新键改变既有 ID，旧行仍持旧编码 → 增量与全量逐字节不一致。Phase 2 用 256 材质固定键空间；引入可变渲染属性时必须改为带 provenance 的行缓存并在批次提交时整体重编码
-- **全量回退必须重建目标快照全部非空区块**：只重放脏块任务会丢失未变化区块；同时必须清空旧行/模板（历史淘汰中已删除的区块没有任务可销行）
-- **脏 AABB 投影禁止三维笛卡尔切分**：角点编辑会被切成 27 个任务（含棱/对角邻居）。正确做法是中心区块 + 6 个正交邻居各一格边界 slab
-- **IR 坐标为区域局部**（层 ∈ [0, REGION_VOXELS]，负区域不产生负层）；`RegionKey::encode` 接受区域坐标，不能对其再次调用 `block→region` 换算
-- **`unpack_plane_segment` 行表项偏移必须 `>= table_end`**（N+1）：损坏段若把行表项偏移指回行表区内部，会把行表区当记录解出；防御校验一律返回 `None`
-- **`plane_surfaces` 的行表与 sidecar 必须成对同键排序**（`(row, owner_block.x, owner_block.y, owner_block.z)`）：不得行表与来源各自排序（分叉）或按 row 去重——同 row 跨区块多条是常态
-- **`CanonicalGreedy` 锚点顺序 = row→column 扫描发现顺序**：输出顺序不得依赖 `HashMap` 迭代，否则同一网格多次构建输出不稳定
-- **负区域**：`RegionKey` 偏置编码支持负坐标，但 IR 层仍是区域局部 `[0, 256]`；`templates_for_region` 用 `REGION_SHIFT` 算术右移（负区块 floor）推导，不得借用存储层 `I3Ops::region()`
+### GS0.2 · 工业航道与独立载具（开发验证）
+
+对照问题：在同一条航道、同一相机和同一组挖掘操作下，从单船扩展到百船时，玩家多久能看到改动，代价主要发生在哪个阶段？`--gs0` 仍是原船坞；增加 `--fleet 1|10|100` 才选择新负载。三个档位均包含一艘主船，另有独立的固定港口，不把港口计入船数。主船沿 +Y 以 40 m/s 行驶，对向运输艇以 40 m/s 驶来，相对速度 80 m/s。6 秒模拟时间内主船前进 240 m。载具总数、进入绘制列表的载具数、实际像素可见性是三个不同指标。
+
+[工业港资产](assets/gs0/harbor.scene)包含 80 m 长的双岸装卸区、跨航道龙门和双浮筒运输艇。港段首尾拼成一座 480 m 的港口，避免为绕过单实体上限切出内部面。吊具最低 16.5 m，最高层艇顶不超过 15 m。按写盒触及的 32³ 块去重，港口为 6 × 1,091 = 6,546 块，高于普通场景默认的 4,096。加上主船和 99 艘运输艇，触及上界为 8,164 块。只有新负载调整元数据计数上限；不增加 CPU 场景的 512 MiB 字节预算、GPU 几何池的 256 MiB 上限或每帧 4 MiB 几何上传预算。触及块数不等于非空块数或绘制 Cell 数。
+
+**测量约定**：使用 release、固定 2560×1440，暖机之后才跑 tick 0–360。无查询与 GPU 时间戳两组均不采集图片，窗口与离屏分开统计。每次运行单独算分位，不跨批拼接；限速后的帧间隔不是无上限吞吐。百船指独立载具负载，不代表多岛、机械、光照或完整 GS0 已验收。
+
+**复跑**（仓库根目录，使用新输出目录；同一后端三档按正序无查询、反序带查询运行）：
+
+```bash
+cargo build --locked --release --example d1_demo
+(
+  set -eC
+  out=target/gs02-local-01
+  mkdir "$out"
+  demo=target/release/examples/d1_demo
+  unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+  # macOS 默认 Metal；其他平台显式选择硬件 Vulkan。
+  run() {
+    if [ "$(uname -s)" = Darwin ]; then "$demo" "$@";
+    else scripts/run-with-vulkan.sh "$demo" "$@"; fi
+  }
+  for n in 1 10 100; do
+    run --gs0 --legacy-meshcell --fleet "$n" --offscreen > "$out/control-$n.jsonl"
+  done
+  for n in 100 10 1; do
+    run --gs0 --legacy-meshcell --fleet "$n" --offscreen --gpu-timing > "$out/timed-$n.jsonl"
+  done
+  run --gs0 --legacy-meshcell --fleet 100 > "$out/window-100.jsonl"
+  # 单独在 Vulkan 上采集，不能混入时间戳或无采集成绩。
+  scripts/run-with-vulkan.sh "$demo" --gs0 --legacy-meshcell --fleet 100 --offscreen --capture-dir "$out/frames"
+  GS0_CAPTURE_DIR="$PWD/$out/frames" cargo test --locked --release --test gs0_pixels -- --include-ignored
+)
+```
+
+离屏端点是 `submit()` 返回，窗口端点是 `present()` 返回，均非显示器扫描输出。`--gpu-timing` 与 `--capture-dir` 互斥。设备联合区间包括场景绘制、Resolve 和可选窗口 blit，不含 `prepare` 中排队的几何上传。按帧使用独立查询槽，最后统一读回；同批次检查起始锚点、时间顺序及交错的 0/1/8 次计算工作量。校准不通过时保留失败原因，GPU 时间为 `null`，不以主机时间填补。回放完成、末帧内容收敛、计时有效应分别检查。
+
+检查每份 JSONL 最后一条 `run_end`：完整回放要求 `status=complete`、`frames=361`、`initial_snapshot_ready`、`last_frame_converged`、`last_render_submission_completed` 均为真。编辑检查 `stats.edit_latency.gpu_draw_list`：`first_covering_observed.elapsed_frames.n=18` 且 `first_covering_unobserved_n=0`；`frame_endpoint_elapsed_ns` 是到对应帧提交或呈现返回，不能与 `elapsed_ns`（主机观察到该次选版）混用。设备计时另需 `gpu_timing.status=valid` 且 `valid_frames=361`。`truncated` 即使末帧已收敛也不能计入完整样本。
+
+**失败样本与处理**：十艇、百艇的首次暖机在后台建页需要 3,804,456 B、剩余 3,514,576 B 时失败；另有 CPU 预检需要 58,176 B、剩余 48,568 B。两者都是 64 MiB 冻结源预算的临时不足。现保留游标、排队起点和重试所需额度，先推进在途页；请求本身超过总限仍报错。相同百艇负载重跑后，101 个实体全部发布非空几何，8,164 个 Cell 在 361 帧内持续驻留，首帧 100 艘进入绘制列表。
+
+另一个故障在同步兼容入口 `Demo::build`，不经过上述后台发现。十艇一次提取 11 页（32 + 32 + 9 × 16 = 208 个 Cell），前九页持有 63,938,760 B，第十页累计申请 67,251,744 B，超过 64 MiB。零原点和 10¹² m 远原点复现相同；提取较慢时，2 ms 软时限提前分批，会掩盖这个错误。同步入口现保留未受理的后续请求，先处理已受理页，释放出足够额度再继续。单页超限仍失败，非阻塞 `schedule` 契约不变。原远原点测试、显式及内部提取的两页回归和单页负例均已通过。
+
+早期空 compute pass 标记在原生 Metal 返回零；Vulkan / MoltenVK 1.4.2 两次未通过 0/1/8 校准，十艇查询另一次在 `MVKCommandEncoder::finishQueries()` 完成回调发生 SIGSEGV，同一程序无查询对照完成。该栈只能定位崩溃位置，不能确诊驱动根因。现于创建查询资源前拒绝 macOS Vulkan 计时，实机十艇 30 帧返回 `unsupported`。改用真实渲染边界后，原生 Metal 首轮十艇试跑最后一个校准槽为 `[0,0]`；分开提交校准和解析后九槽均有值，但首个零负载探针为 1.48 ms，与单次负载重叠。两批各 30 帧均判无效，不删除失败探针，也不跨后端填补缺测。
+
+**计时边界**：正式帧直接在 G-Buffer pass 开始和最后一个实际渲染 pass 结束处取样，不插入空 pass 或逐帧等待。回放结束后独立预热一次校准管线（两次绘制、一次计算、不占查询槽），再执行 0/1/8、8/0/1、1/8/0 三组，最后单独解析并回读查询。三次批末等待共用 10 秒时限；九个探针全部参与判定，不自动重试。
+
+**编辑口径**：沿用 GS0.1 的首挖、16 次逐边扩孔与一次修复，零准备窗口。分别看精确版本和后继版本已包含该次挖掘的情况；修复不能作为挖掘曾经显示的证据。按已发布的四个 Cell 产物向量追踪 GPU 选版，不能要求无改动的 Cell 一起换版本。每组只有 18 个编辑事件，最近秩 p95 / p99 在这个样本量下均为最大值。重点看逐次明细、未完成数和停手后的帧差。
+
+**内存口径**：同一帧内合计几何 active / building / retired，再取峰值；arena 是包含空闲空间的后备缓冲容量，不与其中的几何重复相加。另列 uniform 和固定附件。当前 [G-Buffer](crates/voxel_render/src/gpu/gbuffer.rs) 三色一深为 20 B/px，固定输出另 4 B/px，共 88,473,600 B（84.375 MiB），不含窗口交换链、驱动开销和可选读回。以上是资源账面字节，不是物理显存读数。
+
+**慢帧定位样本（Apple M4 / MoltenVK 1.4.2）**：背压修复版 `9b080627ff91`，离屏、无采集、无查询、单次正序。1 / 10 / 100 船的帧间隔 p99 分别为 45.65 / 42.00 / 178.17 ms。百船最慢的八帧全部在进入船尾货门前后（tick 37–54），早于首挖。该段主机 `submit()` 中位数分别为 32.00 / 33.59 / 133.35 ms，三档几何上传均为 0 B。百船该段绘制 Cell 中位数 6,326，比开场 tick 1–25 的 6,709 更少，提交中位数却高于开场的 72.42 ms。保留两个镜头做对照；现有证据不能把等待归因于几何重建、绘制数量或 GPU 执行中的某一项。此组不与其他后端的结果合并。
+
+#### GS0.2 实测基线 · Apple M4 / 原生 Metal
+
+release 二进制 SHA-256 `7e43c5d457149ae5515ca3e4d5ec43c80d5a03c5fefbb9832b436c6472f2a741`，rustc `1.102.0-nightly (5989b83b1 2026-12-03)`，依赖锁 `e8fb8a0e8a6d`。按上面顺序各跑一次，不作平台达标或档位间小差异的统计推断。三档初始非空块 / 体素分别为 6,580 / 29,370,353，6,724 / 29,729,813，8,164 / 33,403,793。每档开场全部载具进入绘制列表。百船为一艘主船加 99 艘独立建模、货物几何各异的艇，不是共享几何测试。
+
+下表时间为 **p50 / p95 / p99，单位 ms**。每行 CPU、帧间隔和编辑端点来自同一组**无查询**离屏样本；最右两列来自该档另一次**有查询**离屏样本。每组 361 帧、360 个帧间隔，编辑端点为首次包含操作效果的绘制帧 `submit()` 返回。GPU 联合区间三档各 361 帧有效，不含上传和 `present()`。
+
+| 船数 | CPU prepare | CPU 编码 | CPU submit | 帧间隔 | 编辑端点 | 有查询帧间隔 | GPU 联合区间 |
+|---:|---|---|---|---|---|---|---|
+| 1 | 7.02 / 15.12 / 16.95 | 0.91 / 2.79 / 3.41 | 2.06 / 5.10 / 5.52 | 18.67 / 23.62 / 26.85 | 122.43 / 180.00 / 180.00 | 18.56 / 22.56 / 25.94 | 2.67 / 4.46 / 5.04 |
+| 10 | 6.89 / 14.55 / 15.54 | 0.82 / 2.36 / 2.62 | 2.06 / 4.98 / 5.37 | 18.71 / 22.50 / 24.38 | 115.75 / 172.40 / 172.40 | 18.75 / 22.81 / 25.84 | 2.84 / 4.56 / 4.92 |
+| 100 | 7.73 / 19.46 / 20.69 | 1.12 / 3.32 / 3.79 | 2.42 / 6.67 / 7.01 | 18.51 / 29.26 / 30.29 | 113.97 / 166.45 / 166.45 | 18.53 / 28.42 / 29.09 | 2.55 / 5.62 / 6.17 |
+
+无查询离屏三档同帧在用几何峰值为 3,424,512 / 3,513,088 / 4,403,968 B，arena 容量峰值为 4 / 4 / 6 MiB，uniform 驻留峰值为 949,248 / 970,416 / 1,177,920 B。三档首挖前几何上传均为 0 B；不要把它读成没有其他上传。
+
+**百船窗口**（无查询，2560×1440，零跳帧）：帧间隔 17.71 / 29.76 / 30.97 ms。18 次编辑均进入绘制列表，其中 7 个精确版本、11 次由后继版本保留操作效果。逻辑到 CPU 发布为 3–7 帧，18 次均在发布后再过 1 帧进入绘制列表。逻辑到 `present()` 返回为 109.86 / 145.50 / 145.50 ms（6 / 8 / 8 帧）。首挖 120→124、停挖 165→170、修复 210→214，分别为 74.85、91.63、75.73 ms。独立 Vulkan 采集通过原四阶段像素检查。三档配对、窗口与采集共 8 组，2,888 帧的四单元激活向量均可对应此前或当帧的 CPU 发布快照。
+
+**GS0.2 瓶颈线索**：百船窗口 82/361 帧仅 `prepare` 就超过 16.67 ms；tick 37–54 其中位数 19.22 ms，帧间隔中位数 28.83 ms。此段每帧绘制 Cell 中位数为 6,326，几何上传为零，但逐 Cell 的 uniform 写入（旧版 `crates/voxel_render/src/gpu/scene.rs`）为 6,326 × 144 B。
+
+### GS0.3 · 小编辑响应与外景准备成本（开发对照）
+
+**不改变场景的两项实验**：第一项只改变渲染端处理小编辑的时机，不能让权威逻辑等待网格或 GPU；第二项先分测 `prepare`，再按测量结果选择减少主机成本的办法。输入仍为 GS0.2 的 1 / 10 / 100 船、相同局部镜头、真实跨块挖掘和修复、18 次零准备窗口操作、每次 361 帧。原 D1、船坞与未指定实验开关的工业港作为基准。M4 用于开发，不代替两款目标桌面显卡验收。
+
+**起点与判据**：本轮开始时 Cargo 确认的本地 release 为 `00a0a1b760a5`，与 GS0.2 首轮归档的二进制指纹不同，依赖锁与两份场景资产指纹一致。重新测得百船 Metal 窗口的编辑帧差中位数 / 最大值为 6 / 9，端点 111.01 / 164.53 ms，`prepare` p95 为 19.33 ms。正式比较以同一版可执行文件的开关对照为准，不拼接两次结果。
+
+- **编辑**：分别报告逻辑到 CPU 发布、首次包含效果的绘制帧及其端点，核对首挖、连续操作、停手和修复。检查额外的渲染线程等待、帧间隔、几何上传和峰值；小编辑与停手后响应目标 1–2 帧。若丢失操作、跨块部分发布、挤占无关任务或靠增加超额等待换帧差，则不采用。
+- **外景**：预先固定开场 1–25、船尾 37–54、舱内 115–248 三段。逐项时钟只用于归因，不与无探针耗时比较。比较实写次数、字节、准备/提交和帧间隔，检查静止复用、出入视锥、远原点、退役回收。若没有稳定的整段收益，或资源、画质和正确性代价无法接受，则保留旧路径。
+
+#### 首轮定位 · 百船 Metal 离屏（`2443956232e9`）
+
+`--profile-phases` 只用于诊断。每帧在常规 Deferred 推进后观察主船状态；已提交的任务可能在排队、执行或完成待接收，**阶段快照不是线程工时**。首挖在 tick 120 观察到发现任务，121 准备输入，122 等待构建或接收结果，123 CPU 发布，124 进入绘制列表。连续扩孔时，前一批仍在处理，后续事务已排入下一批。这个负载的等待跨越多次宿主轮询，不宜只用单帧的网格更新耗时解释。
+
+`--fast-edits` 仅在逻辑提交后、常规提取前尝试受限的渲染端小编辑（旧版 `src/demo/immediate_edit.rs`）。必须有准确的 CPU 基线和单次事务日志、配置一致、没有该实体的未完页；脏块预筛和扩边后的闭包上限均为 4 个 Cell。只汇合本组 Render 任务，先验证同一冻结组的来源与共享边界，再一起发布成员和实体版本。不符合条件或预算不足则整组交回 Deferred，原后台推进仍执行；不跳过 GPU 上传、完成和选版。
+
+两次**不带分测**的离屏运行中，编辑至 `submit()` 返回的中位数 / 最大值从 117.52 / 178.24 ms（6 / 9 帧）变为 27.06 / 40.92 ms（1 / 2 帧）。快速组 18 次均在当刻完成 CPU 发布并分别进入绘制列表，8 次闭包为 2 个 Cell，10 次为 4 个。代价是渲染线程汇合在内的额外工作中位数 5.96 ms、最大 11.45 ms，计入 `cpu_mesh_update_ns`；整组几何上传由 60,776 B 变为 61,680 B。不是无成本的异步加速。
+
+另一次**带分测**的运行按连续时钟边界累计驻留、视锥与遍历、矩阵与常量打包、常量写入、列表装配、排序六段。开场 / 船尾 / 舱内的常量 `queue.write_buffer` 调用累计分别占对应区段 `cpu_prepare_ns` 的 92.34% / 92.58% / 74.08%；船尾段中位数 6,326 次、17.55 ms。计时含时钟开销及主机停顿，不是 GPU 传输耗时。由此选择测试连续变更区间合并，不整场重传。
+
+#### 批量候选与同版对照
+
+`--batch-uniforms` 用固定槽位（旧版 `crates/voxel_render/src/gpu/scene/batch_uniforms.rs`）绑定同一页的不同区间，不改变矩形或模板着色器的 144 B 输入。同页只合并连续脏槽，首尾之间含对齐填充，最后一条不额外补齐；稳定、不可见或已退役的槽不参与合并。设帧内常量记录数为 `N`、实际写入调用数为 `K`、设备对齐后步长为 `S`，队列实写字节应为 `144 × K + S × (N − K)`，其中独立缓冲按单条调用计。共享 GPU 页最多 4 MiB，另有等量 CPU 镜像；满后新增单元回落独立缓冲。驻留按实际后备页（含空槽）加独立缓冲计，不以共享池上限冒充全部开销。
+
+正式对照用同一 release，百船四组合各独立跑两轮，第二轮反序。未开启分段时钟、截图、GPU 查询的组用于主机比较。窗口的 `present()` 返回与离屏的 `submit()` 返回分别报告。单独的查询、诊断和像素核对不混入帧时统计。示例为 macOS 原生 Metal；其他硬件按 GS0.2 选择 Vulkan。
+
+```bash
+cargo build --locked --release --example d1_demo
+(
+  set -eC
+  out=target/gs03-local-01
+  mkdir "$out"
+  demo=target/release/examples/d1_demo
+  unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+  run() {
+    name=$1; shift
+    "$demo" --gs0 --legacy-meshcell --fleet 100 "$@" > "$out/$name.jsonl"
+  }
+  run a-control --offscreen
+  run a-fast --offscreen --fast-edits
+  run a-batch --offscreen --batch-uniforms
+  run a-both --offscreen --fast-edits --batch-uniforms
+  run b-both --offscreen --fast-edits --batch-uniforms
+  run b-batch --offscreen --batch-uniforms
+  run b-fast --offscreen --fast-edits
+  run b-control --offscreen
+  run window-control
+  run window-both --fast-edits --batch-uniforms
+  for fleet in 1 10; do
+    "$demo" --gs0 --legacy-meshcell --fleet "$fleet" --offscreen --fast-edits --batch-uniforms > "$out/fleet-$fleet.jsonl"
+  done
+  run timed-both --offscreen --fast-edits --batch-uniforms --gpu-timing
+  run timed-control --offscreen --gpu-timing
+  run reverse-timed-control --offscreen --gpu-timing
+  run reverse-timed-both --offscreen --fast-edits --batch-uniforms --gpu-timing
+  run profile-control --offscreen --profile-phases
+  run profile-both --offscreen --fast-edits --batch-uniforms --profile-phases
+  for origin in near far; do
+    opt=(); if [ "$origin" = far ]; then opt=(--far-origin); fi
+    scripts/run-with-vulkan.sh "$demo" --gs0 --legacy-meshcell --fleet 100 --offscreen "${opt[@]}" --capture-dir "$out/base-$origin"
+    scripts/run-with-vulkan.sh "$demo" --gs0 --legacy-meshcell --fleet 100 --offscreen "${opt[@]}" --fast-edits --batch-uniforms --capture-dir "$out/$origin"
+    for frame in "$out/$origin"/*.ppm; do cmp "$frame" "$out/base-$origin/${frame##*/}"; done
+    GS0_CAPTURE_DIR="$PWD/$out/$origin" cargo test --locked --release --test gs0_pixels -- --include-ignored
+  done
+)
+```
+
+**诊断与视觉核对**：终版候选 `6348365f0b64` 的百船 Metal 诊断中，船尾段常量调用中位数从 6,326 次降到 141 次，调用内主机时间中位数从 17.84 降到 1.12 ms。两组各 361 帧的绘制载具和 Cell 数逐帧相同。两种后端的步长均为 256 B；批量组未触发独立缓冲回退。Vulkan 近、远原点各 8 张关键帧与各自 GS0.3 起点逐字节相同。每组仅对照同一个原点，不以近远原点之间的逐像素差异作为本轮目标。
+
+**样本排除**：本机 `target/gs03-final-01` 的第一轮正序 `a-*` 与后台测试编译部分重叠（14:10:49–14:10:54，原版尾段、快速组暖机）。保留原文件，整轮不计；有效顺序为反序 `b-*`，再完整执行正序 `c-*`。数字按次列出，不拼接分位数。独立 GPU 查询首对 `timed-*` 均未通过 0/1/8 校准：组合组空探针最大 0.875 ms，高于单次派发最小 0.650 ms；原版八次派发净时长下界 4.779 ms，低于单次派发净时长上界 3.306 ms 的两倍。两组各 361 帧设备时间均为 `null`；不改校准规则，不用其他批次补值。
+
+#### GS0.3 实测与取舍 · Apple M4 / 2560×1440
+
+release SHA-256 `6348365f0b6497a884be2748f407d0fcc83395915f86e1d397a7bef499c128bd`，依赖锁、场景和回放脚本不变。百船 Metal 离屏，表内为**反序 / 正序**，单位 ms。每次 361 帧、360 个相邻提交间隔；18 次操作取首次保留该操作效果的绘制帧，端点为 `submit()` 返回，最近秩 p95 即最大值。间隔包含 60 Hz 限速，不反推无上限帧率。
+
+| 开关 | CPU prepare p95 | 帧间隔 p95 | 编辑端点 p50 | 编辑端点 p95 | 编辑帧差 p50 / 最大（两轮相同） |
+|---|---:|---:|---:|---:|---:|
+| 原版 | 19.26 / 19.37 | 29.06 / 28.69 | 117.75 / 114.89 | 172.33 / 171.98 | 6 / 9 |
+| 仅快速编辑 | 19.10 / 19.49 | 28.61 / 29.34 | 27.74 / 26.99 | 41.55 / 39.14 | 1 / 2 |
+| 仅批量常量 | 4.73 / 4.61 | 21.49 / 20.83 | 118.38 / 118.25 | 174.51 / 174.94 | 6 / 9 |
+| 两项组合 | 4.43 / 4.55 | 21.83 / 21.58 | 27.27 / 28.10 | 49.57 / 48.11 | 1 / 2 |
+
+**窗口对照**（原版 → 组合，各一次，零跳帧）：
+
+| 指标 | 原版 | 组合 |
+|---|---:|---:|
+| 逻辑到 CPU 发布帧差 p50 / 最大 | 5 / 8 | 0 / 0 |
+| 精确版本进入绘制列表 / 后继覆盖 | 7 / 11 | 18 / 0 |
+| 逻辑到 `present()` 返回 p50 / 最大 | 109.74 / 162.28 ms | 25.63 / 39.38 ms |
+| CPU prepare / submit 各自 p95 | 19.66 / 6.71 ms | 3.41 / 0.69 ms |
+| 帧间隔 p95 / p99 / 最大 | 29.74 / 31.93 / 41.71 ms | 19.11 / 22.91 / 29.44 ms |
+| 超过 25 ms 的帧间隔 / 其中编辑当帧 | 87 / 0 | 2 / 2 |
+| 常量写入调用 / 实写合计 | 951,343 / 130.65 MiB | 45,518 / 227.40 MiB |
+| GPU 常量后备容量峰值 | 1,177,920 B | 2,089,984 B，另有等量 CPU 镜像 |
+| 几何上传合计 | 60,792 B | 61,680 B |
+
+首挖、停挖和修复分别由 77.63 / 109.56 / 76.70 ms 降为 37.35 / 19.24 / 39.38 ms。船尾段帧间隔中位数 28.73 → 17.57 ms，舱内 17.64 → 17.74 ms，整段收益主要来自外景。组合窗口两次超过 25 ms 都是编辑**发生当帧**（120、210；28.98、29.44 ms），这与后续包含结果的帧是两个端点。渲染端前台工作中位数 7.00 ms、最高 13.55 ms；两轮组合离屏最长分别 21.54、21.05 ms，首挖当帧约 40 ms。四个单元的上限约束工作量，**不保证线程汇合耗时有硬上限**。
+
+**交叉检查**：单船、十船组合离屏编辑端点 p50 / 最大为 28.08 / 43.64、26.93 / 53.80 ms。两轮百船四组合、窗口两组、单船和十船、诊断两组、两对独立查询及近远原点采集，共 20 组 7,220 帧。逐帧比对四个 Cell 的完整产物向量，均可对应当帧或更早的 CPU 快照且顺序不倒退；常量调用数、字节、槽位和容量一致，首挖前几何上传为零。12 个快速组共 216 次编辑均当刻完成 CPU 发布，1–2 帧后精确版本进入绘制列表。这是脚本负载结果，不代表任意编辑；绘制列表不等于像素证明，`present()` 也不是屏幕扫描输出。
+
+第二对独立 Metal 查询 `reverse-timed-*` 按原版、组合顺序跑，校准规则不变，两组各 361 帧有效。GPU 联合区间 p50 / p95 / p99 分别 2.59 / 5.22 / 6.34 与 2.49 / 4.95 / 6.72 ms，不含上传。考虑首对无效及尾部分位方向不一致，不主张 GPU 加速。
+
+**决策**：两项仍为显式实验，不改默认 MeshCell 路径。批量写入适合继续验证：窗口调用少 95.2%，代价是对齐后常量实写多 74.1%，还须在目标独显验证带宽。快速编辑已达到该脚本的帧差目标，但增加了编辑当帧尖峰；下一步先验证有时限的异步交接，逾期沿用同一冻结组并保持旧版显示，不重复构建或拆开跨块提交。优先看首挖、修复当帧与结果帧两者的尾延迟，不能只优化帧差。窗口 p95 仍高于 16.67 ms。
+
+### GS0.4 · 编辑与渲染的异步交接（实验）
+
+**问题**：GS0.3 窗口首挖和修复时，同步小编辑分别占 13.55、13.29 ms；操作当帧间隔为 28.98、29.44 ms，首个包含结果的绘制帧间隔却只有 17.96、19.70 ms。两轮离屏首挖的同步工作还达到 21.54、21.05 ms。需要避免渲染线程等构建，不能假设下一帧来临前任务必定完成。
+
+**固定对照**：沿用 1440p 工业港、相同运动与相机、60 Hz 限速不补刻、18 次真实操作和原上传预算。控制组 `--fast-edits --batch-uniforms`，候选组 `--async-edits --batch-uniforms`，不与采集、逐段计时或 GPU 查询混跑。百船各做同版正反序窗口与离屏对照；另测单船、十船，截断与近远原点图像独立核对。每批独立使用最近秩分位数，不跨批汇总分位数。
+
+- 分开看操作发生当帧（120、150–165、210）、其下一帧、首次包含对应结果的绘制帧，以及整个 115–248 舱内段的帧间隔，防止把等待挪到下一帧。单列首挖、连续编辑停手与修复，统计超过 25 ms 的帧数。连续操作期间同一帧可能有多个角色，不叠加计数。
+- 逻辑接受至 CPU 发布、首次完整 GPU 选版和首个含结果的提交或呈现返回，仍用 GS0.2 的四单元向量与后继覆盖口径。记录精确版本、被合并、回退及未完成数，未完成不得按零时延处理。1–2 帧目标不变；即使当帧变快，若结果帧超标或持续编辑不推进也不能判为通过。
+- 初始候选主动等待预算为零。只允许一份有界在途构建，未就绪保留旧画面，不忙等、不拆组、不扩池；任务占用、身份与配置失效、有限额度、连续跨多版本及停手后的收敛必须另做回归。阶段观测不等于真实设备完成或屏幕扫描输出。
+
+**为什么异步可能更晚显示**：对本脚本需要上传新几何的操作，tick T 在逻辑生效后发出任务，渲染线程不等任务；T+1 最早接收并发布 CPU 结果。当时的 GPU 驻留路径（旧版 `crates/voxel_render/src/gpu/scene/residency.rs`）先检查完成信号再上传，提交后注册回调，所以最早 T+2 才进入绘制列表。两帧是这条路径的下限，不是上限。没有用空转、等待设备或提前回收旧页缩短帧差。
+
+**过载处理**：宿主（`b462386:examples/d1_demo/demo_host/gs0.rs`）每刻在常规提取前先收一次，再尝试发一次（旧版 `src/demo/async_edit.rs`）。只有精确相邻版本、完整闭包不超过 4 个 Cell、当前没有冲突构建且预算允许时才提交。按实际闭包同时预留冻结输入和局部化输入的上界，局部化、算量和构建共用一个 Render 任务。任务未完时继续更新姿态和逻辑水位，保持旧几何，其他实体照常推进。逻辑领先多个版本时，允许同一实体、同一配置和同一完整基线的已冻结组（旧版 `crates/voxel_render/src/scene/publication.rs`）一次发布到自身版本，不伪装为最新；剩余差异走原 Deferred 调度。取消要等任务终态才释放异步名额。
+
+**复跑（macOS / Bash）**：选择新输出目录。窗口组会打开实机窗口，每次回放自动退出；计时时不要并发构建。`--async-edits` 与 `--fast-edits` 互斥；二者均不改变未指定开关时的默认路径。
+
+```bash
+cargo build --locked --release --example d1_demo
+(
+  set -eC
+  unset BOOTSTARP_GPU_BACKEND BOOTSTARP_GPU_TIMESTAMPS
+  out=target/gs04-local-01
+  mkdir "$out"
+  demo=target/release/examples/d1_demo
+  run() {
+    name=$1; fleet=$2; shift 2
+    "$demo" --gs0 --legacy-meshcell --fleet "$fleet" --batch-uniforms "$@" > "$out/$name.jsonl"
+  }
+  for mode in window offscreen; do
+    opt=(); if [ "$mode" = offscreen ]; then opt=(--offscreen); fi
+    run "$mode-a-sync"  100 --fast-edits  "${opt[@]}"
+    run "$mode-a-async" 100 --async-edits "${opt[@]}"
+    run "$mode-b-async" 100 --async-edits "${opt[@]}"
+    run "$mode-b-sync"  100 --fast-edits  "${opt[@]}"
+  done
+  for fleet in 1 10; do run "fleet-$fleet" "$fleet" --offscreen --async-edits; done
+  run truncated 100 --offscreen --async-edits --frames 121
+)
+```
+
+短跑停在 tick 120。若新任务尚在途，帧内应保留旧画面，结束记录标记截断、未收敛及在途版本；结束时不额外推进 CPU 发布。图像核对另按 GS0.3 的 Vulkan 采集命令使用新目录，在候选侧用 `--async-edits` 替换 `--fast-edits`。
+
+#### GS0.4 实测与决策 · Apple M4 / 原生 Metal
+
+**不以异步替换同步小编辑。** 异步缓解首挖、修复时的顿挫，却让多数操作更晚出结果。窗口两轮均满足 2 帧，离屏两轮各有一笔到第 3 帧才进入绘制列表，未通过 1–2 帧目标。保留两个可复跑选项，未指定开关的默认路径不变。
+
+同一 release 二进制 SHA-256 `00ef5cf52daad67d6c352b10e3e626902f3150093973ab4e894cb04714c69eb8`，百船场景指纹 `8e13a562642ae303`。A 先同步后异步，B 顺序相反。**单位 ms**；前三列均为各 18 个对应帧的**最大帧间隔**（端点到端点，含限速和获取窗口）；舱内 134 帧。最后两列为从逻辑生效到首次对应结果的绘制帧端点（窗口 `present()` 返回、离屏 `submit()` 返回），不是显示器扫描输出。18 个事件的最近秩 p95、p99 均为最大值。
+
+| 百船 / 策略 | 操作当帧 | 下一帧 | 结果帧 | 舱内 p95 / 最大 | 舱内 >25 ms | 反馈 p50 / 最大 | 帧差 p50 / 最大 |
+|---|---:|---:|---:|---|---:|---|---|
+| 窗口 A 同步 | 32.82 | 22.19 | 22.19 | 21.43 / 32.82 | 2 | 25.97 / 42.41 | 1 / 2 |
+| 窗口 A 异步 | 19.82 | 18.08 | 18.08 | 18.69 / 20.24 | 0 | 37.38 / 40.55 | 2 / 2 |
+| 窗口 B 异步 | 19.22 | 18.90 | 18.90 | 18.81 / 21.17 | 0 | 37.29 / 41.43 | 2 / 2 |
+| 窗口 B 同步 | 31.01 | 21.38 | 21.38 | 20.16 / 31.01 | 2 | 25.64 / 39.62 | 1 / 2 |
+| 离屏 A 同步 | 33.27 | 25.65 | 25.65 | 22.25 / 33.27 | 4 | 26.25 / 45.19 | 1 / 2 |
+| 离屏 A 异步 | 23.09 | 23.09 | 23.09 | 21.33 / 23.09 | 0 | 40.87 / 61.37 | 2 / 3 |
+| 离屏 B 异步 | 23.38 | 23.38 | 23.38 | 21.65 / 23.38 | 0 | 41.70 / 61.20 | 2 / 3 |
+| 离屏 B 同步 | 37.26 | 27.45 | 27.45 | 22.20 / 37.26 | 3 | 25.97 / 45.92 | 1 / 2 |
+
+- **窗口首挖 / 修复**：当帧间隔 A 从 32.82 / 31.11 降至 18.74 / 19.82，B 从 28.82 / 31.01 降至 19.22 / 17.99。操作刻主线程交接调用最大值 A 从 14.47 降至 1.59，B 从 13.50 降至 1.68；这是调用墙钟，不是总构建时间。停挖（165）到结果端点 A 从 19.87 增至 37.04，B 从 19.56 增至 36.29。全窗口帧间隔 p95 同步 / 异步 A 为 20.61 / 19.04，B 为 19.33 / 19.03，仍高于 16.67。
+- **三次超标**：百船离屏 A 首挖 120→122→123，B 修复 210→212→213；单船离屏首挖 120→122→123（逻辑→CPU→绘制）。三次均为下一刻轮询时仍在途，未发起上传；再下一刻收到完整组并上传，最后过一刻激活。队列到任务入口仅 0.05–0.07，局部化、算量和构建合计约 15.49–17.51；相邻逻辑端点相隔 17.15–17.20，还需扣除冻结与提交时间。现有计时不能精确分离任务返回至宿主可取之间的间隙。单船、十船异步离屏反馈分别为 41.68 / 56.82、40.98 / 46.45（p50 / 最大），最大帧差分别为 3、2。
+- **完整性**：以上 10 组加独立 Vulkan 近、远原点采集两组，共 4,332 帧、216 次编辑。各组 18 个准确版本均进入绘制列表，无合并、无准入回退、无跳帧，几何上传各 61,680 B。逐帧核对四单元 GPU 向量可对应此前或当帧的 CPU 快照且不倒退，批量常量实写、槽位和预算均符合 GS0.3 口径。另跑 121 帧截断，最后逻辑与在途为 2，CPU 和 GPU 仍为 1，正确标为未收敛。近、远原点各 8 张与 GS0.3 对应原点逐字节一致，原船坞 8 张与 GS0.1 一致；三组均通过原像素检查。原 D1 纯 CPU 冒烟、百船冷启动、受控积压、取消、满额、配置切换、槽位复用和全空组回归通过。
+- **复核边界**：计时后仅对 4 个 Rust 文件补做格式化，与归档源码经 `rustfmt` 后逐字节一致。重建的 `b9ad1c4270aa` 另跑百船离屏 361 帧收敛，不混入上表，也不替换原来的超标样本。首次容量测试将后台和总额度都设为 1，调度器按规定拒绝初始化；改用总额度 2、后台 1，确实占满两个任务槽并验证第 3 个请求退回普通调度，生产限制未变。
+- **后续决定**：停止投入 CPU 网格并行优化。保留第 3 帧样本；不能为赶帧提前复用 GPU 资源，或把 `present()` 当作像素可见证明。
+
+## M2 与 GS 共用基础件
+
+已从清理前代码中分离[页池、材质摘要、增量脏区和同级切分](GPU_SCENE.md#m2-可复用边界)。演示支持从权威快照传入[紧凑体素砖](crates/voxel_render/src/gpu/compiled/packed.rs)，用 [GPU Gather](crates/voxel_render/src/gpu/compiled/gather.wgsl) 装配批内邻域，随后调用 [Chunk8 GPU 编译器](GPU_SCENE.md#gpu-网格编译的复用方式)按材质合并。原始邻域输入保留为同算法对照。已支持[单目标跨帧发布](#t3-stream)；跨批常驻体素页、全局页表、多实体 GPU Gate 和时域历史还未接通。同级切分搁置，除非实景出现肉眼可见且定位到该原因的问题。
+
+### GS 复用索引：已提取到当前库
+
+以下路径相对于 `crates/voxel_render/src/gpu/scene_shared/`。优先用现有实现，不从历史重复移植。
+
+| 提交 | 阶段 | 文件与入口 |
+|---|---|---|
+| `339274e` | GS1 / GS3 | `pages.rs`（`PagePool` 预留、回滚、完成票据与历史窗口）；`material.rs`、`material.wgsl`（均质摘要、混色失效） |
+| `339274e` | GS2 | `dirty.rs`（`diff_bricks`、`affected`）；`edges/topology.rs`、`edges/geometry.rs`（`replace_chunks`、同级剖分及仅掩码变化的邻块） |
+| `44e4eb6` | GS2 | `halo.rs`、`halo.wgsl`（CPU/GPU 装配）；`mesh/mod.rs`、`mesh/mesh.wgsl`（`MeshCompiler::encode`）；`decode.rs`、`mesh_tests.rs`（拓扑解码与真实 GPU 对照） |
+
+### GS 复用索引：仅在 Git 历史中，按需提取
+
+下表路径从仓库根目录起算。提交为该文件在清理前的最后修改版本；行号以清理前统一快照 `d9af72e` 为准。需要同时查看调用方、测试或 wgpu 31 接口时，使用统一快照。**这些不是当前构建入口。**
+
+| 优先级 / 阶段 | 提交 | 历史路径与定位 | 可复用部分与边界 |
+|---|---|---|---|
+| P0 · GS1 | `c7fbf9e` | `crates/voxel_render/src/gpu/e2_m1/store.wgsl:81–251` · `reserve` | 消费编译目录前校验总数、逐块前缀、范围和前驱；全批通过才动空闲栈。区别于编译器的批内偏移计算。 |
+| P0 · GS1 | `c3bd879` | `crates/voxel_render/src/gpu/e2_resolve/r5/protocol.rs:593–721` · `Roster`、`Staged`、`publish`、`accept` | 资产、几何和拓扑世代，单调 epoch、匹配回执。仍须关联真实 GPU 票据；先测双实例共享后单独写时复制，以及拒绝过期回执、失败保旧。不要恢复逐实体像素分类。 |
+| P1 · GS2 | `c7fbf9e` | `crates/voxel_render/src/gpu/e2_m1/store.wgsl:253–354` · `quad_bound`、`write_slots` | 按 Chunk8 分方向打包矩形和模板子流；不沿用 Node16 全八块重编和固定链式 MicroBlock。 |
+| P1 · GS2 / GS3 | `61a03a9` | `crates/voxel_render/src/gpu/e2_resolve/compact.wgsl:139–248`、`crates/voxel_render/src/gpu/e2_resolve/sparse.wgsl:45–127` | `count → prefix → emit` 保序压紧、溢出时阻止绘制。迁移到可见簇；当前不生成切分例外，不复刻逐帧窄条和双实体编号。 |
+| P2 · 查询域 | `1b51fae` | `crates/voxel_render/src/gpu/tree64_pool/query.wgsl:18–79` · `rank`、`node16_at`、`symbol_from_node16` | 双 `u32` 掩码、秩查询、均质内联；不复制旧绑定布局，缺页不能视为空气。 |
+| P2 · 增量上传 | `1b51fae` | `crates/voxel_render/src/gpu/tree64_pool/scatter.wgsl:41–72` · `fits`、`scatter` | 复用派生数据的离散搬运与边界检查；待银行布局确定后接入，不承担场景发布。 |
+
+在仓库根目录查看历史代码，无需切换分支或恢复旧文件：
+
+```sh
+git show d9af72e:crates/voxel_render/src/gpu/e2_m1/store.wgsl
+git grep -n 'fn publish' d9af72e -- crates/voxel_render/src/gpu/e2_resolve/r5/
+git show d9af72e:STATUS.md
+```
+
+**对照与反例**：GS0 / GS3 查 `d9af72e:STATUS.md:33–57` 的胜者加权混色普查、同棱与掠射反例、R3 取格回归及 R5 空负载；以 `d9af72e:examples/e2_resolve/r5/perf.rs` 为计时参考，重建 0/1/100 派发对照。GS3 参考 `59b84dc:crates/voxel_render/src/gpu/e2_resolve/r4/resolve_lookup.wgsl` 的摘要判定，但应在均质命中后直接返回，只有混色才重建面内格。
+
+**历史行为对照**（可用 `44e4eb6` 定位）：GS1 查 整组发布（旧版 `crates/voxel_render/src/scene/publication.rs`）和 GPU 驻留回归（旧版 `crates/voxel_render/src/gpu/scene/tests.rs`）（另见 容量不足与复用（旧版 `crates/voxel_render/src/gpu/scene/tests.rs`））；GS3 / GS5 查 剔除（旧版 `crates/voxel_render/src/gpu/cull.rs`）和 距离迟滞（旧版 `crates/voxel_render/src/gpu/lod.rs`），仅作基线，不代表多视图或误差 LOD 已完成。
+
+## 当前入口
+
+- 演示宿主（`b462386:examples/d1_demo/demo_host.rs`）与运行入口（`b462386:examples/d1_demo/main.rs`）：`cargo run --release --example d1_demo`。
+- [体素存储](crates/voxel/README.md)：32³ 区块与不可变版本。
+- [GPU 场景](crates/voxel_render/src/gpu/compiled/mod.rs)：原始体素输入、GPU 表面编译与绘制；公共视图见 [VoxelView](crates/voxel_render/src/gpu/pipeline.rs)。
+- 质量检查：`cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`。

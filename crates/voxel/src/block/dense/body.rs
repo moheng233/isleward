@@ -25,8 +25,14 @@ pub struct BodyStorage {
 
 /// 编译期布局断言（分配纪律的契约面）。
 const _: () = {
-    assert!(core::mem::size_of::<BodyStorage>() == BODY_BYTES, "主体必须恰为 64 KiB");
-    assert!(core::mem::align_of::<BodyStorage>() == 64, "主体必须 64 B 对齐");
+    assert!(
+        core::mem::size_of::<BodyStorage>() == BODY_BYTES,
+        "主体必须恰为 64 KiB"
+    );
+    assert!(
+        core::mem::align_of::<BodyStorage>() == 64,
+        "主体必须 64 B 对齐"
+    );
     assert!(core::mem::size_of::<u16>() == 2);
 };
 
@@ -54,7 +60,9 @@ impl BodyStorage {
     #[inline]
     pub fn row(&self, row: usize) -> &[u16; ROW_LEN] {
         let base = row * ROW_LEN;
-        (&self.voxels[base..base + ROW_LEN]).try_into().expect("行切片长度恒为 32")
+        (&self.voxels[base..base + ROW_LEN])
+            .try_into()
+            .expect("行切片长度恒为 32")
     }
 
     /// SIMD 行掩码：一次 64 字节宽加载，得出行内非空气体素的位掩码
@@ -65,7 +73,7 @@ impl BodyStorage {
     /// 替代 32 次标量移位/分支。
     #[inline]
     pub fn row_mask_simd(&self, row: usize) -> u32 {
-        use simba::simd::{u16x32, SimdBool, SimdPartialOrd, SimdValue};
+        use simba::simd::{SimdBool, SimdPartialOrd, SimdValue, u16x32};
         let v = u16x32::from(*self.row(row));
         v.simd_ne(u16x32::splat(0)).bitmask() as u32
     }
@@ -86,6 +94,12 @@ impl BodyStorage {
     #[inline]
     pub(crate) fn set_voxel(&mut self, offset: usize, sym: Symbol) {
         self.voxels[offset] = sym.0;
+    }
+
+    #[inline]
+    pub(crate) fn fill_row(&mut self, row: usize, sym: Symbol) {
+        let base = row * ROW_LEN;
+        self.voxels[base..base + ROW_LEN].fill(sym.0);
     }
 }
 

@@ -210,7 +210,10 @@ impl RowMaskLayer {
 impl core::fmt::Debug for RowMaskLayer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RowMaskLayer")
-            .field("plane_summary", &format_args!("{:#010x}", self.plane_summary))
+            .field(
+                "plane_summary",
+                &format_args!("{:#010x}", self.plane_summary),
+            )
             .field("nonempty_rows", &self.nonempty.len())
             .finish()
     }

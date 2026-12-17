@@ -73,7 +73,11 @@ pub struct RenetServerEndpoint {
 
 impl RenetServerEndpoint {
     /// 绑定 `addr` 启动服务器（局域网直连，无 NAT 穿透）。
-    pub fn bind(addr: SocketAddr, config: RenetEndpointConfig, registry: ChannelRegistry) -> io::Result<Self> {
+    pub fn bind(
+        addr: SocketAddr,
+        config: RenetEndpointConfig,
+        registry: ChannelRegistry,
+    ) -> io::Result<Self> {
         let socket = UdpSocket::bind(addr)?;
         let current_time = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -86,7 +90,10 @@ impl RenetServerEndpoint {
             authentication: ServerAuthentication::Unsecure,
         };
         let transport = NetcodeServerTransport::new(server_config, socket)?;
-        let server = RenetServer::new(connection_config(&registry, config.available_bytes_per_tick));
+        let server = RenetServer::new(connection_config(
+            &registry,
+            config.available_bytes_per_tick,
+        ));
         Ok(RenetServerEndpoint {
             server,
             transport,
@@ -147,11 +154,19 @@ impl RenetServerEndpoint {
         let mut out = Vec::new();
         let clients = self.server.clients_id();
         for client_id in clients {
-            for (index, info) in self.registry.channels(crate::channel::Direction::C2S).iter().enumerate() {
+            for (index, info) in self
+                .registry
+                .channels(crate::channel::Direction::C2S)
+                .iter()
+                .enumerate()
+            {
                 while let Some(bytes) = self.server.receive_message(client_id, index as u8) {
                     out.push((
                         client_id,
-                        ChannelId { index: index as u8, fingerprint: info.fingerprint },
+                        ChannelId {
+                            index: index as u8,
+                            fingerprint: info.fingerprint,
+                        },
                         bytes.to_vec(),
                     ));
                 }
@@ -187,7 +202,11 @@ pub struct RenetClientEndpoint {
 
 impl RenetClientEndpoint {
     /// 连接 `server_addr`（局域网直连）。
-    pub fn connect(server_addr: SocketAddr, config: RenetEndpointConfig, registry: ChannelRegistry) -> io::Result<Self> {
+    pub fn connect(
+        server_addr: SocketAddr,
+        config: RenetEndpointConfig,
+        registry: ChannelRegistry,
+    ) -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         let current_time = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -201,7 +220,10 @@ impl RenetClientEndpoint {
         };
         let transport = NetcodeClientTransport::new(current_time, authentication, socket)
             .map_err(io::Error::other)?;
-        let client = RenetClient::new(connection_config(&registry, config.available_bytes_per_tick));
+        let client = RenetClient::new(connection_config(
+            &registry,
+            config.available_bytes_per_tick,
+        ));
         Ok(RenetClientEndpoint {
             client,
             transport,
@@ -244,9 +266,20 @@ impl RenetClientEndpoint {
     /// drain 全部 S2C 通道的已就绪消息。
     pub fn drain_incoming(&mut self) -> Vec<(ChannelId, Vec<u8>)> {
         let mut out = Vec::new();
-        for (index, info) in self.registry.channels(crate::channel::Direction::S2C).iter().enumerate() {
+        for (index, info) in self
+            .registry
+            .channels(crate::channel::Direction::S2C)
+            .iter()
+            .enumerate()
+        {
             while let Some(bytes) = self.client.receive_message(index as u8) {
-                out.push((ChannelId { index: index as u8, fingerprint: info.fingerprint }, bytes.to_vec()));
+                out.push((
+                    ChannelId {
+                        index: index as u8,
+                        fingerprint: info.fingerprint,
+                    },
+                    bytes.to_vec(),
+                ));
             }
         }
         out
@@ -264,7 +297,10 @@ impl RenetClientEndpoint {
 }
 
 /// 从通道注册表构建 renet `ConnectionConfig`（三等级 → `SendType`）。
-fn connection_config(registry: &ChannelRegistry, available_bytes_per_tick: u64) -> ConnectionConfig {
+fn connection_config(
+    registry: &ChannelRegistry,
+    available_bytes_per_tick: u64,
+) -> ConnectionConfig {
     use crate::channel::Direction;
     let server_channels_config = registry
         .channels(Direction::S2C)
@@ -278,16 +314,28 @@ fn connection_config(registry: &ChannelRegistry, available_bytes_per_tick: u64) 
         .enumerate()
         .map(|(index, info)| channel_config(index, info.reliability))
         .collect();
-    ConnectionConfig { available_bytes_per_tick, server_channels_config, client_channels_config }
+    ConnectionConfig {
+        available_bytes_per_tick,
+        server_channels_config,
+        client_channels_config,
+    }
 }
 
 /// 单条 renet 通道配置（§5.0：等级 → `SendType`）。
 fn channel_config(index: usize, reliability: Reliability) -> ChannelConfig {
     const RESEND_TIME: Duration = Duration::from_millis(100);
     let send_type = match reliability {
-        Reliability::ReliableOrdered => SendType::ReliableOrdered { resend_time: RESEND_TIME },
-        Reliability::ReliableUnordered => SendType::ReliableUnordered { resend_time: RESEND_TIME },
+        Reliability::ReliableOrdered => SendType::ReliableOrdered {
+            resend_time: RESEND_TIME,
+        },
+        Reliability::ReliableUnordered => SendType::ReliableUnordered {
+            resend_time: RESEND_TIME,
+        },
         Reliability::Unreliable => SendType::Unreliable,
     };
-    ChannelConfig { channel_id: index as u8, max_memory_usage_bytes: 8 * 1024 * 1024, send_type }
+    ChannelConfig {
+        channel_id: index as u8,
+        max_memory_usage_bytes: 8 * 1024 * 1024,
+        send_type,
+    }
 }

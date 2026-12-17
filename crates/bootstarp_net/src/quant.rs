@@ -93,7 +93,10 @@ pub struct PackedPose {
 impl PackedPose {
     /// 从原始位姿打包。
     pub fn pack(position: Vec3, rotation: Quat) -> Self {
-        PackedPose { position: QuantizedVec3::quantize(position), rotation: QuantizedQuat::quantize(rotation) }
+        PackedPose {
+            position: QuantizedVec3::quantize(position),
+            rotation: QuantizedQuat::quantize(rotation),
+        }
     }
 
     /// 解包为原始位姿。
@@ -159,7 +162,10 @@ mod tests {
     fn position_roundtrip_millimeter_precision() {
         let v = Vec3::new(1.234, -5.678, 100.001);
         let roundtripped = QuantizedVec3::quantize(v).dequantize();
-        assert!((roundtripped - v).length() < 0.002, "毫米级精度: {roundtripped:?} vs {v:?}");
+        assert!(
+            (roundtripped - v).length() < 0.002,
+            "毫米级精度: {roundtripped:?} vs {v:?}"
+        );
     }
 
     #[test]

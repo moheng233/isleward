@@ -1,30 +1,116 @@
-//! 符号槽位表：块内实际出现的不同符号（受调色板逻辑约束，上限 32 个）
-//! ↔ 块内槽位编号的映射，是配对发射表的键空间基础。
-//!
-//! 直存形态下它是**派生缓存**（可由主体重新推导，一致性由测试断言）；
-//! 本实现用增量计数维护，编辑热路径保持 O(1)、发布时零重建扫描。
-//! 打包形态（S2/S3）下它就是权威调色板——两种形态共享同一份设计。
-//!
-//! 槽位编号的稳定契约：**发射表的有效性绑定符号组成版本**（不变量 #5）。
-//! 只要槽位集合（增删）发生变化，调用方必须重建发射表；纯计数增减不会
-//! 使发射表失效。
-
-use crate::consts::MAX_SYMBOLS;
+use super::edit::EditError;
+use crate::STATE_COUNT;
+use crate::consts::{MAX_SYMBOLS, VOXELS};
 use crate::symbol::Symbol;
 
-/// 符号槽位表已满（32 项）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct TableFull(pub Symbol);
+const MATERIAL_COUNT: usize = 1 << u8::BITS;
+const STATE_MATERIAL_COUNT: usize = STATE_COUNT * MATERIAL_COUNT;
+const MAX_WIDE_CAPACITY: usize = if STATE_MATERIAL_COUNT < VOXELS {
+    STATE_MATERIAL_COUNT
+} else {
+    VOXELS
+};
+const _: () = assert!(VOXELS <= u16::MAX as usize);
 
-/// 槽位 → (符号, 出现计数) 的紧凑数组。
-///
-/// 查找用线性扫描——最多 32 项，整表常驻 L1，每次扫描摊销为常数。
-/// 删除用交换弹出法，插入与删除均 O(1)。
-#[derive(Clone, PartialEq, Eq)]
-pub struct SymbolTable {
-    entries: [(u16, u16); MAX_SYMBOLS],
+type Entry = (Symbol, u16);
+
+#[derive(Clone)]
+struct SmallSlots {
+    entries: [Entry; MAX_SYMBOLS],
     len: u8,
 }
+
+impl SmallSlots {
+    const fn new() -> Self {
+        Self {
+            entries: [(Symbol::AIR, 0); MAX_SYMBOLS],
+            len: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct IndexPage {
+    slots: [u16; MATERIAL_COUNT],
+    len: u16,
+}
+
+struct WideSlots {
+    entries: Vec<Entry>,
+    pages: [Option<Box<IndexPage>>; STATE_COUNT],
+}
+
+impl Clone for WideSlots {
+    fn clone(&self) -> Self {
+        let mut entries = Vec::with_capacity(self.entries.capacity());
+        entries.extend_from_slice(&self.entries);
+        Self {
+            entries,
+            pages: self.pages.clone(),
+        }
+    }
+}
+
+impl WideSlots {
+    fn push(&mut self, entry: Entry) -> u16 {
+        let capacity = self.entries.capacity();
+        if self.entries.len() == capacity {
+            assert!(capacity < MAX_WIDE_CAPACITY, "槽位数不得超过块内组合上界");
+            let next = (capacity * 2).min(MAX_WIDE_CAPACITY);
+            self.entries.reserve_exact(next - capacity);
+        }
+        let slot = self.entries.len() as u16;
+        let (sym, _) = entry;
+        let page = self.pages[usize::from(sym.state().as_u8())].get_or_insert_with(|| {
+            Box::new(IndexPage {
+                slots: [0; MATERIAL_COUNT],
+                len: 0,
+            })
+        });
+        page.slots[usize::from(sym.material())] = slot + 1;
+        page.len += 1;
+        self.entries.push(entry);
+        slot
+    }
+
+    fn slot_of(&self, sym: Symbol) -> Option<u16> {
+        let page = self.pages[usize::from(sym.state().as_u8())].as_ref()?;
+        page.slots[usize::from(sym.material())].checked_sub(1)
+    }
+
+    fn remove(&mut self, slot: u16) {
+        let (sym, _) = self.entries.swap_remove(usize::from(slot));
+        let page = &mut self.pages[usize::from(sym.state().as_u8())];
+        let index = page.as_mut().unwrap();
+        index.slots[usize::from(sym.material())] = 0;
+        index.len -= 1;
+        if index.len == 0 {
+            *page = None;
+        }
+        if let Some(&(moved, _)) = self.entries.get(usize::from(slot)) {
+            self.pages[usize::from(moved.state().as_u8())]
+                .as_mut()
+                .unwrap()
+                .slots[usize::from(moved.material())] = slot + 1;
+        }
+    }
+
+    fn requested_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.entries.capacity() * size_of::<Entry>()
+            + self.pages.iter().flatten().count() * size_of::<IndexPage>()
+    }
+}
+
+#[derive(Clone)]
+enum Slots {
+    Small(SmallSlots),
+    Wide(Box<WideSlots>),
+}
+
+/// 直存主体的派生符号计数。组成改变时槽号可能变化，与对应块版本绑定。
+#[derive(Clone)]
+pub struct SymbolTable(Slots);
 
 impl Default for SymbolTable {
     fn default() -> Self {
@@ -32,108 +118,167 @@ impl Default for SymbolTable {
     }
 }
 
+impl PartialEq for SymbolTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries() == other.entries()
+    }
+}
+
+impl Eq for SymbolTable {}
+
 impl SymbolTable {
-    /// 空表。
+    pub(crate) const MAX_EXTRA_BYTES: usize = size_of::<WideSlots>()
+        + MAX_WIDE_CAPACITY * size_of::<Entry>()
+        + STATE_COUNT * size_of::<IndexPage>();
+
     pub const fn new() -> Self {
-        Self {
-            entries: [(0, 0); MAX_SYMBOLS],
-            len: 0,
+        Self(Slots::Small(SmallSlots::new()))
+    }
+
+    fn entries(&self) -> &[Entry] {
+        match &self.0 {
+            Slots::Small(small) => &small.entries[..usize::from(small.len)],
+            Slots::Wide(wide) => &wide.entries,
         }
     }
 
-    /// 当前槽位数。
-    #[inline]
     pub fn len(&self) -> usize {
-        self.len as usize
+        self.entries().len()
     }
 
-    /// 是否为空（无任何非空气符号）。
-    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.entries().is_empty()
     }
 
-    /// 符号 → 槽位编号。
-    #[inline]
-    pub fn slot_of(&self, sym: Symbol) -> Option<u8> {
-        let s = sym.0;
-        for i in 0..self.len() {
-            if self.entries[i].0 == s {
-                return Some(i as u8);
-            }
+    pub fn slot_of(&self, sym: Symbol) -> Option<u16> {
+        if !sym.is_valid() {
+            return None;
         }
-        None
+        self.slot_of_valid(sym)
     }
 
-    /// 槽位 → 符号（越界返回 `None`）。
-    #[inline]
-    pub fn symbol_of(&self, slot: u8) -> Option<Symbol> {
-        let i = slot as usize;
-        if i < self.len() {
-            Some(Symbol(self.entries[i].0))
-        } else {
-            None
+    fn slot_of_valid(&self, sym: Symbol) -> Option<u16> {
+        match &self.0 {
+            Slots::Small(small) => small.entries[..usize::from(small.len)]
+                .iter()
+                .position(|&(candidate, _)| candidate == sym)
+                .map(|i| i as u16),
+            Slots::Wide(wide) => wide.slot_of(sym),
         }
     }
 
-    /// 槽位 → 该符号在块内的出现计数。
-    #[inline]
-    pub fn count_of(&self, slot: u8) -> u16 {
-        self.entries[slot as usize].1
+    pub fn symbol_of(&self, slot: u16) -> Option<Symbol> {
+        self.entries().get(usize::from(slot)).map(|&(sym, _)| sym)
     }
 
-    /// 插入符号；已存在则复用槽位并返回其编号。表满返回 [`TableFull`]（无副作用）。
-    #[inline]
-    pub fn insert(&mut self, sym: Symbol) -> Result<u8, TableFull> {
-        if let Some(s) = self.slot_of(sym) {
-            return Ok(s);
-        }
-        if self.len() == MAX_SYMBOLS {
-            return Err(TableFull(sym));
-        }
-        let slot = self.len as usize;
-        self.entries[slot] = (sym.0, 0);
-        self.len += 1;
-        Ok(slot as u8)
+    pub fn count_of(&self, slot: u16) -> u16 {
+        self.entries()[usize::from(slot)].1
     }
 
-    /// 增加某符号的出现计数；不存在则插入新槽位（计数置 1）。
-    ///
-    /// 返回 `(槽位号, 是否新插入)`。表满时返回 `Err` 且状态不变。
-    #[inline]
-    pub fn inc(&mut self, sym: Symbol) -> Result<(u8, bool), TableFull> {
-        if let Some(s) = self.slot_of(sym) {
-            self.entries[s as usize].1 += 1;
-            return Ok((s, false));
-        }
-        let s = self.insert(sym)?;
-        self.entries[s as usize].1 = 1;
-        Ok((s, true))
+    pub fn insert(&mut self, sym: Symbol) -> Result<u16, EditError> {
+        EditError::validate(sym)?;
+        Ok(self
+            .slot_of_valid(sym)
+            .unwrap_or_else(|| self.push_new((sym, 0))))
     }
 
-    /// 减少某符号的出现计数；归零时移除该槽位（交换弹出，O(1)）。
-    ///
-    /// 返回**是否发生了槽位移除**（即符号组成变化 → 发射表失效）。
-    #[inline]
+    pub fn inc(&mut self, sym: Symbol) -> Result<(u16, bool), EditError> {
+        EditError::validate(sym)?;
+        Ok(self.inc_valid(sym))
+    }
+
+    pub(crate) fn inc_valid(&mut self, sym: Symbol) -> (u16, bool) {
+        self.add_valid(sym, 1)
+    }
+
+    pub(crate) fn add_valid(&mut self, sym: Symbol, count: u16) -> (u16, bool) {
+        debug_assert!(count > 0);
+        let Some(slot) = self.slot_of_valid(sym) else {
+            return (self.push_new((sym, count)), true);
+        };
+        self.entry_mut(slot).1 += count;
+        (slot, false)
+    }
+
     pub fn dec(&mut self, sym: Symbol) -> bool {
-        let Some(s) = self.slot_of(sym) else {
-            // 防御：不变量保证非空气符号必在表中；若被破坏，保持计数不减。
+        if !sym.is_valid() {
+            return false;
+        }
+        self.dec_valid(sym)
+    }
+
+    pub(crate) fn dec_valid(&mut self, sym: Symbol) -> bool {
+        let Some(slot) = self.slot_of_valid(sym) else {
             debug_assert!(false, "dec 作用于不在槽位表中的符号");
             return false;
         };
-        let si = s as usize;
-        let c = &mut self.entries[si].1;
-        *c = c.saturating_sub(1);
-        if *c > 0 {
+        let count = &mut self.entry_mut(slot).1;
+        *count = count.saturating_sub(1);
+        if *count != 0 {
             return false;
         }
-        // 交换弹出：末尾槽位移入空位（O(1)）。
-        let last = (self.len - 1) as usize;
-        if si != last {
-            self.entries[si] = self.entries[last];
+        match &mut self.0 {
+            Slots::Small(small) => {
+                small.len -= 1;
+                small.entries[usize::from(slot)] = small.entries[usize::from(small.len)];
+            }
+            Slots::Wide(wide) => wide.remove(slot),
         }
-        self.len -= 1;
         true
+    }
+
+    pub(crate) fn compact(&mut self) {
+        let Slots::Wide(wide) = &mut self.0 else {
+            return;
+        };
+        let len = wide.entries.len();
+        if len <= MAX_SYMBOLS {
+            let mut small = SmallSlots::new();
+            small.entries[..len].copy_from_slice(&wide.entries);
+            small.len = len as u8;
+            self.0 = Slots::Small(small);
+        } else if wide.entries.capacity() > 2 * len {
+            wide.entries.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn extra_requested_bytes(&self) -> usize {
+        match &self.0 {
+            Slots::Small(_) => 0,
+            Slots::Wide(wide) => wide.requested_bytes(),
+        }
+    }
+
+    fn entry_mut(&mut self, slot: u16) -> &mut Entry {
+        let i = usize::from(slot);
+        match &mut self.0 {
+            Slots::Small(small) => &mut small.entries[i],
+            Slots::Wide(wide) => &mut wide.entries[i],
+        }
+    }
+
+    fn push_new(&mut self, entry: Entry) -> u16 {
+        match &mut self.0 {
+            Slots::Small(small) if usize::from(small.len) < MAX_SYMBOLS => {
+                let slot = small.len;
+                small.entries[usize::from(slot)] = entry;
+                small.len += 1;
+                u16::from(slot)
+            }
+            Slots::Small(small) => {
+                let mut wide = Box::new(WideSlots {
+                    entries: Vec::with_capacity(2 * MAX_SYMBOLS),
+                    pages: core::array::from_fn(|_| None),
+                });
+                for existing in small.entries {
+                    wide.push(existing);
+                }
+                let slot = wide.push(entry);
+                self.0 = Slots::Wide(wide);
+                slot
+            }
+            Slots::Wide(wide) => wide.push(entry),
+        }
     }
 }
 
@@ -141,15 +286,7 @@ impl core::fmt::Debug for SymbolTable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SymbolTable")
             .field("len", &self.len())
-            .field(
-                "entries",
-                &self
-                    .entries
-                    .iter()
-                    .take(self.len())
-                    .map(|&(s, c)| (Symbol(s), c))
-                    .collect::<Vec<_>>(),
-            )
+            .field("entries", &self.entries())
             .finish()
     }
 }
@@ -159,7 +296,7 @@ mod tests {
     use super::*;
 
     fn s(n: u16) -> Symbol {
-        Symbol(n)
+        Symbol::from_geometry(1 + (n / 256) as u8, n as u8)
     }
 
     #[test]
@@ -168,12 +305,12 @@ mod tests {
         assert!(t.is_empty());
         let a = t.insert(s(1)).unwrap();
         let b = t.insert(s(2)).unwrap();
-        assert_eq!(t.insert(s(1)).unwrap(), a); // 复用
+        assert_eq!(t.insert(s(1)).unwrap(), a);
         assert_eq!(t.len(), 2);
         assert_eq!(t.slot_of(s(1)), Some(a));
         assert_eq!(t.symbol_of(a), Some(s(1)));
         assert_eq!(t.symbol_of(b), Some(s(2)));
-        assert_eq!(t.symbol_of(2), None); // 越界
+        assert_eq!(t.symbol_of(2), None);
     }
 
     #[test]
@@ -185,10 +322,8 @@ mod tests {
         assert!(!inserted2);
         assert_eq!(a, a2);
         assert_eq!(t.count_of(a), 2);
-        // 减一不移除（计数仍 > 0）。
         assert!(!t.dec(s(1)));
         assert_eq!(t.count_of(a), 1);
-        // 减到零 → 槽位移除。
         assert!(t.dec(s(1)));
         assert!(t.is_empty());
     }
@@ -199,31 +334,45 @@ mod tests {
         for i in 1..=5u16 {
             t.insert(s(i)).unwrap();
         }
-        // 槽位：s1→0, s2→1, s3→2, s4→3, s5→4。
-        // 移除中间的 s2：交换弹出把末尾 s5（槽位 4）移到空出的槽位 1。
         assert!(t.dec(s(2)));
         assert_eq!(t.slot_of(s(2)), None);
         assert_eq!(t.len(), 4);
-        // 未受影响的符号槽位不变。
         assert_eq!(t.slot_of(s(1)), Some(0));
         assert_eq!(t.slot_of(s(3)), Some(2));
         assert_eq!(t.slot_of(s(4)), Some(3));
-        // 被交换弹出的符号迁移到空位。
         assert_eq!(t.slot_of(s(5)), Some(1));
-        // 符号与计数一一对应完整。
         assert_eq!(t.symbol_of(1), Some(s(5)));
     }
 
     #[test]
-    fn table_full() {
+    fn wide_table_preserves_counts_through_swap_and_compaction() {
         let mut t = SymbolTable::new();
-        for i in 0..MAX_SYMBOLS as u16 {
-            t.insert(s(100 + i)).unwrap();
+        for i in 0..513 {
+            assert_eq!(t.inc(s(i)).unwrap(), (i, true));
+            assert_eq!(t.inc(s(i)).unwrap(), (i, false));
+        }
+        assert_eq!(t.len(), 513);
+        let wide_bytes = t.extra_requested_bytes();
+        assert!(wide_bytes > 0);
+        let lease = t.clone();
+        assert_eq!(lease.extra_requested_bytes(), wide_bytes);
+        assert!(!t.dec(s(0)));
+        assert!(t.dec(s(0)));
+        assert_eq!(t.slot_of(s(512)), Some(0));
+        assert_eq!(t.count_of(0), 2);
+        for i in 33..=512 {
+            assert!(!t.dec(s(i)));
+            assert!(t.dec(s(i)));
         }
         assert_eq!(t.len(), MAX_SYMBOLS);
-        // 第 33 个符号失败，且状态不变。
-        let err = t.insert(s(999)).unwrap_err();
-        assert_eq!(err, TableFull(s(999)));
-        assert_eq!(t.len(), MAX_SYMBOLS);
+        t.compact();
+        assert_eq!(t.extra_requested_bytes(), 0);
+        assert_eq!(lease.len(), 513);
+        assert_eq!(lease.slot_of(s(512)), Some(512));
+        for i in 1..=32 {
+            let slot = t.slot_of(s(i)).unwrap();
+            assert_eq!(t.symbol_of(slot), Some(s(i)));
+            assert_eq!(t.count_of(slot), 2);
+        }
     }
 }

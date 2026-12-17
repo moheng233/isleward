@@ -79,9 +79,20 @@ impl ClientEpochState {
     }
 
     /// 构造一个上行包（携带当前纪元，seq 递增）。
-    pub fn next_move_packet(&mut self, mode: MoveMode, yaw_pitch: (f32, f32), on_ground: bool) -> PlayerMovePacket {
+    pub fn next_move_packet(
+        &mut self,
+        mode: MoveMode,
+        yaw_pitch: (f32, f32),
+        on_ground: bool,
+    ) -> PlayerMovePacket {
         self.seq = self.seq.wrapping_add(1);
-        PlayerMovePacket { seq: self.seq, base_epoch: self.base_epoch, mode, yaw_pitch, on_ground }
+        PlayerMovePacket {
+            seq: self.seq,
+            base_epoch: self.base_epoch,
+            mode,
+            yaw_pitch,
+            on_ground,
+        }
     }
 
     /// 收到强制修正：纪元更新（硬重置位姿由调用方用包内 pos/vel 执行）。
@@ -123,7 +134,11 @@ impl ServerEpochState {
     /// 发起强制介入（纪元 +1，返回待下发修正包）。
     pub fn force(&mut self, pos: [f32; 3], vel: [f32; 3]) -> ForceMovementPacket {
         self.epoch += 1;
-        ForceMovementPacket { epoch: self.epoch, pos, vel }
+        ForceMovementPacket {
+            epoch: self.epoch,
+            pos,
+            vel,
+        }
     }
 }
 
@@ -132,7 +147,10 @@ mod tests {
     use super::*;
 
     fn world_mode() -> MoveMode {
-        MoveMode::World { pos: [0.0; 3], vel: [0.0; 3] }
+        MoveMode::World {
+            pos: [0.0; 3],
+            vel: [0.0; 3],
+        }
     }
 
     #[test]
@@ -169,7 +187,11 @@ mod tests {
         let packet = PlayerMovePacket {
             seq: 7,
             base_epoch: 2,
-            mode: MoveMode::Anchored { body: 42, local_pos: [1.0, 2.0, 3.0], local_rot: [0.0, 0.0, 0.0, 1.0] },
+            mode: MoveMode::Anchored {
+                body: 42,
+                local_pos: [1.0, 2.0, 3.0],
+                local_rot: [0.0, 0.0, 0.0, 1.0],
+            },
             yaw_pitch: (0.5, -0.2),
             on_ground: false,
         };

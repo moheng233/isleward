@@ -24,7 +24,7 @@
 //! ```text
 //! Storage
 //! ├─ Slab（小实体，≤16 区块/轴）  一维平铺槽位数组，移位寻址，无哈希
-//! └─ RegionTable（大实体）        区域哈希表（RegionKey → 512 槽瓦片）
+//! └─ RegionTable（大实体）        区域哈希表（完整区域坐标 → 512 槽瓦片）
 //! ```
 //!
 //! 起始形态为最小档位 slab；编辑越界时按内容 AABB 扩档（居中放置），
@@ -41,7 +41,7 @@
 //! ```text
 //! model/
 //! ├── mod.rs      # VoxelModel / ModelVersion / Storage / 公共 API
-//! ├── coord.rs    # I3 · Aabb · RegionKey（每轴 21 位打包）· 乘法混合哈希
+//! ├── coord.rs    # I3 · Aabb · RegionKey（兼容编码）· 乘法混合哈希
 //! ├── slot.rs     # Slot 三态 · 块级 AABB（掩码层计算）
 //! ├── slab.rs     # Slab：2 的幂平铺（小实体）
 //! ├── regions.rs  # Region / RegionTable：区域哈希表（大实体）
@@ -55,38 +55,34 @@ mod slab;
 mod slot;
 
 pub use coord::{Aabb, I3, I3Ops, RegionKey};
-pub use edit::ModelEdit;
+pub use edit::{ModelEdit, PreparedEdit};
 pub use slot::Slot;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::symbol::Symbol;
-use coord::unpack3;
 use edit::ModelWork;
 use regions::RegionTable;
 use slab::Slab;
 
-/// 版本脏区块集合：本版本相对**前一版本**被修改过的区块（pack3 编码，
-/// 有序去重）。
+/// 版本脏区块集合：本版本相对**前一版本**被修改过的完整区块坐标（字典序去重）。
 ///
 /// 每个版本发布时记录（见 [`ModelVersion::dirty_blocks`]）；跨版本对比由
 /// [`VoxelModel::dirty_blocks_between`] 合并多个版本并去重。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DirtySet(Vec<u64>);
+pub struct DirtySet(Vec<I3>);
 
 /// 单个区块的变更记录（渲染增量的**体素粒度**输入，PLAN §6.1）。
 ///
 /// 三个字段并存是有意为之，不是过渡设计：
 ///
-/// - [`Self::block`] 是**分层键**：对齐存储层 `RegionKey` 组织，供条带缓存
+/// - [`Self::block`] 是**分层键**：对齐存储区域布局，供条带缓存
 ///   的区块索引基、六面邻居光晕来源定位、历史淘汰时的整块回退单位使用。
-/// - [`Self::local_aabb`] 是**精确投影输入**（块内局部坐标，含边界）：单点
-///   编辑产生 `1×1×1`，沿长条编辑产生连续盒；渲染侧把它向各族做保守扩张+
-///   投影得到精确脏平面，避免整区块全平面重扫。
+/// - [`Self::local_aabb`] 给出块内局部变更范围（含边界）：单点编辑产生
+///   `1×1×1`，多点编辑的包围盒可能也覆盖未修改的格。
 /// - [`Self::whole_block`] 是**逃逸阀**：整块清空、`Uniform` 升降态、整块
-///   替换等无法用单 AABB 精确描述的修改置 `true`，渲染侧把该区块可能贡献的
-///   全部族平面标脏，不再使用 `local_aabb`。
+///   替换等无法用单 AABB 精确描述的修改置 `true`，消费者必须考虑整个区块。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BlockChange {
     /// 区块坐标（分层键，不是性能妥协）。
@@ -97,17 +93,15 @@ pub struct BlockChange {
     pub block_revision: u64,
     /// 本版本该区块是否发生过体素删除（潜在 AABB 收缩）。
     pub cleared: bool,
-    /// 整块逃逸阀：无法用单 AABB 精确描述 → 渲染侧整块全族平面标脏。
+    /// 无法用局部 AABB 表达时按整块处理。
     pub whole_block: bool,
 }
 
 /// 不可变版本随带的**体素级变更日志**：`source_revision -> target` 之间每个
 /// 脏区块的精确变化范围。
 ///
-/// **分层纪律**（PLAN §6.1 铁律）：本日志只存「体素粒度变更」；「面粒度
-/// 变更」（14 族 `PlaneKey`/脏面簇）由 [`voxel_render::cpu::journal`] 派生，
-/// 不反向依赖渲染几何。`source_revision` 是本日志起点版本号，`changes` 按
-/// 区块坐标字典序排列。
+/// 日志只描述体素变化，不依赖渲染几何。渲染侧自行派生受影响的编译块与面邻。
+/// `source_revision` 是本日志起点版本号，`changes` 按区块坐标字典序排列。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangeJournal {
     /// 本日志起点版本号（`changes` 相对它的增量；首个版本为 0）。
@@ -117,32 +111,32 @@ pub struct ChangeJournal {
 }
 
 impl DirtySet {
-    /// 从区块键集合构建（排序去重）。
-    pub(crate) fn from_keys(keys: impl IntoIterator<Item = u64>) -> Self {
-        let mut v: Vec<u64> = keys.into_iter().collect();
-        v.sort_unstable();
+    /// 从完整区块坐标构建（按 x、y、z 字典序排序去重）。
+    pub(crate) fn from_blocks(blocks: impl IntoIterator<Item = I3>) -> Self {
+        let mut v: Vec<I3> = blocks.into_iter().collect();
+        v.sort_unstable_by_key(|b| b.to_array());
         v.dedup();
         Self(v)
     }
 
-    /// 迭代解码后的区块坐标。
+    /// 迭代完整区块坐标。
     pub(crate) fn iter(&self) -> impl Iterator<Item = I3> + '_ {
-        self.0.iter().map(|&k| unpack3(k))
+        self.0.iter().copied()
     }
 }
 
-/// 版本区间脏区块迭代器（去重后的区块坐标，有序）。
+/// 版本区间脏区块迭代器（去重后的区块坐标，按 x、y、z 字典序）。
 ///
 /// 由 [`VoxelModel::dirty_blocks_between`] 返回；`Item = I3`（区块坐标）。
 pub struct DirtyBlocks {
-    inner: std::vec::IntoIter<u64>,
+    inner: std::vec::IntoIter<I3>,
 }
 
 impl Iterator for DirtyBlocks {
     type Item = I3;
     #[inline]
     fn next(&mut self) -> Option<I3> {
-        self.inner.next().map(unpack3)
+        self.inner.next()
     }
 }
 
@@ -178,7 +172,7 @@ impl VersionLog {
     }
 
     /// 迭代 `(from, to]` 区间内各版本的脏区块（未去重，供合并）。
-    fn between(&self, from: u64, to: u64, acc: &mut Vec<u64>) {
+    fn between(&self, from: u64, to: u64, acc: &mut Vec<I3>) {
         for (v, dirty) in &self.entries {
             if *v > from && *v <= to {
                 acc.extend_from_slice(&dirty.0);
@@ -253,6 +247,7 @@ pub(crate) struct ModelHeader {
 /// 物理 / 射线 / 保存）以它为准，无需任何锁。
 #[derive(Debug, Clone)]
 pub struct ModelVersion {
+    predecessor: std::sync::Weak<ModelVersion>,
     pub(crate) storage: Storage,
     pub(crate) header: ModelHeader,
     /// 本版本相对前一版本的脏区块（有序去重）。
@@ -262,10 +257,16 @@ pub struct ModelVersion {
 }
 
 impl ModelVersion {
+    /// Exact one-step lineage for incremental consumers. Does not pin past storage.
+    pub fn follows(&self, base: &Arc<Self>) -> bool {
+        self.predecessor.as_ptr() == Arc::as_ptr(base)
+    }
+
     /// 空版本（内部构造）。
     pub(crate) fn empty() -> Self {
         Self {
             storage: Storage::empty(),
+            predecessor: std::sync::Weak::new(),
             header: ModelHeader::default(),
             dirty: DirtySet::default(),
             journal: ChangeJournal::default(),
@@ -306,7 +307,7 @@ impl ModelVersion {
         }
     }
 
-    /// 本版本相对**前一版本**的脏区块（区块坐标，有序去重）。
+    /// 本版本相对**前一版本**的脏区块（区块坐标，按 x、y、z 字典序去重）。
     ///
     /// 用途：增量消费（网格重发、物理重烘焙、网络同步）——发布时只有
     /// 这些区块发生了变化；跨多个版本的合并见 [`VoxelModel::dirty_blocks_between`]。
@@ -343,7 +344,7 @@ impl ModelVersion {
                     Symbol::AIR
                 }
             }
-            Storage::RegionTable(rt) => match rt.region(RegionKey::encode(b.region())) {
+            Storage::RegionTable(rt) => match rt.region(b.region()) {
                 Some(r) => r.slot(b.in_region()).read(l),
                 None => Symbol::AIR,
             },
@@ -367,14 +368,12 @@ impl ModelVersion {
                     None
                 }
             }
-            Storage::RegionTable(rt) => rt
-                .region(RegionKey::encode(b.region()))
-                .map(|r| r.slot(b.in_region())),
+            Storage::RegionTable(rt) => rt.region(b.region()).map(|r| r.slot(b.in_region())),
         }
     }
 
-    /// 全量遍历非空槽（`(区块坐标, &Slot)`；顺序由存储形态保证——
-    /// slab 顺序扫 / 区域表逐区域扫，缓存友好）。
+    /// 全量遍历非空槽（`(区块坐标, &Slot)`；slab 顺序扫、区域表逐区域扫，
+    /// 不保证全局坐标字典序）。
     pub fn for_each_block(&self, f: impl FnMut(I3, &Slot)) {
         self.storage.for_each_block(f);
     }
@@ -475,7 +474,7 @@ impl VoxelModel {
     }
 
     /// 迭代从版本 `from`（**不含**）到版本 `to`（含）之间所有版本的脏区块
-    /// **并集**（去重，区块坐标，有序）。
+    /// **并集**（区块坐标，按 x、y、z 字典序去重）。
     ///
     /// 典型用途：增量同步/增量烘焙——客户端上次同步到 `from`，现在以 `to`
     /// （当前版本快照）对比，返回的每个区块都需要重处理。
@@ -485,8 +484,14 @@ impl VoxelModel {
     ///   `None`，调用方须退化为**全量**处理。
     pub fn dirty_blocks_between(&self, from: u64, to: &ModelVersion) -> Option<DirtyBlocks> {
         let to_v = to.version();
+        // Detached candidates have a journal, not an entry in this history.
+        if to_v > self.version() {
+            return None;
+        }
         if from >= to_v {
-            return Some(DirtyBlocks { inner: Vec::new().into_iter() });
+            return Some(DirtyBlocks {
+                inner: Vec::new().into_iter(),
+            });
         }
         // 历史最旧条目 = from+1 时恰好全覆盖；更旧则部分丢失 → 需全量。
         let oldest = self.log.oldest()?;
@@ -495,9 +500,35 @@ impl VoxelModel {
         }
         let mut acc = Vec::new();
         self.log.between(from, to_v, &mut acc);
-        acc.sort_unstable();
+        acc.sort_unstable_by_key(|b| b.to_array());
         acc.dedup();
-        Some(DirtyBlocks { inner: acc.into_iter() })
+        Some(DirtyBlocks {
+            inner: acc.into_iter(),
+        })
+    }
+
+    pub fn any_dirty_between(
+        &self,
+        from: u64,
+        to: &ModelVersion,
+        mut predicate: impl FnMut(I3) -> bool,
+    ) -> Option<bool> {
+        if to.version() > self.version() {
+            return None;
+        }
+        if from >= to.version() {
+            return Some(false);
+        }
+        if from.saturating_add(1) < self.log.oldest()? {
+            return None;
+        }
+        Some(
+            self.log
+                .entries
+                .iter()
+                .filter(|(revision, _)| *revision > from && *revision <= to.version())
+                .any(|(_, dirty)| dirty.iter().any(&mut predicate)),
+        )
     }
 }
 
@@ -508,10 +539,37 @@ impl VoxelModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consts::MAX_SYMBOLS;
     use crate::Chunk;
     use crate::EditError;
+    use crate::consts::MAX_SYMBOLS;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn dirty_predicate_streams_history_and_reports_missing_range() {
+        let mut model = VoxelModel::with_history_capacity(1);
+        let mut edit = model.begin_edit();
+        edit.set(I3::ZERO, Symbol::from_geometry(1, 1)).unwrap();
+        edit.publish();
+        let first = model.version();
+        let mut edit = model.begin_edit();
+        edit.set(I3::new(64, 0, 0), Symbol::from_geometry(1, 1))
+            .unwrap();
+        edit.publish();
+        let snapshot = model.snapshot();
+        assert_eq!(
+            model.any_dirty_between(first, &snapshot, |cell| cell == I3::new(2, 0, 0)),
+            Some(true)
+        );
+        assert_eq!(
+            model.any_dirty_between(first, &snapshot, |cell| cell == I3::ZERO),
+            Some(false)
+        );
+        assert_eq!(model.any_dirty_between(0, &snapshot, |_| false), None);
+        assert_eq!(
+            model.any_dirty_between(snapshot.version(), &snapshot, |_| true),
+            Some(false)
+        );
+    }
 
     /// 确定性 LCG（与 dense 层测试同款）。
     struct Lcg(u32);
@@ -523,7 +581,7 @@ mod tests {
     }
 
     fn sym(shape: u8, material: u8) -> Symbol {
-        Symbol::new(shape, material)
+        Symbol::from_geometry(shape, material)
     }
 
     /// IVec3 无 `Ord`（glam 仅实现 PartialEq），测试排序按 `(x, y, z)` 元组。
@@ -544,7 +602,7 @@ mod tests {
                     for z in 0..32 {
                         for y in 0..32 {
                             for x in 0..32 {
-                                truth.insert((bx + x, by + y, bz + z), *u);
+                                truth.insert((bx + x, by + y, bz + z), u.symbol());
                             }
                         }
                     }
@@ -556,7 +614,10 @@ mod tests {
                         let mask = c.row_mask(row);
                         for x in 0..32 {
                             if (mask >> x) & 1 == 1 {
-                                truth.insert((bx + x as i32, by + y as i32, bz + z as i32), c.symbol(x, y, z));
+                                truth.insert(
+                                    (bx + x as i32, by + y as i32, bz + z as i32),
+                                    c.symbol(x, y, z),
+                                );
                             }
                         }
                     }
@@ -602,7 +663,11 @@ mod tests {
                         for y in 0..32 {
                             for x in 0..32 {
                                 let p = (bx + x, by + y, bz + z);
-                                assert_eq!(truth.get(&p).copied(), Some(*u), "uniform 体素 {p:?} 与神谕不一致");
+                                assert_eq!(
+                                    truth.get(&p).copied(),
+                                    Some(u.symbol()),
+                                    "uniform 体素 {p:?} 与神谕不一致"
+                                );
                                 seen.insert(p);
                             }
                         }
@@ -618,7 +683,11 @@ mod tests {
                                 let p = (bx + x as i32, by + y as i32, bz + z as i32);
                                 let s = c.symbol(x, y, z);
                                 assert!(!s.is_air());
-                                assert_eq!(truth.get(&p).copied(), Some(s), "体素 {p:?} 与神谕不一致");
+                                assert_eq!(
+                                    truth.get(&p).copied(),
+                                    Some(s),
+                                    "体素 {p:?} 与神谕不一致"
+                                );
                                 seen.insert(p);
                             }
                         }
@@ -635,7 +704,11 @@ mod tests {
         for &(x, y, z) in truth.keys() {
             blocks.insert((x >> 5, y >> 5, z >> 5));
         }
-        assert_eq!(model.occupied_blocks(), blocks.len() as u32, "非空区块数与神谕不一致");
+        assert_eq!(
+            model.occupied_blocks(),
+            blocks.len() as u32,
+            "非空区块数与神谕不一致"
+        );
     }
 
     #[test]
@@ -752,11 +825,21 @@ mod tests {
         e.set(I3::new(0, 0, 0), sym(1, 1)).unwrap();
         e.set(I3::new(600, 0, 0), sym(2, 2)).unwrap();
         e.publish();
-        assert_eq!(m.snapshot().storage_kind(), StorageKind::RegionTable, "超 16 区块必须迁移");
+        assert_eq!(
+            m.snapshot().storage_kind(),
+            StorageKind::RegionTable,
+            "超 16 区块必须迁移"
+        );
         assert_eq!(m.symbol_at(I3::new(0, 0, 0)), sym(1, 1));
         assert_eq!(m.symbol_at(I3::new(600, 0, 0)), sym(2, 2));
         assert_eq!(m.occupied_blocks(), 2);
-        assert_eq!(m.aabb(), Some(Aabb { min: I3::ZERO, max: I3::new(600, 0, 0) }));
+        assert_eq!(
+            m.aabb(),
+            Some(Aabb {
+                min: I3::ZERO,
+                max: I3::new(600, 0, 0)
+            })
+        );
 
         // 迁移后继续编辑（含负坐标）。
         let mut e = m.begin_edit();
@@ -793,12 +876,16 @@ mod tests {
         // 整块均匀填充（Uniform 产生路径）。
         {
             let mut e = m.begin_edit();
-            e.set_block_uniform(I3::new(0, 0, 0), sym(3, 7)).unwrap();
+            e.set_block_uniform(I3::new(0, 0, 0), sym(1, 7)).unwrap();
             e.publish();
         }
         assert_eq!(m.occupied_blocks(), 1);
         assert_eq!(m.occupied_voxels(), 32 * 32 * 32);
-        assert_eq!(m.symbol_at(I3::new(31, 31, 31)), sym(3, 7));
+        assert_eq!(m.symbol_at(I3::new(31, 31, 31)), sym(1, 7));
+        assert!(matches!(
+            m.snapshot().block_slot(I3::ZERO),
+            Some(Slot::Uniform(_))
+        ));
 
         // 升态：编辑均匀块中的一个体素 → 物化为 Chunk，其余保持。
         {
@@ -807,8 +894,8 @@ mod tests {
             e.publish();
         }
         assert_eq!(m.symbol_at(I3::new(5, 5, 5)), sym(1, 1));
-        assert_eq!(m.symbol_at(I3::new(6, 5, 5)), sym(3, 7));
-        assert_eq!(m.symbol_at(I3::new(31, 31, 31)), sym(3, 7));
+        assert_eq!(m.symbol_at(I3::new(6, 5, 5)), sym(1, 7));
+        assert_eq!(m.symbol_at(I3::new(31, 31, 31)), sym(1, 7));
         assert_eq!(m.occupied_blocks(), 1);
         assert_eq!(m.occupied_voxels(), 32 * 32 * 32);
 
@@ -819,7 +906,7 @@ mod tests {
             e.publish();
         }
         assert_eq!(m.symbol_at(I3::new(5, 5, 5)), Symbol::AIR);
-        assert_eq!(m.symbol_at(I3::new(6, 5, 5)), sym(3, 7));
+        assert_eq!(m.symbol_at(I3::new(6, 5, 5)), sym(1, 7));
         assert_eq!(m.occupied_voxels(), 32 * 32 * 32 - 1);
 
         // 整块清空（uniform 槽 → Empty 销槽）。
@@ -843,7 +930,13 @@ mod tests {
             e.set(I3::new(5, 5, 5), sym(3, 3)).unwrap();
             e.publish();
         }
-        assert_eq!(m.aabb(), Some(Aabb { min: I3::ZERO, max: I3::new(10, 20, 30) }));
+        assert_eq!(
+            m.aabb(),
+            Some(Aabb {
+                min: I3::ZERO,
+                max: I3::new(10, 20, 30)
+            })
+        );
 
         // 删除非边界点 → AABB 不变。
         {
@@ -851,7 +944,13 @@ mod tests {
             e.set(I3::new(5, 5, 5), Symbol::AIR).unwrap();
             e.publish();
         }
-        assert_eq!(m.aabb(), Some(Aabb { min: I3::ZERO, max: I3::new(10, 20, 30) }));
+        assert_eq!(
+            m.aabb(),
+            Some(Aabb {
+                min: I3::ZERO,
+                max: I3::new(10, 20, 30)
+            })
+        );
 
         // 删除边界点（max 角）→ AABB 收缩。
         {
@@ -859,7 +958,13 @@ mod tests {
             e.set(I3::new(10, 20, 30), Symbol::AIR).unwrap();
             e.publish();
         }
-        assert_eq!(m.aabb(), Some(Aabb { min: I3::ZERO, max: I3::new(0, 0, 0) }));
+        assert_eq!(
+            m.aabb(),
+            Some(Aabb {
+                min: I3::ZERO,
+                max: I3::new(0, 0, 0)
+            })
+        );
 
         // 删除最后一个点 → 空。
         {
@@ -884,14 +989,20 @@ mod tests {
         let s = m.snapshot();
         assert!(matches!(s.block_slot(I3::ZERO), Some(Slot::Uniform(_))));
         // 区块 (3,0,0) → Chunk 槽（体素 (100,0,0) = 块 (3,0,0) 内 (4,0,0)）。
-        assert!(matches!(s.block_slot(I3::new(3, 0, 0)), Some(Slot::Chunk(_))));
+        assert!(matches!(
+            s.block_slot(I3::new(3, 0, 0)),
+            Some(Slot::Chunk(_))
+        ));
         // 空区块（slab 越界 / 区域不存在）→ None。
         assert!(s.block_slot(I3::new(1000, 1000, 1000)).is_none());
         // block_slot 与 symbol_at 语义一致：slot 读 == 点读。
         for b in [I3::ZERO, I3::new(3, 0, 0), I3::new(-5, 2, 7)] {
             for l in [I3::ZERO, I3::new(31, 31, 31), I3::new(7, 0, 0)] {
                 let want = s.symbol_at(b * 32 + l);
-                let got = s.block_slot(b).map(|slot| slot.read(l)).unwrap_or(Symbol::AIR);
+                let got = s
+                    .block_slot(b)
+                    .map(|slot| slot.read(l))
+                    .unwrap_or(Symbol::AIR);
                 assert_eq!(got, want, "区块 {b:?} 局部 {l:?} 读取不一致");
             }
         }
@@ -955,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn table_full_propagates_without_side_effects() {
+    fn thirty_third_symbol_publishes_without_touching_old_snapshot() {
         let mut m = VoxelModel::empty();
         // 填满 32 种符号。
         {
@@ -965,16 +1076,104 @@ mod tests {
             }
             e.publish();
         }
-        let truth = truth_of(&m);
+        let mut truth = truth_of(&m);
+        let old = m.snapshot();
         let v = m.version();
-        // 第 33 种符号 → TableFull，且模型无副作用。
+        let added = sym(61, 200);
+        let p = I3::new(5, 5, 5);
         {
             let mut e = m.begin_edit();
-            let err = e.set(I3::new(5, 5, 5), sym(1, 200)).unwrap_err();
-            assert!(matches!(err, EditError::TableFull(_)));
+            e.set(p, added).unwrap();
+            assert_eq!(e.get(p), added);
             e.publish();
         }
-        assert_eq!(m.version(), v, "失败发布不得推进版本");
+        assert_eq!(m.version(), v + 1);
+        assert_eq!(old.symbol_at(p), Symbol::AIR);
+        assert_eq!(old.version(), v);
+        truth.insert((p.x, p.y, p.z), added);
+        assert_model_matches_truth(&m, &truth);
+        let Some(Slot::Chunk(wide)) = m.current.block_slot(I3::ZERO) else {
+            panic!("符号多样的槽位必须保留直存块");
+        };
+        assert_eq!(wide.slots().len(), MAX_SYMBOLS + 1);
+        assert!(wide.emission_table().is_none());
+    }
+
+    #[test]
+    fn wide_block_batch_replacement_fill_and_uniform_keep_old_leases() {
+        let mut m = VoxelModel::empty();
+        let symbol = |idx: usize| sym(1 + (idx / 256) as u8, idx as u8);
+        let wide = Arc::new(
+            Chunk::from_fn(|x, y, z| {
+                if z == 0 && y < 20 {
+                    symbol(x + 32 * y)
+                } else {
+                    Symbol::AIR
+                }
+            })
+            .unwrap(),
+        );
+        let mut e = m.begin_edit();
+        e.set_block(I3::ZERO, Arc::clone(&wide)).unwrap();
+        e.publish();
+        let old = m.snapshot();
+        let old_slot = old.block_slot(I3::ZERO).unwrap();
+        let wide_lease = wide.requested_owned_bytes() + 2 * size_of::<usize>();
+        assert_eq!(old_slot.retained_chunk_bytes(), wide_lease);
+        assert_eq!(wide.slots().len(), 640);
+
+        let fill = symbol(639);
+        let mut e = m.begin_edit();
+        e.fill(I3::ZERO, I3::new(31, 19, 0), fill).unwrap();
+        e.publish();
+        let filled = m.snapshot();
+        let Some(Slot::Chunk(small)) = filled.block_slot(I3::ZERO) else {
+            panic!("部分覆盖后仍必须保留直存块");
+        };
+        assert_eq!(small.occupied(), 640);
+        assert_eq!(small.slots().len(), 1);
+        assert_eq!(small.slots().count_of(0), 640);
+        assert!(small.emission_table().is_some());
+        assert_eq!(
+            small.requested_owned_bytes(),
+            Chunk::BASE_REQUESTED_OWNED_BYTES
+        );
+        assert_eq!(old_slot.retained_chunk_bytes(), wide_lease);
+        assert_eq!(old.symbol_at(I3::ZERO), symbol(0));
+        assert_eq!(filled.symbol_at(I3::ZERO), fill);
+
+        let mut e = m.begin_edit();
+        e.set_block_uniform(I3::ZERO, sym(1, 255)).unwrap();
+        e.publish();
+        let uniform = m.snapshot();
+        assert!(matches!(
+            uniform.block_slot(I3::ZERO),
+            Some(Slot::Uniform(_))
+        ));
+        assert_eq!(uniform.symbol_at(I3::splat(31)), sym(1, 255));
+        assert_eq!(filled.symbol_at(I3::splat(31)), Symbol::AIR);
+        assert_eq!(old.symbol_at(I3::new(31, 19, 0)), symbol(639));
+    }
+
+    #[test]
+    fn invalid_symbols_leave_model_unchanged_for_all_write_paths() {
+        let mut m = VoxelModel::empty();
+        let mut e = m.begin_edit();
+        e.set(I3::ZERO, sym(61, 255)).unwrap();
+        e.publish();
+        let old = m.snapshot();
+        let truth = truth_of(&m);
+        let invalid = Symbol(u16::MAX);
+        let err = Err(EditError::InvalidSymbol(invalid));
+        {
+            let mut e = m.begin_edit();
+            assert_eq!(e.set(I3::ZERO, invalid), err);
+            assert_eq!(e.fill(I3::splat(-65), I3::splat(65), invalid), err);
+            assert_eq!(e.set_block_uniform(I3::ZERO, invalid), err);
+            assert_eq!(e.get(I3::ZERO), sym(61, 255));
+            e.publish();
+        }
+        assert!(Arc::ptr_eq(&m.snapshot(), &old));
         assert_model_matches_truth(&m, &truth);
     }
 
@@ -1033,7 +1232,11 @@ mod tests {
             e.set_block_uniform(I3::new(1, 0, 0), sym(3, 3)).unwrap();
             e.publish();
         }
-        assert_eq!(m.symbol_at(I3::new(40, 0, 0)), sym(3, 3), "块级覆盖应丢弃同事务体素编辑");
+        assert_eq!(
+            m.symbol_at(I3::new(40, 0, 0)),
+            sym(3, 3),
+            "块级覆盖应丢弃同事务体素编辑"
+        );
         assert_eq!(m.symbol_at(I3::new(63, 31, 31)), sym(3, 3));
         assert_eq!(m.symbol_at(I3::new(10, 10, 10)), sym(1, 1));
     }
@@ -1122,7 +1325,8 @@ mod tests {
         {
             let mut e = m.begin_edit();
             // 2×1×1 块区域：两块整块 → Uniform 槽。
-            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), sym(1, 1)).unwrap();
+            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), sym(1, 1))
+                .unwrap();
             e.publish();
         }
         assert_eq!(m.occupied_blocks(), 2);
@@ -1130,16 +1334,45 @@ mod tests {
         assert_eq!(m.symbol_at(I3::new(0, 0, 0)), sym(1, 1));
         assert_eq!(m.symbol_at(I3::new(63, 31, 31)), sym(1, 1));
         assert_eq!(m.symbol_at(I3::new(64, 0, 0)), Symbol::AIR);
-        assert_eq!(m.aabb(), Some(Aabb { min: I3::ZERO, max: I3::new(63, 31, 31) }));
+        assert_eq!(
+            m.aabb(),
+            Some(Aabb {
+                min: I3::ZERO,
+                max: I3::new(63, 31, 31)
+            })
+        );
 
         // 同符号重填 → 空发布。
         let v = m.version();
         {
             let mut e = m.begin_edit();
-            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), sym(1, 1)).unwrap();
+            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), sym(1, 1))
+                .unwrap();
             e.publish();
         }
         assert_eq!(m.version(), v);
+    }
+
+    #[test]
+    fn fill_whole_ramp_stays_allocated_and_preserves_shape() {
+        let mut m = VoxelModel::empty();
+        let s = sym(3, 7);
+        let mut e = m.begin_edit();
+        e.fill(I3::ZERO, I3::splat(31), s).unwrap();
+        e.publish();
+        let before = m.snapshot();
+        assert!(matches!(before.block_slot(I3::ZERO), Some(Slot::Chunk(_))));
+        assert_eq!(before.occupied_voxels(), 32 * 32 * 32);
+        assert_eq!(before.symbol_at(I3::splat(31)), s);
+        let mut e = m.begin_edit();
+        e.fill(I3::ZERO, I3::splat(31), s).unwrap();
+        e.publish();
+        assert_eq!(before.version(), m.version());
+        let mut e = m.begin_edit();
+        e.set(I3::ZERO, Symbol::AIR).unwrap();
+        e.publish();
+        assert_eq!(before.symbol_at(I3::ZERO), s);
+        assert_eq!(m.symbol_at(I3::ZERO), Symbol::AIR);
     }
 
     #[test]
@@ -1148,7 +1381,8 @@ mod tests {
         {
             let mut e = m.begin_edit();
             // 跨两块的部分覆盖（(0,0,0) 与 (1,0,0)）。
-            e.fill(I3::new(1, 2, 3), I3::new(60, 20, 10), sym(2, 2)).unwrap();
+            e.fill(I3::new(1, 2, 3), I3::new(60, 20, 10), sym(2, 2))
+                .unwrap();
             e.publish();
         }
         assert_eq!(m.occupied_blocks(), 2);
@@ -1158,7 +1392,13 @@ mod tests {
         assert_eq!(m.symbol_at(I3::new(61, 20, 10)), Symbol::AIR);
         assert_eq!(m.symbol_at(I3::new(31, 2, 3)), sym(2, 2));
         assert_eq!(m.symbol_at(I3::new(32, 2, 3)), sym(2, 2));
-        assert_eq!(m.aabb(), Some(Aabb { min: I3::new(1, 2, 3), max: I3::new(60, 20, 10) }));
+        assert_eq!(
+            m.aabb(),
+            Some(Aabb {
+                min: I3::new(1, 2, 3),
+                max: I3::new(60, 20, 10)
+            })
+        );
     }
 
     #[test]
@@ -1166,13 +1406,15 @@ mod tests {
         let mut m = VoxelModel::empty();
         {
             let mut e = m.begin_edit();
-            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), sym(1, 1)).unwrap();
+            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), sym(1, 1))
+                .unwrap();
             e.publish();
         }
         assert_eq!(m.occupied_voxels(), 2 * 32 * 32 * 32);
         {
             let mut e = m.begin_edit();
-            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), Symbol::AIR).unwrap();
+            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), Symbol::AIR)
+                .unwrap();
             e.publish();
         }
         assert_eq!(m.occupied_blocks(), 0);
@@ -1186,7 +1428,8 @@ mod tests {
         let mut m = VoxelModel::empty();
         {
             let mut e = m.begin_edit();
-            e.fill(I3::new(-100, -50, 0), I3::new(700, 50, 0), sym(3, 3)).unwrap();
+            e.fill(I3::new(-100, -50, 0), I3::new(700, 50, 0), sym(3, 3))
+                .unwrap();
             e.publish();
         }
         assert_eq!(m.snapshot().storage_kind(), StorageKind::RegionTable);
@@ -1208,16 +1451,24 @@ mod tests {
         }
         {
             let mut e = m.begin_edit();
-            e.fill(I3::new(5, 5, 2), I3::new(40, 15, 8), sym(2, 2)).unwrap();
+            e.fill(I3::new(5, 5, 2), I3::new(40, 15, 8), sym(2, 2))
+                .unwrap();
             e.publish();
         }
         // (10,10,10) 的原有体素在 fill 范围外保留 → AABB 上限为 (40,15,10)。
-        assert_eq!(m.aabb(), Some(Aabb { min: I3::new(5, 5, 2), max: I3::new(40, 15, 10) }));
+        assert_eq!(
+            m.aabb(),
+            Some(Aabb {
+                min: I3::new(5, 5, 2),
+                max: I3::new(40, 15, 10)
+            })
+        );
 
         // 清空后 AABB 收缩到空（清除范围须覆盖原有 (10,10,10) 点）。
         {
             let mut e = m.begin_edit();
-            e.fill(I3::new(5, 5, 2), I3::new(40, 15, 10), Symbol::AIR).unwrap();
+            e.fill(I3::new(5, 5, 2), I3::new(40, 15, 10), Symbol::AIR)
+                .unwrap();
             e.publish();
         }
         assert_eq!(m.aabb(), None);
@@ -1268,7 +1519,8 @@ mod tests {
         let mut m = VoxelModel::empty();
         {
             let mut e = m.begin_edit();
-            e.fill(I3::new(0, 0, 0), I3::new(31, 31, 31), sym(1, 1)).unwrap();
+            e.fill(I3::new(0, 0, 0), I3::new(31, 31, 31), sym(1, 1))
+                .unwrap();
             // 同事务内覆盖一个体素（命中已编辑块 → 续写不重复 COW）。
             e.set(I3::new(5, 5, 5), sym(2, 2)).unwrap();
             e.publish();
@@ -1280,10 +1532,15 @@ mod tests {
         {
             let mut e = m.begin_edit();
             e.set(I3::new(10, 10, 10), sym(3, 3)).unwrap();
-            e.fill(I3::new(0, 0, 0), I3::new(31, 31, 31), sym(1, 1)).unwrap();
+            e.fill(I3::new(0, 0, 0), I3::new(31, 31, 31), sym(1, 1))
+                .unwrap();
             e.publish();
         }
-        assert_eq!(m.symbol_at(I3::new(10, 10, 10)), sym(1, 1), "整块覆盖应丢弃同事务体素编辑");
+        assert_eq!(
+            m.symbol_at(I3::new(10, 10, 10)),
+            sym(1, 1),
+            "整块覆盖应丢弃同事务体素编辑"
+        );
         assert_eq!(m.symbol_at(I3::new(5, 5, 5)), sym(1, 1));
     }
 
@@ -1326,10 +1583,13 @@ mod tests {
         assert_eq!(journal.changes.len(), 2);
         let first = journal.changes[0];
         assert_eq!(first.block, I3::ZERO);
-        assert_eq!(first.local_aabb, Aabb {
-            min: I3::new(3, 4, 5),
-            max: I3::new(10, 11, 12),
-        });
+        assert_eq!(
+            first.local_aabb,
+            Aabb {
+                min: I3::new(3, 4, 5),
+                max: I3::new(10, 11, 12),
+            }
+        );
         assert_eq!(first.block_revision, snap.version());
         assert!(!first.cleared);
         assert!(!first.whole_block);
@@ -1355,10 +1615,13 @@ mod tests {
         let change = first.journal().changes.as_slice();
         assert_eq!(change.len(), 1);
         assert_eq!(change[0].block, I3::new(1, -2, 3));
-        assert_eq!(change[0].local_aabb, Aabb {
-            min: I3::ZERO,
-            max: I3::splat(31),
-        });
+        assert_eq!(
+            change[0].local_aabb,
+            Aabb {
+                min: I3::ZERO,
+                max: I3::splat(31),
+            }
+        );
         assert!(change[0].whole_block);
         assert!(!change[0].cleared);
 
@@ -1401,9 +1664,181 @@ mod tests {
         sort_i3(&mut between);
         assert_eq!(between, vec![I3::ZERO, I3::new(1, 0, 0)]);
         // 从 v1（版本 1）→ 当前：区间 (1,3] = v2,v3 → 同样两块。
-        let mut from_v1: Vec<I3> = m.dirty_blocks_between(v1.version(), &cur).unwrap().collect();
+        let mut from_v1: Vec<I3> = m
+            .dirty_blocks_between(v1.version(), &cur)
+            .unwrap()
+            .collect();
         sort_i3(&mut from_v1);
         assert_eq!(from_v1, vec![I3::ZERO, I3::new(1, 0, 0)]);
+    }
+
+    #[test]
+    fn full_voxel_range_mixed_block_publishes_in_extreme_single_slot_slabs() {
+        for x in [i32::MIN, i32::MAX - 1] {
+            let mut model = VoxelModel::empty();
+            let p = I3::new(x, 3, 2);
+            let q = p + I3::X;
+            let mut edit = model.begin_edit();
+            edit.set(p, Symbol::from_geometry(2, 255)).unwrap();
+            edit.set(q, Symbol::from_geometry(1, 17)).unwrap();
+            edit.publish();
+
+            let snap = model.snapshot();
+            assert!(matches!(&snap.storage, Storage::Slab(s) if s.extent() == I3::ONE));
+            assert_eq!(snap.occupied_blocks(), 1);
+            assert_eq!(snap.occupied_voxels(), 2);
+            assert_eq!(snap.symbol_at(p), Symbol::from_geometry(2, 255));
+            assert_eq!(snap.symbol_at(q), Symbol::from_geometry(1, 17));
+            assert_eq!(snap.symbol_at(I3::new(0, 3, 2)), Symbol::AIR);
+            assert_eq!(snap.aabb(), Some(Aabb { min: p, max: q }));
+            assert_eq!(snap.dirty_blocks().collect::<Vec<_>>(), [p.block()]);
+            assert_eq!(
+                snap.journal().changes,
+                [BlockChange {
+                    block: p.block(),
+                    local_aabb: Aabb {
+                        min: p.in_block(),
+                        max: q.in_block(),
+                    },
+                    block_revision: 1,
+                    cleared: false,
+                    whole_block: false,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn full_voxel_range_separates_legacy_key_periods_and_history() {
+        let mut model = VoxelModel::empty();
+        let near = I3::new(0, 3, 2);
+        // 两个周期分别让区块簿记键、稀疏区域键与 near 冲突。
+        let block_period = (1 << 21) * crate::BLOCK_SIZE as i32;
+        let region_period = block_period * crate::STORAGE_REGION_BLOCKS_AXIS as i32;
+        let far_block = near + I3::Z * block_period;
+        let far_region = near + I3::X * region_period;
+        let low = I3::new(i32::MIN, 3, 2);
+        let high = I3::new(i32::MAX, 3, 2);
+        let negative = I3::new(-1, 3, 2); // 与 high 同旧键、同块内偏移。
+        let positions = [near, far_block, far_region, low, high, negative];
+
+        let mut edit = model.begin_edit();
+        for (i, p) in positions.into_iter().enumerate() {
+            edit.set(p, sym(2, i as u8 + 1)).unwrap();
+            edit.set(p + I3::Y, sym(1, i as u8 + 1)).unwrap();
+        }
+        for (i, p) in positions.into_iter().enumerate() {
+            assert_eq!(edit.get(p), sym(2, i as u8 + 1), "事务中 {p:?}");
+            assert_eq!(edit.get(p + I3::Y), sym(1, i as u8 + 1), "事务中 {p:?}");
+        }
+        edit.publish();
+
+        let first = model.snapshot();
+        assert_eq!(first.storage_kind(), StorageKind::RegionTable);
+        assert_eq!(first.occupied_blocks(), positions.len() as u32);
+        let mut blocks = positions.map(|p| p.block());
+        sort_i3(&mut blocks);
+        assert_eq!(first.dirty_blocks().collect::<Vec<_>>(), blocks);
+        let mut changes = positions.map(|p| BlockChange {
+            block: p.block(),
+            local_aabb: Aabb {
+                min: p.in_block(),
+                max: (p + I3::Y).in_block(),
+            },
+            block_revision: first.version(),
+            cleared: false,
+            whole_block: false,
+        });
+        changes.sort_unstable_by_key(|change| change.block.to_array());
+        assert_eq!(first.journal().changes, changes);
+        let mut traversal = Vec::new();
+        first.for_each_block(|b, slot| {
+            assert_eq!(slot.occupied_voxels(), 2);
+            traversal.push(b);
+        });
+        let mut visited = traversal.clone();
+        sort_i3(&mut visited);
+        assert_eq!(visited, blocks);
+
+        // 后继版只清远处的一个区域，与它同旧键的 near 继续共享 base 内容。
+        let mut edit = model.begin_edit();
+        edit.clear_block(far_region.block()).unwrap();
+        edit.publish();
+        let second = model.snapshot();
+        assert_eq!(second.occupied_blocks(), positions.len() as u32 - 1);
+        assert_eq!(
+            second.dirty_blocks().collect::<Vec<_>>(),
+            [far_region.block()]
+        );
+        assert_eq!(second.journal().source_revision, first.version());
+        assert_eq!(second.journal().changes.len(), 1);
+        let change = second.journal().changes[0];
+        assert_eq!(change.block, far_region.block());
+        assert_eq!(change.block_revision, second.version());
+        assert!(change.cleared && change.whole_block);
+        assert!(second.block_slot(far_region.block()).is_none());
+        assert_eq!(second.symbol_at(near), first.symbol_at(near));
+
+        // 再逐体素清空 MIN 区域，强制 AABB 收缩并通过完整坐标遍历重算。
+        let mut edit = model.begin_edit();
+        edit.set(low, Symbol::AIR).unwrap();
+        edit.fill(low, low + I3::Y, Symbol::AIR).unwrap();
+        edit.publish();
+        let third = model.snapshot();
+        assert_eq!(third.occupied_blocks(), positions.len() as u32 - 2);
+        assert_eq!(third.dirty_blocks().collect::<Vec<_>>(), [low.block()]);
+        assert_eq!(third.journal().source_revision, second.version());
+        assert_eq!(third.journal().changes.len(), 1);
+        let change = third.journal().changes[0];
+        assert_eq!(change.block, low.block());
+        assert_eq!(change.block_revision, third.version());
+        assert!(change.cleared && !change.whole_block);
+        assert!(third.block_slot(low.block()).is_none());
+        assert_eq!(
+            third.aabb(),
+            Some(Aabb {
+                min: negative,
+                max: I3::new(i32::MAX, 4, far_block.z),
+            })
+        );
+
+        let removed = [low.block(), far_region.block()];
+        for (i, p) in positions.into_iter().enumerate() {
+            for (point, symbol) in [(p, sym(2, i as u8 + 1)), (p + I3::Y, sym(1, i as u8 + 1))] {
+                assert_eq!(first.symbol_at(point), symbol, "旧快照 {point:?}");
+                let expected = if removed.contains(&point.block()) {
+                    Symbol::AIR
+                } else {
+                    symbol
+                };
+                assert_eq!(third.symbol_at(point), expected, "新快照 {point:?}");
+            }
+        }
+        let mut old_traversal = Vec::new();
+        first.for_each_block(|b, _| old_traversal.push(b));
+        assert_eq!(old_traversal, traversal);
+        assert_eq!(
+            model
+                .dirty_blocks_between(0, &third)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            blocks
+        );
+        assert_eq!(
+            model
+                .dirty_blocks_between(first.version(), &third)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            removed
+        );
+        assert_eq!(
+            model.any_dirty_between(first.version(), &third, |b| b == low.block()),
+            Some(true)
+        );
+        assert_eq!(
+            model.any_dirty_between(first.version(), &third, |b| b == near.block()),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1439,7 +1874,8 @@ mod tests {
         // fill 跨两块 → 两个脏区块。
         {
             let mut e = m.begin_edit();
-            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), sym(2, 2)).unwrap();
+            e.fill(I3::new(0, 0, 0), I3::new(63, 31, 31), sym(2, 2))
+                .unwrap();
             e.publish();
         }
         let mut dirty: Vec<I3> = m.snapshot().dirty_blocks().collect();
@@ -1458,7 +1894,10 @@ mod tests {
         let cur = m.snapshot();
         assert_eq!(cur.version(), 3);
         // 容量 2：历史保留 v2,v3；v1 被淘汰 → from=0 无法对比。
-        assert!(m.dirty_blocks_between(0, &cur).is_none(), "被淘汰的版本应返回 None（全量）");
+        assert!(
+            m.dirty_blocks_between(0, &cur).is_none(),
+            "被淘汰的版本应返回 None（全量）"
+        );
         // from=1 → 区间 (1,3] = v2,v3，恰在历史内。
         let mut d: Vec<I3> = m.dirty_blocks_between(1, &cur).unwrap().collect();
         sort_i3(&mut d);
@@ -1513,8 +1952,7 @@ mod tests {
             e.publish();
         }
         // 区块 (1,-2,3) 基址 (32,-64,96) + 块内 (5,6,7) → 全局 (37,-58,103)。
-        let truth: HashMap<(i32, i32, i32), Symbol> =
-            HashMap::from([((37, -58, 103), sym(1, 1))]);
+        let truth: HashMap<(i32, i32, i32), Symbol> = HashMap::from([((37, -58, 103), sym(1, 1))]);
         assert_model_matches_truth(&m, &truth);
         assert_eq!(m.occupied_blocks(), 1);
         assert_eq!(m.occupied_voxels(), 1);
@@ -1537,7 +1975,8 @@ mod tests {
         assert_eq!(m.occupied_voxels(), 32 * 32 * 32);
         {
             let mut e = m.begin_edit();
-            e.set_block(I3::ZERO, point_chunk(I3::new(0, 0, 0))).unwrap();
+            e.set_block(I3::ZERO, point_chunk(I3::new(0, 0, 0)))
+                .unwrap();
             e.publish();
         }
         let truth: HashMap<(i32, i32, i32), Symbol> = HashMap::from([((0, 0, 0), sym(1, 1))]);
@@ -1575,11 +2014,11 @@ mod tests {
         {
             let mut e = m.begin_edit();
             e.set(I3::new(3, 3, 3), sym(1, 1)).unwrap();
-            e.set_block(I3::ZERO, point_chunk(I3::new(9, 9, 9))).unwrap();
+            e.set_block(I3::ZERO, point_chunk(I3::new(9, 9, 9)))
+                .unwrap();
             e.publish();
         }
-        let truth: HashMap<(i32, i32, i32), Symbol> =
-            HashMap::from([((9, 9, 9), sym(1, 1))]);
+        let truth: HashMap<(i32, i32, i32), Symbol> = HashMap::from([((9, 9, 9), sym(1, 1))]);
         assert_model_matches_truth(&m, &truth);
     }
 
@@ -1627,8 +2066,7 @@ mod tests {
                             Symbol::AIR
                         });
                     }
-                    let chunk = Chunk::from_fn(|x, y, z| buf[z * 1024 + y * 32 + x])
-                        .expect("≤20 种符号不触发 TableFull");
+                    let chunk = Chunk::from_fn(|x, y, z| buf[z * 1024 + y * 32 + x]).unwrap();
                     let base = b * 32;
                     truth.retain(|&(x, y, z), _| {
                         !((base.x..base.x + 32).contains(&x)
@@ -1709,4 +2147,3 @@ mod tests {
         assert!(m.occupied_blocks() > 0);
     }
 }
-

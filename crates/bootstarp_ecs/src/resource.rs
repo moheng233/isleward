@@ -57,16 +57,13 @@ pub trait WorldResourceExt {
 impl WorldResourceExt for World {
     fn insert_resource<T: Component>(&mut self, value: T) -> Entity {
         // 找现有单例实体。query::<(Entity, &T)> 迭代项为 (Entity, &T)。
-        let existing: Option<Entity> = self
-            .query::<(Entity, &T)>()
-            .iter()
-            .next()
-            .map(|(e, _)| e);
+        let existing: Option<Entity> = self.query::<(Entity, &T)>().iter().next().map(|(e, _)| e);
         match existing {
             Some(e) => {
                 // 覆盖：先移除再插入（保持组件集合一致）。
                 let _ = self.remove_one::<T>(e);
-                self.insert_one(e, value).expect("insert_one after remove_one");
+                self.insert_one(e, value)
+                    .expect("insert_one after remove_one");
                 e
             }
             None => {

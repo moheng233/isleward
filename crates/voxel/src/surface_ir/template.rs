@@ -20,16 +20,17 @@ use crate::surface_ir::codec::{MergeKey, MergeKeyId};
 
 /// 模板实例（半格/角形/不可连续化面）。
 ///
-/// 位置是**区域局部体素坐标**，范围 `0..REGION_VOXELS`（区域 profile 由调用
-/// 方约束；本结构不内嵌 profile，避免渲染语义渗入 `voxel` 的存储层）。
+/// 位置是**区域局部体素坐标**，范围 `0..profile.voxels_axis()`（区域 profile
+/// 由调用方约束；本结构不内嵌 profile，避免渲染语义渗入 `voxel` 的存储层；
+/// 四个 profile 下上界为 32/64/128/256，u16 坐标 ABI 不变）。
 /// `visible_face_mask` 由形状模板与邻接覆盖关系共同决定。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TemplateInstance {
     /// 模板 ID（形状 → 模板映射的稳定 ID）。
     pub template_id: u16,
-    /// 形状编号（0..=25，见 [`crate::Shape`]）。
+    /// 几何编号（`0..SHAPE_COUNT`，见 [`crate::Shape`]）。
     pub shape: u8,
-    /// 可见面掩码（具体位定义由形状模板确定，PLAN §5.4）。
+    /// 形状局部可见面掩码：6 个轴向槽和至多 2 个非轴面槽。
     pub visible_face_mask: u16,
     /// 区域局部体素坐标 `[0, REGION_VOXELS]`。
     pub position: [u16; 3],
@@ -125,39 +126,92 @@ mod tests {
             sample_flags: 0,
         };
         // 两侧互补 + 键全匹配 → 可升整格。
-        assert!(complementary_can_upgrade(Complementary, Complementary, a_key, a_key));
+        assert!(complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            a_key
+        ));
         // 材质不同 → 不可升。
-        let b_key = MergeKey { material: 6, ..a_key };
-        assert!(!complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        let b_key = MergeKey {
+            material: 6,
+            ..a_key
+        };
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 渲染类不同 → 不可升。
         let b_key = MergeKey {
             render_class: RenderClass::Masked,
             ..a_key
         };
-        assert!(!complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 采样标志不同 → 不可升。
         let b_key = MergeKey {
             sample_flags: 1,
             ..a_key
         };
-        assert!(!complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 几何标志不同 → 不可升。
         let b_key = MergeKey {
             geometry_flags: 1,
             ..a_key
         };
-        assert!(!complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 族内变体差异不阻碍升整格（互补半格两侧变体固有不同）。
         let b_key = MergeKey {
             family_variant: 3,
             ..a_key
         };
-        assert!(complementary_can_upgrade(Complementary, Complementary, a_key, b_key));
+        assert!(complementary_can_upgrade(
+            Complementary,
+            Complementary,
+            a_key,
+            b_key
+        ));
         // 一侧不是互补（部分覆盖/完整覆盖/无覆盖）→ 不可升。
         use crate::shape::FaceOcclusion::{Full, None as OccNone, Partial};
-        assert!(!complementary_can_upgrade(Partial, Complementary, a_key, a_key));
-        assert!(!complementary_can_upgrade(Full, Complementary, a_key, a_key));
-        assert!(!complementary_can_upgrade(OccNone, Complementary, a_key, a_key));
-        assert!(!complementary_can_upgrade(Complementary, Partial, a_key, a_key));
+        assert!(!complementary_can_upgrade(
+            Partial,
+            Complementary,
+            a_key,
+            a_key
+        ));
+        assert!(!complementary_can_upgrade(
+            Full,
+            Complementary,
+            a_key,
+            a_key
+        ));
+        assert!(!complementary_can_upgrade(
+            OccNone,
+            Complementary,
+            a_key,
+            a_key
+        ));
+        assert!(!complementary_can_upgrade(
+            Complementary,
+            Partial,
+            a_key,
+            a_key
+        ));
     }
 }

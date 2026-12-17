@@ -37,7 +37,9 @@ impl<T: Send + Sync + 'static> Default for Events<T> {
 impl<T: Send + Sync + 'static> Events<T> {
     /// 新建空队列。
     pub fn new() -> Self {
-        Events { queue: VecDeque::new() }
+        Events {
+            queue: VecDeque::new(),
+        }
     }
 
     /// 推送事件。

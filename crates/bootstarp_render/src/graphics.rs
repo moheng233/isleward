@@ -2,13 +2,241 @@ use std::sync::Arc;
 
 use winit::window::Window;
 
-use crate::conf::Conf;
+use crate::conf::{Conf, GraphicsBackend, GraphicsOptions, TimestampQueries};
 use crate::error::{BootError, WgpuError};
+
+/// 使用与窗口相同的后端及设备特性检查创建的离屏设备。
+pub struct OffscreenDevice {
+    pub adapter_info: wgpu::AdapterInfo,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+
+impl OffscreenDevice {
+    pub async fn new(options: GraphicsOptions) -> Result<Self, BootError> {
+        let options = resolve_graphics_options(options)?;
+        let instance = create_instance(options.backend)?;
+        let (_, gpu) = request_gpu(&instance, None, options).await?;
+        Ok(gpu)
+    }
+
+    pub fn new_blocking(options: GraphicsOptions) -> Result<Self, BootError> {
+        pollster::block_on(Self::new(options))
+    }
+}
+
+fn resolve_graphics_options(mut options: GraphicsOptions) -> Result<GraphicsOptions, BootError> {
+    // 环境变量可以追加要求，但不能取消调用方显式选择的严格模式或时间戳。
+    fn opt_in(key: &str, expected: &str) -> Result<bool, BootError> {
+        match std::env::var(key) {
+            Ok(value) if value == expected => Ok(true),
+            Err(std::env::VarError::NotPresent) => Ok(false),
+            _ => Err(BootError::Config(format!(
+                "{key} must be unset or set to `{expected}`"
+            ))),
+        }
+    }
+    if opt_in("BOOTSTARP_GPU_BACKEND", "vulkan")? {
+        options.backend = GraphicsBackend::StrictVulkan;
+    }
+    if opt_in("BOOTSTARP_GPU_TIMESTAMPS", "1")? {
+        options.timestamp_queries = TimestampQueries::Required;
+    }
+    Ok(options)
+}
+
+fn create_instance(backend: GraphicsBackend) -> Result<wgpu::Instance, BootError> {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    match backend {
+        GraphicsBackend::Auto => {
+            // 保持 macOS 默认路径不变；只有显式请求才创建 Vulkan instance。
+            #[cfg(target_os = "macos")]
+            descriptor.backends.remove(wgpu::Backends::VULKAN);
+        }
+        GraphicsBackend::StrictVulkan => {
+            if !wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::VULKAN) {
+                return Err(BootError::Config(
+                    "strict Vulkan requested, but wgpu was built without the Vulkan backend".into(),
+                ));
+            }
+            descriptor.backends = wgpu::Backends::VULKAN;
+        }
+    }
+    Ok(wgpu::Instance::new(descriptor))
+}
+
+fn is_hardware_vulkan(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Vulkan
+        && matches!(
+            info.device_type,
+            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
+        )
+}
+
+fn describe_adapter(info: &wgpu::AdapterInfo) -> String {
+    format!(
+        "{} (backend: {:?}, device_type: {:?}, driver: {} {}, vendor: {:#06x}, device: {:#06x})",
+        info.name,
+        info.backend,
+        info.device_type,
+        info.driver,
+        info.driver_info,
+        info.vendor,
+        info.device,
+    )
+}
+
+fn required_gpu_features(options: GraphicsOptions) -> [(wgpu::Features, &'static str); 2] {
+    [
+        // 线框 pass 固定依赖该 native feature，不支持时在初始化阶段明确失败。
+        (wgpu::Features::POLYGON_MODE_LINE, "POLYGON_MODE_LINE"),
+        (
+            if options.timestamp_queries == TimestampQueries::Required {
+                wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            },
+            "TIMESTAMP_QUERY",
+        ),
+    ]
+}
+
+const VULKAN_RUNTIME_HINT: &str = if cfg!(target_os = "macos") {
+    "check the Vulkan loader (libvulkan.1.dylib on DYLD_LIBRARY_PATH) and a compatible ICD \
+     (e.g. MoltenVK; set VK_DRIVER_FILES to its ICD JSON); VK_LOADER_DEBUG=all can diagnose discovery"
+} else {
+    "check the Vulkan loader and hardware ICD (VK_DRIVER_FILES, VK_LOADER_DEBUG=all)"
+};
+
+async fn request_gpu(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    options: GraphicsOptions,
+) -> Result<(wgpu::Adapter, OffscreenDevice), BootError> {
+    let requirements = required_gpu_features(options);
+    let adapter = match options.backend {
+        GraphicsBackend::Auto => instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: surface,
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(WgpuError::from)?,
+        GraphicsBackend::StrictVulkan => {
+            let mut candidates = instance.enumerate_adapters(wgpu::Backends::VULKAN).await;
+            if candidates.is_empty() {
+                return Err(BootError::Generic(format!(
+                    "strict Vulkan found no wgpu-compatible Vulkan adapter; {VULKAN_RUNTIME_HINT}"
+                )));
+            }
+            // Prefer a discrete GPU, but inspect every candidate before failing (e.g. a
+            // discrete GPU might not present to this surface or expose timestamp queries).
+            candidates.sort_by_key(|adapter| {
+                adapter.get_info().device_type != wgpu::DeviceType::DiscreteGpu
+            });
+            let mut rejected = Vec::new();
+            candidates
+                .into_iter()
+                .find(|adapter| {
+                    let info = adapter.get_info();
+                    let supported = adapter.features();
+                    let reason = if !is_hardware_vulkan(&info) {
+                        Some("not a physical integrated/discrete Vulkan GPU".into())
+                    } else if surface.is_some_and(|surface| !adapter.is_surface_supported(surface))
+                    {
+                        Some("cannot present to this window surface".into())
+                    } else {
+                        requirements.iter().find_map(|(feature, name)| {
+                            (!supported.contains(*feature))
+                                .then(|| format!("missing required feature `{name}`"))
+                        })
+                    };
+                    if let Some(reason) = reason {
+                        rejected.push(format!("{}: {reason}", describe_adapter(&info)));
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .ok_or_else(|| {
+                    BootError::Generic(format!(
+                        "strict Vulkan rejected all adapters (no fallback): {}",
+                        rejected.join("; ")
+                    ))
+                })?
+        }
+    };
+    let adapter_info = adapter.get_info();
+    let supported = adapter.features();
+    let mut required_features = wgpu::Features::default();
+    for (feature, name) in requirements {
+        if !supported.contains(feature) {
+            return Err(WgpuError::UnsupportedFeature {
+                feature: name,
+                adapter_info: describe_adapter(&adapter_info),
+            }
+            .into());
+        }
+        required_features |= feature;
+    }
+    #[cfg(feature = "tracy")]
+    if crate::profile::gpu_allowed(adapter_info.backend) {
+        required_features |= supported & wgpu::Features::TIMESTAMP_QUERY;
+    }
+    if options.timestamp_queries == TimestampQueries::IfSupported {
+        let timestamp_feature = wgpu::Features::TIMESTAMP_QUERY;
+        required_features |= supported & timestamp_feature;
+        if !supported.contains(timestamp_feature) {
+            log::info!(
+                "GPU timestamps unavailable on {}",
+                describe_adapter(&adapter_info)
+            );
+        }
+    }
+
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            required_limits: wgpu::Limits::default(),
+            default_queue: Default::default(),
+            label: None,
+            memory_hints: Default::default(),
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            trace: Default::default(),
+        })
+        .await
+        .map_err(|err| {
+            if options.backend == GraphicsBackend::StrictVulkan {
+                BootError::Generic(format!(
+                    "strict Vulkan could not create device on {} with {required_features:?}: {err}",
+                    describe_adapter(&adapter_info)
+                ))
+            } else {
+                WgpuError::from(err).into()
+            }
+        })?;
+    log::info!(
+        "GPU initialized: {}, requested features: {:?}",
+        describe_adapter(&adapter_info),
+        required_features,
+    );
+    Ok((
+        adapter,
+        OffscreenDevice {
+            adapter_info,
+            device,
+            queue,
+        },
+    ))
+}
 
 /// 图形上下文，管理 wgpu 设备、表面和渲染目标。
 ///
 /// 所有 GPU 资源的中央管理器。
 pub struct GraphicsContext {
+    pub adapter_info: wgpu::AdapterInfo,
     /// 窗口句柄（Arc 共享）
     pub window: Arc<Window>,
     /// wgpu 设备
@@ -27,34 +255,28 @@ pub struct GraphicsContext {
 
 impl GraphicsContext {
     /// 创建图形上下文。
-    pub(crate) async fn new(window: Arc<Window>, _conf: &Conf) -> Result<Self, BootError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    pub(crate) async fn new(window: Arc<Window>, conf: &Conf) -> Result<Self, BootError> {
+        let options = resolve_graphics_options(conf.window_mode.graphics)?;
+        let instance = create_instance(options.backend)?;
         let surface = instance
             .create_surface(Arc::clone(&window))
-            .map_err(WgpuError::from)?;
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await
-            .map_err(WgpuError::from)?;
-
-        // wgpu 30: request_device 只接受 DeviceDescriptor，不再有第二个 trace 参数
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                required_features: wgpu::Features::default(),
-                required_limits: wgpu::Limits::default(),
-                label: None,
-                memory_hints: Default::default(),
-                experimental_features: wgpu::ExperimentalFeatures::default(),
-                trace: Default::default(),
-            })
-            .await
-            .map_err(WgpuError::from)?;
+            .map_err(|err| {
+                if options.backend == GraphicsBackend::StrictVulkan {
+                    BootError::Generic(format!(
+                        "strict Vulkan failed to create the window surface: {err}; {VULKAN_RUNTIME_HINT}"
+                    ))
+                } else {
+                    WgpuError::from(err).into()
+                }
+            })?;
+        let (
+            adapter,
+            OffscreenDevice {
+                adapter_info,
+                device,
+                queue,
+            },
+        ) = request_gpu(&instance, Some(&surface), options).await?;
 
         let mut size = window.inner_size();
         // Windows 上 `create_window` 返回后窗口可能尚未完成首次布局/DPI 适配，
@@ -63,32 +285,51 @@ impl GraphicsContext {
         if size.width == 0 || size.height == 0 {
             let scale = window.scale_factor().max(1.0);
             size = winit::dpi::PhysicalSize::new(
-                (_conf.window_mode.width * scale as f32).max(1.0) as u32,
-                (_conf.window_mode.height * scale as f32).max(1.0) as u32,
+                (conf.window_mode.width * scale as f32).max(1.0) as u32,
+                (conf.window_mode.height * scale as f32).max(1.0) as u32,
             );
-            log::warn!(
-                "窗口初始尺寸为 0，用配置尺寸兜底：{size:?}（scale={scale}）"
-            );
+            log::warn!("窗口初始尺寸为 0，用配置尺寸兜底：{size:?}（scale={scale}）");
         }
         let caps = surface.get_capabilities(&adapter);
         let surface_format = caps
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+            .find(wgpu::TextureFormat::has_srgb_suffix)
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| {
+                WgpuError::SurfaceOther(format!(
+                    "no surface texture formats on {}",
+                    describe_adapter(&adapter_info)
+                ))
+            })?;
+        let alpha_mode = caps.alpha_modes.first().copied().ok_or_else(|| {
+            WgpuError::SurfaceOther(format!(
+                "no surface alpha modes on {}",
+                describe_adapter(&adapter_info)
+            ))
+        })?;
+        let present_mode = if conf.window_mode.vsync {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::Immediate
+        };
+        if !caps.present_modes.contains(&present_mode) {
+            return Err(WgpuError::SurfaceOther(format!(
+                "present mode {present_mode:?} unsupported on {}; supported modes: {:?}",
+                describe_adapter(&adapter_info),
+                caps.present_modes,
+            ))
+            .into());
+        }
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width: size.width,
             height: size.height,
-            present_mode: if _conf.window_mode.vsync {
-                wgpu::PresentMode::Fifo
-            } else {
-                wgpu::PresentMode::Immediate
-            },
-            alpha_mode: caps.alpha_modes[0],
+            present_mode,
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
@@ -97,6 +338,7 @@ impl GraphicsContext {
         surface.configure(&device, &config);
 
         Ok(Self {
+            adapter_info,
             window,
             device,
             queue,
@@ -112,6 +354,7 @@ impl GraphicsContext {
     /// 返回一个 [`Frame`]，通过 [`Frame::present`] 提交到屏幕。
     /// `present` 内部调用 `queue.present()`（wgpu 30 新 API）。
     pub fn acquire_frame(&self) -> Result<Frame<'_>, BootError> {
+        crate::profile_zone!("Surface.Acquire");
         let surface_tex = self.surface.get_current_texture();
         let surface_tex = extract_surface_texture(surface_tex)?;
         let view = surface_tex
@@ -167,18 +410,10 @@ fn extract_surface_texture(
             // 建议重新 configure，但仍可用
             Ok(tex)
         }
-        wgpu::CurrentSurfaceTexture::Timeout => {
-            Err(BootError::Wgpu(WgpuError::SurfaceTimeout))
-        }
-        wgpu::CurrentSurfaceTexture::Occluded => {
-            Err(BootError::Wgpu(WgpuError::SurfaceOccluded))
-        }
-        wgpu::CurrentSurfaceTexture::Outdated => {
-            Err(BootError::Wgpu(WgpuError::SurfaceOutdated))
-        }
-        wgpu::CurrentSurfaceTexture::Lost => {
-            Err(BootError::Wgpu(WgpuError::SurfaceLost))
-        }
+        wgpu::CurrentSurfaceTexture::Timeout => Err(BootError::Wgpu(WgpuError::SurfaceTimeout)),
+        wgpu::CurrentSurfaceTexture::Occluded => Err(BootError::Wgpu(WgpuError::SurfaceOccluded)),
+        wgpu::CurrentSurfaceTexture::Outdated => Err(BootError::Wgpu(WgpuError::SurfaceOutdated)),
+        wgpu::CurrentSurfaceTexture::Lost => Err(BootError::Wgpu(WgpuError::SurfaceLost)),
         wgpu::CurrentSurfaceTexture::Validation => {
             Err(BootError::Wgpu(WgpuError::SurfaceValidation))
         }
@@ -208,6 +443,7 @@ impl Frame<'_> {
     ///
     /// wgpu 30: 调用 `Queue::present(surface_texture)`（替代 v29 的 `SurfaceTexture::present()`）。
     pub fn present(self) {
+        crate::profile_zone!("Surface.Present");
         self.queue.present(self.surface_tex);
     }
 }
@@ -218,3 +454,44 @@ impl std::fmt::Debug for Frame<'_> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_backend_requires_integrated_or_discrete_vulkan_gpu() {
+        use wgpu::{Backend, DeviceType};
+
+        for hardware in [DeviceType::IntegratedGpu, DeviceType::DiscreteGpu] {
+            assert!(is_hardware_vulkan(&wgpu::AdapterInfo::new(
+                hardware,
+                Backend::Vulkan
+            )));
+            assert!(!is_hardware_vulkan(&wgpu::AdapterInfo::new(
+                hardware,
+                Backend::Metal
+            )));
+        }
+        for unverified in [DeviceType::Cpu, DeviceType::VirtualGpu, DeviceType::Other] {
+            assert!(!is_hardware_vulkan(&wgpu::AdapterInfo::new(
+                unverified,
+                Backend::Vulkan
+            )));
+        }
+    }
+
+    #[test]
+    fn timestamps_are_required_only_when_requested() {
+        let strict = GraphicsOptions::strict_vulkan();
+        assert!(required_gpu_features(strict)[1].0.is_empty());
+        assert!(
+            required_gpu_features(strict.with_optional_timestamp_queries())[1]
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            required_gpu_features(strict.with_timestamp_queries(true))[1].0,
+            wgpu::Features::TIMESTAMP_QUERY,
+        );
+    }
+}

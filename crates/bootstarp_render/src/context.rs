@@ -21,10 +21,6 @@ pub struct Context {
     pub mouse: MouseContext,
     /// 当前配置
     pub conf: Conf,
-    /// egui 集成（feature = "egui" 时存在；事件循环自动转发事件，
-    /// 用户可在 update/draw 中通过 `ctx.egui` 构建与渲染 UI）。
-    #[cfg(feature = "egui")]
-    pub egui: Option<crate::egui_ui::EguiState>,
     pub(crate) continuing: bool,
     pub(crate) quit_requested: bool,
 }
@@ -130,12 +126,12 @@ pub(crate) fn build_window_attributes(conf: &Conf) -> winit::window::WindowAttri
     }
 
     if wm.min_width > 0.0 && wm.min_height > 0.0 {
-        attrs = attrs
-            .with_min_inner_size(winit::dpi::LogicalSize::new(wm.min_width, wm.min_height));
+        attrs =
+            attrs.with_min_inner_size(winit::dpi::LogicalSize::new(wm.min_width, wm.min_height));
     }
     if wm.max_width > 0.0 && wm.max_height > 0.0 {
-        attrs = attrs
-            .with_max_inner_size(winit::dpi::LogicalSize::new(wm.max_width, wm.max_height));
+        attrs =
+            attrs.with_max_inner_size(winit::dpi::LogicalSize::new(wm.max_width, wm.max_height));
     }
 
     attrs

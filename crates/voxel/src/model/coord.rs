@@ -16,10 +16,9 @@
 //! [`I3Ops`] 扩展 trait 补充体素↔区块↔区域换算（glam 外部类型无法添加
 //! 固有方法，扩展 trait 是唯一途径）。
 
-use core::hash::{BuildHasherDefault, Hasher};
-use std::collections::HashMap;
+use core::hash::Hasher;
 
-use crate::{BLOCK_SIZE, DefaultRegionProfile, RegionProfile, STORAGE_REGION_BLOCKS_AXIS, STORAGE_REGION_SHIFT};
+use crate::{BLOCK_SIZE, STORAGE_REGION_BLOCKS_AXIS, STORAGE_REGION_SHIFT};
 
 pub use glam::IVec3 as I3;
 
@@ -32,11 +31,11 @@ pub trait I3Ops {
     fn block(self) -> Self;
     /// 体素坐标 → 区块内偏移（负数得到补码取模 [0, [`BLOCK_SIZE`]-1]）。
     fn in_block(self) -> Self;
-    /// 区块坐标 → 存储层 [`RegionKey`] 坐标（固定每轴 8 区块）。
+    /// 区块坐标 → 存储区域坐标（固定每轴 8 区块）。
     ///
     /// 不等同于随渲染 profile 变化的区域换算；见模块级 "分层换算" 说明。
     fn region(self) -> Self;
-    /// 区块坐标 → 存储层 [`RegionKey`] 内偏移（固定每轴 8 区块）。
+    /// 区块坐标 → 存储区域内偏移（固定每轴 8 区块）。
     fn in_region(self) -> Self;
     /// 逐轴 `<`（全部分量严格小于）。
     fn lt_axis(self, o: Self) -> bool;
@@ -45,7 +44,9 @@ pub trait I3Ops {
 impl I3Ops for I3 {
     #[inline]
     fn block(self) -> Self {
-        self >> Self::splat(<DefaultRegionProfile as RegionProfile>::BLOCK_SHIFT as i32)
+        // 区块尺寸固定为 32³，与渲染 profile 无关（各 profile 的 BLOCK_SHIFT
+        // 恒为 5，见 consts 编译期断言）。
+        self >> Self::splat(crate::BLOCK_SHIFT as i32)
     }
 
     #[inline]
@@ -127,7 +128,11 @@ impl Aabb {
     /// 每轴跨度（`max - min`，含边界时 +1 由调用方处理）。
     #[inline]
     pub const fn span(self) -> I3 {
-        I3::new(self.max.x - self.min.x, self.max.y - self.min.y, self.max.z - self.min.z)
+        I3::new(
+            self.max.x - self.min.x,
+            self.max.y - self.min.y,
+            self.max.z - self.min.z,
+        )
     }
 
     /// 自身是否**触及** `o` 的边界（任一轴）。
@@ -150,18 +155,15 @@ impl Aabb {
 // ---------------------------------------------------------------------------
 
 /// 每轴键位段宽度（21 位）。
-pub(crate) const KEY_BITS: u32 = 21;
+const KEY_BITS: u32 = 21;
 /// 每轴位段掩码。
-pub(crate) const KEY_MASK: u64 = (1 << KEY_BITS) - 1;
-/// 偏置：把 ±2^20 的坐标映射到 [0, 2^21)（2^20 × 32 m ≈ ±33 km 实体局部空间）。
+const KEY_MASK: u64 = (1 << KEY_BITS) - 1;
+/// 偏置：把 [-2^20, 2^20 - 1] 的坐标映射到 [0, 2^21)。
 const KEY_BIAS: i64 = 1 << (KEY_BITS - 1);
 
-/// 三维坐标打包进 `u64`（每轴 21 位，偏置编码，低位为 z）。
-///
-/// 同时服务区域键（区域坐标）与事务簿记键（区块坐标）；位段设计为将来
-/// 加"域级"（三层树）预留了扩展空间（见设计报告 §3.2）。
+/// [`RegionKey`] 的兼容编码（每轴 21 位，偏置编码，低位为 z）。
 #[inline]
-pub(crate) const fn pack3(x: i32, y: i32, z: i32) -> u64 {
+const fn pack3(x: i32, y: i32, z: i32) -> u64 {
     let px = ((x as i64 + KEY_BIAS) as u64) & KEY_MASK;
     let py = ((y as i64 + KEY_BIAS) as u64) & KEY_MASK;
     let pz = ((z as i64 + KEY_BIAS) as u64) & KEY_MASK;
@@ -170,7 +172,7 @@ pub(crate) const fn pack3(x: i32, y: i32, z: i32) -> u64 {
 
 /// 解包 [`pack3`] 的编码。
 #[inline]
-pub(crate) const fn unpack3(k: u64) -> I3 {
+const fn unpack3(k: u64) -> I3 {
     let x = ((k >> (KEY_BITS * 2)) & KEY_MASK) as i64 - KEY_BIAS;
     let y = ((k >> KEY_BITS) & KEY_MASK) as i64 - KEY_BIAS;
     let z = (k & KEY_MASK) as i64 - KEY_BIAS;
@@ -179,8 +181,7 @@ pub(crate) const fn unpack3(k: u64) -> I3 {
 
 /// 乘法混合哈希（splitmix64 的雪崩阶段）。
 ///
-/// 把 21 位 × 3 的稀疏键扩散到整个 `u64` 位空间，保证高熵喂给开放寻址
-/// 哈希表（设计报告 §3.1：哈希只发生在区域级，粒度粗到可以忽略）。
+/// 把区域坐标的折叠输入扩散到整个 `u64` 位空间，供开放寻址哈希表使用。
 #[inline]
 pub(crate) const fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -189,21 +190,21 @@ pub(crate) const fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// 区域键：区域坐标的 64 位打包（`I3` → [`RegionKey::encode`]，零成本透明）。
+/// 区域坐标的兼容 64 位编码：每轴 `[-2^20, 2^20 - 1]` 可逆。
 ///
-/// `HashMap` 的键；哈希由 [`MixHasher`] 完成（确定性、无随机种子，
-/// 利于存档/网络序列化与结果复现）。
+/// 超出此范围时保留旧行为：每轴按 `2^21` 周期折回可逆范围，不夹值。
+/// 模型内部寻址不使用此编码。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RegionKey(u64);
 
 impl RegionKey {
-    /// 编码（区域坐标 → 键）。
+    /// 编码（区域坐标 → 键；超出可逆范围时按上述周期折回）。
     #[inline]
     pub const fn encode(c: I3) -> Self {
         Self(pack3(c.x, c.y, c.z))
     }
 
-    /// 解码（键 → 区域坐标）。
+    /// 解码（键 → 每轴位于可逆范围内的区域坐标）。
     #[inline]
     pub const fn decode(self) -> I3 {
         unpack3(self.0)
@@ -216,10 +217,7 @@ impl RegionKey {
     }
 }
 
-/// 确定性整数哈希器：把 `u64` 键经 [`mix`] 雪崩后直接作为哈希值。
-///
-/// 与 `RegionKey`/区块键配合，`HashMap` 查找为一次乘法混合 + 开放寻址，
-/// 无 SipHash 开销（设计报告 §3.1"哈希只发生在区域级"的实现面）。
+/// 区域表的确定性哈希器：对键折叠后写入的单个 `u64` 进行 [`mix`] 雪崩。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MixHasher(u64);
 
@@ -243,14 +241,6 @@ impl Hasher for MixHasher {
     fn write_u64(&mut self, n: u64) {
         self.0 = mix(n);
     }
-}
-
-/// 区域表专用哈希映射（`MixHasher` 确定性）。
-pub(crate) type RegionMap<V> = HashMap<RegionKey, V, BuildHasherDefault<MixHasher>>;
-
-/// 构造空区域表。
-pub(crate) fn new_region_map<V>() -> RegionMap<V> {
-    RegionMap::with_hasher(BuildHasherDefault::default())
 }
 
 // ---------------------------------------------------------------------------
@@ -279,7 +269,10 @@ mod tests {
         use crate::DefaultRegionProfile as Profile;
         use crate::RegionProfile;
 
-        assert_eq!(<Profile as RegionProfile>::BLOCKS_AXIS, STORAGE_REGION_BLOCKS_AXIS);
+        assert_eq!(
+            <Profile as RegionProfile>::BLOCKS_AXIS,
+            STORAGE_REGION_BLOCKS_AXIS
+        );
         assert_eq!(<Profile as RegionProfile>::VOXELS_AXIS, 256);
         assert_eq!(<Profile as RegionProfile>::BLOCK_SHIFT, 5);
         assert_eq!(<Profile as RegionProfile>::REGION_SHIFT, 3);
@@ -299,6 +292,44 @@ mod tests {
         }
     }
 
+    /// 四个渲染 profile（32³/64³/128³/256³）的编译期常量断言。
+    #[test]
+    fn all_region_profiles_have_expected_constants() {
+        use crate::{Profile1, Profile2, Profile4, Profile8, RegionProfile};
+
+        assert_eq!(<Profile1 as RegionProfile>::BLOCKS_AXIS, 1);
+        assert_eq!(<Profile1 as RegionProfile>::VOXELS_AXIS, 32);
+        assert_eq!(<Profile1 as RegionProfile>::BLOCK_SHIFT, 5);
+        assert_eq!(<Profile1 as RegionProfile>::REGION_SHIFT, 0);
+
+        assert_eq!(<Profile2 as RegionProfile>::BLOCKS_AXIS, 2);
+        assert_eq!(<Profile2 as RegionProfile>::VOXELS_AXIS, 64);
+        assert_eq!(<Profile2 as RegionProfile>::BLOCK_SHIFT, 5);
+        assert_eq!(<Profile2 as RegionProfile>::REGION_SHIFT, 1);
+
+        assert_eq!(<Profile4 as RegionProfile>::BLOCKS_AXIS, 4);
+        assert_eq!(<Profile4 as RegionProfile>::VOXELS_AXIS, 128);
+        assert_eq!(<Profile4 as RegionProfile>::BLOCK_SHIFT, 5);
+        assert_eq!(<Profile4 as RegionProfile>::REGION_SHIFT, 2);
+
+        assert_eq!(<Profile8 as RegionProfile>::BLOCKS_AXIS, 8);
+        assert_eq!(<Profile8 as RegionProfile>::VOXELS_AXIS, 256);
+        assert_eq!(<Profile8 as RegionProfile>::BLOCK_SHIFT, 5);
+        assert_eq!(<Profile8 as RegionProfile>::REGION_SHIFT, 3);
+
+        // 区块换算与 profile 无关：任何 profile 的 BLOCK_SHIFT 都等于
+        // crate::BLOCK_SHIFT（= 5），block() 用 crate::BLOCK_SHIFT 而非
+        // 绑定默认 profile。
+        for shift in [
+            <Profile1 as RegionProfile>::BLOCK_SHIFT,
+            <Profile2 as RegionProfile>::BLOCK_SHIFT,
+            <Profile4 as RegionProfile>::BLOCK_SHIFT,
+            <Profile8 as RegionProfile>::BLOCK_SHIFT,
+        ] {
+            assert_eq!(shift, crate::BLOCK_SHIFT);
+        }
+    }
+
     #[test]
     fn region_key_roundtrip() {
         for c in [I3::ZERO, I3::new(-1, 0, 0), I3::new(12345, -678, 42)] {
@@ -308,6 +339,18 @@ mod tests {
         // 极端范围（±2^20 - 1 区域）。
         let far = I3::new((1 << 20) - 1, -(1 << 20) + 1, 0);
         assert_eq!(RegionKey::encode(far).decode(), far);
+    }
+
+    #[test]
+    fn region_key_raw_keeps_legacy_encoding() {
+        let bounds = I3::new(-(1 << 20), (1 << 20) - 1, 0);
+        assert_eq!(RegionKey::encode(bounds).decode(), bounds);
+        assert_eq!(RegionKey::encode(bounds).raw(), 0x0000_03ff_fff0_0000);
+        assert_eq!(RegionKey::encode(I3::ZERO).raw(), 0x4000_0200_0010_0000);
+        assert_eq!(
+            RegionKey::encode(I3::splat(1 << 21)),
+            RegionKey::encode(I3::ZERO)
+        );
     }
 
     #[test]
@@ -326,11 +369,20 @@ mod tests {
         let a = Aabb::point(I3::new(0, 0, 0));
         let b = Aabb::point(I3::new(10, 10, 10));
         let u = a.union(b);
-        assert_eq!(u, Aabb { min: I3::ZERO, max: I3::new(10, 10, 10) });
+        assert_eq!(
+            u,
+            Aabb {
+                min: I3::ZERO,
+                max: I3::new(10, 10, 10)
+            }
+        );
         assert!(u.contains(I3::new(5, 5, 5)));
         assert!(!u.contains(I3::new(11, 5, 5)));
         // 内部点不触碰边界。
-        let inner = Aabb { min: I3::new(1, 1, 1), max: I3::new(9, 9, 9) };
+        let inner = Aabb {
+            min: I3::new(1, 1, 1),
+            max: I3::new(9, 9, 9),
+        };
         assert!(!inner.touches_boundary(u));
         // 边界点触碰。
         let on_edge = Aabb::point(I3::new(0, 5, 5));

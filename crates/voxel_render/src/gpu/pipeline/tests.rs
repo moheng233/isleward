@@ -36,12 +36,26 @@ fn default_ao_and_resize_rebind_both_lighting_modes_without_recompilation() {
     let mut edit = model.begin_edit();
     edit.set(I3::ZERO, Symbol::from_geometry(1, 20)).unwrap();
     edit.publish();
-    let mut camera = Camera::new(glam::DVec3::ZERO);
     let format = TextureFormat::Rgba8UnormSrgb;
-    let mut view = VoxelView::new(d, format, 65, 47);
+    let view = VoxelView::new(d, format, 65, 47);
     assert!(view.ao_enabled);
     assert_eq!(view.anti_aliasing(), AntiAliasing::default());
+    exercise_view(&gpu, &mut scene, &model, view, GBufferLayout::Surface);
+    let uv = VoxelView::with_layout(d, format, 65, 47, AntiAliasing::Off, GBufferLayout::WithUv);
+    exercise_view(&gpu, &mut scene, &model, uv, GBufferLayout::WithUv);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn exercise_view(
+    gpu: &HeadlessContext,
+    scene: &mut GpuScene,
+    model: &VoxelModel,
+    mut view: VoxelView,
+    layout: GBufferLayout,
+) {
     use AntiAliasing::{Fxaa, Off, Smaa};
+    let d = &gpu.device;
+    let mut camera = Camera::new(glam::DVec3::ZERO);
     for (w, h, ao, aa) in [
         (65, 47, true, Off),
         (65, 47, true, Smaa),
@@ -54,6 +68,18 @@ fn default_ao_and_resize_rebind_both_lighting_modes_without_recompilation() {
         camera.resize(w, h);
         view.set_anti_aliasing(d, aa);
         view.resize(d, w, h);
+        let target = view.gbuffer();
+        assert_eq!(target.layout(), layout);
+        match layout {
+            GBufferLayout::Surface => {
+                assert_eq!(target.color_textures().len(), 2);
+                assert!(target.uv_view().is_none());
+            }
+            GBufferLayout::WithUv => {
+                assert_eq!(target.color_textures().len(), 3);
+                assert_eq!(target.uv_view().unwrap().texture().size(), target.size());
+            }
+        }
         view.ao_enabled = ao;
         assert_eq!(view.anti_aliasing(), aa);
         assert_eq!(view.aa.is_none(), aa == Off);
@@ -76,14 +102,14 @@ fn default_ao_and_resize_rebind_both_lighting_modes_without_recompilation() {
             .create_texture(&texture_desc(
                 "shared view smoke",
                 view.gbuffer().size(),
-                format,
+                view.format,
                 TextureUsages::RENDER_ATTACHMENT,
             ))
             .create_view(&Default::default());
         let projection = camera.view_projection().unwrap();
         let entity = SceneEntity {
             id: LogicalEntityId(1),
-            model: &model,
+            model,
             pose: RigidPose::default(),
         };
         scene
@@ -91,7 +117,7 @@ fn default_ao_and_resize_rebind_both_lighting_modes_without_recompilation() {
             .unwrap();
         let mut enc = d.create_command_encoder(&Default::default());
         view.encode(
-            &scene,
+            scene,
             projection,
             &gpu.queue,
             &mut enc,

@@ -1,6 +1,6 @@
 //! The workshop view: reverse-Z geometry, optional half-resolution AO, lighting and AA.
 //! Allocate one per output extent/format; overlays run afterwards with the same depth.
-use super::{GBuffer, compiled::GpuScene};
+use super::{GBuffer, GBufferLayout, compiled::GpuScene};
 use bootstarp_render::profile::{GpuBatch, Pass};
 mod aa;
 mod ssao;
@@ -43,7 +43,18 @@ impl VoxelView {
         height: u32,
         mode: AntiAliasing,
     ) -> Self {
-        let target = GBuffer::with_sampled_depth(device, width, height);
+        Self::with_layout(device, format, width, height, mode, GBufferLayout::Surface)
+    }
+
+    pub fn with_layout(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        mode: AntiAliasing,
+        layout: GBufferLayout,
+    ) -> Self {
+        let target = GBuffer::allocate(device, width, height, true, layout);
         let inverse_view_projection = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("View inverse projection-view"),
             size: 64,
@@ -265,13 +276,13 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
         camera: &wgpu::Buffer,
         ao: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        let [color, normal, _] = target.color_views();
+        let colors = target.color_views();
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Voxel lighting with AO"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
-                texture(0, color),
-                texture(1, normal),
+                texture(0, &colors[0]),
+                texture(1, &colors[1]),
                 texture(2, target.depth_view()),
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -290,8 +301,8 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
             label: Some("Voxel lighting"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
-                texture(0, target.color_views()[0]),
-                texture(1, target.color_views()[1]),
+                texture(0, &target.color_views()[0]),
+                texture(1, &target.color_views()[1]),
             ],
         })
     }

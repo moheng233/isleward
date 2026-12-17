@@ -1,21 +1,43 @@
 //! Accepted writes, not brush intent and not a renderer-owned queue. The same
 //! changes feed the future model and the read-only presentation projection.
-use super::{Action, IVec3, PULSE_TICKS, Symbol};
+use glam::IVec3;
+use voxel::Symbol;
 
-pub(crate) struct Change {
+pub(crate) mod agenda;
+
+const PULSE_TICKS: u64 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Place,
+    Dismantle,
+    /// An authoritative destruction decision, not every nonlethal hit.
+    Destroy,
+}
+
+impl Action {
+    pub const fn duration(self) -> u64 {
+        match self {
+            Self::Place | Self::Dismantle => 30,
+            Self::Destroy => 3 * PULSE_TICKS,
+        }
+    }
+}
+
+pub struct Change {
     pub cell: IVec3,
     pub before: Symbol,
     pub after: Symbol,
 }
 
-pub(crate) struct Modification {
-    pub action: Action,
+pub struct Modification {
+    action: Action,
     start: u64,
-    pub due: u64,
-    pub changes: Vec<Change>,
+    due: u64,
+    changes: Vec<Change>,
 }
 
-pub(crate) struct Animation<'a> {
+pub struct Animation<'a> {
     pub changes: &'a [Change],
     pub action: Action,
     pub progress: f32,
@@ -25,7 +47,7 @@ pub(crate) struct Animation<'a> {
 }
 
 impl Modification {
-    pub(super) fn new(start: u64, action: Action) -> Result<Self, String> {
+    pub fn new(start: u64, action: Action) -> Result<Self, String> {
         Ok(Self {
             action,
             start,
@@ -36,7 +58,19 @@ impl Modification {
         })
     }
 
-    pub(super) fn accept(&mut self, cell: IVec3, before: Symbol, material: Symbol) {
+    pub fn action(&self) -> Action {
+        self.action
+    }
+
+    pub fn due(&self) -> u64 {
+        self.due
+    }
+
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
+    }
+
+    pub fn accept(&mut self, cell: IVec3, before: Symbol, material: Symbol) {
         let after = if self.action == Action::Place {
             material
         } else {
@@ -50,19 +84,20 @@ impl Modification {
         });
     }
 
-    pub(super) fn bounds(&self) -> (IVec3, IVec3) {
-        let first = self.changes[0].cell;
-        self.changes.iter().fold((first, first), |(lo, hi), c| {
+    pub fn bounds(&self) -> Option<(IVec3, IVec3)> {
+        let (first, rest) = self.changes.split_first()?;
+        Some(rest.iter().fold((first.cell, first.cell), |(lo, hi), c| {
             (lo.min(c.cell), hi.max(c.cell))
-        })
+        }))
     }
 
     /// No independent timer. A cancelled or replaced write cannot outlive the
     /// modification it borrows. In particular, a deadline cohort is not an effect.
     pub fn animation(&self, tick: u64) -> Option<Animation<'_>> {
-        if !(self.start..self.due).contains(&tick) || self.changes.is_empty() {
+        if !(self.start..self.due).contains(&tick) {
             return None;
         }
+        let (min, max) = self.bounds()?;
         let elapsed = tick - self.start;
         let flash = if self.action == Action::Destroy {
             let t = ((elapsed % PULSE_TICKS) as f32 / 13.).min(1.);
@@ -70,7 +105,6 @@ impl Modification {
         } else {
             0.
         };
-        let (min, max) = self.bounds();
         Some(Animation {
             action: self.action,
             changes: &self.changes,

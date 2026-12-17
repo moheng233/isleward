@@ -89,7 +89,7 @@ impl Workspace {
         &mut self,
         empty: bool,
     ) -> Result<(), CompiledSceneError> {
-        if !empty || self.stream.is_some() || !matches!(self.input, BatchInput::Packed { .. }) {
+        if !empty || self.stream.is_some() || !self.input.is_packed() {
             return Err(CompiledSceneError::new(
                 "precise edits require a fresh packed scene",
             ));

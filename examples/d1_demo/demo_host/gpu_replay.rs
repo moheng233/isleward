@@ -30,10 +30,10 @@ use crate::demo::{
 
 use super::{
     RunOptions,
-    capture::{CaptureTarget, EXTENSION, FrameReadbacks, HEIGHT, WIDTH},
+    capture::{CaptureTarget, EXTENSION, FrameReadbacks, HEIGHT, WIDTH, wait_for},
     gs0::{
         FINAL_GPU_WAIT, FixedOutput, FixedReplay, ReplayEnd, SurfaceFrame, WARMUP_LIMIT,
-        capture_name, fail, ns, run_fixed, wait_for,
+        capture_name, fail, ns, run_fixed,
     },
     gs0_evidence::{JsonLines, SurfaceSample},
     gs0_timing::GpuTiming,
@@ -322,7 +322,7 @@ impl GpuReplay {
             requested_frames,
             capture_dir: options.capture_dir,
             capture_plan,
-            readbacks: FrameReadbacks::new(),
+            readbacks: FrameReadbacks::default(),
             frames: Vec::with_capacity(requested_frames as usize),
             edits: Vec::with_capacity(EDIT_TICKS.len()),
             peaks: ResourcePeaks::default(),
@@ -494,7 +494,7 @@ impl FixedReplay for GpuReplay {
         if remaining.is_zero() {
             return Err(fail("initial GPU snapshot exceeded the warm-up deadline"));
         }
-        wait_for(device, submission, remaining)?;
+        wait_for(device, submission, remaining).map_err(fail)?;
         self.last_submission = None;
         self.finish_warmup()
     }
@@ -566,16 +566,13 @@ impl FixedReplay for GpuReplay {
         let mut edit_event = None;
         if previous_revision != logical_revision {
             edit_event = if let Some(orders) = &self.fleet_orders {
-                orders.logic.committed[0].map(Action::event)
+                orders.logic.committed[0].map(placement::event)
             } else if let Some(route) = self.staged {
-                Some(
-                    if tick == placement::DUE {
-                        Action::Place
-                    } else {
-                        route
-                    }
-                    .event(),
-                )
+                Some(placement::event(if tick == placement::DUE {
+                    Action::Place
+                } else {
+                    route
+                }))
             } else if pressure.is_some() {
                 Some(if tick % 2 == 1 {
                     "roof_cut"
@@ -846,7 +843,8 @@ impl FixedReplay for GpuReplay {
                 if full_script
                     && let Some(route) = self.staged
                     && (self.placement_plan.is_some()
-                        || self.scenario.ship().model.version() != route.final_revision()) =>
+                        || self.scenario.ship().model.version()
+                            != placement::final_revision(route)) =>
             {
                 Err(fail("placement did not finish by end of replay"))
             }
@@ -892,7 +890,7 @@ impl FixedReplay for GpuReplay {
         let queue_wait = self
             .last_submission
             .take()
-            .map(|submission| wait_for(device, submission, FINAL_GPU_WAIT));
+            .map(|submission| wait_for(device, submission, FINAL_GPU_WAIT).map_err(fail));
         let gpu_timing = self
             .timing
             .take()
@@ -902,7 +900,7 @@ impl FixedReplay for GpuReplay {
                 frame.gpu_ns = elapsed;
             }
         }
-        let capture = std::mem::replace(&mut self.readbacks, FrameReadbacks::new())
+        let capture = std::mem::take(&mut self.readbacks)
             .finish_sync(device)
             .map_err(fail);
         let error = run

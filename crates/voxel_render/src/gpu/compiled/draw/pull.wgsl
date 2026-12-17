@@ -32,19 +32,6 @@ fn load_quad(i: u32) -> DrawRecord {
     return page3[i - c];
 }
 
-struct VsOut {
-    @builtin(position) @invariant clip: vec4f,
-    @location(0) @interpolate(flat) normal: vec3f,
-    @location(1) uv: vec2f,
-    @location(2) @interpolate(flat) material: u32,
-}
-
-struct GBufferOut {
-    @location(0) albedo: vec4f,
-    @location(1) normal: vec4f,
-    @location(2) aux: vec4f,
-}
-
 fn cell(word: u32) -> vec3i {
     return vec3i((vec3u(word) >> vec3u(0u, 4u, 8u)) & vec3u(15u));
 }
@@ -60,15 +47,16 @@ fn clip_for_grid_point(p: vec3i) -> vec4f {
     return entity.relative_voxel_to_clip * vec4f(d - entity.camera_residual.xyz, 1.0);
 }
 
-fn finish(p: vec3i, local_normal: vec3f, uv: vec2f, word: u32) -> VsOut {
+fn finish(p: vec3i, local_normal: vec3f, local: vec3i, word: u32) -> VsOut {
     // Slot zero is real material. A summary-less primitive is a contract
     // violation and must never alias a real material (including zero).
     let mat = select(256u, (word >> 23u) & 255u, (word & 0x80000000u) != 0u);
-    return VsOut(clip_for_grid_point(p), normalize(entity.local_to_world_normal * local_normal), uv, mat);
+    let normal = normalize(entity.local_to_world_normal * local_normal);
+    return vertex_out(clip_for_grid_point(p), normal, mat, local_normal, local);
 }
 
 fn degenerate() -> VsOut {
-    return VsOut(vec4f(2.0, 0.0, 0.0, 1.0), vec3f(0.0), vec2f(0.0), 256u);
+    return vertex_out(vec4f(2.0, 0.0, 0.0, 1.0), vec3f(0.0), 256u, vec3f(0.0), vec3i(0));
 }
 
 // Right-handed outward winding for either sign; u×v is +axis by the
@@ -98,10 +86,7 @@ fn quad_vertex(vi: u32, ii: u32) -> VsOut {
 
     var n = vec3f(0.0);
     n[axis] = select(-1.0, 1.0, pos != 0u);
-    // D1 UV uses the other axes in ascending order, not cyclic order.
-    // The integer 16³ base has no effect on fract(UV) and must not be cast to f32.
-    let uv = select(vec2f(f32(xyz[u]), f32(xyz[v])), vec2f(f32(xyz[v]), f32(xyz[u])), axis == 1u);
-    return finish(rec.base + xyz, n, uv, rec.word);
+    return finish(rec.base + xyz, n, xyz, rec.word);
 }
 
 fn template_vertex(vi: u32, ii: u32) -> VsOut {
@@ -116,19 +101,7 @@ fn template_vertex(vi: u32, ii: u32) -> VsOut {
     let bits = t >> (vi * 3u);
     let corner = vec3i((vec3u(bits) >> vec3u(0u, 1u, 2u)) & vec3u(1u));
     let n = vec3f((vec3u(t) >> vec3u(9u, 11u, 13u)) & vec3u(3u)) - vec3f(1.0);
-    let a = abs(n);
-    var uv = vec2f(corner.xy);
-    if a.x >= a.y && a.x >= a.z {
-        uv = vec2f(corner.yz);
-    } else if a.y >= a.z {
-        uv = vec2f(corner.xz);
-    }
-    return finish(rec.base + (cell(rec.word) + corner), n, uv, rec.word);
-}
-
-@vertex
-fn vs_quad(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
-    return quad_vertex(vi, ii);
+    return finish(rec.base + (cell(rec.word) + corner), n, corner, rec.word);
 }
 
 // Direct draws use a single instance. Gate still supplies six vertices per
@@ -154,29 +127,22 @@ fn vs_template(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
 // Fallback for devices without POLYGON_MODE_LINE: emit the same triangle
 // edges (including the quad diagonal) as line lists, from the same records.
 @vertex
-fn vs_quad_edges(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
-    return quad_vertex((vi / 6u) * 3u + LINE_VERTICES[vi % 6u], ii);
-}
-
-@vertex
 fn vs_template_edges(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
     return template_vertex(LINE_VERTICES[vi & 7u], ii + (vi >> 3u));
 }
 
-@fragment
-fn fs_fill(in: VsOut) -> GBufferOut {
-    let h = in.material * 2654435761u;
+fn albedo(material: u32) -> vec4f {
+    let h = material * 2654435761u;
     let rgb = vec3f(vec3u(h, h >> 8u, h >> 16u) & vec3u(255u)) / 255.0;
-    let albedo = select(vec4f(rgb, f32(in.material) / 255.0), vec4f(1.0, 0.25, 0.0, 1.0), in.material == 256u);
-    return GBufferOut(albedo, vec4f(in.normal, 0.0), vec4f(fract(in.uv), 0.0, 1.0));
+    return select(vec4f(rgb, f32(material) / 255.0), vec4f(1.0, 0.25, 0.0, 1.0), material == 256u);
 }
 
 @fragment
 fn fs_quad_wire() -> GBufferOut {
-    return GBufferOut(vec4f(1.0, 1.0, 0.0, 1.0), vec4f(0.0), vec4f(0.0));
+    return wire_out(vec4f(1.0, 1.0, 0.0, 1.0));
 }
 
 @fragment
 fn fs_template_wire() -> GBufferOut {
-    return GBufferOut(vec4f(1.0, 0.0, 1.0, 1.0), vec4f(0.0), vec4f(0.0));
+    return wire_out(vec4f(1.0, 0.0, 1.0, 1.0));
 }

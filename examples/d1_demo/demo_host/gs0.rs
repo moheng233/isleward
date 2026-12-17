@@ -5,7 +5,8 @@ use std::{
 };
 
 use super::{
-    capture::{CaptureTarget, EXTENSION, FORMAT, HEIGHT, SurfaceBlit, WIDTH},
+    blit::SurfaceBlit,
+    capture::{CaptureTarget, EXTENSION, FORMAT, HEIGHT, WIDTH},
     gs0_timing::GpuTiming,
     options::RunOptions,
 };
@@ -238,20 +239,6 @@ pub(super) fn capture_name(tick: u64, harbor: bool) -> Option<String> {
         KEYFRAME_NAMES[index]
     };
     Some(format!("tick_{tick:03}_{name}.{EXTENSION}"))
-}
-
-pub(super) fn wait_for(
-    device: &wgpu::Device,
-    submission: wgpu::SubmissionIndex,
-    timeout: Duration,
-) -> GameResult {
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(timeout),
-        })
-        .map_err(|error| fail(format_args!("GPU submission completion: {error}")))?;
-    Ok(())
 }
 
 pub(super) fn ns(start: Instant, end: Instant) -> u128 {

@@ -20,9 +20,14 @@ pub(super) fn capacity(
     chunks: &[I3],
     classes: &[RenderClass; 256],
 ) -> Capacity {
-    if mode == WorkspaceMode::WorstCase {
-        return worst_case(chunks.len() as u32);
+    match mode {
+        WorkspaceMode::Bounded => bounded(snapshot, chunks, classes),
+        #[cfg(any(test, feature = "benchmarks"))]
+        WorkspaceMode::WorstCase => worst_case(chunks.len() as u32),
     }
+}
+
+fn bounded(snapshot: &ModelVersion, chunks: &[I3], classes: &[RenderClass; 256]) -> Capacity {
     // plan 每槽只枚举一次非空掩码。批界可落在槽内；整槽的符号数仍是子集上界。
     let slot_key = |c: I3| c >> I3::splat(2);
     let mut sum = Capacity::default();
@@ -81,6 +86,23 @@ fn slot_capacity(slot: &Slot, n: u32, classes: &[RenderClass; 256]) -> Capacity 
 mod tests {
     use super::*;
     use voxel::VoxelModel;
+
+    #[test]
+    fn missing_slot_falls_back_for_the_whole_bounded_batch() {
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        edit.set_block_uniform(I3::ZERO, Symbol::from_geometry(1, 0))
+            .unwrap();
+        edit.publish();
+        let source = model.snapshot();
+        let classes = [RenderClass::Opaque; 256];
+        let reserve = |mode, chunks: &[I3]| capacity(mode, &source, chunks, &classes);
+        let keys = [I3::ZERO, I3::new(4, 0, 0)];
+        assert!(source.block_slot(I3::X).is_none());
+        assert_ne!(reserve(WorkspaceMode::Bounded, &keys[..1]), worst_case(1));
+        assert_eq!(reserve(WorkspaceMode::WorstCase, &keys[..1]), worst_case(1));
+        assert_eq!(reserve(WorkspaceMode::Bounded, &keys), worst_case(2));
+    }
 
     #[test]
     fn only_opaque_full_cells_bound_internal_endpoints() {

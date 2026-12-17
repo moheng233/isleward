@@ -1,4 +1,7 @@
 use super::*;
+use crate::gpu::scene_shared::mesh::HALO_WORDS;
+use raw::halo_offset;
+use voxel::{Symbol, surface_ir::codec::RenderClass};
 
 const OPAQUE: [RenderClass; 256] = [RenderClass::Opaque; 256];
 

@@ -56,15 +56,13 @@ impl Workspace {
         let mut old = Vec::new();
         let mut work = 0;
         let mut geometry = 0;
-        let packed = matches!(self.input, BatchInput::Packed { .. });
         for (&id, change) in changes.iter() {
             for (&page, pending) in &change.pages {
                 if let Some(previous) = entities[&id].pages.get(&page) {
                     old.extend(previous.batches.iter().map(|b| (id, b)));
                 }
                 for chunks in pending.chunks.chunks(self.batch_chunks) {
-                    let (recipe, bytes) =
-                        self.recipe((id, page), &change.source, chunks, packed)?;
+                    let (recipe, bytes) = self.recipe((id, page), &change.source, chunks)?;
                     let cap = recipe.capacity;
                     let records = u64::from(cap.quads + cap.slopes).max(1) * RECORD_BYTES;
                     if recipes.len() == MAX_WAVE_BATCHES {

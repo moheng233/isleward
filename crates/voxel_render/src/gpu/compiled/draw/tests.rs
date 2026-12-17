@@ -35,8 +35,8 @@ fn signed_grid_camera_preflight() {
 fn linear_dispatch_keeps_primitive_and_corner_order() {
     for stride in [6, 12] {
         for n in [0, 1, 2, 453_492, u32::MAX / stride, u32::MAX / stride + 1] {
-            assert_eq!(direct_quads(stride, n, false), (stride, n));
-            let (vertices, instances) = direct_quads(stride, n, true);
+            assert_eq!(Quads::Instanced.dispatch(stride, n), (stride, n));
+            let (vertices, instances) = Quads::Linear.dispatch(stride, n);
             assert_eq!(
                 u64::from(vertices) * u64::from(instances),
                 u64::from(n) * u64::from(stride)
@@ -55,7 +55,10 @@ fn linear_dispatch_keeps_primitive_and_corner_order() {
 fn compiled_draw_wgsl_validates() {
     for source in [
         COMPACT_WGSL,
-        &pull_shader_source(),
+        &pull_shader_source(GBufferLayout::Surface, Quads::Linear),
+        &pull_shader_source(GBufferLayout::WithUv, Quads::Linear),
+        &pull_shader_source(GBufferLayout::Surface, Quads::Instanced),
+        &pull_shader_source(GBufferLayout::WithUv, Quads::Instanced),
         include_str!("select.wgsl"),
     ] {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
@@ -155,7 +158,7 @@ fn gpu_pulls_high_geometry_and_triangle_index_with_material_255() {
 
 fn texture(ctx: &HeadlessContext, target: &GBuffer, attachment: usize) -> Vec<u8> {
     ctx.read_back_texture(
-        target.color_textures()[attachment],
+        &target.color_textures()[attachment],
         target.size(),
         [4, 8, 4][attachment],
     )
@@ -465,8 +468,26 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
     let mut entity = EntityDraw::default();
     let transform = FrameTransform::new(pose, eye, view_projection).unwrap();
     draw.upload_transforms(&ctx.queue, std::iter::once((&mut entity, &transform)));
-    let mut target = GBuffer::new(&ctx.device, 64, 64);
+    let mut target = GBuffer::allocate(&ctx.device, 64, 64, false, GBufferLayout::WithUv);
+    let mut surface = GBuffer::new(&ctx.device, 64, 64);
+    render(&ctx, &draw, &entity, &batch, &surface);
+    assert!(draw.select.get().is_none());
+    assert!(draw.with_uv.get().is_none());
+    assert!(draw.surface.wire.get().is_none());
     render(&ctx, &draw, &entity, &batch, &target);
+    assert!(draw.with_uv.get().is_some());
+
+    let same_surface = |surface: &GBuffer, full: &GBuffer| {
+        for i in 0..2 {
+            assert!(texture(&ctx, surface, i) == texture(&ctx, full, i));
+        }
+        let depth = |gb: &GBuffer| {
+            ctx.read_back_texture(gb.depth_view().texture(), gb.size(), 4)
+                .unwrap()
+        };
+        assert!(depth(surface) == depth(full));
+    };
+    same_surface(&surface, &target);
 
     let (a, b, c) = (
         texture(&ctx, &target, 0),
@@ -510,7 +531,12 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
 
     draw.set_wireframe(true);
     target.resize(&ctx.device, 96, 80);
+    surface.resize(&ctx.device, 96, 80);
+    render(&ctx, &draw, &entity, &batch, &surface);
     render(&ctx, &draw, &entity, &batch, &target);
+    same_surface(&surface, &target);
+    assert!(draw.surface.wire.get().is_some());
+    assert!(draw.with_uv.get().unwrap().wire.get().is_some());
     let overlay = texture(&ctx, &target, 0);
     assert!(
         overlay.as_chunks::<4>().0.contains(&[255, 255, 0, 255]),

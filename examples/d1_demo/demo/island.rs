@@ -1,6 +1,7 @@
 use super::*;
 
-pub const ISLAND_SIZE: IVec3 = IVec3::new(4096, 3072, 120);
+#[cfg(test)]
+const ISLAND_SIZE: IVec3 = IVec3::new(4096, 3072, 120);
 pub const CRUISE_SPEED_MPS: f64 = 40.0;
 
 pub fn camera(origin: DVec3) -> Camera {
@@ -21,28 +22,17 @@ pub fn replay_camera(camera: &mut Camera, origin: DVec3, time: f64) {
 }
 
 pub fn world(seed: u32, origin: DVec3) -> DemoWorld {
-    let terrain_spec = EntitySpec {
-        size: ISLAND_SIZE,
-        density_per_mille: 1000,
-        material: 20,
-        state: StateId::CUBE,
-        position_meters: DVec3::ZERO,
-        translation_amplitude: DVec3::ZERO,
-        angular_speed: 0.0,
-    };
     let mut entities = vec![LogicEntity {
         identity: LogicalEntityId(1),
         model: terrain(seed),
-        spec: terrain_spec,
+        motion: Motion {
+            translation_amplitude: DVec3::ZERO,
+            angular_speed: 0.0,
+        },
         pose: RigidPose::new(origin, DQuat::IDENTITY).unwrap(),
     }];
     for index in 0..4 {
-        let spec = EntitySpec {
-            size: IVec3::new(72, 96, 24),
-            density_per_mille: 300,
-            material: 24 + index,
-            state: StateId::CUBE,
-            position_meters: DVec3::ZERO,
+        let motion = Motion {
             translation_amplitude: DVec3::new(
                 160.0 + f64::from(index) * 24.0,
                 104.0 + f64::from(index) * 16.0,
@@ -52,9 +42,9 @@ pub fn world(seed: u32, origin: DVec3) -> DemoWorld {
         };
         entities.push(LogicEntity {
             identity: LogicalEntityId(u64::from(index) + 2),
-            model: aircraft(spec.material),
-            spec,
-            pose: flight_pose(origin, spec, 0.0, usize::from(index)),
+            model: aircraft(24 + index),
+            motion,
+            pose: flight_pose(origin, motion, 0.0, usize::from(index)),
         });
     }
     DemoWorld {
@@ -64,11 +54,12 @@ pub fn world(seed: u32, origin: DVec3) -> DemoWorld {
     }
 }
 
-pub fn evaluate(world: &mut DemoWorld, time: f64) {
+#[cfg(test)]
+fn evaluate(world: &mut DemoWorld, time: f64) {
     assert!(time.is_finite() && time >= 0.0);
     world.simulation_time = time;
     for (index, entity) in world.entities.iter_mut().enumerate().skip(1) {
-        entity.pose = flight_pose(world.origin, entity.spec, time, index - 1);
+        entity.pose = flight_pose(world.origin, entity.motion, time, index - 1);
     }
 }
 
@@ -81,8 +72,8 @@ pub fn evaluate_scheduled(
     let mut group = tasks.group(bootstarp_tasks::TaskClass::Logic);
     let origin = world.origin;
     for (index, entity) in world.entities.iter().enumerate().skip(1) {
-        let spec = entity.spec;
-        group.submit(move |_| (index, flight_pose(origin, spec, time, index - 1)))?;
+        let motion = entity.motion;
+        group.submit(move |_| (index, flight_pose(origin, motion, time, index - 1)))?;
     }
     let poses = group.wait()?;
     world.simulation_time = time;
@@ -92,10 +83,10 @@ pub fn evaluate_scheduled(
     Ok(())
 }
 
-fn flight_pose(origin: DVec3, spec: EntitySpec, time: f64, index: usize) -> RigidPose {
+fn flight_pose(origin: DVec3, motion: Motion, time: f64, index: usize) -> RigidPose {
     let phase = index as f64 * std::f64::consts::FRAC_PI_2;
-    let angle = phase + time * spec.angular_speed;
-    let radius = spec.translation_amplitude;
+    let angle = phase + time * motion.angular_speed;
+    let radius = motion.translation_amplitude;
     let position = DVec3::new(
         radius.x * angle.cos(),
         radius.y * angle.sin(),
@@ -336,7 +327,7 @@ mod tests {
             assert_eq!(world.entities[index].model.version(), versions[index]);
             assert!(world.entities[index].pose.translation().z > 7.0);
             let entity = &world.entities[index];
-            let later = flight_pose(world.origin, entity.spec, 15.001, index - 1);
+            let later = flight_pose(world.origin, entity.motion, 15.001, index - 1);
             let direction = (later.translation() - entity.pose.translation())
                 .truncate()
                 .normalize();

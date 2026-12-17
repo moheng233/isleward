@@ -1,79 +1,86 @@
 use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use glam::{DQuat, DVec3, IVec3};
-use voxel::{MaterialId, Ramp, Spin, StateId, Symbol, VoxelModel};
+#[cfg(test)]
+use voxel::{MaterialId, Ramp, Spin, StateId};
+use voxel::{Symbol, VoxelModel};
+pub use voxel_render::camera::Camera;
 
 pub const DEFAULT_SEED: u32 = 0x5eed;
 pub const TICK_SECONDS: f64 = 1.0 / 60.0;
-pub use voxel_render::camera::{Camera, FAR_METERS, FOV_Y, NEAR_METERS};
-pub const CAMERA_SPEED_MPS: f64 = 4.0;
 
 pub mod gs0;
 pub mod island;
+
 #[derive(Clone, Copy, Debug)]
-pub struct EntitySpec {
-    pub size: IVec3,
-    pub density_per_mille: u32,
-    pub material: u8,
-    pub state: StateId,
-    pub position_meters: DVec3,
+pub struct Motion {
     pub translation_amplitude: DVec3,
     pub angular_speed: f64,
 }
 
-pub fn scene_specs() -> Vec<EntitySpec> {
-    vec![
-        EntitySpec {
-            size: IVec3::splat(8),
-            density_per_mille: 1000,
-            material: 1,
-            state: StateId::CUBE,
-            position_meters: DVec3::new(-2.0, 0.0, 0.5),
-            translation_amplitude: DVec3::new(0.5, 0.0, 0.0),
-            angular_speed: 0.35,
-        },
-        EntitySpec {
-            size: IVec3::new(40, 12, 8),
-            density_per_mille: 1000,
-            material: 2,
-            state: StateId::CUBE,
-            position_meters: DVec3::new(1.0, 2.0, 1.0),
-            translation_amplitude: DVec3::new(0.0, 0.0, 0.3),
-            angular_speed: -0.2,
-        },
-        EntitySpec {
-            size: IVec3::new(40, 12, 8),
-            density_per_mille: 150,
-            material: 5,
-            state: StateId::CUBE,
-            position_meters: DVec3::new(1.0, -2.0, 1.0),
-            translation_amplitude: DVec3::new(0.0, 0.4, 0.0),
-            angular_speed: 0.3,
-        },
-        EntitySpec {
-            size: IVec3::ONE,
-            density_per_mille: 1000,
-            material: 8,
-            state: Ramp::builder().spin(Spin::Deg90).build().id(),
-            position_meters: DVec3::new(-0.5, 0.0, 1.8),
-            translation_amplitude: DVec3::new(0.0, 0.0, 0.15),
-            angular_speed: 0.5,
-        },
-        EntitySpec {
-            size: IVec3::splat(8),
-            density_per_mille: 1000,
-            material: 7,
-            state: StateId::CUBE,
-            position_meters: DVec3::new(-1.0, 0.0, 0.5),
-            translation_amplitude: DVec3::new(-0.5, 0.0, 0.0),
-            angular_speed: -0.35,
-        },
-    ]
+#[cfg(test)]
+struct EntitySpec {
+    size: IVec3,
+    density_per_mille: u32,
+    material: u8,
+    state: StateId,
+    position_meters: DVec3,
+    translation_amplitude: DVec3,
+    angular_speed: f64,
 }
+
+#[cfg(test)]
+const SCENE_SPECS: [EntitySpec; 5] = [
+    EntitySpec {
+        size: IVec3::splat(8),
+        density_per_mille: 1000,
+        material: 1,
+        state: StateId::CUBE,
+        position_meters: DVec3::new(-2.0, 0.0, 0.5),
+        translation_amplitude: DVec3::new(0.5, 0.0, 0.0),
+        angular_speed: 0.35,
+    },
+    EntitySpec {
+        size: IVec3::new(40, 12, 8),
+        density_per_mille: 1000,
+        material: 2,
+        state: StateId::CUBE,
+        position_meters: DVec3::new(1.0, 2.0, 1.0),
+        translation_amplitude: DVec3::new(0.0, 0.0, 0.3),
+        angular_speed: -0.2,
+    },
+    EntitySpec {
+        size: IVec3::new(40, 12, 8),
+        density_per_mille: 150,
+        material: 5,
+        state: StateId::CUBE,
+        position_meters: DVec3::new(1.0, -2.0, 1.0),
+        translation_amplitude: DVec3::new(0.0, 0.4, 0.0),
+        angular_speed: 0.3,
+    },
+    EntitySpec {
+        size: IVec3::ONE,
+        density_per_mille: 1000,
+        material: 8,
+        state: Ramp::builder().spin(Spin::Deg90).build().id(),
+        position_meters: DVec3::new(-0.5, 0.0, 1.8),
+        translation_amplitude: DVec3::new(0.0, 0.0, 0.15),
+        angular_speed: 0.5,
+    },
+    EntitySpec {
+        size: IVec3::splat(8),
+        density_per_mille: 1000,
+        material: 7,
+        state: StateId::CUBE,
+        position_meters: DVec3::new(-1.0, 0.0, 0.5),
+        translation_amplitude: DVec3::new(-0.5, 0.0, 0.0),
+        angular_speed: -0.35,
+    },
+];
 
 pub struct LogicEntity {
     pub identity: LogicalEntityId,
     pub model: VoxelModel,
-    pub spec: EntitySpec,
+    pub motion: Motion,
     pub pose: RigidPose,
 }
 
@@ -83,10 +90,11 @@ pub struct DemoWorld {
     pub simulation_time: f64,
 }
 
+#[cfg(test)]
 impl DemoWorld {
-    pub fn new(seed: u32, origin: DVec3) -> Self {
+    fn new(seed: u32, origin: DVec3) -> Self {
         let mut random = seed;
-        let entities = scene_specs()
+        let entities = SCENE_SPECS
             .into_iter()
             .enumerate()
             .map(|(index, spec)| {
@@ -109,7 +117,10 @@ impl DemoWorld {
                 LogicEntity {
                     identity: LogicalEntityId(index as u64 + 1),
                     model,
-                    spec,
+                    motion: Motion {
+                        translation_amplitude: spec.translation_amplitude,
+                        angular_speed: spec.angular_speed,
+                    },
                     pose: RigidPose::new(origin + spec.position_meters, DQuat::IDENTITY)
                         .expect("finite scene pose"),
                 }
@@ -122,16 +133,15 @@ impl DemoWorld {
         }
     }
 
-    pub fn evaluate(&mut self, simulation_time: f64) {
+    fn evaluate(&mut self, simulation_time: f64) {
         assert!(simulation_time.is_finite() && simulation_time >= 0.0);
         self.simulation_time = simulation_time;
-        for entity in &mut self.entities {
-            let spec = entity.spec;
+        for (entity, spec) in self.entities.iter_mut().zip(SCENE_SPECS) {
             entity.pose = RigidPose::new(
                 self.origin
                     + spec.position_meters
-                    + spec.translation_amplitude * simulation_time.sin(),
-                DQuat::from_rotation_z(simulation_time * spec.angular_speed)
+                    + entity.motion.translation_amplitude * simulation_time.sin(),
+                DQuat::from_rotation_z(simulation_time * entity.motion.angular_speed)
                     * DQuat::from_rotation_x((simulation_time * 0.4).sin() * 0.25),
             )
             .expect("finite scripted pose");

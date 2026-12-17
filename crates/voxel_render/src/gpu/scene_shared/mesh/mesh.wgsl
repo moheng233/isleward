@@ -130,27 +130,10 @@ fn pack_quad(lane: u32, u: u32, v: u32, w: u32, h: u32, cls: u32, origin: u32) -
     xyz[u_axis] = u;
     xyz[v_axis] = v;
 
-    // 材质分割模式的矩形已经均质；仅兼容模式需要归约检测混材。
-    let first = halo_index(xyz);
-    var summary = material_bits(first);
-    if !MATERIAL_SPLIT {
-        for (var j = 0u; j < h && summary != 0u; j++) {
-            let start = first + j * STRIDE[v_axis];
-            for (var i = select(0u, 1u, j == 0u); i < w && summary != 0u; i++) {
-                summary = gs_merge_bits(summary, material_bits(start + i * STRIDE[u_axis]));
-            }
-        }
-    }
+    let summary = quad_material(halo_index(xyz), STRIDE[u_axis], STRIDE[v_axis], w, h);
     let geom = cell_word(xyz, origin) | ((w - 1u) << 12u) | ((h - 1u) << 15u) |
                (dir << 18u) | (cls << 21u);
     return gs_recolor(geom, summary);
-}
-
-fn material_run(at: u32, step: u32, limit: u32, summary: u32) -> u32 {
-    for (var i = 0u; i < limit; i++) {
-        if material_bits(at + i * step) != summary { return i; }
-    }
-    return limit;
 }
 
 fn rectangles(masks: array<vec2<u32>, 3>, lane: u32, origin: u32, spill: bool, destination: u32) -> u32 {
@@ -167,17 +150,13 @@ fn rectangles(masks: array<vec2<u32>, 3>, lane: u32, origin: u32, spill: bool, d
             let u = first & 7u;
             let v = (first >> 3u) + 4u * half;
             let at = slice_start + u * u_step + v * v_step;
-            var w = firstTrailingBit(~(row(bits, v) >> u));
-            var summary = 0u;
-            if MATERIAL_SPLIT {
-                // 类别掩码先保证可见且同类，再用源格摘要（含有效位）限制宽、高。
-                summary = material_bits(at);
-                w = 1u + material_run(at + u_step, u_step, w - 1u, summary);
-            }
+            let limit = firstTrailingBit(~(row(bits, v) >> u));
+            let summary = material_bits(at);
+            let w = 1u + material_run(at + u_step, u_step, limit - 1u, summary);
             let columns = ((1u << w) - 1u) << u;
             var h = 1u;
             while v + h < 8u && (row(bits, v + h) & columns) == columns {
-                if MATERIAL_SPLIT && material_run(at + h * v_step, u_step, w, summary) != w { break; }
+                if material_run(at + h * v_step, u_step, w, summary) != w { break; }
                 h++;
             }
             for (var y = v; y < v + h; y++) {

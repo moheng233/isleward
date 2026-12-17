@@ -1,4 +1,5 @@
 use bootstarp_render::BootError;
+use isleward::demo_host::parse_aa;
 use std::path::PathBuf;
 use voxel_render::gpu::{
     AntiAliasing,
@@ -127,15 +128,6 @@ pub(super) const HELP: &str = "Isleward GPU voxel demo\n\
                                         omit for the no-query control run\n\
   --fleet-orders[-sync|-burst]          GS0 fleet 100: scheduled placement / removal / damage
   SSAO defaults on. D1: O toggles SSAO, F6 cycles AA, L toggles wireframe.";
-
-pub(super) fn parse_aa(value: &str) -> Result<AntiAliasing, BootError> {
-    if value.starts_with("--") || value == "-h" {
-        return Err(BootError::Config("--aa requires a value".into()));
-    }
-    value
-        .parse()
-        .map_err(|error| BootError::Config(format!("--aa: {error}")))
-}
 
 impl RunOptions {
     pub fn last_tick(&self) -> u64 {

@@ -378,14 +378,13 @@ impl Workspace {
         };
         let mut recipes = Vec::with_capacity(limit);
         let mut bytes = 0;
-        let packed = matches!(self.input, BatchInput::Packed { .. });
         'wave: for (_, _, id) in pending {
             let plan = targets[&id].plan;
             let cursor = &mut stream.entries.get_mut(&id).unwrap().submitted;
             while let Some((key, chunks)) = plan.pages.get(cursor.page) {
                 let end = (cursor.chunk + self.batch_chunks).min(chunks.len());
                 let (recipe, next) =
-                    self.recipe((id, *key), &plan.source, &chunks[cursor.chunk..end], packed)?;
+                    self.recipe((id, *key), &plan.source, &chunks[cursor.chunk..end])?;
                 if !admits_batch(bytes, next, yield_to_edit) {
                     break 'wave;
                 }

@@ -1,7 +1,8 @@
 //! One authoritative writer. A reservation is local to a cell; the renderable
 //! successor is the union of the earliest deadline, never a speculative write.
-use super::{Action, IVec3, Modification, PreparedEdit, Symbol, VoxelModel};
+use super::{Action, IVec3, Modification, Symbol};
 use std::{collections::BTreeMap, sync::Arc};
+use voxel::{VoxelModel, model::PreparedEdit};
 
 pub(crate) struct Agenda {
     serial: u64,
@@ -171,9 +172,10 @@ impl Agenda {
 
 #[cfg(test)]
 mod tests {
-    use super::super::BLOCK;
     use super::*;
     use voxel::{Face, MaterialId, Ramp, Spin};
+
+    const BLOCK: Symbol = Symbol::cube(31);
 
     #[test]
     fn animations_borrow_accepted_writes_not_input_boxes_or_deadline_cohorts() {

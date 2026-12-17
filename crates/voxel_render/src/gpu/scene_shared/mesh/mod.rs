@@ -47,6 +47,9 @@ const WORD_BYTES: u64 = size_of::<u32>() as u64;
 const SHARED_BYTES: u32 = (HALO_LEN as u32 + AXIS_SLICES * SLICE_SCRATCH + LANES * 6 + 1) * 4;
 const STORAGE_BINDINGS: u32 = 7;
 const PARAM_BYTES: u64 = 4 * WORD_BYTES;
+const MATERIAL_QUADS: &str = include_str!("material_quads.wgsl");
+#[cfg(any(test, feature = "benchmarks"))]
+const CLASS_QUADS: &str = include_str!("class_quads.wgsl");
 
 /// 实际图元数超过至少一个输出容量，只出现在批总计。
 pub const CAPACITY_FAULT: u32 = 1;
@@ -153,17 +156,18 @@ pub(in crate::gpu) struct MeshScratch {
 
 impl MeshCompiler {
     /// 按渲染类别合并完整轴面；跨材质的 quad 不携带材质摘要。
+    #[cfg(any(test, feature = "benchmarks"))]
     pub fn new(device: &wgpu::Device) -> Result<Self, Error> {
-        Self::with_material_split(device, false)
+        Self::with_quad_rules(device, CLASS_QUADS)
     }
 
     /// 按渲染类别和材质合并完整轴面；所有成功写出的图元都携带有效材质摘要。
-    /// 包括材质 0。与 [`Self::new`] 使用相同的输出布局和容量上界。
+    /// 包括材质 0。
     pub fn new_material_split(device: &wgpu::Device) -> Result<Self, Error> {
-        Self::with_material_split(device, true)
+        Self::with_quad_rules(device, MATERIAL_QUADS)
     }
 
-    fn with_material_split(device: &wgpu::Device, material_split: bool) -> Result<Self, Error> {
+    fn with_quad_rules(device: &wgpu::Device, quad_rules: &str) -> Result<Self, Error> {
         let limits = device.limits();
         for (name, actual, required) in [
             (
@@ -245,7 +249,7 @@ impl MeshCompiler {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Chunk8 surface compiler"),
-            source: wgpu::ShaderSource::Wgsl(shader_source(material_split).into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source(quad_rules).into()),
         });
         let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -549,7 +553,7 @@ pub(crate) fn template_abi_wgsl() -> String {
     )
 }
 
-fn shader_source(material_split: bool) -> String {
+fn shader_source(quad_rules: &str) -> String {
     format!(
         "{}{}
          const HALO_LEN: u32 = {HALO_LEN}u;
@@ -559,9 +563,9 @@ fn shader_source(material_split: bool) -> String {
          const AXIS_BOUND: u32 = {MAX_QUADS}u;
          const SLICE_SCRATCH: u32 = {SLICE_SCRATCH}u;
          const LANES: u32 = {LANES}u;
-         const MATERIAL_SPLIT: bool = {material_split};
          const CAPACITY_FAULT: u32 = {CAPACITY_FAULT}u;
          const INVALID_HALO_FAULT: u32 = {INVALID_HALO_FAULT}u;
+         {quad_rules}
          {}",
         material::abi_wgsl(),
         template_abi_wgsl(),
@@ -603,8 +607,8 @@ mod tests {
             }
             assert_eq!(seen >> TRIANGLES_PER_CELL, 0);
         }
-        for material_split in [false, true] {
-            let module = naga::front::wgsl::parse_str(&shader_source(material_split)).unwrap();
+        for rules in [MATERIAL_QUADS, CLASS_QUADS] {
+            let module = naga::front::wgsl::parse_str(&shader_source(rules)).unwrap();
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::default(),

@@ -2,18 +2,19 @@
 
 use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use glam::{DQuat, DVec3, IVec3};
-use voxel::{StateId, Symbol, VoxelModel, model::Aabb};
+use voxel::{Symbol, VoxelModel, model::Aabb};
 use voxel_render::scene::CellCoord;
 
 mod harbor;
 pub(crate) mod placement;
 pub(crate) mod pressure;
 
-pub use super::DEFAULT_SEED;
-use super::{Camera, DemoWorld, EntitySpec, LogicEntity, TICK_SECONDS};
+#[cfg(test)]
+use super::DEFAULT_SEED;
+use super::{Camera, DemoWorld, LogicEntity, Motion, TICK_SECONDS};
 pub use harbor::{HARBOR_SCENE_VERSION, harbor_scene_fingerprint};
 
-const SCENE: &str = include_str!("../../assets/gs0/shipyard.scene");
+const SCENE: &str = include_str!("../../../assets/gs0/shipyard.scene");
 pub const SCENE_VERSION: u32 = 1;
 pub const SHIP_INDEX: usize = 0;
 pub const DOCK_INDEX: usize = 1;
@@ -68,8 +69,8 @@ fn fnv1a(hash: u64, bytes: impl IntoIterator<Item = u8>) -> u64 {
     })
 }
 
-/// Storage blocks containing wall edits.
-pub fn edited_cells() -> Vec<CellCoord> {
+#[cfg(test)]
+fn edited_cells() -> Vec<CellCoord> {
     voxels(Aabb {
         min: CellCoord::containing(FULL_HOLE.min).0,
         max: CellCoord::containing(FULL_HOLE.max).0,
@@ -280,7 +281,8 @@ fn edit_event(tick: u64) -> Option<usize> {
 
 /// Exact committed voxel targets for a scripted event; empty on pose-only ticks.
 /// A successful `step` checked the source symbol at each of these positions.
-pub fn edited_voxels_at(tick: u64) -> impl Iterator<Item = (IVec3, Symbol)> {
+#[cfg(test)]
+fn edited_voxels_at(tick: u64) -> impl Iterator<Item = (IVec3, Symbol)> {
     edit_event(tick).into_iter().flat_map(|event| {
         let (positions, _, target) = wall_delta(event);
         positions.map(move |position| (position, target))
@@ -502,21 +504,13 @@ fn build_asset_model(
 }
 
 fn logic_entity(index: usize, model: VoxelModel, pose: RigidPose) -> Result<LogicEntity, String> {
-    let snapshot = model.snapshot();
-    let bounds = snapshot
-        .aabb()
-        .ok_or_else(|| format!("shipyard.scene: entity {index} is empty"))?;
-    let size = bounds.max - bounds.min + IVec3::ONE;
-    let volume = size.to_array().into_iter().map(f64::from).product::<f64>();
+    if model.snapshot().aabb().is_none() {
+        return Err(format!("shipyard.scene: entity {index} is empty"));
+    }
     Ok(LogicEntity {
         identity: LogicalEntityId(index as u64 + 1),
         model,
-        spec: EntitySpec {
-            size,
-            density_per_mille: (1000.0 * snapshot.occupied_voxels() as f64 / volume).round() as u32,
-            material: 0, // The authored model is multi-material; this is not a generator.
-            state: StateId::CUBE,
-            position_meters: DVec3::ZERO,
+        motion: Motion {
             translation_amplitude: DVec3::ZERO,
             angular_speed: if index == SHIP_INDEX {
                 SHIP_YAW_RAD_PER_SEC

@@ -64,7 +64,7 @@ fn attachments(
         label: Some("SSAO inputs"),
         layout: &estimate.get_bind_group_layout(0),
         entries: &[
-            texture(1, target.color_views()[1]),
+            texture(1, &target.color_views()[1]),
             texture(2, target.depth_view()),
             wgpu::BindGroupEntry {
                 binding: 3,

@@ -1,5 +1,4 @@
-//! Shared, read-only depth overlay for workshop edits and moving GS0 transactions.
-use crate::demo::gs0::placement::Action;
+use crate::placement::Action;
 use bootstarp_render::profile::{GpuBatch, Pass};
 use std::{fmt::Write, sync::OnceLock};
 use voxel::{SHAPE_COUNT, Shape, ShapeKind, geometry_frame, geometry_kind};
@@ -35,7 +34,7 @@ fn shader_source() -> &'static str {
 }
 
 // xyz: action, scan/pulse, scan axis for a moving box. -1 marks overdue sync.
-pub(super) fn effect(action: Action, progress: f32, flash: f32) -> [f32; 4] {
+pub fn effect(action: Action, progress: f32, flash: f32) -> [f32; 4] {
     match action {
         Action::Place => [0., progress, 0., 0.],
         Action::Dismantle => [1., 1. - progress, 0., 0.],
@@ -43,7 +42,7 @@ pub(super) fn effect(action: Action, progress: f32, flash: f32) -> [f32; 4] {
     }
 }
 
-pub(super) struct Overlay {
+pub struct Overlay {
     world: wgpu::RenderPipeline,
     hud: Option<Hud>,
     first: u32,
@@ -97,7 +96,7 @@ impl Storage {
     }
 }
 impl Overlay {
-    pub fn new(d: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub(super) fn new(d: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         Self::build(d, format, "world_vs", 256 * 1024)
     }
     pub fn moving(d: &wgpu::Device, format: wgpu::TextureFormat, capacity: usize) -> Self {
@@ -186,7 +185,7 @@ impl Overlay {
             layout,
         }
     }
-    pub fn upload(
+    pub(super) fn upload(
         &mut self,
         d: &wgpu::Device,
         q: &wgpu::Queue,

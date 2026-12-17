@@ -16,7 +16,7 @@ use crate::demo::{
     gs0::{EDIT_TICKS, HARBOR_SCENE_VERSION, SCENE_VERSION},
 };
 
-use super::{CapturePlan, JsonLines, RunOptions, Scenario, SurfaceSample, WARMUP_LIMIT};
+use super::{CapturePlan, JsonLines, RunOptions, Scenario, SurfaceSample, WARMUP_LIMIT, placement};
 use crate::demo_host::{
     capture::{FORMAT, HEIGHT, WIDTH},
     gs0_evidence::{JsonOption, Quoted},
@@ -181,8 +181,8 @@ impl Start {
                 write!(
                     json,
                     ",\"removal\":{{\"start\":{REMOVE_START},\"due\":{},\"event\":\"{}\"}}",
-                    route.final_tick(),
-                    route.event()
+                    placement::final_tick(route),
+                    placement::event(route)
                 )
                 .unwrap();
             }
@@ -195,8 +195,8 @@ impl Start {
                 write!(
                     json,
                     ",{{\"tick\":{},\"event\":\"{}\"}}",
-                    route.final_tick(),
-                    route.event()
+                    placement::final_tick(route),
+                    placement::event(route)
                 )
                 .unwrap();
             }
@@ -600,7 +600,7 @@ impl FrameSample {
                 p.action.is_some(),
                 p.held,
                 p.syncing,
-                JsonOption(p.action.map(|a| Quoted(a.event()))),
+                JsonOption(p.action.map(|a| Quoted(placement::event(a)))),
                 p.flash
             )?;
         }

@@ -1,6 +1,6 @@
 //! GPU-only Chunk8 directory compaction and direct vertex pulling into D1's GBuffer.
 
-use std::{fmt, num::NonZeroU64};
+use std::{fmt, num::NonZeroU64, sync::OnceLock};
 
 use bootstarp_render::scene::RigidPose;
 use bytemuck::{Pod, Zeroable};
@@ -206,12 +206,76 @@ impl BatchDraw {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quads {
+    Linear,
+    #[cfg(any(test, feature = "benchmarks"))]
+    Instanced,
+}
+
+impl Quads {
+    fn vertex(self, edges: bool) -> &'static str {
+        match self {
+            Self::Linear => {
+                if edges {
+                    "vs_linear_edges"
+                } else {
+                    "vs_linear_quad"
+                }
+            }
+            #[cfg(any(test, feature = "benchmarks"))]
+            Self::Instanced => {
+                if edges {
+                    "vs_quad_edges"
+                } else {
+                    "vs_quad"
+                }
+            }
+        }
+    }
+
+    fn dispatch(self, vertices: u32, quads: u32) -> (u32, u32) {
+        match self {
+            Self::Linear => vertices
+                .checked_mul(quads)
+                .map_or((vertices, quads), |n| (n, 1)),
+            #[cfg(any(test, feature = "benchmarks"))]
+            Self::Instanced => (vertices, quads),
+        }
+    }
+}
+
 struct Pipelines {
     quad: wgpu::RenderPipeline,
-    linear_quad: wgpu::RenderPipeline,
     template: wgpu::RenderPipeline,
     quad_vertices: u32,
     template_vertices: u32,
+}
+
+struct Raster {
+    shader: wgpu::ShaderModule,
+    fill: Pipelines,
+    wire: OnceLock<Pipelines>,
+}
+
+impl Raster {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        output: GBufferLayout,
+        quads: Quads,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Chunk8 vertex pulling"),
+            source: wgpu::ShaderSource::Wgsl(pull_shader_source(output, quads).into()),
+        });
+        let fill = pipelines(device, layout, &shader, output, quads, false);
+        Self {
+            shader,
+            fill,
+            wire: OnceLock::new(),
+        }
+    }
 }
 
 pub(super) struct Draw {
@@ -219,17 +283,17 @@ pub(super) struct Draw {
     limits: wgpu::Limits,
     compact_layout: wgpu::BindGroupLayout,
     compact: wgpu::ComputePipeline,
-    select: wgpu::ComputePipeline,
+    select: OnceLock<wgpu::ComputePipeline>,
     entity_layout: wgpu::BindGroupLayout,
     transforms: TransformTable,
     batch_layout: wgpu::BindGroupLayout,
     render_layout: wgpu::PipelineLayout,
-    pull: wgpu::ShaderModule,
     template_lut: wgpu::Buffer,
-    fill: Pipelines,
-    wire: Option<Pipelines>,
+    surface: Raster,
+    with_uv: OnceLock<Raster>,
     wire_enabled: bool,
-    pub(super) mode: super::DrawMode,
+    #[cfg(any(test, feature = "benchmarks"))]
+    mode: super::DrawMode,
 }
 
 impl Draw {
@@ -268,13 +332,10 @@ impl Draw {
                 bind_group_layouts: &[Some(&compact_layout)],
                 immediate_size: 0,
             });
-        let device_shader = |label, code: &str| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(code.into()),
-            })
-        };
-        let compact_module = device_shader("Chunk8 compaction", COMPACT_WGSL);
+        let compact_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Chunk8 compaction"),
+            source: wgpu::ShaderSource::Wgsl(COMPACT_WGSL.into()),
+        });
         let compact = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Chunk8 compaction"),
             layout: Some(&compact_pipeline_layout),
@@ -284,14 +345,6 @@ impl Draw {
             cache: None,
         });
 
-        let select = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Select complete foreground transaction"),
-            layout: None,
-            module: &device_shader("Select foreground", include_str!("draw/select.wgsl")),
-            entry_point: Some("select_draws"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         let read_storage = wgpu::BufferBindingType::Storage { read_only: true };
         let entity_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Chunk8 entity draw bindings"),
@@ -321,41 +374,68 @@ impl Draw {
             bind_group_layouts: &[Some(&entity_layout), Some(&batch_layout)],
             immediate_size: 0,
         });
-        let pull = device_shader("Chunk8 vertex pulling", &pull_shader_source());
         let template_lut = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Canonical template triangle LUT"),
             contents: bytemuck::cast_slice(&template_lut()?),
             usage: U::STORAGE,
         });
-        let fill = pipelines(device, &render_layout, &pull, false);
+        let surface = Raster::new(
+            device,
+            &render_layout,
+            GBufferLayout::Surface,
+            Quads::Linear,
+        );
         Ok(Self {
             device: device.clone(),
             transforms: TransformTable::new(&limits),
             limits,
             compact_layout,
             compact,
-            select,
+            select: OnceLock::new(),
             entity_layout,
             batch_layout,
             render_layout,
-            pull,
             template_lut,
-            fill,
-            wire: None,
+            surface,
+            with_uv: OnceLock::new(),
             wire_enabled: false,
+            #[cfg(any(test, feature = "benchmarks"))]
             mode: super::DrawMode::default(),
         })
     }
 
-    pub(super) fn set_wireframe(&mut self, enabled: bool) {
-        if enabled && self.wire.is_none() {
-            self.wire = Some(pipelines(
+    pub(super) fn cull(&self) -> bool {
+        #[cfg(any(test, feature = "benchmarks"))]
+        if matches!(self.mode, super::DrawMode::Base | super::DrawMode::Linear) {
+            return false;
+        }
+        true
+    }
+
+    fn quads(&self) -> Quads {
+        #[cfg(any(test, feature = "benchmarks"))]
+        if matches!(self.mode, super::DrawMode::Base | super::DrawMode::Cull) {
+            return Quads::Instanced;
+        }
+        Quads::Linear
+    }
+
+    #[cfg(any(test, feature = "benchmarks"))]
+    pub(super) fn set_mode(&mut self, mode: super::DrawMode) {
+        let previous = self.quads();
+        self.mode = mode;
+        if self.quads() != previous {
+            self.surface = Raster::new(
                 &self.device,
                 &self.render_layout,
-                &self.pull,
-                true,
-            ));
+                GBufferLayout::Surface,
+                self.quads(),
+            );
+            self.with_uv.take();
         }
+    }
+
+    pub(super) fn set_wireframe(&mut self, enabled: bool) {
         self.wire_enabled = enabled;
     }
 
@@ -516,6 +596,26 @@ impl Draw {
         Ok(())
     }
 
+    pub(super) fn selection_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.select.get_or_init(|| {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Select foreground"),
+                    source: wgpu::ShaderSource::Wgsl(include_str!("draw/select.wgsl").into()),
+                });
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("Select complete foreground transaction"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some("select_draws"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+        })
+    }
+
     pub(super) fn select_draws(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -524,17 +624,18 @@ impl Draw {
         args: &wgpu::Buffer,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
+        let select = self.selection_pipeline();
         let bind = bind_group(
             &self.device,
             "Foreground selection",
-            &self.select.get_bind_group_layout(0),
+            &select.get_bind_group_layout(0),
             [tails, limits, args].map(wgpu::Buffer::as_entire_buffer_binding),
         );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Foreground selection"),
             timestamp_writes,
         });
-        pass.set_pipeline(&self.select);
+        pass.set_pipeline(select);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(1, 1, 1);
     }
@@ -566,27 +667,40 @@ impl Draw {
         batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> (usize, usize) {
+        let layout = target.layout();
+        let quads = self.quads();
+        let raster = match layout {
+            GBufferLayout::Surface => &self.surface,
+            GBufferLayout::WithUv => self
+                .with_uv
+                .get_or_init(|| Raster::new(&self.device, &self.render_layout, layout, quads)),
+        };
+        let wire = self.wire_enabled.then(|| {
+            raster.wire.get_or_init(|| {
+                pipelines(
+                    &self.device,
+                    &self.render_layout,
+                    &raster.shader,
+                    layout,
+                    quads,
+                    true,
+                )
+            })
+        });
         let colors = target.color_attachments(wgpu::Color::BLACK);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Compiled voxel scene"),
-            color_attachments: &colors,
+            color_attachments: &colors[..layout.formats().len()],
             depth_stencil_attachment: Some(target.depth_attachment()),
             timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let linear = matches!(self.mode, super::DrawMode::Linear | super::DrawMode::Both);
-        let (direct, bindings) = draw_streams(&mut pass, &self.fill, self, batches.clone(), linear);
+        let (direct, bindings) = draw_streams(&mut pass, &raster.fill, self, batches.clone());
         bootstarp_render::profile_plot!("Draw direct calls", direct);
         bootstarp_render::profile_plot!("Draw record bindings", bindings);
-        if self.wire_enabled {
-            draw_streams(
-                &mut pass,
-                self.wire.as_ref().expect("enabled wireframe"),
-                self,
-                batches,
-                linear,
-            );
+        if let Some(wire) = wire {
+            draw_streams(&mut pass, wire, self, batches);
         }
         (direct, bindings)
     }
@@ -671,8 +785,17 @@ fn bind_group<const N: usize>(
     })
 }
 
-fn pull_shader_source() -> String {
-    template_abi_wgsl() + PULL_WGSL
+fn pull_shader_source(output: GBufferLayout, quads: Quads) -> String {
+    let interface = match output {
+        GBufferLayout::Surface => include_str!("draw/surface.wgsl"),
+        GBufferLayout::WithUv => include_str!("draw/with_uv.wgsl"),
+    };
+    let extra = match quads {
+        Quads::Linear => "",
+        #[cfg(any(test, feature = "benchmarks"))]
+        Quads::Instanced => include_str!("draw/instanced.wgsl"),
+    };
+    template_abi_wgsl() + PULL_WGSL + interface + extra
 }
 
 /// Only the fixed canonical shape library (4 KiB), never per-scene vertices or indices.
@@ -718,6 +841,8 @@ fn pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    output: GBufferLayout,
+    quads: Quads,
     wire: bool,
 ) -> Pipelines {
     let native_line = wire
@@ -725,6 +850,17 @@ fn pipelines(
             .features()
             .contains(wgpu::Features::POLYGON_MODE_LINE);
     let fallback_line = wire && !native_line;
+    let targets = output
+        .formats()
+        .iter()
+        .map(|&format| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        })
+        .collect::<Vec<_>>();
     let make = |label, vertex, fragment| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -766,43 +902,20 @@ fn pipelines(
                 module: shader,
                 entry_point: Some(fragment),
                 compilation_options: Default::default(),
-                targets: &[GBUFFER_FORMAT_A, GBUFFER_FORMAT_B, GBUFFER_FORMAT_C].map(|format| {
-                    Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })
-                }),
+                targets: &targets,
             }),
             multiview_mask: None,
             cache: None,
         })
     };
     Pipelines {
-        linear_quad: make(
-            if wire {
-                "Linear quad wireframe"
-            } else {
-                "Linear quad fill"
-            },
-            if fallback_line {
-                "vs_linear_edges"
-            } else {
-                "vs_linear_quad"
-            },
-            if wire { "fs_quad_wire" } else { "fs_fill" },
-        ),
         quad: make(
             if wire {
                 "Compiled quad wireframe"
             } else {
                 "Compiled quad fill"
             },
-            if fallback_line {
-                "vs_quad_edges"
-            } else {
-                "vs_quad"
-            },
+            quads.vertex(fallback_line),
             if wire { "fs_quad_wire" } else { "fs_fill" },
         ),
         template: make(
@@ -823,29 +936,18 @@ fn pipelines(
     }
 }
 
-fn direct_quads(vertices: u32, quads: u32, linear: bool) -> (u32, u32) {
-    if linear && let Some(count) = vertices.checked_mul(quads) {
-        (count, 1)
-    } else {
-        // The linear shader also accepts one primitive per instance on overflow.
-        (vertices, quads)
-    }
-}
-
 fn draw_streams<'a>(
     pass: &mut wgpu::RenderPass<'_>,
     pipelines: &Pipelines,
     draw: &Draw,
     batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
-    linear: bool,
 ) -> (usize, usize) {
     let mut direct = 0;
     let mut bindings = 0;
+    let quads = draw.quads();
     for template in [false, true] {
         let (pipeline, vertices) = if template {
             (&pipelines.template, pipelines.template_vertices)
-        } else if linear {
-            (&pipelines.linear_quad, pipelines.quad_vertices)
         } else {
             (&pipelines.quad, pipelines.quad_vertices)
         };
@@ -896,7 +998,7 @@ fn draw_streams<'a>(
                 end += next.quads;
                 stream.next();
             }
-            let (count, n) = direct_quads(vertices, end - first, linear);
+            let (count, n) = quads.dispatch(vertices, end - first);
             pass.draw(0..count, first..first + n);
         }
     }

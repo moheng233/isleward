@@ -28,6 +28,7 @@ pub const DEFAULT_WAVE_DEPTH: usize = 2;
 
 /// Independent controls for reproducible draw-front-end comparisons.
 /// These never affect compilation, residency or publication.
+#[cfg(any(test, feature = "benchmarks"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DrawMode {
     Base,
@@ -51,6 +52,7 @@ pub enum InputMode {
     /// 上传共享 Brick4；由 GPU 组装每个 Chunk8 的 halo。
     Packed,
     /// 由主机组装并上传逐 Chunk8 的 halo，用于独立基线对照。
+    #[cfg(any(test, feature = "benchmarks"))]
     Raw,
 }
 
@@ -61,6 +63,7 @@ pub enum WorkspaceMode {
     #[default]
     Bounded,
     /// 按每个 Chunk8 的两条输出流理论最大值预留，用于对照。
+    #[cfg(any(test, feature = "benchmarks"))]
     WorstCase,
 }
 
@@ -493,6 +496,10 @@ impl GpuScene {
                 )));
             }
         }
+        // Build on opt-in during warmup rather than stalling the first edit.
+        if gated {
+            self.draw.selection_pipeline();
+        }
         let same = gated
             && self.gate.as_ref().is_some_and(|gate| {
                 self.entities.keys().all(|id| frame.contains_key(id))
@@ -920,7 +927,7 @@ impl GpuScene {
         let mut batches = Vec::with_capacity(self.stats.pages.min(2048));
         {
             bootstarp_render::profile_zone!("Scene.VisibleBatches");
-            let cull = matches!(self.draw.mode, DrawMode::Cull | DrawMode::Both);
+            let cull = self.draw.cull();
             for (id, entity) in &self.entities {
                 let change = gate.and_then(|g| g.changes.get(id));
                 let visible = entity.draw.page_test(cull);
@@ -964,8 +971,9 @@ impl GpuScene {
         );
     }
 
+    #[cfg(any(test, feature = "benchmarks"))]
     pub fn set_draw_mode(&mut self, mode: DrawMode) {
-        self.draw.mode = mode;
+        self.draw.set_mode(mode);
     }
 
     pub fn set_wireframe(&mut self, enabled: bool) {

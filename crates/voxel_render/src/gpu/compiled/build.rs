@@ -11,7 +11,7 @@ use super::{
     Change, CompiledSceneError, InputMode, SceneStats, WorkspaceMode,
     draw::{BatchDraw, CompactBuffers, Draw, RECORD_BYTES},
     gather::Gather,
-    input::{self, PageKey, RawBatch},
+    input::{self, PageKey},
     packed::{self, PackedBatch},
 };
 use crate::{
@@ -120,7 +120,7 @@ pub(super) struct Workspace {
     batch_chunks: usize,
     max_binding: u64,
     input: BatchInput,
-    edit_scratch: Option<WaveScratch>,
+    edit_scratch: Option<EditScratch>,
     mode: WorkspaceMode,
     classes: [RenderClass; 256],
     wave_depth: usize,
@@ -136,10 +136,10 @@ pub(super) struct Workspace {
     pub(super) force_capacity_fault: bool,
 }
 
-struct WaveScratch {
+struct EditScratch {
     chunks: usize,
     mesh: MeshScratch,
-    halo: Option<wgpu::Buffer>,
+    halo: wgpu::Buffer,
 }
 
 #[derive(Default)]
@@ -181,19 +181,12 @@ impl Workspace {
                 "device cannot bind one Chunk8 batch's scratch/outputs",
             ));
         }
-        let input = match mode {
-            InputMode::Raw => BatchInput::Raw(RawBatch::default()),
-            InputMode::Packed => BatchInput::Packed {
-                batch: PackedBatch::default(),
-                gather: Gather::new(device)?,
-            },
-        };
         Ok(Self {
             precise: false,
             profile: Default::default(),
             batch_chunks,
             max_binding,
-            input,
+            input: BatchInput::new(device, mode)?,
             edit_scratch: None,
             mode: workspace_mode,
             classes: MaterialBuildRules::default().classes,
@@ -238,7 +231,6 @@ impl Workspace {
         build: &mut Build,
     ) -> Result<(), CompiledSceneError> {
         let batch_chunks = self.batch_chunks;
-        let packed = matches!(&self.input, BatchInput::Packed { .. });
         let batches = changes.iter().flat_map(|(&id, change)| {
             change.pages.iter().flat_map(move |(&key, page)| {
                 page.chunks
@@ -262,7 +254,7 @@ impl Workspace {
             })
             .collect::<Vec<_>>();
         let dense = batches
-            .map(|(key, snapshot, chunks)| self.recipe(key, snapshot, chunks, packed))
+            .map(|(key, snapshot, chunks)| self.recipe(key, snapshot, chunks))
             .collect::<Result<Vec<_>, _>>()?;
         let groups = sparse
             .chunks(batch_chunks.min(256))
@@ -295,9 +287,12 @@ impl Workspace {
         key: JobKey,
         snapshot: &'a ModelVersion,
         chunks: &'a [I3],
-        packed: bool,
     ) -> Result<(Recipe<'a>, u64), CompiledSceneError> {
-        let packed_words = if packed { packed::max_words(chunks) } else { 0 };
+        let packed_words = if self.input.is_packed() {
+            packed::max_words(chunks)
+        } else {
+            0
+        };
         if packed_words == usize::MAX {
             return Err(job_error(key, "invalid packed batch grid"));
         }
@@ -443,11 +438,7 @@ impl Workspace {
         stats.last_compile_peak_waves_in_flight =
             stats.last_compile_peak_waves_in_flight.max(high_water);
         let batches = batches as u64;
-        let gathers = if matches!(&self.input, BatchInput::Packed { .. }) {
-            batches
-        } else {
-            0
-        };
+        let gathers = if self.input.is_packed() { batches } else { 0 };
         stats.compile_waves += 1;
         stats.compile_batches += batches;
         stats.dispatches += gathers + 3 * batches;
@@ -466,7 +457,8 @@ impl Workspace {
         bootstarp_render::profile_zone!("Compile.EncodeWave");
         bootstarp_render::profile_plot!("Compile batches / wave", recipes.len());
         // Packed 已由 max_words 验证所有键的坐标极值。
-        if matches!(&self.input, BatchInput::Raw(_)) {
+        #[cfg(any(test, feature = "benchmarks"))]
+        if !self.input.is_packed() {
             for recipe in recipes {
                 for &chunk in recipe.chunks {
                     Draw::chunk_origin(chunk.to_array())
@@ -477,28 +469,24 @@ impl Workspace {
 
         // Emit is the last reader on this queue. Compact still owns each batch's outputs.
         let largest = recipes.iter().map(Recipe::len).max().unwrap();
-        let scratch = if let Some(saved) = self.edit_scratch.take().filter(|s| s.chunks == largest)
-        {
-            saved
-        } else {
-            let mesh = ctx
-                .compiler
-                .scratch(largest as u32)
-                .map_err(|e| CompiledSceneError::new(e.to_string()))?;
-            let halo = matches!(self.input, BatchInput::Packed { .. }).then(|| {
-                buffer(
-                    ctx.device,
-                    "GPU scene wave halo",
-                    largest as u64 * HALO_WORDS as u64 * WORD_BYTES,
-                    U::STORAGE,
-                )
-            });
-            WaveScratch {
-                chunks: largest,
-                mesh,
-                halo,
-            }
-        };
+        let (mesh, gathered) =
+            if let Some(saved) = self.edit_scratch.take().filter(|s| s.chunks == largest) {
+                (saved.mesh, Some(saved.halo))
+            } else {
+                let mesh = ctx
+                    .compiler
+                    .scratch(largest as u32)
+                    .map_err(|e| CompiledSceneError::new(e.to_string()))?;
+                let halo = self.input.is_packed().then(|| {
+                    buffer(
+                        ctx.device,
+                        "GPU scene wave halo",
+                        largest as u64 * HALO_WORDS as u64 * WORD_BYTES,
+                        U::STORAGE,
+                    )
+                });
+                (mesh, halo)
+            };
         let indexed = self.precise && !gated;
         let extra = if indexed {
             recipes.iter().map(Recipe::len).sum()
@@ -546,7 +534,7 @@ impl Workspace {
                     recipe,
                     self.max_binding,
                     &mut gpu,
-                    scratch.halo.as_ref(),
+                    gathered.as_ref(),
                 )
                 .map_err(|error| job_error(recipe.key, error.0))?;
             let directory = buffer(
@@ -592,7 +580,7 @@ impl Workspace {
                                 emit_end_index,
                             }
                         }),
-                    Some(&scratch.mesh),
+                    Some(&mesh),
                 )
                 .map_err(|error| job_error(recipe.key, error))?;
             compile.copy_buffer_to_buffer(
@@ -633,8 +621,14 @@ impl Workspace {
             });
         }
         // Retain only pooled edits, never the much larger full-load working set.
-        if recipes.iter().all(|r| !r.tiles.is_empty()) {
-            self.edit_scratch = Some(scratch);
+        if let Some(halo) = gathered
+            && recipes.iter().all(|r| !r.tiles.is_empty())
+        {
+            self.edit_scratch = Some(EditScratch {
+                chunks: largest,
+                mesh,
+                halo,
+            });
         }
         Ok(EncodedWave {
             commands: compile,
@@ -958,8 +952,12 @@ struct Recipe<'a> {
 }
 
 enum BatchInput {
-    Raw(RawBatch),
-    Packed { batch: PackedBatch, gather: Gather },
+    #[cfg(any(test, feature = "benchmarks"))]
+    Raw(input::raw::RawBatch),
+    Packed {
+        batch: PackedBatch,
+        gather: Gather,
+    },
 }
 
 struct InputBuffers {
@@ -970,12 +968,28 @@ struct InputBuffers {
 }
 
 impl BatchInput {
+    fn new(device: &wgpu::Device, mode: InputMode) -> Result<Self, CompiledSceneError> {
+        Ok(match mode {
+            #[cfg(any(test, feature = "benchmarks"))]
+            InputMode::Raw => Self::Raw(Default::default()),
+            InputMode::Packed => Self::Packed {
+                batch: PackedBatch::default(),
+                gather: Gather::new(device)?,
+            },
+        })
+    }
+
+    fn is_packed(&self) -> bool {
+        matches!(self, Self::Packed { .. })
+    }
+
     fn refill(
         &mut self,
         recipe: &Recipe<'_>,
         classes: &[RenderClass; 256],
     ) -> Result<(), CompiledSceneError> {
         match self {
+            #[cfg(any(test, feature = "benchmarks"))]
             Self::Raw(batch) => {
                 batch.refill(recipe.snapshot, recipe.chunks, classes);
                 Ok(())
@@ -999,10 +1013,10 @@ impl BatchInput {
         gathered: Option<&wgpu::Buffer>,
     ) -> Result<InputBuffers, CompiledSceneError> {
         let n = recipe.len();
-        let halo_words = n * HALO_WORDS;
         match self {
+            #[cfg(any(test, feature = "benchmarks"))]
             Self::Raw(batch) => {
-                if batch.halo.len() != halo_words || batch.origins.len() != n {
+                if batch.halo.len() != n * HALO_WORDS || batch.origins.len() != n {
                     return Err(CompiledSceneError::new("missing raw halo/origin records"));
                 }
                 let halo = upload(device, "GPU scene raw halo", &batch.halo);

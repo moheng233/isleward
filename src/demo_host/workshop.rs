@@ -1,16 +1,36 @@
 //! Free-flight construction sandbox. No replay clock or collision controller.
-use super::*;
-use crate::demo::gs0::placement::{Action, agenda::Agenda};
-use bootstarp_render::scene::{LogicalEntityId, RigidPose};
-use bootstarp_render::winit::event::MouseScrollDelta;
+use super::{capture, parse_aa};
+use crate::placement::{Action, agenda::Agenda};
+use bootstarp_render::{
+    BootError, Context, ContextBuilder, EventHandler, GameResult, WindowMode,
+    error::WgpuError,
+    event,
+    scene::{LogicalEntityId, RigidPose},
+    winit::{
+        event::{KeyEvent, MouseButton, MouseScrollDelta},
+        keyboard::{KeyCode, PhysicalKey},
+        window::CursorGrabMode,
+    },
+};
 use brush::{Brush, Form, Plane, Preview, Region, Tool};
-use glam::IVec3;
-use std::{ffi::OsString, path::PathBuf, sync::Arc};
+use glam::{DVec3, IVec3};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use voxel::{
     Face, MaterialId, ModelVersion, Orientation, Shape, ShapeKind, Spin, StateId, Symbol,
     VoxelModel,
 };
-use voxel_render::gpu::compiled::StreamPlan;
+use voxel_render::{
+    camera::Camera,
+    gpu::{
+        AntiAliasing, VoxelView,
+        compiled::{GpuScene, SceneEntity, SceneStats, StreamPlan},
+    },
+};
 mod audit;
 mod brush;
 mod overlay;
@@ -61,7 +81,7 @@ fn parse_args(
             let value = value
                 .to_str()
                 .ok_or_else(|| BootError::Config("--aa expects off|fxaa|smaa".into()))?;
-            aa = Some(options::parse_aa(value)?);
+            aa = Some(parse_aa(value)?);
             continue;
         }
         if mode.is_some() {
@@ -88,6 +108,10 @@ fn parse_args(
 
 fn window_title(aa: AntiAliasing) -> String {
     format!("Isleward   /   体素工坊   /   AA: {} (F6)", aa.as_str())
+}
+
+fn gpu_error(error: impl std::fmt::Debug) -> BootError {
+    BootError::Generic(format!("Workshop GPU scene: {error:?}"))
 }
 
 pub fn run() -> GameResult {

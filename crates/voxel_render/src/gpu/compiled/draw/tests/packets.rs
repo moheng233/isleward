@@ -56,7 +56,7 @@ fn every_visibility_mask_preserves_gbuffer_and_only_joins_adjacent_ranges() {
     let mut scene = GpuScene::new(&ctx.device).unwrap();
     let model = four_pages();
     prepare(&ctx, &mut scene, &model);
-    let target = GBuffer::new(&ctx.device, 64, 64);
+    let target = GBuffer::allocate(&ctx.device, 64, 64, false, GBufferLayout::WithUv);
     let entity = &scene.entities[&1];
     let packed: Vec<_> = entity
         .pages
@@ -71,7 +71,7 @@ fn every_visibility_mask_preserves_gbuffer_and_only_joins_adjacent_ranges() {
         batch.span = batch.span.isolated();
     }
     for mode in [DrawMode::Base, DrawMode::Both] {
-        scene.draw.mode = mode;
+        scene.draw.set_mode(mode);
         for wire in [false, true] {
             scene.draw.set_wireframe(wire);
             for mask in 0..16u32 {
@@ -100,15 +100,27 @@ fn packed_predecessor_survives_failed_selection_then_rebinds_on_replace_and_remo
     let ctx = HeadlessContext::create().unwrap();
     let mut scene = GpuScene::new(&ctx.device).unwrap();
     let mut model = four_pages();
-    let target = GBuffer::new(&ctx.device, 64, 64);
+    let target = GBuffer::allocate(&ctx.device, 64, 64, false, GBufferLayout::WithUv);
+    let surface = GBuffer::new(&ctx.device, 64, 64);
     let capture = |scene: &GpuScene| {
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         scene.draw(&mut enc, &target);
+        scene.draw(&mut enc, &surface);
         ctx.submit([enc.finish()]);
-        attachments(&ctx, &target)
+        let full = attachments(&ctx, &target);
+        assert!(texture(&ctx, &surface, 0) == full[0]);
+        assert!(texture(&ctx, &surface, 1) == full[1]);
+        assert!(
+            ctx.read_back_texture(surface.depth_view().texture(), surface.size(), 4)
+                .unwrap()
+                == full[3]
+        );
+        full
     };
     let has = |image: &[Vec<u8>; 4], mat| image[0].as_chunks::<4>().0.contains(&color(mat));
+    assert!(scene.draw.select.get().is_none());
     prepare(&ctx, &mut scene, &model);
+    let select = scene.draw.select.get().unwrap().clone();
     let original = capture(&scene);
     assert!((20..=24).all(|m| has(&original, m)));
     assert!(scene.entities[&1].pages[&[0, 0, 0]].batches[0].span.first > 0);
@@ -118,12 +130,14 @@ fn packed_predecessor_survives_failed_selection_then_rebinds_on_replace_and_remo
     scene.workspace.force_capacity_fault = true;
     prepare(&ctx, &mut scene, &model);
     assert_eq!(scene.gate.as_ref().unwrap().draws.len(), 2);
+    assert_eq!(scene.draw.select.get(), Some(&select));
     assert!(capture(&scene) == original);
     scene.finish_edits(&ctx.queue).unwrap_err();
     assert!(capture(&scene) == original);
     scene.workspace.force_capacity_fault = false;
     scene.retry_failed();
     prepare(&ctx, &mut scene, &model);
+    assert_eq!(scene.draw.select.get(), Some(&select));
     let selected = capture(&scene);
     assert!(has(&selected, 47) && !has(&selected, 24));
     scene.finish_edits(&ctx.queue).unwrap();

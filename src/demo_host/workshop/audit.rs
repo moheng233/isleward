@@ -158,18 +158,22 @@ fn is_side(pose: Orientation) -> bool {
 }
 
 pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
-    std::fs::create_dir(dir).map_err(|e| capture_error(dir, e))?;
+    let capture_error = |e: &dyn std::fmt::Display| {
+        BootError::Generic(format!("Workshop capture {}: {e}", dir.display()))
+    };
+    std::fs::create_dir(dir).map_err(|e| capture_error(&e))?;
     let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default())?;
     let (d, q) = (&gpu.device, &gpu.queue);
     let target = CaptureTarget::new(d);
-    let mut reads = FrameReadbacks::new();
+    let mut reads = FrameReadbacks::default();
     let mut h = Workshop::new(d, FORMAT, WIDTH, HEIGHT, aa);
     // Offscreen targets have no swapchain backpressure. Bound outstanding draws
     // here, not in the interactive renderer or the authority/commit path.
     let mut submitted = std::collections::VecDeque::new();
     let mut draw = |h: &mut Workshop, name: &str| -> GameResult {
         if submitted.len() == 2 {
-            gs0::wait_for(d, submitted.pop_front().unwrap(), Duration::from_secs(10))?;
+            capture::wait_for(d, submitted.pop_front().unwrap(), Duration::from_secs(10))
+                .map_err(BootError::Generic)?;
         }
         submitted.push_back(h.render(d, q, target.view())?);
         bootstarp_render::profile::frame();
@@ -181,13 +185,13 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         );
         if !name.is_empty() {
             if reads.is_full() {
-                std::mem::replace(&mut reads, FrameReadbacks::new())
+                std::mem::take(&mut reads)
                     .finish_sync(d)
-                    .map_err(|e| capture_error(dir, e))?;
+                    .map_err(|e| capture_error(&e))?;
             }
             reads
                 .enqueue(d, q, &target, dir.join(format!("{name}.ppm")))
-                .map_err(|e| capture_error(dir, e))?;
+                .map_err(|e| capture_error(&e))?;
             println!(
                 "{name} tick={} version={} pending={} drawn={:?}",
                 h.tick,
@@ -205,7 +209,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
             Capture::Brush => unreachable!(),
         }
         h.finish_profile(d, q);
-        return reads.finish_sync(d).map_err(|e| capture_error(dir, e));
+        return reads.finish_sync(d).map_err(|e| capture_error(&e));
     }
     draw(&mut h, "start")?;
     h.brush.wheel(1);
@@ -351,7 +355,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         Some(h.agenda.model.version())
     );
     h.finish_profile(d, q);
-    reads.finish_sync(d).map_err(|e| capture_error(dir, e))?;
+    reads.finish_sync(d).map_err(|e| capture_error(&e))?;
     println!(
         "workshop: all edits published at revision {}",
         h.agenda.model.version()

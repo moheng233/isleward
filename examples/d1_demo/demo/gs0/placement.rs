@@ -1,63 +1,40 @@
-//! Single-order replay fixtures and a multi-order editor. No render clock or GPU
-//! acknowledgement participates in this state transition.
 use super::*;
+pub(crate) use isleward::placement::Action;
+use isleward::placement::{Animation, Modification};
 use voxel::model::PreparedEdit;
 
-pub(crate) mod agenda;
 pub(crate) mod fleet;
-mod transaction;
-pub(crate) use transaction::Change;
-use transaction::{Animation, Modification};
 
 pub(crate) const START: u64 = 90;
-pub(crate) const DURATION: u64 = 30;
-pub(crate) const DUE: u64 = START + DURATION;
+pub(crate) const DUE: u64 = START + Action::Place.duration();
 pub(crate) const REMOVE_START: u64 = 150;
-const PULSE_TICKS: u64 = 20;
 pub(crate) const CELL: IVec3 = IVec3::new(0, 4, 31);
 pub(crate) const BLOCK: Symbol = Symbol::cube(31);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Action {
-    Place,
-    Dismantle,
-    /// An authoritative destruction decision, not every nonlethal hit.
-    Destroy,
+pub(crate) fn event(action: Action) -> &'static str {
+    match action {
+        Action::Place => "place_voxel",
+        Action::Dismantle => "dismantle_voxel",
+        Action::Destroy => "destroy_voxel",
+    }
 }
 
-impl Action {
-    pub(crate) fn event(self) -> &'static str {
-        match self {
-            Self::Place => "place_voxel",
-            Self::Dismantle => "dismantle_voxel",
-            Self::Destroy => "destroy_voxel",
-        }
+pub(crate) fn final_tick(action: Action) -> u64 {
+    if action == Action::Place {
+        DUE
+    } else {
+        REMOVE_START + action.duration()
     }
+}
 
-    fn duration(self) -> u64 {
-        match self {
-            Self::Place | Self::Dismantle => DURATION,
-            Self::Destroy => 3 * PULSE_TICKS,
-        }
-    }
+pub(crate) fn final_revision(action: Action) -> u64 {
+    if action == Action::Place { 2 } else { 3 }
+}
 
-    pub(crate) fn final_tick(self) -> u64 {
-        if self == Self::Place {
-            DUE
-        } else {
-            REMOVE_START + self.duration()
-        }
-    }
-
-    pub(crate) fn final_revision(self) -> u64 {
-        if self == Self::Place { 2 } else { 3 }
-    }
-
-    fn permitted(self, model: &VoxelModel, cell: IVec3) -> bool {
-        match self {
-            Self::Place => available(model, cell),
-            Self::Dismantle | Self::Destroy => !model.symbol_at(cell).is_air(),
-        }
+fn permitted(action: Action, model: &VoxelModel, cell: IVec3) -> bool {
+    match action {
+        Action::Place => available(model, cell),
+        Action::Dismantle | Action::Destroy => !model.symbol_at(cell).is_air(),
     }
 }
 
@@ -103,7 +80,7 @@ impl Order {
         let patch = patch.into();
         if !patch
             .cells()
-            .all(|cell| action.permitted(&entity.model, cell))
+            .all(|cell| permitted(action, &entity.model, cell))
         {
             return Err(format!("invalid {action:?} target"));
         }
@@ -111,7 +88,7 @@ impl Order {
             modification.accept(cell, entity.model.symbol_at(cell), BLOCK);
         }
         let mut edit = entity.model.begin_edit();
-        for change in &modification.changes {
+        for change in modification.changes() {
             edit.set(change.cell, change.after)
                 .map_err(|e| format!("{action:?}: {e:?}"))?;
         }
@@ -150,16 +127,19 @@ impl Order {
     }
 
     pub(crate) fn action(&self) -> Action {
-        self.modification.action
+        self.modification.action()
     }
 
     pub(crate) fn deadline(&self) -> u64 {
-        self.modification.due
+        self.modification.due()
     }
 
     // The all-or-nothing replay fixture accepts only solid square layers.
     pub(crate) fn patch(&self) -> Patch {
-        let (min, max) = self.modification.bounds();
+        let (min, max) = self
+            .modification
+            .bounds()
+            .expect("accepted non-empty patch");
         Patch {
             min,
             side: max.x - min.x + 1,
@@ -197,9 +177,9 @@ impl Order {
         if tick != order.deadline()
             || !order
                 .modification
-                .changes
+                .changes()
                 .iter()
-                .all(|change| order.action().permitted(&entity.model, change.cell))
+                .all(|change| permitted(order.action(), &entity.model, change.cell))
             || !order.edit.try_publish(&mut entity.model)
         {
             return Err("staged edit failed at authority deadline".into());
@@ -218,7 +198,7 @@ pub(crate) fn step(
 ) -> Result<(), String> {
     replay.advance(world, camera, tick, LAST_TICK, false)?;
     let ship = &mut world.entities[SHIP_INDEX];
-    if (60..=route.final_tick() + 60).contains(&tick) {
+    if (60..=final_tick(route) + 60).contains(&tick) {
         let offset = DVec3::new(0.31, 0.52, 0.34);
         let center = (CELL.as_dvec3() + DVec3::splat(0.5)) / 8.0;
         camera.position = ship.pose.transform_point(center + offset);
@@ -232,7 +212,7 @@ pub(crate) fn step(
         Order::request(pending, ship, CELL, tick, route)?;
     }
     Order::advance(pending, ship, tick)?;
-    let removed = route != Action::Place && tick >= route.final_tick();
+    let removed = route != Action::Place && tick >= final_tick(route);
     let expected = if tick < DUE || removed {
         Symbol::AIR
     } else {

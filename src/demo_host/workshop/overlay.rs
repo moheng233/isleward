@@ -46,7 +46,7 @@ pub(super) fn instances(host: &Workshop, preview: Preview) -> (Instances, usize)
         let mut descriptor = bounds(region, [0.; 3], 1, 1., 0.);
         descriptor[2] = effect(a.action, a.progress, a.flash);
         data[i + 1] = descriptor;
-        let shape = |change: &crate::demo::gs0::placement::Change| {
+        let shape = |change: &crate::placement::Change| {
             if change.after.is_air() {
                 change.before.shape()
             } else {

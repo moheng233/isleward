@@ -13,7 +13,7 @@ use super::{
 pub const HARBOR_SCENE_VERSION: u32 = 1;
 pub(crate) const HARBOR_SPEED_MPS: f64 = 40.0;
 pub(super) const ASSET_NAME: &str = "harbor.scene";
-const ASSET: &str = include_str!("../../../assets/gs0/harbor.scene");
+const ASSET: &str = include_str!("../../../../assets/gs0/harbor.scene");
 const DOCK_TILE_Y: i32 = 640;
 const DOCK_TILES: [i32; 6] = [-1, 0, 1, 2, 3, 4];
 // The dock is a single entity, not six render instances. Its six tiles can
@@ -84,7 +84,7 @@ impl Replay {
             return Err(format!("{ASSET_NAME}: borrowed ship exceeds block budget"));
         }
         let mut ship = logic_entity(SHIP_INDEX, ship_model, initial_pose)?;
-        ship.spec.angular_speed = 0.0;
+        ship.motion.angular_speed = 0.0;
         let dock = logic_entity(DOCK_INDEX, build_dock(&dock_writes)?, initial_pose)?;
 
         let mut entities = Vec::with_capacity(fleet + 1);

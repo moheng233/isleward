@@ -2,18 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use voxel::surface_ir::codec::RenderClass;
-use voxel::{BLOCK_SIZE, Chunk, I3, ModelVersion, Slot, Symbol, VoxelModel};
+use voxel::{BLOCK_SIZE, I3, ModelVersion, Slot, VoxelModel};
 
-use super::super::scene_shared::mesh::{HALO_WORDS, cell_word, octant_word};
+#[cfg(any(test, feature = "benchmarks"))]
+pub(super) mod raw;
+#[cfg(test)]
+pub(super) use raw::build_batch;
 
 const CHUNK_EDGE: i32 = 8;
-const HALO_EDGE: usize = 10;
-const NODE_EDGE: i32 = 16;
 const LAST: I3 = I3::splat(BLOCK_SIZE as i32 - 1);
 pub(super) const PAGE_CHUNKS: i32 = 4;
 const _: () = assert!(PAGE_CHUNKS * CHUNK_EDGE == BLOCK_SIZE as i32);
-const _: () = assert!(HALO_WORDS == 1 + HALO_EDGE.pow(3));
 
 /// 页网格坐标，一个页恰是一个权威存储槽（32³ 体素）。
 pub(super) type PageKey = [i32; 3];
@@ -159,195 +158,6 @@ fn include_dirty(pages: &mut BTreeSet<PageKey>, block: I3, lo: I3, hi: I3) {
             let mut neighbor = block.to_array();
             neighbor[axis] += 1;
             pages.insert(neighbor);
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct RawBatch {
-    /// 每个 Chunk8 连续 `HALO_WORDS` 字：Node16 偏移头 + x-fast 10³ 样本。
-    pub(super) halo: Vec<u32>,
-    /// 每个记录的 Node16 原点，前三项是资产局部体素坐标，第四项为零。
-    pub(super) origins: Vec<[i32; 4]>,
-}
-
-/// 调用方切分有界批次；记录和原点严格按传入的 Chunk8 网格键排列。
-#[cfg(test)]
-pub(super) fn build_batch(
-    snapshot: &ModelVersion,
-    chunks: &[I3],
-    classes: &[RenderClass; 256],
-) -> RawBatch {
-    let mut batch = RawBatch::default();
-    batch.refill(snapshot, chunks, classes);
-    batch
-}
-
-impl RawBatch {
-    /// 复用上一批的缓冲区。按页相邻排列的键共享本批至多 27 个槽查询结果。
-    pub(super) fn refill(
-        &mut self,
-        snapshot: &ModelVersion,
-        chunks: &[I3],
-        classes: &[RenderClass; 256],
-    ) {
-        let words = chunks
-            .len()
-            .checked_mul(HALO_WORDS)
-            .expect("Chunk8 batch input length overflow");
-        self.halo.resize(words, 0);
-        self.origins.clear();
-        self.origins.reserve(chunks.len());
-        let mut inputs = Neighborhood::new(snapshot, classes);
-        let (records, remainder) = self.halo.as_chunks_mut::<HALO_WORDS>();
-        debug_assert!(remainder.is_empty());
-        for (&chunk, words) in chunks.iter().zip(records) {
-            // 编译器的紧凑坐标已含 octant 的 0/8 偏移，因此给绘制的是 Node16 原点。
-            let [x, y, z] = ((chunk >> I3::ONE) * NODE_EDGE).to_array();
-            self.origins.push([x, y, z, 0]);
-            words[0] = octant_word(chunk.to_array());
-            inputs.write(chunk, &mut words[1..]);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Samples<'a> {
-    Flat(u32),
-    Dense(&'a Chunk),
-}
-
-struct Neighborhood<'a> {
-    snapshot: &'a ModelVersion,
-    class_words: [u32; 256],
-    page: Option<I3>,
-    slots: [Option<Samples<'a>>; 27],
-}
-
-impl<'a> Neighborhood<'a> {
-    fn new(snapshot: &'a ModelVersion, classes: &[RenderClass; 256]) -> Self {
-        Self {
-            snapshot,
-            class_words: classes.map(|class| cell_word(Symbol::AIR, class)),
-            page: None,
-            slots: [None; 27],
-        }
-    }
-
-    fn source(&mut self, page: I3, offset: I3) -> Samples<'a> {
-        let index = (13 + offset.x + 3 * offset.y + 9 * offset.z) as usize;
-        if let Some(samples) = self.slots[index] {
-            return samples;
-        }
-        let samples = match self.snapshot.block_slot(page + offset) {
-            // 这里只读 CPU 权威快照；缺槽确认是空气，不是尚未驻留的 GPU 数据。
-            None | Some(Slot::Empty) => Samples::Flat(self.class_words[0]),
-            Some(Slot::Uniform(full)) => Samples::Flat(pack(full.symbol().0, &self.class_words)),
-            Some(Slot::Chunk(dense)) => Samples::Dense(dense),
-        };
-        self.slots[index] = Some(samples);
-        samples
-    }
-
-    fn write(&mut self, chunk: I3, output: &mut [u32]) {
-        let page = chunk >> I3::splat(2);
-        if self.page != Some(page) {
-            self.page = Some(page);
-            self.slots = [None; 27];
-        }
-        let [x, y, z] = (chunk & I3::splat(PAGE_CHUNKS - 1)).to_array();
-        let center = self.source(page, I3::ZERO);
-        let background = match center {
-            Samples::Flat(value) => {
-                output.fill(value);
-                Some(value)
-            }
-            Samples::Dense(_) => None,
-        };
-        for &z in SPANS[z as usize] {
-            for &y in SPANS[y as usize] {
-                for &x in SPANS[x as usize] {
-                    let offset = I3::new(x.block, y.block, z.block);
-                    let samples = if offset == I3::ZERO {
-                        center
-                    } else {
-                        self.source(page, offset)
-                    };
-                    match samples {
-                        Samples::Flat(value) if background == Some(value) => (),
-                        Samples::Flat(value) => {
-                            for dz in z.dst..z.dst + z.len {
-                                for dy in y.dst..y.dst + y.len {
-                                    let start = halo_offset(x.dst, dy, dz);
-                                    output[start..start + x.len].fill(value);
-                                }
-                            }
-                        }
-                        Samples::Dense(dense) => {
-                            for dz in 0..z.len {
-                                for dy in 0..y.len {
-                                    let row = (z.src + dz) * BLOCK_SIZE + y.src + dy;
-                                    let start = halo_offset(x.dst, y.dst + dy, z.dst + dz);
-                                    encode_row(
-                                        &dense.row(row)[x.src..x.src + x.len],
-                                        &mut output[start..start + x.len],
-                                        &self.class_words,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Span {
-    block: i32,
-    src: usize,
-    dst: usize,
-    len: usize,
-}
-
-const fn span(block: i32, src: usize, dst: usize, len: usize) -> Span {
-    Span {
-        block,
-        src,
-        dst,
-        len,
-    }
-}
-
-// 任选一轴：页内 Chunk8 索引 → halo 在 Block32 中的一到两段连续区间。
-const SPANS: [&[Span]; PAGE_CHUNKS as usize] = [
-    &[span(-1, 31, 0, 1), span(0, 0, 1, 9)],
-    &[span(0, 7, 0, 10)],
-    &[span(0, 15, 0, 10)],
-    &[span(0, 23, 0, 9), span(1, 0, 9, 1)],
-];
-
-#[inline]
-fn halo_offset(x: usize, y: usize, z: usize) -> usize {
-    x + HALO_EDGE * (y + HALO_EDGE * z)
-}
-
-#[inline]
-fn pack(raw: u16, class_words: &[u32; 256]) -> u32 {
-    // 保留 Symbol 全部 16 位；材质 0 并不等于空气。
-    u32::from(raw) | class_words[usize::from(Symbol(raw).material())]
-}
-
-#[inline]
-fn encode_row(src: &[u16], dst: &mut [u32], class_words: &[u32; 256]) {
-    let first = src[0];
-    // 岛屿地层和墙体在 x 向常是等值段；只做一次分类并连续填充。
-    if src[1..].iter().all(|&raw| raw == first) {
-        dst.fill(pack(first, class_words));
-    } else {
-        for (out, &raw) in dst.iter_mut().zip(src) {
-            *out = pack(raw, class_words);
         }
     }
 }

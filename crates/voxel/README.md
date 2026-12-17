@@ -40,14 +40,12 @@
 ## 快速开始
 
 ```bash
-# 运行示例（共 3 个，均可独立运行）
-cargo run -p voxel --example chunk_basics     # COW 编辑事务 / from_fn / 掩码层
-cargo run -p voxel --example model_build      # 模型级事务 / 脏区块 / slab→区域表迁移
-cargo run -p voxel --example shape_showcase   # 形状注册表 / 邻接遮挡 / 发射表
+# 工坊与离屏基准
+cargo run --release -p isleward --example workshop
+cargo run --release -p isleward --example benchmark
 
-# 测试（90 个单测；3 个 SIMD 基准为 #[ignore]，release 下运行）
+# 体素库回归
 cargo test -p voxel
-cargo test --release -p voxel -- --ignored --nocapture   # SIMD vs 标量基准
 
 # lint（零告警纪律）
 cargo clippy -p voxel --all-targets -- -D warnings

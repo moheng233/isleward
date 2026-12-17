@@ -1,6 +1,6 @@
 //! 由源槽推导编译流容量；不读邻域、不判定某个面是否可见。
 
-use super::{Capacity, I3, MAX_QUADS, MAX_SLOPES, ModelVersion, RenderClass, WorkspaceMode};
+use super::{Capacity, I3, MAX_QUADS, MAX_SLOPES, ModelVersion, RenderClass};
 use voxel::{BLOCK_SIZE, Slot, Symbol, shape::Shape};
 
 const CELLS: u32 = 8 * 8 * 8;
@@ -15,19 +15,10 @@ pub(super) fn worst_case(n: u32) -> Capacity {
 }
 
 pub(super) fn capacity(
-    mode: WorkspaceMode,
     snapshot: &ModelVersion,
     chunks: &[I3],
     classes: &[RenderClass; 256],
 ) -> Capacity {
-    match mode {
-        WorkspaceMode::Bounded => bounded(snapshot, chunks, classes),
-        #[cfg(any(test, feature = "benchmarks"))]
-        WorkspaceMode::WorstCase => worst_case(chunks.len() as u32),
-    }
-}
-
-fn bounded(snapshot: &ModelVersion, chunks: &[I3], classes: &[RenderClass; 256]) -> Capacity {
     // plan 每槽只枚举一次非空掩码。批界可落在槽内；整槽的符号数仍是子集上界。
     let slot_key = |c: I3| c >> I3::splat(2);
     let mut sum = Capacity::default();
@@ -96,12 +87,11 @@ mod tests {
         edit.publish();
         let source = model.snapshot();
         let classes = [RenderClass::Opaque; 256];
-        let reserve = |mode, chunks: &[I3]| capacity(mode, &source, chunks, &classes);
+        let reserve = |chunks: &[I3]| capacity(&source, chunks, &classes);
         let keys = [I3::ZERO, I3::new(4, 0, 0)];
         assert!(source.block_slot(I3::X).is_none());
-        assert_ne!(reserve(WorkspaceMode::Bounded, &keys[..1]), worst_case(1));
-        assert_eq!(reserve(WorkspaceMode::WorstCase, &keys[..1]), worst_case(1));
-        assert_eq!(reserve(WorkspaceMode::Bounded, &keys), worst_case(2));
+        assert_ne!(reserve(&keys[..1]), worst_case(1));
+        assert_eq!(reserve(&keys), worst_case(2));
     }
 
     #[test]
@@ -164,7 +154,7 @@ mod tests {
         let classes = [RenderClass::Opaque; 256];
         let chunks = [I3::new(-4, 0, 0), I3::new(-1, 0, 0)];
         for group in [&chunks[..1], &chunks[1..], &chunks[..]] {
-            let cap = capacity(WorkspaceMode::Bounded, &source, group, &classes);
+            let cap = capacity(&source, group, &classes);
             assert_eq!((cap.quads, cap.slopes), (18, 48));
         }
     }
@@ -182,7 +172,7 @@ mod tests {
         edit.publish();
         let snapshot = model.snapshot();
         let classes = [RenderClass::Opaque; 256];
-        let cap = capacity(WorkspaceMode::Bounded, &snapshot, &[I3::ZERO], &classes);
+        let cap = capacity(&snapshot, &[I3::ZERO], &classes);
         assert_eq!((cap.quads, cap.slopes), (6 * 257, MAX_SLOPES / CELLS));
     }
 }

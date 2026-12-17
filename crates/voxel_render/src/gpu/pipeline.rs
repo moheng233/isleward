@@ -1,6 +1,6 @@
 //! The workshop view: reverse-Z geometry, optional half-resolution AO, lighting and AA.
 //! Allocate one per output extent/format; overlays run afterwards with the same depth.
-use super::{GBuffer, GBufferLayout, compiled::GpuScene};
+use super::{GBuffer, compiled::GpuScene};
 use bootstarp_render::profile::{GpuBatch, Pass};
 mod aa;
 mod ssao;
@@ -43,18 +43,7 @@ impl VoxelView {
         height: u32,
         mode: AntiAliasing,
     ) -> Self {
-        Self::with_layout(device, format, width, height, mode, GBufferLayout::Surface)
-    }
-
-    pub fn with_layout(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
-        mode: AntiAliasing,
-        layout: GBufferLayout,
-    ) -> Self {
-        let target = GBuffer::allocate(device, width, height, true, layout);
+        let target = GBuffer::with_sampled_depth(device, width, height);
         let inverse_view_projection = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("View inverse projection-view"),
             size: 64,

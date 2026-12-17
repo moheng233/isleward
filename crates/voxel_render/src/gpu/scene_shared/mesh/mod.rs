@@ -1,6 +1,6 @@
 //! Chunk8 GPU 表面编译器。只读取调用方提供的 halo，不绑定场景树或页池。
 //!
-//! 输入按 Chunk8 连续存放：一个 [`octant_word`]，随后是 x-fast 的 10³ 个
+//! 输入按 Chunk8 连续存放：一个八分体偏移字，随后是 x-fast 的 10³ 个
 //! [`cell_word`]（其中 `[1,8]³` 是本块，外圈用于遮挡）。输出是在同一 16³
 //! 局部坐标系中的两个紧凑 `u32` 流，其低位布局为：
 //!
@@ -8,8 +8,8 @@
 //!   `-X,+X,-Y,+Y,-Z,+Z`；对轴 `a`，宽、高分别沿 `(a+1)%3`、`(a+2)%3`。
 //! - 模板三角：`x:4 y:4 z:4 geometry:6 triangle:4 0:1`；材质取自对应源格。
 //!
-//! 两者的高 9 位使用 [`super::material`] 的摘要。完整轴面按类别贪婪合并，
-//! [`MeshCompiler::new_material_split`] 还按材质分割。只有全覆盖的 Opaque 邻面遮挡；
+//! 两者的高 9 位携带 [`super::material`] 的有效摘要（包括材质 0）。完整轴面按
+//! 渲染类别和材质贪婪合并。只有全覆盖的 Opaque 邻面遮挡；
 //! 模板流含斜面和未遮挡的轴向半面。
 
 use super::material;
@@ -47,9 +47,6 @@ const WORD_BYTES: u64 = size_of::<u32>() as u64;
 const SHARED_BYTES: u32 = (HALO_LEN as u32 + AXIS_SLICES * SLICE_SCRATCH + LANES * 6 + 1) * 4;
 const STORAGE_BINDINGS: u32 = 7;
 const PARAM_BYTES: u64 = 4 * WORD_BYTES;
-const MATERIAL_QUADS: &str = include_str!("material_quads.wgsl");
-#[cfg(any(test, feature = "benchmarks"))]
-const CLASS_QUADS: &str = include_str!("class_quads.wgsl");
 
 /// 实际图元数超过至少一个输出容量，只出现在批总计。
 pub const CAPACITY_FAULT: u32 = 1;
@@ -57,6 +54,7 @@ pub const CAPACITY_FAULT: u32 = 1;
 pub const INVALID_HALO_FAULT: u32 = 2;
 
 /// Chunk8 网格坐标（非体素坐标），每轴奇偶对应本块在 16³ 内的 0 或 8 偏移。
+#[cfg(test)]
 pub const fn octant_word([x, y, z]: [i32; 3]) -> u32 {
     (((x & 1) as u32) << 3) | (((y & 1) as u32) << 7) | (((z & 1) as u32) << 11)
 }
@@ -155,19 +153,8 @@ pub(in crate::gpu) struct MeshScratch {
 }
 
 impl MeshCompiler {
-    /// 按渲染类别合并完整轴面；跨材质的 quad 不携带材质摘要。
-    #[cfg(any(test, feature = "benchmarks"))]
-    pub fn new(device: &wgpu::Device) -> Result<Self, Error> {
-        Self::with_quad_rules(device, CLASS_QUADS)
-    }
-
     /// 按渲染类别和材质合并完整轴面；所有成功写出的图元都携带有效材质摘要。
-    /// 包括材质 0。
-    pub fn new_material_split(device: &wgpu::Device) -> Result<Self, Error> {
-        Self::with_quad_rules(device, MATERIAL_QUADS)
-    }
-
-    fn with_quad_rules(device: &wgpu::Device, quad_rules: &str) -> Result<Self, Error> {
+    pub fn new(device: &wgpu::Device) -> Result<Self, Error> {
         let limits = device.limits();
         for (name, actual, required) in [
             (
@@ -249,7 +236,7 @@ impl MeshCompiler {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Chunk8 surface compiler"),
-            source: wgpu::ShaderSource::Wgsl(shader_source(quad_rules).into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
         });
         let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -276,15 +263,7 @@ impl MeshCompiler {
         })
     }
 
-    /// 在同一 encoder 依序记录 count → allocate → emit，不提交命令或读回。
-    /// 允许前序 GPU 命令写 halo；编译期间不能修改输入。缓冲区及 encoder 必须
-    /// 属于编译器的设备。
-    ///
-    /// 目录前 `chunk_count` 项按输入顺序写出，最后一项为批总计（两个 base 为 0）。
-    /// 容量不足时只写目录（需求和前缀仍精确），两个图元输出都保持原样。
-    /// 非法 halo 也拒绝整批，此时仅故障位有意义。消费图元前必须检查总计的
-    /// `faults == 0`。空批仍写一个零总计；零长度逻辑区间需提供至少一个 u32 的
-    /// 占位绑定，以符合 WebGPU 非空绑定约束。
+    #[cfg(test)]
     pub fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -292,20 +271,8 @@ impl MeshCompiler {
         capacity: Capacity,
         buffers: MeshBuffers<'_>,
     ) -> Result<(), Error> {
-        self.encode_with_timestamps(encoder, chunk_count, capacity, buffers, None)
-    }
-
-    /// 与 [`Self::encode`] 相同；可选地标记非空批的整个 count → allocate → emit 区间。
-    /// 不创建或解析查询；调用方须启用 `TIMESTAMP_QUERY` 并提供不同的有效查询槽。
-    pub fn encode_with_timestamps(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        chunk_count: u32,
-        capacity: Capacity,
-        buffers: MeshBuffers<'_>,
-        timestamps: Option<MeshTimestampWrites<'_>>,
-    ) -> Result<(), Error> {
-        self.encode_batch(encoder, chunk_count, capacity, buffers, timestamps, None)
+        let scratch = self.scratch(chunk_count)?;
+        self.encode_batch(encoder, chunk_count, capacity, buffers, None, &scratch)
     }
 
     pub(in crate::gpu) fn scratch(&self, chunks: u32) -> Result<MeshScratch, Error> {
@@ -320,6 +287,7 @@ impl MeshCompiler {
         })
     }
 
+    /// 容量不足时只写目录；非法输入拒绝整批，消费图元前须检查批尾故障位。
     pub(in crate::gpu) fn encode_batch(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -327,7 +295,7 @@ impl MeshCompiler {
         capacity: Capacity,
         buffers: MeshBuffers<'_>,
         timestamps: Option<MeshTimestampWrites<'_>>,
-        scratch: Option<&MeshScratch>,
+        scratch: &MeshScratch,
     ) -> Result<(), Error> {
         if chunk_count == 0 && timestamps.is_some() {
             return Err(Error("timestamp writes require a non-empty batch".into()));
@@ -378,14 +346,6 @@ impl MeshCompiler {
             }
         }
 
-        let private;
-        let scratch = match scratch {
-            Some(shared) => shared,
-            None => {
-                private = self.scratch(chunk_count)?;
-                &private
-            }
-        };
         let axis = checked_binding(
             limits,
             "axis scratch",
@@ -553,7 +513,7 @@ pub(crate) fn template_abi_wgsl() -> String {
     )
 }
 
-fn shader_source(quad_rules: &str) -> String {
+fn shader_source() -> String {
     format!(
         "{}{}
          const HALO_LEN: u32 = {HALO_LEN}u;
@@ -565,8 +525,7 @@ fn shader_source(quad_rules: &str) -> String {
          const LANES: u32 = {LANES}u;
          const CAPACITY_FAULT: u32 = {CAPACITY_FAULT}u;
          const INVALID_HALO_FAULT: u32 = {INVALID_HALO_FAULT}u;
-         {quad_rules}
-         {}",
+          {}",
         material::abi_wgsl(),
         template_abi_wgsl(),
         include_str!("mesh.wgsl"),
@@ -607,23 +566,21 @@ mod tests {
             }
             assert_eq!(seen >> TRIANGLES_PER_CELL, 0);
         }
-        for rules in [MATERIAL_QUADS, CLASS_QUADS] {
-            let module = naga::front::wgsl::parse_str(&shader_source(rules)).unwrap();
-            naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::default(),
-            )
-            .validate(&module)
-            .unwrap();
-            let mut layouter = naga::proc::Layouter::default();
-            layouter.update(module.to_ctx()).unwrap();
-            let shared_bytes: u32 = module
-                .global_variables
-                .iter()
-                .filter(|(_, var)| var.space == naga::AddressSpace::WorkGroup)
-                .map(|(_, var)| layouter[var.ty].size)
-                .sum();
-            assert_eq!(shared_bytes, SHARED_BYTES);
-        }
+        let module = naga::front::wgsl::parse_str(&shader_source()).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        )
+        .validate(&module)
+        .unwrap();
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let shared_bytes: u32 = module
+            .global_variables
+            .iter()
+            .filter(|(_, var)| var.space == naga::AddressSpace::WorkGroup)
+            .map(|(_, var)| layouter[var.ty].size)
+            .sum();
+        assert_eq!(shared_bytes, SHARED_BYTES);
     }
 }

@@ -9,10 +9,6 @@ struct GBufferOut {
     @location(1) normal: vec4f,
 }
 
-fn vertex_out(clip: vec4f, normal: vec3f, material: u32, local_normal: vec3f, local: vec3i) -> VsOut {
-    return VsOut(clip, normal, material);
-}
-
 @fragment
 fn fs_fill(in: VsOut) -> GBufferOut {
     return GBufferOut(albedo(in.material), vec4f(in.normal, 0.0));

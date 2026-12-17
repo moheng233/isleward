@@ -48,7 +48,7 @@ fn compile(
 #[test]
 fn shared_scratch_matches_separate_batches_after_size_and_content_changes() {
     let ctx = HeadlessContext::create().unwrap();
-    let compiler = MeshCompiler::new_material_split(&ctx.device).unwrap();
+    let compiler = MeshCompiler::new(&ctx.device).unwrap();
     let scratch = compiler.scratch(3).unwrap();
     let mut records = [[0; HALO_WORDS]; 3];
     set(&mut records[0], [3, 4, 5], 2, 42, RenderClass::Opaque);
@@ -75,7 +75,7 @@ fn shared_scratch_matches_separate_batches_after_size_and_content_changes() {
                 cap,
                 MeshBuffers::new(&halo, &directory, &q, &s),
                 None,
-                Some(&scratch),
+                &scratch,
             )
             .unwrap();
         (directory, q, s)
@@ -100,8 +100,7 @@ fn split_greedy_key_and_all_template_material_flags() {
     use RenderClass::{Blend, Masked, Opaque};
 
     let ctx = HeadlessContext::create().expect("GPU material-split compiler");
-    let legacy = MeshCompiler::new(&ctx.device).unwrap();
-    let split = MeshCompiler::new_material_split(&ctx.device).unwrap();
+    let compiler = MeshCompiler::new(&ctx.device).unwrap();
     let mut panel = [0; HALO_WORDS];
     for (y, row) in [[0, 0, 255, 255], [0, 0, 255, 255], [0, 255, 255, 255]]
         .into_iter()
@@ -149,18 +148,7 @@ fn split_greedy_key_and_all_template_material_flags() {
             })
             .collect::<Vec<_>>()
     };
-    let (old, q, _) = compile(&ctx, &legacy, &records[..1], cap);
-    assert_eq!(old[1].faults, 0);
-    assert_eq!(
-        top_rectangles(&q, old[0].quads),
-        [
-            ([0, 0], [4, 3], 0, None),
-            ([5, 0], [1, 1], 1, Some(0)),
-            ([6, 0], [1, 1], 2, Some(0)),
-        ]
-    );
-
-    let (dir, q, s) = compile(&ctx, &split, &records, cap);
+    let (dir, q, s) = compile(&ctx, &compiler, &records, cap);
     assert_eq!(dir.last().unwrap().faults, 0);
     assert_eq!(
         top_rectangles(&q, dir[0].quads),
@@ -209,7 +197,7 @@ fn split_greedy_key_and_all_template_material_flags() {
 #[test]
 fn split_slice_replay_preserves_material_and_rejects_faulted_batches() {
     let ctx = HeadlessContext::create().expect("GPU material-split compiler");
-    let split = MeshCompiler::new_material_split(&ctx.device).unwrap();
+    let compiler = MeshCompiler::new(&ctx.device).unwrap();
     let mut records = [[0; HALO_WORDS]; 2];
     for y in 0..8 {
         for x in 0..8 {
@@ -220,7 +208,7 @@ fn split_slice_replay_preserves_material_and_rejects_faulted_batches() {
     set(&mut records[1], [0, 0, 0], 2, 0, RenderClass::Opaque);
     let (dir, q, s) = compile(
         &ctx,
-        &split,
+        &compiler,
         &records,
         Capacity {
             quads: 166,
@@ -249,7 +237,7 @@ fn split_slice_replay_preserves_material_and_rejects_faulted_batches() {
         quads: batch.quads,
         slopes: batch.slopes,
     };
-    let (new_dir, new_q, new_s) = compile(&ctx, &split, &records, exact);
+    let (new_dir, new_q, new_s) = compile(&ctx, &compiler, &records, exact);
     assert_eq!(new_dir, dir);
     assert_eq!(&new_q[..batch.quads as usize], &q[..batch.quads as usize]);
     assert_eq!(&new_s[..batch.slopes as usize], &s[..batch.slopes as usize]);
@@ -268,7 +256,7 @@ fn split_slice_replay_preserves_material_and_rejects_faulted_batches() {
             ..exact
         },
     ] {
-        let (dir, q, s) = compile(&ctx, &split, &records, cap);
+        let (dir, q, s) = compile(&ctx, &compiler, &records, cap);
         assert_eq!(
             dir[2],
             ChunkMeta {
@@ -280,7 +268,7 @@ fn split_slice_replay_preserves_material_and_rejects_faulted_batches() {
     }
 
     records[1][1] = 3 << 16; // 邻域非法类别，不能按空气处理。
-    let (dir, q, s) = compile(&ctx, &split, &records, exact);
+    let (dir, q, s) = compile(&ctx, &compiler, &records, exact);
     assert_eq!(dir[0].faults, 0);
     assert_eq!(dir[1].faults, INVALID_HALO_FAULT);
     assert_eq!(dir[2].faults, INVALID_HALO_FAULT);

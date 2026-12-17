@@ -67,7 +67,7 @@
 - `src/bake.rs`（旧版 `src/bake.rs`）：`bake_tile`、`scan_layer` 在 CPU 的 `128³` tile 窗口内完成二维贪婪。
 - `src/cache.rs`（旧版 `src/cache.rs`）：`MeshCache` 按 tile 保存 `TileMesh`。
 - `src/mesh_types.rs`（旧版 `src/mesh_types.rs`）：`FaceRect` 是旧 CPU 增量索引。
-- [`examples/bootstarp_demo.rs`](examples/bootstarp_demo.rs)：每个 tile 建立顶点/索引 buffer，然后调用 `draw_indexed`。
+- 旧版 `examples/bootstarp_demo.rs`：每个 tile 建立顶点/索引 buffer，然后调用 `draw_indexed`。
 - `src/shaders/voxel.wgsl`（旧版 `src/shaders/voxel.wgsl`）：从顶点属性读取 CPU 已展开的顶点字。
 
 已完成 Phase 0-3（v1）的 CPU 侧基础设施：

@@ -79,11 +79,9 @@ pub enum Pass {
     SmaaWeights,
     SmaaBlend,
     Overlay,
-    Blit,
     Gather,
     Mesh,
     Compact,
-    Select,
 }
 
 /// One ordered producer per track, bound to the owner's device and queue.

@@ -19,7 +19,7 @@ struct Params {
     chunks: u32,
     quads: u32,
     slopes: u32,
-    bounded: u32,
+    padding: u32,
 }
 
 @group(0) @binding(0) var<storage, read> origins: array<vec4i>;
@@ -35,8 +35,7 @@ fn compact(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index)
     // The host sizes this page from totals, but the GPU also checks the producer's
     // actual batch result. Faulted or inconsistent compiler runs write nothing.
     if total.faults != 0u || total.quad_base != 0u || total.slope_base != 0u ||
-       total.quads > params.quads || total.slopes > params.slopes ||
-       (params.bounded == 0u && (total.quads != params.quads || total.slopes != params.slopes)) {
+       total.quads != params.quads || total.slopes != params.slopes {
         return;
     }
     let chunk = directory[group.x];

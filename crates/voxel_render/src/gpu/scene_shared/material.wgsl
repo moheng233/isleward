@@ -11,7 +11,4 @@ fn gs_summary_bits(raw: u32) -> u32 {
     return GS_VALID | (mat << GS_SHIFT);
 }
 
-fn gs_merge_bits(a: u32, b: u32) -> u32 { return select(0u, a, a == b); }
 fn gs_recolor(word: u32, bits: u32) -> u32 { return (word & GS_GEOMETRY_MASK) | bits; }
-fn gs_has_summary(word: u32) -> bool { return (word & GS_VALID) != 0u; }
-fn gs_material(word: u32) -> u32 { return (word >> GS_SHIFT) & 255u; }

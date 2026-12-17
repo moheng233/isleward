@@ -1,4 +1,4 @@
-//! GPU-only Chunk8 directory compaction and direct vertex pulling into D1's GBuffer.
+//! GPU-only Chunk8 directory compaction and direct vertex pulling into the GBuffer.
 
 use std::{fmt, num::NonZeroU64, sync::OnceLock};
 
@@ -109,9 +109,9 @@ pub(super) struct EntityDraw {
 }
 
 impl EntityDraw {
-    pub(super) fn page_test(&self, cull: bool) -> impl Fn([i32; 3]) -> bool {
-        let planes = cull.then(|| frustum::Frustum::new(&self.transform));
-        move |key| planes.as_ref().is_none_or(|f| f.intersects(key))
+    pub(super) fn page_test(&self) -> impl Fn([i32; 3]) -> bool {
+        let frustum = frustum::Frustum::new(&self.transform);
+        move |key| frustum.intersects(key)
     }
 }
 
@@ -181,67 +181,11 @@ pub(super) struct BatchDraw {
     span: packet::Span,
     quads: u32,
     records: u32,
-    indirect: Option<(wgpu::Buffer, u64)>,
 }
 
 impl BatchDraw {
-    #[cfg(test)]
-    pub(super) fn indirect_args(&self) -> (&wgpu::Buffer, u64) {
-        let (buffer, offset) = self.indirect.as_ref().unwrap();
-        (buffer, *offset)
-    }
-
     pub(super) fn counts(&self) -> [u32; 2] {
         [self.quads, self.records - self.quads]
-    }
-
-    pub(super) fn gated(&self, args: &wgpu::Buffer, index: usize) -> Self {
-        Self {
-            // Indirect selection addresses this page from zero, even for a packed predecessor.
-            span: self.span.isolated(),
-            quads: self.quads,
-            records: self.records,
-            indirect: Some((args.clone(), index as u64 * 64)),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Quads {
-    Linear,
-    #[cfg(any(test, feature = "benchmarks"))]
-    Instanced,
-}
-
-impl Quads {
-    fn vertex(self, edges: bool) -> &'static str {
-        match self {
-            Self::Linear => {
-                if edges {
-                    "vs_linear_edges"
-                } else {
-                    "vs_linear_quad"
-                }
-            }
-            #[cfg(any(test, feature = "benchmarks"))]
-            Self::Instanced => {
-                if edges {
-                    "vs_quad_edges"
-                } else {
-                    "vs_quad"
-                }
-            }
-        }
-    }
-
-    fn dispatch(self, vertices: u32, quads: u32) -> (u32, u32) {
-        match self {
-            Self::Linear => vertices
-                .checked_mul(quads)
-                .map_or((vertices, quads), |n| (n, 1)),
-            #[cfg(any(test, feature = "benchmarks"))]
-            Self::Instanced => (vertices, quads),
-        }
     }
 }
 
@@ -259,17 +203,12 @@ struct Raster {
 }
 
 impl Raster {
-    fn new(
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
-        output: GBufferLayout,
-        quads: Quads,
-    ) -> Self {
+    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Chunk8 vertex pulling"),
-            source: wgpu::ShaderSource::Wgsl(pull_shader_source(output, quads).into()),
+            source: wgpu::ShaderSource::Wgsl(pull_shader_source().into()),
         });
-        let fill = pipelines(device, layout, &shader, output, quads, false);
+        let fill = pipelines(device, layout, &shader, false);
         Self {
             shader,
             fill,
@@ -283,17 +222,13 @@ pub(super) struct Draw {
     limits: wgpu::Limits,
     compact_layout: wgpu::BindGroupLayout,
     compact: wgpu::ComputePipeline,
-    select: OnceLock<wgpu::ComputePipeline>,
     entity_layout: wgpu::BindGroupLayout,
     transforms: TransformTable,
     batch_layout: wgpu::BindGroupLayout,
     render_layout: wgpu::PipelineLayout,
     template_lut: wgpu::Buffer,
     surface: Raster,
-    with_uv: OnceLock<Raster>,
     wire_enabled: bool,
-    #[cfg(any(test, feature = "benchmarks"))]
-    mode: super::DrawMode,
 }
 
 impl Draw {
@@ -379,60 +314,20 @@ impl Draw {
             contents: bytemuck::cast_slice(&template_lut()?),
             usage: U::STORAGE,
         });
-        let surface = Raster::new(
-            device,
-            &render_layout,
-            GBufferLayout::Surface,
-            Quads::Linear,
-        );
+        let surface = Raster::new(device, &render_layout);
         Ok(Self {
             device: device.clone(),
             transforms: TransformTable::new(&limits),
             limits,
             compact_layout,
             compact,
-            select: OnceLock::new(),
             entity_layout,
             batch_layout,
             render_layout,
             template_lut,
             surface,
-            with_uv: OnceLock::new(),
             wire_enabled: false,
-            #[cfg(any(test, feature = "benchmarks"))]
-            mode: super::DrawMode::default(),
         })
-    }
-
-    pub(super) fn cull(&self) -> bool {
-        #[cfg(any(test, feature = "benchmarks"))]
-        if matches!(self.mode, super::DrawMode::Base | super::DrawMode::Linear) {
-            return false;
-        }
-        true
-    }
-
-    fn quads(&self) -> Quads {
-        #[cfg(any(test, feature = "benchmarks"))]
-        if matches!(self.mode, super::DrawMode::Base | super::DrawMode::Cull) {
-            return Quads::Instanced;
-        }
-        Quads::Linear
-    }
-
-    #[cfg(any(test, feature = "benchmarks"))]
-    pub(super) fn set_mode(&mut self, mode: super::DrawMode) {
-        let previous = self.quads();
-        self.mode = mode;
-        if self.quads() != previous {
-            self.surface = Raster::new(
-                &self.device,
-                &self.render_layout,
-                GBufferLayout::Surface,
-                self.quads(),
-            );
-            self.with_uv.take();
-        }
     }
 
     pub(super) fn set_wireframe(&mut self, enabled: bool) {
@@ -503,7 +398,7 @@ impl Draw {
         totals: ChunkMeta,
         buffers: CompactBuffers<'_>,
     ) -> Result<(), DrawError> {
-        self.compact_records(encoder, chunk_count, totals, buffers, false, None)
+        self.compact_records(encoder, chunk_count, totals, buffers, None)
     }
 
     pub(super) fn compact_records(
@@ -512,7 +407,6 @@ impl Draw {
         chunk_count: u32,
         totals: ChunkMeta,
         buffers: CompactBuffers<'_>,
-        bounded: bool,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> Result<(), DrawError> {
         let records = record_count(totals)?;
@@ -565,12 +459,7 @@ impl Draw {
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Chunk8 compaction counts"),
-                contents: bytemuck::bytes_of(&[
-                    chunk_count,
-                    totals.quads,
-                    totals.slopes,
-                    u32::from(bounded),
-                ]),
+                contents: bytemuck::bytes_of(&[chunk_count, totals.quads, totals.slopes, 0]),
                 usage: U::UNIFORM,
             });
         let bind = bind_group(
@@ -596,50 +485,6 @@ impl Draw {
         Ok(())
     }
 
-    pub(super) fn selection_pipeline(&self) -> &wgpu::ComputePipeline {
-        self.select.get_or_init(|| {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("Select foreground"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("draw/select.wgsl").into()),
-                });
-            self.device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("Select complete foreground transaction"),
-                    layout: None,
-                    module: &shader,
-                    entry_point: Some("select_draws"),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
-        })
-    }
-
-    pub(super) fn select_draws(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        tails: &wgpu::Buffer,
-        limits: &wgpu::Buffer,
-        args: &wgpu::Buffer,
-        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
-    ) {
-        let select = self.selection_pipeline();
-        let bind = bind_group(
-            &self.device,
-            "Foreground selection",
-            &select.get_bind_group_layout(0),
-            [tails, limits, args].map(wgpu::Buffer::as_entire_buffer_binding),
-        );
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Foreground selection"),
-            timestamp_writes,
-        });
-        pass.set_pipeline(select);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-
     pub(super) fn bind_batch(
         &self,
         records: wgpu::BufferBinding<'_>,
@@ -656,7 +501,6 @@ impl Draw {
             span: packet::Span::new(records),
             quads: totals.quads,
             records: n,
-            indirect: None,
         })
     }
 
@@ -667,30 +511,16 @@ impl Draw {
         batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> (usize, usize) {
-        let layout = target.layout();
-        let quads = self.quads();
-        let raster = match layout {
-            GBufferLayout::Surface => &self.surface,
-            GBufferLayout::WithUv => self
-                .with_uv
-                .get_or_init(|| Raster::new(&self.device, &self.render_layout, layout, quads)),
-        };
+        let raster = &self.surface;
         let wire = self.wire_enabled.then(|| {
-            raster.wire.get_or_init(|| {
-                pipelines(
-                    &self.device,
-                    &self.render_layout,
-                    &raster.shader,
-                    layout,
-                    quads,
-                    true,
-                )
-            })
+            raster
+                .wire
+                .get_or_init(|| pipelines(&self.device, &self.render_layout, &raster.shader, true))
         });
         let colors = target.color_attachments(wgpu::Color::BLACK);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Compiled voxel scene"),
-            color_attachments: &colors[..layout.formats().len()],
+            color_attachments: &colors,
             depth_stencil_attachment: Some(target.depth_attachment()),
             timestamp_writes,
             occlusion_query_set: None,
@@ -785,17 +615,8 @@ fn bind_group<const N: usize>(
     })
 }
 
-fn pull_shader_source(output: GBufferLayout, quads: Quads) -> String {
-    let interface = match output {
-        GBufferLayout::Surface => include_str!("draw/surface.wgsl"),
-        GBufferLayout::WithUv => include_str!("draw/with_uv.wgsl"),
-    };
-    let extra = match quads {
-        Quads::Linear => "",
-        #[cfg(any(test, feature = "benchmarks"))]
-        Quads::Instanced => include_str!("draw/instanced.wgsl"),
-    };
-    template_abi_wgsl() + PULL_WGSL + interface + extra
+fn pull_shader_source() -> String {
+    template_abi_wgsl() + PULL_WGSL + include_str!("draw/surface.wgsl")
 }
 
 /// Only the fixed canonical shape library (4 KiB), never per-scene vertices or indices.
@@ -841,8 +662,6 @@ fn pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    output: GBufferLayout,
-    quads: Quads,
     wire: bool,
 ) -> Pipelines {
     let native_line = wire
@@ -850,17 +669,13 @@ fn pipelines(
             .features()
             .contains(wgpu::Features::POLYGON_MODE_LINE);
     let fallback_line = wire && !native_line;
-    let targets = output
-        .formats()
-        .iter()
-        .map(|&format| {
-            Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })
+    let targets = COLOR_FORMATS.map(|format| {
+        Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
         })
-        .collect::<Vec<_>>();
+    });
     let make = |label, vertex, fragment| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -915,7 +730,11 @@ fn pipelines(
             } else {
                 "Compiled quad fill"
             },
-            quads.vertex(fallback_line),
+            if fallback_line {
+                "vs_linear_edges"
+            } else {
+                "vs_linear_quad"
+            },
             if wire { "fs_quad_wire" } else { "fs_fill" },
         ),
         template: make(
@@ -944,7 +763,6 @@ fn draw_streams<'a>(
 ) -> (usize, usize) {
     let mut direct = 0;
     let mut bindings = 0;
-    let quads = draw.quads();
     for template in [false, true] {
         let (pipeline, vertices) = if template {
             (&pipelines.template, pipelines.template_vertices)
@@ -955,12 +773,9 @@ fn draw_streams<'a>(
         let mut bound = None;
         let mut stream = batches.clone().peekable();
         while let Some((entity, batch)) = stream.next() {
-            let instances = if template {
-                batch.quads..batch.records
-            } else {
-                0..batch.quads
-            };
-            if instances.is_empty() {
+            let [quads, templates] = batch.counts();
+            let count = if template { templates } else { quads };
+            if count == 0 {
                 continue;
             }
             if previous.is_none() {
@@ -976,21 +791,13 @@ fn draw_streams<'a>(
                 bound = Some(bind);
                 bindings += 1;
             }
-            if let Some((args, start)) = &batch.indirect {
-                let edges = pipelines.quad_vertices == 12;
-                pass.draw_indirect(
-                    args,
-                    start + u64::from(edges) * 32 + u64::from(template) * 16,
-                );
-                continue;
-            }
-            direct += 1;
             if template {
-                pass.draw(0..vertices, instances);
+                pass.draw(0..vertices, quads..batch.records);
+                direct += 1;
                 continue;
             }
             let first = batch.span.first;
-            let mut end = first + batch.quads;
+            let mut end = first + quads;
             while let Some((next_entity, next)) = stream.peek()
                 && entity.slot == next_entity.slot
                 && batch.span.continues(&next.span, end)
@@ -998,9 +805,27 @@ fn draw_streams<'a>(
                 end += next.quads;
                 stream.next();
             }
-            let (count, n) = quads.dispatch(vertices, end - first);
-            pass.draw(0..count, first..first + n);
+            for (vertices, instances) in linear_draws(vertices, first..end) {
+                pass.draw(vertices, instances);
+                direct += 1;
+            }
         }
     }
     (direct, bindings)
+}
+
+fn linear_draws(
+    stride: u32,
+    records: std::ops::Range<u32>,
+) -> impl Iterator<Item = (std::ops::Range<u32>, std::ops::Range<u32>)> {
+    let mut first = records.start;
+    std::iter::from_fn(move || {
+        let count = (records.end - first).min(u32::MAX / stride);
+        if count == 0 {
+            return None;
+        }
+        let draw = (0..count * stride, first..first + 1);
+        first += count;
+        Some(draw)
+    })
 }

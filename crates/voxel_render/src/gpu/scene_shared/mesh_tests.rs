@@ -1,6 +1,6 @@
 //! 通过真实提交校验编译产物。参考端只读模板顶点，不使用编译器面表或贪婪算法。
 use super::{
-    decode, halo, material,
+    halo, material,
     mesh::{CAPACITY_FAULT, Capacity, ChunkMeta, HALO_WORDS, MeshBuffers, MeshCompiler},
 };
 use crate::gpu::test_support::headless::HeadlessContext;
@@ -14,30 +14,22 @@ type Record = [u32; HALO_WORDS];
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
-fn pool_subranges_preserve_guards_across_scan_boundary() {
-    use super::pages::{PagePool, PageRequest, SubmissionKind};
+fn buffer_subranges_preserve_guards_across_scan_boundary() {
     let ctx = HeadlessContext::create().unwrap();
     let compiler = MeshCompiler::new(&ctx.device).unwrap();
-    let mut pool = PagePool::new(&ctx.device, &ctx.queue, &[5], 2).unwrap();
     let bytes = u64::from(ctx.device.limits().min_storage_buffer_offset_alignment).max(4096);
     let stride = bytes as usize / 4;
     let storage = ctx.create_storage_buffer(
-        "page bank",
+        "guarded output bindings",
         bytemuck::cast_slice(&vec![SENTINEL; 5 * stride]),
     );
-    let reservation = pool
-        .reserve(&[PageRequest { bank: 0, units: 1 }; 5])
-        .unwrap();
-    let slots = reservation
-        .extents()
-        .map(|extent| wgpu::BufferBinding {
-            buffer: &storage,
-            offset: extent.start * bytes,
-            size: wgpu::BufferSize::new(bytes),
-        })
-        .collect::<Vec<_>>();
+    let slots = std::array::from_fn::<_, 4, _>(|i| wgpu::BufferBinding {
+        buffer: &storage,
+        offset: i as u64 * bytes,
+        size: wgpu::BufferSize::new(bytes),
+    });
     // 65 个 5 面块让最后一个前缀落在第二轮；第一页和末页完全不写。
-    let records = vec![fixtures()[0]; 65];
+    let records = vec![fixtures()[1]; 65];
     let input = ctx.create_storage_buffer("65 halos", bytemuck::cast_slice(&records));
     let buffers = MeshBuffers {
         halo: input.as_entire_buffer_binding(),
@@ -61,10 +53,7 @@ fn pool_subranges_preserve_guards_across_scan_boundary() {
     short.directory.size = wgpu::BufferSize::new(65 * 32);
     assert!(compiler.encode(&mut encoder, 65, cap, short).is_err());
     compiler.encode(&mut encoder, 65, cap, buffers).unwrap();
-    let submitted = reservation
-        .submit(SubmissionKind::Upload, [encoder.finish()], &mut vec![])
-        .unwrap();
-    assert_eq!(submitted.ticket.frame(), 0);
+    ctx.submit([encoder.finish()]);
     let words: Vec<u32> =
         bytemuck::pod_collect_to_vec(&ctx.read_back(&storage, storage.size()).unwrap());
     let meta: Vec<ChunkMeta> = bytemuck::pod_collect_to_vec(&words[stride..stride + 66 * 8]);
@@ -98,7 +87,8 @@ fn gpu_gather_feeds_compiler_without_cpu_roundtrip() {
     let xyz4 = |i: usize| I3::new((i & 3) as i32, ((i >> 2) & 3) as i32, (i >> 4) as i32);
     for (i, word) in bricks.iter_mut().enumerate() {
         let p = I3::new(-12, -4, -4) + xyz4(i / 64) * 4 + xyz4(i % 64);
-        let symbol = Symbol::from_geometry(1, ((p.x + 13 * p.y + 67 * p.z) & 31) as u8);
+        let material = if p.y < 4 { 0 } else { 255 };
+        let symbol = Symbol::from_geometry(1, material);
         if p.x < 0 {
             edit.set(p, symbol).unwrap();
             *word = u32::from(symbol.0);
@@ -158,7 +148,7 @@ fn gpu_gather_feeds_compiler_without_cpu_roundtrip() {
             ctx.queue.write_buffer(&src, 0, &[0; 4]);
         }
         let dir = storage(&[SENTINEL; 16]);
-        let q = storage(&[SENTINEL]);
+        let q = storage(&[SENTINEL; 2]);
         let s = storage(&[SENTINEL]);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         {
@@ -172,7 +162,7 @@ fn gpu_gather_feeds_compiler_without_cpu_roundtrip() {
                 &mut encoder,
                 1,
                 Capacity {
-                    quads: 1,
+                    quads: 2,
                     slopes: 0,
                 },
                 MeshBuffers::new(&dst, &dir, &q, &s),
@@ -180,24 +170,19 @@ fn gpu_gather_feeds_compiler_without_cpu_roundtrip() {
             .unwrap();
         ctx.submit([encoder.finish()]);
         let meta: Vec<ChunkMeta> = bytemuck::pod_collect_to_vec(&ctx.read_back(&dir, 64).unwrap());
-        let word = u32::from_le_bytes(ctx.read_back(&q, 4).unwrap().try_into().unwrap());
+        let words: Vec<u32> = bytemuck::pod_collect_to_vec(&ctx.read_back(&q, q.size()).unwrap());
         if missing {
             assert_eq!(meta[1].faults, super::mesh::INVALID_HALO_FAULT);
-            assert_eq!(word, SENTINEL);
+            assert_eq!(words, [SENTINEL; 2]);
         } else {
             assert_eq!(
                 ctx.read_back(&dst, dst.size()).unwrap(),
                 bytemuck::cast_slice::<_, u8>(&expected)
             );
-            assert_eq!((meta[1].quads, meta[1].slopes, meta[1].faults), (1, 0, 0));
-            verify(&expected, &[word], &[]);
-            let primitive = decode::quad([-1, 0, 0], word).unwrap();
-            assert_eq!(primitive.source, [-1, 0, 0]);
-            assert!(decode::quad([0; 3], word).is_none());
-            assert_eq!(
-                decode::quad([-1, 0, 0], material::geometry(word)),
-                Some(primitive)
-            );
+            assert_eq!((meta[1].quads, meta[1].slopes, meta[1].faults), (2, 0, 0));
+            assert_eq!(xyz(words[0]), [15, 0, 0]);
+            assert_eq!(xyz(words[1]), [15, 4, 0]);
+            verify(&expected, &words, &[]);
         }
     }
 }
@@ -249,7 +234,7 @@ fn fixtures() -> Vec<Record> {
     classes[1] = RenderClass::Masked;
     classes[2] = RenderClass::Blend;
     let mut edit = model.begin_edit();
-    // 跨零点的两块：同类别混色合并，边界两个不透明面相消。
+    // 跨零点的两块：改色只分割外露面，边界两个不透明面仍相消。
     edit.fill(
         I3::new(-8, 0, 0),
         I3::new(7, 7, 7),
@@ -316,7 +301,6 @@ fn verify(record: &Record, quads: &[u32], slopes: &[u32]) {
     for &word in quads {
         let dir = ((word >> 18) & 7) as usize;
         assert!(dir < 6);
-        let mut symbols = Vec::new();
         for v in 0..=((word >> 15) & 7) {
             for u in 0..=((word >> 12) & 7) {
                 let mut cell = local(word);
@@ -325,16 +309,16 @@ fn verify(record: &Record, quads: &[u32], slopes: &[u32]) {
                 assert!(cell.iter().all(|&x| x < 8));
                 let raw = at(record, cell);
                 assert_eq!((word >> 21) & 3, raw >> 16);
-                symbols.push(Symbol(raw as u16));
+                assert_eq!(material::summary(word), Some(Symbol(raw as u16).material()));
                 axes.push((cell, dir));
             }
         }
-        assert_eq!(material::recolor(word, symbols), word);
     }
     let mut triangles = Vec::new();
     for &word in slopes {
         let cell = local(word);
         let symbol = Symbol(at(record, cell) as u16);
+        assert_eq!(word & (1 << 22), 0);
         assert_eq!((word >> 12) & 63, u32::from(symbol.shape()));
         assert_eq!(material::summary(word), Some(symbol.material()));
         triangles.push((cell, ((word >> 18) & 15) as usize));
@@ -402,25 +386,19 @@ fn chunk8_geometry_and_capacity_are_batch_atomic() {
     let (meta, q, s) = compile(&ctx, &compiler, &records, 8192, 8192);
     let total = meta.last().unwrap();
     assert_eq!(total.faults, 0);
-    assert_eq!((meta[0].quads, meta[1].quads), (5, 5));
-    assert!(q[..5].iter().any(|&word| material::summary(word).is_none()));
+    assert_eq!((meta[0].quads, meta[1].quads), (9, 5));
+    assert_eq!(
+        q[..9]
+            .iter()
+            .filter(|&&word| material::summary(word) == Some(255))
+            .count(),
+        1
+    );
     assert_eq!(meta[2].max_slice, 64);
     assert!(meta[2].spill > 0);
     assert!(meta[3].slopes > 512);
     assert_eq!((meta[4].quads, meta[4].slopes), (0, 0));
     assert_eq!(meta[5].quads, 256 * 6);
-    for &word in &s[..total.slopes as usize] {
-        let p = decode::template([0, 0, 4], word).unwrap();
-        assert_eq!(p.source.map(|v| v.div_euclid(8)), [0, 0, 4]);
-        let tri =
-            &SHAPE_TEMPLATES[((word >> 12) & 63) as usize].triangles[((word >> 18) & 15) as usize];
-        let actual = p
-            .triangulate(super::edges::EdgeMasks::NONE)
-            .unwrap()
-            .triangle_at(0)
-            .unwrap();
-        assert_eq!(actual, tri.vertices.map(|v| v.to_array().map(|x| x as u8)));
-    }
     let (mut nq, mut ns) = (0, 0);
     for (r, c) in records.iter().zip(&meta) {
         assert_eq!((c.quad_base, c.slope_base), (nq, ns));

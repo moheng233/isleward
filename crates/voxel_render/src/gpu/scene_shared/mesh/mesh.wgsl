@@ -81,6 +81,13 @@ fn material_bits(at: u32) -> u32 {
     return halo[at] & ~GS_GEOMETRY_MASK;
 }
 
+fn material_run(at: u32, step: u32, limit: u32, summary: u32) -> u32 {
+    for (var i = 0u; i < limit; i++) {
+        if material_bits(at + i * step) != summary { return i; }
+    }
+    return limit;
+}
+
 fn blocked(at: u32, dir: u32) -> bool {
     let other = halo[u32(i32(at) + DELTA[dir])];
     // 非 Opaque 或仅半覆盖的邻面都不遮挡。
@@ -130,7 +137,7 @@ fn pack_quad(lane: u32, u: u32, v: u32, w: u32, h: u32, cls: u32, origin: u32) -
     xyz[u_axis] = u;
     xyz[v_axis] = v;
 
-    let summary = quad_material(halo_index(xyz), STRIDE[u_axis], STRIDE[v_axis], w, h);
+    let summary = material_bits(halo_index(xyz));
     let geom = cell_word(xyz, origin) | ((w - 1u) << 12u) | ((h - 1u) << 15u) |
                (dir << 18u) | (cls << 21u);
     return gs_recolor(geom, summary);

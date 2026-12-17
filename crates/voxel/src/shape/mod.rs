@@ -498,14 +498,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    #[ignore = "性能基准（release 手动运行）"]
-    fn bench_build_shape_registry() {
-        let _ = &*template::AXIS_MASKS;
-        let samples = benchmark::benchmark_block!(200, {
-            std::hint::black_box(build_shapes());
-        });
-        println!("注册表构建耗时：{:?}", samples.iter().min());
-    }
 }

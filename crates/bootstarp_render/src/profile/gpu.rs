@@ -10,7 +10,7 @@ use tracy_client::{Client, GpuContext, GpuContextType, SpanLocation, span_locati
 use wgpu::{Buffer, BufferUsages as U, Device, QuerySet, Queue};
 
 const SLOTS: usize = 8;
-const PAIRS: usize = 97; // 32 x (gather, mesh, compact) + gate
+const PAIRS: usize = 32 * 3; // gather, mesh, compact
 const MAX_LANES: usize = 12; // per pass kind, only allocated for actual overlap
 
 // Different producers on the same queue must agree on the origin. Weak entries
@@ -51,11 +51,9 @@ impl Pass {
             Self::SmaaWeights => span_location!("GPU.SMAA.Weights"),
             Self::SmaaBlend => span_location!("GPU.SMAA.Blend"),
             Self::Overlay => span_location!("GPU.Overlay"),
-            Self::Blit => span_location!("GPU.Blit"),
             Self::Gather => span_location!("GPU.Gather"),
             Self::Mesh => span_location!("GPU.MeshCountToEmit"),
             Self::Compact => span_location!("GPU.Compact"),
-            Self::Select => span_location!("GPU.Select"),
         }
     }
 }

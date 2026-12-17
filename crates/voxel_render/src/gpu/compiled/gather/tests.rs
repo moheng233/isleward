@@ -1,6 +1,5 @@
 use super::super::{
     draw::{CompactBuffers, Draw},
-    input::build_batch,
     packed::{DIRECTORY_START, PackedBatch},
 };
 use super::{Gather, HALO_WORDS, shader_source};
@@ -96,7 +95,7 @@ fn check_halos(
 }
 
 #[test]
-fn all_states_survive_snapshot_raw_and_packed_gpu_halos() {
+fn all_states_survive_snapshot_and_packed_gpu_halos() {
     let ctx = HeadlessContext::create().expect("GPU packed gather");
     let gather = Gather::new(&ctx.device).unwrap();
     let classes = std::array::from_fn(|m| match m % 3 {
@@ -123,15 +122,8 @@ fn all_states_survive_snapshot_raw_and_packed_gpu_halos() {
         .unzip();
     edit.publish();
     let snapshot = model.snapshot();
-    let raw = build_batch(&snapshot, &chunks, &classes);
     for (p, symbol) in positions.into_iter().zip(symbols) {
-        let local = p + I3::new(17, 1, 1);
-        let at = 1 + (local.x + 10 * local.y + 100 * local.z) as usize;
         assert_eq!(snapshot.symbol_at(p), symbol);
-        assert_eq!(
-            raw.halo[at],
-            cell_word(symbol, classes[usize::from(symbol.material())])
-        );
     }
     let mut packed = PackedBatch::default();
     packed.refill(&snapshot, &chunks, &classes).unwrap();
@@ -218,7 +210,7 @@ fn packed_gather_matches_snapshot_halos() {
 fn packed_gather_fault_rejects_whole_compile_batch() {
     let ctx = HeadlessContext::create().expect("真实 GPU packed gather");
     let gather = Gather::new(&ctx.device).unwrap();
-    let compiler = MeshCompiler::new_material_split(&ctx.device).unwrap();
+    let compiler = MeshCompiler::new(&ctx.device).unwrap();
     let draw = Draw::new(&ctx.device).unwrap();
     let chunks = [I3::new(-4, -3, -2), I3::new(-1, -3, -2)];
     let mut model = VoxelModel::empty();

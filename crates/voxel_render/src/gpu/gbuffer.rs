@@ -1,12 +1,11 @@
 //! [`super::VoxelView`] 的单采样延迟渲染附件。
 //!
-//! 两张颜色附件、可选的局部 UV 和一张深度附件：
+//! 两张颜色附件和一张深度附件：
 //!
 //! | 附件 | 格式 | 内容 |
 //! |---|---|---|
 //! | A | [`GBUFFER_FORMAT_A`]（`Rgba8Unorm`） | albedo.rgb + material.a |
 //! | B | [`GBUFFER_FORMAT_B`]（`Rgba16Float`） | 世界法线.xyz + 占位 |
-//! | C（可选） | [`GBUFFER_FORMAT_C`]（`Rgba8Unorm`） | 局部 UV 小数部分（xy） |
 //! | 深度 | [`GBUFFER_FORMAT_DEPTH`]（`Depth32Float`） | 反向深度（`CompareFunction::Greater`） |
 //!
 //! 附件 usage：
@@ -17,29 +16,14 @@
 pub const GBUFFER_FORMAT_A: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// GBuffer 附件 B 格式：世界法线.xyz + 占位。
 pub const GBUFFER_FORMAT_B: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// GBuffer 附件 C 格式：局部 UV 小数部分。
-pub const GBUFFER_FORMAT_C: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// GBuffer 深度附件格式（反向深度，`CompareFunction::Greater`）。
 pub const GBUFFER_FORMAT_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GBufferLayout {
-    Surface,
-    WithUv,
-}
-
-impl GBufferLayout {
-    pub(super) fn formats(self) -> &'static [wgpu::TextureFormat] {
-        match self {
-            Self::Surface => &[GBUFFER_FORMAT_A, GBUFFER_FORMAT_B],
-            Self::WithUv => &[GBUFFER_FORMAT_A, GBUFFER_FORMAT_B, GBUFFER_FORMAT_C],
-        }
-    }
-}
+pub(super) const COLOR_FORMATS: [wgpu::TextureFormat; 2] = [GBUFFER_FORMAT_A, GBUFFER_FORMAT_B];
 
 struct Attachments {
-    color_textures: Box<[wgpu::Texture]>,
-    color_views: Box<[wgpu::TextureView]>,
+    color_textures: [wgpu::Texture; 2],
+    color_views: [wgpu::TextureView; 2],
     depth_view: wgpu::TextureView,
 }
 
@@ -47,7 +31,6 @@ pub struct GBuffer {
     attachments: Attachments,
     size: wgpu::Extent3d,
     sampled_depth: bool,
-    layout: GBufferLayout,
 }
 
 /// 把宽高 clamp 到 `>= 1` 并组装 `Extent3d`（GPU 纹理不允许 0 尺寸）。
@@ -129,20 +112,15 @@ fn create_attachments(
     device: &wgpu::Device,
     size: wgpu::Extent3d,
     sampled_depth: bool,
-    layout: GBufferLayout,
 ) -> Attachments {
-    let color_textures: Box<[_]> = layout
-        .formats()
-        .iter()
-        .zip(["gbuffer A", "gbuffer B", "gbuffer C"])
-        .map(|(&format, label)| create_color_texture(device, label, size, format))
-        .collect();
+    let labels = ["gbuffer A", "gbuffer B"];
+    let color_textures =
+        std::array::from_fn(|i| create_color_texture(device, labels[i], size, COLOR_FORMATS[i]));
     let color_view_usage =
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
     let color_views = color_textures
-        .iter()
-        .map(|texture| create_view_with_usage(texture, "gbuffer color view", color_view_usage))
-        .collect();
+        .each_ref()
+        .map(|texture| create_view_with_usage(texture, "gbuffer color view", color_view_usage));
     let usage = if sampled_depth {
         color_view_usage
     } else {
@@ -160,28 +138,21 @@ fn create_attachments(
 impl GBuffer {
     /// 以 `width × height` 创建 GBuffer（0 尺寸 clamp 到 1）。
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        Self::allocate(device, width, height, false, GBufferLayout::Surface)
+        Self::allocate(device, width, height, false)
     }
 
     /// 额外允许后续 pass 采样反向深度，resize 保留此属性。
     pub fn with_sampled_depth(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        Self::allocate(device, width, height, true, GBufferLayout::Surface)
+        Self::allocate(device, width, height, true)
     }
 
-    pub fn allocate(
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        sampled_depth: bool,
-        layout: GBufferLayout,
-    ) -> Self {
+    fn allocate(device: &wgpu::Device, width: u32, height: u32, sampled_depth: bool) -> Self {
         let size = make_size(width, height);
-        let attachments = create_attachments(device, size, sampled_depth, layout);
+        let attachments = create_attachments(device, size, sampled_depth);
         Self {
             attachments,
             size,
             sampled_depth,
-            layout,
         }
     }
 
@@ -192,7 +163,7 @@ impl GBuffer {
             return;
         }
         self.size = size;
-        self.attachments = create_attachments(device, size, self.sampled_depth, self.layout);
+        self.attachments = create_attachments(device, size, self.sampled_depth);
     }
 
     /// 当前尺寸。
@@ -200,20 +171,12 @@ impl GBuffer {
         self.size
     }
 
-    pub fn layout(&self) -> GBufferLayout {
-        self.layout
-    }
-
-    pub fn color_views(&self) -> &[wgpu::TextureView] {
+    pub fn color_views(&self) -> &[wgpu::TextureView; 2] {
         &self.attachments.color_views
     }
 
-    pub fn color_textures(&self) -> &[wgpu::Texture] {
+    pub fn color_textures(&self) -> &[wgpu::Texture; 2] {
         &self.attachments.color_textures
-    }
-
-    pub fn uv_view(&self) -> Option<&wgpu::TextureView> {
-        self.color_views().get(2)
     }
 
     /// 深度附件视图。
@@ -224,19 +187,17 @@ impl GBuffer {
     pub fn color_attachments(
         &self,
         clear: wgpu::Color,
-    ) -> [Option<wgpu::RenderPassColorAttachment<'_>>; 3] {
-        std::array::from_fn(|i| {
-            self.color_views()
-                .get(i)
-                .map(|view| wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })
+    ) -> [Option<wgpu::RenderPassColorAttachment<'_>>; 2] {
+        self.color_views().each_ref().map(|view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
         })
     }
 
@@ -278,7 +239,6 @@ mod tests {
     fn format_constants_match_design() {
         assert_eq!(GBUFFER_FORMAT_A, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(GBUFFER_FORMAT_B, wgpu::TextureFormat::Rgba16Float);
-        assert_eq!(GBUFFER_FORMAT_C, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(GBUFFER_FORMAT_DEPTH, wgpu::TextureFormat::Depth32Float);
     }
 
@@ -302,7 +262,7 @@ mod tests {
         let Some(ctx) = headless_or_skip() else {
             return;
         };
-        let gb = GBuffer::allocate(&ctx.device, 64, 48, false, GBufferLayout::WithUv);
+        let gb = GBuffer::new(&ctx.device, 64, 48);
         assert_eq!(
             gb.size(),
             wgpu::Extent3d {
@@ -314,7 +274,6 @@ mod tests {
         // 格式
         assert_eq!(gb.attachments.color_textures[0].format(), GBUFFER_FORMAT_A);
         assert_eq!(gb.attachments.color_textures[1].format(), GBUFFER_FORMAT_B);
-        assert_eq!(gb.attachments.color_textures[2].format(), GBUFFER_FORMAT_C);
         assert_eq!(gb.depth_view().texture().format(), GBUFFER_FORMAT_DEPTH);
         // 尺寸
         assert_eq!(gb.attachments.color_textures[0].width(), 64);
@@ -329,7 +288,7 @@ mod tests {
         );
         // 视图访问器可用（wgpu 30 的 `TextureView` 无 `dimension()`，经
         // `texture()` 回到底层 `Texture` 查询）
-        assert_eq!(gb.color_views().len(), 3);
+        assert_eq!(gb.color_views().len(), 2);
         assert_eq!(
             gb.depth_view().texture().dimension(),
             wgpu::TextureDimension::D2
@@ -388,17 +347,14 @@ mod tests {
         assert_eq!(gb.color_views()[0], same_view, "同尺寸 resize 不得重建视图");
     }
 
-    /// 端到端：真实 headless device 渲染纯色全屏三角形到 GBuffer（A/B/C +
-    /// 深度），`read_back_texture` 逐像素断言三张附件颜色正确。
-    ///
     /// 尺寸取 63×47（63×4 = 252 → 按 256 对齐），强制读回走逐行去 padding
-    /// 路径，同时覆盖 8 字节/像素的 Rgba16Float（63×8 = 504 → 768）。
+    /// 路径，同时覆盖 8 字节/像素的 Rgba16Float（63×8 = 504 → 512）。
     #[test]
     fn fullscreen_triangle_renders_to_gbuffer_and_reads_back() {
         let Some(ctx) = headless_or_skip() else {
             return;
         };
-        let gb = GBuffer::allocate(&ctx.device, 63, 47, false, GBufferLayout::WithUv);
+        let gb = GBuffer::new(&ctx.device, 63, 47);
         let pipeline = create_fullscreen_triangle_pipeline(&ctx.device);
 
         let vertices: [[f32; 3]; 3] = [[-1.0, -1.0, 0.5], [3.0, -1.0, 0.5], [-1.0, 3.0, 0.5]];
@@ -460,23 +416,19 @@ mod tests {
             "GBuffer B 每个像素必须是 (0.5, 0.5, 0.5, 1.0) 的 f16 编码"
         );
 
-        // C：Rgba8Unorm，0.12/0.28/0.44 × 255 均为远离 0.5 舍入边界的值。
-        let c = ctx
-            .read_back_texture(&gb.attachments.color_textures[2], size, 4)
-            .expect("读回 GBuffer C 必须成功");
-        assert_eq!(c.len(), (size.width * size.height * 4) as usize);
-        // 长度断言已保证是 4 的倍数，`as_chunks` 无 remainder（忽略 `.1`）。
+        let depth = ctx
+            .read_back_texture(gb.depth_view().texture(), size, 4)
+            .expect("读回 GBuffer 深度必须成功");
+        assert_eq!(depth.len(), (size.width * size.height * 4) as usize);
         assert!(
-            c.as_chunks::<4>()
+            depth
+                .as_chunks::<4>()
                 .0
                 .iter()
-                .all(|px| *px == [31, 71, 112, 255]),
-            "GBuffer C 每个像素必须是 (0.12, 0.28, 0.44, 1.0) 的 8bit 量化"
+                .all(|px| f32::from_le_bytes(*px) == 0.5)
         );
     }
 
-    /// 全屏三角形 WGSL：位置直通（z=0.5，反向深度 Greater 下必然通过），
-    /// fragment 输出三路纯色到 GBuffer A/B/C。
     const WGSL_FULLSCREEN_TRIANGLE: &str = r#"
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -492,7 +444,6 @@ fn vs_main(@location(0) pos: vec3<f32>) -> VsOut {
 struct FsOut {
     @location(0) a: vec4<f32>,
     @location(1) b: vec4<f32>,
-    @location(2) c: vec4<f32>,
 };
 
 @fragment
@@ -500,12 +451,10 @@ fn fs_main(in: VsOut) -> FsOut {
     var out: FsOut;
     out.a = vec4<f32>(0.2, 0.4, 0.6, 1.0);
     out.b = vec4<f32>(0.5, 0.5, 0.5, 1.0);
-    out.c = vec4<f32>(0.12, 0.28, 0.44, 1.0);
     return out;
 }
 "#;
 
-    /// 创建输出到 GBuffer 三附件 + 深度的全屏三角形管线。
     fn create_fullscreen_triangle_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gbuffer test shader"),
@@ -562,11 +511,6 @@ fn fs_main(in: VsOut) -> FsOut {
                     }),
                     Some(wgpu::ColorTargetState {
                         format: GBUFFER_FORMAT_B,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    Some(wgpu::ColorTargetState {
-                        format: GBUFFER_FORMAT_C,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     }),

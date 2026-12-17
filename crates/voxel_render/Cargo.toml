@@ -4,9 +4,6 @@ version.workspace = true
 edition.workspace = true
 description = "GPU 体素表面编译、增量发布与工坊共享渲染管线"
 
-[features]
-benchmarks = []
-
 [dependencies]
 bootstarp_render = { path = "../bootstarp_render", default-features = false }
 glam.workspace = true

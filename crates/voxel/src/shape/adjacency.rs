@@ -281,16 +281,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "性能基准（release 手动运行）"]
-    fn bench_build_adjacency() {
-        let _ = &*AXIS_MASKS;
-        let samples = benchmark::benchmark_block!(50, {
-            std::hint::black_box(ShapeAdjacency::build());
-        });
-        println!("邻接表构建耗时：{:?}", samples.iter().min());
-    }
-
-    #[test]
     fn adjacency_cube_semantics() {
         let a = Shape::Full as u8;
         let air = Shape::Air as u8;

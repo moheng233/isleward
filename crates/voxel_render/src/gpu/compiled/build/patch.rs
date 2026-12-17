@@ -42,7 +42,7 @@ fn segments(page: &ResidentPage) -> impl Iterator<Item = (I3, &Part, [u32; 4])> 
 
 pub(super) fn index(
     pages: &mut BTreeMap<JobKey, ResidentPage>,
-    job: &RawGeometry,
+    job: &CompiledBatch,
     meta: &[ChunkMeta],
     total: ChunkMeta,
     records: Option<&wgpu::Buffer>,
@@ -85,18 +85,20 @@ pub(super) fn index(
 }
 
 impl Workspace {
-    pub(in super::super) fn enable_precise(
-        &mut self,
-        empty: bool,
-    ) -> Result<(), CompiledSceneError> {
-        if !empty || self.stream.is_some() || !self.input.is_packed() {
-            return Err(CompiledSceneError::new(
-                "precise edits require a fresh packed scene",
-            ));
-        }
-        self.precise = true;
-        Ok(())
+    pub(super) fn patch_source_bytes(&self) -> u64 {
+        self.patch_sources.iter().map(|(bytes, _)| bytes).sum()
     }
+
+    pub(in super::super) fn reap_patch_sources(&mut self) {
+        while self
+            .patch_sources
+            .front()
+            .is_some_and(|(_, t)| t.try_complete())
+        {
+            self.patch_sources.pop_front();
+        }
+    }
+
     pub(super) fn tiled_recipe<'a>(
         &self,
         tiles: &'a [(JobKey, &'a ModelVersion, I3)],
@@ -104,13 +106,13 @@ impl Workspace {
         let (key, snapshot, _) = tiles[0];
         let mut capacity = Capacity::default();
         for &(_, src, c) in tiles {
-            let part = bounds::capacity(self.mode, src, &[c], &self.classes);
+            let part = bounds::capacity(src, &[c], &self.classes);
             capacity.quads += part.quads;
             capacity.slopes += part.slopes;
         }
         let n = tiles.len();
         let packed_words = packed::DIRECTORY_START + n.div_ceil(64) * 4096 + n * 64 * 32;
-        let bytes = work_bytes(n, packed_words, capacity) + n as u64 * META_BYTES;
+        let bytes = work_bytes(n, packed_words, capacity);
         checked_work_bytes(bytes, 0)?;
         Ok((
             Recipe {
@@ -132,13 +134,16 @@ impl Workspace {
         entities: &BTreeMap<u64, ResidentEntity>,
         layouts: impl Iterator<Item = (JobKey, &'a [I3])>,
     ) -> Result<(), CompiledSceneError> {
+        let mut layouts = layouts.filter(|(_, layout)| !layout.is_empty()).peekable();
+        if layouts.peek().is_none() {
+            return Ok(());
+        }
+        self.wait_isolation(ctx)?;
+        self.reap_patch_sources();
+        let reserve = ctx.stats.geometry_bytes + self.stream_bytes() + self.patch_source_bytes();
         let mut commands = None;
         let mut retiring = 0;
-        let reserve = ctx.stats.geometry_bytes + self.stream_bytes();
         for (key, layout) in layouts {
-            if layout.is_empty() {
-                continue;
-            }
             let old = entities.get(&key.0).and_then(|e| e.pages.get(&key.1));
             let new = build.candidate.remove(&key).unwrap_or_default();
             // plan() fixes slot and Chunk8 order. Updates form a subsequence of the new layout;
@@ -235,7 +240,7 @@ impl Workspace {
         ctx.stats.peak_geometry_bytes = ctx
             .stats
             .peak_geometry_bytes
-            .max(reserve + build.geometry_bytes + self.trim_bytes());
+            .max(reserve + build.geometry_bytes);
         if let Some(commands) = commands {
             let ticket = submit(
                 ctx,
@@ -244,11 +249,10 @@ impl Workspace {
                 SubmissionTicket::after_submit,
             )?;
             if retiring > 0 {
-                self.trims.push_back((retiring, ticket));
+                self.patch_sources.push_back((retiring, ticket));
             }
         }
         build.geometry_bytes -= retiring;
-        ctx.geometry_budget -= retiring;
         Ok(())
     }
 }
@@ -263,11 +267,7 @@ fn splicing_interleaved_insertions_replacements_and_removals_matches_full_gpu_re
     use voxel::{Symbol, VoxelModel};
 
     let gpu = HeadlessContext::create().unwrap();
-    let new_scene = || {
-        let mut scene = GpuScene::new(&gpu.device).unwrap();
-        scene.enable_precise_edits().unwrap();
-        scene
-    };
+    let new_scene = || GpuScene::new(&gpu.device).unwrap();
     let prepare = |scene: &mut GpuScene, model: &VoxelModel| {
         let entity = SceneEntity {
             id: LogicalEntityId(1),

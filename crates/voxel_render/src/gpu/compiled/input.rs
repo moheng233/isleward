@@ -2,15 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use voxel::{BLOCK_SIZE, I3, ModelVersion, Slot, VoxelModel};
-
-#[cfg(any(test, feature = "benchmarks"))]
-pub(super) mod raw;
-#[cfg(test)]
-pub(super) use raw::build_batch;
+use voxel::{BLOCK_SIZE, I3, ModelVersion, Slot};
 
 const CHUNK_EDGE: i32 = 8;
-const LAST: I3 = I3::splat(BLOCK_SIZE as i32 - 1);
 pub(super) const PAGE_CHUNKS: i32 = 4;
 const _: () = assert!(PAGE_CHUNKS * CHUNK_EDGE == BLOCK_SIZE as i32);
 
@@ -72,46 +66,6 @@ fn chunks_in_slot(block: I3, slot: &Slot) -> Vec<I3> {
     chunks
 }
 
-/// 同一逻辑资产版本链上的页级变更。`None` 表示无法证明增量完整，须全量重建。
-/// 本页无论新旧是否有内容都保留；编译只依赖轴邻，边角邻页无需连带重建。
-pub(super) fn dirty_pages(
-    model: &VoxelModel,
-    snapshot: &ModelVersion,
-    from: u64,
-) -> Option<BTreeSet<PageKey>> {
-    let mut pages = BTreeSet::new();
-    let target = snapshot.version();
-    if from == target {
-        return Some(pages);
-    }
-    if from > target || target > model.version() {
-        return None;
-    }
-    let journal = snapshot.journal();
-    if from.checked_add(1) == Some(target) && journal.source_revision == from {
-        return Some(journal_pages(snapshot));
-    } else {
-        // 版本环只保留块级并集，没有体素 AABB；每个变更块按整块保守传播。
-        for block in model.dirty_blocks_between(from, snapshot)? {
-            include_dirty(&mut pages, block, I3::ZERO, LAST);
-        }
-    }
-    Some(pages)
-}
-
-pub(super) fn journal_pages(snapshot: &ModelVersion) -> BTreeSet<PageKey> {
-    let mut pages = BTreeSet::new();
-    for change in &snapshot.journal().changes {
-        let (lo, hi) = if change.whole_block {
-            (I3::ZERO, LAST)
-        } else {
-            (change.local_aabb.min, change.local_aabb.max)
-        };
-        include_dirty(&mut pages, change.block, lo, hi);
-    }
-    pages
-}
-
 /// Compare real symbols, not the volume of the journal's bounding box. A change
 /// participates in the six axial neighbour reads, never a diagonal dependency.
 pub(super) fn changed_chunks(base: &ModelVersion, next: &ModelVersion) -> BTreeSet<[i32; 3]> {
@@ -144,22 +98,6 @@ pub(super) fn changed_chunks(base: &ModelVersion, next: &ModelVersion) -> BTreeS
         }
     }
     keys
-}
-
-fn include_dirty(pages: &mut BTreeSet<PageKey>, block: I3, lo: I3, hi: I3) {
-    pages.insert(block.to_array());
-    for axis in 0..3 {
-        if lo[axis] == 0 {
-            let mut neighbor = block.to_array();
-            neighbor[axis] -= 1;
-            pages.insert(neighbor);
-        }
-        if hi[axis] == LAST[axis] {
-            let mut neighbor = block.to_array();
-            neighbor[axis] += 1;
-            pages.insert(neighbor);
-        }
-    }
 }
 
 #[cfg(test)]

@@ -19,17 +19,17 @@ struct Entity {
 @group(1) @binding(2) var<storage, read> page2: array<DrawRecord>;
 @group(1) @binding(3) var<storage, read> page3: array<DrawRecord>;
 
-// Only pure quad streams are concatenated. Exact binding sizes supply the prefix sums.
+// Unused bindings repeat the last source; subtract lengths instead of summing them.
 fn load_quad(i: u32) -> DrawRecord {
     let a = arrayLength(&records);
-    let b = a + arrayLength(&page1);
-    let c = b + arrayLength(&page2);
-    if i < b {
-        if i < a { return records[i]; }
-        return page1[i - a];
-    }
-    if i < c { return page2[i - b]; }
-    return page3[i - c];
+    if i < a { return records[i]; }
+    let j = i - a;
+    let b = arrayLength(&page1);
+    if j < b { return page1[j]; }
+    let k = j - b;
+    let c = arrayLength(&page2);
+    if k < c { return page2[k]; }
+    return page3[k - c];
 }
 
 fn cell(word: u32) -> vec3i {
@@ -47,16 +47,16 @@ fn clip_for_grid_point(p: vec3i) -> vec4f {
     return entity.relative_voxel_to_clip * vec4f(d - entity.camera_residual.xyz, 1.0);
 }
 
-fn finish(p: vec3i, local_normal: vec3f, local: vec3i, word: u32) -> VsOut {
+fn finish(p: vec3i, local_normal: vec3f, word: u32) -> VsOut {
     // Slot zero is real material. A summary-less primitive is a contract
     // violation and must never alias a real material (including zero).
     let mat = select(256u, (word >> 23u) & 255u, (word & 0x80000000u) != 0u);
     let normal = normalize(entity.local_to_world_normal * local_normal);
-    return vertex_out(clip_for_grid_point(p), normal, mat, local_normal, local);
+    return VsOut(clip_for_grid_point(p), normal, mat);
 }
 
 fn degenerate() -> VsOut {
-    return vertex_out(vec4f(2.0, 0.0, 0.0, 1.0), vec3f(0.0), 256u, vec3f(0.0), vec3i(0));
+    return VsOut(vec4f(2.0, 0.0, 0.0, 1.0), vec3f(0.0), 256u);
 }
 
 // Right-handed outward winding for either sign; u×v is +axis by the
@@ -86,7 +86,7 @@ fn quad_vertex(vi: u32, ii: u32) -> VsOut {
 
     var n = vec3f(0.0);
     n[axis] = select(-1.0, 1.0, pos != 0u);
-    return finish(rec.base + xyz, n, xyz, rec.word);
+    return finish(rec.base + xyz, n, rec.word);
 }
 
 fn template_vertex(vi: u32, ii: u32) -> VsOut {
@@ -101,11 +101,9 @@ fn template_vertex(vi: u32, ii: u32) -> VsOut {
     let bits = t >> (vi * 3u);
     let corner = vec3i((vec3u(bits) >> vec3u(0u, 1u, 2u)) & vec3u(1u));
     let n = vec3f((vec3u(t) >> vec3u(9u, 11u, 13u)) & vec3u(3u)) - vec3f(1.0);
-    return finish(rec.base + (cell(rec.word) + corner), n, corner, rec.word);
+    return finish(rec.base + (cell(rec.word) + corner), n, rec.word);
 }
 
-// Direct draws use a single instance. Gate still supplies six vertices per
-// instance with first_vertex=0; the quotient is then zero for every vertex.
 @vertex
 fn vs_linear_quad(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
     return quad_vertex(vi % 6u, ii + vi / 6u);
@@ -119,16 +117,14 @@ fn vs_linear_edges(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: 
 
 @vertex
 fn vs_template(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
-    // Direct draws use first_instance. Indirect draws encode the same base in
-    // first_vertex to avoid requiring INDIRECT_FIRST_INSTANCE.
-    return template_vertex(vi & 7u, ii + (vi >> 3u));
+    return template_vertex(vi, ii);
 }
 
 // Fallback for devices without POLYGON_MODE_LINE: emit the same triangle
 // edges (including the quad diagonal) as line lists, from the same records.
 @vertex
 fn vs_template_edges(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
-    return template_vertex(LINE_VERTICES[vi & 7u], ii + (vi >> 3u));
+    return template_vertex(LINE_VERTICES[vi], ii);
 }
 
 fn albedo(material: u32) -> vec4f {

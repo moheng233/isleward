@@ -1,9 +1,6 @@
 //! CPU 快照到 Chunk8 编译输入的适配。整批使用同一资产版本与冻结的材质分类。
 //! 仅在 CPU 权威快照中，不存在的槽才表示空气；GPU 未驻留页不能这样处理。
 
-use super::mesh::{HALO_WORDS, cell_word, octant_word};
-use voxel::{BLOCK_SIZE, I3, ModelVersion, Slot, Symbol, surface_ir::codec::RenderClass};
-
 /// 一个工作组装配一个 Chunk8。拼接调用方 WGSL 后，以 `gs_gather` 为入口。
 /// 调用方提供 `gs_halo: array<u32>` 可写存储和以下三个函数：
 /// - `gs_chunk(index: u32) -> vec3<i32>`：资产局部 Chunk8 索引；
@@ -11,12 +8,18 @@ use voxel::{BLOCK_SIZE, I3, ModelVersion, Slot, Symbol, surface_ir::codec::Rende
 ///   未驻留返回 `0xffffffffu`，已知空气使用有效句柄；
 /// - `gs_cell(handle: u32, local: vec3<u32>) -> u32`：已打包的符号和渲染类别。
 ///
-/// 派发数必须匹配请求和输出容量。坐标须与 [`gather`] 的有效域一致。
+/// 派发数必须匹配请求和输出容量。坐标须能表示含邻域的完整 10³ 范围。
 /// 缺页写入非法类别，触发整个编译批次拒绝，而不是将其当空气。
 pub const GATHER_WGSL: &str = include_str!("halo.wgsl");
 
+#[cfg(test)]
+use super::mesh::{HALO_WORDS, cell_word, octant_word};
+#[cfg(test)]
+use voxel::{BLOCK_SIZE, I3, ModelVersion, Slot, Symbol, surface_ir::codec::RenderClass};
+
 /// `chunk` 为资产局部 Chunk8 索引。坐标超出含一格邻域的 i32 范围时返回 `None`。
 /// 记录头是 Node16 内偏移，余下数据为 x 最快的 10³ 符号和类别。
+#[cfg(test)]
 pub fn gather(
     snapshot: &ModelVersion,
     chunk: [i32; 3],

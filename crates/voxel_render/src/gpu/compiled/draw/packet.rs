@@ -51,6 +51,7 @@ impl Span {
         &self.packet.sources[self.lane]
     }
 
+    #[cfg(test)]
     pub(super) fn isolated(&self) -> Self {
         if self.packet.sources.len() == 1 {
             return self.clone();
@@ -85,17 +86,21 @@ impl Span {
 
 pub(in super::super) fn pack<'a>(batches: impl Iterator<Item = &'a mut BatchDraw>) {
     let mut group = Vec::with_capacity(WIDTH);
+    let mut records = 0u32;
     for batch in batches {
         if batch.quads != batch.records || batch.quads == 0 {
             assign(&mut group);
             group.clear();
+            records = 0;
             continue;
         }
-        group.push(batch);
-        if group.len() == WIDTH {
+        if group.len() == WIDTH || records.checked_add(batch.quads).is_none() {
             assign(&mut group);
             group.clear();
+            records = 0;
         }
+        records += batch.quads;
+        group.push(batch);
     }
     assign(&mut group);
 }

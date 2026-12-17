@@ -1,2 +1,2 @@
-pub mod demo_host;
 pub mod placement;
+pub mod workshop;

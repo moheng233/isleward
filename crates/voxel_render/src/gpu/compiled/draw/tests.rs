@@ -34,33 +34,34 @@ fn signed_grid_camera_preflight() {
 #[test]
 fn linear_dispatch_keeps_primitive_and_corner_order() {
     for stride in [6, 12] {
-        for n in [0, 1, 2, 453_492, u32::MAX / stride, u32::MAX / stride + 1] {
-            assert_eq!(Quads::Instanced.dispatch(stride, n), (stride, n));
-            let (vertices, instances) = Quads::Linear.dispatch(stride, n);
-            assert_eq!(
-                u64::from(vertices) * u64::from(instances),
-                u64::from(n) * u64::from(stride)
-            );
-            for &ii in &[0, instances.saturating_sub(1)] {
-                for vi in vertices.saturating_sub(stride)..vertices {
-                    assert_eq!(ii + vi / stride, n - 1 - (instances - 1 - ii));
-                    assert_eq!(vi % stride, vi - (vertices - stride));
+        let limit = u32::MAX / stride;
+        for n in [0, 1, 2, 453_492, limit, limit + 1, u32::MAX - 23] {
+            let mut next = 23;
+            let end = next + n;
+            let mut calls = 0;
+            for (vertices, instances) in linear_draws(stride, next..end) {
+                assert_eq!(instances, next..next + 1);
+                assert_eq!(vertices.start, 0);
+                let records = vertices.end / stride;
+                assert!(records > 0);
+                for corner in 0..stride {
+                    let vi = (records - 1) * stride + corner;
+                    assert_eq!(instances.start + vi / stride, next + records - 1);
+                    assert_eq!(vi % stride, corner);
                 }
+                assert_eq!(vertices.end, records * stride);
+                next += records;
+                calls += 1;
             }
+            assert_eq!(next, end);
+            assert_eq!(calls, n.div_ceil(limit));
         }
     }
 }
 
 #[test]
 fn compiled_draw_wgsl_validates() {
-    for source in [
-        COMPACT_WGSL,
-        &pull_shader_source(GBufferLayout::Surface, Quads::Linear),
-        &pull_shader_source(GBufferLayout::WithUv, Quads::Linear),
-        &pull_shader_source(GBufferLayout::Surface, Quads::Instanced),
-        &pull_shader_source(GBufferLayout::WithUv, Quads::Instanced),
-        include_str!("select.wgsl"),
-    ] {
+    for source in [COMPACT_WGSL, &pull_shader_source()] {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
             panic!("{}", e.emit_to_string(source));
         });
@@ -160,9 +161,14 @@ fn texture(ctx: &HeadlessContext, target: &GBuffer, attachment: usize) -> Vec<u8
     ctx.read_back_texture(
         &target.color_textures()[attachment],
         target.size(),
-        [4, 8, 4][attachment],
+        [4, 8][attachment],
     )
     .unwrap()
+}
+
+fn depth(ctx: &HeadlessContext, target: &GBuffer) -> Vec<u8> {
+    ctx.read_back_texture(target.depth_view().texture(), target.size(), 4)
+        .unwrap()
 }
 
 fn color(material: u8) -> [u8; 4] {
@@ -202,6 +208,60 @@ fn materials(ctx: &HeadlessContext, scene: &GpuScene) -> [u8; 4] {
     ctx.submit([enc.finish()]);
     let albedo = texture(ctx, &target, 0);
     [12, 28, 44, 60].map(|x| albedo[(32 * 64 + x) * 4 + 3])
+}
+
+#[test]
+fn nearer_entity_occludes_later_draw_and_reveals_it_after_relocation() {
+    let ctx = HeadlessContext::create().unwrap();
+    let mut scene = GpuScene::new(&ctx.device).unwrap();
+    let (front, back) = (cube(7), cube(47));
+    let front_pose =
+        |x| RigidPose::new(DVec3::new(x, 0.0, 2.0) * METERS_PER_VOXEL, DQuat::IDENTITY).unwrap();
+    let mut entities = [
+        SceneEntity {
+            id: LogicalEntityId(1),
+            model: &front,
+            pose: front_pose(0.0),
+        },
+        SceneEntity {
+            id: LogicalEntityId(2),
+            model: &back,
+            pose: RigidPose::default(),
+        },
+    ];
+    let target = GBuffer::new(&ctx.device, 64, 64);
+    let capture = |scene: &mut GpuScene, entities: &[SceneEntity<'_>]| {
+        scene
+            .prepare(
+                &ctx.device,
+                &ctx.queue,
+                entities,
+                DVec3::new(0.0, 0.0625, 1.0),
+                camera_relative_ortho(-DVec3::Z, DVec3::Y),
+            )
+            .unwrap();
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        scene.draw(&mut enc, &target);
+        ctx.submit([enc.finish()]);
+        let (a, z) = (texture(&ctx, &target, 0), depth(&ctx, &target));
+        [20, 36].map(|x| {
+            let pixel = 32 * 64 + x;
+            (
+                a.as_chunks::<4>().0[pixel],
+                f32::from_le_bytes(z.as_chunks::<4>().0[pixel]),
+            )
+        })
+    };
+    let [empty, near] = capture(&mut scene, &entities);
+    assert_eq!(empty, ([0, 0, 0, 255], 0.0));
+    assert_eq!(near.0, color(7));
+    let cold = scene.stats();
+    entities[0].pose = front_pose(-2.0);
+    let [relocated, revealed] = capture(&mut scene, &entities);
+    assert_eq!(relocated, near);
+    assert_eq!(revealed.0, color(47));
+    assert!(near.1 > revealed.1 && revealed.1 > 0.0);
+    assert_eq!(scene.stats(), cold);
 }
 
 #[test]
@@ -350,7 +410,7 @@ fn render(
 fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
     let ctx = HeadlessContext::create().expect("compiled draw acceptance requires a real adapter");
     eprintln!("compiled draw: {:?} {}", ctx.info.backend, ctx.info.name);
-    let compiler = MeshCompiler::new_material_split(&ctx.device).unwrap();
+    let compiler = MeshCompiler::new(&ctx.device).unwrap();
     let mut draw = Draw::new(&ctx.device).unwrap();
 
     // A 4-voxel row straddles a Node16 boundary, well beyond the point where
@@ -468,32 +528,20 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
     let mut entity = EntityDraw::default();
     let transform = FrameTransform::new(pose, eye, view_projection).unwrap();
     draw.upload_transforms(&ctx.queue, std::iter::once((&mut entity, &transform)));
-    let mut target = GBuffer::allocate(&ctx.device, 64, 64, false, GBufferLayout::WithUv);
-    let mut surface = GBuffer::new(&ctx.device, 64, 64);
-    render(&ctx, &draw, &entity, &batch, &surface);
-    assert!(draw.select.get().is_none());
-    assert!(draw.with_uv.get().is_none());
-    assert!(draw.surface.wire.get().is_none());
+    let mut target = GBuffer::new(&ctx.device, 64, 64);
     render(&ctx, &draw, &entity, &batch, &target);
-    assert!(draw.with_uv.get().is_some());
+    assert!(draw.surface.wire.get().is_none());
 
-    let same_surface = |surface: &GBuffer, full: &GBuffer| {
-        for i in 0..2 {
-            assert!(texture(&ctx, surface, i) == texture(&ctx, full, i));
-        }
-        let depth = |gb: &GBuffer| {
-            ctx.read_back_texture(gb.depth_view().texture(), gb.size(), 4)
-                .unwrap()
-        };
-        assert!(depth(surface) == depth(full));
-    };
-    same_surface(&surface, &target);
-
-    let (a, b, c) = (
+    let (a, b, top_depth) = (
         texture(&ctx, &target, 0),
         texture(&ctx, &target, 1),
-        texture(&ctx, &target, 2),
+        depth(&ctx, &target),
     );
+    let z = |x: usize| f32::from_le_bytes(top_depth.as_chunks::<4>().0[32 * 64 + x]);
+    assert_eq!(z(15), 0.0);
+    assert_eq!(z(48), 0.0);
+    assert!((0.0..1.0).contains(&z(16)) && z(16) > 0.0);
+    assert!(z(39) > z(40) && z(40) > z(47) && z(47) > 0.0);
     for x in 16..48 {
         let pixel = 32 * 64 + x;
         let material = [7, 31, 0, 47][(x - 16) / 8];
@@ -502,12 +550,12 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
             color(material),
             "material at x={x}"
         );
-        assert_eq!(c[pixel * 4 + 2..pixel * 4 + 4], [0, 255], "aux at x={x}");
         let normal = std::array::from_fn::<_, 4, _>(|i| {
             let base = pixel * 8 + i * 2;
             u16::from_le_bytes([b[base], b[base + 1]]) & 0x7fff
         });
         if x < 40 {
+            assert_eq!(z(x), z(16));
             assert_eq!(normal, [0, 0, 0x3c00, 0], "top normal at x={x}");
         } else {
             // RampUpXPos: z=1−x on the asset; after Rz(π/2) the outward
@@ -529,14 +577,13 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
     assert_eq!(pixel(41, 30), color(47), "occupied half-face");
     assert_eq!(pixel(46, 29), [0, 0, 0, 255], "unoccupied half-face");
 
-    draw.set_wireframe(true);
     target.resize(&ctx.device, 96, 80);
-    surface.resize(&ctx.device, 96, 80);
-    render(&ctx, &draw, &entity, &batch, &surface);
     render(&ctx, &draw, &entity, &batch, &target);
-    same_surface(&surface, &target);
+    let fill_depth = depth(&ctx, &target);
+    draw.set_wireframe(true);
+    render(&ctx, &draw, &entity, &batch, &target);
+    assert!(depth(&ctx, &target) == fill_depth);
     assert!(draw.surface.wire.get().is_some());
-    assert!(draw.with_uv.get().unwrap().wire.get().is_some());
     let overlay = texture(&ctx, &target, 0);
     assert!(
         overlay.as_chunks::<4>().0.contains(&[255, 255, 0, 255]),
@@ -571,6 +618,6 @@ fn gpu_compiler_to_gbuffer_far_material_seam_template_and_fault() {
             .0
             .iter()
             .all(|p| *p == [0, 0, 0, 255]),
-        "GPU footer gate"
+        "GPU footer validation"
     );
 }

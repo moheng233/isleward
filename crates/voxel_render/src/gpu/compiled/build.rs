@@ -8,7 +8,7 @@ use voxel::{I3, ModelVersion, surface_ir::codec::RenderClass};
 use wgpu::{BufferUsages as U, util::DeviceExt};
 
 use super::{
-    Change, CompiledSceneError, InputMode, SceneStats, WorkspaceMode,
+    Change, CompiledSceneError, SceneStats,
     draw::{BatchDraw, CompactBuffers, Draw, RECORD_BYTES},
     gather::Gather,
     input::{self, PageKey},
@@ -24,9 +24,7 @@ use crate::{
 use ticket::{MetadataTicket, SubmissionTicket};
 
 mod bounds;
-mod gate;
 mod patch;
-pub(super) use gate::Gate;
 pub(super) use patch::patch_plan;
 mod stream;
 mod ticket;
@@ -35,6 +33,7 @@ pub use stream::StreamPlan;
 
 /// 存储槽仍为权威脏区单位；相邻槽合并成 GPU 绑定和绘制的宏页。
 pub(super) const PAGE_SLOTS: [i32; 3] = [4, 4, 2];
+const COMPILE_SLOTS: usize = 2;
 const MAX_BATCH_CHUNKS: usize = 1024;
 const WAVE_BYTES: u64 = 64 << 20;
 const WORK_IN_FLIGHT_BYTES: u64 = 2 * WAVE_BYTES;
@@ -43,7 +42,7 @@ const WAIT: Duration = Duration::from_secs(5);
 const WORD_BYTES: u64 = size_of::<u32>() as u64;
 const META_BYTES: u64 = size_of::<ChunkMeta>() as u64;
 const ORIGIN_BYTES: u64 = size_of::<[i32; 4]>() as u64;
-// 与 MeshCompiler::encode 的 64 个每块 slope lane 前缀相同；axis scratch
+// 与 MeshCompiler::encode_batch 的 64 个每块 slope lane 前缀相同；axis scratch
 // 每块 MAX_QUADS 个 u32。批 params 为 4 u32。
 const LANE_PREFIX_BYTES: u64 = 64 * WORD_BYTES;
 const PARAM_BYTES: u64 = 4 * WORD_BYTES;
@@ -116,19 +115,15 @@ pub(super) struct BuildContext<'a> {
 
 pub(super) struct Workspace {
     pub(super) profile: GpuTrack,
-    pub(super) precise: bool,
     batch_chunks: usize,
     max_binding: u64,
     input: BatchInput,
     edit_scratch: Option<EditScratch>,
-    mode: WorkspaceMode,
     classes: [RenderClass; 256],
-    wave_depth: usize,
     last_submission: u64,
     stream: Option<Stream>,
     compacts: VecDeque<InFlight<SubmissionTicket>>,
-    trims: VecDeque<(u64, SubmissionTicket)>,
-    gate_work: u64,
+    patch_sources: VecDeque<(u64, SubmissionTicket)>,
     /// 失败后最新的未确认提交。整段在途临时资源（含未发布 compact 输出）
     /// 由队列持有；确认此栅栏前不准入任何新波，不能按已释放的预算重试。
     isolated: Option<(u64, SubmissionTicket)>,
@@ -157,15 +152,7 @@ struct InFlight<T> {
 }
 
 impl Workspace {
-    pub(super) fn new(
-        device: &wgpu::Device,
-        mode: InputMode,
-        wave_depth: usize,
-        workspace_mode: WorkspaceMode,
-    ) -> Result<Self, CompiledSceneError> {
-        if !(1..=2).contains(&wave_depth) {
-            return Err(CompiledSceneError::new("compile wave depth must be 1 or 2"));
-        }
+    pub(super) fn new(device: &wgpu::Device) -> Result<Self, CompiledSceneError> {
         let limits = device.limits();
         let max_binding = limits
             .max_storage_buffer_binding_size
@@ -182,20 +169,16 @@ impl Workspace {
             ));
         }
         Ok(Self {
-            precise: false,
             profile: Default::default(),
             batch_chunks,
             max_binding,
-            input: BatchInput::new(device, mode)?,
+            input: BatchInput::new(device)?,
             edit_scratch: None,
-            mode: workspace_mode,
             classes: MaterialBuildRules::default().classes,
-            wave_depth,
             last_submission: 0,
             stream: None,
             compacts: VecDeque::new(),
-            trims: VecDeque::new(),
-            gate_work: 0,
+            patch_sources: VecDeque::new(),
             isolated: None,
             #[cfg(test)]
             force_capacity_fault: false,
@@ -209,17 +192,17 @@ impl Workspace {
         entities: &BTreeMap<u64, super::ResidentEntity>,
     ) -> Result<BTreeMap<JobKey, ResidentPage>, CompiledSceneError> {
         let mut build = Build::default();
-        if let Err(error) = self.compile_waves(&mut ctx, changes, &mut build) {
+        let layouts = changes.iter().flat_map(|(&id, c)| {
+            c.pages
+                .iter()
+                .filter_map(move |(&k, p)| p.layout.as_deref().map(|l| ((id, k), l)))
+        });
+        if let Err(error) = self
+            .compile_waves(&mut ctx, changes, &mut build)
+            .and_then(|()| self.splice(&mut ctx, &mut build, entities, layouts))
+        {
             self.isolate(build.waves);
             return Err(error);
-        }
-        if self.precise {
-            let layouts = changes.iter().flat_map(|(&id, c)| {
-                c.pages
-                    .iter()
-                    .filter_map(move |(&k, p)| p.layout.as_deref().map(|l| ((id, k), l)))
-            });
-            self.splice(&mut ctx, &mut build, entities, layouts)?;
         }
         Ok(build.candidate)
     }
@@ -288,21 +271,12 @@ impl Workspace {
         snapshot: &'a ModelVersion,
         chunks: &'a [I3],
     ) -> Result<(Recipe<'a>, u64), CompiledSceneError> {
-        let packed_words = if self.input.is_packed() {
-            packed::max_words(chunks)
-        } else {
-            0
-        };
+        let packed_words = packed::max_words(chunks);
         if packed_words == usize::MAX {
             return Err(job_error(key, "invalid packed batch grid"));
         }
-        let capacity = bounds::capacity(self.mode, snapshot, chunks, &self.classes);
-        let next = work_bytes(chunks.len(), packed_words, capacity)
-            + if self.precise {
-                chunks.len() as u64 * META_BYTES
-            } else {
-                0
-            };
+        let capacity = bounds::capacity(snapshot, chunks, &self.classes);
+        let next = work_bytes(chunks.len(), packed_words, capacity);
         checked_work_bytes(next, 0).map_err(|error| job_error(key, error.0))?;
         Ok((
             Recipe {
@@ -324,24 +298,15 @@ impl Workspace {
         recipes: &[Recipe<'_>],
         work_bytes: u64,
     ) -> Result<(), CompiledSceneError> {
-        if let Some((_, ticket)) = &mut self.isolated {
-            if !ticket.try_complete()
-                && !(self.wave_depth == 2 && (poll(ctx)? || ticket.try_complete()))
-            {
-                wait_for(ctx, |device, deadline| ticket.wait(device, deadline))?;
-            }
-            self.isolated = None;
-        }
-        let mut may_poll = self.wave_depth == 2;
+        self.wait_isolation(ctx)?;
+        let mut may_poll = true;
         let (slots, background) = self.stream_reservation();
-        if build.waves.len() + slots == self.wave_depth {
-            ctx.stats.wave_capacity_backoffs += 1;
+        if build.waves.len() + slots == COMPILE_SLOTS {
             self.consume_front(ctx, build, &mut may_poll)?;
         }
         self.reap_completed_compacts();
         let mut in_flight = background + reserved_work(&build.waves, &self.compacts);
         if !fits_work(work_bytes, in_flight) {
-            ctx.stats.work_budget_backoffs += 1;
             while !fits_work(work_bytes, in_flight) {
                 // 只让出最早可推进的提交，不因更晚的 compact 栅栏而多等整串工作。
                 match oldest_work(&build.waves, &self.compacts) {
@@ -361,11 +326,7 @@ impl Workspace {
                 in_flight = background + reserved_work(&build.waves, &self.compacts);
             }
         }
-        self.submit_wave(ctx, build, recipes, work_bytes, in_flight)?;
-        if self.wave_depth == 1 {
-            self.consume_front(ctx, build, &mut false)?;
-        }
-        Ok(())
+        self.submit_wave(ctx, build, recipes, work_bytes, in_flight)
     }
 
     fn submit_wave(
@@ -380,12 +341,6 @@ impl Workspace {
         ctx.stats.peak_work_bytes = ctx.stats.peak_work_bytes.max(peak);
         ctx.stats.last_compile_peak_work_bytes = ctx.stats.last_compile_peak_work_bytes.max(peak);
 
-        let now = Instant::now();
-        let pack_before = ctx.stats.cpu_pack_ns;
-        ctx.stats.cpu_upload_encode_calls += 1;
-        let encoded = self.encode_wave(ctx, recipes, false);
-        let pack_ns = ctx.stats.cpu_pack_ns - pack_before;
-        ctx.stats.cpu_upload_encode_ns += elapsed_ns(now).saturating_sub(pack_ns);
         let EncodedWave {
             mut commands,
             gpu,
@@ -394,26 +349,19 @@ impl Workspace {
             chunks,
             uploaded,
             packed_payload_bytes,
-        } = encoded?;
+        } = self.encode_wave(ctx, recipes)?;
         gpu.seal(&mut commands);
         let batches = jobs.len();
         let metadata = submit(
             ctx,
             commands.finish(),
             "GPU compiler wave submission rejected",
-            |_, index| {
-                MetadataTicket::new(
-                    staging,
-                    index,
-                    batches + if self.precise { chunks as usize } else { 0 },
-                )
-            },
+            |_, index| MetadataTicket::new(staging, index, batches + chunks as usize),
         )?;
         build
             .waves
             .push_back(self.record_submission(work_bytes, SubmittedWave { jobs, metadata }));
-        let high_water =
-            build.waves.len() + self.stream_reservation().0 + usize::from(self.gate_work != 0);
+        let high_water = build.waves.len() + self.stream_reservation().0;
         self.count_wave(
             ctx.stats,
             high_water as u64,
@@ -438,11 +386,10 @@ impl Workspace {
         stats.last_compile_peak_waves_in_flight =
             stats.last_compile_peak_waves_in_flight.max(high_water);
         let batches = batches as u64;
-        let gathers = if self.input.is_packed() { batches } else { 0 };
         stats.compile_waves += 1;
         stats.compile_batches += batches;
-        stats.dispatches += gathers + 3 * batches;
-        stats.gather_dispatches += gathers;
+        stats.dispatches += 4 * batches;
+        stats.gather_dispatches += batches;
         stats.compiled_chunks += chunks;
         stats.input_bytes += uploaded;
         stats.packed_payload_bytes += packed_payload_bytes;
@@ -450,59 +397,35 @@ impl Workspace {
 
     fn encode_wave(
         &mut self,
-        ctx: &mut BuildContext<'_>,
+        ctx: &BuildContext<'_>,
         recipes: &[Recipe<'_>],
-        gated: bool,
     ) -> Result<EncodedWave, CompiledSceneError> {
         bootstarp_render::profile_zone!("Compile.EncodeWave");
         bootstarp_render::profile_plot!("Compile batches / wave", recipes.len());
-        // Packed 已由 max_words 验证所有键的坐标极值。
-        #[cfg(any(test, feature = "benchmarks"))]
-        if !self.input.is_packed() {
-            for recipe in recipes {
-                for &chunk in recipe.chunks {
-                    Draw::chunk_origin(chunk.to_array())
-                        .map_err(|error| job_error(recipe.key, error))?;
-                }
-            }
-        }
-
         // Emit is the last reader on this queue. Compact still owns each batch's outputs.
         let largest = recipes.iter().map(Recipe::len).max().unwrap();
         let (mesh, gathered) =
             if let Some(saved) = self.edit_scratch.take().filter(|s| s.chunks == largest) {
-                (saved.mesh, Some(saved.halo))
+                (saved.mesh, saved.halo)
             } else {
                 let mesh = ctx
                     .compiler
                     .scratch(largest as u32)
                     .map_err(|e| CompiledSceneError::new(e.to_string()))?;
-                let halo = self.input.is_packed().then(|| {
-                    buffer(
-                        ctx.device,
-                        "GPU scene wave halo",
-                        largest as u64 * HALO_WORDS as u64 * WORD_BYTES,
-                        U::STORAGE,
-                    )
-                });
+                let halo = buffer(
+                    ctx.device,
+                    "GPU scene wave halo",
+                    largest as u64 * HALO_WORDS as u64 * WORD_BYTES,
+                    U::STORAGE,
+                );
                 (mesh, halo)
             };
-        let indexed = self.precise && !gated;
-        let extra = if indexed {
-            recipes.iter().map(Recipe::len).sum()
-        } else {
-            0
-        };
+        let extra: usize = recipes.iter().map(Recipe::len).sum();
         let staging = buffer(
             ctx.device,
             "GPU scene batch tails",
             (recipes.len() + extra) as u64 * META_BYTES,
-            U::COPY_DST
-                | if gated {
-                    U::STORAGE | U::COPY_SRC
-                } else {
-                    U::MAP_READ
-                },
+            U::COPY_DST | U::MAP_READ,
         );
         let mut compile = encoder(ctx.device, "GPU scene compile wave");
         self.profile.collect(&mut compile);
@@ -513,13 +436,10 @@ impl Workspace {
         let mut chunks = 0;
         for (index, recipe) in recipes.iter().enumerate() {
             let n = recipe.len() as u32;
-            let now = Instant::now();
-            ctx.stats.cpu_pack_calls += 1;
             let refill = {
                 bootstarp_render::profile_zone!("Compile.Pack");
                 self.input.refill(recipe, &self.classes)
             };
-            ctx.stats.cpu_pack_ns += elapsed_ns(now);
             refill.map_err(|error| job_error(recipe.key, error.0))?;
             let InputBuffers {
                 halo,
@@ -534,7 +454,7 @@ impl Workspace {
                     recipe,
                     self.max_binding,
                     &mut gpu,
-                    gathered.as_ref(),
+                    &gathered,
                 )
                 .map_err(|error| job_error(recipe.key, error.0))?;
             let directory = buffer(
@@ -580,7 +500,7 @@ impl Workspace {
                                 emit_end_index,
                             }
                         }),
-                    Some(&mesh),
+                    &mesh,
                 )
                 .map_err(|error| job_error(recipe.key, error))?;
             compile.copy_buffer_to_buffer(
@@ -590,22 +510,18 @@ impl Workspace {
                 index as u64 * META_BYTES,
                 META_BYTES,
             );
-            if indexed {
-                compile.copy_buffer_to_buffer(
-                    &directory,
-                    0,
-                    &staging,
-                    (recipes.len() as u64 + chunks) * META_BYTES,
-                    u64::from(n) * META_BYTES,
-                );
-            }
+            compile.copy_buffer_to_buffer(
+                &directory,
+                0,
+                &staging,
+                (recipes.len() as u64 + chunks) * META_BYTES,
+                u64::from(n) * META_BYTES,
+            );
             uploaded += input_bytes;
             packed_payload_bytes += payload_bytes;
             chunks += u64::from(n);
-            pending.push(RawGeometry {
-                keys: if !indexed {
-                    Vec::new()
-                } else if recipe.tiles.is_empty() {
+            pending.push(CompiledBatch {
+                keys: if recipe.tiles.is_empty() {
                     recipe.chunks.iter().map(|&c| (recipe.key, c)).collect()
                 } else {
                     recipe.tiles.iter().map(|&(k, _, c)| (k, c)).collect()
@@ -621,13 +537,11 @@ impl Workspace {
             });
         }
         // Retain only pooled edits, never the much larger full-load working set.
-        if let Some(halo) = gathered
-            && recipes.iter().all(|r| !r.tiles.is_empty())
-        {
+        if recipes.iter().all(|r| !r.tiles.is_empty()) {
             self.edit_scratch = Some(EditScratch {
                 chunks: largest,
                 mesh,
-                halo,
+                halo: gathered,
             });
         }
         Ok(EncodedWave {
@@ -647,19 +561,18 @@ impl Workspace {
         build: &mut Build,
         may_poll: &mut bool,
     ) -> Result<(), CompiledSceneError> {
-        ctx.stats.cpu_consume_compact_calls += 1;
         // 出错时票据仍留在 FIFO，供 isolate 保守选择最后一个未退休的提交。
         let metadata = &mut build.waves.front_mut().unwrap().ticket.metadata;
-        let mut totals = try_read(ctx.stats, metadata)?;
+        let mut totals = metadata.try_take()?;
         if totals.is_none() && std::mem::take(may_poll) {
             self.poll_compacts(ctx)?;
-            totals = try_read(ctx.stats, metadata)?;
+            totals = metadata.try_take()?;
         }
         let totals = if let Some(totals) = totals {
             totals
         } else {
             wait_for(ctx, |device, deadline| metadata.wait(device, deadline))?;
-            try_read(ctx.stats, metadata)?.ok_or_else(|| {
+            metadata.try_take()?.ok_or_else(|| {
                 CompiledSceneError::new("missing GPU batch metadata after compilation wait")
             })?
         };
@@ -675,10 +588,7 @@ impl Workspace {
         let wave = build.waves.pop_front().unwrap();
         // 如 A 编译 → B 编译 → A 紧凑化，消费 B 也还不能释放 A 紧凑化的输入。
         retire_through(&mut self.compacts, wave.order);
-        let now = Instant::now();
-        let compact = self.encode_compact(ctx, build, &wave.ticket.jobs, totals);
-        ctx.stats.cpu_consume_compact_ns += elapsed_ns(now);
-        if let Some(compact) = compact? {
+        if let Some(compact) = self.encode_compact(ctx, build, &wave.ticket.jobs, totals)? {
             debug_assert!(compact.input_bytes <= wave.work_bytes);
             let ticket = submit(
                 ctx,
@@ -698,11 +608,12 @@ impl Workspace {
         &mut self,
         ctx: &mut BuildContext<'_>,
         build: &mut Build,
-        jobs: &[RawGeometry],
+        jobs: &[CompiledBatch],
         totals: Vec<ChunkMeta>,
     ) -> Result<Option<EncodedCompact>, CompiledSceneError> {
         bootstarp_render::profile_zone!("Compile.EncodeCompact");
-        let mut base = ctx.stats.geometry_bytes;
+        self.reap_patch_sources();
+        let mut base = ctx.stats.geometry_bytes + self.patch_source_bytes();
         let mut next_bytes = base + build.geometry_bytes;
         for (job, &total) in jobs.iter().zip(&totals) {
             validate_tail(ctx.stats, job.key, job.capacity, total)?;
@@ -733,45 +644,26 @@ impl Workspace {
         if next_bytes + self.stream_bytes() > ctx.geometry_budget {
             self.preempt_stream();
         }
-        // The caller already discounted trim and gate reservations from admission.
-        // Only charge the live allocations (not future copies) to the high water.
-        base += self.stream_bytes() + self.trim_bytes() + ctx.stats.gate_geometry_bytes;
+        base += self.stream_bytes();
         let mut compact = None;
         let mut gpu = self.profile.begin(ctx.device, ctx.queue, "Voxel compute");
         let mut compact_dispatches = 0;
         let mut compact_input_bytes = 0;
         let mut directory = &totals[jobs.len()..];
         for (job, &total) in jobs.iter().zip(&totals) {
-            count_output(
-                ctx.stats,
-                job.n,
-                total,
-                job.quads.size() + job.slopes.size(),
-            );
+            count_output(ctx.stats, total, job.quads.size() + job.slopes.size());
             let bytes = record_bytes(total);
             let records = (bytes != 0).then(|| {
                 buffer(
                     ctx.device,
                     "GPU scene compact draw records",
                     bytes,
-                    if self.precise {
-                        U::STORAGE | U::COPY_SRC
-                    } else {
-                        U::STORAGE
-                    },
+                    U::STORAGE | U::COPY_SRC,
                 )
             });
-            if self.precise {
-                let (meta, rest) = directory.split_at(job.n as usize);
-                directory = rest;
-                patch::index(&mut build.candidate, job, meta, total, records.as_ref())?;
-            } else {
-                let page = build.candidate.entry(job.key).or_default();
-                page.chunks += job.n as usize;
-                page.quads += u64::from(total.quads);
-                page.slopes += u64::from(total.slopes);
-                page.bytes += bytes;
-            }
+            let (meta, rest) = directory.split_at(job.n as usize);
+            directory = rest;
+            patch::index(&mut build.candidate, job, meta, total, records.as_ref())?;
             if bytes == 0 {
                 continue;
             }
@@ -794,7 +686,6 @@ impl Workspace {
                     job.n,
                     total,
                     bindings,
-                    false,
                     gpu.compute(Pass::Compact),
                 )
                 .map_err(|error| job_error(job.key, error))?;
@@ -845,7 +736,7 @@ impl Workspace {
     }
 
     fn poll_compacts(&mut self, ctx: &mut BuildContext<'_>) -> Result<(), CompiledSceneError> {
-        if poll(ctx)? {
+        if ticket::pump(ctx.device)? {
             // QueueEmpty 覆盖调用前已提交的全部 compact；不释放仍供审批使用的编译输出。
             self.compacts.clear();
         } else {
@@ -859,11 +750,20 @@ impl Workspace {
             return Ok(true);
         };
         ticket.track(ctx.queue);
-        if !ticket.try_complete() && !poll(ctx)? && !ticket.try_complete() {
+        if !ticket.try_complete() && !ticket::pump(ctx.device)? && !ticket.try_complete() {
             return Ok(false);
         }
         self.isolated = None;
         Ok(true)
+    }
+
+    fn wait_isolation(&mut self, ctx: &mut BuildContext<'_>) -> Result<(), CompiledSceneError> {
+        if !self.poll_isolation(ctx)? {
+            let (_, ticket) = self.isolated.as_mut().unwrap();
+            wait_for(ctx, |device, deadline| ticket.wait(device, deadline))?;
+            self.isolated = None;
+        }
+        Ok(())
     }
 
     fn isolate(&mut self, waves: VecDeque<InFlight<SubmittedWave>>) {
@@ -892,14 +792,14 @@ struct EncodedWave {
     commands: wgpu::CommandEncoder,
     gpu: GpuBatch,
     staging: wgpu::Buffer,
-    jobs: Vec<RawGeometry>,
+    jobs: Vec<CompiledBatch>,
     chunks: u64,
     uploaded: u64,
     packed_payload_bytes: u64,
 }
 
 struct SubmittedWave {
-    jobs: Vec<RawGeometry>,
+    jobs: Vec<CompiledBatch>,
     metadata: MetadataTicket,
 }
 
@@ -951,13 +851,9 @@ struct Recipe<'a> {
     capacity: Capacity,
 }
 
-enum BatchInput {
-    #[cfg(any(test, feature = "benchmarks"))]
-    Raw(input::raw::RawBatch),
-    Packed {
-        batch: PackedBatch,
-        gather: Gather,
-    },
+struct BatchInput {
+    batch: PackedBatch,
+    gather: Gather,
 }
 
 struct InputBuffers {
@@ -968,19 +864,11 @@ struct InputBuffers {
 }
 
 impl BatchInput {
-    fn new(device: &wgpu::Device, mode: InputMode) -> Result<Self, CompiledSceneError> {
-        Ok(match mode {
-            #[cfg(any(test, feature = "benchmarks"))]
-            InputMode::Raw => Self::Raw(Default::default()),
-            InputMode::Packed => Self::Packed {
-                batch: PackedBatch::default(),
-                gather: Gather::new(device)?,
-            },
+    fn new(device: &wgpu::Device) -> Result<Self, CompiledSceneError> {
+        Ok(Self {
+            batch: PackedBatch::default(),
+            gather: Gather::new(device)?,
         })
-    }
-
-    fn is_packed(&self) -> bool {
-        matches!(self, Self::Packed { .. })
     }
 
     fn refill(
@@ -988,18 +876,14 @@ impl BatchInput {
         recipe: &Recipe<'_>,
         classes: &[RenderClass; 256],
     ) -> Result<(), CompiledSceneError> {
-        match self {
-            #[cfg(any(test, feature = "benchmarks"))]
-            Self::Raw(batch) => {
-                batch.refill(recipe.snapshot, recipe.chunks, classes);
-                Ok(())
-            }
-            Self::Packed { batch, .. } if !recipe.tiles.is_empty() => batch.tiled(
+        if recipe.tiles.is_empty() {
+            self.batch.refill(recipe.snapshot, recipe.chunks, classes)
+        } else {
+            self.batch.tiled(
                 recipe.tiles.iter().map(|&(_, s, c)| (s, c)),
                 recipe.len(),
                 classes,
-            ),
-            Self::Packed { batch, .. } => batch.refill(recipe.snapshot, recipe.chunks, classes),
+            )
         }
     }
 
@@ -1010,63 +894,44 @@ impl BatchInput {
         recipe: &Recipe<'_>,
         max_binding: u64,
         gpu: &mut GpuBatch,
-        gathered: Option<&wgpu::Buffer>,
+        halo: &wgpu::Buffer,
     ) -> Result<InputBuffers, CompiledSceneError> {
         let n = recipe.len();
-        match self {
-            #[cfg(any(test, feature = "benchmarks"))]
-            Self::Raw(batch) => {
-                if batch.halo.len() != n * HALO_WORDS || batch.origins.len() != n {
-                    return Err(CompiledSceneError::new("missing raw halo/origin records"));
-                }
-                let halo = upload(device, "GPU scene raw halo", &batch.halo);
-                let origins = upload(device, "GPU scene Node16 origins", &batch.origins);
-                Ok(InputBuffers {
-                    input_bytes: halo.size() + origins.size(),
-                    payload_bytes: 0,
-                    halo,
-                    origins,
-                })
-            }
-            Self::Packed { batch, gather } => {
-                if batch.words.is_empty()
-                    || batch.words.len() > recipe.packed_words
-                    || batch.origins.len() != n
-                {
-                    return Err(CompiledSceneError::new(
-                        "invalid packed words/origin length",
-                    ));
-                }
-                let packed_bytes = batch.words.len() as u64 * WORD_BYTES;
-                if packed_bytes > max_binding {
-                    return Err(CompiledSceneError::new(format!(
-                        "{packed_bytes} packed bytes exceed device binding limit {max_binding}"
-                    )));
-                }
-                let words = upload(device, "GPU scene packed Brick4", &batch.words);
-                let origins = upload(device, "GPU scene Node16 origins and tags", &batch.origins);
-                let halo = gathered.expect("packed wave has a gather target");
-                // 同一命令流直接把 Gather 的输出交给 Compiler，不引入中间读回。
-                gather.encode(
-                    encoder,
-                    n as u32,
-                    &words,
-                    &origins,
-                    halo,
-                    gpu.compute(Pass::Gather),
-                )?;
-                Ok(InputBuffers {
-                    input_bytes: words.size() + origins.size(),
-                    payload_bytes: batch.payload_bytes(),
-                    halo: halo.clone(),
-                    origins,
-                })
-            }
+        let Self { batch, gather } = self;
+        if batch.words.is_empty()
+            || batch.words.len() > recipe.packed_words
+            || batch.origins.len() != n
+        {
+            return Err(CompiledSceneError::new(
+                "invalid packed words/origin length",
+            ));
         }
+        let packed_bytes = batch.words.len() as u64 * WORD_BYTES;
+        if packed_bytes > max_binding {
+            return Err(CompiledSceneError::new(format!(
+                "{packed_bytes} packed bytes exceed device binding limit {max_binding}"
+            )));
+        }
+        let words = upload(device, "GPU scene packed Brick4", &batch.words);
+        let origins = upload(device, "GPU scene Node16 origins and tags", &batch.origins);
+        gather.encode(
+            encoder,
+            n as u32,
+            &words,
+            &origins,
+            halo,
+            gpu.compute(Pass::Gather),
+        )?;
+        Ok(InputBuffers {
+            input_bytes: words.size() + origins.size(),
+            payload_bytes: batch.payload_bytes(),
+            halo: halo.clone(),
+            origins,
+        })
     }
 }
 
-struct RawGeometry {
+struct CompiledBatch {
     keys: Vec<(JobKey, I3)>,
     tiled: bool,
     key: JobKey,
@@ -1104,16 +969,12 @@ fn validate_tail(
     Ok(())
 }
 
-fn count_output(stats: &mut SceneStats, n: u32, total: ChunkMeta, reserved: u64) {
+fn count_output(stats: &mut SceneStats, total: ChunkMeta, reserved: u64) {
     let out = &mut stats.output;
-    let count = total.quads + total.slopes;
-    let bin = [0, n, 8 * n, 64 * n].partition_point(|&limit| limit < count);
     out.batches += 1;
-    out.empty_batches += u64::from(count == 0);
-    out.density_bins[bin] += 1;
+    out.empty_batches += u64::from(total.quads == 0 && total.slopes == 0);
     out.quads += u64::from(total.quads);
     out.slopes += u64::from(total.slopes);
-    out.max_batch_primitives = out.max_batch_primitives.max(count);
     out.reserved_bytes += reserved;
 }
 
@@ -1131,7 +992,7 @@ fn work_bytes(chunks: usize, packed_words: usize, capacity: Capacity) -> u64 {
     let base = chunks as u64
         * (HALO_WORDS as u64 * WORD_BYTES
             + ORIGIN_BYTES
-            + META_BYTES
+            + 2 * META_BYTES
             + LANE_PREFIX_BYTES
             + u64::from(MAX_QUADS) * WORD_BYTES)
         + output_bytes(capacity.quads)
@@ -1185,33 +1046,17 @@ fn encoder(device: &wgpu::Device, label: &str) -> wgpu::CommandEncoder {
     device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
 }
 
-fn elapsed_ns(start: Instant) -> u64 {
-    start.elapsed().as_nanos() as u64
-}
-
 fn submit<T>(
-    ctx: &mut BuildContext<'_>,
+    ctx: &BuildContext<'_>,
     commands: wgpu::CommandBuffer,
     rejected: &'static str,
     arm: impl FnOnce(&wgpu::Queue, wgpu::SubmissionIndex) -> T,
 ) -> Result<T, CompiledSceneError> {
-    ctx.stats.cpu_submit_calls += 1;
     bootstarp_render::profile_zone!("Compile.Submit");
-    let now = Instant::now();
-    let result = ctx
-        .queue
+    ctx.queue
         .submit([commands])
-        .map(|index| arm(ctx.queue, index));
-    ctx.stats.cpu_submit_ns += elapsed_ns(now);
-    result.ok_or_else(|| CompiledSceneError::new(rejected))
-}
-
-fn poll(ctx: &mut BuildContext<'_>) -> Result<bool, CompiledSceneError> {
-    ctx.stats.compile_polls += 1;
-    let now = Instant::now();
-    let result = ticket::pump(ctx.device);
-    ctx.stats.cpu_poll_ns += elapsed_ns(now);
-    result
+        .map(|index| arm(ctx.queue, index))
+        .ok_or_else(|| CompiledSceneError::new(rejected))
 }
 
 fn wait_for(
@@ -1220,20 +1065,7 @@ fn wait_for(
 ) -> Result<(), CompiledSceneError> {
     ctx.stats.compile_waits += 1;
     bootstarp_render::profile_zone!("Compile.Wait");
-    let now = Instant::now();
-    let result = wait(ctx.device, now + WAIT);
-    ctx.stats.cpu_wait_ns += elapsed_ns(now);
-    result
-}
-
-fn try_read(
-    stats: &mut SceneStats,
-    metadata: &mut MetadataTicket,
-) -> Result<Option<Vec<ChunkMeta>>, CompiledSceneError> {
-    let now = Instant::now();
-    let result = metadata.try_take();
-    stats.cpu_consume_compact_ns += elapsed_ns(now);
-    result
+    wait(ctx.device, Instant::now() + WAIT)
 }
 
 #[cfg(test)]
@@ -1243,7 +1075,7 @@ mod tests {
     #[test]
     fn zero_capacity_keeps_both_minimum_bindings_and_full_scratch() {
         let storage = work_bytes(1, 0, Capacity::default());
-        assert_eq!(storage, 4004 + 16 + 3 * 32 + 256 + 3072 * 4 + 2 * 16 + 8);
+        assert_eq!(storage, 4004 + 16 + 4 * 32 + 256 + 3072 * 4 + 2 * 16 + 8);
         assert_eq!(
             storage,
             work_bytes(
@@ -1268,9 +1100,9 @@ mod tests {
         let words = packed::max_words(&chunks);
         assert_eq!(words, 260 + 33 * bricks);
         let full = bounds::worst_case(MAX_BATCH_CHUNKS as u32);
-        assert_eq!(work_bytes(MAX_BATCH_CHUNKS, 0, full), 63_131_744);
+        assert_eq!(work_bytes(MAX_BATCH_CHUNKS, 0, full), 63_164_512);
         let bytes = work_bytes(MAX_BATCH_CHUNKS, words, full);
-        assert_eq!(bytes, 65_879_440);
+        assert_eq!(bytes, 65_912_208);
         assert!(checked_work_bytes(bytes, 0).is_ok());
 
         // 稀疏批仍需按包围盒预留目录，但混合载荷最多只为实际访问的砖预留。
@@ -1303,13 +1135,14 @@ mod tests {
         }
 
         // Packed 满宏页波和实际紧凑化输入（完整目录和最大图元缓冲仍在使用）。
-        let wave = 65_879_440;
+        let wave = 65_912_208;
         let compact = work_bytes(
             MAX_BATCH_CHUNKS,
             0,
             bounds::worst_case(MAX_BATCH_CHUNKS as u32),
         ) - MAX_BATCH_CHUNKS as u64
             * (HALO_WORDS as u64 * WORD_BYTES
+                + META_BYTES
                 + LANE_PREFIX_BYTES
                 + u64::from(MAX_QUADS) * WORD_BYTES)
             - META_BYTES
@@ -1318,7 +1151,7 @@ mod tests {
 
         let mut waves = VecDeque::from([submitted(1, wave), submitted(2, wave)]);
         let mut compacts = VecDeque::new();
-        assert_eq!(reserved_work(&waves, &compacts), 131_758_880);
+        assert_eq!(reserved_work(&waves, &compacts), 131_824_416);
         assert!(fits_work(0, reserved_work(&waves, &compacts)));
 
         // A、B 编译先提交；然后消费 A 并提交 compact A。
@@ -1344,6 +1177,6 @@ mod tests {
         retire_through(&mut compacts, 4);
         assert!(fits_work(wave, reserved_work(&waves, &compacts)));
         waves.push_back(submitted(6, wave));
-        assert_eq!(reserved_work(&waves, &compacts), 131_758_880);
+        assert_eq!(reserved_work(&waves, &compacts), 131_824_416);
     }
 }

@@ -1,6 +1,7 @@
 //! GPU surface compilation, geometry storage and the shared reverse-Z view.
 pub mod compiled;
 pub mod gbuffer;
+pub mod material;
 pub mod pipeline;
 mod scene_shared;
 #[cfg(test)]

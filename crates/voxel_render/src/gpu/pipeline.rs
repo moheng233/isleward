@@ -171,24 +171,6 @@ impl Resolve {
         let lighting = r#"
 @group(0) @binding(0) var albedo: texture_2d<f32>;
 @group(0) @binding(1) var normals: texture_2d<f32>;
-fn palette(material: u32, fallback: vec3f) -> vec3f {
-    switch material {
-        case 20u: { return vec3f(0.19, 0.43, 0.13); }
-        case 21u: { return vec3f(0.31, 0.36, 0.40); }
-        case 22u: { return vec3f(0.27, 0.16, 0.08); }
-        case 23u: { return vec3f(0.17, 0.22, 0.26); }
-        case 24u: { return vec3f(0.85, 0.17, 0.09); }
-        case 25u: { return vec3f(0.06, 0.41, 0.61); }
-        case 26u: { return vec3f(0.90, 0.65, 0.07); }
-        case 27u: { return vec3f(0.67, 0.75, 0.77); }
-        case 28u: { return vec3f(0.96, 0.85, 0.30); }
-        case 29u: { return vec3f(0.07, 0.28, 0.11); }
-        case 30u: { return vec3f(0.08, 0.60, 0.73); }
-        case 31u: { return vec3f(1.0, 0.45, 0.08); }
-        case 32u: { return vec3f(0.52, 0.62, 0.67); }
-        default: { return fallback; }
-    }
-}
 @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
     let coordinate = vec2i(pixel.xy);
     let sample = textureLoad(albedo, coordinate, 0);
@@ -200,12 +182,10 @@ fn palette(material: u32, fallback: vec3f) -> vec3f {
         let height = pixel.y / f32(textureDimensions(albedo).y);
         return vec4f(mix(vec3f(0.22, 0.48, 0.67), vec3f(0.75, 0.86, 0.87), height), 1.0);
     }
-    let material = u32(round(sample.a * 255.0));
-    let color = palette(material, sample.rgb);
     let n = normalize(normal);
     let ambient = 0.42 * visibility(coordinate, n);
     let light = ambient + 0.58 * max(dot(n, normalize(vec3f(-0.4, -0.6, 1.0))), 0.0);
-    return vec4f(color * light, 1.0);
+    return vec4f(sample.rgb * light, 1.0);
 }
 "#;
         Self::fullscreen(

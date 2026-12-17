@@ -36,7 +36,7 @@ fn cell(word: u32) -> vec3i {
     return vec3i((vec3u(word) >> vec3u(0u, 4u, 8u)) & vec3u(15u));
 }
 
-fn clip_for_grid_point(p: vec3i) -> vec4f {
+fn camera_relative(p: vec3i) -> vec3f {
     let i = entity.camera_grid.xyz;
     // Subtract before converting to f32. Use unsigned modulo for portable
     // overflow semantics, then correct the rare opposite-i32-extreme case in f32.
@@ -44,19 +44,37 @@ fn clip_for_grid_point(p: vec3i) -> vec4f {
     let overflow = ((p ^ i) & (p ^ delta)) < vec3i(0);
     let sign = (p >> vec3u(31u)) - (i >> vec3u(31u));
     let d = vec3f(delta) + select(vec3f(0.0), vec3f(sign) * 4294967296.0, overflow);
-    return entity.relative_voxel_to_clip * vec4f(d - entity.camera_residual.xyz, 1.0);
+    return d - entity.camera_residual.xyz;
 }
 
-fn finish(p: vec3i, local_normal: vec3f, word: u32) -> VsOut {
+fn finish(base: vec3i, offset: vec3i, local_normal: vec3f, word: u32) -> VsOut {
     // Slot zero is real material. A summary-less primitive is a contract
     // violation and must never alias a real material (including zero).
     let mat = select(256u, (word >> 23u) & 255u, (word & 0x80000000u) != 0u);
     let normal = normalize(entity.local_to_world_normal * local_normal);
-    return VsOut(clip_for_grid_point(p), normal, mat);
+    let relative = camera_relative(base + offset);
+    let clip = entity.relative_voxel_to_clip * vec4f(relative, 1.0);
+    // Wrap the shared origin, never the corners: a primitive may cross a tile boundary.
+    let point = vec3f((base & vec3i(255)) + offset);
+    let n = normalize(local_normal);
+    let nv = dot(-relative, n);
+    let tangent = -relative - n * nv;
+    var uv = point.xy;
+    var eye = tangent.xy;
+    if n.z == 0.0 {
+        if n.x != 0.0 {
+            uv = point.yz;
+            eye = tangent.yz;
+        } else {
+            uv = point.zx;
+            eye = tangent.zx;
+        }
+    }
+    return VsOut(clip, normal, mat, uv, vec3f(eye, nv));
 }
 
 fn degenerate() -> VsOut {
-    return VsOut(vec4f(2.0, 0.0, 0.0, 1.0), vec3f(0.0), 256u);
+    return VsOut(vec4f(2.0, 0.0, 0.0, 1.0), vec3f(0.0), 256u, vec2f(0.0), vec3f(0.0));
 }
 
 // Right-handed outward winding for either sign; u×v is +axis by the
@@ -86,7 +104,7 @@ fn quad_vertex(vi: u32, ii: u32) -> VsOut {
 
     var n = vec3f(0.0);
     n[axis] = select(-1.0, 1.0, pos != 0u);
-    return finish(rec.base + xyz, n, rec.word);
+    return finish(rec.base, xyz, n, rec.word);
 }
 
 fn template_vertex(vi: u32, ii: u32) -> VsOut {
@@ -101,7 +119,7 @@ fn template_vertex(vi: u32, ii: u32) -> VsOut {
     let bits = t >> (vi * 3u);
     let corner = vec3i((vec3u(bits) >> vec3u(0u, 1u, 2u)) & vec3u(1u));
     let n = vec3f((vec3u(t) >> vec3u(9u, 11u, 13u)) & vec3u(3u)) - vec3f(1.0);
-    return finish(rec.base + (cell(rec.word) + corner), n, rec.word);
+    return finish(rec.base, cell(rec.word) + corner, n, rec.word);
 }
 
 @vertex
@@ -125,12 +143,6 @@ fn vs_template(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
 @vertex
 fn vs_template_edges(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
     return template_vertex(LINE_VERTICES[vi], ii);
-}
-
-fn albedo(material: u32) -> vec4f {
-    let h = material * 2654435761u;
-    let rgb = vec3f(vec3u(h, h >> 8u, h >> 16u) & vec3u(255u)) / 255.0;
-    return select(vec4f(rgb, f32(material) / 255.0), vec4f(1.0, 0.25, 0.0, 1.0), material == 256u);
 }
 
 @fragment

@@ -247,7 +247,7 @@ impl Brush {
             pose,
             symbol: Symbol::new(
                 self.form.state(pose),
-                MaterialId(MATERIALS[self.material].0),
+                MaterialId(MATERIALS[self.material].0.slot),
             ),
         }
     }

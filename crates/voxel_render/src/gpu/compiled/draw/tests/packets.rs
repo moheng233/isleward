@@ -49,6 +49,44 @@ fn attachments(ctx: &HeadlessContext, target: &GBuffer) -> [Vec<u8>; 3] {
 }
 
 #[test]
+fn packed_pages_join_different_extended_materials_but_keep_simple_neighbors_separate() {
+    use crate::gpu::material::{Material, Surface};
+    let ctx = HeadlessContext::create().unwrap();
+    let materials = [21, 23].map(|slot| Material {
+        slot,
+        color: [0.2, 0.4, 0.1],
+        surface: Surface::Probe,
+    });
+    let mut scene = GpuScene::with_materials(&ctx.device, &ctx.queue, &materials).unwrap();
+    prepare(&ctx, &mut scene, &four_pages()).unwrap();
+    let entity = &scene.entities[&1];
+    let packed: Vec<_> = entity
+        .pages
+        .values()
+        .flat_map(|p| &p.batches)
+        .cloned()
+        .collect();
+    assert_eq!(packed.len(), 4);
+    let mut separate = packed.clone();
+    for b in &mut separate {
+        assert!(matches!(b.runs[0], Runs::Whole(_)));
+        b.span = b.span.isolated();
+    }
+    let target = GBuffer::new(&ctx.device, 128, 128);
+    let capture = |batches: &[BatchDraw], expected| {
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        let visible = batches.iter().map(|b| (&entity.draw, b));
+        assert_eq!(
+            scene.draw.render(&mut enc, &target, visible, None),
+            expected
+        );
+        ctx.submit([enc.finish()]);
+        attachments(&ctx, &target)
+    };
+    assert!(capture(&packed, (3, 1)) == capture(&separate, (4, 4)));
+}
+
+#[test]
 fn every_visibility_mask_preserves_gbuffer_and_only_joins_adjacent_ranges() {
     let ctx = HeadlessContext::create().unwrap();
     let mut scene = GpuScene::new(&ctx.device).unwrap();

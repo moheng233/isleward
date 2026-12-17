@@ -268,8 +268,13 @@ enum Choice {
     Shape(Form),
 }
 fn choices() -> impl Iterator<Item = (Choice, [f32; 4])> {
-    let mat =
-        (0..MATERIALS.len()).map(|i| (Choice::Material(i), [30. + i as f32 * 56., 103., 48., 56.]));
+    let stride = (LIBRARY_WIDTH - 60. + 8.) / MATERIALS.len() as f32;
+    let mat = (0..MATERIALS.len()).map(move |i| {
+        (
+            Choice::Material(i),
+            [30. + i as f32 * stride, 103., stride - 8., 56.],
+        )
+    });
     let shapes = Form::ALL.into_iter().enumerate().map(|(i, form)| {
         (
             Choice::Shape(form),
@@ -289,7 +294,7 @@ pub(super) fn check_clicks(h: &mut Workshop, ctx: &mut Context) -> GameResult {
     let view = Viewport::new(&h.camera);
     let [left, top] = view.library_origin();
     let mut reached = std::collections::BTreeSet::new();
-    assert_eq!(choices().count(), 17);
+    assert_eq!(choices().count(), MATERIALS.len() + Form::ALL.len());
     for (choice, [u, v, w, a]) in choices() {
         let x = (left + u + w * 0.5) * view.scale;
         let y = (top + v + a * 0.5) * view.scale;
@@ -376,11 +381,11 @@ fn library(c: &mut Canvas, b: &State) {
             7.,
         );
         match choice {
-            Choice::Material(i) => c.rect(
-                [l + 5., t + 5., w - 10., a - 10.],
-                [MATERIALS[i].2[0], MATERIALS[i].2[1], MATERIALS[i].2[2], 1.],
-                4.,
-            ),
+            Choice::Material(i) => {
+                let material = MATERIALS[i].0;
+                let [r, g, b] = material.color;
+                c.rect([l + 5., t + 5., w - 10., a - 10.], [r, g, b, 1.], 4.);
+            }
             Choice::Shape(form) => {
                 let center = l + w / 2.;
                 c.icon(
@@ -388,7 +393,7 @@ fn library(c: &mut Canvas, b: &State) {
                     t + 6.,
                     108.,
                     form.state(b.orientation).geometry(),
-                    MATERIALS[mat].2,
+                    MATERIALS[mat].0.color,
                 );
                 c.center(
                     center,
@@ -530,7 +535,7 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
                 bar + 8.,
                 38.,
                 b.form.state(b.orientation).geometry(),
-                MATERIALS[b.material].2,
+                MATERIALS[b.material].0.color,
             );
         } else {
             c.center(
@@ -590,7 +595,7 @@ mod tests {
                 assert!(text.line(16., &label).width <= 172., "{label}");
             }
         }
-        for (_, name, _) in MATERIALS {
+        for (_, name) in MATERIALS {
             assert!(text.line(16., name).width <= 172., "{name}");
         }
     }

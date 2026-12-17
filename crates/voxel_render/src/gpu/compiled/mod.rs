@@ -17,7 +17,7 @@ use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use glam::{DMat4, DVec3};
 use voxel::{VoxelModel, model::ModelVersion};
 
-use super::{GBuffer, scene_shared::mesh::MeshCompiler};
+use super::{GBuffer, material::Material, scene_shared::mesh::MeshCompiler};
 pub use build::StreamPlan;
 use build::{BuildContext, DrawPageKey, PendingPage, ResidentPage, Workspace};
 use draw::{Draw, EntityDraw, FrameTransform};
@@ -54,6 +54,8 @@ pub struct SceneStats {
     pub chunks: usize,
     pub quads: u64,
     pub slopes: u64,
+    /// 已驻留的扩展着色桶图元，包含混合块中的普通材质。
+    pub extended_records: u64,
     /// 当前图元缓冲实际分配字节（不含驱动内部对齐）。
     pub geometry_bytes: u64,
     /// 已发布及构建中图元缓冲的峰值。
@@ -182,10 +184,26 @@ pub struct GpuScene {
 
 impl GpuScene {
     pub fn new(device: &wgpu::Device) -> Result<Self, CompiledSceneError> {
+        Self::create(device, None)
+    }
+
+    pub fn with_materials(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &[Material],
+    ) -> Result<Self, CompiledSceneError> {
+        Self::create(device, Some((queue, materials)))
+    }
+
+    fn create(
+        device: &wgpu::Device,
+        content: Option<(&wgpu::Queue, &[Material])>,
+    ) -> Result<Self, CompiledSceneError> {
         let workspace = Workspace::new(device)?;
         let compiler = MeshCompiler::new(device)
             .map_err(|error| CompiledSceneError::new(error.to_string()))?;
-        let draw = Draw::new(device).map_err(|error| CompiledSceneError::new(error.to_string()))?;
+        let draw = Draw::with_materials(device, content)
+            .map_err(|error| CompiledSceneError::new(error.to_string()))?;
         Ok(Self {
             device: device.clone(),
             compiler,
@@ -367,9 +385,12 @@ impl GpuScene {
             self.stats.faults += 1;
             self.stream_failed = Some((id, Arc::downgrade(&plan.source), error.clone()));
         })?;
-        let Some(pages) = completed else {
+        let Some(mut pages) = completed else {
             return Ok(false);
         };
+        for page in pages.values_mut() {
+            page.partition(&plan.source, &self.draw.materials.complexity);
+        }
         if plan.predecessor.is_some() {
             let resident = self.entities.get_mut(&id).expect("validated predecessor");
             for key in &plan.removed {
@@ -543,10 +564,12 @@ impl GpuScene {
             if change.replace {
                 resident.pages.clear();
             }
-            for (key, page) in change.pages {
+            for (key, mut page) in change.pages {
                 if page.chunks.is_empty() {
                     resident.pages.remove(&key);
                 } else {
+                    page.resident
+                        .partition(&change.source, &self.draw.materials.complexity);
                     resident.pages.insert(key, page.resident);
                 }
             }
@@ -564,6 +587,7 @@ impl GpuScene {
         stats.chunks = 0;
         stats.quads = 0;
         stats.slopes = 0;
+        stats.extended_records = 0;
         stats.geometry_bytes = 0;
         for entity in self.entities.values() {
             stats.pages += entity.pages.len();
@@ -571,6 +595,11 @@ impl GpuScene {
                 stats.chunks += page.chunks;
                 stats.quads += page.quads;
                 stats.slopes += page.slopes;
+                stats.extended_records += page
+                    .batches
+                    .iter()
+                    .map(draw::BatchDraw::extended_records)
+                    .sum::<u64>();
                 stats.geometry_bytes += page.bytes;
             }
         }

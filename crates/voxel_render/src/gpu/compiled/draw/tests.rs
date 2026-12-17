@@ -10,6 +10,8 @@ use bootstarp_render::scene::LogicalEntityId;
 use glam::DQuat;
 use voxel::{I3, Shape, Symbol, VoxelModel, surface_ir::codec::RenderClass};
 
+#[path = "tests/material.rs"]
+mod material;
 #[path = "tests/packets.rs"]
 mod packets;
 

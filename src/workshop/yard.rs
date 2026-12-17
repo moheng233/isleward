@@ -87,17 +87,14 @@ pub(super) fn yard() -> VoxelModel {
     for x in -12..12 {
         block([x, 38, 6], [x, 47, 6], if x < 0 { 30 } else { 31 });
     }
-    for (i, (x, y, z, r)) in [
+    for (x, y, z, r) in [
         (-105, 132, -7, 36),
         (22, 193, 1, 45),
         (106, 126, -12, 42),
         (-165, -34, 6, 52),
         (158, -64, -5, 48),
         (-10, -153, -8, 57),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         for j in 0..6 {
             let w = r - j * 5;
             let m = if j == 0 {
@@ -117,20 +114,6 @@ pub(super) fn yard() -> VoxelModel {
                 [x + w / 2, y + w, z - 6 * j],
                 m,
             );
-        }
-        for j in 0..5 {
-            let tx = x + (j - 2) * 10;
-            let ty = y + (j * 13 % 25) - 12;
-            let h = z + 17 + (j * 7 + i as i32 * 5) % 13;
-            block([tx - 1, ty - 1, z + 1], [tx + 1, ty + 1, h - 4], 22);
-            for k in 0..5 {
-                let w = 8 - k * 2;
-                block(
-                    [tx - w, ty - w, h - 9 + k * 4],
-                    [tx + w, ty + w, h - 6 + k * 4],
-                    if k < 3 { 29 } else { 20 },
-                );
-            }
         }
     }
     let slope = voxel::Ramp::builder().spin(Spin::Deg270).build();

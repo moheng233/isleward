@@ -105,7 +105,7 @@ pub(super) fn instances(host: &Workshop, preview: Preview) -> (Instances, usize)
                 ghosts.insert(cell, data.len());
                 data.push(bounds(
                     Region { lo: cell, hi: cell },
-                    MATERIALS[host.brush.material].2,
+                    MATERIALS[host.brush.material].0.color,
                     preview.symbol.shape(),
                     2.,
                     0.,

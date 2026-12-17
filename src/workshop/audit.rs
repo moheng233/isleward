@@ -135,9 +135,10 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             assert!(h.agenda.model.symbol_at(IVec3::new(0, 2, 0)).is_air());
             check_revision(h, 3);
             println!(
-                "workshop window check passed: {}x{}, 17 choices, 73 solid states, auto face/wheel/cancel, reoriented/placed/removed, revision 3, F3 meter: {:?}",
+                "workshop window check passed: {}x{}, {} choices, 73 solid states, auto face/wheel/cancel, reoriented/placed/removed, revision 3, F3 meter: {:?}",
                 h.camera.width,
                 h.camera.height,
+                MATERIALS.len() + Form::ALL.len(),
                 h.meter.as_ref().unwrap().reading
             );
             ctx.request_quit();
@@ -151,6 +152,7 @@ pub(super) enum Capture {
     Brush,
     Transactions,
     Occlusion,
+    Materials,
 }
 
 fn is_side(pose: Orientation) -> bool {
@@ -206,6 +208,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         match mode {
             Capture::Occlusion => occlusion_replay(&mut h, draw)?,
             Capture::Transactions => transaction_replay(&mut h, draw)?,
+            Capture::Materials => material_replay(&mut h, draw)?,
             Capture::Brush => unreachable!(),
         }
         h.finish_profile(d, q);
@@ -360,6 +363,31 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         "workshop: all edits published at revision {}",
         h.agenda.model.version()
     );
+    Ok(())
+}
+
+fn material_replay(
+    h: &mut Workshop,
+    mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
+) -> GameResult {
+    h.brush.wheel(1);
+    h.menu = true;
+    draw(h, "library")?;
+    h.menu = false;
+    h.brush.wheel(-1);
+    h.captured = true;
+    let edge = DVec3::new(0., 148., 2.) / 8.;
+    for (name, eye, at) in [
+        ("island", [-5., -6., 3.8], [2., 3., -0.7]),
+        ("strata", [0.4, -1.7, 0.15], [1.6, 0., -0.65]),
+        ("corner", [-0.43, -0.62, 0.42], [0.26, 0.24, -0.08]),
+        ("grazing", [1.6, 1.4, 0.14], [2., 0.66, 0.]),
+        ("underside", [0.57, -0.46, -1.25], [1., 0.25, -0.75]),
+        ("wall", [1.25, -0.58, -0.375], [1.25, 0., -0.375]),
+    ] {
+        h.set_view(edge + DVec3::from_array(eye), edge + DVec3::from_array(at));
+        draw(h, name)?;
+    }
     Ok(())
 }
 

@@ -2,6 +2,7 @@
 //! then splice unchanged and changed ranges into immutable macro-page buffers.
 use super::super::ResidentEntity;
 use super::*;
+use crate::gpu::material::Complexity;
 
 pub(in super::super) fn patch_plan(
     base: &ModelVersion,
@@ -32,6 +33,35 @@ impl Recipe<'_> {
 pub(super) struct Part {
     records: Option<wgpu::Buffer>,
     entries: Vec<(I3, [u32; 4])>, // first quad, count, first slope, count (absolute records)
+}
+
+impl ResidentPage {
+    pub(in super::super) fn partition(&mut self, source: &ModelVersion, complexity: &Complexity) {
+        if complexity.simple_only() {
+            return;
+        }
+        let mut batches = self.batches.iter_mut();
+        for part in self.index.iter().filter(|p| p.records.is_some()) {
+            let block = |c: I3| c >> I3::splat(2);
+            let groups = part.entries.chunk_by(|a, b| block(a.0) == block(b.0));
+            let runs = groups.map(|group| {
+                let (chunk, [q, _, t, _]) = group[0];
+                let (_, [last_q, nq, last_t, nt]) = group[group.len() - 1];
+                let slot = source
+                    .block_slot(block(chunk))
+                    .expect("published Chunk8 source");
+                (
+                    complexity.classify(slot),
+                    [q, last_q + nq - q, t, last_t + nt - t],
+                )
+            });
+            batches
+                .next()
+                .expect("nonempty record part")
+                .partition(runs);
+        }
+        debug_assert!(batches.next().is_none());
+    }
 }
 
 fn segments(page: &ResidentPage) -> impl Iterator<Item = (I3, &Part, [u32; 4])> {

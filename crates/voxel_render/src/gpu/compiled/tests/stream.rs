@@ -6,6 +6,58 @@ const SOLID: Symbol = Symbol::from_geometry(1, 0);
 const MAX_STEPS: usize = 32;
 
 #[test]
+fn material_bucket_changes_only_on_commit_and_reverts_on_removal() {
+    use crate::gpu::material::{Material, Surface};
+    let ctx = HeadlessContext::create().unwrap();
+    let extended = Material {
+        slot: 85,
+        color: [0.2, 0.4, 0.1],
+        surface: Surface::Probe,
+    };
+    let mut scene = GpuScene::with_materials(&ctx.device, &ctx.queue, &[extended]).unwrap();
+    let mut model = VoxelModel::empty();
+    let other = VoxelModel::empty();
+    let at = I3::new(-1, 0, 0);
+    paint(
+        &mut model,
+        &[
+            (at, SOLID),
+            (at - I3::X * 16, SOLID),
+            (at - I3::X * 32, SOLID),
+        ],
+    );
+    preparation(
+        &ctx,
+        &mut scene,
+        &inputs(&model, &other, RigidPose::default()),
+    )
+    .unwrap();
+    assert_eq!(scene.stats().extended_records, 0);
+    let mut edit = model.begin_edit();
+    edit.set(at, Symbol::cube(extended.slot)).unwrap();
+    let edit = edit.prepare().unwrap();
+    let plan = StreamPlan::for_precise_edit(SHIP, &edit);
+    assert!(!background_step(&ctx, &mut scene, &model, &other, &plan).unwrap());
+    device_wait(&ctx);
+    assert!(!background_step(&ctx, &mut scene, &model, &other, &plan).unwrap());
+    assert!(scene.awaiting_commit(SHIP));
+    assert_eq!(scene.stats().extended_records, 0);
+    assert!(edit.try_publish(&mut model));
+    assert!(background_step(&ctx, &mut scene, &model, &other, &plan).unwrap());
+    assert_eq!(scene.stats().extended_records, 12);
+    assert_eq!(scene.stats().quads, 18);
+    paint(&mut model, &[(at, SOLID)]);
+    preparation(
+        &ctx,
+        &mut scene,
+        &inputs(&model, &other, RigidPose::default()),
+    )
+    .unwrap();
+    assert_eq!(scene.stats().extended_records, 0);
+    assert_eq!(scene.stats().quads, 18);
+}
+
+#[test]
 fn precise_cross_entity_patches_preserve_geometry_and_atomicity() {
     let gpu = HeadlessContext::create().unwrap();
     let mut scene = GpuScene::new(&gpu.device).unwrap();

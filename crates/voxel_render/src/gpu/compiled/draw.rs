@@ -12,6 +12,7 @@ use crate::{
     gpu::{
         GBuffer,
         gbuffer::*,
+        material::{self, Bucket, Complexity, Library, Material},
         scene_shared::mesh::{ChunkMeta, TEMPLATE_SHAPES, TRIANGLES_PER_CELL, template_abi_wgsl},
     },
     scene::METERS_PER_VOXEL,
@@ -181,11 +182,93 @@ pub(super) struct BatchDraw {
     span: packet::Span,
     quads: u32,
     records: u32,
+    extended: u32,
+    runs: [Runs; 2],
+}
+
+#[derive(Clone)]
+enum Runs {
+    Whole(Bucket),
+    Split(Vec<Run>),
+}
+
+#[derive(Clone, Copy)]
+struct Run {
+    bucket: Bucket,
+    start: u32,
+    end: u32,
 }
 
 impl BatchDraw {
     pub(super) fn counts(&self) -> [u32; 2] {
         [self.quads, self.records - self.quads]
+    }
+
+    pub(super) fn partition(&mut self, parts: impl Iterator<Item = (Bucket, [u32; 4])>) {
+        let origins = [0, self.quads];
+        let mut cursor = origins;
+        for (bucket, [q, nq, t, nt]) in parts {
+            if bucket == Bucket::Extended {
+                self.extended += nq + nt;
+            }
+            for (i, (start, len)) in [(q, nq), (t, nt)].into_iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                debug_assert_eq!(cursor[i], start);
+                cursor[i] += len;
+                let next = Run {
+                    bucket,
+                    start,
+                    end: cursor[i],
+                };
+                match &mut self.runs[i] {
+                    Runs::Whole(first) if start == origins[i] => *first = bucket,
+                    Runs::Whole(first) if *first == bucket => (),
+                    Runs::Whole(first) => {
+                        let head = Run {
+                            bucket: *first,
+                            start: origins[i],
+                            end: start,
+                        };
+                        self.runs[i] = Runs::Split(vec![head, next]);
+                    }
+                    Runs::Split(runs) => {
+                        let last = runs.last_mut().unwrap();
+                        if last.bucket == bucket {
+                            last.end = next.end;
+                        } else {
+                            runs.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        debug_assert_eq!([cursor[0], cursor[1] - self.quads], self.counts());
+    }
+
+    fn ranges(&self, template: bool, wire: bool) -> impl Iterator<Item = Run> + '_ {
+        let runs = &self.runs[usize::from(template)];
+        let whole = if template {
+            self.quads..self.records
+        } else {
+            0..self.quads
+        };
+        let (bucket, split) = match runs {
+            _ if wire => (Bucket::Simple, &[][..]),
+            Runs::Whole(bucket) => (*bucket, &[][..]),
+            Runs::Split(runs) => (Bucket::Simple, runs.as_slice()),
+        };
+        let single = (split.is_empty() && !whole.is_empty()).then_some(Run {
+            bucket,
+            start: whole.start,
+            end: whole.end,
+        });
+        single.into_iter().chain(split.iter().copied())
+    }
+
+    pub(super) fn extended_records(&self) -> u64 {
+        u64::from(self.extended)
     }
 }
 
@@ -198,20 +281,24 @@ struct Pipelines {
 
 struct Raster {
     shader: wgpu::ShaderModule,
-    fill: Pipelines,
+    simple: Pipelines,
+    extended: Option<Pipelines>,
     wire: OnceLock<Pipelines>,
 }
 
 impl Raster {
-    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout) -> Self {
+    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, complexity: &Complexity) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Chunk8 vertex pulling"),
             source: wgpu::ShaderSource::Wgsl(pull_shader_source().into()),
         });
-        let fill = pipelines(device, layout, &shader, false);
+        let simple = pipelines(device, layout, &shader, Some(Bucket::Simple));
+        let extended = (!complexity.simple_only())
+            .then(|| pipelines(device, layout, &shader, Some(Bucket::Extended)));
         Self {
             shader,
-            fill,
+            simple,
+            extended,
             wire: OnceLock::new(),
         }
     }
@@ -227,18 +314,30 @@ pub(super) struct Draw {
     batch_layout: wgpu::BindGroupLayout,
     render_layout: wgpu::PipelineLayout,
     template_lut: wgpu::Buffer,
+    pub(super) materials: Library,
     surface: Raster,
     wire_enabled: bool,
 }
 
 impl Draw {
+    #[cfg(test)]
     pub(super) fn new(device: &wgpu::Device) -> Result<Self, DrawError> {
+        Self::with_materials(device, None)
+    }
+
+    pub(super) fn with_materials(
+        device: &wgpu::Device,
+        content: Option<(&wgpu::Queue, &[Material])>,
+    ) -> Result<Self, DrawError> {
         let limits = device.limits();
         if limits.max_storage_buffers_per_shader_stage < 5
             || limits.max_uniform_buffers_per_shader_stage < 1
-            || limits.max_bind_groups < 2
+            || limits.max_bind_groups < 3
+            || limits.max_samplers_per_shader_stage == 0
+            || limits.max_sampled_textures_per_shader_stage == 0
             || limits.max_bindings_per_bind_group < 6
-            || limits.max_uniform_buffer_binding_size < ENTITY_UNIFORM_BYTES
+            || limits.max_uniform_buffer_binding_size
+                < material::TABLE_BYTES.max(ENTITY_UNIFORM_BYTES)
             || limits.max_compute_workgroup_size_x < WORKGROUP_LANES
             || limits.max_compute_invocations_per_workgroup < WORKGROUP_LANES
             || limits
@@ -304,9 +403,14 @@ impl Draw {
                 buffer_entry(i as u32, S::VERTEX, read_storage, RECORD_BYTES)
             }),
         });
+        let materials = Library::new(device, content).map_err(DrawError)?;
         let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Chunk8 draw pipeline layout"),
-            bind_group_layouts: &[Some(&entity_layout), Some(&batch_layout)],
+            bind_group_layouts: &[
+                Some(&entity_layout),
+                Some(&batch_layout),
+                Some(&materials.layout),
+            ],
             immediate_size: 0,
         });
         let template_lut = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -314,7 +418,7 @@ impl Draw {
             contents: bytemuck::cast_slice(&template_lut()?),
             usage: U::STORAGE,
         });
-        let surface = Raster::new(device, &render_layout);
+        let surface = Raster::new(device, &render_layout, &materials.complexity);
         Ok(Self {
             device: device.clone(),
             transforms: TransformTable::new(&limits),
@@ -325,6 +429,7 @@ impl Draw {
             batch_layout,
             render_layout,
             template_lut,
+            materials,
             surface,
             wire_enabled: false,
         })
@@ -501,6 +606,8 @@ impl Draw {
             span: packet::Span::new(records),
             quads: totals.quads,
             records: n,
+            extended: 0,
+            runs: [const { Runs::Whole(Bucket::Simple) }; 2],
         })
     }
 
@@ -515,7 +622,7 @@ impl Draw {
         let wire = self.wire_enabled.then(|| {
             raster
                 .wire
-                .get_or_init(|| pipelines(&self.device, &self.render_layout, &raster.shader, true))
+                .get_or_init(|| pipelines(&self.device, &self.render_layout, &raster.shader, None))
         });
         let colors = target.color_attachments(wgpu::Color::BLACK);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -526,11 +633,12 @@ impl Draw {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let (direct, bindings) = draw_streams(&mut pass, &raster.fill, self, batches.clone());
+        pass.set_bind_group(2, &self.materials.bind, &[]);
+        let (direct, bindings) = draw_streams(&mut pass, None, self, batches.clone());
         bootstarp_render::profile_plot!("Draw direct calls", direct);
         bootstarp_render::profile_plot!("Draw record bindings", bindings);
         if let Some(wire) = wire {
-            draw_streams(&mut pass, wire, self, batches);
+            draw_streams(&mut pass, Some(wire), self, batches);
         }
         (direct, bindings)
     }
@@ -616,7 +724,10 @@ fn bind_group<const N: usize>(
 }
 
 fn pull_shader_source() -> String {
-    template_abi_wgsl() + PULL_WGSL + include_str!("draw/surface.wgsl")
+    let mut source = template_abi_wgsl() + PULL_WGSL;
+    material::append_shader(&mut source);
+    source.push_str(include_str!("draw/surface.wgsl"));
+    source
 }
 
 /// Only the fixed canonical shape library (4 KiB), never per-scene vertices or indices.
@@ -662,8 +773,14 @@ fn pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    wire: bool,
+    bucket: Option<Bucket>,
 ) -> Pipelines {
+    let wire = bucket.is_none();
+    let fill = match bucket {
+        Some(Bucket::Simple) => "fs_simple",
+        Some(Bucket::Extended) => "fs_extended",
+        None => "",
+    };
     let native_line = wire
         && device
             .features()
@@ -735,7 +852,7 @@ fn pipelines(
             } else {
                 "vs_linear_quad"
             },
-            if wire { "fs_quad_wire" } else { "fs_fill" },
+            if wire { "fs_quad_wire" } else { fill },
         ),
         template: make(
             if wire {
@@ -748,7 +865,7 @@ fn pipelines(
             } else {
                 "vs_template"
             },
-            if wire { "fs_template_wire" } else { "fs_fill" },
+            if wire { "fs_template_wire" } else { fill },
         ),
         quad_vertices: if fallback_line { 12 } else { 6 },
         template_vertices: if fallback_line { 6 } else { 3 },
@@ -757,29 +874,42 @@ fn pipelines(
 
 fn draw_streams<'a>(
     pass: &mut wgpu::RenderPass<'_>,
-    pipelines: &Pipelines,
+    wire: Option<&Pipelines>,
     draw: &Draw,
     batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
 ) -> (usize, usize) {
     let mut direct = 0;
     let mut bindings = 0;
     for template in [false, true] {
-        let (pipeline, vertices) = if template {
-            (&pipelines.template, pipelines.template_vertices)
-        } else {
-            (&pipelines.quad, pipelines.quad_vertices)
-        };
+        let mut active = None;
         let mut previous = None;
         let mut bound = None;
-        let mut stream = batches.clone().peekable();
-        while let Some((entity, batch)) = stream.next() {
-            let [quads, templates] = batch.counts();
-            let count = if template { templates } else { quads };
-            if count == 0 {
-                continue;
-            }
-            if previous.is_none() {
+        // Preserve the winner for equal-depth faces, including across bucket boundaries.
+        let mut stream = batches
+            .clone()
+            .flat_map(|(entity, batch)| {
+                batch
+                    .ranges(template, wire.is_some())
+                    .map(move |run| (entity, batch, run))
+            })
+            .peekable();
+        while let Some((entity, batch, run)) = stream.next() {
+            let pipelines = wire.unwrap_or_else(|| match run.bucket {
+                Bucket::Simple => &draw.surface.simple,
+                Bucket::Extended => draw
+                    .surface
+                    .extended
+                    .as_ref()
+                    .expect("extended material pipeline"),
+            });
+            let (pipeline, vertices) = if template {
+                (&pipelines.template, pipelines.template_vertices)
+            } else {
+                (&pipelines.quad, pipelines.quad_vertices)
+            };
+            if active != Some(run.bucket) {
                 pass.set_pipeline(pipeline);
+                active = Some(run.bucket);
             }
             if previous != Some(entity.slot) {
                 pass.set_bind_group(0, &draw.transforms.bindings[entity.slot], &[]);
@@ -792,17 +922,19 @@ fn draw_streams<'a>(
                 bindings += 1;
             }
             if template {
-                pass.draw(0..vertices, quads..batch.records);
+                pass.draw(0..vertices, run.start..run.end);
                 direct += 1;
                 continue;
             }
-            let first = batch.span.first;
-            let mut end = first + quads;
-            while let Some((next_entity, next)) = stream.peek()
+            let first = batch.span.first + run.start;
+            let mut end = batch.span.first + run.end;
+            while let Some((next_entity, next, next_run)) = stream.peek()
                 && entity.slot == next_entity.slot
+                && run.bucket == next_run.bucket
                 && batch.span.continues(&next.span, end)
             {
-                end += next.quads;
+                debug_assert_eq!(next_run.start, 0);
+                end += next_run.end;
                 stream.next();
             }
             for (vertices, instances) in linear_draws(vertices, first..end) {

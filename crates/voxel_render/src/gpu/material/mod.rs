@@ -26,17 +26,13 @@ impl Material {
 #[derive(Clone, Copy, Debug)]
 pub enum Surface {
     Solid,
-    Tiled {
-        tile: Tile,
-        period_voxels: u32,
-    },
-    #[cfg(test)]
-    Probe,
+    Tiled { tile: Tile, period_voxels: u32 },
+    Grass { height_voxels: f32 },
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Tile {
-    Checker,
+    Soil,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,21 +61,15 @@ const TILED: Program = Program {
     function: "eval_tiled",
     source: "",
 };
-#[cfg(test)]
-const PROBE: Program = Program {
+const GRASS: Program = Program {
     id: 2,
     bucket: Bucket::Extended,
-    function: "eval_probe",
-    source: "fn eval_probe(s: SurfaceInput, m: Material) -> vec3f { return eval_tiled(s, m).bgr; }\n",
+    function: "eval_grass",
+    source: include_str!("grass.wgsl"),
 };
 
 pub(super) fn append_shader(source: &mut String) {
-    let programs = [
-        SOLID,
-        TILED,
-        #[cfg(test)]
-        PROBE,
-    ];
+    let programs = [SOLID, TILED, GRASS];
     source.push_str(include_str!("surface.wgsl"));
     for program in &programs {
         source.push_str(program.source);
@@ -130,12 +120,16 @@ impl Material {
                     ));
                 }
                 let layer = match tile {
-                    Tile::Checker => 0,
+                    Tile::Soil => 0,
                 };
                 (TILED, layer, 1. / period_voxels as f32, 0.)
             }
-            #[cfg(test)]
-            Surface::Probe => (PROBE, 0, 0.5, 0.),
+            Surface::Grass { height_voxels } => {
+                if !(0. < height_voxels && height_voxels <= 1.) {
+                    return Err(format!("invalid grass height for slot {}", self.slot));
+                }
+                (GRASS, 1, 1. / 256., height_voxels)
+            }
         };
         Ok((
             GpuMaterial {
@@ -216,12 +210,16 @@ fn invalid_descriptors_never_reach_gpu() {
     assert!(encode(&[Material::solid(255, [f32::NAN; 3])]).is_err());
     for surface in [
         Surface::Tiled {
-            tile: Tile::Checker,
+            tile: Tile::Soil,
             period_voxels: 3,
         },
         Surface::Tiled {
-            tile: Tile::Checker,
+            tile: Tile::Soil,
             period_voxels: 512,
+        },
+        Surface::Grass { height_voxels: 0. },
+        Surface::Grass {
+            height_voxels: f32::NAN,
         },
     ] {
         assert!(encode(&[Material { surface, ..base }]).is_err());
@@ -382,4 +380,26 @@ fn downsample(data: &mut Vec<u8>, size: usize) {
         data[dst] = ((sum + 2) / 4) as u8;
     }
     data.truncate(data.len() / 4);
+}
+
+#[test]
+fn grass_canopy_has_local_contrast_and_neutral_mips() {
+    let mut data = textures::generate();
+    let mut size = textures::SIZE as usize;
+    loop {
+        let pixels = size * size;
+        let canopy = data[4 * pixels..8 * pixels].iter().step_by(4);
+        let mean = canopy.clone().map(|&x| f32::from(x)).sum::<f32>() / pixels as f32;
+        assert!((mean - 127.5).abs() < 3., "size={size} mean={mean}");
+        if size == textures::SIZE as usize {
+            let diff = canopy.zip(data[4 * pixels + 4..8 * pixels].iter().step_by(4));
+            let change: usize = diff.map(|(&a, &b)| usize::from(a.abs_diff(b))).sum();
+            assert!(change > pixels * 8);
+        }
+        if size == 1 {
+            break;
+        }
+        downsample(&mut data, size);
+        size /= 2;
+    }
 }

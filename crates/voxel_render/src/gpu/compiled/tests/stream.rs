@@ -9,12 +9,14 @@ const MAX_STEPS: usize = 32;
 fn material_bucket_changes_only_on_commit_and_reverts_on_removal() {
     use crate::gpu::material::{Material, Surface};
     let ctx = HeadlessContext::create().unwrap();
-    let extended = Material {
+    let grass = Material {
         slot: 85,
         color: [0.2, 0.4, 0.1],
-        surface: Surface::Probe,
+        surface: Surface::Grass {
+            height_voxels: 0.34,
+        },
     };
-    let mut scene = GpuScene::with_materials(&ctx.device, &ctx.queue, &[extended]).unwrap();
+    let mut scene = GpuScene::with_materials(&ctx.device, &ctx.queue, &[grass]).unwrap();
     let mut model = VoxelModel::empty();
     let other = VoxelModel::empty();
     let at = I3::new(-1, 0, 0);
@@ -34,7 +36,7 @@ fn material_bucket_changes_only_on_commit_and_reverts_on_removal() {
     .unwrap();
     assert_eq!(scene.stats().extended_records, 0);
     let mut edit = model.begin_edit();
-    edit.set(at, Symbol::cube(extended.slot)).unwrap();
+    edit.set(at, Symbol::cube(grass.slot)).unwrap();
     let edit = edit.prepare().unwrap();
     let plan = StreamPlan::for_precise_edit(SHIP, &edit);
     assert!(!background_step(&ctx, &mut scene, &model, &other, &plan).unwrap());

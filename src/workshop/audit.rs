@@ -384,6 +384,8 @@ fn material_replay(
         ("grazing", [1.6, 1.4, 0.14], [2., 0.66, 0.]),
         ("underside", [0.57, -0.46, -1.25], [1., 0.25, -0.75]),
         ("wall", [1.25, -0.58, -0.375], [1.25, 0., -0.375]),
+        ("lawn", [2.8, 5.599, 3.06], [2.8, 5.6, 0.]),
+        ("meadow", [2.8, 5.599, 10.71], [2.8, 5.6, 0.]),
     ] {
         h.set_view(edge + DVec3::from_array(eye), edge + DVec3::from_array(at));
         draw(h, name)?;

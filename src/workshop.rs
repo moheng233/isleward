@@ -28,7 +28,7 @@ use voxel_render::{
     gpu::{
         AntiAliasing, ViewTiming, VoxelView,
         compiled::{GpuScene, SceneEntity, SceneStats, StreamPlan},
-        material::Material,
+        material::{Material, Surface, Tile},
     },
 };
 mod audit;
@@ -41,7 +41,22 @@ mod performance;
 mod yard;
 
 const ID: LogicalEntityId = LogicalEntityId(1);
-const MATERIALS: [(Material, &str); 13] = [
+const GRASS: Material = Material {
+    slot: 33,
+    color: [0.19, 0.43, 0.13],
+    surface: Surface::Grass {
+        height_voxels: 0.34,
+    },
+};
+const SOIL: Material = Material {
+    slot: 34,
+    color: [0.27, 0.16, 0.08],
+    surface: Surface::Tiled {
+        tile: Tile::Soil,
+        period_voxels: 16,
+    },
+};
+const MATERIALS: [(Material, &str); 15] = [
     (Material::solid(31, [1., 0.45, 0.08]), "琥珀橙"),
     (Material::solid(25, [0.06, 0.41, 0.61]), "海蓝"),
     (Material::solid(24, [0.85, 0.17, 0.09]), "余烬红"),
@@ -55,6 +70,8 @@ const MATERIALS: [(Material, &str); 13] = [
     (Material::solid(28, [0.96, 0.85, 0.30]), "柠檬黄"),
     (Material::solid(29, [0.07, 0.28, 0.11]), "松绿"),
     (Material::solid(32, [0.52, 0.62, 0.67]), "雾灰"),
+    (GRASS, "短绒草"),
+    (SOIL, "泥土"),
 ];
 
 const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --window-check]; F6 cycles AA";

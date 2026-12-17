@@ -385,6 +385,16 @@ fn library(c: &mut Canvas, b: &State) {
                 let material = MATERIALS[i].0;
                 let [r, g, b] = material.color;
                 c.rect([l + 5., t + 5., w - 10., a - 10.], [r, g, b, 1.], 4.);
+                let badge = match material.surface {
+                    Surface::Solid => None,
+                    Surface::Tiled {
+                        tile: Tile::Soil, ..
+                    } => Some("土"),
+                    Surface::Grass { .. } => Some("草"),
+                };
+                if let Some(text) = badge {
+                    c.center(l + w / 2., t + a / 2., 14., WHITE, text);
+                }
             }
             Choice::Shape(form) => {
                 let center = l + w / 2.;
@@ -606,7 +616,7 @@ mod tests {
         for (w, h) in [(1120, 720), (1280, 800), (2560, 1440), (720, 1080)] {
             camera.resize(w, h);
             let view = Viewport::new(&camera);
-            assert_eq!(choices().count(), 17);
+            assert_eq!(choices().count(), 19);
             for (choice, [u, v, width, height]) in choices() {
                 let x = w as f32 / 2. + (u + width / 2. - 390.) * view.scale;
                 let y = h as f32 / 2. + (v + height / 2. - 226.) * view.scale;

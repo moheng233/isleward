@@ -98,9 +98,9 @@ pub(super) fn yard() -> VoxelModel {
         for j in 0..6 {
             let w = r - j * 5;
             let m = if j == 0 {
-                20
+                GRASS.slot
             } else if j == 1 {
-                22
+                SOIL.slot
             } else {
                 23
             };

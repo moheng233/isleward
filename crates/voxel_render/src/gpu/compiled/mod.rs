@@ -23,11 +23,28 @@ use build::{BuildContext, DrawPageKey, PendingPage, ResidentPage, Workspace};
 use draw::{Draw, EntityDraw, FrameTransform};
 
 const GEOMETRY_BUDGET: u64 = 256 << 20;
+
+pub trait SceneSource: Send + Sync {
+    fn snapshot(&self) -> Arc<ModelVersion>;
+}
+
+impl SceneSource for VoxelModel {
+    fn snapshot(&self) -> Arc<ModelVersion> {
+        VoxelModel::snapshot(self)
+    }
+}
+
+impl SceneSource for Arc<ModelVersion> {
+    fn snapshot(&self) -> Arc<ModelVersion> {
+        self.clone()
+    }
+}
+
 /// 同一身份的前向版本必须属于同一模型谱系；独立模型替换必须取得新身份。
 /// 姿态不属于几何版本。
 pub struct SceneEntity<'a> {
     pub id: LogicalEntityId,
-    pub model: &'a VoxelModel,
+    pub model: &'a dyn SceneSource,
     pub pose: RigidPose,
 }
 

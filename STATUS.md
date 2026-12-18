@@ -2,13 +2,13 @@
 
 2026-12-18 · 重构前基线 `master@2c26efd` · [游戏设计](docs/DESIGN.md) · [部件与 ECS](docs/CONTENT.md#part-ecs) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
 
-**下一项：把权威逻辑从工坊中分离，让空间实体拥有结构。** 第一个可玩目标是在移动空岛上砍树，停手后树逐渐回血，恢复后可再次砍击直至砍倒。树始终是部件；回收满血树的 ECS 运行实体不移除部件，也不重建它的网格。
+**下一项：在空间实体的配置域加入 `PartModel`，统一体素和部件的结构事务。** 先验证没有运行实体时的占用与拾取、纯部件编辑不改体素版本、混合事务不部分生效。首个可玩目标是在移动空岛上砍树，停手后树逐渐回血，恢复后可再次砍击直至砍倒。树始终是部件；回收满血树的 ECS 运行实体不移除部件，也不重建它的网格。
 
 <a id="structure-roadmap"></a>
 
 ## 空间实体重构：实施顺序
 
-Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保留单一工坊、离屏基准、CPU 权威体素与 GPU 增量编译器。每阶段保持上一阶段可运行，新增负载不替换原对照。当前只冻结契约与基线，后续条目不是已实现功能。
+Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保留单一工坊、离屏基准、CPU 权威体素与 GPU 增量编译器。每阶段保持上一阶段可运行，新增负载不替换原对照。当前已接入 [Phase 1 权威固定刻](#phase1)，Phase 2–6 尚未实现。
 
 | 阶段 | 交付内容 | 退出条件 |
 |---|---|---|
@@ -42,7 +42,7 @@ Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保�
 
 ### 1. 独立资产、几何引用与实例分离（GS1）
 
-目前 [ResidentEntity](crates/voxel_render/src/gpu/compiled/mod.rs#L118-L132) 同时持有源版本、几何页目录和绘制状态。[工坊](src/workshop.rs#L370-L428) 只提交一个实体；底层支持多个实体，但按实体 ID 分别规划编译。CPU 共享 `Arc<ModelVersion>` 不会让 GPU 自动共享几何。
+目前 [ResidentEntity](crates/voxel_render/src/gpu/compiled/mod.rs#L135-L149) 同时持有源版本、几何页目录和绘制状态。[工坊](src/workshop.rs#L448-L508) 只提交一个实体；底层支持多个实体，但按实体 ID 分别规划编译。CPU 共享 `Arc<ModelVersion>` 不会让 GPU 自动共享几何。
 
 - **资产**各自持有不可变源版本、局部几何页目录和材料映射上下文。游戏层不指定共享关系。蓝图 ID、revision 数字都不能证明几何等价；同一快照只是一条可选快路径。
 - **实例**持有独立身份、世代、资产引用和姿态。绘制包与实例变换解耦；移动只更新变换和空间信息，不复制局部几何。
@@ -101,10 +101,11 @@ Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保�
 
 ## 当前主线与复测入口
 
-[工坊](src/workshop.rs)与[离屏基准](examples/benchmark/main.rs)共用权威模型、[编辑事务](src/placement/agenda.rs)、[GpuScene](crates/voxel_render/src/gpu/compiled/mod.rs)、[VoxelView](crates/voxel_render/src/gpu/pipeline.rs) 和 [HUD 叠加器](src/workshop/compositor.rs)。甲板、货箱、吊机和周边小岛同属一个可编辑实体，不代表多岛驻留已实现。
+[工坊](src/workshop.rs)与[离屏基准](examples/benchmark/main.rs)共用 [LogicWorld](src/logic.rs)、[编辑事务](src/placement/agenda.rs)、[GpuScene](crates/voxel_render/src/gpu/compiled/mod.rs)、[VoxelView](crates/voxel_render/src/gpu/pipeline.rs) 和 [HUD 叠加器](src/workshop/compositor.rs)。甲板、货箱、吊机和周边小岛同属一个可编辑实体，不代表多岛驻留已实现。
 
 | 入口 | 用途 |
 |---|---|
+| `cargo test --locked --release -p isleward --no-default-features` | 不依赖窗口、音频或 GPU，验证固定刻、事务、快照与实时交接 |
 | `cargo run --locked --release --bin isleward` | 第一人称工坊；`--example workshop` 是同一入口 |
 | `cargo run --locked --release --example workshop -- --window-check` | 窗口和交互回归；离屏画面可另用 `--capture-dir`、`--capture-ao`、`--capture-materials`、`--capture-transactions`，各指定新目录 |
 | `cargo run --locked --release --example benchmark` | 默认最多两帧在途，测无独立 GPU 查询的离屏吞吐；可选 `--size`、`--aa`、`--no-ssao`、`--jsonl` |
@@ -117,6 +118,27 @@ Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保�
 - **绘制**：CPU 遍历实体与宏页做[视锥测试](crates/voxel_render/src/gpu/compiled/draw/frustum.rs)，同实体最多四页合包直接绘制。反向深度、基础方向光、半分辨率 SSAO 与九点保边重建之后默认用 SMAA 1x，再画编辑预览与 HUD。尚无层级遮挡、阴影或时域重投影。
 
 ## 基线数据与测量边界
+
+<a id="phase1"></a>
+
+### Phase 1 · 权威固定刻（2026-12-18）
+
+[空间实体](src/logic.rs)按世界内不复用的 ID 寻址。配置域持有 `VoxelModel` 与独立结构版本，模拟域当前只持有位姿。`Agenda` 不再拥有模型。每刻先按输入顺序受理，再对有待办的实体提交到期编辑。表现读取不可变版本和预留快照，预编译只接受[精确的直接后继](crates/voxel_render/src/gpu/compiled/build/stream.rs#L38-L67)，不能据版本号提前发布。
+
+[交互工坊](src/logic/realtime.rs)以独立线程按 60 Hz 推进。待处理命令和未消费的受理回执合计最多 32 项，满时明确提示重试。单目标的场景投影可合并至最新快照，但回执按序保留。窗口回归、取景和基准由脚本逐刻驱动，复用 `LogicWorld::step`，不测实时线程的输入延迟。
+
+[无图形测试](src/logic/tests.rs)覆盖不取帧及 15 / 60 / 144 Hz 取样：同一命令流在第 31、70、110 刻分别提交 256、192、64 格。另验证移除和重建实体、同版本候选抢占、旧快照保持不变以及消费者停取期间继续结算和保留回执。
+
+**回归。** 关闭默认功能后 11 项通过；按[原基线](#phase0)复跑，默认 37 + 85 + 12 项及额外 2 项 GPU Gather 通过，Vulkan 专项仍未运行。窗口回放终态版本 3，四组 35 帧与原始 P6 逐字节一致。两路各 900 帧的刻号、阶段、版本、实编块数、编译输入与显式等待逐帧一致。终态 140,384 B，测量段实编 36 块、输入 230,784 B、编译显式等待 0 次。
+
+**时延复核。** 同机同负载，首次双帧离屏为 473.020 帧/秒，20 个超过 4 ms 的间隔均未重编，且各自超过 80% 用于等待在途提交。复测 525.605 帧/秒。两次独立校准的单帧 `scene_gpu` p50 / p95 / p99 分别为 1.849 / 1.932 / 2.123 ms 和 1.849 / 1.962 / 2.454 ms。保留尾部波动，不据此推断 GPU 或逻辑线程的因果关系。
+
+`2c26efd`（A）与 Phase 1（B）分别隔离 Cargo 的 `build-dir` 和 `target-dir`，双帧无查询，按 `ABBA BAAB` 顺序各跑 4 次 `--rounds 10 --jsonl`。每次 3,000 帧，逐帧版本与编译计数一致。以下取各次结果的中位数；未复现持续吞吐下降，不代表实时输入到呈现的延迟。
+
+| 版本 | 离屏帧/秒 | 提交间隔 p50 / p95 / p99（ms） | 脚本逻辑 p99（µs） |
+|---|---:|---:|---:|
+| A | 525.97 | 1.904 / 2.026 / 2.255 | 33.77 |
+| B | 526.57 | 1.906 / 2.016 / 2.260 | 35.98 |
 
 <a id="phase0"></a>
 

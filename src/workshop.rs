@@ -1,5 +1,7 @@
-//! Free-flight construction sandbox. No replay clock or collision controller.
-use crate::placement::{Action, agenda::Agenda};
+use crate::{
+    logic::{EditCommand, LogicWorld, Pose, SpatialSnapshot, realtime::Realtime},
+    placement::Action,
+};
 use bootstarp_render::{
     BootError, Context, ContextBuilder, EventHandler, GameResult, WindowMode,
     error::WgpuError,
@@ -40,7 +42,6 @@ mod panel;
 mod performance;
 mod yard;
 
-const ID: LogicalEntityId = LogicalEntityId(1);
 const MATERIALS: [(Material, &str); 13] = [
     (Material::solid(31, [1., 0.45, 0.08]), "琥珀橙"),
     (Material::solid(25, [0.06, 0.41, 0.61]), "海蓝"),
@@ -134,12 +135,13 @@ pub fn run() -> GameResult {
     event::run(config, events, move |ctx| {
         let g = &ctx.gfx;
         let s = g.window.inner_size();
-        let mut host = Workshop::new(
+        let mut host = Workshop::with_clock(
             &g.device,
             g.surface_format,
             s.width.max(1),
             s.height.max(1),
             aa,
+            !window_check,
         );
         host.meter = Some(performance::Meter::default());
         host.check = window_check.then_some(0);
@@ -179,13 +181,18 @@ impl PixelScroll {
     }
 }
 
+enum Driver {
+    Replay(LogicWorld),
+    Live(Realtime),
+}
+
 pub struct Workshop {
     check: Option<u64>,
-    agenda: Agenda,
+    driver: Driver,
+    state: SpatialSnapshot,
     brush: Brush,
     camera: Camera,
     tick: u64,
-    elapsed: Duration,
     captured: bool,
     menu: bool,
     wireframe: bool,
@@ -209,16 +216,37 @@ impl Workshop {
         h: u32,
         aa: AntiAliasing,
     ) -> Self {
+        Self::with_clock(device, format, w, h, aa, false)
+    }
+
+    fn with_clock(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        aa: AntiAliasing,
+        live: bool,
+    ) -> Self {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
         let target = VoxelView::new_with_aa(device, format, w, h, aa);
+        let mut world = LogicWorld::default();
+        let id = world
+            .spawn(yard::yard(), Pose::IDENTITY)
+            .expect("valid yard");
+        let state = world.snapshot(id).unwrap();
+        let driver = if live {
+            Driver::Live(Realtime::start(world, id))
+        } else {
+            Driver::Replay(world)
+        };
         let mut host = Self {
             check: None,
-            agenda: Agenda::new(yard::yard()),
+            driver,
+            state,
             brush: Brush::default(),
             camera,
             tick: 0,
-            elapsed: Duration::ZERO,
             captured: false,
             menu: false,
             wireframe: false,
@@ -249,7 +277,7 @@ impl Workshop {
             key,
             self.captured || self.menu,
             &self.camera,
-            &self.agenda.model,
+            &self.state.voxels,
         ) {
             return Ok(());
         }
@@ -315,17 +343,25 @@ impl Workshop {
         material: Symbol,
         cells: impl IntoIterator<Item = IVec3>,
     ) -> GameResult<usize> {
-        self.agenda
-            .request(tick, action, material, cells)
-            .map_err(BootError::Generic)
+        let command = EditCommand {
+            target: self.state.id,
+            action,
+            material,
+            cells: cells.into_iter().collect(),
+        };
+        self.replay_tick(tick, Some(command))
     }
 
-    pub fn model(&self) -> &VoxelModel {
-        &self.agenda.model
+    pub fn model(&self) -> &ModelVersion {
+        &self.state.voxels
+    }
+
+    fn render_id(&self) -> LogicalEntityId {
+        LogicalEntityId(self.state.id.get())
     }
 
     pub fn published_revision(&self) -> Option<u64> {
-        self.renderer.as_ref()?.published_revision(ID)
+        self.renderer.as_ref()?.published_revision(self.render_id())
     }
 
     pub fn scene_stats(&self) -> Option<SceneStats> {
@@ -333,14 +369,46 @@ impl Workshop {
     }
 
     pub fn advance(&mut self, tick: u64) -> GameResult {
-        bootstarp_render::profile_zone!("Workshop.Authority");
-        let rejected = self.agenda.rejected;
-        self.tick = tick;
-        self.agenda.advance(tick).map_err(BootError::Generic)?;
-        if self.agenda.rejected != rejected {
-            self.notice = Some((tick + 160, "体素状态无效，操作已取消"));
+        self.replay_tick(tick, None).map(|_| ())
+    }
+
+    fn install(&mut self, state: SpatialSnapshot) {
+        self.tick = state.tick;
+        if state.rejected != self.state.rejected {
+            self.notice = Some((self.tick + 160, "体素状态无效，操作已取消"));
         }
+        self.state = state;
+    }
+
+    // Selection previews may be drawn at S before the button is released at S.
+    fn begin_input(&mut self, tick: u64) -> GameResult {
+        let Driver::Replay(world) = &mut self.driver else {
+            return Err(BootError::Generic("cannot seek a live world".into()));
+        };
+        world.advance_before(tick).map_err(BootError::Generic)?;
+        let state = world.snapshot(self.state.id).unwrap();
+        self.install(state);
+        self.tick = tick;
         Ok(())
+    }
+
+    fn replay_tick(&mut self, tick: u64, command: Option<EditCommand>) -> GameResult<usize> {
+        bootstarp_render::profile_zone!("Workshop.Authority");
+        let Driver::Replay(world) = &mut self.driver else {
+            return Err(BootError::Generic("cannot step a live world".into()));
+        };
+        if command.is_none() && world.next_tick().checked_sub(1) == Some(tick) {
+            return Ok(0);
+        }
+        world.advance_before(tick).map_err(BootError::Generic)?;
+        let mut report = world.step(command).map_err(BootError::Generic)?;
+        let state = world.snapshot(self.state.id).unwrap();
+        self.install(state);
+        report
+            .accepted
+            .pop()
+            .unwrap_or(Ok(0))
+            .map_err(BootError::Generic)
     }
     pub fn finish_profile(&self, d: &wgpu::Device, q: &wgpu::Queue) {
         self.gpu_track.finish(d, q);
@@ -351,7 +419,7 @@ impl Workshop {
     fn preview(&self) -> Preview {
         let mut preview = self
             .brush
-            .preview(&self.camera, &self.agenda.model, self.tick);
+            .preview(&self.camera, &self.state.voxels, self.tick);
         if !self.captured {
             preview.area = None;
         }
@@ -359,13 +427,23 @@ impl Workshop {
     }
     fn release(&mut self) -> GameResult {
         bootstarp_render::profile_zone!("Workshop.EditRequest");
-        let n = self
-            .brush
-            .release(&self.camera, &mut self.agenda, self.tick)
-            .map_err(BootError::Generic)?;
+        let Some(command) = self.brush.release(&self.camera, &self.state, self.tick) else {
+            self.accepted(0);
+            return Ok(());
+        };
+        if let Driver::Live(live) = &mut self.driver {
+            if !live.submit(command).map_err(BootError::Generic)? {
+                self.notice = Some((self.tick + 65, "编辑队列已满，请重试"));
+            }
+        } else {
+            let n = self.replay_tick(self.tick, Some(command))?;
+            self.accepted(n);
+        }
+        Ok(())
+    }
+    fn accepted(&mut self, n: usize) {
         bootstarp_render::profile_plot!("Workshop accepted cells", n);
         self.notice = (n == 0).then_some((self.tick + 65, "没有可编辑的体素"));
-        self.advance(self.tick)
     }
     fn prepare(&mut self, d: &wgpu::Device, q: &wgpu::Queue) -> GameResult {
         bootstarp_render::profile_zone!("Workshop.Prepare");
@@ -373,38 +451,41 @@ impl Workshop {
             let materials = MATERIALS.map(|(material, _)| material);
             self.renderer = Some(GpuScene::with_materials(d, q, &materials).map_err(gpu_error)?);
         }
+        let id = self.render_id();
         let scene = self.renderer.as_mut().unwrap();
         scene.set_wireframe(self.wireframe);
         let cam = &self.camera;
-        let model = &self.agenda.model;
+        let current = &self.state.voxels;
+        let pose = self.state.pose;
         let entities = [SceneEntity {
-            id: ID,
-            model,
-            pose: RigidPose::default(),
+            id,
+            model: current,
+            pose: RigidPose::new(pose.translation, pose.rotation).map_err(gpu_error)?,
         }];
         let vp = cam.view_projection().unwrap();
-        let current = model.snapshot();
         // Finish the authorised successor before scheduling a later cohort. A
         // cancelled same-revision branch is not the successor (Arc identity).
         let installing = self
             .plan
             .as_ref()
-            .is_some_and(|(v, _)| Arc::ptr_eq(v, &current));
+            .is_some_and(|(v, _)| Arc::ptr_eq(v, current));
         if !installing {
-            if let Some((_, edit)) = self
-                .agenda
-                .pending()
-                .filter(|_| scene.published_revision(ID) == Some(model.version()))
+            if let Some(candidate) = self
+                .state
+                .candidate
+                .as_ref()
+                .filter(|_| scene.published_revision(id) == Some(current.version()))
             {
                 if !self
                     .plan
                     .as_ref()
-                    .is_some_and(|(v, _)| Arc::ptr_eq(v, edit.candidate()))
+                    .is_some_and(|(v, _)| Arc::ptr_eq(v, candidate))
                 {
                     bootstarp_render::profile_zone!("Workshop.PlanEdit");
                     self.plan = Some((
-                        edit.candidate().clone(),
-                        StreamPlan::for_precise_edit(ID, edit),
+                        candidate.clone(),
+                        StreamPlan::for_successor(id, current, candidate)
+                            .ok_or_else(|| gpu_error("invalid projected predecessor"))?,
                     ));
                 }
             } else {
@@ -413,7 +494,7 @@ impl Workshop {
         }
         if let Some((_, plan)) = &self.plan {
             if scene
-                .prepare_streaming(d, q, &entities, cam.position, vp, (ID, plan))
+                .prepare_streaming(d, q, &entities, cam.position, vp, (id, plan))
                 .map_err(gpu_error)?
             {
                 self.plan = None;
@@ -440,7 +521,7 @@ impl Workshop {
         } else {
             self.gpu_track.begin(d, q, "Workshop")
         };
-        bootstarp_render::profile_plot!("Workshop authority revision", self.agenda.model.version());
+        bootstarp_render::profile_plot!("Workshop authority revision", self.model().version());
         bootstarp_render::profile_plot!(
             "Workshop published revision",
             self.published_revision().unwrap_or(0)
@@ -509,9 +590,15 @@ impl EventHandler for Workshop {
         if let Some(frame) = self.check {
             return audit::step(self, ctx, frame);
         }
+        if let Driver::Live(live) = &mut self.driver
+            && let Some(publication) = live.poll().map_err(BootError::Generic)?
+        {
+            self.install(publication.snapshot);
+            for receipt in publication.receipts {
+                self.accepted(receipt.accepted.map_err(BootError::Generic)?);
+            }
+        }
         let dt = ctx.time.delta;
-        self.elapsed += dt;
-        self.advance((self.elapsed.as_nanos() * 60 / 1_000_000_000) as u64)?;
         if self.captured {
             let velocity = flight_velocity(self.camera.yaw, |key| ctx.keyboard.is_key_down(key));
             self.camera.position += velocity * dt.as_secs_f64().min(0.1);
@@ -603,7 +690,7 @@ impl EventHandler for Workshop {
             self.scroll = PixelScroll::default();
             self.notice = None;
             self.brush
-                .press(&self.camera, &self.agenda.model, self.tick);
+                .press(&self.camera, &self.state.voxels, self.tick);
         }
         Ok(())
     }

@@ -4,30 +4,16 @@ use super::{Action, IVec3, Modification, Symbol};
 use std::{collections::BTreeMap, sync::Arc};
 use voxel::{VoxelModel, model::PreparedEdit};
 
-pub(crate) struct Agenda {
-    serial: u64,
-    pub rejected: u64,
-    pub model: VoxelModel,
-    orders: BTreeMap<u64, Modification>,
+#[derive(Default, Clone)]
+pub(crate) struct Reservations {
+    orders: BTreeMap<u64, Arc<Modification>>,
     // Exclusion index only. No duplicate changes, actions, or deadlines here.
     owner: BTreeMap<[i32; 3], u64>,
-    next: Option<(u64, PreparedEdit)>,
 }
 
-impl Agenda {
-    pub fn new(model: VoxelModel) -> Self {
-        Self {
-            serial: 0,
-            rejected: 0,
-            model,
-            orders: BTreeMap::new(),
-            owner: BTreeMap::new(),
-            next: None,
-        }
-    }
-
+impl Reservations {
     pub fn active(&self) -> impl ExactSizeIterator<Item = &Modification> {
-        self.orders.values()
+        self.orders.values().map(Arc::as_ref)
     }
 
     pub fn reserved(&self, cell: IVec3) -> bool {
@@ -35,11 +21,21 @@ impl Agenda {
     }
 
     fn retire(&mut self, id: u64) {
-        for change in self.orders.remove(&id).unwrap().changes {
+        for change in &self.orders.remove(&id).unwrap().changes {
             self.owner.remove(&change.cell.to_array());
         }
     }
+}
 
+#[derive(Default)]
+pub(crate) struct Agenda {
+    serial: u64,
+    pub rejected: u64,
+    pub reservations: Arc<Reservations>,
+    next: Option<(u64, PreparedEdit)>,
+}
+
+impl Agenda {
     pub fn pending(&self) -> Option<&(u64, PreparedEdit)> {
         self.next.as_ref()
     }
@@ -48,6 +44,7 @@ impl Agenda {
     /// conflicts. Destruction supersedes dismantling only where they intersect.
     pub fn request(
         &mut self,
+        model: &VoxelModel,
         tick: u64,
         action: Action,
         material: Symbol,
@@ -64,15 +61,15 @@ impl Agenda {
         let mut replaced = false;
         for cell in cells {
             let key = cell.to_array();
-            let before = self.model.symbol_at(cell);
+            let before = model.symbol_at(cell);
             if before.is_air() != (action == Action::Place) {
                 continue;
             }
-            if let Some(&owner) = self.owner.get(&key) {
+            if let Some(&owner) = self.reservations.owner.get(&key) {
                 if owner == id {
                     continue;
                 }
-                let old = &self.orders[&owner];
+                let old = &self.reservations.orders[&owner];
                 if (old.action, action) != (Action::Dismantle, Action::Destroy) || old.due <= tick {
                     continue;
                 }
@@ -81,13 +78,21 @@ impl Agenda {
                 }
                 replaced = true;
             }
-            self.owner.insert(key, id);
+            Arc::make_mut(&mut self.reservations).owner.insert(key, id);
             transaction.accept(cell, before, material);
         }
         if replaced {
-            self.orders.retain(|old, tx| {
-                tx.changes
-                    .retain(|c| self.owner[&c.cell.to_array()] == *old);
+            let reservations = Arc::make_mut(&mut self.reservations);
+            reservations.orders.retain(|old, tx| {
+                if tx
+                    .changes
+                    .iter()
+                    .any(|c| reservations.owner[&c.cell.to_array()] != *old)
+                {
+                    Arc::make_mut(tx)
+                        .changes
+                        .retain(|c| reservations.owner[&c.cell.to_array()] == *old);
+                }
                 !tx.changes.is_empty()
             });
         }
@@ -101,7 +106,9 @@ impl Agenda {
                 self.next = None;
             }
             self.serial = id;
-            self.orders.insert(id, transaction);
+            Arc::make_mut(&mut self.reservations)
+                .orders
+                .insert(id, Arc::new(transaction));
         }
         Ok(count)
     }
@@ -109,38 +116,49 @@ impl Agenda {
     /// Call after input and on every fixed tick, including catch-up ticks.
     /// Retire stale reads locally. Even if multiple deadlines elapsed, each
     /// cohort still consumes exactly one version in its original order.
-    pub fn advance(&mut self, tick: u64) -> Result<usize, String> {
+    pub fn advance(&mut self, model: &mut VoxelModel, tick: u64) -> Result<usize, String> {
         let mut committed = 0;
         'cohorts: loop {
             if let Some((_, candidate)) = &self.next
-                && !Arc::ptr_eq(candidate.base(), &self.model.snapshot())
+                && !Arc::ptr_eq(candidate.base(), &model.snapshot())
             {
                 self.next = None;
             }
             if self.next.is_none() {
-                self.orders.retain(|_, tx| {
-                    tx.changes.retain(|c| {
-                        if self.model.symbol_at(c.cell) == c.before {
+                if self.reservations.orders.is_empty() {
+                    break;
+                }
+                let reservations = Arc::make_mut(&mut self.reservations);
+                reservations.orders.retain(|_, tx| {
+                    if tx
+                        .changes
+                        .iter()
+                        .all(|c| model.symbol_at(c.cell) == c.before)
+                    {
+                        return true;
+                    }
+                    Arc::make_mut(tx).changes.retain(|c| {
+                        if model.symbol_at(c.cell) == c.before {
                             return true;
                         }
-                        self.owner.remove(&c.cell.to_array());
+                        reservations.owner.remove(&c.cell.to_array());
                         false
                     });
                     !tx.changes.is_empty()
                 });
-                let Some(due) = self.orders.values().map(|r| r.due).min() else {
+                let Some(due) = reservations.orders.values().map(|r| r.due).min() else {
                     break;
                 };
-                let mut edit = self.model.begin_edit();
+                let mut edit = model.begin_edit();
                 for place in [false, true] {
-                    for (&id, tx) in &self.orders {
+                    for (&id, tx) in &reservations.orders {
                         if tx.due != due || (tx.action == Action::Place) != place {
                             continue;
                         }
                         for change in &tx.changes {
                             if let Err(error) = edit.set(change.cell, change.after) {
                                 eprintln!("reservation {id} rejected: {error:?}");
-                                self.retire(id);
+                                reservations.retire(id);
                                 self.rejected += 1;
                                 continue 'cohorts;
                             }
@@ -153,17 +171,18 @@ impl Agenda {
                 break;
             }
             let (due, candidate) = self.next.take().unwrap();
-            if !candidate.try_publish(&mut self.model) {
+            if !candidate.try_publish(model) {
                 return Err("stale reservation cohort".into());
             }
-            let finished: Vec<_> = self
+            let reservations = Arc::make_mut(&mut self.reservations);
+            let finished: Vec<_> = reservations
                 .orders
                 .iter()
                 .filter_map(|(&id, tx)| (tx.due == due).then_some(id))
                 .collect();
             for id in finished {
-                committed += self.orders[&id].changes.len();
-                self.retire(id);
+                committed += reservations.orders[&id].changes.len();
+                reservations.retire(id);
             }
         }
         Ok(committed)
@@ -179,8 +198,9 @@ mod tests {
 
     #[test]
     fn animations_borrow_accepted_writes_not_input_boxes_or_deadline_cohorts() {
-        let mut a = Agenda::new(VoxelModel::empty());
-        let mut e = a.model.begin_edit();
+        let mut model = VoxelModel::empty();
+        let mut a = Agenda::default();
+        let mut e = model.begin_edit();
         e.set(IVec3::X, BLOCK).unwrap();
         e.publish();
         let slope = Symbol::new(
@@ -188,13 +208,23 @@ mod tests {
             MaterialId(24),
         );
         let cells = [IVec3::ZERO, IVec3::X, IVec3::X * 2, IVec3::ZERO];
-        assert_eq!(a.request(10, Action::Place, slope, cells).unwrap(), 2);
-        assert_eq!(a.request(10, Action::Place, BLOCK, [IVec3::Y]).unwrap(), 1);
-        assert_eq!(a.request(10, Action::Place, BLOCK, cells).unwrap(), 0);
-        a.advance(10).unwrap();
-        assert_eq!(a.active().len(), 2);
+        assert_eq!(
+            a.request(&model, 10, Action::Place, slope, cells).unwrap(),
+            2
+        );
+        assert_eq!(
+            a.request(&model, 10, Action::Place, BLOCK, [IVec3::Y])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            a.request(&model, 10, Action::Place, BLOCK, cells).unwrap(),
+            0
+        );
+        a.advance(&mut model, 10).unwrap();
+        assert_eq!(a.reservations.active().len(), 2);
         let future = a.pending().unwrap().1.candidate().clone();
-        for tx in a.active() {
+        for tx in a.reservations.active() {
             assert!(tx.animation(9).is_none() && tx.animation(40).is_none());
             let fx = tx.animation(25).unwrap();
             assert_eq!(fx.progress, 0.5);
@@ -204,16 +234,17 @@ mod tests {
                 assert_eq!(future.symbol_at(c.cell), c.after);
             }
         }
-        assert_eq!(a.advance(40).unwrap(), 3);
-        assert_eq!(a.active().len(), 0);
-        assert!(a.owner.is_empty());
-        assert!(Arc::ptr_eq(&future, &a.model.snapshot()));
+        assert_eq!(a.advance(&mut model, 40).unwrap(), 3);
+        assert_eq!(a.reservations.active().len(), 0);
+        assert!(a.reservations.owner.is_empty());
+        assert!(Arc::ptr_eq(&future, &model.snapshot()));
     }
 
     #[test]
     fn partial_preemption_transfers_only_the_actual_damage_and_never_restarts() {
-        let mut a = Agenda::new(VoxelModel::empty());
-        let mut e = a.model.begin_edit();
+        let mut model = VoxelModel::empty();
+        let mut a = Agenda::default();
+        let mut e = model.begin_edit();
         let slope = Symbol::new(
             Ramp::builder().spin(Spin::Deg180).build().id(),
             MaterialId(25),
@@ -222,14 +253,26 @@ mod tests {
             e.set(IVec3::X * i, slope).unwrap();
         }
         e.publish();
-        a.request(0, Action::Dismantle, BLOCK, (0..10).map(|i| IVec3::X * i))
-            .unwrap();
-        a.advance(0).unwrap();
+        a.request(
+            &model,
+            0,
+            Action::Dismantle,
+            BLOCK,
+            (0..10).map(|i| IVec3::X * i),
+        )
+        .unwrap();
+        a.advance(&mut model, 0).unwrap();
         let hit = [IVec3::X * 3, IVec3::X * 7];
-        assert_eq!(a.request(5, Action::Destroy, BLOCK, hit).unwrap(), 2);
-        assert_eq!(a.request(6, Action::Destroy, BLOCK, hit).unwrap(), 0);
-        a.advance(6).unwrap();
-        let tx: Vec<_> = a.active().collect();
+        assert_eq!(
+            a.request(&model, 5, Action::Destroy, BLOCK, hit).unwrap(),
+            2
+        );
+        assert_eq!(
+            a.request(&model, 6, Action::Destroy, BLOCK, hit).unwrap(),
+            0
+        );
+        a.advance(&mut model, 6).unwrap();
+        let tx: Vec<_> = a.reservations.active().collect();
         assert_eq!(tx.len(), 2);
         let remaining = tx[0].animation(15).unwrap();
         assert_eq!(remaining.progress, 0.5);
@@ -247,19 +290,20 @@ mod tests {
             .filter(|&t| tx[1].animation(t).is_some_and(|fx| fx.flash == 1.))
             .collect();
         assert_eq!(peaks, [5, 25, 45]);
-        assert_eq!(a.advance(30).unwrap(), 8);
+        assert_eq!(a.advance(&mut model, 30).unwrap(), 8);
         assert!(
             hit.iter()
-                .all(|&c| a.reserved(c) && a.model.symbol_at(c) == slope)
+                .all(|&c| a.reservations.reserved(c) && model.symbol_at(c) == slope)
         );
-        assert_eq!(a.advance(65).unwrap(), 2);
-        assert!(a.owner.is_empty() && a.orders.is_empty());
+        assert_eq!(a.advance(&mut model, 65).unwrap(), 2);
+        assert!(a.reservations.owner.is_empty() && a.reservations.orders.is_empty());
     }
 
     #[test]
     fn promotion_to_wide_slots_commits_the_whole_cohort() {
-        let mut a = Agenda::new(VoxelModel::empty());
-        let mut e = a.model.begin_edit();
+        let mut model = VoxelModel::empty();
+        let mut a = Agenda::default();
+        let mut e = model.begin_edit();
         for x in 0..32 {
             e.set(IVec3::X * x, Symbol::cube(x as u8)).unwrap();
         }
@@ -267,88 +311,98 @@ mod tests {
         let outside = IVec3::NEG_X;
         let inside = IVec3::Y;
         let symbol = Symbol::cube(200);
-        a.request(2, Action::Place, symbol, [outside, inside])
+        a.request(&model, 2, Action::Place, symbol, [outside, inside])
             .unwrap();
-        a.request(2, Action::Place, BLOCK, [IVec3::X * 64]).unwrap();
-        assert_eq!(a.advance(2).unwrap(), 0);
+        a.request(&model, 2, Action::Place, BLOCK, [IVec3::X * 64])
+            .unwrap();
+        assert_eq!(a.advance(&mut model, 2).unwrap(), 0);
         assert_eq!(a.rejected, 0);
-        assert!(a.reserved(outside) && a.reserved(inside));
-        assert_eq!(a.active().len(), 2);
-        assert_eq!(a.advance(32).unwrap(), 3);
-        assert_eq!(a.model.symbol_at(outside), symbol);
-        assert_eq!(a.model.symbol_at(inside), symbol);
-        assert_eq!(a.model.symbol_at(IVec3::X * 64), BLOCK);
-        assert!(a.owner.is_empty());
+        assert!(a.reservations.reserved(outside) && a.reservations.reserved(inside));
+        assert_eq!(a.reservations.active().len(), 2);
+        assert_eq!(a.advance(&mut model, 32).unwrap(), 3);
+        assert_eq!(model.symbol_at(outside), symbol);
+        assert_eq!(model.symbol_at(inside), symbol);
+        assert_eq!(model.symbol_at(IVec3::X * 64), BLOCK);
+        assert!(a.reservations.owner.is_empty());
     }
 
     #[test]
     fn invalid_symbol_cannot_reserve_or_partially_commit_a_brush() {
-        let mut a = Agenda::new(VoxelModel::empty());
+        let mut model = VoxelModel::empty();
+        let mut a = Agenda::default();
         let [outside, inside] = [IVec3::NEG_X, IVec3::Y];
         let invalid = Symbol(0xffff);
         assert!(
-            a.request(2, Action::Place, invalid, [outside, inside])
+            a.request(&model, 2, Action::Place, invalid, [outside, inside])
                 .is_err()
         );
-        assert!(a.owner.is_empty() && a.orders.is_empty());
-        a.request(2, Action::Place, BLOCK, [outside, inside])
+        assert!(a.reservations.owner.is_empty() && a.reservations.orders.is_empty());
+        a.request(&model, 2, Action::Place, BLOCK, [outside, inside])
             .unwrap();
-        a.orders.values_mut().next().unwrap().changes[1].after = invalid;
-        a.request(2, Action::Place, BLOCK, [IVec3::X * 64]).unwrap();
-        a.advance(2).unwrap();
+        let reservations = Arc::make_mut(&mut a.reservations);
+        Arc::make_mut(reservations.orders.values_mut().next().unwrap()).changes[1].after = invalid;
+        a.request(&model, 2, Action::Place, BLOCK, [IVec3::X * 64])
+            .unwrap();
+        a.advance(&mut model, 2).unwrap();
         assert_eq!(a.rejected, 1);
-        assert!(!a.reserved(outside) && !a.reserved(inside));
-        assert_eq!(a.active().len(), 1);
-        assert_eq!(a.advance(32).unwrap(), 1);
-        assert!(a.model.symbol_at(outside).is_air() && a.model.symbol_at(inside).is_air());
-        assert_eq!(a.model.symbol_at(IVec3::X * 64), BLOCK);
+        assert!(!a.reservations.reserved(outside) && !a.reservations.reserved(inside));
+        assert_eq!(a.reservations.active().len(), 1);
+        assert_eq!(a.advance(&mut model, 32).unwrap(), 1);
+        assert!(model.symbol_at(outside).is_air() && model.symbol_at(inside).is_air());
+        assert_eq!(model.symbol_at(IVec3::X * 64), BLOCK);
     }
 
     #[test]
     fn independent_orders_share_a_version_and_do_not_starve_earlier_work() {
-        let mut a = Agenda::new(VoxelModel::empty());
+        let mut model = VoxelModel::empty();
+        let mut a = Agenda::default();
         for x in 0..100 {
             assert_eq!(
-                a.request(1, Action::Place, BLOCK, [IVec3::X * x]).unwrap(),
+                a.request(&model, 1, Action::Place, BLOCK, [IVec3::X * x])
+                    .unwrap(),
                 1
             );
         }
-        a.advance(1).unwrap();
+        a.advance(&mut model, 1).unwrap();
         let planned = a.pending().unwrap().1.candidate().clone();
         for t in 2..=30 {
-            a.request(t, Action::Place, BLOCK, [IVec3::Y * t as i32])
+            a.request(&model, t, Action::Place, BLOCK, [IVec3::Y * t as i32])
                 .unwrap();
-            a.advance(t).unwrap();
-            assert_eq!(a.model.occupied_voxels(), 0);
+            a.advance(&mut model, t).unwrap();
+            assert_eq!(model.occupied_voxels(), 0);
         }
-        assert_eq!(a.advance(31).unwrap(), 100);
-        assert!(Arc::ptr_eq(&planned, &a.model.snapshot()));
-        assert_eq!(a.model.version(), 1);
-        assert_eq!(a.advance(60).unwrap(), 29);
-        assert_eq!((a.model.occupied_voxels(), a.model.version()), (129, 30));
+        assert_eq!(a.advance(&mut model, 31).unwrap(), 100);
+        assert!(Arc::ptr_eq(&planned, &model.snapshot()));
+        assert_eq!(model.version(), 1);
+        assert_eq!(a.advance(&mut model, 60).unwrap(), 29);
+        assert_eq!((model.occupied_voxels(), model.version()), (129, 30));
     }
 
     #[test]
     fn overlap_and_stale_reads_only_cancel_intersecting_cells() {
-        let mut a = Agenda::new(VoxelModel::empty());
+        let mut model = VoxelModel::empty();
+        let mut a = Agenda::default();
         let area = [IVec3::ZERO, IVec3::X, IVec3::Y, IVec3::Z];
-        a.request(0, Action::Place, BLOCK, area).unwrap();
-        a.advance(30).unwrap();
-        a.request(30, Action::Dismantle, BLOCK, area).unwrap();
-        a.advance(30).unwrap();
-        a.request(32, Action::Destroy, BLOCK, [IVec3::X]).unwrap();
+        a.request(&model, 0, Action::Place, BLOCK, area).unwrap();
+        a.advance(&mut model, 30).unwrap();
+        a.request(&model, 30, Action::Dismantle, BLOCK, area)
+            .unwrap();
+        a.advance(&mut model, 30).unwrap();
+        a.request(&model, 32, Action::Destroy, BLOCK, [IVec3::X])
+            .unwrap();
         assert_eq!(
-            a.request(34, Action::Destroy, BLOCK, [IVec3::X]).unwrap(),
+            a.request(&model, 34, Action::Destroy, BLOCK, [IVec3::X])
+                .unwrap(),
             0
         );
-        a.advance(35).unwrap();
+        a.advance(&mut model, 35).unwrap();
         let other = Symbol::cube(4);
-        let mut e = a.model.begin_edit();
+        let mut e = model.begin_edit();
         e.set(IVec3::Y, other).unwrap();
-        e.prepare().unwrap().try_publish(&mut a.model);
-        assert_eq!(a.advance(60).unwrap(), 2);
-        assert_eq!(a.active().next().unwrap().due, 92);
-        assert_eq!(a.advance(92).unwrap(), 1);
-        assert_eq!(a.model.symbol_at(IVec3::Y), other);
+        e.prepare().unwrap().try_publish(&mut model);
+        assert_eq!(a.advance(&mut model, 60).unwrap(), 2);
+        assert_eq!(a.reservations.active().next().unwrap().due, 92);
+        assert_eq!(a.advance(&mut model, 92).unwrap(), 1);
+        assert_eq!(model.symbol_at(IVec3::Y), other);
     }
 }

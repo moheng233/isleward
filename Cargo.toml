@@ -18,16 +18,27 @@ simba = { version = "0.10.2", features = ["portable_simd"] }
 tracy-client = { version = "=0.19.1", default-features = false, features = ["enable", "ondemand", "only-localhost", "only-ipv4"] }
 
 [features]
-tracy = ["bootstarp_render/tracy"]
+default = ["workshop"]
+workshop = ["dep:bootstarp_render", "dep:cosmic-text", "dep:voxel_render", "dep:wgpu"]
+tracy = ["workshop", "bootstarp_render/tracy"]
 
 [dependencies]
-bootstarp_render = { path = "crates/bootstarp_render", default-features = false }
-cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+bootstarp_render = { path = "crates/bootstarp_render", default-features = false, optional = true }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"], optional = true }
 voxel = { path = "crates/voxel" }
-voxel_render = { path = "crates/voxel_render" }
+voxel_render = { path = "crates/voxel_render", optional = true }
 glam.workspace = true
-wgpu.workspace = true
+wgpu = { workspace = true, optional = true }
+
+[[bin]]
+name = "isleward"
+required-features = ["workshop"]
+
+[[example]]
+name = "workshop"
+required-features = ["workshop"]
 
 [[example]]
 name = "benchmark"
 test = true
+required-features = ["workshop"]

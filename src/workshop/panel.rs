@@ -142,7 +142,7 @@ impl State {
             menu: h.menu,
             over: if h.menu { view.hover(h.mouse) } else { None },
             captured: h.captured,
-            active: h.agenda.active().count(),
+            active: h.state.active().len(),
             message,
         }
     }

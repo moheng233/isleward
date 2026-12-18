@@ -32,7 +32,7 @@ pub(super) fn instances(host: &Workshop, preview: Preview) -> (Instances, usize)
     // The descriptors are not drawn. Sparse coverage references its descriptor,
     // never an independent timer, brush material, or live model lookup.
     let effects: Vec<_> = host
-        .agenda
+        .state
         .active()
         .filter_map(|tx| tx.animation(host.tick))
         .collect();
@@ -95,9 +95,10 @@ pub(super) fn instances(host: &Workshop, preview: Preview) -> (Instances, usize)
             [1., 0.22, 0.045]
         };
         if (place || host.brush.dragging()) && area.volume() <= brush::MAX_CELLS {
-            for cell in area.cells().filter(|&c| {
-                host.agenda.model.symbol_at(c).is_air() == place && !host.agenda.reserved(c)
-            }) {
+            for cell in area
+                .cells()
+                .filter(|&c| host.model().symbol_at(c).is_air() == place && !host.state.reserved(c))
+            {
                 editable += 1;
                 if !place {
                     continue;

@@ -103,6 +103,22 @@ fn precise_cross_entity_patches_preserve_geometry_and_atomicity() {
 }
 
 #[test]
+fn projected_patch_requires_the_exact_direct_predecessor() {
+    let mut ship = single_voxel();
+    let before = ship.snapshot();
+    let unrelated = single_voxel().snapshot();
+    assert_eq!(before.version(), unrelated.version());
+    paint(&mut ship, &[(I3::splat(2), SOLID)]);
+    let first = ship.snapshot();
+    assert!(StreamPlan::for_successor(SHIP, &before, &first).is_some());
+    assert!(StreamPlan::for_successor(SHIP, &unrelated, &first).is_none());
+    paint(&mut ship, &[(I3::splat(3), SOLID)]);
+    let second = ship.snapshot();
+    assert!(StreamPlan::for_successor(SHIP, &before, &second).is_none());
+    assert!(StreamPlan::for_successor(SHIP, &first, &second).is_some());
+}
+
+#[test]
 fn precise_rebuilds_across_skipped_revisions_and_same_number_branches() {
     let gpu = HeadlessContext::create().unwrap();
     let mut scene = GpuScene::new(&gpu.device).unwrap();

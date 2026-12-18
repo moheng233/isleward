@@ -139,7 +139,7 @@ impl Brush {
         key: KeyCode,
         enabled: bool,
         cam: &Camera,
-        model: &VoxelModel,
+        model: &ModelVersion,
     ) -> bool {
         if self.tool != Tool::Place || !enabled {
             return false;
@@ -178,7 +178,7 @@ impl Brush {
         self.tool = [Tool::Hand, Tool::Place, Tool::Remove]
             [(self.tool as i32 + step).rem_euclid(3) as usize];
     }
-    fn contact(&self, cam: &Camera, model: &VoxelModel) -> Option<Contact> {
+    fn contact(&self, cam: &Camera, model: &ModelVersion) -> Option<Contact> {
         if let Some(drag) = &self.drag {
             return Some(drag.contact);
         }
@@ -227,14 +227,14 @@ impl Brush {
             bias: (anchor.as_dvec3() + DVec3::splat(0.5) - hit) * 1e-7,
         })
     }
-    pub fn press(&mut self, cam: &Camera, model: &VoxelModel, tick: u64) {
+    pub fn press(&mut self, cam: &Camera, model: &ModelVersion, tick: u64) {
         self.drag = self.contact(cam, model).map(|contact| Drag {
             contact,
             start: tick,
             layers: 1,
         });
     }
-    pub fn preview(&self, cam: &Camera, model: &VoxelModel, tick: u64) -> Preview {
+    pub fn preview(&self, cam: &Camera, model: &ModelVersion, tick: u64) -> Preview {
         let contact = self.contact(cam, model);
         let pose = self.pose(contact);
         let (extend, layers) = self
@@ -254,23 +254,24 @@ impl Brush {
     pub fn release(
         &mut self,
         cam: &Camera,
-        agenda: &mut Agenda,
+        state: &SpatialSnapshot,
         tick: u64,
-    ) -> Result<usize, String> {
-        if self.drag.is_none() {
-            return Ok(0);
-        }
-        let preview = self.preview(cam, &agenda.model, tick);
+    ) -> Option<EditCommand> {
+        self.drag.as_ref()?;
+        let preview = self.preview(cam, &state.voxels, tick);
         self.cancel();
-        let Some(r) = preview.area.filter(|r| r.volume() <= MAX_CELLS) else {
-            return Ok(0);
-        };
+        let r = preview.area.filter(|r| r.volume() <= MAX_CELLS)?;
         let action = match self.tool {
-            Tool::Hand => return Ok(0),
+            Tool::Hand => return None,
             Tool::Place => Action::Place,
             Tool::Remove => Action::Dismantle,
         };
-        agenda.request(tick, action, preview.symbol, r.cells())
+        Some(EditCommand {
+            target: state.id,
+            action,
+            material: preview.symbol,
+            cells: r.cells().collect(),
+        })
     }
 }
 
@@ -326,7 +327,7 @@ fn surface(state: StateId, p: DVec3, v: DVec3, lo: f64, hi: f64) -> Option<(f64,
     ))
 }
 
-fn pick(model: &VoxelModel, origin: DVec3, dir: DVec3) -> Option<(IVec3, IVec3, DVec3)> {
+fn pick(model: &ModelVersion, origin: DVec3, dir: DVec3) -> Option<(IVec3, IVec3, DVec3)> {
     if origin.abs().max_element() > i32::MAX as f64 - 512. {
         return None;
     }
@@ -377,11 +378,48 @@ fn pick(model: &VoxelModel, origin: DVec3, dir: DVec3) -> Option<(IVec3, IVec3, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Fixture {
+        world: LogicWorld,
+        state: SpatialSnapshot,
+    }
+
+    impl Fixture {
+        fn new(model: VoxelModel) -> Self {
+            let mut world = LogicWorld::default();
+            let id = world.spawn(model, Pose::IDENTITY).unwrap();
+            let state = world.snapshot(id).unwrap();
+            Self { world, state }
+        }
+
+        fn release(
+            &mut self,
+            brush: &mut Brush,
+            camera: &Camera,
+            tick: u64,
+        ) -> Result<usize, String> {
+            let Some(command) = brush.release(camera, &self.state, tick) else {
+                return Ok(0);
+            };
+            self.world.advance_before(tick)?;
+            let mut result = self.world.step([command])?;
+            self.state = self.world.snapshot(self.state.id).unwrap();
+            result.accepted.pop().unwrap()
+        }
+
+        fn advance(&mut self, tick: u64) -> Result<usize, String> {
+            self.world.advance_before(tick)?;
+            let result = self.world.step([])?;
+            self.state = self.world.snapshot(self.state.id).unwrap();
+            Ok(result.committed)
+        }
+    }
+
     #[test]
     fn orientation_keys_reach_all_solid_states_without_changing_tools() {
         let camera = Camera::new(DVec3::ZERO);
         let model = VoxelModel::empty();
-        let preview = |brush: &Brush| brush.preview(&camera, &model, 0);
+        let preview = |brush: &Brush| brush.preview(&camera, &model.snapshot(), 0);
         let mut reached = std::collections::BTreeSet::new();
         for form in Form::ALL {
             let mut brush = Brush {
@@ -392,7 +430,7 @@ mod tests {
             let first = preview(&brush).symbol;
             if form == Form::Cube {
                 for key in [KeyCode::KeyR, KeyCode::KeyF] {
-                    assert!(brush.orientation_key(key, true, &camera, &model));
+                    assert!(brush.orientation_key(key, true, &camera, &model.snapshot()));
                     assert_eq!(preview(&brush).pose, Orientation::default());
                     assert_eq!(preview(&brush).symbol, first);
                 }
@@ -410,11 +448,11 @@ mod tests {
                     let state = current.symbol.state();
                     assert_eq!(state.orientation(), Some(current.pose));
                     assert!(reached.insert(state.as_u8()));
-                    assert!(brush.orientation_key(KeyCode::KeyR, true, &camera, &model));
+                    assert!(brush.orientation_key(KeyCode::KeyR, true, &camera, &model.snapshot()));
                     assert_eq!(preview(&brush).pose.base, pose.base);
                 }
                 assert_eq!(preview(&brush).pose, pose);
-                assert!(brush.orientation_key(KeyCode::KeyF, true, &camera, &model));
+                assert!(brush.orientation_key(KeyCode::KeyF, true, &camera, &model.snapshot()));
                 assert_eq!(preview(&brush).pose.spin, pose.spin);
             }
             assert_eq!(preview(&brush).symbol, first);
@@ -431,7 +469,7 @@ mod tests {
                 ..Brush::default()
             };
             for key in [KeyCode::KeyR, KeyCode::KeyF, KeyCode::KeyG] {
-                assert!(!brush.orientation_key(key, enabled, &camera, &model));
+                assert!(!brush.orientation_key(key, enabled, &camera, &model.snapshot()));
             }
             assert_eq!(preview(&brush).pose, Orientation::default());
         }
@@ -459,10 +497,10 @@ mod tests {
                         _ => unreachable!(),
                     };
                     for &(a, b, height) in points {
-                        let hit = pick(&model, world(a, b, 2.), -z).unwrap();
+                        let hit = pick(&model.snapshot(), world(a, b, 2.), -z).unwrap();
                         assert_eq!((hit.0, hit.1), (cell, z.as_ivec3()), "{form:?} {pose:?}");
                         assert!(hit.2.distance(world(a, b, height)) < 1e-8);
-                        let hit = pick(&model, world(a, b, -1.), z).unwrap();
+                        let hit = pick(&model.snapshot(), world(a, b, -1.), z).unwrap();
                         assert_eq!((hit.0, hit.1), (cell, -z.as_ivec3()));
                         assert!(hit.2.distance(world(a, b, 0.)) < 1e-8);
                     }
@@ -489,7 +527,7 @@ mod tests {
                 .unwrap();
             edit.publish();
             let origin = DVec3::new(0.375, 0.5, 2.);
-            let hit = pick(&model, origin, -DVec3::Z).unwrap();
+            let hit = pick(&model.snapshot(), origin, -DVec3::Z).unwrap();
             hits.push(hit);
             let mut camera = Camera::new(DVec3::ZERO);
             camera.position = origin / 8.;
@@ -499,9 +537,9 @@ mod tests {
                 form: Form::Inner,
                 ..Brush::default()
             };
-            brush.press(&camera, &model, 0);
+            brush.press(&camera, &model.snapshot(), 0);
             brush.wheel(1);
-            let preview = brush.preview(&camera, &model, HOLD);
+            let preview = brush.preview(&camera, &model.snapshot(), HOLD);
             assert_eq!(preview.pose.base, state.orientation().unwrap().base);
             assert_eq!(
                 preview.area.unwrap(),
@@ -533,11 +571,12 @@ mod tests {
             let opposite = cell + across - normal * 3;
             let hit = cell.as_dvec3() + (IVec3::ONE + normal).as_dvec3() * 0.5;
             for tool in [Tool::Place, Tool::Remove] {
-                let mut agenda = Agenda::new(VoxelModel::empty());
-                let mut edit = agenda.model.begin_edit();
+                let mut model = VoxelModel::empty();
+                let mut edit = model.begin_edit();
                 edit.fill(cell.min(opposite), cell.max(opposite), Symbol::cube(23))
                     .unwrap();
                 edit.publish();
+                let mut fixture = Fixture::new(model);
                 let mut camera = Camera::new(DVec3::ZERO);
                 camera.position = (hit + normal.as_dvec3() * 12.) / 8.;
                 camera.look_at(hit / 8.);
@@ -552,7 +591,7 @@ mod tests {
                 } else {
                     (cell, -normal)
                 };
-                let hover = brush.preview(&camera, &agenda.model, 0);
+                let hover = brush.preview(&camera, &fixture.state.voxels, 0);
                 assert_eq!(hover.axis, Some(axis));
                 assert_eq!(
                     hover.pose,
@@ -568,12 +607,12 @@ mod tests {
                         hi: start
                     })
                 );
-                brush.press(&camera, &agenda.model, 0);
+                brush.press(&camera, &fixture.state.voxels, 0);
                 brush.wheel(3);
                 brush.wheel(-1);
                 camera.look_at((hit + across.as_dvec3()) / 8.);
                 let end = start + across + step * 2;
-                let preview = brush.preview(&camera, &agenda.model, HOLD);
+                let preview = brush.preview(&camera, &fixture.state.voxels, HOLD);
                 let area = preview.area.unwrap();
                 assert_eq!(
                     area,
@@ -584,27 +623,28 @@ mod tests {
                 );
                 assert_eq!(preview.symbol, hover.symbol);
                 assert_eq!(brush.tool, tool);
-                assert_eq!(brush.release(&camera, &mut agenda, HOLD).unwrap(), 36);
-                assert_eq!(agenda.advance(HOLD + 30).unwrap(), 36);
+                assert_eq!(fixture.release(&mut brush, &camera, HOLD).unwrap(), 36);
+                assert_eq!(fixture.advance(HOLD + 30).unwrap(), 36);
                 for p in area.cells() {
-                    let actual = agenda.model.symbol_at(p);
+                    let actual = fixture.state.voxels.symbol_at(p);
                     if tool == Tool::Place {
                         assert_eq!(actual, hover.symbol);
                     } else {
                         assert!(actual.is_air());
                     }
                 }
-                assert_eq!(agenda.model.symbol_at(opposite), Symbol::cube(23));
+                assert_eq!(fixture.state.voxels.symbol_at(opposite), Symbol::cube(23));
             }
         }
     }
 
     #[test]
     fn quick_wheel_keeps_the_pressed_face_and_never_crosses_the_first_layer() {
-        let mut agenda = Agenda::new(VoxelModel::empty());
-        let mut edit = agenda.model.begin_edit();
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
         edit.set(IVec3::ZERO, Symbol::cube(21)).unwrap();
         edit.publish();
+        let mut fixture = Fixture::new(model);
         let mut camera = Camera::new(DVec3::ZERO);
         camera.position = DVec3::new(0.5, -5., 4.) / 8.;
         let mut b = Brush {
@@ -613,10 +653,13 @@ mod tests {
             ..Brush::default()
         };
         camera.look_at(DVec3::new(0.5, 0.5, 1.) / 8.);
-        assert_eq!(b.preview(&camera, &agenda.model, 0).pose.base, Face::NegZ);
-        assert!(b.orientation_key(KeyCode::KeyR, true, &camera, &agenda.model));
+        assert_eq!(
+            b.preview(&camera, &fixture.state.voxels, 0).pose.base,
+            Face::NegZ
+        );
+        assert!(b.orientation_key(KeyCode::KeyR, true, &camera, &fixture.state.voxels));
         camera.look_at(DVec3::new(0.5, 0., 0.5) / 8.);
-        let side = b.preview(&camera, &agenda.model, 0);
+        let side = b.preview(&camera, &fixture.state.voxels, 0);
         assert_eq!(
             side.pose,
             Orientation {
@@ -624,24 +667,27 @@ mod tests {
                 spin: Spin::Deg90
             }
         );
-        assert!(b.orientation_key(KeyCode::KeyF, true, &camera, &agenda.model));
+        assert!(b.orientation_key(KeyCode::KeyF, true, &camera, &fixture.state.voxels));
         assert_eq!(b.fixed_base, Some(side.pose.cycle_base().base));
-        b.press(&camera, &agenda.model, 1);
+        b.press(&camera, &fixture.state.voxels, 1);
         camera.look_at(DVec3::new(0.5, 0.5, 1.) / 8.);
         assert_eq!(
-            b.preview(&camera, &agenda.model, 2).pose,
+            b.preview(&camera, &fixture.state.voxels, 2).pose,
             side.pose.cycle_base()
         );
-        assert!(b.orientation_key(KeyCode::KeyG, true, &camera, &agenda.model));
+        assert!(b.orientation_key(KeyCode::KeyG, true, &camera, &fixture.state.voxels));
         b.wheel(-2);
-        assert_eq!(b.preview(&camera, &agenda.model, 2).area, side.area);
+        assert_eq!(b.preview(&camera, &fixture.state.voxels, 2).area, side.area);
         b.wheel(100);
         assert_eq!(
-            b.preview(&camera, &agenda.model, 2).area.unwrap().size(),
+            b.preview(&camera, &fixture.state.voxels, 2)
+                .area
+                .unwrap()
+                .size(),
             IVec3::new(1, 64, 1)
         );
         b.wheel(-61);
-        let preview = b.preview(&camera, &agenda.model, 2);
+        let preview = b.preview(&camera, &fixture.state.voxels, 2);
         assert_eq!(preview.symbol, side.symbol);
         assert_eq!(
             preview.area.unwrap(),
@@ -650,24 +696,28 @@ mod tests {
                 hi: IVec3::NEG_Y
             }
         );
-        assert_eq!(b.release(&camera, &mut agenda, 2).unwrap(), 3);
-        assert_eq!(b.preview(&camera, &agenda.model, 3).pose.base, Face::NegZ);
-        assert_eq!(agenda.advance(32).unwrap(), 3);
+        assert_eq!(fixture.release(&mut b, &camera, 2).unwrap(), 3);
+        assert_eq!(
+            b.preview(&camera, &fixture.state.voxels, 3).pose.base,
+            Face::NegZ
+        );
+        assert_eq!(fixture.advance(32).unwrap(), 3);
         assert!(
             preview
                 .area
                 .unwrap()
                 .cells()
-                .all(|cell| agenda.model.symbol_at(cell) == side.symbol)
+                .all(|cell| fixture.state.voxels.symbol_at(cell) == side.symbol)
         );
     }
 
     #[test]
     fn invalid_demolition_never_falls_back_to_the_pressed_cell() {
-        let mut agenda = Agenda::new(VoxelModel::empty());
-        let mut edit = agenda.model.begin_edit();
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
         edit.set(IVec3::ZERO, Symbol::cube(21)).unwrap();
         edit.publish();
+        let mut fixture = Fixture::new(model);
         let mut camera = Camera::new(DVec3::ZERO);
         camera.position = DVec3::new(0.5, -8., 0.5) / 8.;
         let aim = |x, y, z| DVec3::new(x, y, z) / 8.;
@@ -677,22 +727,22 @@ mod tests {
         };
         for (target, oversized) in [(aim(0.5, -9., 0.5), false), (aim(32.5, 0., 15.5), true)] {
             camera.look_at(aim(0.5, 0., 0.5));
-            brush.press(&camera, &agenda.model, 0);
+            brush.press(&camera, &fixture.state.voxels, 0);
             brush.wheel(63);
             camera.look_at(target);
-            let area = brush.preview(&camera, &agenda.model, HOLD).area;
+            let area = brush.preview(&camera, &fixture.state.voxels, HOLD).area;
             assert_eq!(area.map(Region::volume), oversized.then_some(33 * 64 * 16));
-            assert_eq!(brush.release(&camera, &mut agenda, HOLD).unwrap(), 0);
-            assert_eq!(agenda.active().count(), 0);
+            assert_eq!(fixture.release(&mut brush, &camera, HOLD).unwrap(), 0);
+            assert_eq!(fixture.state.active().count(), 0);
             assert!(!brush.dragging());
         }
 
         camera.look_at(aim(0.5, 0., 0.5));
-        brush.press(&camera, &agenda.model, HOLD);
+        brush.press(&camera, &fixture.state.voxels, HOLD);
         brush.wheel(63);
         camera.look_at(aim(32.5, 0., 15.5));
         let volume = |b: &Brush| {
-            b.preview(&camera, &agenda.model, 2 * HOLD)
+            b.preview(&camera, &fixture.state.voxels, 2 * HOLD)
                 .area
                 .unwrap()
                 .volume()
@@ -700,13 +750,13 @@ mod tests {
         assert!(volume(&brush) > MAX_CELLS);
         brush.wheel(-2);
         assert!(volume(&brush) <= MAX_CELLS);
-        assert_eq!(brush.release(&camera, &mut agenda, 2 * HOLD).unwrap(), 1);
+        assert_eq!(fixture.release(&mut brush, &camera, 2 * HOLD).unwrap(), 1);
     }
 
     #[test]
     fn changing_pose_in_a_held_drag_commits_the_visible_state() {
-        let mut agenda = Agenda::new(VoxelModel::empty());
-        let mut edit = agenda.model.begin_edit();
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
         edit.fill(
             IVec3::new(-4, -4, -1),
             IVec3::new(4, 4, -1),
@@ -714,6 +764,7 @@ mod tests {
         )
         .unwrap();
         edit.publish();
+        let mut fixture = Fixture::new(model);
         let mut camera = Camera::new(DVec3::ZERO);
         camera.position = DVec3::new(0.05, -2., 1.);
         camera.look_at(DVec3::new(0.5, 0.5, 0.) / 8.);
@@ -722,26 +773,26 @@ mod tests {
             tool: Tool::Place,
             ..Brush::default()
         };
-        brush.press(&camera, &agenda.model, 0);
+        brush.press(&camera, &fixture.state.voxels, 0);
         camera.look_at(DVec3::new(2.5, 3.5, 0.) / 8.);
-        let before = brush.preview(&camera, &agenda.model, HOLD);
-        assert!(brush.orientation_key(KeyCode::KeyR, true, &camera, &agenda.model));
+        let before = brush.preview(&camera, &fixture.state.voxels, HOLD);
+        assert!(brush.orientation_key(KeyCode::KeyR, true, &camera, &fixture.state.voxels));
         assert_eq!(brush.spin, Spin::Deg90);
-        assert!(brush.orientation_key(KeyCode::KeyF, true, &camera, &agenda.model));
+        assert!(brush.orientation_key(KeyCode::KeyF, true, &camera, &fixture.state.voxels));
         assert!(brush.dragging());
-        let after = brush.preview(&camera, &agenda.model, HOLD);
+        let after = brush.preview(&camera, &fixture.state.voxels, HOLD);
         assert_eq!(after.pose.spin, Spin::Deg90);
         assert_ne!(after.pose.base, Face::NegZ);
         assert_eq!(before.area, after.area);
         assert_ne!(before.symbol, after.symbol);
-        assert_eq!(brush.release(&camera, &mut agenda, HOLD).unwrap(), 12);
-        assert_eq!(agenda.advance(HOLD + 30).unwrap(), 12);
+        assert_eq!(fixture.release(&mut brush, &camera, HOLD).unwrap(), 12);
+        assert_eq!(fixture.advance(HOLD + 30).unwrap(), 12);
         assert!(
             after
                 .area
                 .unwrap()
                 .cells()
-                .all(|cell| agenda.model.symbol_at(cell) == after.symbol)
+                .all(|cell| fixture.state.voxels.symbol_at(cell) == after.symbol)
         );
     }
 
@@ -757,34 +808,35 @@ mod tests {
         edit.set(IVec3::new(-1, 2, 0), Symbol::cube(22)).unwrap();
         edit.publish();
         let origin = DVec3::new(-0.1, -1., 0.8);
-        assert_eq!(pick(&model, origin, DVec3::Y).unwrap().0.y, 2);
-        let hit = pick(&model, DVec3::new(-0.1, 0.5, 2.), -DVec3::Z).unwrap();
+        assert_eq!(pick(&model.snapshot(), origin, DVec3::Y).unwrap().0.y, 2);
+        let hit = pick(&model.snapshot(), DVec3::new(-0.1, 0.5, 2.), -DVec3::Z).unwrap();
         assert_eq!((hit.0, hit.1), (IVec3::NEG_X, IVec3::Z));
         assert!((hit.2.z - 0.1).abs() < 1e-8);
     }
     #[test]
     fn side_contact_stays_single_without_motion_and_removal_is_delayed() {
-        let mut a = Agenda::new(VoxelModel::empty());
-        let mut edit = a.model.begin_edit();
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
         let cell = IVec3::new(-1, -1, -1);
         edit.set(cell, Symbol::cube(21)).unwrap();
         edit.publish();
+        let mut a = Fixture::new(model);
         let mut cam = Camera::new(DVec3::ZERO);
         cam.position = DVec3::new(-0.06, -1., -0.03);
         cam.look_at((cell.as_dvec3() + DVec3::splat(0.5)) / 8.);
         let mut b = Brush::default();
         b.wheel(1);
-        b.press(&cam, &a.model, 1);
-        let rect = b.preview(&cam, &a.model, 15).area.unwrap();
+        b.press(&cam, &a.state.voxels, 1);
+        let rect = b.preview(&cam, &a.state.voxels, 15).area.unwrap();
         assert_eq!((rect.lo, rect.hi), (cell - IVec3::Y, cell - IVec3::Y));
         b.cancel();
         b.wheel(1);
-        b.press(&cam, &a.model, 16);
-        assert_eq!(b.release(&cam, &mut a, 17).unwrap(), 1);
+        b.press(&cam, &a.state.voxels, 16);
+        assert_eq!(a.release(&mut b, &cam, 17).unwrap(), 1);
         assert_eq!(a.advance(46).unwrap(), 0);
-        assert!(!a.model.symbol_at(cell).is_air());
+        assert!(!a.state.voxels.symbol_at(cell).is_air());
         assert_eq!(a.advance(47).unwrap(), 1);
-        assert!(a.model.symbol_at(cell).is_air());
+        assert!(a.state.voxels.symbol_at(cell).is_air());
         b.wheel(1);
         assert_eq!(b.tool, Tool::Hand);
     }
@@ -800,42 +852,55 @@ mod tests {
         )
         .unwrap();
         edit.publish();
-        let mut a = Agenda::new(model);
+        let mut a = Fixture::new(model);
         let mut camera = Camera::new(DVec3::ZERO);
         camera.position = DVec3::new(0.05, -2., 1.);
         let aim = |x, y, z| DVec3::new(x, y, z) / 8.;
         let mut b = Brush::default();
         camera.look_at(aim(0.5, 0.5, 0.));
-        assert!(b.preview(&camera, &a.model, 0).area.is_none());
+        assert!(b.preview(&camera, &a.state.voxels, 0).area.is_none());
         b.wheel(1);
-        b.press(&camera, &a.model, 0);
+        b.press(&camera, &a.state.voxels, 0);
         camera.look_at(aim(3.5, 2.5, 0.));
-        assert_eq!(b.preview(&camera, &a.model, 11).area.unwrap().volume(), 1);
         assert_eq!(
-            b.preview(&camera, &a.model, 12).area.unwrap().size(),
+            b.preview(&camera, &a.state.voxels, 11)
+                .area
+                .unwrap()
+                .volume(),
+            1
+        );
+        assert_eq!(
+            b.preview(&camera, &a.state.voxels, 12).area.unwrap().size(),
             IVec3::new(4, 3, 1)
         );
-        assert_eq!(b.release(&camera, &mut a, 13).unwrap(), 12);
+        assert_eq!(a.release(&mut b, &camera, 13).unwrap(), 12);
         assert_eq!(a.advance(42).unwrap(), 0);
         assert_eq!(a.advance(43).unwrap(), 12);
         b.cycle_plane();
-        b.press(&camera, &a.model, 44);
+        b.press(&camera, &a.state.voxels, 44);
         camera.look_at(aim(6.5, 2.5, 5.));
-        let wall = b.preview(&camera, &a.model, 60).area.unwrap().size();
+        let wall = b.preview(&camera, &a.state.voxels, 60).area.unwrap().size();
         assert!(wall.z > 1 && wall.y == 1);
         b.wheel(3);
         assert_eq!(
-            b.preview(&camera, &a.model, 60).area.unwrap().size(),
+            b.preview(&camera, &a.state.voxels, 60).area.unwrap().size(),
             wall + IVec3::Y * 3
         );
         b.cycle_plane();
         assert!(!b.dragging());
         camera.look_at(aim(-3.5, 2.5, 0.));
-        b.press(&camera, &a.model, 61);
+        b.press(&camera, &a.state.voxels, 61);
         b.wheel(4);
-        assert_eq!(b.preview(&camera, &a.model, 75).area.unwrap().size().z, 5);
+        assert_eq!(
+            b.preview(&camera, &a.state.voxels, 75)
+                .area
+                .unwrap()
+                .size()
+                .z,
+            5
+        );
         b.cancel();
-        assert_eq!(b.release(&camera, &mut a, 76).unwrap(), 0);
+        assert_eq!(a.release(&mut b, &camera, 76).unwrap(), 0);
         b.cycle_plane();
         assert_eq!(b.plane, Plane::Auto);
     }

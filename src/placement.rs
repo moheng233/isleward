@@ -24,12 +24,14 @@ impl Action {
     }
 }
 
+#[derive(Clone)]
 pub struct Change {
     pub cell: IVec3,
     pub before: Symbol,
     pub after: Symbol,
 }
 
+#[derive(Clone)]
 pub struct Modification {
     action: Action,
     start: u64,

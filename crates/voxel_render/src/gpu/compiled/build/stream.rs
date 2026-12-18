@@ -32,11 +32,21 @@ impl StreamPlan {
         id: bootstarp_render::scene::LogicalEntityId,
         edit: &voxel::model::PreparedEdit,
     ) -> Self {
-        let source = edit.candidate().clone();
+        Self::for_successor(id, edit.base(), edit.candidate()).expect("prepared edit lineage")
+    }
+
+    pub fn for_successor(
+        id: bootstarp_render::scene::LogicalEntityId,
+        base: &Arc<ModelVersion>,
+        source: &Arc<ModelVersion>,
+    ) -> Option<Self> {
+        if !source.follows(base) {
+            return None;
+        }
         let mut pages = Vec::new();
         let mut removed = Vec::new();
         let mut layout = Vec::new();
-        for (key, page) in patch_plan(edit.base(), &source) {
+        for (key, page) in patch_plan(base, source) {
             let all = page.layout.unwrap();
             if all.is_empty() {
                 removed.push(key);
@@ -47,13 +57,13 @@ impl StreamPlan {
                 pages.push((key, page.chunks));
             }
         }
-        Self {
-            source,
+        Some(Self {
+            source: source.clone(),
             pages,
             removed,
             layout: Some(layout),
-            predecessor: Some((id.0, edit.base().clone())),
-        }
+            predecessor: Some((id.0, base.clone())),
+        })
     }
 }
 

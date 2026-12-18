@@ -1,14 +1,30 @@
-# 项目状态与 GPU Scene 路线图
+# 项目状态与空间实体重构路线图
 
-2026-12-17 · 评估基线 `master@2565689` · [游戏设计](docs/DESIGN.md) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
+2026-12-18 · 重构前基线 `master@2c26efd` · [游戏设计](docs/DESIGN.md) · [部件与 ECS](docs/CONTENT.md#part-ecs) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
 
-**下一项：分离资产目录、不可变几何和实例，用百台独立载具验证 GS1。** 每台可独立建造、改装、损毁、修复和删除。先保证跨资产零共享时能按变更更新，再测渲染器能自动识别多少重复几何。百台共用一个快照的探针只作对照，不代表实际船队的共享率。
+**下一项：把权威逻辑从工坊中分离，让空间实体拥有结构。** 第一个可玩目标是在移动空岛上砍树，停手后树逐渐回血，恢复后可再次砍击直至砍倒。树始终是部件；回收满血树的 ECS 运行实体不移除部件，也不重建它的网格。
 
-工坊已经能按变更编译体素，刚体运动不触发几何重编。现在限制世界规模的是几何归属和更新粒度。保留现有 GPU 编译器、直接光栅前端和工坊入口，先解决页引用与独立编辑，再建设页池、运动组和层级可见性。只扩展现有基准，不恢复独立实验渲染器。
+<a id="structure-roadmap"></a>
 
-## 当前进度
+## 空间实体重构：实施顺序
 
-单实体编译与绘制约 **80%–90%**，场景核心架构（GS1–GS3）约 **30%–40%**，完整产品目标（GS0–GS6）约 **20%–30%**。这些是按剩余工程复杂度估算的范围，不按行数或阶段平均计算。**七个阶段均未满足全部退出条件。**
+Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保留单一工坊、离屏基准、CPU 权威体素与 GPU 增量编译器。每阶段保持上一阶段可运行，新增负载不替换原对照。当前只冻结契约与基线，后续条目不是已实现功能。
+
+| 阶段 | 交付内容 | 退出条件 |
+|---|---|---|
+| 0 · 契约与基线 | [结构版本](docs/DESIGN.md#structure-version)、[可选运行实体](docs/CONTENT.md#part-ecs)、[双管线发布](docs/GPU_SCENE.md#structure-publish) | [重构前回放](#phase0)可复跑，区分行为断言、图像证据和设备计时 |
+| 1 · LogicWorld | 空间实体接管 `Agenda` 中的 `VoxelModel`，工坊输入改发命令；同一权威入口供交互、基准和 headless 使用 | 固定刻不依赖窗口与 GPU；同一命令流在无显示、不同帧率下的受理、生效和终态一致，保留现有编辑回归 |
+| 2 · PartModel 与结构事务 | 稳定身份、局部挂接、空间索引、不可变快照和增量；协调体素候选与部件差量 | 无运行实体也能查占用、精确拾取；纯部件编辑沿用体素快照；混合提交、撤销、冲突与失败不留半笔结果 |
+| 3 · RenderScene | 受控 Extract、资产与实例、父运动组、统一场景选版；体素和部件共享视图与 G-Buffer | 两侧分别注入迟到或失败，画面保持完整旧代；仅部件变更不重编体素，旧回执不串代 |
+| 4 · 森林 | 首个部件是树。工坊生成森林，按局部实例页共享网格，支持增删、剔除与整岛移动 | 1 / 100 / 1,000 / 10,000 / 100,000 棵分别记录实例字节、网格、上传、批次、CPU/GPU 帧时；满血树的运行实体数为零，移动不逐树上传 |
+| 5 · 砍树 | 工具命中、按需激活、伤害、回血、回收、致毁提交及表现清除 | 跑通[树的生命周期](docs/CONTENT.md#tree-lifecycle)，覆盖并发首击、再激活、离开视野、存读档、旧消息迟到和拆除冲突 |
+| 6 · 常驻设备与规模 | 用有独立运行状态和活动子件的设备反查通用性，再扩至多岛与独立船队 | 同型号设备不串状态，调参继承兼容状态，父运动不重写固定件；再按下列 GS1 零共享与局部重复两组负载验收 |
+
+树干的占用与拾取形状、砍伐参数、支撑失效、产物和重新种植规则在对应玩法落地前确认。不要把这些规则隐含在模型、着色器或 ECS 的存续条件里。
+
+## GPU Scene 专项进度
+
+以下保留 `2565689` 时对剩余工程复杂度的估计，不表示当前游戏集成进度。`7d07a5e` 已引入多材质表、着色分桶并移除工坊体素树；尚未接入树木部件。**GS0–GS6 均未满足全部退出条件。**
 
 | 阶段 | 工程估计 | 当前主线可复用 | 距离退出还缺什么 |
 |---|---:|---|---|
@@ -20,13 +36,13 @@
 | GS5 流式与特殊视图 | 10% | 跨帧构建、取消和候选准备 | 常驻粗级、自动预取、独立视图预算、远程视频、工程视图和跨域切换 |
 | GS6 产品验收 | 0% | 有开发设备上的局部测量方法 | 两张目标显卡的联合负载、编辑至呈现、显存峰值与正常速度视觉评审 |
 
-## 实施顺序与验收
+## GPU Scene 专项依赖与验收
 
 以下五步按依赖排序，不替代 GS0–GS6 的正式退出条件。GS0 的测量工作贯穿各步：先在现有基准中复现问题，固定资产版本、输入、镜头和计量边界，再改生产代码。每次扩充负载都保留上一版可复跑的对照。
 
-### 1. 独立资产、几何引用与实例分离（先做 GS1）
+### 1. 独立资产、几何引用与实例分离（GS1）
 
-目前 [ResidentEntity](crates/voxel_render/src/gpu/compiled/mod.rs#L116-L130) 同时持有源版本、几何页目录和绘制状态。[工坊](src/workshop.rs#L369-L425) 只提交一个实体；底层支持多个实体，但按实体 ID 分别规划编译。CPU 共享 `Arc<ModelVersion>` 不会让 GPU 自动共享几何。
+目前 [ResidentEntity](crates/voxel_render/src/gpu/compiled/mod.rs#L118-L132) 同时持有源版本、几何页目录和绘制状态。[工坊](src/workshop.rs#L370-L428) 只提交一个实体；底层支持多个实体，但按实体 ID 分别规划编译。CPU 共享 `Arc<ModelVersion>` 不会让 GPU 自动共享几何。
 
 - **资产**各自持有不可变源版本、局部几何页目录和材料映射上下文。游戏层不指定共享关系。蓝图 ID、revision 数字都不能证明几何等价；同一快照只是一条可选快路径。
 - **实例**持有独立身份、世代、资产引用和姿态。绘制包与实例变换解耦；移动只更新变换和空间信息，不复制局部几何。
@@ -44,7 +60,7 @@
 | 只改其中一台 | 仅编译受影响的 Chunk8 及必要邻域；其余 99 台的版本和几何不变，未改页不重复分配 |
 | 删除最先创建的实例，再复用槽位 | 其他引用者可继续绘制；旧句柄不能命中新实例，最后一个引用消失后按完成证明回收 |
 | 同蓝图分别打印，逐台改装直至全部分叉 | 每台独立提交，未改页仍可复用；同蓝图不同内容不串用几何，记录分叉全过程的峰值与延迟 |
-| 受控对照：1 → 2 → 10 → 100 份相同工坊模型，分别测独立快照与共用同一快照 | 同布局、同编译语义的自动复用对照中，两组百台都只编译 4,310 块，唯一宏页 27 个；沿用当前记录布局时活动图元缓冲 196,192 B，实例和索引另计 |
+| 受控对照：1 → 2 → 10 → 100 份相同工坊模型，分别测独立快照与共用同一快照 | 同版、同输入、同布局、同编译语义下，开启自动复用后两组百台的实编块、唯一宏页和活动图元字节均须等于单份独立冷编译；实例和索引另计。旧工坊的 4,310 块、27 页、196,192 B 只适用于 `2565689` |
 | 注入容量不足、取消和过期回执 | 保持完整旧版，不串材、不漏页；重试后与独立冷重建一致 |
 
 ### 2. 全局几何页与事务发布（GS1 / GS2）
@@ -90,7 +106,7 @@
 | 入口 | 用途 |
 |---|---|
 | `cargo run --locked --release --bin isleward` | 第一人称工坊；`--example workshop` 是同一入口 |
-| `cargo run --locked --release --example workshop -- --window-check` | 窗口和交互回归；离屏画面可另用 `--capture-dir`、`--capture-ao`、`--capture-transactions`，各指定新目录 |
+| `cargo run --locked --release --example workshop -- --window-check` | 窗口和交互回归；离屏画面可另用 `--capture-dir`、`--capture-ao`、`--capture-materials`、`--capture-transactions`，各指定新目录 |
 | `cargo run --locked --release --example benchmark` | 默认最多两帧在途，测无独立 GPU 查询的离屏吞吐；可选 `--size`、`--aa`、`--no-ssao`、`--jsonl` |
 | `cargo run --locked --release --example benchmark -- --gpu-timing --rounds 3` | 单帧在途，独立校准场景 GPU 时间；校准失败不报告 GPU 分位数 |
 
@@ -102,7 +118,50 @@
 
 ## 基线数据与测量边界
 
-### 工坊正式基准
+<a id="phase0"></a>
+
+### Phase 0 · 无树工坊（2026-12-18）
+
+`2c26efd`，`rustc 1.102.0-nightly (a27f10be2 2026-12-13)`，Apple M4 / Metal，Release，2560×1440，SSAO + SMAA 1x。使用此提交的锁文件、[工坊模型](src/workshop/yard.rs)、[取景与事务](src/workshop/audit.rs)和[基准输入](examples/benchmark/main.rs#L88-L128)。只在工坊模型相同的对照中比较绝对计数。后续森林场景另列，不能用新增树木的负载替换本组。
+
+```sh
+set -e
+cargo test --locked --release -p isleward -p voxel_render --lib -- --test-threads=1
+cargo test --locked --release -p isleward --example benchmark -- --test-threads=1
+cargo test --locked --release -p voxel_render --lib packed_gather_ -- --ignored --test-threads=1
+cargo run --locked --release --example workshop -- --window-check
+mkdir -p reports
+out=$(mktemp -d reports/phase0.XXXXXX)
+export LC_ALL=C
+for mode in dir transactions materials ao; do
+    cargo run --locked --release --example workshop -- "--capture-$mode" "$out/$mode"
+    cat "$out/$mode/"*.ppm | shasum -a 256
+done
+cargo run --locked --release --example benchmark -- --rounds 3 --jsonl > "$out/throughput.jsonl"
+cargo run --locked --release --example benchmark -- --rounds 3 --gpu-timing --jsonl > "$out/timing.jsonl"
+```
+
+**行为。** 默认测试 32 + 84 + 12 项通过；3 项默认忽略，其中 2 项真实 GPU Gather 测试单独通过，`vulkan_summary_matches_cpu` 因本机缺少配套 Vulkan loader/ICD 未运行。窗口回放 1280×800，17 项选择、73 种实心状态，旋转、放置、拆除后版本 3。笔刷回放终态版本 6。独立事务回放第 1 刻受理放置 256 格，31 刻生效；40 刻请求拆除，50 刻致毁抢占中间 64 格，55 刻重复致毁受理 0 格；70 刻仅余 64 格，110 刻清空，版本 4。逐刻核对权威内容和已绘制版本。
+
+**取景。** 两次独立回放，四组 35 帧逐文件一致，2560×1440 RGB8 sRGB。每组按含扩展名的完整文件名 ASCII 升序拼接 P6 文件计算 SHA-256；仅用于同环境复查输入与输出，不是跨设备画质门槛，不能替代[正常速度视觉评审](docs/RENDERING.md#visual-acceptance)。
+
+| 组 | 帧 | SHA-256 |
+|---|---:|---|
+| dir | 13 | `f5777a178dea08be72964d2928a9fc2f1555e4ebc7d86c1d542a1092bcca3c70` |
+| transactions | 8 | `b08db5f800577199a0dfb76d549d6e71b157caedbd4edd87af25dde4ecb62c23` |
+| materials | 7 | `23d66d11d5234479b3622ad067ea27c733401870f5e8e53d33a8f4a8e436e6a3` |
+| ao | 7 | `43482c04f6df6552290e9a27e1f1560ea48989e784d40d1863e8750196394eb1` |
+
+**计量。** 各预热 30 帧、3 轮共 900 帧。两组均终态版本 10，22 宏页、3,815 Chunk8、8,150 矩形、624 坡面、140,384 B 活动图元；测量段实编 36 块、输入 230,784 B、编译显式等待 0 次。工作区预留峰值上界 100,259,508 B，不是整机显存。
+
+| 独立运行的指标（ms） | 样本 | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|
+| 双帧在途，无独立查询，提交返回间隔 | 899 | 1.906 | 2.112 | 2.469 |
+| 单帧在途，已校准 `scene_gpu` | 900 | 1.856 | 1.933 | 2.037 |
+
+双帧离屏吞吐 524.177 帧/秒，不含呈现。单帧 `scene_gpu` 从 G-Buffer 到 AA 结束，不含编译、HUD 和呈现。两者不是单笔编辑延迟，也不代表目标 Vulkan 独显成绩。
+
+### 历史工坊正式基准（含体素树）
 
 `2565689` · Apple M4 / Metal · Release · 2560×1440 · SSAO + SMAA 1x。预热 30 帧后测 3 轮，每轮静止 60 帧、环绕 120 帧、编辑 120 帧。编辑段放置 256 格、请求拆除 256 格，并对重叠的 64 格发起破坏。
 

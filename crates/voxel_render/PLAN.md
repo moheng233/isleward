@@ -1,6 +1,6 @@
 # voxel_render — 网格实现契约
 
-后续工作以 [GPU Scene](../../GPU_SCENE.md) 和 [项目状态](../../STATUS.md) 为准。现行体素渲染入口为 [GpuScene](src/gpu/compiled/mod.rs) 与 [VoxelView](src/gpu/pipeline.rs)。以下 MeshCell 设计契约仅作历史记录，旧实现、测试与专用命令已移除。
+后续工作以 [GPU Scene](../../docs/GPU_SCENE.md) 和 [项目状态](../../STATUS.md) 为准。现行体素渲染入口为 [GpuScene](src/gpu/compiled/mod.rs) 与 [VoxelView](src/gpu/pipeline.rs)。以下 MeshCell 设计契约仅作历史记录，旧实现、测试与专用命令已移除。
 
 ## 1. 目标与已冻结决策
 
@@ -46,17 +46,17 @@
 8. **新增全局调度器**。`MeshScheduler`（网格化）与 `RenderScheduler`（渲染）双向反馈，异步网格化；游戏层通过实体注册/注销/编辑通知交互。
 9. **调度器为手写管理器，手动调度**。游戏不直接使用 ECS 调度；hecs World 仅作实体/组件存储。`MeshScheduler`/`RenderScheduler` 是普通管理器结构体，由游戏层手动调用其 `tick`/`begin_frame`/`end_frame` 等方法驱动；每实体渲染状态用 hecs 组件承载。bootstarp_ecs 后续重构时调度器不受影响。
 10. **继续使用工作区 `voxel` crate**。废弃 voxelis 迁移计划；渲染层接口保持与 `voxel::ModelVersion`/`ChangeJournal` 对齐。
-11. **空岛动态性**。空岛不是静态的，也是可移动/旋转的空间实体；渲染管线与载具同构处理。
+11. **空岛动态性**。渲染管线与载具共用空间变换接口。按[现行基座规则](../../docs/PHYSICS.md#bases)，天然重力空岛只能主动平移、永不旋转；旋转覆盖由载具和岛上动件验证。
 12. **旧代优先可见**。已有区域重建时继续绘制旧 active generation；首次流入区域先绘制占位 LOD，数据就绪后异步升级。
 13. **网络同步边界**。游戏层完成体素数据同步/差分应用后调用 `register_entity`/`notify_edit`；渲染管线不直接感知网络。
-14. **装饰管线预留**。在 `entity_renderer` 中预留装饰组件字段与渲染钩子，当前版本只渲染体素。
+14. **部件管线预留**。在 `entity_renderer` 中预留部件列表字段与渲染钩子，当前版本只渲染体素。
 15. **超小型实体实例化**。仅数个体素的实体合并到全局小实体池，用实例化渲染共享矩形数据，减少独立 buffer 开销。
 
 ### 1.3 不属于本计划的内容
 
 - 网络协议、体素差分格式和空间实体兴趣管理（`bootstarp_net` 负责）。
 - 碰撞求解器本身。碰撞可读取 `voxel` 中的 CPU 表面 IR。
-- 装饰管线的具体实现（仅预留接口）。
+- 部件管线的具体实现（仅预留接口）。
 - 完整 OIT、复杂透明排序算法和级联阴影算法。
 - 整个 `bootstarp_render` ECS 六阶段框架的重写。调度器为手写管理器，不依赖 bootstarp_ecs 的 system 调度（bootstarp_ecs 后续也会重构）。
 
@@ -137,7 +137,7 @@ crates/voxel_render/src/
 │   ├── mesh.rs             # 【新增】MeshScheduler（手写管理器）
 │   ├── render.rs           # 【新增】RenderScheduler（手写管理器）
 │   └── feedback.rs         # 【新增】双向反馈通道
-├── entity_renderer.rs      # 【新增】实体注册/注销/编辑通知 API，装饰管线钩子
+├── entity_renderer.rs      # 【新增】实体注册/注销/编辑通知 API，部件管线钩子
 ├── shaders/
 │   ├── rect_pull.wgsl      # 【新增】矩形解码 → GBuffer
 │   ├── template_mesh.wgsl  # 【新增】预展开三角形 → GBuffer
@@ -155,7 +155,7 @@ crates/voxel_render/src/
 - `MeshScheduler`：普通管理器结构体（自有状态 `MeshSchedulerState`），由游戏层在客户端 tick（如 30Hz）中手动按序调用 `mesh_intake()` → `mesh_dispatch()` → `mesh_finalize()`。
 - `RenderScheduler`：普通管理器结构体（自有状态 `RenderSchedulerState`），由游戏层在主线程渲染帧中手动按序调用 `entity_cull()` → `lod_select()` → `gpu_upload()` → `draw_submit()`。
 - 每实体渲染状态组件（hecs 仅作存储）：
-  - 逻辑侧：`VoxelEntity { model: Arc<VoxelModel>, profile: MergeProfile, dirty: bool, last_synced_revision: u64 }` + `DecorationList`（预留）。
+  - 逻辑侧：`VoxelEntity { model: Arc<VoxelModel>, profile: MergeProfile, dirty: bool, last_synced_revision: u64 }` + `PartList`（预留）。
   - 渲染侧：`RenderVoxelEntity { transform: Mat4, profile: MergeProfile, active_buffers: Option<GpuEntityBuffers>, building_buffers: Option<GpuEntityBuffers>, lod_level: LodLevel, visible: bool }`。
 - 逻辑→渲染同步：由游戏层在固定同步点手动把 `VoxelEntity` + `Transform` 拷贝/派生为 `RenderVoxelEntity`（同步窗口由游戏层管理器决定，不依赖 Extract 框架机制）。
 
@@ -785,7 +785,7 @@ Phase H：骨架扩写为 spatial_entities_demo（多实体 + 调度器），删
 1. MeshScheduler（手写管理器：`mesh_intake`/`mesh_dispatch`/`mesh_finalize` 方法，游戏层手动调用）。
 2. RenderScheduler（手写管理器：`entity_cull`/`lod_select`/`gpu_upload`/`draw_submit` 方法，游戏层手动调用）。
 3. 双向反馈通道。
-4. 实体注册/注销/编辑通知 API；预留装饰管线钩子。
+4. 实体注册/注销/编辑通知 API；预留部件管线钩子。
 5. 多实体 Demo（空岛/载具/门，支持编辑/移动）：在 Phase D 的 `rect_demo` 骨架上扩写为 `spatial_entities_demo`，接入 MeshScheduler/RenderScheduler 双向反馈与多实体管理，**不另起炉灶**。
 6. 删除旧模块：`bake.rs`、`cache.rs`（旧 MeshCache）、`encode.rs`、`mesh_types.rs`、`cpu/strips.rs`、`cpu/cache.rs` 条带路径；同时删除 v1 示例 `bootstarp_demo.rs` 与纯 CPU 的 `model_demo.rs`（其神谕自检角色由 `cpu` 链路测试承接）。
 7. 更新 `lib.rs` re-export 与文档。
@@ -950,7 +950,7 @@ cargo run -p voxel_render --example spatial_entities_demo
 - 多空间实体（动态空岛/载具/门）渲染正确，Transform 变化实时反映。
 - `spatial_entities_demo` 不再自己管理每 tile 顶点/索引缓冲。
 - 旧 `TileMesh`、`FaceRect`、`TILE_SIZE`、条带路径和 direct draw 路径已删除或仅存在于明确标记的测试 oracle 中。
-- `DESIGN.md`、crate 文档和示例描述与实际所有权一致。
+- [游戏设计](../../docs/DESIGN.md)、crate 文档和示例描述与实际所有权一致。
 
 后续每次实现提交都应在提交说明中标注：
 

@@ -20,7 +20,7 @@ const WHITE: Color = [0.91, 0.96, 1., 1.];
 const MUTED: Color = [0.44, 0.61, 0.70, 1.];
 const CORAL: Color = [1., 0.28, 0.12, 1.];
 const BLACK: Color = [0.003, 0.009, 0.014, 0.73];
-const NAMES: [&str; 3] = ["空手", "放置", "拆除"];
+const NAMES: [&str; 4] = ["空手", "放置", "拆除", "部件"];
 const LIBRARY_WIDTH: f32 = 780.;
 const LIBRARY_HEIGHT: f32 = 452.;
 const METER_HEIGHT: f32 = 172.;
@@ -84,11 +84,11 @@ impl Viewport {
             (self.h - LIBRARY_HEIGHT) / 2.,
         ]
     }
-    fn hover(self, mouse: [f32; 2]) -> Option<Choice> {
+    fn hover(self, mouse: [f32; 2], tool: Tool) -> Option<Choice> {
         let [left, top] = self.library_origin();
         let x = mouse[0] / self.scale - left;
         let y = mouse[1] / self.scale - top;
-        choices()
+        choices(tool)
             .find(|(_, [u, v, w, h])| (*u..*u + *w).contains(&x) && (*v..*v + *h).contains(&y))
             .map(|p| p.0)
     }
@@ -107,11 +107,15 @@ pub(super) struct State {
     menu: bool,
     over: Option<Choice>,
     captured: bool,
+    forest: bool,
+    part: Option<fittings::Kind>,
+    spin: Spin,
+    removing: bool,
     active: usize,
     message: Option<String>,
 }
 impl State {
-    pub fn new(h: &Workshop, preview: Preview, editable: usize) -> Self {
+    pub fn new(h: &Workshop, preview: Preview, editable: usize, hint: Option<String>) -> Self {
         let view = Viewport::new(&h.camera);
         let b = &h.brush;
         let message = if b.dragging() {
@@ -124,10 +128,15 @@ impl State {
                         ("向内", "拆除")
                     };
                     let s = r.size();
-                    format!(
+                    let mut label = format!(
                         "{} × {} × {}    {direction} {} 层    {action} {editable} 格",
                         s.x, s.y, s.z, s[axis]
-                    )
+                    );
+                    if let Some(note) = hint {
+                        label.push_str("    ");
+                        label.push_str(&note);
+                    }
+                    label
                 }
                 _ => "超出操作范围".into(),
             })
@@ -135,6 +144,8 @@ impl State {
             h.notice
                 .filter(|(t, _)| *t > h.tick)
                 .map(|(_, s)| s.to_owned())
+                .or(hint)
+                .or_else(|| h.trees.as_ref()?.label(&h.camera, h.hit()?.0))
         };
         Self {
             view,
@@ -146,9 +157,17 @@ impl State {
             form: b.form,
             orientation: preview.pose,
             menu: h.menu,
-            over: if h.menu { view.hover(h.mouse) } else { None },
+            over: if h.menu {
+                view.hover(h.mouse, b.tool)
+            } else {
+                None
+            },
             captured: h.captured,
-            active: h.state.active().len(),
+            forest: h.trees.as_ref().is_some_and(|o| o.close_up.is_none()),
+            part: h.catalog.as_ref().map(|_| h.parts.selected),
+            spin: h.parts.spin,
+            removing: h.parts.removing,
+            active: h.states.iter().map(|s| s.active().len()).sum(),
             message,
         }
     }
@@ -255,8 +274,9 @@ impl Canvas<'_> {
 enum Choice {
     Material(usize),
     Shape(Form),
+    Part(fittings::Kind),
 }
-fn choices() -> impl Iterator<Item = (Choice, [f32; 4])> {
+fn choices(tool: Tool) -> impl Iterator<Item = (Choice, [f32; 4])> {
     let stride = (LIBRARY_WIDTH - 60. + 8.) / MATERIALS.len() as f32;
     let mat = (0..MATERIALS.len()).map(move |i| {
         (
@@ -270,12 +290,22 @@ fn choices() -> impl Iterator<Item = (Choice, [f32; 4])> {
             [30. + i as f32 * 184., 224., 168., 148.],
         )
     });
+    let parts = fittings::Kind::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| (Choice::Part(kind), [30. + i as f32 * 244., 97., 232., 246.]));
     mat.chain(shapes)
+        .chain(parts)
+        .filter(move |(c, _)| matches!(c, Choice::Part(_)) == (tool == Tool::Part))
 }
 pub(super) fn click(h: &mut Workshop) {
-    match Viewport::new(&h.camera).hover(h.mouse) {
+    match Viewport::new(&h.camera).hover(h.mouse, h.brush.tool) {
         Some(Choice::Material(i)) => h.brush.material = i,
         Some(Choice::Shape(form)) => h.brush.form = form,
+        Some(Choice::Part(kind)) => {
+            h.parts.choose(kind);
+            h.notice = None;
+        }
         None => {}
     }
 }
@@ -283,12 +313,18 @@ pub(super) fn check_clicks(h: &mut Workshop, ctx: &mut Context) -> GameResult {
     let view = Viewport::new(&h.camera);
     let [left, top] = view.library_origin();
     let mut reached = std::collections::BTreeSet::new();
-    assert_eq!(choices().count(), MATERIALS.len() + Form::ALL.len());
-    for (choice, [u, v, w, a]) in choices() {
+    let tool = h.brush.tool;
+    let expected = if tool == Tool::Part {
+        fittings::Kind::ALL.len()
+    } else {
+        MATERIALS.len() + Form::ALL.len()
+    };
+    assert_eq!(choices(tool).count(), expected);
+    for (choice, [u, v, w, a]) in choices(tool) {
         let x = (left + u + w * 0.5) * view.scale;
         let y = (top + v + a * 0.5) * view.scale;
         h.mouse_motion_event(ctx, x, y, 0., 0.)?;
-        assert_eq!(view.hover(h.mouse), Some(choice));
+        assert_eq!(view.hover(h.mouse, tool), Some(choice));
         h.mouse_button_down_event(ctx, MouseButton::Left, x, y)?;
         match choice {
             Choice::Shape(form) => {
@@ -317,10 +353,47 @@ pub(super) fn check_clicks(h: &mut Workshop, ctx: &mut Context) -> GameResult {
                 assert_eq!(h.preview().symbol, first);
             }
             Choice::Material(i) => assert_eq!(h.brush.material, i),
+            Choice::Part(kind) => assert_eq!(h.parts.selected, kind),
         }
     }
-    assert!(reached.into_iter().eq(1..voxel::STATE_COUNT as u8));
+    if tool != Tool::Part {
+        assert!(reached.into_iter().eq(1..voxel::STATE_COUNT as u8));
+    }
     Ok(())
+}
+
+fn part_card(c: &mut Canvas, kind: fittings::Kind, x: f32, y: f32) {
+    let iron = [0.14, 0.24, 0.32, 1.];
+    let brass = [1., 0.56, 0.065, 1.];
+    let mut block = |dx, dy, w, h, color| c.rect([x + dx, y + dy, w, h], color, 2.);
+    match kind {
+        fittings::Kind::Cargo => {
+            block(-61., -39., 122., 78., [0.66, 0.24, 0.05, 1.]);
+            block(-59., -39., 118., 16., [0.95, 0.41, 0.08, 1.]);
+            for dy in [-27., 32.] {
+                block(-62., dy, 124., 8., iron);
+            }
+            for dx in [-51., 40.] {
+                block(dx, -39., 11., 79., MUTED);
+            }
+            block(-10., -33., 20., 20., brass);
+        }
+        fittings::Kind::Beacon => {
+            block(-8., -17., 16., 66., MUTED);
+            block(-34., 41., 68., 14., iron);
+            block(-27., 35., 54., 7., brass);
+            block(-21., -56., 42., 44., iron);
+            block(-17., -49., 34., 30., TEAL);
+            block(-10., -46., 6., 24., WHITE);
+        }
+        fittings::Kind::Oak => {
+            block(-9., -15., 18., 70., [0.58, 0.25, 0.09, 1.]);
+            block(-51., -29., 92., 47., [0.12, 0.38, 0.10, 1.]);
+            block(-63., -40., 55., 42., [0.28, 0.59, 0.10, 1.]);
+            block(7., -36., 51., 47., [0.21, 0.48, 0.06, 1.]);
+            block(-29., -61., 61., 50., [0.45, 0.73, 0.13, 1.]);
+        }
+    }
 }
 
 fn library(c: &mut Canvas, b: &State) {
@@ -343,9 +416,61 @@ fn library(c: &mut Canvas, b: &State) {
     c.rect([x, y + 7., LIBRARY_WIDTH, LIBRARY_HEIGHT], BLACK, 18.);
     c.rect([x, y, LIBRARY_WIDTH, LIBRARY_HEIGHT], INK, 18.);
     c.rect([x + 30., y + 26., 5., 23.], TEAL, 2.);
-    c.text(x + 50., y + 37., 24., WHITE, "建造库");
+    c.text(
+        x + 50.,
+        y + 37.,
+        24.,
+        WHITE,
+        if b.tool == Tool::Part {
+            "部件库"
+        } else {
+            "建造库"
+        },
+    );
     let close = c.text.line(16., "松开 Tab 关闭");
     c.line(x + 750. - close.width, y + 37., MUTED, close);
+    if b.tool == Tool::Part {
+        for (choice, [u, v, w, a]) in choices(b.tool) {
+            let Choice::Part(kind) = choice else {
+                unreachable!()
+            };
+            let (l, t) = (x + u, y + v);
+            let selected = b.part == Some(kind);
+            if selected {
+                c.rect([l - 2., t - 2., w + 4., a + 4.], TEAL, 11.);
+            }
+            c.rect(
+                [l, t, w, a],
+                if b.over == Some(choice) { HOVER } else { TILE },
+                9.,
+            );
+            let cx = l + w * 0.5;
+            part_card(c, kind, cx, t + 85.);
+            c.center(
+                cx,
+                t + 174.,
+                22.,
+                if selected { TEAL } else { WHITE },
+                kind.name(),
+            );
+            c.center(cx, t + 211., 15., MUTED, kind.description());
+        }
+        c.text(
+            x + 30.,
+            y + 381.,
+            17.,
+            WHITE,
+            "左键选择部件    右键放置    R 旋转    X 切换拆除",
+        );
+        c.text(
+            x + 30.,
+            y + 415.,
+            16.,
+            MUTED,
+            "也可以在场景中瞄准现有部件，单击左键吸取配置",
+        );
+        return;
+    }
     c.text(x + 30., y + 82., 17., TEAL, "01   材质");
     c.text(x + 194., y + 82., 17., WHITE, MATERIALS[mat].1);
     c.text(x + 30., y + 195., 17., TEAL, "02   形状");
@@ -354,12 +479,13 @@ fn library(c: &mut Canvas, b: &State) {
         let pose = c.text.line(17., &pose_name(b.orientation));
         c.line(x + 750. - pose.width, y + 195., TEAL, pose);
     }
-    for (choice, [u, v, w, a]) in choices() {
+    for (choice, [u, v, w, a]) in choices(b.tool) {
         let l = x + u;
         let t = y + v;
         let selected = match choice {
             Choice::Material(i) => b.material == i,
             Choice::Shape(form) => b.form == form,
+            Choice::Part(_) => unreachable!(),
         };
         if selected {
             c.rect([l - 2., t - 2., w + 4., a + 4.], TEAL, 9.);
@@ -370,6 +496,7 @@ fn library(c: &mut Canvas, b: &State) {
             7.,
         );
         match choice {
+            Choice::Part(_) => unreachable!(),
             Choice::Material(i) => {
                 let material = MATERIALS[i].0;
                 let [r, g, b] = material.color;
@@ -457,7 +584,11 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
     let Viewport { w, h, .. } = c.view;
     let x = w / 2.;
     let y = h / 2.;
-    let accent = if b.tool == Tool::Remove { CORAL } else { TEAL };
+    let accent = if b.tool == Tool::Remove || (b.tool == Tool::Part && b.removing) {
+        CORAL
+    } else {
+        TEAL
+    };
     c.rect([22., 22., 235., 40.], INK, 7.);
     c.rect([35., 34., 5., 16.], accent, 2.);
     c.text(50., 42., 19., WHITE, "体素工坊");
@@ -501,16 +632,23 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
     }
     let bar = h - 78.;
     let help = match b.tool {
+        Tool::Hand if b.forest => {
+            "B 部件工具   H 林岛   T 种树或移除   滚轮切换工具   R 复位   Esc 释放"
+        }
         Tool::Hand => "滚轮切换工具   O 环境光遮蔽   L 线框   R 复位   Esc 释放鼠标",
         Tool::Place if b.dragging => "滚轮增减层数    松开右键放置    左键取消",
         Tool::Remove if b.dragging => "滚轮增减层数    松开右键拆除    左键取消",
         Tool::Place => "右键放置    按住拖动框选、滚轮调厚度    Tab 建造库",
         Tool::Remove => "右键拆除    按住拖动框选、滚轮调深度    R 复位",
+        Tool::Part if b.removing => "右键拆除部件    X 切换放置    左键吸取    Tab 部件库",
+        Tool::Part => "右键放置    R 旋转    左键吸取    X 切换拆除    Tab 部件库",
     };
-    c.banner(bar - 24., 438., 15., MUTED, help);
-    c.rect([x - 219., bar, 438., 54.], INK, 10.);
-    for (i, title) in NAMES.iter().enumerate() {
-        let left = x - 212. + i as f32 * 144.;
+    let count = if b.part.is_some() { 4 } else { 3 };
+    let width = count as f32 * 144. + 6.;
+    c.banner(bar - 24., width, 15., MUTED, help);
+    c.rect([x - width / 2., bar, width, 54.], INK, 10.);
+    for (i, title) in NAMES[..count].iter().enumerate() {
+        let left = x - width / 2. + 7. + i as f32 * 144.;
         let selected = i == b.tool as usize;
         c.rect(
             [left, bar + 6., 136., 42.],
@@ -532,12 +670,41 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
                 bar + 27.,
                 22.,
                 tint,
-                if i == 0 { "/" } else { "−" },
+                match i {
+                    0 => "/",
+                    3 => "B",
+                    _ => "−",
+                },
             );
         }
         c.center(left + 86., bar + 27., 18., tint, title);
     }
-    if b.tool != Tool::Hand {
+    if b.tool == Tool::Part {
+        c.rect([w - 224., 22., 202., 82.], INK, 7.);
+        c.text(
+            w - 209.,
+            45.,
+            18.,
+            accent,
+            if b.removing {
+                "拆除部件"
+            } else {
+                "放置部件"
+            },
+        );
+        if b.removing {
+            c.text(w - 209., 79., 16., WHITE, "瞄准部件后按右键");
+        } else if let Some(kind) = b.part {
+            c.text(w - 209., 79., 17., WHITE, kind.name());
+            c.right(
+                w - 37.,
+                79.,
+                16.,
+                MUTED,
+                &format!("转角 {}°", b.spin as u16 * 90),
+            );
+        }
+    } else if b.tool != Tool::Hand {
         c.rect([w - 224., 22., 202., 40.], INK, 7.);
         c.text(w - 209., 42., 18., accent, "V");
         c.text(w - 179., 42., 17., WHITE, b.plane);
@@ -575,12 +742,16 @@ mod tests {
 
     #[test]
     fn embedded_font_rasterizes_the_hud_without_fallback() {
-        let chars: std::collections::BTreeSet<_> =
-            concat!(include_str!("mod.rs"), include_str!("panel.rs"))
-                .chars()
-                .filter(|c| !c.is_ascii())
-                .chain('!'..='~')
-                .collect();
+        let chars: std::collections::BTreeSet<_> = concat!(
+            include_str!("mod.rs"),
+            include_str!("panel.rs"),
+            include_str!("forest.rs"),
+            include_str!("fittings.rs")
+        )
+        .chars()
+        .filter(|c| !c.is_ascii())
+        .chain('!'..='~')
+        .collect();
         let mut text = workshop_text();
         let mut antialiased = false;
         for ch in chars {
@@ -617,11 +788,17 @@ mod tests {
         for (w, h) in [(1120, 720), (1280, 800), (2560, 1440), (720, 1080)] {
             camera.resize(w, h);
             let view = Viewport::new(&camera);
-            assert_eq!(choices().count(), 17);
-            for (choice, [u, v, width, height]) in choices() {
+            assert_eq!(choices(Tool::Place).count(), 17);
+            assert_eq!(choices(Tool::Part).count(), 3);
+            for (choice, [u, v, width, height]) in choices(Tool::Place).chain(choices(Tool::Part)) {
+                let tool = if matches!(choice, Choice::Part(_)) {
+                    Tool::Part
+                } else {
+                    Tool::Place
+                };
                 let x = w as f32 / 2. + (u + width / 2. - 390.) * view.scale;
                 let y = h as f32 / 2. + (v + height / 2. - 226.) * view.scale;
-                assert_eq!(view.hover([x, y]), Some(choice));
+                assert_eq!(view.hover([x, y], tool), Some(choice));
             }
         }
     }
@@ -642,6 +819,10 @@ mod tests {
             menu,
             over: None,
             captured: true,
+            forest: false,
+            part: None,
+            spin: Spin::Deg0,
+            removing: false,
             active: 1,
             message: Some("128 × 8 × 32".into()),
         }

@@ -15,8 +15,8 @@ fn boundary(tick: u64) -> Duration {
     Duration::new(tick / HZ, ((tick % HZ * 1_000_000_000).div_ceil(HZ)) as u32)
 }
 
-pub struct Publication {
-    pub snapshot: SpatialSnapshot,
+pub struct Publication<S = SpatialSnapshot> {
+    pub snapshot: S,
     pub receipts: Vec<Receipt>,
     pub outcomes: Vec<Outcome>,
 }
@@ -28,19 +28,39 @@ pub struct Receipt {
 }
 
 type Inbox = SyncSender<(Instant, Command)>;
-type Mailbox = Arc<Mutex<Option<Publication>>>;
+type Mailbox<S> = Arc<Mutex<Option<Publication<S>>>>;
 
-pub struct Realtime {
+pub struct Realtime<S = SpatialSnapshot> {
     inbox: Option<Inbox>,
     outstanding: usize,
-    latest: Mailbox,
+    latest: Mailbox<S>,
     worker: Option<JoinHandle<Result<(), String>>>,
 }
 
 impl Realtime {
-    pub fn start(mut world: LogicWorld, target: SpatialId) -> Self {
+    pub fn start(world: LogicWorld, target: SpatialId) -> Self {
+        Self::spawn(world, move |world| {
+            world.snapshot(target).ok_or("missing projection target")
+        })
+    }
+}
+
+impl Realtime<Vec<SpatialSnapshot>> {
+    pub fn start_scene(world: LogicWorld) -> Self {
+        Self::spawn(world, |world| Ok(world.snapshots()))
+    }
+}
+
+impl<S> Realtime<S> {
+    fn spawn(
+        mut world: LogicWorld,
+        project: impl Fn(&LogicWorld) -> Result<S, &'static str> + Send + 'static,
+    ) -> Self
+    where
+        S: Send + 'static,
+    {
         let (tx, rx) = mpsc::sync_channel(CAPACITY);
-        let latest = Mailbox::default();
+        let latest = Mailbox::<S>::default();
         let output = latest.clone();
         let worker = thread::spawn(move || {
             let epoch = Instant::now();
@@ -67,7 +87,7 @@ impl Realtime {
                     commands.push(command);
                 }
                 let report = world.step_commands(commands.drain(..))?;
-                let snapshot = world.snapshot(target).ok_or("missing projection target")?;
+                let snapshot = project(&world)?;
                 let mut slot = output.lock().unwrap();
                 let mut receipts = slot
                     .as_mut()
@@ -119,7 +139,7 @@ impl Realtime {
         }
     }
 
-    pub fn poll(&mut self) -> Result<Option<Publication>, String> {
+    pub fn poll(&mut self) -> Result<Option<Publication<S>>, String> {
         if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
             self.join()?;
             return Err("logic thread stopped".into());
@@ -140,13 +160,17 @@ impl Realtime {
     }
 }
 
-impl Drop for Realtime {
+impl<S> Drop for Realtime<S> {
     fn drop(&mut self) {
         if let Err(error) = self.join() {
             eprintln!("{error}");
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/multi_entity.rs"]
+mod multi_entity_tests;
 
 #[cfg(test)]
 mod tests {

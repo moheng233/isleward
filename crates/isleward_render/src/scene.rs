@@ -1,6 +1,6 @@
 use crate::{
-    Camera, Material, SceneStats, Vertex,
-    parts::{Assets, Page, Pages, PartStats, Patch, StageError},
+    Camera, Material, MeshLod, PartPageSize, SceneStats, Vertex,
+    parts::{Assets, MeshSource, Page, Pages, PartStats, Patch, Projection, StageError},
 };
 use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use glam::{DMat4, DVec3};
@@ -102,6 +102,8 @@ pub struct RenderScene {
     retired: VecDeque<Retired>,
     frame: u64,
     budget: u64,
+    cull_parts: bool,
+    part_lod: bool,
     stats: PartStats,
 }
 
@@ -111,6 +113,15 @@ impl RenderScene {
         queue: &wgpu::Queue,
         materials: &[Material],
     ) -> Result<Self, String> {
+        Self::with_part_page_size(device, queue, materials, PartPageSize::M16)
+    }
+
+    pub fn with_part_page_size(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &[Material],
+        size: PartPageSize,
+    ) -> Result<Self, String> {
         let voxels =
             GpuScene::with_materials(device, queue, materials).map_err(|e| e.to_string())?;
         Ok(Self {
@@ -118,7 +129,7 @@ impl RenderScene {
             queue: queue.clone(),
             voxels,
             pipeline: None,
-            assets: Assets::default(),
+            assets: Assets::new(size),
             active: BTreeMap::new(),
             requested: BTreeMap::new(),
             tick: 0,
@@ -127,6 +138,8 @@ impl RenderScene {
             retired: VecDeque::new(),
             frame: 0,
             budget: 256 << 20,
+            cull_parts: true,
+            part_lod: true,
             stats: PartStats::default(),
         })
     }
@@ -139,24 +152,62 @@ impl RenderScene {
         self.voxels.retry_failed();
     }
 
+    pub fn set_part_culling(&mut self, enabled: bool) {
+        self.cull_parts = enabled;
+    }
+
+    pub fn set_part_lod(&mut self, enabled: bool) {
+        self.part_lod = enabled;
+    }
+
     pub fn register_mesh(
         &mut self,
         definition: &PartType,
         vertices: &[Vertex],
         indices: &[u32],
     ) -> Result<(), String> {
-        let bytes = size_of_val(vertices) as u64 + size_of_val(indices) as u64;
-        if bytes > self.budget.saturating_sub(self.stats.resident_bytes()) {
+        self.register_mesh_lods(definition, vertices, indices, &[])
+    }
+
+    pub fn register_mesh_lods(
+        &mut self,
+        definition: &PartType,
+        vertices: &[Vertex],
+        indices: &[u32],
+        coarser: &[MeshLod<'_>],
+    ) -> Result<(), String> {
+        self.register_asset(definition, MeshSource::Rigid(vertices, indices, coarser))
+    }
+
+    pub fn register_tree(&mut self, definition: &PartType) -> Result<(), String> {
+        self.register_tree_with_encoding(definition, crate::PieceEncoding::Compact)
+    }
+
+    pub fn register_tree_with_encoding(
+        &mut self,
+        definition: &PartType,
+        encoding: crate::PieceEncoding,
+    ) -> Result<(), String> {
+        self.register_asset(definition, MeshSource::tree(encoding))
+    }
+
+    fn register_asset(
+        &mut self,
+        definition: &PartType,
+        source: MeshSource<'_>,
+    ) -> Result<(), String> {
+        if source.bytes() > self.budget.saturating_sub(self.stats.resident_bytes()) {
             self.drop_previews();
         }
         let remaining = self.budget.saturating_sub(self.stats.resident_bytes());
-        let bytes = self
+        let (bytes, levels) = self
             .assets
-            .register(&self.device, definition, vertices, indices, remaining)?;
+            .register(&self.device, definition, source, remaining)?;
         self.pipeline
             .get_or_insert_with(|| PartPipeline::new(&self.device, self.voxels.parent_layout()));
         self.stats.mesh_bytes += bytes;
         self.stats.meshes += 1;
+        self.stats.mesh_levels += levels;
         self.stats.peak_bytes = self.stats.peak_bytes.max(self.stats.resident_bytes());
         Ok(())
     }
@@ -268,6 +319,7 @@ impl RenderScene {
         let old = self.active.get(&id).map(|a| (&a.content.parts, &a.pages));
         let patch = Patch::build(
             &self.device,
+            self.pipeline.as_ref(),
             &self.assets,
             old,
             target,
@@ -336,7 +388,7 @@ impl RenderScene {
     fn retain_active(
         &mut self,
         frame: &Frame<'_>,
-        camera: DVec3,
+        camera: &Camera,
         projection: DMat4,
     ) -> Result<(), String> {
         self.stream = None;
@@ -350,8 +402,21 @@ impl RenderScene {
             })
             .collect();
         self.voxels
-            .prepare(&self.device, &self.queue, &entities, camera, projection)
-            .map_err(|e| e.to_string())
+            .prepare(
+                &self.device,
+                &self.queue,
+                &entities,
+                camera.position,
+                projection,
+            )
+            .map_err(|e| e.to_string())?;
+        for (id, resident) in &mut self.active {
+            if let Some(e) = frame.get(id) {
+                resident.pose = e.pose;
+            }
+        }
+        self.select_parts(camera, projection);
+        Ok(())
     }
 
     pub fn prepare(
@@ -364,7 +429,7 @@ impl RenderScene {
         let frame = self.extract(tick, states)?;
         self.reap();
         if let Err(error) = self.stage_parts(&frame) {
-            self.retain_active(&frame, camera.position, projection)?;
+            self.retain_active(&frame, camera, projection)?;
             return match error {
                 StageError::Missing(name) => Ok(Publication::WaitingForMesh(name)),
                 StageError::Budget => Err("part instance budget exceeded".into()),
@@ -406,11 +471,38 @@ impl RenderScene {
             camera.position,
             projection,
         ) {
-            self.retain_active(&frame, camera.position, projection)?;
+            self.retain_active(&frame, camera, projection)?;
             return Err(error.to_string());
         }
         self.publish(frame, pending);
+        self.select_parts(camera, projection);
         Ok(pending.map_or(Publication::Current, Publication::WaitingForVoxels))
+    }
+
+    fn select_parts(&mut self, camera: &Camera, projection: DMat4) {
+        self.stats.visible_pages = 0;
+        self.stats.visible_instances = 0;
+        self.stats.lod_instances.fill(0);
+        self.stats.lod_pages.fill(0);
+        self.stats.triangles = 0;
+        for (id, resident) in &mut self.active {
+            if resident.pages.len() == 0 {
+                continue;
+            }
+            let test = self
+                .voxels
+                .parent_bounds_test(LogicalEntityId(id.get()))
+                .expect("published parent");
+            let lod = self
+                .part_lod
+                .then(|| Projection::new(camera, projection, resident.pose));
+            resident.pages.select(
+                &self.assets,
+                lod,
+                |lo, hi| !self.cull_parts || test(lo, hi),
+                &mut self.stats,
+            );
+        }
     }
 
     fn publish(&mut self, frame: Frame<'_>, pending: Option<SpatialId>) {
@@ -489,6 +581,10 @@ impl RenderScene {
     }
     pub fn part_stats(&self) -> PartStats {
         self.stats
+    }
+    fn preview_parent_binding(&self, id: SpatialId) -> Option<&wgpu::BindGroup> {
+        self.active.get(&id)?;
+        self.voxels.parent_binding(LogicalEntityId(id.get()))
     }
     pub fn part_bounds(&self, id: SpatialId) -> Option<(DVec3, DVec3)> {
         self.active.get(&id)?.pages.bounds()

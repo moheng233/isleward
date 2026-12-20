@@ -1,4 +1,5 @@
 use glam::{DMat3, DVec3, IVec3};
+use isleward_flora::{CELL_MM, TRUNK, TreeConfig};
 use voxel::Orientation;
 
 #[cfg(test)]
@@ -13,12 +14,29 @@ pub struct CellBox {
 }
 
 impl CellBox {
+    pub fn intersects_voxels(self, model: &voxel::model::ModelVersion) -> bool {
+        self.min.cmplt(self.max).all() && super::voxel_overlap(model, self)
+    }
+
     pub fn contains(self, cell: IVec3) -> bool {
         self.min.cmple(cell).all() && cell.cmplt(self.max).all()
     }
 
     pub fn intersects(self, other: Self) -> bool {
         self.min.max(other.min).cmplt(self.max.min(other.max)).all()
+    }
+
+    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
+        let min = self.min.max(other.min);
+        let max = self.max.min(other.max);
+        min.cmplt(max).all().then_some(Self { min, max })
+    }
+
+    pub(crate) fn cells(self) -> impl Iterator<Item = IVec3> {
+        let Self { min, max } = self;
+        (min.z..max.z).flat_map(move |z| {
+            (min.y..max.y).flat_map(move |y| (min.x..max.x).map(move |x| IVec3::new(x, y, z)))
+        })
     }
 }
 
@@ -63,6 +81,7 @@ pub struct PartDefinition {
     occupancy: Box<[CellBox]>,
     collision: Box<[MeterBox]>,
     pickup: Option<Box<[MeterBox]>>,
+    tree: Option<TreeConfig>,
 }
 
 impl PartDefinition {
@@ -101,10 +120,55 @@ impl PartDefinition {
             occupancy: occupancy.into_boxed_slice(),
             collision: collision.into_boxed_slice(),
             pickup: pickup.map(Vec::into_boxed_slice),
+            tree: None,
         })
     }
 
+    pub fn default_tree_config(&self) -> Option<TreeConfig> {
+        self.tree
+    }
+
+    pub fn tree(config: TreeConfig) -> Result<Self, String> {
+        let shape = config.shape()?;
+        let cells = |min: IVec3, max: IVec3| CellBox {
+            min: min.div_euclid(IVec3::splat(CELL_MM)),
+            max: (max + IVec3::splat(CELL_MM - 1)).div_euclid(IVec3::splat(CELL_MM)),
+        };
+        let meters = |min: IVec3, max: IVec3| MeterBox {
+            min: min.as_dvec3() / 1000.,
+            max: max.as_dvec3() / 1000.,
+        };
+        let mut occupancy = Vec::with_capacity(TRUNK + shape.crowns.len());
+        let mut collision = Vec::with_capacity(TRUNK);
+        for stem in &shape.stems[..TRUNK] {
+            let width = IVec3::new(stem.radius, stem.radius, 0);
+            let min = stem.start.min(stem.end) - width;
+            let max = stem.start.max(stem.end) + width;
+            occupancy.push(cells(min, max));
+            collision.push(meters(min, max));
+        }
+        let mut pickup = collision.clone();
+        for crown in shape.crowns {
+            let core = crown.radii / 2;
+            occupancy.push(cells(crown.center - core, crown.center + core));
+            let foliage = crown.radii * 2 / 3;
+            pickup.push(meters(crown.center - foliage, crown.center + foliage));
+        }
+        let mut data = Self::new(
+            shape.size_cells,
+            shape.root_cell,
+            occupancy,
+            collision,
+            Some(pickup),
+        )?;
+        data.tree = Some(config);
+        Ok(data)
+    }
+
     pub fn place(&self, target: IVec3, orientation: Orientation) -> Result<Attachment, String> {
+        if self.tree.is_some() && orientation != Orientation::default() {
+            return Err("tree attachment is fixed; use the local yaw parameter".into());
+        }
         let frame = Frame::new(self.size, orientation);
         let grip = frame
             .cells(
@@ -141,6 +205,14 @@ impl PartDefinition {
             min: at.origin,
             max: at.origin + frame.size,
         }
+    }
+
+    pub fn placement_occupancy(
+        &self,
+        target: IVec3,
+        orientation: Orientation,
+    ) -> Result<impl Iterator<Item = CellBox>, String> {
+        Ok(self.occupancy(self.place(target, orientation)?))
     }
 
     pub(crate) fn occupancy(&self, at: Attachment) -> impl Iterator<Item = CellBox> {

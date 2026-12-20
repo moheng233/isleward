@@ -1,5 +1,9 @@
 use crate::{
-    logic::{EditCommand, LogicWorld, Pose, SpatialSnapshot, realtime::Realtime},
+    logic::{
+        EditCommand, LogicWorld, Pose, SpatialId, SpatialSnapshot, StructureCommand,
+        pick::{self, Hit, HitTarget},
+        realtime::Realtime,
+    },
     placement::Action,
 };
 use bootstarp_render::{
@@ -30,9 +34,12 @@ use voxel::{
 mod audit;
 mod brush;
 mod capture;
+mod fittings;
+pub mod forest;
 mod overlay;
 mod panel;
 mod performance;
+mod tree;
 mod yard;
 
 const MATERIALS: [(Material, &str); 13] = [
@@ -51,11 +58,12 @@ const MATERIALS: [(Material, &str); 13] = [
     (Material::solid(32, [0.52, 0.62, 0.67]), "雾灰"),
 ];
 
-const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --window-check]; F6 cycles AA";
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F6 cycles AA";
 
 enum Mode {
     WindowCheck,
     Capture(audit::Capture, PathBuf),
+    Tree(Option<PathBuf>, Vec<String>),
 }
 
 fn parse_args(
@@ -64,8 +72,20 @@ fn parse_args(
     let usage = || BootError::Config(USAGE.into());
     let mut mode = None;
     let mut aa = None;
+    let mut overrides = Vec::new();
     while let Some(flag) = args.next() {
         let name = flag.to_str().ok_or_else(usage)?;
+        if name == "--set" {
+            let pair = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .ok_or_else(usage)?;
+            if !pair.contains('=') {
+                return Err(usage());
+            }
+            overrides.push(pair);
+            continue;
+        }
         if name == "--aa" {
             if aa.is_some() {
                 return Err(BootError::Config("duplicate --aa".into()));
@@ -86,18 +106,32 @@ fn parse_args(
             mode = Some(Mode::WindowCheck);
             continue;
         }
+        if name == "--tree" {
+            mode = Some(Mode::Tree(None, Vec::new()));
+            continue;
+        }
+        let dir = args.next().ok_or_else(usage)?;
+        if dir.to_string_lossy().starts_with("--") {
+            return Err(usage());
+        }
+        if name == "--capture-tree" {
+            mode = Some(Mode::Tree(Some(dir.into()), Vec::new()));
+            continue;
+        }
         let capture = match name {
+            "--capture-forest" => audit::Capture::Forest,
             "--capture-dir" => audit::Capture::Brush,
             "--capture-transactions" => audit::Capture::Transactions,
             "--capture-ao" => audit::Capture::Occlusion,
             "--capture-materials" => audit::Capture::Materials,
             _ => return Err(usage()),
         };
-        let dir = args.next().ok_or_else(usage)?;
-        if dir.to_string_lossy().starts_with("--") {
-            return Err(usage());
-        }
         mode = Some(Mode::Capture(capture, dir.into()));
+    }
+    if let Some(Mode::Tree(_, params)) = &mut mode {
+        *params = overrides;
+    } else if !overrides.is_empty() {
+        return Err(usage());
     }
     Ok((mode, aa.unwrap_or_default()))
 }
@@ -113,10 +147,20 @@ fn gpu_error(error: impl std::fmt::Debug) -> BootError {
 pub fn run() -> GameResult {
     bootstarp_render::profile::start();
     let (mode, aa) = parse_args(std::env::args_os().skip(1))?;
-    let window_check = match mode {
+    let window_check = matches!(mode, Some(Mode::WindowCheck));
+    let planted = match mode {
         Some(Mode::Capture(capture, dir)) => return audit::run(&dir, capture, aa),
-        Some(Mode::WindowCheck) => true,
-        None => false,
+        Some(Mode::Tree(dir, overrides)) => {
+            let planted = tree::Planted::load(tree::Planting::CloseUp(&overrides))
+                .map_err(BootError::Config)?;
+            if let Some(dir) = dir {
+                return audit::run(&dir, audit::Capture::Tree(Box::new(planted)), aa);
+            }
+            planted
+        }
+        None | Some(Mode::WindowCheck) => {
+            tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?
+        }
     };
     let (config, events) = ContextBuilder::new("workshop", "isleward")
         .window_mode(
@@ -135,6 +179,7 @@ pub fn run() -> GameResult {
             s.height.max(1),
             aa,
             !window_check,
+            Some(planted),
         );
         host.meter = Some(performance::Meter::default());
         host.check = window_check.then_some(0);
@@ -176,13 +221,18 @@ impl PixelScroll {
 
 enum Driver {
     Replay(LogicWorld),
-    Live(Realtime),
+    Live(Realtime<Vec<SpatialSnapshot>>),
 }
 
 pub struct Workshop {
     check: Option<u64>,
+    trees: Option<tree::Oaks>,
+    catalog: Option<fittings::Catalog>,
+    parts: fittings::PartTool,
+    guides: Option<overlay::Cache>,
     driver: Driver,
-    state: SpatialSnapshot,
+    deck_id: SpatialId,
+    states: Vec<SpatialSnapshot>,
     brush: Brush,
     camera: Camera,
     tick: u64,
@@ -206,7 +256,7 @@ impl Workshop {
         h: u32,
         aa: AntiAliasing,
     ) -> Self {
-        Self::with_clock(device, format, w, h, aa, false)
+        Self::with_clock(device, format, w, h, aa, false, None)
     }
 
     fn with_clock(
@@ -216,27 +266,42 @@ impl Workshop {
         h: u32,
         aa: AntiAliasing,
         live: bool,
+        planted: Option<tree::Planted>,
     ) -> Self {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
         let target = RenderView::new(device, format, w, h, aa);
-        let mut world = LogicWorld::default();
-        let id = world
-            .spawn(yard::yard(), Pose::IDENTITY)
-            .expect("valid yard");
-        let state = world.snapshot(id).unwrap();
+        let (mut world, id, trees) = if let Some(planted) = planted {
+            (planted.world, planted.id, Some(planted.trees))
+        } else {
+            let mut world = LogicWorld::default();
+            let id = world
+                .spawn(yard::yard(), Pose::IDENTITY)
+                .expect("valid yard");
+            (world, id, None)
+        };
+        let catalog = trees.as_ref().map(|oaks| {
+            fittings::Catalog::register(&mut world, &oaks.kind).expect("valid workshop fittings")
+        });
+        let states = world.snapshots();
+        let tick = states[0].tick;
         let driver = if live {
-            Driver::Live(Realtime::start(world, id))
+            Driver::Live(Realtime::start_scene(world))
         } else {
             Driver::Replay(world)
         };
         let mut host = Self {
             check: None,
+            trees,
+            catalog,
+            parts: fittings::PartTool::default(),
+            guides: None,
             driver,
-            state,
+            deck_id: id,
+            states,
             brush: Brush::default(),
             camera,
-            tick: 0,
+            tick,
             captured: false,
             menu: false,
             wireframe: false,
@@ -253,6 +318,10 @@ impl Workshop {
     }
     fn home(&mut self) {
         self.brush.cancel();
+        if let Some(config) = self.trees.as_ref().and_then(|trees| trees.close_up) {
+            tree::Oaks::frame(config, &mut self.camera);
+            return;
+        }
         self.camera.position = DVec3::new(0.3, -3.75, 1.62);
         self.camera.look_at(DVec3::new(0.03, 0.3, 0.));
     }
@@ -260,9 +329,13 @@ impl Workshop {
         if repeat {
             return Ok(());
         }
-        if self
-            .brush
-            .orientation_key(key, self.captured || self.menu, &self.camera, &self.state)
+        if self.brush.tool == Tool::Place
+            && self.brush.orientation_key(
+                key,
+                self.captured || self.menu,
+                &self.camera,
+                &self.states[self.target_index()],
+            )
         {
             return Ok(());
         }
@@ -271,11 +344,35 @@ impl Workshop {
                 self.menu = false;
                 self.grab(ctx, false)?;
             }
-            KeyCode::Tab if self.captured && self.brush.tool == Tool::Place => {
+            KeyCode::Tab
+                if self.captured && matches!(self.brush.tool, Tool::Place | Tool::Part) =>
+            {
                 self.grab(ctx, false)?;
                 self.menu = true;
             }
-            KeyCode::KeyV if self.captured && self.brush.tool != Tool::Hand => {
+            KeyCode::KeyB if self.captured && self.catalog.is_some() => {
+                self.brush.cancel();
+                self.brush.tool = Tool::Part;
+                self.parts.removing = false;
+                self.notice = None;
+            }
+            KeyCode::KeyX if self.captured && self.brush.tool == Tool::Part => {
+                self.parts.removing = !self.parts.removing;
+                self.notice = None;
+            }
+            KeyCode::KeyR if self.captured && self.brush.tool == Tool::Part => {
+                if !self.parts.removing {
+                    self.parts.spin = Orientation {
+                        spin: self.parts.spin,
+                        ..Orientation::default()
+                    }
+                    .rotate()
+                    .spin;
+                }
+            }
+            KeyCode::KeyV
+                if self.captured && matches!(self.brush.tool, Tool::Place | Tool::Remove) =>
+            {
                 self.brush.cycle_plane()
             }
             KeyCode::F3 => self.meter = self.meter.is_none().then(performance::Meter::default),
@@ -289,7 +386,107 @@ impl Workshop {
             KeyCode::KeyL => self.wireframe = !self.wireframe,
             KeyCode::KeyO => self.target.view.ao_enabled = !self.target.view.ao_enabled,
             KeyCode::KeyR if self.captured => self.home(),
+            KeyCode::KeyH
+                if self.trees.as_ref().is_some_and(|o| o.close_up.is_none()) && !self.menu =>
+            {
+                self.brush.cancel();
+                forest::visit(&mut self.camera);
+            }
+            KeyCode::KeyT
+                if self.captured && !self.brush.dragging() && self.brush.tool != Tool::Part =>
+            {
+                self.edit_oak()?
+            }
             _ => {}
+        }
+        Ok(())
+    }
+    fn deck(&self) -> &SpatialSnapshot {
+        self.states
+            .iter()
+            .find(|s| s.id == self.deck_id)
+            .expect("workshop deck")
+    }
+
+    fn hit(&self) -> Option<(&SpatialSnapshot, Hit)> {
+        pick::pick_scene(
+            &self.states,
+            self.camera.position,
+            self.camera.forward(),
+            16.,
+        )
+    }
+
+    fn target_index(&self) -> usize {
+        self.brush
+            .owner()
+            .or_else(|| self.hit().map(|(s, _)| s.id))
+            .and_then(|id| self.states.binary_search_by_key(&id, |s| s.id).ok())
+            .unwrap_or(0)
+    }
+
+    fn part_aim(&self) -> Result<fittings::Aim, &'static str> {
+        let catalog = self.catalog.as_ref().ok_or("部件库不可用")?;
+        let (state, hit) = self.hit().ok_or("超出操作范围")?;
+        self.parts.aim(catalog, state, hit.target)
+    }
+
+    fn sample_part(&mut self) {
+        let part = pick::pick_scene(
+            &self.states,
+            self.camera.position,
+            self.camera.forward(),
+            16.,
+        )
+        .and_then(|(s, hit)| match hit.target {
+            HitTarget::Part(key) => s.parts.get(key),
+            HitTarget::Voxel { .. } => None,
+        });
+        let sampled = part
+            .zip(self.catalog.as_ref())
+            .is_some_and(|(p, c)| self.parts.sample(c, p));
+        self.notice = Some((
+            self.tick + 50,
+            if sampled {
+                "已吸取部件"
+            } else {
+                "请瞄准部件"
+            },
+        ));
+    }
+
+    fn edit_oak(&mut self) -> GameResult {
+        let Some(trees) = &self.trees else {
+            return Ok(());
+        };
+        let request = self
+            .hit()
+            .ok_or("请瞄准草地或树木")
+            .and_then(|(target, _)| forest::edit(&trees.kind, &self.camera, target));
+        self.submit_part(request)
+    }
+
+    fn submit_part(&mut self, request: Result<StructureCommand, &'static str>) -> GameResult {
+        let command = match request {
+            Ok(command) => command,
+            Err(message) => {
+                self.notice = Some((self.tick + 90, message));
+                return Ok(());
+            }
+        };
+        if let Driver::Live(live) = &mut self.driver {
+            let queued = live.submit(command).map_err(BootError::Generic)?;
+            self.notice = Some((
+                self.tick + 30,
+                if queued {
+                    "正在编辑部件"
+                } else {
+                    "编辑队列已满，请重试"
+                },
+            ));
+        } else {
+            let count = self.replay_tick(self.tick, Some(command.into()))?;
+            self.accepted(count);
         }
         Ok(())
     }
@@ -329,20 +526,20 @@ impl Workshop {
         cells: impl IntoIterator<Item = IVec3>,
     ) -> GameResult<usize> {
         let command = EditCommand {
-            target: self.state.id,
+            target: self.deck_id,
             action,
             material,
             cells: cells.into_iter().collect(),
         };
-        self.replay_tick(tick, Some(command))
+        self.replay_tick(tick, Some(command.into()))
     }
 
     pub fn model(&self) -> &ModelVersion {
-        &self.state.voxels
+        &self.deck().voxels
     }
 
     pub fn published_revision(&self) -> Option<u64> {
-        self.renderer.as_ref()?.published_revision(self.state.id)
+        self.renderer.as_ref()?.published_revision(self.deck_id)
     }
 
     pub fn scene_stats(&self) -> Option<SceneStats> {
@@ -353,12 +550,23 @@ impl Workshop {
         self.replay_tick(tick, None).map(|_| ())
     }
 
-    fn install(&mut self, state: SpatialSnapshot) {
-        self.tick = state.tick;
-        if state.rejected != self.state.rejected {
-            self.notice = Some((self.tick + 160, "体素状态无效，操作已取消"));
+    fn install(&mut self, states: Vec<SpatialSnapshot>) {
+        self.tick = states[0].tick;
+        if states.iter().any(|s| {
+            self.states
+                .binary_search_by_key(&s.id, |old| old.id)
+                .is_ok_and(|i| self.states[i].rejected != s.rejected)
+        }) {
+            self.notice = Some((self.tick + 160, "结构状态无效，操作已取消"));
         }
-        self.state = state;
+        if self
+            .brush
+            .owner()
+            .is_some_and(|id| !states.iter().any(|s| s.id == id))
+        {
+            self.brush.cancel();
+        }
+        self.states = states;
     }
 
     // Selection previews may be drawn at S before the button is released at S.
@@ -367,13 +575,17 @@ impl Workshop {
             return Err(BootError::Generic("cannot seek a live world".into()));
         };
         world.advance_before(tick).map_err(BootError::Generic)?;
-        let state = world.snapshot(self.state.id).unwrap();
-        self.install(state);
+        let states = world.snapshots();
+        self.install(states);
         self.tick = tick;
         Ok(())
     }
 
-    fn replay_tick(&mut self, tick: u64, command: Option<EditCommand>) -> GameResult<usize> {
+    fn replay_tick(
+        &mut self,
+        tick: u64,
+        command: Option<crate::logic::Command>,
+    ) -> GameResult<usize> {
         bootstarp_render::profile_zone!("Workshop.Authority");
         let Driver::Replay(world) = &mut self.driver else {
             return Err(BootError::Generic("cannot step a live world".into()));
@@ -382,13 +594,13 @@ impl Workshop {
             return Ok(0);
         }
         world.advance_before(tick).map_err(BootError::Generic)?;
-        let mut report = world.step(command).map_err(BootError::Generic)?;
-        let state = world.snapshot(self.state.id).unwrap();
-        self.install(state);
+        let mut report = world.step_commands(command).map_err(BootError::Generic)?;
+        let states = world.snapshots();
+        self.install(states);
         report
             .accepted
             .pop()
-            .unwrap_or(Ok(0))
+            .map_or(Ok(0), |r| r.map(|a| a.count))
             .map_err(BootError::Generic)
     }
     pub fn finish_profile(&self, d: &wgpu::Device, q: &wgpu::Queue) {
@@ -397,16 +609,33 @@ impl Workshop {
             scene.finish_profile();
         }
     }
-    fn preview(&self) -> Preview {
-        let mut preview = self.brush.preview(&self.camera, &self.state, self.tick);
+    fn preview_at(&self, index: usize) -> Preview {
+        let mut preview = self
+            .brush
+            .preview(&self.camera, &self.states[index], self.tick);
         if !self.captured {
             preview.area = None;
         }
         preview
     }
+
+    fn preview(&self) -> Preview {
+        self.preview_at(self.target_index())
+    }
+
+    fn press(&mut self) {
+        let index = self.target_index();
+        self.brush
+            .press(&self.camera, &self.states[index], self.tick);
+    }
+
     fn release(&mut self) -> GameResult {
         bootstarp_render::profile_zone!("Workshop.EditRequest");
-        let Some(command) = self.brush.release(&self.camera, &self.state, self.tick) else {
+        let index = self.target_index();
+        let Some(command) = self
+            .brush
+            .release(&self.camera, &self.states[index], self.tick)
+        else {
             self.accepted(0);
             return Ok(());
         };
@@ -415,7 +644,7 @@ impl Workshop {
                 self.notice = Some((self.tick + 65, "编辑队列已满，请重试"));
             }
         } else {
-            let n = self.replay_tick(self.tick, Some(command))?;
+            let n = self.replay_tick(self.tick, Some(command.into()))?;
             self.accepted(n);
         }
         Ok(())
@@ -428,12 +657,17 @@ impl Workshop {
         bootstarp_render::profile_zone!("Workshop.Prepare");
         if self.renderer.is_none() {
             let materials = MATERIALS.map(|(material, _)| material);
-            self.renderer = Some(RenderScene::with_materials(d, q, &materials).map_err(gpu_error)?);
+            let mut scene = RenderScene::with_materials(d, q, &materials).map_err(gpu_error)?;
+            if let Some(catalog) = &self.catalog {
+                catalog.meshes(&mut scene).map_err(gpu_error)?;
+            }
+            self.renderer = Some(scene);
         }
         let scene = self.renderer.as_mut().unwrap();
         scene.set_wireframe(self.wireframe);
+        let states: Vec<_> = self.states.iter().collect();
         if let Publication::WaitingForMesh(name) = scene
-            .prepare(self.state.tick, &[&self.state], &self.camera)
+            .prepare(states[0].tick, &states, &self.camera)
             .map_err(gpu_error)?
         {
             return Err(gpu_error(format!("unregistered workshop mesh: {name}")));
@@ -456,16 +690,66 @@ impl Workshop {
             self.published_revision().unwrap_or(0)
         );
         bootstarp_render::profile_plot!("Scene geometry bytes", scene.stats().geometry_bytes);
-        let overlays = {
+        let (previews, part, state) = {
             bootstarp_render::profile_zone!("Workshop.SelectionHUD");
-            let preview = self.preview();
-            let (voxels, editable) = overlay::preview(&self.state, self.tick, &self.brush, preview);
-            let state = panel::State::new(self, preview, editable);
-            let reading = self.meter.as_ref().map(|m| m.reading);
-            OverlayFrame {
-                preview: Some(voxels),
-                hud: Some(self.panel.update(state, reading)),
+            let index = self.target_index();
+            let preview = self.preview_at(index);
+            let target = &self.states[index];
+            let hit = (self.captured
+                && (self.brush.tool == Tool::Part
+                    || (self.brush.tool == Tool::Place
+                        && preview.area.is_none()
+                        && !self.brush.dragging())))
+            .then(|| self.hit())
+            .flatten()
+            .map(|(_, hit)| hit);
+            use overlay::Focus;
+            let focus = match (self.brush.tool, preview.area, hit.map(|h| h.target)) {
+                (Tool::Part, _, Some(hit)) => Some(Focus::Part(self.parts, hit)),
+                (Tool::Place, Some(area), _) if area.volume() <= brush::MAX_CELLS => {
+                    Some(Focus::Brush(area))
+                }
+                (Tool::Place, None, Some(HitTarget::Part(key))) => Some(Focus::Inspect(key)),
+                _ => None,
+            };
+            overlay::Cache::update(&mut self.guides, target, focus, self.catalog.as_ref());
+            let guidance = self.guides.as_ref().map(|c| &c.guidance);
+            let (selected, editable) =
+                overlay::preview(target, self.tick, &self.brush, preview, guidance);
+            let mut previews = vec![selected];
+            for (other, s) in self.states.iter().enumerate() {
+                if other != index && s.active().len() != 0 {
+                    previews.push(
+                        overlay::preview(
+                            s,
+                            self.tick,
+                            &self.brush,
+                            Preview {
+                                area: None,
+                                ..preview
+                            },
+                            None,
+                        )
+                        .0,
+                    );
+                }
             }
+            let label = guidance.and_then(|g| g.label.as_deref());
+            let hint = match (self.brush.tool, hit, label) {
+                (Tool::Part, Some(hit), Some(label)) => {
+                    Some(format!("{label}    {:.2} m", hit.distance))
+                }
+                (Tool::Part, None, _) if self.captured => Some("超出操作范围".into()),
+                _ => label.map(str::to_owned),
+            };
+            let state = panel::State::new(self, preview, editable, hint);
+            (previews, guidance.and_then(|g| g.preview(target)), state)
+        };
+        let reading = self.meter.as_ref().map(|m| m.reading);
+        let overlays = OverlayFrame {
+            previews: &previews,
+            part,
+            hud: Some(self.panel.update(state, reading)),
         };
         self.target
             .submit(scene, &self.camera, view, timing, overlays)
@@ -504,7 +788,13 @@ impl EventHandler for Workshop {
         {
             self.install(publication.snapshot);
             for receipt in publication.receipts {
-                self.accepted(receipt.accepted.map_err(BootError::Generic)?);
+                match receipt.accepted {
+                    Ok(n) => self.accepted(n),
+                    Err(reason) => {
+                        eprintln!("workshop edit rejected: {reason}");
+                        self.notice = Some((self.tick + 90, "操作冲突，请检查选区"));
+                    }
+                }
             }
         }
         let dt = ctx.time.delta;
@@ -595,10 +885,17 @@ impl EventHandler for Workshop {
             self.notice = Some((self.tick + 45, "已取消选区"));
         } else if button == MouseButton::Left && !self.captured {
             self.grab(ctx, true)?;
+        } else if button == MouseButton::Left && self.brush.tool == Tool::Part {
+            self.sample_part();
         } else if self.captured && button == MouseButton::Right {
             self.scroll = PixelScroll::default();
             self.notice = None;
-            self.brush.press(&self.camera, &self.state, self.tick);
+            if self.brush.tool == Tool::Part {
+                let request = self.part_aim().and_then(|aim| aim.command);
+                self.submit_part(request)?;
+            } else {
+                self.press();
+            }
         }
         Ok(())
     }
@@ -668,6 +965,12 @@ mod tests {
         let (mode, aa) = parse(&["--aa", "off", "--window-check"]).unwrap();
         assert!(matches!(mode, Some(Mode::WindowCheck)));
         assert_eq!(aa, AntiAliasing::Off);
+        let (mode, _) = parse(&["--set", "height=5m", "--tree", "--set", "yaw=-90deg"]).unwrap();
+        assert!(
+            matches!(mode, Some(Mode::Tree(None, vars)) if vars == ["height=5m", "yaw=-90deg"])
+        );
+        let (mode, _) = parse(&["--capture-tree", "new"]).unwrap();
+        assert!(matches!(mode, Some(Mode::Tree(Some(dir), _)) if dir == Path::new("new")));
 
         for flag in [
             "--capture-dir",
@@ -694,6 +997,10 @@ mod tests {
             &["--capture-dir"][..],
             &["--capture-dir", "--aa"],
             &["--capture-dir", "out", "--window-check"],
+            &["--set", "seed=12"],
+            &["--tree", "--set", "seed"],
+            &["--capture-tree", "--tree"],
+            &["--tree", "--window-check"],
             &["--aa"],
             &["--aa", "bad"],
             &["--aa", "smaa", "--aa", "fxaa"],

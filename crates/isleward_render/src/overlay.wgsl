@@ -56,7 +56,7 @@ fn corner(i:u32)->vec3f {
     return p;
 }
 @vertex fn world_vs(@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32)->World {
-    let m=items[0u];let obj=items[j];let extent=obj.b.xyz;
+    let obj=items[j];let m=items[u32(obj.c.w)];let extent=obj.b.xyz;
     let axis=i/12u; let side=(i/6u)%2u;
     let uv=quad(i); let p=corner(i);
     var wh=extent.xy;
@@ -89,9 +89,9 @@ fn corner(i:u32)->vec3f {
 @fragment fn world_fs(w:World)->@location(0) vec4f {
     let px=max(fwidth(w.uv),vec2f(0.0001));
     let d=min(w.uv,w.size-w.uv)/px;
-    let grid=abs(fract(w.uv+0.5)-0.5)/px;
     let edge=min(d.x,d.y);
     if w.mode.x>2.5 {
+        let grid=abs(fract(w.uv+0.5)-0.5)/px;
         if edge<1.0 {return vec4f(1.,1.,1.,0.97);}
         if edge<2.8 {return vec4f(w.tint.rgb,1.);}
         if edge<4.0 {return vec4f(0.01,0.04,0.07,0.95);}

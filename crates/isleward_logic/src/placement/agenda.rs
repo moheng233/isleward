@@ -1,7 +1,7 @@
 use super::{Action, IVec3, Modification, Symbol};
 use crate::{
     logic::{Configuration, StructureCommand},
-    part::{Directory, PartChange, PartKey, PartRegistry},
+    part::{Blocks, CellBox, Directory, MAX_BUCKETS, PartChange, PartKey, PartRegistry},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,11 +12,68 @@ use voxel::model::{I3Ops, PreparedEdit};
 mod prepared;
 use prepared::Prepared;
 
+type CellOwners = BTreeMap<[i32; 3], u64>;
+
+#[derive(Default, Clone)]
+struct Owners(BTreeMap<[i32; 3], Arc<CellOwners>>);
+
+impl Owners {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn get(&self, cell: &[i32; 3]) -> Option<&u64> {
+        self.0
+            .get(&IVec3::from_array(*cell).block().to_array())?
+            .get(cell)
+    }
+
+    fn insert(&mut self, cell: [i32; 3], id: u64) {
+        let block = IVec3::from_array(cell).block().to_array();
+        Arc::make_mut(self.0.entry(block).or_default()).insert(cell, id);
+    }
+
+    fn remove(&mut self, cell: &[i32; 3]) {
+        let block = IVec3::from_array(*cell).block().to_array();
+        if let Some(owners) = self.0.get_mut(&block) {
+            Arc::make_mut(owners).remove(cell);
+            if owners.is_empty() {
+                self.0.remove(&block);
+            }
+        }
+    }
+
+    fn any_in(&self, bounds: CellBox, mut test: impl FnMut(IVec3) -> bool) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let blocks = Blocks::from(bounds);
+        let range = [bounds.min.x, i32::MIN, i32::MIN]..[bounds.max.x, i32::MIN, i32::MIN];
+        let mut in_block = |owners: &CellOwners| {
+            owners.range(range.clone()).any(|(&cell, _)| {
+                let cell = IVec3::from_array(cell);
+                bounds.contains(cell) && test(cell)
+            })
+        };
+        if blocks.count() > MAX_BUCKETS {
+            return self
+                .0
+                .range(blocks.x_range())
+                .any(|(&block, owners)| blocks.contains(block.into()) && in_block(owners));
+        }
+        blocks.iter().any(|block| {
+            self.0
+                .get(&block.to_array())
+                .is_some_and(|owners| in_block(owners))
+        })
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Reservations {
     orders: BTreeMap<u64, Arc<Modification>>,
     part_only: BTreeSet<(u64, u64)>,
-    owner: BTreeMap<[i32; 3], u64>,
+    owner: Owners,
     removals: BTreeMap<PartKey, u64>,
     installs: Directory,
 }
@@ -27,7 +84,25 @@ impl Reservations {
     }
 
     pub fn reserved(&self, cell: IVec3) -> bool {
-        self.owner.contains_key(&cell.to_array()) || self.installing_at(cell)
+        self.owner.get(&cell.to_array()).is_some() || self.installing_at(cell)
+    }
+
+    pub fn overlaps(&self, b: CellBox) -> bool {
+        self.owner.any_in(b, |_| true) || self.installs.overlaps(b)
+    }
+
+    pub(crate) fn visit_reserved(&self, bounds: CellBox, mut visit: impl FnMut(IVec3)) {
+        self.owner.any_in(bounds, |cell| {
+            visit(cell);
+            false
+        });
+        self.installs.visit_occupied(bounds, |_, intersection| {
+            intersection.cells().for_each(&mut visit);
+        });
+    }
+
+    pub fn removing(&self, key: PartKey) -> bool {
+        self.removals.contains_key(&key)
     }
 
     fn installing_at(&self, cell: IVec3) -> bool {
@@ -188,17 +263,8 @@ impl Agenda {
         let mut serial = *last;
         for placement in command.install {
             let p = registry.instantiate(&mut serial, placement)?;
-            for b in p.occupancy() {
-                let range = [b.min.x, i32::MIN, i32::MIN]..[b.max.x, i32::MIN, i32::MIN];
-                if self
-                    .reservations
-                    .owner
-                    .range(range)
-                    .any(|(&v, _)| b.contains(v.into()))
-                    || self.reservations.installs.overlaps(b)
-                {
-                    return Err("part space reserved".into());
-                }
+            if p.occupancy().any(|b| self.reservations.overlaps(b)) {
+                return Err("part space reserved".into());
             }
             tx.parts.push(PartChange::Install(p));
         }

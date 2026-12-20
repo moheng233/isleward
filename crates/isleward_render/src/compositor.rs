@@ -1,11 +1,11 @@
-use crate::{OverlayFrame, hud::MaskCursor};
+use crate::{Camera, OverlayFrame, hud::MaskCursor, preview::Guides};
 use bootstarp_render::{
     GameResult,
     profile::{GpuBatch, Pass},
 };
-use glam::{DMat4, DVec3};
+use glam::DMat4;
 use render_view::GBuffer;
-use std::{fmt::Write, sync::OnceLock};
+use std::{fmt::Write, ops::Range, sync::OnceLock};
 use voxel::{SHAPE_COUNT, Shape, ShapeKind, geometry_frame, geometry_kind};
 
 pub(crate) type Item = [[f32; 4]; 4];
@@ -28,17 +28,21 @@ fn shader_source() -> &'static str {
         }
         source.push_str(");\n");
         source.push_str(include_str!("overlay.wgsl"));
+        source.push_str(include_str!("guides.wgsl"));
         source
     })
 }
 
 pub(crate) struct Overlay {
     world: wgpu::RenderPipeline,
+    guides: Guides,
+    hidden: wgpu::RenderPipeline,
+    visible: wgpu::RenderPipeline,
     hud: wgpu::RenderPipeline,
     masks: Storage,
     cursor: MaskCursor,
     data: Vec<Item>,
-    first: u32,
+    world_draws: Vec<Range<u32>>,
     split: u32,
     instances: Storage,
     layout: wgpu::BindGroupLayout,
@@ -103,11 +107,15 @@ impl Overlay {
                 count: None,
             }],
         });
-        let pipeline = |vs, fs, world: bool| {
+        let pipeline = |vs, fs, depth, cull_mode| {
             let groups = [Some(&layout), Some(&layout)];
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label,
-                bind_group_layouts: if world { &groups[..1] } else { &groups },
+                bind_group_layouts: if vs == "hud_vs" {
+                    &groups
+                } else {
+                    &groups[..1]
+                },
                 immediate_size: 0,
             });
             d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -120,17 +128,13 @@ impl Overlay {
                     compilation_options: Default::default(),
                 },
                 primitive: wgpu::PrimitiveState {
-                    cull_mode: world.then_some(wgpu::Face::Back),
+                    cull_mode,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: Some(false),
-                    depth_compare: Some(if world {
-                        wgpu::CompareFunction::GreaterEqual
-                    } else {
-                        wgpu::CompareFunction::Always
-                    }),
+                    depth_compare: Some(depth),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -149,13 +153,17 @@ impl Overlay {
                 cache: None,
             })
         };
+        use wgpu::CompareFunction::{Always, GreaterEqual, Less};
         Self {
-            world: pipeline("world_vs", "world_fs", true),
-            hud: pipeline("hud_vs", "hud_fs", false),
+            world: pipeline("world_vs", "world_fs", GreaterEqual, Some(wgpu::Face::Back)),
+            hud: pipeline("hud_vs", "hud_fs", Always, None),
+            guides: Guides::default(),
+            hidden: pipeline("guide_vs", "hidden_fs", Less, None),
+            visible: pipeline("guide_vs", "visible_fs", GreaterEqual, None),
             masks: Storage::new(d, &layout, 64 * 1024),
             cursor: MaskCursor::default(),
             data: Vec::new(),
-            first: 0,
+            world_draws: Vec::new(),
             split: 0,
             instances: Storage::new(d, &layout, 256 * 1024),
             layout,
@@ -165,14 +173,27 @@ impl Overlay {
         &mut self,
         d: &wgpu::Device,
         q: &wgpu::Queue,
-        eye: DVec3,
+        camera: &Camera,
         projection: DMat4,
         overlays: OverlayFrame<'_>,
     ) -> GameResult {
         self.data.clear();
-        self.first = overlays
-            .preview
-            .map_or(0, |preview| preview.encode(eye, projection, &mut self.data));
+        self.world_draws.clear();
+        self.world_draws.extend(
+            overlays
+                .previews
+                .iter()
+                .map(|preview| preview.encode(camera.position, projection, &mut self.data)),
+        );
+        self.guides = overlays.part.map_or_else(Guides::default, |part| {
+            part.encode(
+                camera.position,
+                projection,
+                [camera.width, camera.height],
+                &mut self.data,
+            )
+        });
+        self.world_draws.retain(|range| !range.is_empty());
         self.split = self.data.len() as u32;
         if let Some(hud) = overlays.hud {
             hud.encode(&mut self.data)?;
@@ -199,7 +220,7 @@ impl Overlay {
         gpu: &mut GpuBatch,
     ) {
         let end = self.data.len() as u32;
-        if end == self.first {
+        if self.world_draws.is_empty() && self.guides.is_empty() && end == self.split {
             return;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -224,8 +245,25 @@ impl Overlay {
         });
         pass.set_pipeline(&self.world);
         pass.set_bind_group(0, &self.instances.bind, &[]);
-        if self.split > self.first {
-            pass.draw(0..36, self.first..self.split);
+        for range in &self.world_draws {
+            pass.draw(0..36, range.clone());
+        }
+        if !self.guides.is_empty() {
+            for pipeline in [&self.hidden, &self.visible] {
+                pass.set_pipeline(pipeline);
+                if !self.guides.cells.is_empty() {
+                    pass.draw(0..36, self.guides.cells.clone());
+                }
+                if !self.guides.frames.is_empty() {
+                    pass.draw(0..72, self.guides.frames.clone());
+                }
+            }
+            if !self.guides.marker.is_empty() {
+                for pipeline in [&self.hidden, &self.visible] {
+                    pass.set_pipeline(pipeline);
+                    pass.draw(0..6, self.guides.marker.clone());
+                }
+            }
         }
         if end > self.split {
             pass.set_pipeline(&self.hud);

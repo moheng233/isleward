@@ -7,23 +7,38 @@ fn brush_preview(
     host: &Workshop,
     preview: Preview,
 ) -> (isleward_render::preview::VoxelPreview<'_>, usize) {
-    overlay::preview(&host.state, host.tick, &host.brush, preview)
+    let state = &host.states[host.target_index()];
+    let info = preview
+        .area
+        .filter(|r| host.brush.tool == Tool::Place && r.volume() <= brush::MAX_CELLS)
+        .map(|r| overlay::Focus::Brush(r).query(state, host.catalog.as_ref()));
+    overlay::preview(state, host.tick, &host.brush, preview, info.as_ref())
+}
+
+fn part_count(h: &Workshop) -> usize {
+    h.states.iter().map(|s| s.parts.len()).sum()
+}
+
+fn woodland(h: &Workshop) -> &SpatialSnapshot {
+    let (state, _) = h.hit().expect("ray to the forest island");
+    assert_eq!(state.pose.translation, forest::CENTER.as_dvec3() / 8.);
+    state
 }
 
 fn check_revision(h: &Workshop, expected: u64) {
     let scene = h.renderer.as_ref().unwrap();
-    assert_eq!(h.state.voxels.version(), expected);
+    assert_eq!(h.deck().voxels.version(), expected);
+    for s in &h.states {
+        assert_eq!(scene.published_structure(s.id), Some(s.structure_revision));
+        assert_eq!(scene.published_revision(s.id), Some(s.voxels.version()));
+    }
     assert_eq!(
-        scene.published_structure(h.state.id),
-        Some(h.state.structure_revision)
-    );
-    assert_eq!(
-        scene.published_revision(h.state.id),
+        scene.published_revision(h.deck_id),
         Some(expected),
         "tick={} candidate={:?} ready={} waves={} compacts={} meter={:?}",
         h.tick,
         scene.planned_revision(),
-        scene.awaiting_commit(h.state.id),
+        scene.awaiting_commit(h.deck_id),
         scene.stats().stream_waves,
         scene.stats().compact_waves,
         h.meter.as_ref().map(|m| m.reading),
@@ -32,7 +47,11 @@ fn check_revision(h: &Workshop, expected: u64) {
 
 // Drive application callbacks, never synthesise OS input or grab the user's cursor.
 pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
-    h.begin_input(n)?;
+    let Driver::Replay(world) = &h.driver else {
+        return Err(BootError::Generic("window check requires replay".into()));
+    };
+    let tick = world.next_tick();
+    h.begin_input(tick)?;
     match n {
         1 => {
             h.captured = true;
@@ -61,7 +80,7 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             h.mouse_button_down_event(ctx, MouseButton::Left, 0., 0.)?;
             h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
             assert!(h.captured && !h.brush.dragging());
-            assert_eq!(h.state.active().count(), 0);
+            assert_eq!(h.deck().active().count(), 0);
             h.home();
             h.camera.look_at(DVec3::new(0.0625, 0.3125, 0.));
             h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
@@ -99,7 +118,7 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             assert_eq!(voxels.ghosts.len(), 1);
             assert_eq!(voxels.ghosts[0].shape, preview.symbol.state().geometry());
             h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
-            assert_eq!(h.state.active().count(), 1);
+            assert_eq!(h.deck().active().count(), 1);
             assert_eq!(brush_preview(h, h.preview()).1, 0);
         }
         3 => {
@@ -111,7 +130,7 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
         }
         36 => {
             assert_eq!(
-                h.state.voxels.symbol_at(IVec3::new(0, 2, 0)),
+                h.deck().voxels.symbol_at(IVec3::new(0, 2, 0)),
                 h.preview().symbol
             );
             check_revision(h, 2);
@@ -134,34 +153,127 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
                 .look_at((DVec3::new(0.5, 2.5, 0.5) - 0.25 * (x + z)) / 8.);
             h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
             h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
-            assert_eq!(h.state.active().count(), 1);
+            assert_eq!(h.deck().active().count(), 1);
             let pose = h.preview().pose;
             h.press_key(ctx, KeyCode::KeyR, false)?;
             assert_eq!(h.camera.position, DVec3::new(0.3, -3.75, 1.62));
             assert_eq!(h.preview().pose, pose);
         }
         72 => {
-            assert!(h.state.voxels.symbol_at(IVec3::new(0, 2, 0)).is_air());
+            assert!(h.deck().voxels.symbol_at(IVec3::new(0, 2, 0)).is_air());
             check_revision(h, 3);
+            let trees = h.renderer.as_ref().unwrap().part_stats();
+            assert_eq!(h.states.len(), 8);
+            assert_eq!(trees.meshes, fittings::Kind::ALL.len());
+            assert_eq!(trees.instances, part_count(h));
+            let groves = yard::ISLANDS.iter().map(|i| i.oaks.len()).sum::<usize>();
+            assert!(trees.instances >= groves + 100);
+            assert!(trees.visible_pages < trees.pages);
+            assert_eq!(trees.page_uploads, trees.pages as u64);
+            h.press_key(ctx, KeyCode::KeyH, false)?;
+        }
+        73 => {
+            h.press_key(ctx, KeyCode::KeyH, false)?;
+            let command =
+                forest::edit(&h.trees.as_ref().unwrap().kind, &h.camera, woodland(h)).unwrap();
+            assert_eq!(command.install.len(), 1);
+            h.press_key(ctx, KeyCode::KeyT, false)?;
+            h.press_key(ctx, KeyCode::KeyT, true)?;
+            assert_eq!(woodland(h).active().len(), 1);
+        }
+        106 => {
+            check_revision(h, 3);
+            assert_eq!(woodland(h).parts.version(), 2);
+            let command =
+                forest::edit(&h.trees.as_ref().unwrap().kind, &h.camera, woodland(h)).unwrap();
+            assert_eq!(command.remove.len(), 1);
+            h.press_key(ctx, KeyCode::KeyT, false)?;
+            assert_eq!(woodland(h).active().len(), 1);
+        }
+        140 => {
+            check_revision(h, 3);
+            assert_eq!(woodland(h).parts.version(), 3);
+            let trees = h.renderer.as_ref().unwrap().part_stats();
+            assert_eq!(trees.instances, part_count(h));
+            assert!((1..=2).contains(&(trees.page_uploads - trees.pages as u64)));
+            let command =
+                forest::edit(&h.trees.as_ref().unwrap().kind, &h.camera, woodland(h)).unwrap();
+            assert_eq!(command.install.len(), 1);
+            h.press_key(ctx, KeyCode::KeyB, false)?;
+            assert_eq!(h.brush.tool, Tool::Part);
+            h.captured = false;
+            h.menu = true;
+            panel::check_clicks(h, ctx)?;
+        }
+        141 => {
+            h.menu = false;
+            h.captured = true;
+            h.parts.choose(fittings::Kind::Cargo);
+            h.press_key(ctx, KeyCode::KeyR, false)?;
+            let cmd = h.part_aim().unwrap().command.unwrap();
+            assert_eq!(cmd.target, woodland(h).id);
+            assert_eq!(cmd.install[0].orientation.spin, Spin::Deg90);
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert_eq!(woodland(h).active().len(), 1);
+            assert!(h.part_aim().unwrap().command.is_err());
+        }
+        175 => {
+            check_revision(h, 3);
+            assert_eq!(woodland(h).parts.version(), 4);
+            assert_eq!(part_count(h), 142);
+            h.parts.choose(fittings::Kind::Beacon);
+            h.mouse_button_down_event(ctx, MouseButton::Left, 0., 0.)?;
+            assert_eq!(h.parts.selected, fittings::Kind::Cargo);
+            assert_eq!(h.parts.spin, Spin::Deg90);
+            assert!(h.part_aim().unwrap().command.is_err());
+            h.press_key(ctx, KeyCode::KeyX, false)?;
+            let cmd = h.part_aim().unwrap().command.unwrap();
+            assert_eq!(cmd.target, woodland(h).id);
+            assert_eq!(cmd.remove.len(), 1);
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert!(h.part_aim().unwrap().command.is_err());
+        }
+        209 => {
+            check_revision(h, 3);
+            assert_eq!(woodland(h).parts.version(), 5);
+            assert!(h.part_aim().is_err());
+            for s in &h.states {
+                if s.id == h.deck_id {
+                    assert_eq!(s.structure_revision, 2);
+                    assert_eq!(s.parts.version(), 0);
+                } else {
+                    assert_eq!(s.voxels.version(), 1);
+                    assert_eq!(
+                        s.structure_revision,
+                        if s.id == woodland(h).id { 5 } else { 1 }
+                    );
+                }
+            }
+            let trees = h.renderer.as_ref().unwrap().part_stats();
+            assert_eq!(trees.instances, 141);
             println!(
-                "workshop window check passed: {}x{}, {} choices, 73 solid states, auto face/wheel/cancel, reoriented/placed/removed, revision 3, F3 meter: {:?}",
+                "workshop window check passed: {}x{}, {} oaks, 8 entities, H/T planted and removed, B/R/X sampled, installed and removed, {} choices, 73 solid states, auto face/wheel/cancel, reoriented/placed/removed, revision 3, F3 meter: {:?}",
                 h.camera.width,
                 h.camera.height,
-                MATERIALS.len() + Form::ALL.len(),
+                trees.instances,
+                MATERIALS.len() + Form::ALL.len() + fittings::Kind::ALL.len(),
                 h.meter.as_ref().unwrap().reading
             );
             ctx.request_quit();
         }
         _ => {}
     }
-    h.advance(n)
+    h.advance(tick)
 }
 
 pub(super) enum Capture {
+    Forest,
     Brush,
     Transactions,
     Occlusion,
     Materials,
+    Tree(Box<tree::Planted>),
 }
 
 fn is_side(pose: Orientation) -> bool {
@@ -177,6 +289,85 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     let (d, q) = (&gpu.device, &gpu.queue);
     let target = CaptureTarget::new(d);
     let mut reads = FrameReadbacks::default();
+    if matches!(mode, Capture::Forest) {
+        let planted = tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?;
+        let mut h = Workshop::with_clock(d, FORMAT, WIDTH, HEIGHT, aa, false, Some(planted));
+        let mut reference = None;
+        for name in [
+            "home", "overlook", "trail", "clearing", "far-full", "far-lod",
+        ] {
+            match name {
+                "overlook" => forest::overlook(&mut h.camera),
+                "trail" => h.set_view(DVec3::new(-3., 53., 2.), DVec3::new(-1., 66., 2.7)),
+                "clearing" => h.set_view(DVec3::new(-9., 74., 1.9), DVec3::new(-21., 79., 3.)),
+                "far-full" => {
+                    h.set_view(DVec3::new(79., -54., 52.), DVec3::new(0., 50., 1.));
+                    h.renderer.as_mut().unwrap().set_part_lod(false);
+                }
+                "far-lod" => h.renderer.as_mut().unwrap().set_part_lod(true),
+                _ => (),
+            }
+            h.prepare(d, q)?;
+            let scene = h.renderer.as_ref().unwrap();
+            let stats = scene.part_stats();
+            assert_eq!(stats.instances, part_count(&h));
+            assert_eq!(stats.page_uploads, stats.pages as u64);
+            if name == "far-full" {
+                assert_eq!(stats.lod_instances[0], stats.visible_instances);
+                reference = Some(stats);
+            } else if name == "far-lod" {
+                let full = reference.unwrap();
+                assert_eq!(stats.visible_pages, full.visible_pages);
+                assert_eq!(stats.visible_instances, full.visible_instances);
+                assert!(stats.triangles < full.triangles);
+            }
+            println!("{name} {stats:?}");
+            h.target.submit(
+                scene,
+                &h.camera,
+                target.view(),
+                ViewTiming::default(),
+                OverlayFrame::default(),
+            )?;
+            reads
+                .enqueue(d, q, &target, dir.join(format!("{name}.ppm")))
+                .map_err(|e| capture_error(&e))?;
+        }
+        capture_parts(&mut h, d, q, &target, &mut reads, dir)?;
+        h.finish_profile(d, q);
+        return reads.finish_sync(d).map_err(|e| capture_error(&e));
+    }
+    if let Capture::Tree(planted) = mode {
+        let mut h = Workshop::with_clock(d, FORMAT, WIDTH, HEIGHT, aa, false, Some(*planted));
+        h.prepare(d, q)?;
+        let scene = h.renderer.as_ref().unwrap();
+        let (west, hit) = h.hit().expect("single-tree close-up");
+        assert_ne!(west.id, h.deck_id);
+        assert!(matches!(hit.target, HitTarget::Part(_)));
+        assert_eq!(
+            scene.published_structure(west.id),
+            Some(west.structure_revision)
+        );
+        assert_eq!(scene.part_stats().instances, 1);
+        println!("tree {:?}", scene.part_stats());
+        h.target.submit(
+            scene,
+            &h.camera,
+            target.view(),
+            ViewTiming::default(),
+            OverlayFrame::default(),
+        )?;
+        reads
+            .enqueue(d, q, &target, dir.join("tree.ppm"))
+            .map_err(|e| capture_error(&e))?;
+        h.captured = true;
+        h.render(d, q, target.view(), ViewTiming::default())?;
+        reads
+            .enqueue(d, q, &target, dir.join("tree-hud.ppm"))
+            .map_err(|e| capture_error(&e))?;
+        h.finish_profile(d, q);
+        return reads.finish_sync(d).map_err(|e| capture_error(&e));
+    }
     let mut h = Workshop::new(d, FORMAT, WIDTH, HEIGHT, aa);
     // Offscreen targets have no swapchain backpressure. Bound outstanding draws
     // here, not in the interactive renderer or the authority/commit path.
@@ -189,8 +380,8 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         submitted.push_back(h.render(d, q, target.view(), ViewTiming::default())?);
         bootstarp_render::profile::frame();
         assert_eq!(
-            h.renderer.as_ref().unwrap().published_revision(h.state.id),
-            Some(h.state.voxels.version()),
+            h.renderer.as_ref().unwrap().published_revision(h.deck_id),
+            Some(h.deck().voxels.version()),
             "visual/authority mismatch at tick {}",
             h.tick
         );
@@ -206,9 +397,9 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
             println!(
                 "{name} tick={} version={} pending={} drawn={:?}",
                 h.tick,
-                h.state.voxels.version(),
-                h.state.active().count(),
-                h.renderer.as_ref().unwrap().published_revision(h.state.id)
+                h.deck().voxels.version(),
+                h.deck().active().count(),
+                h.renderer.as_ref().unwrap().published_revision(h.deck_id)
             );
         }
         Ok(())
@@ -218,7 +409,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
             Capture::Occlusion => occlusion_replay(&mut h, draw)?,
             Capture::Transactions => transaction_replay(&mut h, draw)?,
             Capture::Materials => material_replay(&mut h, draw)?,
-            Capture::Brush => unreachable!(),
+            Capture::Brush | Capture::Tree(_) | Capture::Forest => unreachable!(),
         }
         h.finish_profile(d, q);
         return reads.finish_sync(d).map_err(|e| capture_error(&e));
@@ -230,13 +421,13 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     h.menu = false;
     h.captured = true;
     let aim = |h: &mut Workshop, x: f64, y: f64, z: f64| h.camera.look_at(DVec3::new(x, y, z) / 8.);
-    let press = |h: &mut Workshop| h.brush.press(&h.camera, &h.state, h.tick);
+    let press = |h: &mut Workshop| h.press();
     aim(&mut h, -8.5, 1.5, 0.);
     draw(&mut h, "point")?;
     press(&mut h);
     h.release()?;
     let first = IVec3::new(-9, 1, 0);
-    assert!(h.state.voxels.symbol_at(first).is_air());
+    assert!(h.deck().voxels.symbol_at(first).is_air());
     for t in 1..=14 {
         h.advance(t)?;
         draw(&mut h, "")?;
@@ -250,10 +441,20 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     for t in 28..=60 {
         h.advance(t)?;
         draw(&mut h, if t == 43 { "pending" } else { "" })?;
+        if t == 43 {
+            let pending = IVec3::new(5, 8, 0);
+            let conflicts = &h.guides.as_ref().unwrap().guidance.conflicts;
+            assert!(h.deck().reserved(pending));
+            assert!(conflicts.occupied.is_empty());
+            assert_eq!(conflicts.reserved, [pending]);
+            let (preview, editable) = brush_preview(&h, h.preview());
+            assert_eq!(editable, 0);
+            assert!(preview.ghosts.is_empty());
+        }
     }
-    assert_eq!(h.state.voxels.symbol_at(first), h.preview().symbol);
+    assert_eq!(h.deck().voxels.symbol_at(first), h.preview().symbol);
     assert_eq!(
-        h.state.voxels.symbol_at(IVec3::new(5, 8, 0)),
+        h.deck().voxels.symbol_at(IVec3::new(5, 8, 0)),
         h.preview().symbol
     );
     h.brush.cycle_plane();
@@ -268,7 +469,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     draw(&mut h, "wall-default")?;
     assert!(
         h.brush
-            .orientation_key(KeyCode::KeyR, true, &h.camera, &h.state)
+            .orientation_key(KeyCode::KeyR, true, &h.camera, &h.states[0])
     );
     draw(&mut h, "wall-turned")?;
     for _ in Face::ALL {
@@ -277,7 +478,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         }
         assert!(
             h.brush
-                .orientation_key(KeyCode::KeyF, true, &h.camera, &h.state)
+                .orientation_key(KeyCode::KeyF, true, &h.camera, &h.states[0])
         );
     }
     let oriented = h.preview();
@@ -295,7 +496,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         draw(&mut h, "")?;
     }
     assert_eq!(
-        h.state.voxels.symbol_at(IVec3::new(0, 8, 3)),
+        h.deck().voxels.symbol_at(IVec3::new(0, 8, 3)),
         oriented.symbol
     );
     h.brush.cycle_plane();
@@ -303,7 +504,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     assert_eq!(h.brush.plane, Plane::Auto);
     assert!(
         h.brush
-            .orientation_key(KeyCode::KeyG, true, &h.camera, &h.state)
+            .orientation_key(KeyCode::KeyG, true, &h.camera, &h.states[0])
     );
     h.brush.form = Form::Cube;
     h.brush.material = 2;
@@ -319,7 +520,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         draw(&mut h, "")?;
     }
     let cell = IVec3::new(0, 3, 4);
-    assert_eq!(h.state.voxels.symbol_at(cell), h.preview().symbol);
+    assert_eq!(h.deck().voxels.symbol_at(cell), h.preview().symbol);
     h.brush.form = Form::Ramp;
     for (tool, tick, name, y) in [
         (Tool::Place, 171, "side-place", -2),
@@ -361,17 +562,153 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         h.advance(t)?;
         draw(&mut h, "")?;
     }
-    assert!(h.state.voxels.symbol_at(cell).is_air());
+    assert!(h.deck().voxels.symbol_at(cell).is_air());
     assert_eq!(
-        h.renderer.as_ref().unwrap().published_revision(h.state.id),
-        Some(h.state.voxels.version())
+        h.renderer.as_ref().unwrap().published_revision(h.deck().id),
+        Some(h.deck().voxels.version())
     );
     h.finish_profile(d, q);
     reads.finish_sync(d).map_err(|e| capture_error(&e))?;
     println!(
         "workshop: all edits published at revision {}",
-        h.state.voxels.version()
+        h.deck().voxels.version()
     );
+    Ok(())
+}
+
+fn capture_parts(
+    h: &mut Workshop,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &CaptureTarget,
+    reads: &mut FrameReadbacks,
+    dir: &Path,
+) -> GameResult {
+    let mut capture = |h: &mut Workshop, name: &str| -> GameResult {
+        if reads.is_full() {
+            std::mem::take(reads)
+                .finish_sync(device)
+                .map_err(|e| BootError::Generic(format!("capture before {name}: {e}")))?;
+        }
+        h.render(device, queue, target.view(), ViewTiming::default())?;
+        reads
+            .enqueue(device, queue, target, dir.join(format!("{name}.ppm")))
+            .map_err(|e| BootError::Generic(format!("capture {name}: {e}")))
+    };
+    forest::overlook(&mut h.camera);
+    forest::visit(&mut h.camera);
+    h.brush.tool = Tool::Part;
+    h.parts.choose(fittings::Kind::Beacon);
+    h.menu = true;
+    capture(h, "part-library")?;
+    h.menu = false;
+    h.captured = true;
+    let id = woodland(h).id;
+    let count = part_count(h);
+    h.begin_input(h.tick + 1)?;
+    capture(h, "part-place")?;
+    let place = h.part_aim().unwrap().command.unwrap();
+    assert_eq!(place.target, id);
+    let anchor = place.install[0].target;
+    let center = woodland(h).pose.translation + (anchor.as_dvec3() + DVec3::new(0.5, 0.5, 0.)) / 8.;
+    let eye = h.camera.position;
+    let close = center + DVec3::new(1.7, -2.55, 1.6);
+    h.parts.choose(fittings::Kind::Oak);
+    h.set_view(center + DVec3::new(0., -9.6, 4.6), center);
+    let oak = h.part_aim().unwrap();
+    assert_eq!(oak.command.unwrap().install[0].target, anchor);
+    capture(h, "part-oak")?;
+    h.parts.choose(fittings::Kind::Cargo);
+    h.set_view(close, center);
+    let cargo = h.part_aim().unwrap();
+    assert_eq!(cargo.command.unwrap().install[0].target, anchor);
+    capture(h, "part-cargo")?;
+    assert_eq!(woodland(h).active().len(), 0);
+    h.parts.choose(fittings::Kind::Beacon);
+    h.set_view(eye, center);
+    h.submit_part(Ok(place))?;
+    let occupied = h.part_aim().unwrap();
+    assert!(occupied.command.is_err());
+    assert!(occupied.guidance.conflicts.occupied.is_empty());
+    assert_eq!(occupied.guidance.conflicts.reserved.len(), 92);
+    capture(h, "part-reserved")?;
+    h.advance(h.tick + Action::Place.duration())?;
+    assert_eq!(part_count(h), count + 1);
+    h.parts.choose(fittings::Kind::Cargo);
+    let offset = |x, y| center + DVec3::new(x, y, 0.) / 8.;
+    h.set_view(close, offset(4., 0.));
+    let overlap = h.part_aim().unwrap();
+    assert!(overlap.command.is_err());
+    let conflicts = &overlap.guidance.conflicts;
+    assert_eq!(conflicts.parts.len(), 1);
+    assert_eq!(conflicts.occupied.len(), 20);
+    assert!(conflicts.occupied.iter().all(|&cell| {
+        let d = cell - anchor;
+        (1..=2).contains(&d.x) && d.y.abs() <= 2 && (0..=1).contains(&d.z)
+    }));
+    capture(h, "part-conflict")?;
+    h.brush.tool = Tool::Place;
+    let across = center + DVec3::new(0.8, -2.6, 1.65);
+    h.set_view(across, offset(-5., -1.));
+    h.press();
+    h.brush.wheel(5);
+    h.begin_input(h.tick + brush::HOLD)?;
+    h.set_view(across, offset(5., 1.));
+    let selection = h.preview();
+    let area = selection.area.unwrap();
+    assert_eq!(area.size(), IVec3::new(11, 3, 6));
+    capture(h, "voxel-conflict")?;
+    let guidance = &h.guides.as_ref().unwrap().guidance;
+    assert_eq!(guidance.conflicts.occupied.len(), 34);
+    assert!(guidance.conflicts.reserved.is_empty());
+    assert_eq!(guidance.frames.len(), 1);
+    let (voxels, editable) = brush_preview(h, selection);
+    assert_eq!(editable, 11 * 3 * 6 - 34);
+    assert_eq!(voxels.ghosts.len(), editable);
+    let island = woodland(h);
+    for cell in area.cells() {
+        let d = cell - anchor;
+        let base = d.x.abs() <= 2 && d.y.abs() <= 2 && (0..2).contains(&d.z);
+        let pole = d.x == 0 && d.y == 0 && (2..8).contains(&d.z);
+        let blocked = base || pole;
+        assert_eq!(island.parts.occupant(cell).is_some(), blocked);
+        assert_eq!(guidance.conflicts.occupied.contains(&cell), blocked);
+        assert_eq!(voxels.ghosts.iter().any(|g| g.cell == cell), !blocked);
+    }
+    h.brush.cancel();
+    h.brush.tool = Tool::Part;
+    h.set_view(eye, center);
+    assert_eq!(woodland(h).active().len(), 0);
+    h.parts.choose(fittings::Kind::Oak);
+    h.sample_part();
+    assert_eq!(h.parts.selected, fittings::Kind::Beacon);
+    h.notice = None;
+    h.parts.removing = true;
+    h.begin_input(h.tick + 1)?;
+    capture(h, "part-remove")?;
+    let remove = h.part_aim().unwrap().command.unwrap();
+    assert_eq!(remove.target, id);
+    h.submit_part(Ok(remove))?;
+    h.advance(h.tick + Action::Dismantle.duration())?;
+    h.prepare(device, queue)?;
+    assert_eq!(part_count(h), count);
+    assert_eq!(h.renderer.as_ref().unwrap().part_stats().instances, count);
+    assert!(matches!(h.hit().unwrap().1.target, HitTarget::Voxel { .. }));
+    h.begin_input(h.tick + 1)?;
+    h.brush.tool = Tool::Place;
+    h.set_view(close, offset(-2., 1.));
+    h.press();
+    h.brush.wheel(2);
+    h.release()?;
+    h.advance(h.tick + Action::Place.duration())?;
+    h.brush.tool = Tool::Part;
+    h.parts.choose(fittings::Kind::Cargo);
+    h.set_view(close, center);
+    let blocked = h.part_aim().unwrap();
+    assert!(blocked.command.is_err());
+    assert!(blocked.guidance.conflicts.parts.is_empty());
+    assert_eq!(blocked.guidance.conflicts.occupied.len(), 3);
+    capture(h, "part-voxel-conflict")?;
     Ok(())
 }
 
@@ -470,7 +807,7 @@ fn transaction_replay(
         h.advance(tick)?;
         assert_eq!(h.brush.tool, Tool::Hand);
         assert_eq!(
-            h.state.active().len(),
+            h.deck().active().len(),
             match tick {
                 1..=30 | 40..=49 | 70..=109 => 1,
                 50..=69 => 2,
@@ -481,7 +818,7 @@ fn transaction_replay(
             let occupied = (31..70).contains(&tick)
                 || ((70..110).contains(&tick) && (-2..=1).contains(&cell.x));
             assert_eq!(
-                h.state.voxels.symbol_at(cell),
+                h.deck().voxels.symbol_at(cell),
                 if occupied { block } else { Symbol::AIR }
             );
         }
@@ -500,6 +837,6 @@ fn transaction_replay(
             },
         )?;
     }
-    assert_eq!(h.state.voxels.version(), 4);
+    assert_eq!(h.deck().voxels.version(), 4);
     Ok(())
 }

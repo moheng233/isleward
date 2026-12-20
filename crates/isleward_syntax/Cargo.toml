@@ -1,0 +1,4 @@
+[package]
+name = "isleward_syntax"
+version.workspace = true
+edition.workspace = true

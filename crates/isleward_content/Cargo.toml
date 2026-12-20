@@ -1,0 +1,14 @@
+[package]
+name = "isleward_content"
+version.workspace = true
+edition.workspace = true
+description = "内容声明编译、原生能力绑定与实例配置检查"
+
+[dependencies]
+isleward_compiler = { path = "../isleward_compiler" }
+isleward_flora = { path = "../isleward_flora" }
+isleward_logic = { path = "../isleward_logic" }
+
+[dev-dependencies]
+glam.workspace = true
+voxel = { path = "../voxel" }

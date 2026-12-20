@@ -1,0 +1,7 @@
+[package]
+name = "isleward_compiler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+isleward_syntax = { path = "../isleward_syntax" }

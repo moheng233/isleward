@@ -52,11 +52,11 @@ fn install(id: SpatialId, kind: &PartType, origin: IVec3) -> StructureCommand {
         action: Action::Place,
         voxels: vec![],
         remove: vec![],
-        install: vec![Placement {
-            kind: kind.clone(),
-            target: origin + IVec3::X,
-            orientation: Orientation::default(),
-        }],
+        install: vec![Placement::new(
+            kind.clone(),
+            origin + IVec3::X,
+            Orientation::default(),
+        )],
     }
 }
 
@@ -527,6 +527,14 @@ fn sparse_giant_boxes_remain_queryable_without_expanding_empty_space() {
     w.step([edit(id, Action::Place, vec![last])]).unwrap();
     w.advance_before(31).unwrap();
     let mut cmd = install(id, &giant, p);
+    let box_at = cmd.install[0].resolve().unwrap().extent();
+    assert_eq!(
+        w.snapshot(id)
+            .unwrap()
+            .placement_conflicts(&[box_at])
+            .occupied,
+        [last]
+    );
     assert!(w.step_commands([cmd.clone().into()]).unwrap().accepted[0].is_err());
     cmd.voxels.push(clear(last));
     let s = settle(&mut w, cmd);
@@ -534,6 +542,17 @@ fn sparse_giant_boxes_remain_queryable_without_expanding_empty_space() {
     assert_eq!(s.parts.occupant(last), Some(key));
     assert_eq!(s.parts.occupant(IVec3::ZERO), Some(key));
     assert_eq!(s.parts.occupant(last + IVec3::X), None);
+    assert_eq!(
+        s.placement_conflicts(&[CellBox {
+            min: last,
+            max: last + IVec3::ONE
+        }]),
+        PlacementConflicts {
+            occupied: vec![last],
+            reserved: vec![],
+            parts: vec![key],
+        }
+    );
     assert!(
         w.step_commands([install(id, &kind, IVec3::ZERO).into()])
             .unwrap()
@@ -541,6 +560,90 @@ fn sparse_giant_boxes_remain_queryable_without_expanding_empty_space() {
             .is_err()
     );
     assert!(settle(&mut w, remove(id, key)).parts.occupant(p).is_none());
+}
+
+#[test]
+fn placement_conflicts_are_local_and_keep_committed_cells_ahead_of_reservations() {
+    let mut voxels = VoxelModel::empty();
+    let mut e = voxels.begin_edit();
+    e.fill(IVec3::new(-32, 0, 0), IVec3::new(-1, 31, 31), STONE)
+        .unwrap();
+    e.set(IVec3::X, STONE).unwrap();
+    e.publish();
+    let mut w = LogicWorld::default();
+    let id = w.spawn(voxels, Pose::IDENTITY).unwrap();
+    let kind = w.register_part("test:frame", frame()).unwrap();
+    let committed = settle(&mut w, install(id, &kind, IVec3::ZERO));
+    let key = committed.parts.occupant(IVec3::ZERO).unwrap();
+    let space = committed.placement_space();
+    w.entities.get_mut(&id).unwrap().simulation.pose.translation = DVec3::Y;
+    w.step([]).unwrap();
+    let moved = w.snapshot(id).unwrap();
+    assert_ne!(moved.pose, committed.pose);
+    assert_ne!(moved.tick, committed.tick);
+    assert!(space.matches(&moved));
+    let another = w.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
+    assert!(!space.matches(&w.snapshot(another).unwrap()));
+
+    let mut pending = install(id, &kind, IVec3::X * 3);
+    pending.voxels.push(write(IVec3::X * 2));
+    let tx = submit(&mut w, pending);
+    w.step([edit(id, Action::Dismantle, vec![IVec3::X])])
+        .unwrap();
+    let waiting = w.snapshot(id).unwrap();
+    assert!(waiting.reserved(IVec3::X));
+    assert!(!space.matches(&waiting));
+    let bounds = CellBox {
+        min: IVec3::NEG_X,
+        max: IVec3::new(4, 1, 3),
+    };
+    let conflicts = waiting.placement_conflicts(&[
+        bounds,
+        bounds,
+        CellBox {
+            min: IVec3::ZERO,
+            max: IVec3::ZERO,
+        },
+    ]);
+    assert_eq!(
+        conflicts,
+        PlacementConflicts {
+            occupied: vec![
+                IVec3::NEG_X,
+                IVec3::new(-1, 0, 1),
+                IVec3::new(-1, 0, 2),
+                IVec3::ZERO,
+                IVec3::Z,
+                IVec3::Z * 2,
+                IVec3::X,
+                IVec3::new(1, 0, 2),
+                IVec3::new(2, 0, 2),
+            ],
+            reserved: vec![
+                IVec3::X * 2,
+                IVec3::X * 3,
+                IVec3::new(3, 0, 1),
+                IVec3::new(3, 0, 2)
+            ],
+            parts: vec![key],
+        }
+    );
+    assert!(waiting.available(CellBox {
+        min: IVec3::new(1, 0, 1),
+        max: IVec3::new(2, 1, 2)
+    }));
+    let pending_space = waiting.placement_space();
+    let report = w.step_commands([Command::Cancel(tx)]).unwrap();
+    assert_eq!(report.outcomes, [Outcome::Cancelled(tx)]);
+    let cancelled = w.snapshot(id).unwrap();
+    assert!(!pending_space.matches(&cancelled));
+    assert_eq!(
+        cancelled.placement_conflicts(&[bounds]),
+        PlacementConflicts {
+            reserved: vec![],
+            ..conflicts
+        }
+    );
 }
 
 #[test]

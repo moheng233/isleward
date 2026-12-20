@@ -1,3 +1,4 @@
+mod forest;
 mod report;
 mod timing;
 
@@ -22,7 +23,9 @@ const MOTION: usize = 120;
 const EDIT: usize = 120;
 const ROUND: usize = STILL + MOTION + EDIT;
 const HELP: &str =
-    "benchmark [--rounds N] [--size WxH] [--aa off|fxaa|smaa] [--no-ssao] [--gpu-timing] [--jsonl]
+    "benchmark [--rounds N] [--size WxH] [--aa off|fxaa|smaa] [--no-ssao] [--gpu-timing] [--jsonl] [--forest N [--lod-compare]]
+--forest N：1..=100000 棵，单帧在途，全细节原始与紧凑布局各测林内和全景，每轮每机位 10 帧，输出 JSON 行摘要。
+--lod-compare：固定紧凑布局，在 16/32/64 米实例页上分别对比全细节与投影分级。
 默认 3 轮、2560x1440、SMAA、SSAO。离屏无休眠，最多两帧在途，预热 30 帧。
 每轮静止 60 帧、环绕 120 帧、工坊建造/拆除/破坏 120 帧。--jsonl 输出逐帧记录。
 --gpu-timing 限制为单帧在途，校准场景 GPU 用时（不含编译和 HUD）；校准失败时不报告 GPU 分位数并返回失败。";
@@ -35,12 +38,18 @@ struct Options {
     ssao: bool,
     gpu: bool,
     jsonl: bool,
+    forest: Option<usize>,
+    lod_compare: bool,
 }
 
 impl Options {
     fn max_in_flight(&self) -> usize {
         // The next frame's vertex work may overlap this frame's fragment work.
-        if self.gpu { 1 } else { 2 }
+        if self.gpu || self.forest.is_some() {
+            1
+        } else {
+            2
+        }
     }
 
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>> {
@@ -52,6 +61,8 @@ impl Options {
             ssao: true,
             gpu: false,
             jsonl: false,
+            forest: None,
+            lod_compare: false,
         };
         let mut seen = std::collections::HashSet::new();
         while let Some(arg) = args.next() {
@@ -61,6 +72,13 @@ impl Options {
             let mut value = || args.next().ok_or_else(|| format!("{arg} 缺少参数值"));
             match arg.as_str() {
                 "--rounds" => options.rounds = value()?.parse()?,
+                "--forest" => {
+                    let n = value()?.parse()?;
+                    if !(1..=100_000).contains(&n) {
+                        return Err("森林规模须为 1..=100000".into());
+                    }
+                    options.forest = Some(n);
+                }
                 "--size" => {
                     let size = value()?;
                     let (w, h) = size.split_once('x').ok_or("分辨率格式应为 WxH")?;
@@ -70,6 +88,7 @@ impl Options {
                 "--aa" => options.aa = value()?.parse()?,
                 "--no-ssao" => options.ssao = false,
                 "--gpu-timing" => options.gpu = true,
+                "--lod-compare" => options.lod_compare = true,
                 "--jsonl" => options.jsonl = true,
                 "--help" | "-h" => return Ok(None),
                 _ => return Err(format!("未知参数：{arg}\n{HELP}").into()),
@@ -78,7 +97,15 @@ impl Options {
         if !(1..=100).contains(&options.rounds) || options.width == 0 || options.height == 0 {
             return Err("轮数须为 1..=100，宽高须为正数".into());
         }
-        if options.gpu && timing::query_count((options.rounds * ROUND) as u64).is_none() {
+        if options.lod_compare && options.forest.is_none() {
+            return Err("--lod-compare 需要 --forest N".into());
+        }
+        let per_query = if options.forest.is_some() {
+            forest::SAMPLES
+        } else {
+            ROUND
+        };
+        if options.gpu && timing::query_count((options.rounds * per_query) as u64).is_none() {
             return Err("GPU 计时查询槽不足，请减少 --rounds".into());
         }
         Ok(Some(options))
@@ -158,23 +185,30 @@ fn main() -> Result<()> {
     if width.max(height) > d.limits().max_texture_dimension_2d {
         return Err("分辨率超过设备纹理上限".into());
     }
-    let target = d
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("Workshop offscreen"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
+    let texture = d.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Workshop offscreen"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | if options.forest.is_some() {
+                wgpu::TextureUsages::COPY_SRC
+            } else {
+                wgpu::TextureUsages::empty()
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
-        .create_view(&Default::default());
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    if let Some(count) = options.forest {
+        return forest::run(&gpu, &texture, &options, count);
+    }
+    let target = texture.create_view(&Default::default());
     let mut host = Workshop::new(d, FORMAT, width, height, options.aa);
     host.set_ssao(options.ssao);
     let count = options.rounds * ROUND;
@@ -273,6 +307,10 @@ mod tests {
             "--aa",
             "--no-ssao --no-ssao",
             "--rounds 100 --gpu-timing",
+            "--forest 0",
+            "--forest 100001",
+            "--lod-compare",
+            "--forest 1 --lod-compare --lod-compare",
         ] {
             assert!(
                 Options::parse(args.split_whitespace().map(str::to_owned)).is_err(),
@@ -293,6 +331,15 @@ mod tests {
         assert_eq!(options.aa, AntiAliasing::Fxaa);
         assert!(options.gpu && options.jsonl && !options.ssao);
         assert_eq!(options.max_in_flight(), 1);
+        let forest = Options::parse(
+            "--forest 100000 --lod-compare"
+                .split_whitespace()
+                .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(forest.forest, Some(100000));
+        assert!(forest.lod_compare);
         let default = Options::parse(std::iter::empty()).unwrap().unwrap();
         assert_eq!(default.max_in_flight(), 2);
     }

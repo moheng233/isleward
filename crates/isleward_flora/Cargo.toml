@@ -1,0 +1,8 @@
+[package]
+name = "isleward_flora"
+edition.workspace = true
+version.workspace = true
+description = "可复现的局部树形与枝冠参数"
+
+[dependencies]
+glam.workspace = true

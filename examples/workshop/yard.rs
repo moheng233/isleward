@@ -1,7 +1,100 @@
-//! A single editable local model, including the examples and the outlying isles.
 use super::*;
 
+pub(super) struct Island {
+    pub surface: IVec3,
+    radius: i32,
+    // Local offsets in cells and size as a percentage of the content definition.
+    pub oaks: &'static [(i32, i32, u32)],
+}
+
+pub(super) const WEST: IVec3 = IVec3::new(-165, -34, 6);
+
+pub(super) const ISLANDS: [Island; 6] = [
+    Island {
+        surface: IVec3::new(-105, 132, -7),
+        radius: 36,
+        oaks: &[(-22, -8, 84), (3, 20, 108), (15, -16, 66)],
+    },
+    Island {
+        surface: IVec3::new(22, 193, 1),
+        radius: 45,
+        oaks: &[(-34, -7, 78), (-12, 26, 108), (33, 8, 87), (6, -23, 67)],
+    },
+    Island {
+        surface: IVec3::new(106, 126, -12),
+        radius: 42,
+        oaks: &[(-24, 7, 111), (14, 22, 84), (9, -17, 76)],
+    },
+    Island {
+        surface: WEST,
+        radius: 52,
+        oaks: &[(-32, -10, 87), (-12, 29, 115), (26, 10, 77), (7, -26, 99)],
+    },
+    Island {
+        surface: IVec3::new(158, -64, -5),
+        radius: 48,
+        oaks: &[(-27, 14, 97), (8, 32, 74), (31, -5, 106), (-8, -24, 85)],
+    },
+    Island {
+        surface: IVec3::new(-10, -153, -8),
+        radius: 57,
+        oaks: &[
+            (-35, 12, 97),
+            (3, 35, 105),
+            (33, 5, 88),
+            (13, -32, 90),
+            (-24, -23, 72),
+        ],
+    },
+];
+
 pub(super) fn yard() -> VoxelModel {
+    build(true, |block| {
+        for island in ISLANDS {
+            island.terrain(island.surface, block);
+        }
+    })
+}
+
+pub(super) fn deck() -> VoxelModel {
+    build(true, |_| {})
+}
+
+pub(super) fn forest() -> VoxelModel {
+    build(false, |block| forest::terrain(block))
+}
+
+type Block<'a> = dyn FnMut([i32; 3], [i32; 3], u8) + 'a;
+
+impl Island {
+    pub fn model(&self) -> VoxelModel {
+        build(false, |block| self.terrain(IVec3::ZERO, block))
+    }
+
+    fn terrain(&self, origin: IVec3, block: &mut Block<'_>) {
+        let [x, y, z] = origin.to_array();
+        for j in 0..6 {
+            let w = self.radius - j * 5;
+            let m = match j {
+                0 => 20,
+                1 => 22,
+                _ => 23,
+            };
+            block(
+                [x - w, y - w / 2, z - 6 * j - 5],
+                [x + w, y + w / 2, z - 6 * j],
+                m,
+            );
+            block(
+                [x - w / 2, y - w, z - 6 * j - 5],
+                [x + w / 2, y + w, z - 6 * j],
+                m,
+            );
+        }
+    }
+}
+
+fn build(with_deck: bool, paint: impl FnOnce(&mut Block<'_>)) -> VoxelModel {
     let mut world = VoxelModel::empty();
     let mut edit = world.begin_edit();
     let mut block = |lo: [i32; 3], hi: [i32; 3], material: u8| {
@@ -12,6 +105,24 @@ pub(super) fn yard() -> VoxelModel {
         )
         .expect("valid workshop material");
     };
+    if with_deck {
+        deck_blocks(&mut block);
+    }
+    paint(&mut block);
+    if with_deck {
+        let slope = voxel::Ramp::builder().spin(Spin::Deg270).build();
+        let step = Symbol::new(slope.id(), MaterialId(27));
+        for x in -13..13 {
+            for j in 0..6 {
+                edit.set(IVec3::new(x, 25 + j * 2, j), step).unwrap();
+            }
+        }
+    }
+    edit.publish();
+    world
+}
+
+fn deck_blocks(block: &mut Block<'_>) {
     // Stepped hull, ceramic deck, brass guides at one metre intervals.
     for i in 0..6 {
         block(
@@ -87,42 +198,4 @@ pub(super) fn yard() -> VoxelModel {
     for x in -12..12 {
         block([x, 38, 6], [x, 47, 6], if x < 0 { 30 } else { 31 });
     }
-    for (x, y, z, r) in [
-        (-105, 132, -7, 36),
-        (22, 193, 1, 45),
-        (106, 126, -12, 42),
-        (-165, -34, 6, 52),
-        (158, -64, -5, 48),
-        (-10, -153, -8, 57),
-    ] {
-        for j in 0..6 {
-            let w = r - j * 5;
-            let m = if j == 0 {
-                20
-            } else if j == 1 {
-                22
-            } else {
-                23
-            };
-            block(
-                [x - w, y - w / 2, z - 6 * j - 5],
-                [x + w, y + w / 2, z - 6 * j],
-                m,
-            );
-            block(
-                [x - w / 2, y - w, z - 6 * j - 5],
-                [x + w / 2, y + w, z - 6 * j],
-                m,
-            );
-        }
-    }
-    let slope = voxel::Ramp::builder().spin(Spin::Deg270).build();
-    let step = Symbol::new(slope.id(), MaterialId(27));
-    for x in -13..13 {
-        for j in 0..6 {
-            edit.set(IVec3::new(x, 25 + j * 2, j), step).unwrap();
-        }
-    }
-    edit.publish();
-    world
 }

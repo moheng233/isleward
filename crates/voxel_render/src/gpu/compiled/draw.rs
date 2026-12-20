@@ -114,6 +114,10 @@ impl EntityDraw {
         let frustum = frustum::Frustum::new(&self.transform);
         move |key| frustum.intersects(key)
     }
+
+    pub(super) fn bounds_test(&self) -> impl Fn(DVec3, DVec3) -> bool + use<> {
+        frustum::Frustum::bounds_test(&self.transform)
+    }
 }
 
 struct TransformTable {

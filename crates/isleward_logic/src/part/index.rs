@@ -4,13 +4,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use voxel::{ModelVersion, Slot, model::I3Ops};
+use voxel::{BLOCK_SIZE, ModelVersion, Slot, model::I3Ops};
 
 // Broad shapes fall back to exact tests instead of filling an unbounded grid.
-const MAX_BUCKETS: usize = 4096;
+pub(crate) const MAX_BUCKETS: usize = 4096;
 
 #[derive(Clone, Copy)]
-struct Blocks {
+pub(crate) struct Blocks {
     first: IVec3,
     last: IVec3,
 }
@@ -34,23 +34,27 @@ impl From<MeterBox> for Blocks {
 }
 
 impl Blocks {
-    fn count(self) -> usize {
+    pub(crate) fn count(self) -> usize {
         (self.last - self.first + IVec3::ONE)
             .to_array()
             .into_iter()
             .fold(1usize, |n, edge| n.saturating_mul(edge as usize))
     }
 
-    fn contains(self, block: IVec3) -> bool {
+    pub(crate) fn contains(self, block: IVec3) -> bool {
         self.first.cmple(block).all() && self.last.cmpge(block).all()
     }
 
-    fn iter(self) -> impl Iterator<Item = IVec3> {
+    pub(crate) fn iter(self) -> impl Iterator<Item = IVec3> {
         let Self { first, last } = self;
         (first.z..=last.z).flat_map(move |z| {
             (first.y..=last.y)
                 .flat_map(move |y| (first.x..=last.x).map(move |x| IVec3::new(x, y, z)))
         })
+    }
+
+    pub(crate) fn x_range(self) -> std::ops::RangeInclusive<[i32; 3]> {
+        [self.first.x, i32::MIN, i32::MIN]..=[self.last.x, i32::MAX, i32::MAX]
     }
 }
 
@@ -111,6 +115,50 @@ impl Directory {
         self.overlapping(bounds.into(), |p| {
             p.occupancy().any(|b| b.intersects(bounds))
         })
+    }
+
+    pub(crate) fn visit_occupied(&self, bounds: CellBox, mut visit: impl FnMut(PartKey, CellBox)) {
+        if self.len == 0 {
+            return;
+        }
+        let blocks = Blocks::from(bounds);
+        let mut keys = BTreeSet::new();
+        if blocks.count() <= MAX_BUCKETS {
+            for block in blocks.iter() {
+                if let Some(bucket) = self
+                    .regions
+                    .get(&block.region().to_array())
+                    .and_then(|region| region.get(&block.to_array()))
+                {
+                    keys.extend(bucket.iter().copied());
+                }
+            }
+        } else {
+            let regions = Blocks {
+                first: blocks.first.region(),
+                last: blocks.last.region(),
+            };
+            for (coord, region) in self.regions.range(regions.x_range()) {
+                if !regions.contains((*coord).into()) {
+                    continue;
+                }
+                for (block, bucket) in region.range(blocks.x_range()) {
+                    if blocks.contains((*block).into()) {
+                        keys.extend(bucket.iter().copied());
+                    }
+                }
+            }
+        }
+        for key in keys.into_iter().chain(self.large.iter().copied()) {
+            for intersection in self
+                .get(key)
+                .unwrap()
+                .occupancy()
+                .filter_map(|b| b.intersection(bounds))
+            {
+                visit(key, intersection);
+            }
+        }
     }
 
     pub fn collisions(&self, bounds: MeterBox) -> Vec<PartKey> {
@@ -197,21 +245,53 @@ impl Directory {
 }
 
 pub(crate) fn voxel_overlap(model: &ModelVersion, bounds: CellBox) -> bool {
-    let blocks = Blocks::from(bounds);
-    let overlaps = |block: IVec3, slot: &Slot| {
+    voxel_rows(model, bounds, |_, _| true)
+}
+
+pub(crate) fn visit_voxels(model: &ModelVersion, bounds: CellBox, mut visit: impl FnMut(IVec3)) {
+    voxel_rows(model, bounds, |base, mut bits| {
+        while bits != 0 {
+            visit(base + IVec3::X * bits.trailing_zeros() as i32);
+            bits &= bits - 1;
+        }
+        false
+    });
+}
+
+fn voxel_rows(
+    model: &ModelVersion,
+    bounds: CellBox,
+    mut visit: impl FnMut(IVec3, u32) -> bool,
+) -> bool {
+    let Some(model_bounds) = model.aabb() else {
+        return false;
+    };
+    let min = bounds.min.max(model_bounds.min);
+    let max = (bounds.max - IVec3::ONE).min(model_bounds.max);
+    if !min.cmple(max).all() {
+        return false;
+    }
+    let blocks = Blocks {
+        first: min.block(),
+        last: max.block(),
+    };
+    let last = BLOCK_SIZE as i32 - 1;
+    let mut overlaps = |block: IVec3, slot: &Slot| {
         let chunk = match slot {
             Slot::Empty => return false,
-            Slot::Uniform(_) => return true,
-            Slot::Chunk(chunk) => chunk,
+            Slot::Uniform(_) => None,
+            Slot::Chunk(chunk) => Some(chunk),
         };
-        let base = block * 32;
-        let lo = bounds.min.max(base).in_block();
-        let hi = (bounds.max - IVec3::ONE)
-            .min(base + IVec3::splat(31))
-            .in_block();
-        let mask = (u32::MAX << lo.x) & (u32::MAX >> (31 - hi.x));
-        (lo.z..=hi.z)
-            .any(|z| (lo.y..=hi.y).any(|y| chunk.row_mask_xy(y as usize, z as usize) & mask != 0))
+        let base = block * BLOCK_SIZE as i32;
+        let lo = min.max(base).in_block();
+        let hi = max.min(base + IVec3::splat(last)).in_block();
+        let mask = (u32::MAX << lo.x) & (u32::MAX >> (last - hi.x));
+        (lo.z..=hi.z).any(|z| {
+            (lo.y..=hi.y).any(|y| {
+                let hits = chunk.map_or(mask, |c| c.row_mask_xy(y as usize, z as usize) & mask);
+                hits != 0 && visit(base + IVec3::new(0, y, z), hits)
+            })
+        })
     };
     if blocks.count() > MAX_BUCKETS && blocks.count() > model.occupied_blocks() as usize {
         let mut found = false;

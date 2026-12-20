@@ -1,17 +1,71 @@
 use glam::{DVec3, IVec3};
 use isleward_logic::part::{PartChange, PartInstance, PartKey, PartType, PartVersion};
-use part_render::{Instance, Instances, Mesh, PartPipeline, Vertex};
+use part_render::{Instance, Instances, Mesh, PartPipeline, PieceEncoding, PieceVertex, Vertex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
+mod ghost;
+mod lod;
+mod tree;
+
+pub(super) use ghost::GhostView;
+pub(super) use lod::Projection;
+use lod::{LEVELS, Level};
+pub use lod::{MeshLod, PartPageSize};
+
+const TREE_THRESHOLDS: [f64; LEVELS] = [f64::INFINITY, 112., 44., 16.];
+type TreeMesh = (Vec<PieceVertex>, Vec<u32>);
+
+pub(super) enum MeshSource<'a> {
+    Rigid(&'a [Vertex], &'a [u32], &'a [MeshLod<'a>]),
+    Tree([TreeMesh; LEVELS], PieceEncoding),
+}
+
+impl MeshSource<'_> {
+    pub fn tree(encoding: PieceEncoding) -> Self {
+        Self::Tree(
+            std::array::from_fn(|level| match level {
+                0 => tree::topology(),
+                _ => tree::simplified(level),
+            }),
+            encoding,
+        )
+    }
+
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::Rigid(v, i, lods) => {
+                (size_of_val(*v)
+                    + size_of_val(*i)
+                    + lods
+                        .iter()
+                        .map(|l| size_of_val(l.vertices) + size_of_val(l.indices))
+                        .sum::<usize>()) as u64
+            }
+            Self::Tree(levels, _) => levels
+                .iter()
+                .map(|(v, i)| {
+                    v.len() as u64 * Mesh::SEGMENTED_VERTEX_STRIDE + size_of_val(&i[..]) as u64
+                })
+                .sum(),
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct PartStats {
     pub meshes: usize,
+    pub mesh_levels: usize,
     pub mesh_bytes: u64,
     pub instances: usize,
     pub pages: usize,
+    pub visible_pages: usize,
+    pub visible_instances: usize,
+    pub lod_instances: [usize; LEVELS],
+    pub lod_pages: [usize; LEVELS],
+    pub triangles: u64,
     pub active_bytes: u64,
     pub candidate_bytes: u64,
     pub retired_bytes: u64,
@@ -28,51 +82,105 @@ impl PartStats {
 
 struct Asset {
     definition: PartType,
-    mesh: Mesh,
-    min: DVec3,
-    max: DVec3,
+    levels: Vec<Level>,
+    layout: Layout,
 }
 
-#[derive(Default)]
+enum Layout {
+    Rigid { min: DVec3, max: DVec3 },
+    Tree(PieceEncoding),
+}
+
+impl Layout {
+    fn stride(&self) -> u64 {
+        match self {
+            Self::Rigid { .. } => Instances::STRIDE,
+            Self::Tree(encoding) => Instances::STRIDE + tree::PIECES as u64 * encoding.stride(),
+        }
+    }
+}
+
 pub(super) struct Assets {
     names: BTreeMap<String, usize>,
     meshes: Vec<Asset>,
+    page_cells: IVec3,
 }
 
 impl Assets {
+    pub fn new(size: PartPageSize) -> Self {
+        Self {
+            names: BTreeMap::new(),
+            meshes: Vec::new(),
+            page_cells: IVec3::splat(size.meters() * 8),
+        }
+    }
+
     pub fn register(
         &mut self,
         device: &wgpu::Device,
         definition: &PartType,
-        vertices: &[Vertex],
-        indices: &[u32],
+        source: MeshSource<'_>,
         remaining: u64,
-    ) -> Result<u64, String> {
+    ) -> Result<(u64, usize), String> {
         let name = definition.name();
         if self.names.contains_key(name) {
             return Err(format!("mesh already registered: {name}"));
         }
-        let needed = size_of_val(vertices) as u64 + size_of_val(indices) as u64;
-        if needed > remaining {
+        let required = source.bytes();
+        if required > remaining {
             return Err(format!("mesh budget exceeded: {name}"));
         }
-        let mesh = Mesh::new(device, vertices, indices)?;
-        let bytes = mesh.bytes();
-        let mut min = DVec3::splat(f64::INFINITY);
-        let mut max = -min;
-        for v in vertices {
-            let p = DVec3::from_array(v.position.map(f64::from));
-            min = min.min(p);
-            max = max.max(p);
-        }
+        let (levels, layout) = match (source, definition.definition().default_tree_config()) {
+            (MeshSource::Rigid(vertices, indices, lods), None) => {
+                if lods.len() >= LEVELS {
+                    return Err(format!("too many mesh levels: {name}"));
+                }
+                let mut previous = f64::INFINITY;
+                for lod in lods {
+                    if !(lod.below_pixels > 0. && lod.below_pixels < previous) {
+                        return Err(format!("invalid LOD thresholds: {name}"));
+                    }
+                    previous = lod.below_pixels;
+                }
+                let mut levels = Vec::with_capacity(1 + lods.len());
+                let mut min = DVec3::splat(f64::INFINITY);
+                let mut max = -min;
+                for (v, i, threshold) in std::iter::once((vertices, indices, f64::INFINITY))
+                    .chain(lods.iter().map(|l| (l.vertices, l.indices, l.below_pixels)))
+                {
+                    levels.push(Level::new(Mesh::new(device, v, i)?, i, threshold));
+                    for vertex in v {
+                        let p = DVec3::from_array(vertex.position.map(f64::from));
+                        min = min.min(p);
+                        max = max.max(p);
+                    }
+                }
+                (levels, Layout::Rigid { min, max })
+            }
+            (MeshSource::Tree(meshes, encoding), Some(_)) => {
+                let mut levels = Vec::with_capacity(meshes.len());
+                for ((v, i), threshold) in meshes.iter().zip(TREE_THRESHOLDS) {
+                    let mesh = Mesh::new_segmented(device, v, i, tree::PIECES as u32)?;
+                    levels.push(Level::new(mesh, i, threshold));
+                }
+                (levels, Layout::Tree(encoding))
+            }
+            _ => {
+                return Err(format!(
+                    "mesh does not match the registered part layout: {name}"
+                ));
+            }
+        };
+        let bytes = levels.iter().map(|l| l.mesh.bytes()).sum::<u64>();
+        debug_assert_eq!(bytes, required);
+        let count = levels.len();
         self.names.insert(name.to_owned(), self.meshes.len());
         self.meshes.push(Asset {
             definition: definition.clone(),
-            mesh,
-            min,
-            max,
+            levels,
+            layout,
         });
-        Ok(bytes)
+        Ok((bytes, count))
     }
 
     fn page(&self, part: &PartInstance) -> Result<PageId, StageError> {
@@ -85,7 +193,7 @@ impl Assets {
                 "foreign part definition: {name}"
             )));
         }
-        let region = part.attachment().origin().div_euclid(IVec3::splat(128));
+        let region = part.attachment().origin().div_euclid(self.page_cells);
         Ok((index, region.to_array()))
     }
 }
@@ -97,6 +205,8 @@ pub(super) struct Page {
     instances: Instances,
     min: DVec3,
     max: DVec3,
+    diameter: f64,
+    level: Option<usize>,
 }
 
 impl Page {
@@ -106,46 +216,108 @@ impl Page {
 
     fn build(
         device: &wgpu::Device,
+        pipeline: &PartPipeline,
         asset: &Asset,
         source: &PartVersion,
         keys: BTreeSet<PartKey>,
     ) -> Result<Self, String> {
         let mut min = DVec3::splat(f64::INFINITY);
         let mut max = -min;
+        let mut max_diagonal_sq = 0_f64;
         let mut data = Vec::with_capacity(keys.len());
+        let mut pieces = Vec::new();
+        if matches!(asset.layout, Layout::Tree(_)) {
+            pieces.reserve(keys.len() * tree::PIECES);
+        }
         for key in &keys {
             let part = source.get(*key).ok_or("stale instance page")?;
-            let a = part.point(asset.min);
-            let b = part.point(asset.max);
+            let (lo, hi) = match asset.layout {
+                Layout::Rigid { min, max } => (min, max),
+                Layout::Tree(_) => {
+                    tree::append(part.tree_config().ok_or("missing tree shape")?, &mut pieces)?
+                }
+            };
+            max_diagonal_sq = max_diagonal_sq.max((hi - lo).length_squared());
+            let a = part.point(lo);
+            let b = part.point(hi);
             min = min.min(a).min(b);
             max = max.max(a).max(b);
-            data.push(Instance {
-                origin: part.origin_vertex().to_array(),
-                axes: part
-                    .attachment()
-                    .orientation()
-                    .axes()
-                    .map(|v| v.map(i32::from)),
-            });
+            data.push(instance(
+                part.origin_vertex(),
+                part.attachment().orientation(),
+            ));
         }
-        let instances = Instances::new(device, &data)?;
+        let instances = match asset.layout {
+            Layout::Rigid { .. } => Instances::new(device, &data)?,
+            Layout::Tree(encoding) => Instances::segmented_with_encoding(
+                device,
+                pipeline,
+                &data,
+                tree::PIECES as u32,
+                &pieces,
+                encoding,
+            )?,
+        };
+        // Unit piece bounds and signed-axis attachments preserve this per-axis error bound.
+        let padding = DVec3::splat(instances.max_position_quantization_error(1.));
         Ok(Self {
             keys: keys.into_iter().collect(),
             instances,
-            min,
-            max,
+            min: min - padding,
+            max: max + padding,
+            diameter: max_diagonal_sq.sqrt() + 2. * padding.length(),
+            level: None,
         })
+    }
+}
+
+fn instance(origin: IVec3, orientation: voxel::Orientation) -> Instance {
+    Instance {
+        origin: origin.to_array(),
+        axes: orientation.axes().map(|v| v.map(i32::from)),
     }
 }
 
 #[derive(Default)]
 pub(super) struct Pages {
     pages: BTreeMap<PageId, Page>,
+    visible: Vec<(PageId, usize)>,
 }
 
 impl Pages {
     pub fn len(&self) -> usize {
         self.pages.len()
+    }
+
+    pub fn select(
+        &mut self,
+        assets: &Assets,
+        projection: Option<Projection>,
+        intersects: impl Fn(DVec3, DVec3) -> bool,
+        stats: &mut PartStats,
+    ) {
+        self.visible.clear();
+        for (&key, page) in &mut self.pages {
+            if !intersects(page.min, page.max) {
+                page.level = None;
+                continue;
+            }
+            let levels = &assets.meshes[key.0].levels;
+            page.level = projection.as_ref().filter(|_| levels.len() > 1).map(|p| {
+                lod::select(
+                    p.pixels(page.min, page.max, page.diameter),
+                    page.level,
+                    levels,
+                )
+            });
+            let level = page.level.unwrap_or(0);
+            self.visible.push((key, level));
+            stats.visible_instances += page.keys.len();
+            stats.lod_instances[level] += page.keys.len();
+            stats.lod_pages[level] += 1;
+            stats.triangles += levels[level].triangles * page.keys.len() as u64;
+        }
+        stats.visible_pages += self.visible.len();
     }
 
     pub fn draw(
@@ -155,8 +327,14 @@ impl Pages {
         parent: &wgpu::BindGroup,
         assets: &Assets,
     ) {
-        for (&(asset, _), page) in &self.pages {
-            pipeline.draw(pass, parent, &assets.meshes[asset].mesh, &page.instances);
+        for &(id, level) in &self.visible {
+            let page = &self.pages[&id];
+            pipeline.draw(
+                pass,
+                parent,
+                &assets.meshes[id.0].levels[level].mesh,
+                &page.instances,
+            );
         }
     }
 
@@ -188,6 +366,7 @@ pub(super) struct Patch {
 impl Patch {
     pub fn build(
         device: &wgpu::Device,
+        pipeline: Option<&PartPipeline>,
         assets: &Assets,
         old: Option<(&Arc<PartVersion>, &Pages)>,
         target: &Arc<PartVersion>,
@@ -225,9 +404,25 @@ impl Patch {
                 dirty.entry(assets.page(p)?).or_default().insert(p.key());
             }
         }
-        let count = dirty.values().map(|keys| keys.len() as u64).sum::<u64>();
-        if count > remaining / Instances::STRIDE {
-            return Err(StageError::Budget);
+        let mut available = remaining;
+        for (&(asset, _), keys) in &dirty {
+            let stride = assets.meshes[asset].layout.stride();
+            let count = keys.len() as u64;
+            if count > available / stride {
+                return Err(StageError::Budget);
+            }
+            available -= count * stride;
+            let palette = count * (stride - Instances::STRIDE);
+            if palette
+                > device
+                    .limits()
+                    .max_storage_buffer_binding_size
+                    .min(device.limits().max_buffer_size)
+            {
+                return Err(StageError::Invalid(
+                    "part palette exceeds device binding size".into(),
+                ));
+            }
         }
         let mut changes = BTreeMap::new();
         let mut bytes = 0;
@@ -236,7 +431,9 @@ impl Patch {
                 changes.insert(id, None);
                 continue;
             }
-            let page = Page::build(device, &assets.meshes[id.0], target, keys)
+            let pipeline =
+                pipeline.ok_or_else(|| StageError::Invalid("missing part pipeline".into()))?;
+            let page = Page::build(device, pipeline, &assets.meshes[id.0], target, keys)
                 .map_err(StageError::Invalid)?;
             bytes += page.bytes();
             stats.page_uploads += 1;
@@ -244,6 +441,7 @@ impl Patch {
             stats.peak_bytes = stats.peak_bytes.max(stats.resident_bytes() + bytes);
             changes.insert(id, Some(page));
         }
+        debug_assert_eq!(bytes, remaining - available);
         Ok(Self {
             target: target.clone(),
             bytes,
@@ -253,6 +451,7 @@ impl Patch {
     }
 
     pub fn apply(self, pages: &mut Pages, retired: &mut Vec<Page>) {
+        pages.visible.clear();
         if self.reset {
             std::mem::take(pages).retire(retired);
         }

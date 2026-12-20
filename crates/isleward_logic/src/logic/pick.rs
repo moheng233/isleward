@@ -24,6 +24,18 @@ pub enum HitTarget {
     Part(PartKey),
 }
 
+pub fn pick_scene(
+    states: &[SpatialSnapshot],
+    origin: DVec3,
+    direction: DVec3,
+    reach: f64,
+) -> Option<(&SpatialSnapshot, Hit)> {
+    states
+        .iter()
+        .filter_map(|s| Some((s, s.pick(origin, direction, reach)?)))
+        .min_by(|(a, lhs), (b, rhs)| lhs.distance.total_cmp(&rhs.distance).then(a.id.cmp(&b.id)))
+}
+
 impl Pose {
     pub fn local_ray(self, origin: DVec3, direction: DVec3) -> (DVec3, DVec3) {
         let inverse = self.rotation.conjugate();

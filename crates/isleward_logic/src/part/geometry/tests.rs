@@ -1,4 +1,5 @@
 use super::*;
+use crate::part::{PartConfig, PartRegistry, Placement};
 use voxel::{Face, Spin};
 
 fn orientations() -> impl Iterator<Item = Orientation> {
@@ -33,6 +34,10 @@ fn empty_grip_and_overlapping_occupancy_follow_the_cursor_across_all_orientation
         },
     ];
     let def = PartDefinition::new(size, grip, boxes.to_vec(), vec![], None).unwrap();
+    let mut registry = PartRegistry::default();
+    let kind = registry.register("test:grip", def).unwrap();
+    let def = kind.definition();
+    let mut last = 0;
     for orientation in orientations() {
         let at = def.place(target, orientation).unwrap();
         assert_eq!(at.orientation(), orientation);
@@ -41,6 +46,14 @@ fn empty_grip_and_overlapping_occupancy_follow_the_cursor_across_all_orientation
         assert_eq!(extent.min, at.origin());
         assert!(extent.contains(target));
         assert!(!def.occupancy(at).any(|b| b.contains(target)));
+        let placement = Placement::new(kind.clone(), target, orientation);
+        let resolved = placement.resolve().unwrap();
+        let part = registry.instantiate(&mut last, placement).unwrap();
+        assert_eq!(resolved.extent(), extent);
+        assert_eq!(resolved.origin_vertex(), part.origin_vertex());
+        assert_eq!(resolved.orientation(), orientation);
+        assert!(resolved.kind().same_definition(&kind));
+        assert!(resolved.occupancy().eq(part.occupancy()));
         let [x, y, z] = orientation
             .axes()
             .map(|a| IVec3::from_array(a.map(i32::from)));
@@ -64,6 +77,64 @@ fn empty_grip_and_overlapping_occupancy_follow_the_cursor_across_all_orientation
             }
         );
     }
+}
+
+#[test]
+fn resolved_tree_variants_use_the_same_geometry_and_colors_as_installation() {
+    let base = TreeConfig {
+        seed: 3,
+        height_mm: 5000,
+        crown_width_mm: 4000,
+        trunk_diameter_mm: 300,
+        yaw_deg: 0,
+        foliage: [10, 20, 30],
+        bark: [40, 50, 60],
+    };
+    let colored = TreeConfig {
+        foliage: [30, 40, 50],
+        bark: [50, 60, 70],
+        ..base
+    };
+    let shaped = TreeConfig {
+        seed: 99,
+        height_mm: 8000,
+        yaw_deg: 91,
+        ..colored
+    };
+    let mut registry = PartRegistry::default();
+    let kind = registry
+        .register("test:tree", PartDefinition::tree(base).unwrap())
+        .unwrap();
+    let target = IVec3::new(-32, 33, -1);
+    let mut placement = Placement::new(kind, target, Orientation::default());
+    let original = placement.resolve().unwrap();
+    let mut last = 0;
+    for params in [colored, shaped] {
+        placement.config = PartConfig::Tree(params);
+        let preview = placement.resolve().unwrap();
+        let installed = registry.instantiate(&mut last, placement.clone()).unwrap();
+        assert_eq!(preview.tree_config(), Some(params));
+        assert_eq!(preview.tree_config(), installed.tree_config());
+        assert_eq!(preview.extent(), installed.extent());
+        assert_eq!(
+            preview.origin_vertex(),
+            target - params.shape().unwrap().root_cell
+        );
+        assert!(preview.occupancy().eq(installed.occupancy()));
+        assert_eq!(
+            preview.occupancy().eq(original.occupancy()),
+            params == colored
+        );
+    }
+    placement.orientation = orientations()
+        .find(|&o| o != Orientation::default())
+        .unwrap();
+    assert!(placement.resolve().is_err());
+    placement.orientation = Orientation::default();
+    placement.target = IVec3::splat(i32::MAX);
+    assert!(placement.resolve().is_err());
+    placement.target = IVec3::splat(i32::MIN);
+    assert!(placement.resolve().is_err());
 }
 
 #[test]

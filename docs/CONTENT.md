@@ -4,7 +4,7 @@
 
 本文规定[四域](DESIGN.md#logic-domains)中的内容与实体契约。内核与内容包的分工见[原生能力契约](GAME_CORE.md#contracts)。内容作者用[同一门 DSL](DSL.md)定义实体、材料、行为、UI 和其他表现；示例只说明语义，不规定语法、目录或存储格式。空间与事务遵循[游戏总纲](DESIGN.md#part-space)，设备如何参与生产见[工业生产与自动化](INDUSTRY.md)。
 
-**实现边界。** 当前已有 [Rust 部件注册与实例化](../crates/isleward_logic/src/part.rs#L38-L110)、[固定空间描述和显式朝向](../crates/isleward_logic/src/part/geometry.rs#L43-L66)、[单结构事务与双渲染管线](../STATUS.md#structure-roadmap)。它们是接入点，不是模组作者接口。下述内容包编译、组合式组件、消息与行为执行、按需物化和树木玩法仍是设计目标。
+**实现边界。** [原版树](../content/isleward/world/oak.isl)已通过[内容链接](../crates/isleward_content/src/lib.rs)、[部件注册与实例化](../crates/isleward_logic/src/part.rs#L38-L110)和[局部形状派生](../crates/isleward_logic/src/part/geometry.rs#L114-L149)进入单结构事务与双渲染管线。[首棵树](../STATUS.md#first-tree)只覆盖静态组合和树木原生绑定；完整包管理、通用组件组合、消息与行为执行、生命值和砍伐仍是设计目标。
 
 <a id="packages"></a>
 

@@ -5,4 +5,5 @@ edition.workspace = true
 
 [dependencies]
 glam.workspace = true
+isleward_flora = { path = "../isleward_flora" }
 voxel = { path = "../voxel" }

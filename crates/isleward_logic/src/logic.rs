@@ -1,5 +1,6 @@
 use crate::part::{
-    PartDefinition, PartKey, PartModel, PartRegistry, PartType, PartVersion, Placement,
+    CellBox, PartDefinition, PartKey, PartModel, PartRegistry, PartType, PartVersion, Placement,
+    visit_voxels,
 };
 use crate::placement::{
     Action, Change, Modification,
@@ -8,7 +9,7 @@ use crate::placement::{
 use glam::{DQuat, DVec3, IVec3};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 use voxel::{ModelVersion, Symbol, VoxelModel};
 
@@ -55,6 +56,23 @@ struct SpatialEntity {
     config: Configuration,
     simulation: Simulation,
     agenda: Agenda,
+}
+
+impl SpatialEntity {
+    fn snapshot(&self, id: SpatialId, tick: u64) -> SpatialSnapshot {
+        SpatialSnapshot {
+            id,
+            tick,
+            structure_revision: self.config.revision,
+            pose: self.simulation.pose,
+            voxels: self.config.voxels.snapshot(),
+            parts: self.config.parts.current.clone(),
+            candidate: self.agenda.pending().map(|edit| edit.candidate().clone()),
+            part_candidate: self.agenda.pending_parts().cloned(),
+            rejected: self.agenda.rejected,
+            reservations: self.agenda.reservations.clone(),
+        }
+    }
 }
 
 pub struct EditCommand {
@@ -137,6 +155,30 @@ pub struct SpatialSnapshot {
     reservations: Arc<Reservations>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PlacementConflicts {
+    pub occupied: Vec<IVec3>,
+    pub reserved: Vec<IVec3>,
+    pub parts: Vec<PartKey>,
+}
+
+#[derive(Clone)]
+pub struct PlacementSpace {
+    id: SpatialId,
+    voxels: Weak<ModelVersion>,
+    parts: Weak<PartVersion>,
+    reservations: Weak<Reservations>,
+}
+
+impl PlacementSpace {
+    pub fn matches(&self, snapshot: &SpatialSnapshot) -> bool {
+        self.id == snapshot.id
+            && self.voxels.as_ptr() == Arc::as_ptr(&snapshot.voxels)
+            && self.parts.as_ptr() == Arc::as_ptr(&snapshot.parts)
+            && self.reservations.as_ptr() == Arc::as_ptr(&snapshot.reservations)
+    }
+}
+
 impl SpatialSnapshot {
     pub fn active(&self) -> impl ExactSizeIterator<Item = &Modification> {
         self.reservations.active()
@@ -144,6 +186,53 @@ impl SpatialSnapshot {
 
     pub fn reserved(&self, cell: IVec3) -> bool {
         self.reservations.reserved(cell)
+    }
+
+    pub fn placement_space(&self) -> PlacementSpace {
+        PlacementSpace {
+            id: self.id,
+            voxels: Arc::downgrade(&self.voxels),
+            parts: Arc::downgrade(&self.parts),
+            reservations: Arc::downgrade(&self.reservations),
+        }
+    }
+
+    pub fn placement_conflicts(&self, boxes: &[CellBox]) -> PlacementConflicts {
+        let mut occupied = BTreeSet::new();
+        let mut reserved = BTreeSet::new();
+        let mut parts = BTreeSet::new();
+        for &bounds in boxes.iter().filter(|b| b.min.cmplt(b.max).all()) {
+            visit_voxels(&self.voxels, bounds, |cell| {
+                occupied.insert(cell.to_array());
+            });
+            self.parts.visit_occupied(bounds, |key, intersection| {
+                parts.insert(key);
+                occupied.extend(intersection.cells().map(|cell| cell.to_array()));
+            });
+            self.reservations.visit_reserved(bounds, |cell| {
+                reserved.insert(cell.to_array());
+            });
+        }
+        PlacementConflicts {
+            reserved: reserved
+                .difference(&occupied)
+                .copied()
+                .map(IVec3::from)
+                .collect(),
+            occupied: occupied.into_iter().map(IVec3::from).collect(),
+            parts: parts.into_iter().collect(),
+        }
+    }
+
+    pub fn available(&self, bounds: CellBox) -> bool {
+        bounds.min.cmplt(bounds.max).all()
+            && !bounds.intersects_voxels(&self.voxels)
+            && !self.parts.overlaps(bounds)
+            && !self.reservations.overlaps(bounds)
+    }
+
+    pub fn removing(&self, key: PartKey) -> bool {
+        self.reservations.removing(key)
     }
 
     pub fn transaction(&self, id: TransactionId) -> Option<&Modification> {
@@ -205,18 +294,15 @@ impl LogicWorld {
 
     pub fn snapshot(&self, id: SpatialId) -> Option<SpatialSnapshot> {
         let entity = self.entities.get(&id)?;
-        Some(SpatialSnapshot {
-            id,
-            tick: self.next_tick.saturating_sub(1),
-            structure_revision: entity.config.revision,
-            pose: entity.simulation.pose,
-            voxels: entity.config.voxels.snapshot(),
-            parts: entity.config.parts.current.clone(),
-            candidate: entity.agenda.pending().map(|edit| edit.candidate().clone()),
-            part_candidate: entity.agenda.pending_parts().cloned(),
-            rejected: entity.agenda.rejected,
-            reservations: entity.agenda.reservations.clone(),
-        })
+        Some(entity.snapshot(id, self.next_tick.saturating_sub(1)))
+    }
+
+    pub fn snapshots(&self) -> Vec<SpatialSnapshot> {
+        let tick = self.next_tick.saturating_sub(1);
+        self.entities
+            .iter()
+            .map(|(&id, entity)| entity.snapshot(id, tick))
+            .collect()
     }
 
     pub fn next_tick(&self) -> u64 {

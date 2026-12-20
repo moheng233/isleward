@@ -7,6 +7,7 @@ edition.workspace = true
 bootstarp_render = { path = "../bootstarp_render", default-features = false }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 glam.workspace = true
+isleward_flora = { path = "../isleward_flora" }
 isleward_logic = { path = "../isleward_logic" }
 part_render = { path = "../part_render" }
 render_view = { path = "../render_view" }

@@ -1,7 +1,7 @@
 //! Conservative page test in the exact grid used by `clip_for_grid_point`.
 use glam::{DMat4, DVec3, DVec4, Mat4};
 
-use super::{super::build::PAGE_SLOTS, FrameTransform};
+use super::{super::build::PAGE_SLOTS, FrameTransform, METERS_PER_VOXEL};
 
 // Signed page keys can touch either i32 extreme. Never build the upper
 // endpoint in i32, or convert absolute grid coordinates to f32.
@@ -15,6 +15,10 @@ pub(super) struct Frustum {
 impl Frustum {
     pub(super) fn new(frame: &FrameTransform) -> Self {
         let size = DVec3::from_array(PAGE_SLOTS.map(|s| (s as f64) * voxel::BLOCK_SIZE as f64));
+        Self::with_fixed_extent(frame, size)
+    }
+
+    fn with_fixed_extent(frame: &FrameTransform, size: DVec3) -> Self {
         let half = size * 0.5;
         let grid = DVec4::from_array(frame.camera_grid.map(f64::from)).truncate();
         let residual = DVec4::from_array(frame.camera_residual.map(f64::from)).truncate();
@@ -50,5 +54,21 @@ impl Frustum {
             .planes
             .iter()
             .any(|p| p.dot(center) < -error - f32::MIN_POSITIVE as f64 * 16.0)
+    }
+
+    pub(super) fn bounds_test(frame: &FrameTransform) -> impl Fn(DVec3, DVec3) -> bool + use<> {
+        let f = Self::with_fixed_extent(frame, DVec3::ZERO);
+        move |min, max| {
+            let half = (max - min) * (0.5 / METERS_PER_VOXEL);
+            let center = ((min + max) * (0.5 / METERS_PER_VOXEL) + f.center_offset).extend(1.);
+            let error = f.error_scale.dot(center.abs() + half.extend(0.));
+            if error >= f32::MAX as f64 * f32::EPSILON as f64 {
+                return true;
+            }
+            !f.planes.iter().any(|p| {
+                p.dot(center) + p.truncate().abs().dot(half)
+                    < -error - f32::MIN_POSITIVE as f64 * 16.
+            })
+        }
     }
 }

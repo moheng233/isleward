@@ -9,7 +9,8 @@ mod geometry;
 mod index;
 
 pub use geometry::{Attachment, CellBox, MeterBox, PartDefinition};
-pub(crate) use index::{Directory, voxel_overlap};
+pub(crate) use index::{Blocks, Directory, MAX_BUCKETS, visit_voxels, voxel_overlap};
+pub use isleward_flora::TreeConfig;
 
 #[derive(Debug)]
 struct Definition {
@@ -71,25 +72,25 @@ impl PartRegistry {
         last: &mut u64,
         placement: Placement,
     ) -> Result<PartInstance, String> {
-        let Placement {
-            kind,
-            target,
-            orientation,
-        } = placement;
         if !self
-            .get(kind.name())
-            .is_some_and(|entry| entry.same_definition(&kind))
+            .get(placement.kind.name())
+            .is_some_and(|entry| entry.same_definition(&placement.kind))
         {
             return Err("foreign part definition".into());
         }
-        let at = kind.definition().place(target, orientation)?;
+        let resolved = placement.into_resolved()?;
         *last = last.checked_add(1).ok_or("part id overflow")?;
         Ok(PartInstance {
             key: PartKey(*last),
-            kind,
-            at,
+            resolved,
         })
     }
+}
+
+#[derive(Clone, Debug)]
+pub enum PartConfig {
+    Default,
+    Tree(TreeConfig),
 }
 
 #[derive(Clone, Debug)]
@@ -97,16 +98,127 @@ pub struct Placement {
     pub kind: PartType,
     pub target: IVec3,
     pub orientation: Orientation,
+    pub config: PartConfig,
+}
+
+impl Placement {
+    pub fn new(kind: PartType, target: IVec3, orientation: Orientation) -> Self {
+        Self {
+            kind,
+            target,
+            orientation,
+            config: PartConfig::Default,
+        }
+    }
+
+    pub fn occupancy(&self) -> Result<Vec<CellBox>, String> {
+        Ok(self.resolve()?.occupancy().collect())
+    }
+
+    pub fn resolve(&self) -> Result<ResolvedPlacement, String> {
+        self.clone().into_resolved()
+    }
+
+    fn into_resolved(self) -> Result<ResolvedPlacement, String> {
+        let local = InstanceVariant::resolve(self.kind.definition(), self.config)?;
+        let at = local
+            .geometry(&self.kind)
+            .place(self.target, self.orientation)?;
+        Ok(ResolvedPlacement {
+            kind: self.kind,
+            at,
+            local,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PartKey(u64);
 
 #[derive(Clone, Debug)]
-pub struct PartInstance {
-    key: PartKey,
+enum InstanceVariant {
+    Default,
+    Recolored { foliage: [u8; 3], bark: [u8; 3] },
+    Derived(Arc<PartDefinition>),
+}
+
+impl InstanceVariant {
+    fn resolve(definition: &PartDefinition, config: PartConfig) -> Result<Self, String> {
+        let PartConfig::Tree(params) = config else {
+            return Ok(Self::Default);
+        };
+        let base = definition
+            .default_tree_config()
+            .ok_or("not a tree definition")?;
+        if params == base {
+            return Ok(Self::Default);
+        }
+        let TreeConfig { foliage, bark, .. } = params;
+        let recolored = TreeConfig {
+            foliage,
+            bark,
+            ..base
+        };
+        if params == recolored {
+            return Ok(Self::Recolored { foliage, bark });
+        }
+        Ok(Self::Derived(Arc::new(PartDefinition::tree(params)?)))
+    }
+
+    fn geometry<'a>(&'a self, kind: &'a PartType) -> &'a PartDefinition {
+        match self {
+            Self::Derived(data) => data,
+            _ => kind.definition(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedPlacement {
     kind: PartType,
     at: Attachment,
+    local: InstanceVariant,
+}
+
+impl ResolvedPlacement {
+    pub fn kind(&self) -> &PartType {
+        &self.kind
+    }
+
+    pub fn orientation(&self) -> Orientation {
+        self.at.orientation()
+    }
+
+    fn geometry(&self) -> &PartDefinition {
+        self.local.geometry(&self.kind)
+    }
+
+    pub fn tree_config(&self) -> Option<TreeConfig> {
+        let mut config = self.geometry().default_tree_config()?;
+        if let InstanceVariant::Recolored { foliage, bark } = self.local {
+            config.foliage = foliage;
+            config.bark = bark;
+        }
+        Some(config)
+    }
+
+    pub fn extent(&self) -> CellBox {
+        self.geometry().extent(self.at)
+    }
+
+    pub fn occupancy(&self) -> impl Iterator<Item = CellBox> {
+        self.geometry().occupancy(self.at)
+    }
+
+    pub fn origin_vertex(&self) -> IVec3 {
+        self.geometry().pivot(self.at)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PartInstance {
+    key: PartKey,
+    resolved: ResolvedPlacement,
 }
 
 impl PartInstance {
@@ -115,39 +227,51 @@ impl PartInstance {
     }
 
     pub fn kind(&self) -> &PartType {
-        &self.kind
+        self.resolved.kind()
     }
 
     pub fn attachment(&self) -> Attachment {
-        self.at
+        self.resolved.at
+    }
+
+    pub fn geometry(&self) -> &PartDefinition {
+        self.resolved.geometry()
+    }
+
+    pub fn tree_config(&self) -> Option<TreeConfig> {
+        self.resolved.tree_config()
     }
 
     pub fn extent(&self) -> CellBox {
-        self.kind.definition().extent(self.at)
+        self.resolved.extent()
     }
 
     pub fn occupancy(&self) -> impl Iterator<Item = CellBox> {
-        self.kind.definition().occupancy(self.at)
+        self.resolved.occupancy()
     }
 
     pub fn collision(&self) -> impl Iterator<Item = MeterBox> {
-        self.kind.definition().collision(self.at)
+        self.geometry().collision(self.attachment())
     }
 
     pub fn pickup(&self) -> impl Iterator<Item = MeterBox> {
-        self.kind.definition().pickup(self.at)
+        self.geometry().pickup(self.attachment())
     }
 
     pub fn point(&self, local: DVec3) -> DVec3 {
-        self.kind.definition().point(self.at, local)
+        self.geometry().point(self.attachment(), local)
     }
 
     pub fn origin_vertex(&self) -> IVec3 {
-        self.kind.definition().pivot(self.at)
+        self.resolved.origin_vertex()
     }
 
     pub(crate) fn same_installation(&self, other: &Self) -> bool {
-        self.key == other.key && self.at == other.at && self.kind.same_definition(&other.kind)
+        self.key == other.key
+            && self.attachment() == other.attachment()
+            && self.kind().same_definition(other.kind())
+            && std::ptr::eq(self.geometry(), other.geometry())
+            && self.tree_config() == other.tree_config()
     }
 }
 
@@ -207,6 +331,14 @@ impl PartVersion {
 
     pub fn collisions(&self, bounds: MeterBox) -> Vec<PartKey> {
         self.directory.collisions(bounds)
+    }
+
+    pub fn overlaps(&self, bounds: CellBox) -> bool {
+        bounds.min.cmplt(bounds.max).all() && self.directory.overlaps(bounds)
+    }
+
+    pub(crate) fn visit_occupied(&self, bounds: CellBox, visit: impl FnMut(PartKey, CellBox)) {
+        self.directory.visit_occupied(bounds, visit);
     }
 }
 

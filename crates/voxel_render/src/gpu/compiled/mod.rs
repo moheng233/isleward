@@ -641,6 +641,13 @@ impl GpuScene {
         Some(self.draw.parent_binding(&entity.draw))
     }
 
+    pub fn parent_bounds_test(
+        &self,
+        id: LogicalEntityId,
+    ) -> Option<impl Fn(DVec3, DVec3) -> bool + use<>> {
+        Some(self.entities.get(&id.0)?.draw.bounds_test())
+    }
+
     pub fn draw_with(
         &self,
         encoder: &mut wgpu::CommandEncoder,

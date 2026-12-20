@@ -1,11 +1,12 @@
 use crate::compositor::Item;
-use glam::{DMat4, DVec3, IVec3};
+use glam::{DMat4, DVec3, IVec3, Vec3};
 use isleward_logic::{
-    logic::Pose,
+    logic::{Pose, SpatialId},
+    part::{CellBox, ResolvedPlacement},
     placement::{Action, Animation, Change},
 };
 use render_view::METERS_PER_VOXEL;
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 use voxel::Shape;
 
 pub struct Selection {
@@ -25,6 +26,136 @@ pub struct VoxelPreview<'a> {
     pub animations: Vec<Animation<'a>>,
     pub ghosts: Vec<Ghost>,
     pub selection: Option<Selection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartIntent {
+    Place,
+    Blocked,
+    Inspect,
+    Remove,
+}
+
+pub struct PreviewModel<'a> {
+    pub parent: SpatialId,
+    pub placement: &'a ResolvedPlacement,
+}
+
+pub struct PartPreview<'a> {
+    pub pose: Pose,
+    pub boxes: &'a [CellBox],
+    pub intent: PartIntent,
+    pub model: Option<PreviewModel<'a>>,
+    pub anchor: Option<IVec3>,
+    pub occupied: &'a [IVec3],
+    pub reserved: &'a [IVec3],
+    pub unsupported: &'a [IVec3],
+}
+
+#[derive(Default)]
+pub(crate) struct Guides {
+    pub frames: Range<u32>,
+    pub cells: Range<u32>,
+    pub marker: Range<u32>,
+}
+
+impl Guides {
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty() && self.cells.is_empty() && self.marker.is_empty()
+    }
+}
+
+struct LocalView {
+    eye: DVec3,
+    matrix: f32,
+}
+
+impl LocalView {
+    fn push(pose: Pose, eye: DVec3, projection: DMat4, data: &mut Vec<Item>) -> Self {
+        let matrix = data.len() as f32;
+        let projection = projection * DMat4::from_quat(pose.rotation);
+        data.push(projection.as_mat4().to_cols_array_2d());
+        Self {
+            eye: pose.rotation.conjugate() * (eye - pose.translation),
+            matrix,
+        }
+    }
+
+    fn bounds(&self, min: IVec3, size: Vec3, color: [f32; 3], shape: u8, mode: f32) -> Item {
+        let p = (min.as_dvec3() * METERS_PER_VOXEL - self.eye).as_vec3();
+        [
+            p.extend(mode).to_array(),
+            size.extend(shape as f32).to_array(),
+            [color[0], color[1], color[2], self.matrix],
+            [0.; 4],
+        ]
+    }
+}
+
+impl<'a> PartPreview<'a> {
+    pub fn frames(pose: Pose, boxes: &'a [CellBox], intent: PartIntent) -> Self {
+        Self {
+            pose,
+            boxes,
+            intent,
+            model: None,
+            anchor: None,
+            occupied: &[],
+            reserved: &[],
+            unsupported: &[],
+        }
+    }
+
+    pub(crate) fn encode(
+        &self,
+        eye: DVec3,
+        projection: DMat4,
+        size: [u32; 2],
+        data: &mut Vec<Item>,
+    ) -> Guides {
+        let local = LocalView::push(self.pose, eye, projection, data);
+        let first = data.len() as u32;
+        let color = match self.intent {
+            PartIntent::Place => [0.18, 1., 0.82],
+            PartIntent::Blocked => [0.72, 0.90, 1.],
+            PartIntent::Inspect => [0.96, 0.98, 1.],
+            PartIntent::Remove => [1., 0.28, 0.025],
+        };
+        let viewport = [size[0] as f32, size[1] as f32, 0., 0.];
+        for b in self.boxes.iter().filter(|b| b.min.cmplt(b.max).all()) {
+            let size = (b.max.as_i64vec3() - b.min.as_i64vec3()).as_vec3();
+            let mut item = local.bounds(b.min, size, color, 0, 4.);
+            item[3] = viewport;
+            data.push(item);
+        }
+        let frames = first..data.len() as u32;
+        let mut cells = HashMap::with_capacity(self.occupied.len() + self.reserved.len());
+        for (issues, mode, color) in [
+            (self.reserved, 6., [1., 0.48, 0.015]),
+            (self.occupied, 5., [1., 0.018, 0.036]),
+        ] {
+            for &p in issues {
+                cells.insert(p, data.len());
+                data.push(local.bounds(p, Vec3::ONE, color, 1, mode));
+            }
+        }
+        link_ghosts(data, &cells);
+        for &cell in self.unsupported {
+            data.push(local.bounds(cell, Vec3::ONE, [1., 0.83, 0.045], 0, 7.));
+        }
+        let cells = frames.end..data.len() as u32;
+        if let Some(cell) = self.anchor {
+            let mut item = local.bounds(cell, Vec3::ONE, [0.94, 1., 1.], 0, 8.);
+            item[3] = viewport;
+            data.push(item);
+        }
+        let marker = cells.end..data.len() as u32;
+        Guides {
+            frames,
+            cells,
+            marker,
+        }
+    }
 }
 
 // Each xyz lane holds the -/+ neighbour shapes (two exact bytes in an f32).
@@ -58,32 +189,25 @@ fn solid_box(animation: &Animation<'_>) -> bool {
 }
 
 impl VoxelPreview<'_> {
-    pub(crate) fn encode(self, eye: DVec3, projection: DMat4, data: &mut Vec<Item>) -> u32 {
-        let local_eye = self.pose.rotation.conjugate() * (eye - self.pose.translation);
-        let local_projection = projection * DMat4::from_quat(self.pose.rotation);
+    pub(crate) fn encode(&self, eye: DVec3, projection: DMat4, data: &mut Vec<Item>) -> Range<u32> {
+        let local = LocalView::push(self.pose, eye, projection, data);
         let mut cells = HashMap::new();
         let bounds = |lo: IVec3, hi: IVec3, color: [f32; 3], shape: u8, mode: f32| {
-            let p = (lo.as_dvec3() * METERS_PER_VOXEL - local_eye).as_vec3();
             let size = (hi.as_i64vec3() - lo.as_i64vec3() + 1).as_vec3();
-            [
-                p.extend(mode).to_array(),
-                size.extend(shape as f32).to_array(),
-                [color[0], color[1], color[2], 0.],
-                [0.; 4],
-            ]
+            local.bounds(lo, size, color, shape, mode)
         };
         // Coverage references the original transaction, never the current brush or a new clock.
-        data.push(local_projection.as_mat4().to_cols_array_2d());
-        let first = 1 + self.animations.len();
+        let effects = data.len();
+        let first = effects + self.animations.len();
         data.resize(first, [[0.; 4]; 4]);
-        for (i, a) in self.animations.iter().enumerate() {
+        for (effect, a) in (effects..first).zip(&self.animations) {
             let mut descriptor = bounds(a.min, a.max, [0.; 3], 1, 1.);
             descriptor[2] = match a.action {
                 Action::Place => [0., a.progress, 0., 0.],
                 Action::Dismantle => [1., 1. - a.progress, 0., 0.],
                 Action::Destroy => [2., a.flash, 0., 0.],
             };
-            data[i + 1] = descriptor;
+            data[effect] = descriptor;
             // A neighbouring preview must still clip against individual transaction cells.
             let isolated = self.animations.len() == 1
                 && self.ghosts.iter().all(|g| {
@@ -92,7 +216,7 @@ impl VoxelPreview<'_> {
                 });
             if isolated && solid_box(a) {
                 let mut item = bounds(a.min, a.max, [0.; 3], 1, 1.);
-                item[3][3] = (i + 1) as f32;
+                item[3][3] = effect as f32;
                 data.push(item);
                 continue;
             }
@@ -100,19 +224,19 @@ impl VoxelPreview<'_> {
                 let cell = change.cell;
                 cells.insert(cell, data.len());
                 let mut item = bounds(cell, cell, [0.; 3], shape(change), 1.);
-                item[3][3] = (i + 1) as f32;
+                item[3][3] = effect as f32;
                 data.push(item);
             }
         }
-        for g in self.ghosts {
+        for g in &self.ghosts {
             cells.insert(g.cell, data.len());
             data.push(bounds(g.cell, g.cell, g.color, g.shape.as_u8(), 2.));
         }
-        if let Some(s) = self.selection {
+        if let Some(s) = &self.selection {
             data.push(bounds(s.min, s.max, s.color, 1, 3.));
         }
         link_ghosts(data, &cells);
-        first as u32
+        first as u32..data.len() as u32
     }
 }
 
@@ -139,5 +263,120 @@ mod tests {
             assert_eq!(data[5 + i][3][i], 1.);
             assert_eq!(data[2 + i][3][(i + 1) % 3], 0.);
         }
+    }
+
+    #[test]
+    fn parent_batches_keep_separate_matrices_effects_and_neighbours() {
+        use glam::DQuat;
+        use voxel::Symbol;
+
+        let a = [Change {
+            cell: IVec3::ZERO,
+            before: Symbol::AIR,
+            after: Symbol::cube(31),
+        }];
+        let b = [Change {
+            cell: IVec3::X,
+            before: Symbol::cube(31),
+            after: Symbol::AIR,
+        }];
+        fn preview(
+            pose: Pose,
+            changes: &[Change],
+            action: Action,
+            progress: f32,
+        ) -> VoxelPreview<'_> {
+            let cell = changes[0].cell;
+            VoxelPreview {
+                pose,
+                animations: vec![Animation {
+                    changes,
+                    action,
+                    progress,
+                    flash: 0.,
+                    min: cell,
+                    max: cell,
+                }],
+                ghosts: vec![Ghost {
+                    cell: cell + IVec3::Y,
+                    shape: Shape::Full,
+                    color: [0., 1., 0.],
+                }],
+                selection: None,
+            }
+        }
+        let moved = Pose {
+            translation: DVec3::new(4., 3., 2.),
+            rotation: DQuat::from_rotation_z(1.),
+        };
+        let mut data = vec![];
+        let x = preview(Pose::IDENTITY, &a, Action::Place, 0.25).encode(
+            DVec3::ZERO,
+            DMat4::IDENTITY,
+            &mut data,
+        );
+        let y = preview(moved, &b, Action::Dismantle, 0.125).encode(
+            DVec3::ZERO,
+            DMat4::IDENTITY,
+            &mut data,
+        );
+        assert_eq!(x, 2..4);
+        assert_eq!(y, 6..8);
+        assert_eq!(
+            data[4],
+            DMat4::from_quat(moved.rotation)
+                .as_mat4()
+                .to_cols_array_2d()
+        );
+        assert_eq!(data[1][2], [0., 0.25, 0., 0.]);
+        assert_eq!(data[5][2], [1., 0.875, 0., 0.]);
+        assert_eq!(data[2][3], [0., 256., 0., 1.]);
+        assert_eq!(data[6][3], [0., 256., 0., 5.]);
+        assert_eq!(data[3][3], [0., 1., 0., 0.]);
+        assert_eq!(data[7][3], [0., 1., 0., 0.]);
+        assert_eq!([data[6][2][3], data[7][2][3]], [4.; 2]);
+    }
+
+    #[test]
+    fn each_half_open_frame_uses_one_instance_even_at_grid_extremes() {
+        let boxes = [
+            CellBox {
+                min: IVec3::MIN,
+                max: IVec3::MAX,
+            },
+            CellBox {
+                min: IVec3::NEG_ONE,
+                max: IVec3::ZERO,
+            },
+            CellBox {
+                min: IVec3::ONE,
+                max: IVec3::ONE,
+            },
+        ];
+        let preview = PartPreview::frames(Pose::IDENTITY, &boxes, PartIntent::Blocked);
+        let mut data = vec![];
+        let guides = preview.encode(DVec3::ZERO, DMat4::IDENTITY, [800, 600], &mut data);
+        assert_eq!(guides.frames, 1..3);
+        assert_eq!(
+            data[1][1],
+            [u32::MAX as f32, u32::MAX as f32, u32::MAX as f32, 0.]
+        );
+        assert_eq!(data[2][1], [1., 1., 1., 0.]);
+        assert_eq!(data[2][0], [-0.125, -0.125, -0.125, 4.]);
+    }
+
+    #[test]
+    fn issue_cells_hide_internal_faces_without_hiding_the_grip() {
+        let mut p = PartPreview::frames(Pose::IDENTITY, &[], PartIntent::Blocked);
+        p.occupied = &[IVec3::ZERO, IVec3::X];
+        p.reserved = &[IVec3::Y];
+        p.anchor = Some(IVec3::new(-12, 3, 8));
+        let mut data = Vec::new();
+        let g = p.encode(DVec3::ZERO, DMat4::IDENTITY, [800, 600], &mut data);
+        assert_eq!((g.cells, g.marker), (1..4, 4..5));
+        assert_eq!(data[2][3], [256., 256., 0., 0.]);
+        assert_eq!(data[3][3][0], 1.);
+        assert_eq!(data[1][3][1], 1.);
+        assert_eq!(data[4][0], [-1.5, 0.375, 1., 8.]);
     }
 }

@@ -1271,6 +1271,7 @@ version = "0.1.0"
 dependencies = [
  "bootstarp_render",
  "glam",
+ "isleward_content",
  "isleward_logic",
  "isleward_render",
  "voxel",
@@ -1278,10 +1279,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "isleward_compiler"
+version = "0.1.0"
+dependencies = [
+ "isleward_syntax",
+]
+
+[[package]]
+name = "isleward_content"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "isleward_compiler",
+ "isleward_flora",
+ "isleward_logic",
+ "voxel",
+]
+
+[[package]]
+name = "isleward_flora"
+version = "0.1.0"
+dependencies = [
+ "glam",
+]
+
+[[package]]
 name = "isleward_logic"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "isleward_flora",
  "voxel",
 ]
 
@@ -1292,6 +1319,7 @@ dependencies = [
  "bootstarp_render",
  "cosmic-text",
  "glam",
+ "isleward_flora",
  "isleward_logic",
  "part_render",
  "render_view",
@@ -1299,6 +1327,10 @@ dependencies = [
  "voxel_render",
  "wgpu",
 ]
+
+[[package]]
+name = "isleward_syntax"
+version = "0.1.0"
 
 [[package]]
 name = "itertools"

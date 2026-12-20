@@ -12,6 +12,38 @@ fn model(cell: IVec3, symbol: Symbol) -> VoxelModel {
 }
 
 #[test]
+fn scene_picks_the_nearest_parent_then_stable_identity_even_if_reordered() {
+    let mut world = LogicWorld::default();
+    let mut spawn = |y| {
+        let pose = Pose {
+            translation: DVec3::Y * y,
+            ..Pose::IDENTITY
+        };
+        world
+            .spawn(model(IVec3::ZERO, Symbol::cube(22)), pose)
+            .unwrap()
+    };
+    let far = spawn(5.);
+    let near = spawn(2.);
+    let tie = spawn(2.);
+    let origin = DVec3::new(0.0625, 0., 0.0625);
+    let mut states = world.snapshots();
+    for _ in 0..2 {
+        let (owner, hit) = pick_scene(&states, origin, DVec3::Y * 3., 16.).unwrap();
+        assert_eq!((owner.id, hit.distance), (near, 2.));
+        assert!(pick_scene(&states, origin, DVec3::Y, 1.99).is_none());
+        states.reverse();
+    }
+    for (removed, expected) in [(near, tie), (tie, far)] {
+        states.retain(|s| s.id != removed);
+        assert_eq!(
+            pick_scene(&states, origin, DVec3::Y, 16.).unwrap().0.id,
+            expected
+        );
+    }
+}
+
+#[test]
 fn all_slope_poses_keep_the_logical_base_and_exact_surface() {
     let cell = IVec3::new(-33, -2, 31);
     let center = cell.as_dvec3() + DVec3::splat(0.5);

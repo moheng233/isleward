@@ -1,4 +1,5 @@
 use super::*;
+use isleward_render::preview::PlacementGrid;
 
 const REACH: f64 = 128.; // 16 metres, in local voxels
 pub(super) const HOLD: u64 = 12;
@@ -85,7 +86,13 @@ struct Contact {
 }
 
 impl Contact {
-    fn region(self, cam: &Camera, pose: Pose, extend: bool, layers: i32) -> Option<Region> {
+    fn selection(
+        self,
+        cam: &Camera,
+        pose: Pose,
+        extend: bool,
+        layers: i32,
+    ) -> Option<(Region, IVec3)> {
         let mut end = self.anchor;
         let axis = self.axis;
         if extend {
@@ -103,14 +110,17 @@ impl Contact {
                 return None;
             }
         }
-        end[axis] = self.anchor[axis] + self.step * (layers - 1);
+        end[axis] = self.anchor[axis];
+        let cursor = end;
+        end[axis] += self.step * (layers - 1);
         if (end - self.anchor).abs().max_element() >= 128 {
             return None;
         }
-        Some(Region {
+        let region = Region {
             lo: self.anchor.min(end),
             hi: self.anchor.max(end),
-        })
+        };
+        Some((region, cursor))
     }
 }
 
@@ -124,6 +134,7 @@ struct Drag {
 #[derive(Clone, Copy)]
 pub(super) struct Preview {
     pub area: Option<Region>,
+    pub grid: Option<PlacementGrid>,
     pub axis: Option<usize>,
     pub pose: Orientation,
     pub symbol: Symbol,
@@ -250,8 +261,21 @@ impl Brush {
             .drag
             .as_ref()
             .map_or((false, 1), |d| (tick >= d.start + HOLD, d.layers));
+        let selection = contact.and_then(|c| c.selection(cam, state.pose, extend, layers));
+        let grid = match (self.tool, contact, selection) {
+            (Tool::Place, Some(c), Some((_, cell))) => {
+                let normal = IVec3::AXES[c.axis] * c.step;
+                mounting_face(normal).map(|(_, face)| PlacementGrid {
+                    pose: state.pose,
+                    cell,
+                    face,
+                })
+            }
+            _ => None,
+        };
         Preview {
-            area: contact.and_then(|c| c.region(cam, state.pose, extend, layers)),
+            area: selection.map(|(area, _)| area),
+            grid,
             axis: contact.map(|c| c.axis),
             pose,
             symbol: Symbol::new(
@@ -350,6 +374,11 @@ mod tests {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.position = DVec3::new(0.0625, -2., 0.0625);
         camera.look_at(camera.position + DVec3::Y);
+        let mut placement = Brush {
+            tool: Tool::Place,
+            ..Brush::default()
+        };
+        placement.press(&camera, &states[0], 0);
         let mut brush = Brush {
             tool: Tool::Remove,
             ..Brush::default()
@@ -360,6 +389,20 @@ mod tests {
             crate::logic::pick::pick_scene(&states, camera.position, camera.forward(), 16.)
                 .unwrap();
         assert_eq!(under_cursor.id, states[1].id);
+        assert!(
+            placement
+                .preview(&camera, under_cursor, HOLD)
+                .grid
+                .is_none()
+        );
+        assert_eq!(
+            placement.preview(&camera, &states[0], HOLD).grid,
+            Some(PlacementGrid {
+                pose: states[0].pose,
+                cell: IVec3::new(8, -1, 0),
+                face: Face::PosY,
+            })
+        );
         assert_eq!(brush.owner(), Some(states[0].id));
         assert!(brush.preview(&camera, under_cursor, HOLD).area.is_none());
         let cmd = brush.release(&camera, &states[0], HOLD).unwrap();
@@ -567,6 +610,8 @@ mod tests {
             brush.wheel(1);
             let preview = brush.preview(&camera, &snapshot, HOLD);
             assert_eq!(preview.pose.base, state.orientation().unwrap().base);
+            let grid = preview.grid.unwrap();
+            assert_eq!((grid.cell, grid.face), (hit.1, preview.pose.base));
             assert_eq!(
                 preview.area.unwrap(),
                 Region {
@@ -619,6 +664,14 @@ mod tests {
                 };
                 let hover = brush.preview(&camera, &fixture.state, 0);
                 assert_eq!(hover.axis, Some(axis));
+                let grid = |cell| {
+                    (tool == Tool::Place).then_some(PlacementGrid {
+                        pose: fixture.state.pose,
+                        cell,
+                        face: base,
+                    })
+                };
+                assert_eq!(hover.grid, grid(start));
                 assert_eq!(
                     hover.pose,
                     Orientation {
@@ -639,6 +692,7 @@ mod tests {
                 camera.look_at((hit + across.as_dvec3()) / 8.);
                 let end = start + across + step * 2;
                 let preview = brush.preview(&camera, &fixture.state, HOLD);
+                assert_eq!(preview.grid, grid(start + across));
                 let area = preview.area.unwrap();
                 assert_eq!(
                     area,
@@ -893,9 +947,12 @@ mod tests {
         b.cycle_plane();
         b.press(&camera, &a.state, 44);
         camera.look_at(aim(6.5, 2.5, 5.));
-        let wall = b.preview(&camera, &a.state, 60).area.unwrap().size();
+        let preview = b.preview(&camera, &a.state, 60);
+        let wall = preview.area.unwrap().size();
         assert!(wall.z > 1 && wall.y == 1);
+        assert_eq!(preview.grid.unwrap().face, Face::PosY);
         b.wheel(3);
+        assert_eq!(b.preview(&camera, &a.state, 60).grid, preview.grid);
         assert_eq!(
             b.preview(&camera, &a.state, 60).area.unwrap().size(),
             wall + IVec3::Y * 3

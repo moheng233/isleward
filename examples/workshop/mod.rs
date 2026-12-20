@@ -615,6 +615,7 @@ impl Workshop {
             .preview(&self.camera, &self.states[index], self.tick);
         if !self.captured {
             preview.area = None;
+            preview.grid = None;
         }
         preview
     }
@@ -690,7 +691,7 @@ impl Workshop {
             self.published_revision().unwrap_or(0)
         );
         bootstarp_render::profile_plot!("Scene geometry bytes", scene.stats().geometry_bytes);
-        let (previews, part, state) = {
+        let (previews, grid, part, state) = {
             bootstarp_render::profile_zone!("Workshop.SelectionHUD");
             let index = self.target_index();
             let preview = self.preview_at(index);
@@ -714,6 +715,7 @@ impl Workshop {
             };
             overlay::Cache::update(&mut self.guides, target, focus, self.catalog.as_ref());
             let guidance = self.guides.as_ref().map(|c| &c.guidance);
+            let grid = preview.grid.or_else(|| guidance?.grid(target.pose));
             let (selected, editable) =
                 overlay::preview(target, self.tick, &self.brush, preview, guidance);
             let mut previews = vec![selected];
@@ -726,6 +728,7 @@ impl Workshop {
                             &self.brush,
                             Preview {
                                 area: None,
+                                grid: None,
                                 ..preview
                             },
                             None,
@@ -743,10 +746,16 @@ impl Workshop {
                 _ => label.map(str::to_owned),
             };
             let state = panel::State::new(self, preview, editable, hint);
-            (previews, guidance.and_then(|g| g.preview(target)), state)
+            (
+                previews,
+                grid,
+                guidance.and_then(|g| g.preview(target)),
+                state,
+            )
         };
         let reading = self.meter.as_ref().map(|m| m.reading);
         let overlays = OverlayFrame {
+            grid,
             previews: &previews,
             part,
             hud: Some(self.panel.update(state, reading)),

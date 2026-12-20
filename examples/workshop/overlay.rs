@@ -5,13 +5,13 @@ use crate::{
 };
 use isleward_render::{
     PartIntent, PartPreview, PreviewModel,
-    preview::{Ghost, Selection, VoxelPreview},
+    preview::{Ghost, PlacementGrid, Selection, VoxelPreview},
 };
 
 pub(super) struct Guidance {
     pub frames: Vec<CellBox>,
     pub intent: PartIntent,
-    pub model: Option<(ResolvedPlacement, IVec3)>,
+    pub model: Option<(ResolvedPlacement, IVec3, Face)>,
     pub conflicts: PlacementConflicts,
     pub unsupported: Vec<IVec3>,
     pub label: Option<String>,
@@ -47,12 +47,17 @@ impl Guidance {
         (!notes.is_empty()).then(|| notes.join("    "))
     }
 
+    pub fn grid(&self, pose: Pose) -> Option<PlacementGrid> {
+        let &(_, cell, face) = self.model.as_ref()?;
+        Some(PlacementGrid { pose, cell, face })
+    }
+
     pub fn preview(&self, state: &SpatialSnapshot) -> Option<PartPreview<'_>> {
         if self.frames.is_empty() && self.excluded.is_empty() {
             return None;
         }
         let mut preview = PartPreview::frames(state.pose, &self.frames, self.intent);
-        if let Some((placement, target)) = &self.model {
+        if let Some((placement, target, _)) = &self.model {
             preview.model = Some(PreviewModel {
                 parent: state.id,
                 placement,

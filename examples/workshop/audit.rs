@@ -209,10 +209,16 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             h.menu = false;
             h.captured = true;
             h.parts.choose(fittings::Kind::Cargo);
+            let pose = woodland(h).pose;
+            let grid = h.part_aim().unwrap().guidance.grid(pose).unwrap();
             h.press_key(ctx, KeyCode::KeyR, false)?;
-            let cmd = h.part_aim().unwrap().command.unwrap();
+            let rotated = h.part_aim().unwrap();
+            assert_eq!(rotated.guidance.grid(pose), Some(grid));
+            let cmd = rotated.command.unwrap();
             assert_eq!(cmd.target, woodland(h).id);
             assert_eq!(cmd.install[0].orientation.spin, Spin::Deg90);
+            assert_eq!(grid.cell, cmd.install[0].target);
+            assert_eq!(grid.face, cmd.install[0].orientation.base);
             h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
             h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
             assert_eq!(woodland(h).active().len(), 1);
@@ -228,7 +234,9 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             assert_eq!(h.parts.spin, Spin::Deg90);
             assert!(h.part_aim().unwrap().command.is_err());
             h.press_key(ctx, KeyCode::KeyX, false)?;
-            let cmd = h.part_aim().unwrap().command.unwrap();
+            let removal = h.part_aim().unwrap();
+            assert!(removal.guidance.grid(woodland(h).pose).is_none());
+            let cmd = removal.command.unwrap();
             assert_eq!(cmd.target, woodland(h).id);
             assert_eq!(cmd.remove.len(), 1);
             h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
@@ -487,6 +495,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     draw(&mut h, "wall")?;
     h.captured = false;
     h.menu = true;
+    assert!(h.preview().grid.is_none());
     draw(&mut h, "library-oriented")?;
     h.menu = false;
     h.captured = true;
@@ -632,6 +641,7 @@ fn capture_parts(
     assert!(occupied.guidance.conflicts.occupied.is_empty());
     assert_eq!(occupied.guidance.conflicts.reserved.len(), 92);
     assert!(occupied.guidance.preview(woodland(h)).is_none());
+    assert!(occupied.guidance.grid(woodland(h).pose).is_none());
     let start = h.tick;
     h.advance(start + Action::Place.duration() / 2)?;
     assert_eq!(part_count(h), count);
@@ -641,6 +651,7 @@ fn capture_parts(
     assert!(other.command.is_err());
     assert!(other.guidance.preview(woodland(h)).is_some());
     assert_eq!(other.guidance.conflicts.reserved.len(), 53);
+    assert_eq!(other.guidance.grid(woodland(h).pose).unwrap().cell, anchor);
     capture(h, "part-reserved")?;
     h.advance(start + Action::Place.duration())?;
     assert_eq!(part_count(h), count + 1);

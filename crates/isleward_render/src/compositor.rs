@@ -1,4 +1,4 @@
-use crate::{Camera, OverlayFrame, hud::MaskCursor, preview::Guides};
+use crate::{Camera, OverlayFrame, hud::MaskCursor, parts::GhostView, preview::Guides};
 use bootstarp_render::{
     GameResult,
     profile::{GpuBatch, Pass},
@@ -28,12 +28,15 @@ fn shader_source() -> &'static str {
         }
         source.push_str(");\n");
         source.push_str(include_str!("overlay.wgsl"));
+        source.push_str(include_str!("grid.wgsl"));
         source.push_str(include_str!("guides.wgsl"));
         source
     })
 }
 
 pub(crate) struct Overlay {
+    grid: wgpu::RenderPipeline,
+    grid_index: Option<u32>,
     world: wgpu::RenderPipeline,
     guides: Guides,
     hidden: wgpu::RenderPipeline,
@@ -155,6 +158,8 @@ impl Overlay {
         };
         use wgpu::CompareFunction::{Always, GreaterEqual, Less};
         Self {
+            grid: pipeline("grid_vs", "grid_fs", GreaterEqual, None),
+            grid_index: None,
             world: pipeline("world_vs", "world_fs", GreaterEqual, Some(wgpu::Face::Back)),
             hud: pipeline("hud_vs", "hud_fs", Always, None),
             guides: Guides::default(),
@@ -179,6 +184,12 @@ impl Overlay {
     ) -> GameResult {
         self.data.clear();
         self.world_draws.clear();
+        self.grid_index = overlays.grid.map(|grid| {
+            let index = self.data.len() as u32;
+            self.data
+                .push(grid.encode(camera.position, projection, camera.height));
+            index
+        });
         self.world_draws.extend(
             overlays
                 .previews
@@ -217,10 +228,16 @@ impl Overlay {
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         g: &GBuffer,
+        ghost: Option<&GhostView>,
         gpu: &mut GpuBatch,
     ) {
         let end = self.data.len() as u32;
-        if self.world_draws.is_empty() && self.guides.is_empty() && end == self.split {
+        if self.grid_index.is_none()
+            && ghost.is_none()
+            && self.world_draws.is_empty()
+            && self.guides.is_empty()
+            && end == self.split
+        {
             return;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -243,6 +260,14 @@ impl Overlay {
             timestamp_writes: gpu.render(Pass::Overlay),
             multiview_mask: None,
         });
+        if let Some(index) = self.grid_index {
+            pass.set_pipeline(&self.grid);
+            pass.set_bind_group(0, &self.instances.bind, &[]);
+            pass.draw(0..6, index..index + 1);
+        }
+        if let Some(ghost) = ghost {
+            ghost.composite(&mut pass);
+        }
         pass.set_pipeline(&self.world);
         pass.set_bind_group(0, &self.instances.bind, &[]);
         for range in &self.world_draws {

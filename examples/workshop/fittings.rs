@@ -202,7 +202,7 @@ impl PartTool {
                     PartIntent::Place
                 };
                 guidance.frames.push(model.extent());
-                guidance.model = Some((model, target));
+                guidance.model = Some((model, target, base));
                 cmd.install.push(install);
                 (self.selected.name(), blocked)
             }

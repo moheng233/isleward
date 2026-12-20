@@ -4,12 +4,13 @@ use crate::{
     compositor::Overlay,
     hud::Hud,
     parts::{GhostView, ScanView},
-    preview::{PartPreview, VoxelPreview},
+    preview::{PartPreview, PlacementGrid, VoxelPreview},
 };
 use bootstarp_render::{BootError, GameResult, profile::GpuTrack};
 
 #[derive(Default)]
 pub struct OverlayFrame<'a> {
+    pub grid: Option<PlacementGrid>,
     pub previews: &'a [VoxelPreview<'a>],
     pub part: Option<PartPreview<'a>>,
     pub hud: Option<Hud<'a>>,
@@ -99,33 +100,34 @@ impl RenderView {
                 timing,
             );
         }
-        if ghost.is_some() || !scene.scans.is_empty() {
+        let composite = if ghost.is_some() || !scene.scans.is_empty() {
             bootstarp_render::profile_zone!("RenderView.PartPreview");
-            self.ghost
-                .get_or_insert_with(|| {
-                    GhostView::new(device, self.format, scene.voxels.parent_layout())
+            let preview = self.ghost.get_or_insert_with(|| {
+                GhostView::new(device, self.format, scene.voxels.parent_layout())
+            });
+            preview.encode_geometry(device, &mut encoder, self.view.gbuffer(), ghost, |pass| {
+                self.scans.draw(pass, &scene.assets, |id| {
+                    scene
+                        .preview_parent_binding(id)
+                        .expect("published scan parent")
                 })
-                .encode(
-                    device,
-                    &mut encoder,
-                    output,
-                    self.view.gbuffer(),
-                    ghost,
-                    |pass| {
-                        self.scans.draw(pass, &scene.assets, |id| {
-                            scene
-                                .preview_parent_binding(id)
-                                .expect("published scan parent")
-                        })
-                    },
-                );
-        } else if let Some(ghost) = &mut self.ghost {
-            ghost.release_targets();
-        }
+            });
+            Some(&*preview)
+        } else {
+            if let Some(ghost) = &mut self.ghost {
+                ghost.release_targets();
+            }
+            None
+        };
         {
             bootstarp_render::profile_zone!("RenderView.Overlay");
-            self.overlay
-                .draw(&mut encoder, output, self.view.gbuffer(), &mut gpu);
+            self.overlay.draw(
+                &mut encoder,
+                output,
+                self.view.gbuffer(),
+                composite,
+                &mut gpu,
+            );
         }
         self.track.collect(&mut encoder);
         gpu.seal(&mut encoder);

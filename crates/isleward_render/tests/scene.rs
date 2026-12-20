@@ -11,10 +11,10 @@ use isleward_render::{
     AntiAliasing, Camera, Material, MeshLod, OverlayFrame, PartIntent, PartPreview, PreviewModel,
     Publication, RenderScene, RenderView, SceneView, Vertex,
     hud::{Hud, Item, Kind},
-    preview::{Ghost, VoxelPreview},
+    preview::{Ghost, PlacementGrid, VoxelPreview},
 };
 use render_view::{GBuffer, GeometryPass, test_support::headless::HeadlessContext};
-use voxel::{Orientation, Shape, Symbol, VoxelModel};
+use voxel::{Face, Orientation, Shape, Symbol, VoxelModel};
 
 const RED: [u8; 4] = [255, 0, 0, 0];
 const GREEN: [u8; 4] = [0, 255, 0, 31];
@@ -748,8 +748,8 @@ fn render_view_composes_optional_previews_and_hud_without_stale_draws() {
             Default::default(),
             OverlayFrame {
                 previews,
-                part: None,
                 hud,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -796,6 +796,63 @@ fn render_view_composes_optional_previews_and_hud_without_stale_draws() {
     assert_eq!(center::<4>(&draw(&ahead, hud())), blue);
     assert_eq!(center::<4>(&draw(&[], hud())), blue);
     assert_eq!(draw(&[], None), base);
+}
+
+#[test]
+fn placement_grid_fades_in_local_cells_and_respects_scene_depth() {
+    let mut f = Fixture::new();
+    f.bind();
+    f.submit(f.install(&[IVec3::ZERO]));
+    let state = f.settle();
+    f.current(&state);
+    let mut read = f.read_view();
+    let base = read(&f, OverlayFrame::default());
+    let grid = |x, y| OverlayFrame {
+        grid: Some(PlacementGrid {
+            pose: state.pose,
+            cell: IVec3::new(x, y, 0),
+            face: Face::PosY,
+        }),
+        ..Default::default()
+    };
+    let on_panel = read(&f, grid(0, -1));
+    assert!(read(&f, grid(0, -1)) == on_panel);
+    assert_eq!(center::<4>(&on_panel[0]), center::<4>(&base[0]));
+    let (depths, remainder) = base[1].as_chunks::<4>();
+    assert!(remainder.is_empty());
+    let covered = |frame: &[Vec<u8>; 2]| {
+        assert!(frame[1] == base[1]);
+        let (pixels, remainder) = frame[0].as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(pixels.len(), depths.len());
+        pixels
+            .iter()
+            .zip(depths)
+            .filter(|(_, depth)| **depth != [0; 4])
+            .flat_map(|(&rgba, _)| rgba)
+            .collect::<Vec<_>>()
+    };
+    let solid = covered(&base);
+    let near = covered(&on_panel);
+    assert_ne!(near, solid);
+    let adjacent = covered(&read(&f, grid(-1, -1)));
+    assert!(near.iter().zip(adjacent).all(|(&a, b)| a.abs_diff(b) <= 1));
+    let signal = |pixels: &[u8]| {
+        pixels
+            .iter()
+            .zip(&solid)
+            .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+            .sum::<u32>()
+    };
+    let middle = covered(&read(&f, grid(-10, -1)));
+    let edge = covered(&read(&f, grid(-14, -1)));
+    assert!(signal(&near) > signal(&middle) && signal(&middle) > signal(&edge));
+    assert!(signal(&edge) > 0);
+    assert_eq!(covered(&read(&f, grid(-17, -1))), solid);
+    let behind = read(&f, grid(0, 0));
+    assert!(behind[0] != base[0]);
+    assert_eq!(covered(&behind), solid);
+    assert!(read(&f, OverlayFrame::default()) == base);
 }
 
 #[test]

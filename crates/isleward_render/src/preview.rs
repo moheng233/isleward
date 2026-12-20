@@ -7,7 +7,47 @@ use isleward_logic::{
 };
 use render_view::METERS_PER_VOXEL;
 use std::{collections::HashMap, ops::Range};
-use voxel::Shape;
+use voxel::{Face, Orientation, Shape, Spin};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacementGrid {
+    pub pose: Pose,
+    pub cell: IVec3,
+    pub face: Face,
+}
+
+impl PlacementGrid {
+    pub(crate) fn encode(self, eye: DVec3, projection: DMat4, height: u32) -> Item {
+        let [u, v, outward] = Orientation {
+            base: self.face,
+            spin: Spin::Deg0,
+        }
+        .axes()
+        .map(|axis| DVec3::from_array(axis.map(f64::from)));
+        let center = self.cell.as_dvec3() + (DVec3::ONE - outward) * 0.5;
+        let local_eye = self.pose.rotation.conjugate() * (eye - self.pose.translation);
+        let clip = projection * DMat4::from_quat(self.pose.rotation);
+        let origin = center * METERS_PER_VOXEL - local_eye;
+        let project = |dir: DVec3| {
+            (clip * (dir * METERS_PER_VOXEL).extend(0.))
+                .as_vec4()
+                .to_array()
+        };
+        // Keep metre lines fixed to the parent's lattice, even at large negative coordinates.
+        let phase = |axis| center.dot(axis).rem_euclid(1. / METERS_PER_VOXEL) as f32;
+        [
+            (clip * origin.extend(1.)).as_vec4().to_array(),
+            project(u),
+            project(v),
+            [
+                phase(u),
+                phase(v),
+                (height as f32 / 1080.).clamp(1., 1.6),
+                0.,
+            ],
+        ]
+    }
+}
 
 pub struct Selection {
     pub min: IVec3,
@@ -243,6 +283,39 @@ impl VoxelPreview<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_stays_on_each_mounting_face_when_its_parent_moves() {
+        let pose = Pose {
+            translation: DVec3::new(1e9, -1e9, 1e9),
+            rotation: glam::DQuat::from_rotation_y(0.67) * glam::DQuat::from_rotation_z(1.17),
+        };
+        let cell = IVec3::new(-134_217_735, 72, -129);
+        let origin = cell.as_dvec3() * METERS_PER_VOXEL;
+        let eye = pose.translation + pose.rotation * origin + DVec3::new(2., -1., 3.);
+        for (face, normal) in [
+            (Face::NegX, DVec3::NEG_X),
+            (Face::PosX, DVec3::X),
+            (Face::NegY, DVec3::NEG_Y),
+            (Face::PosY, DVec3::Y),
+            (Face::NegZ, DVec3::NEG_Z),
+            (Face::PosZ, DVec3::Z),
+        ] {
+            let [center, u, v, phase] =
+                PlacementGrid { pose, cell, face }.encode(eye, DMat4::IDENTITY, 1080);
+            let xyz = |a| glam::Vec4::from_array(a).truncate().as_dvec3();
+            let point = origin + (DVec3::ONE + normal) * (0.5 * METERS_PER_VOXEL);
+            let expected = pose.rotation * point + (pose.translation - eye);
+            assert!(xyz(center).abs_diff_eq(expected, 1e-6));
+            let local = |dir| (pose.rotation.conjugate() * xyz(dir) / METERS_PER_VOXEL).round();
+            let (a, b) = (local(u), local(v));
+            assert_eq!(a.cross(b), -normal);
+            let metre =
+                point - (a * f64::from(phase[0]) + b * f64::from(phase[1])) * METERS_PER_VOXEL;
+            assert_eq!(metre.dot(a).fract(), 0.);
+            assert_eq!(metre.dot(b).fract(), 0.);
+        }
+    }
 
     #[test]
     fn neighbours_are_reciprocal_and_keep_missing_and_partial_shapes() {

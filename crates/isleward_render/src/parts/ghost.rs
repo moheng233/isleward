@@ -163,11 +163,10 @@ impl GhostView {
         model.prepare(device, source.key)
     }
 
-    pub fn encode(
+    pub fn encode_geometry(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
         gbuffer: &GBuffer,
         cursor: Option<(&wgpu::BindGroup, GhostSource<'_>)>,
         draw_scans: impl FnOnce(&mut wgpu::RenderPass<'_>),
@@ -204,11 +203,9 @@ impl GhostView {
                 pipeline.draw(&mut pass, parent, source.mesh, instances);
             }
         }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Part preview composite"),
-            color_attachments: &[Some(color_attachment(output, wgpu::LoadOp::Load))],
-            ..Default::default()
-        });
+    }
+
+    pub fn composite(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.composite);
         pass.set_bind_group(0, &self.targets.as_ref().unwrap().composite, &[]);
         pass.draw(0..3, 0..1);
@@ -294,7 +291,13 @@ fn composite_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgp
             buffers: &[],
         },
         primitive: Default::default(),
-        depth_stencil: None,
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
             module: &shader,

@@ -1,6 +1,6 @@
 use crate::part::{
-    CellBox, PartDefinition, PartKey, PartModel, PartRegistry, PartType, PartVersion, Placement,
-    visit_voxels,
+    CellBox, PartDefinition, PartInstance, PartKey, PartModel, PartRegistry, PartType, PartVersion,
+    Placement, visit_voxels,
 };
 use crate::placement::{
     Action, Change, Modification,
@@ -186,6 +186,10 @@ impl SpatialSnapshot {
 
     pub fn reserved(&self, cell: IVec3) -> bool {
         self.reservations.reserved(cell)
+    }
+
+    pub fn installing_at(&self, cell: IVec3) -> Option<&PartInstance> {
+        self.reservations.installing_at(cell)
     }
 
     pub fn placement_space(&self) -> PlacementSpace {

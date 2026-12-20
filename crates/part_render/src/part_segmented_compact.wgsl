@@ -34,8 +34,7 @@ fn compact_rotation(piece: CompactPartPiece) -> mat3x3f {
     );
 }
 
-@vertex
-fn vs_segmented_part(v: SegmentedPartVertex) -> PartVaryings {
+fn project_part(v: PartVertex) -> PartSurface {
     let piece = piece_palette[v.instance * piece_palette[0].piece_count + v.piece];
     let rotation = compact_rotation(piece);
     let scale = vec3f(unpack2x16float(piece.rotation_2_scale_x).y, unpack2x16float(piece.scale_yz));

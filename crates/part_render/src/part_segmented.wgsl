@@ -8,8 +8,7 @@ struct PartPiece {
 
 @group(1) @binding(0) var<storage, read> piece_palette: array<PartPiece>;
 
-@vertex
-fn vs_segmented_part(v: SegmentedPartVertex) -> PartVaryings {
+fn project_part(v: PartVertex) -> PartSurface {
     let piece = piece_palette[v.instance * piece_palette[0].piece_count + v.piece];
     let local_basis = mat3x3f(piece.x.xyz, piece.y.xyz, piece.z.xyz);
     let local_origin = vec3f(piece.x.w, piece.y.w, piece.z.w);

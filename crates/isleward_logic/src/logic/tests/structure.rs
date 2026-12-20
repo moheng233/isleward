@@ -109,6 +109,32 @@ fn settle(world: &mut LogicWorld, cmd: StructureCommand) -> SpatialSnapshot {
 }
 
 #[test]
+fn part_animation_borrows_accepted_changes_and_shares_the_voxel_clock() {
+    let (mut w, id, kind) = setup();
+    w.advance_before(7).unwrap();
+    let installed = settle(&mut w, install(id, &kind, IVec3::ZERO));
+    let key = installed.parts.occupant(IVec3::ZERO).unwrap();
+    let mut replace = install(id, &kind, IVec3::X * 4);
+    replace.remove.push(key);
+    replace.voxels.push(write(IVec3::NEG_X));
+    let tx = submit(&mut w, replace);
+    let state = w.snapshot(id).unwrap();
+    let order = state.transaction(tx).unwrap();
+    assert!(order.part_animation(order.start() - 1).is_none());
+    for tick in order.start()..order.due() {
+        let part = order.part_animation(tick).unwrap();
+        let voxel = order.animation(tick).unwrap();
+        assert!(std::ptr::eq(part.changes, order.part_changes()));
+        assert!(
+            matches!(part.changes, [PartChange::Remove(p), PartChange::Install(_)] if p.key() == key)
+        );
+        assert_eq!(part.progress, voxel.progress);
+        assert_eq!(part.progress, (tick - order.start()) as f32 / 30.);
+    }
+    assert!(order.part_animation(order.due()).is_none());
+}
+
+#[test]
 fn pure_install_is_not_a_voxel_edit_and_only_exact_predecessors_receive_diffs() {
     let (mut w, id, kind) = setup();
     let pos = IVec3::new(-33, -1, 31);
@@ -126,11 +152,16 @@ fn pure_install_is_not_a_voxel_edit_and_only_exact_predecessors_receive_diffs() 
     let order = waiting.transaction(tx).unwrap();
     assert!(order.changes().is_empty());
     assert_eq!((order.start(), order.due()), (0, 30));
+    assert!(order.animation(15).is_none());
+    assert_eq!(order.part_animation(15).unwrap().progress, 0.5);
     let [PartChange::Install(preview)] = order.part_changes() else {
         panic!()
     };
+    assert_eq!(waiting.installing_at(pos).unwrap().key(), preview.key());
+    assert!(waiting.installing_at(pos + IVec3::X).is_none());
     w.step([]).unwrap();
     let state = w.snapshot(id).unwrap();
+    assert!(state.installing_at(pos).is_none());
     assert_eq!((state.structure_revision, state.parts.version()), (1, 1));
     assert!(Arc::ptr_eq(&old.voxels, &state.voxels) && state.candidate.is_none());
     assert!(old.parts.is_empty() && waiting.reserved(pos) && !state.reserved(pos));

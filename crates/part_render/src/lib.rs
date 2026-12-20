@@ -6,7 +6,7 @@ use render_view::{GBUFFER_FORMAT_A, GBUFFER_FORMAT_B, GBUFFER_FORMAT_DEPTH};
 use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
-pub use preview::PreviewPipeline;
+pub use preview::{PreviewPipeline, Scan, ScanBatch, ScanPipeline};
 
 const VOXELS_PER_METER: f32 = 1.0 / render_view::METERS_PER_VOXEL as f32;
 
@@ -597,6 +597,7 @@ fn palette_layout(device: &wgpu::Device, encoding: PieceEncoding) -> wgpu::BindG
 enum Target {
     Geometry,
     Preview,
+    Scan,
 }
 
 fn create_pipeline(
@@ -621,25 +622,26 @@ fn create_pipeline(
                 "const VOXELS_PER_METER: f32 = {VOXELS_PER_METER:?};\n{}\n{}\n{}\n{}\n{}",
                 render_view::PARENT_WGSL,
                 include_str!("part.wgsl"),
-                segmented_shader.map_or("", |_| include_str!("part_segmented_vertex.wgsl")),
+                segmented_shader.map_or(include_str!("part_rigid_vertex.wgsl"), |_| include_str!(
+                    "part_segmented_vertex.wgsl"
+                )),
                 segmented_shader.unwrap_or_default(),
                 match target {
                     Target::Geometry => "",
                     Target::Preview => include_str!("part_preview.wgsl"),
+                    Target::Scan => include_str!("part_scan.wgsl"),
                 },
             )
             .into(),
         ),
     });
-    let (entry_point, array_stride, attributes): (_, _, &[_]) = if segmented_shader.is_some() {
+    let (array_stride, attributes): (_, &[_]) = if segmented_shader.is_some() {
         (
-            "vs_segmented_part",
             Mesh::SEGMENTED_VERTEX_STRIDE,
             &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 5 => Uint32],
         )
     } else {
         (
-            "vs_part",
             size_of::<Vertex>() as u64,
             &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
         )
@@ -653,29 +655,40 @@ fn create_pipeline(
     };
     let pipeline_targets = [GBUFFER_FORMAT_A, GBUFFER_FORMAT_B].map(color_target);
     let preview_targets = [color_target(PreviewPipeline::COLOR_FORMAT)];
-    let (fragment, targets): (_, &[_]) = match target {
-        Target::Geometry => ("fs_part", &pipeline_targets),
-        Target::Preview => ("fs_preview_part", &preview_targets),
+    let (vertex, fragment, targets): (_, _, &[_]) = match target {
+        Target::Geometry => ("vs_part", "fs_part", &pipeline_targets),
+        Target::Preview => ("vs_part", "fs_preview_part", &preview_targets),
+        Target::Scan => ("vs_scan", "fs_scan", &preview_targets),
     };
+    let buffers = [
+        Some(wgpu::VertexBufferLayout {
+            array_stride,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes,
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: size_of::<PackedInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![3 => Sint32x3, 4 => Uint32],
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: size_of::<Scan>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![6 => Float32x4],
+        }),
+    ];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("Part pipeline"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: Some(entry_point),
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
-            buffers: &[
-                Some(wgpu::VertexBufferLayout {
-                    array_stride,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes,
-                }),
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<PackedInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![3 => Sint32x3, 4 => Uint32],
-                }),
-            ],
+            buffers: if matches!(target, Target::Scan) {
+                &buffers
+            } else {
+                &buffers[..2]
+            },
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,

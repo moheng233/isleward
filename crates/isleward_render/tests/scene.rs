@@ -154,6 +154,24 @@ impl Fixture {
             texture_binding_view_dimension: None,
         })
     }
+
+    fn read_view(&self) -> impl FnMut(&Self, OverlayFrame<'_>) -> [Vec<u8>; 2] + use<> {
+        let output = self.output();
+        let target = output.create_view(&Default::default());
+        let mut view = RenderView::new(
+            &self.gpu.device,
+            output.format(),
+            SIDE,
+            SIDE,
+            AntiAliasing::Off,
+        );
+        move |f, overlays| {
+            view.submit(&f.scene, &f.camera, &target, Default::default(), overlays)
+                .unwrap();
+            [&output, view.view.gbuffer().depth_view().texture()]
+                .map(|tex| f.gpu.read_back_texture(tex, f.target.size(), 4).unwrap())
+        }
+    }
 }
 
 fn center<const N: usize>(data: &[u8]) -> [u8; N] {
@@ -990,6 +1008,176 @@ fn part_guides_keep_empty_space_clear_and_show_occluded_conflicts_without_writin
     assert_eq!(draw(None, None), base);
 }
 
+fn scan_row(frame: &[u8], before: &[u8], x: u32) -> u32 {
+    (0..SIDE)
+        .filter(|&y| pixel::<4>(frame, x, y) != pixel::<4>(before, x, y))
+        .max_by_key(|&y| {
+            pixel::<4>(frame, x, y)[..3]
+                .iter()
+                .copied()
+                .map(u32::from)
+                .sum::<u32>()
+        })
+        .expect("the sweep is visible even without a cursor")
+}
+
+#[test]
+fn construction_scans_move_in_opposite_directions_and_leave_depth_until_commit() {
+    let mut f = Fixture::new();
+    f.bind();
+    f.camera.position.y = -0.18;
+    let mut read = f.read_view();
+    let mut draw = |f: &Fixture| read(f, OverlayFrame::default());
+    f.current(&f.world.snapshot(f.id).unwrap());
+    let empty = draw(&f);
+    for action in [Action::Place, Action::Dismantle] {
+        let before = draw(&f);
+        let mut command = f.install(&[]);
+        command.action = action;
+        if action == Action::Place {
+            command.install = f.install(&[IVec3::ZERO]).install;
+        } else {
+            command.remove.push(
+                f.world
+                    .snapshot(f.id)
+                    .unwrap()
+                    .parts
+                    .iter()
+                    .next()
+                    .unwrap()
+                    .key(),
+            );
+        }
+        let start = f.world.next_tick();
+        let tx = f.submit(command);
+        let mut rows = Vec::new();
+        for elapsed in [0, 6, 15, 24, 29] {
+            f.world.advance_before(start + elapsed + 1).unwrap();
+            let state = f.world.snapshot(f.id).unwrap();
+            assert!(state.transaction(tx).is_some());
+            f.current(&state);
+            let frame = draw(&f);
+            assert!(frame[1] == before[1]);
+            assert!(frame == draw(&f));
+            rows.push(scan_row(&frame[0], &before[0], SIDE / 2));
+        }
+        let rising = action == Action::Place;
+        assert!(
+            rows.windows(2)
+                .all(|r| if rising { r[0] > r[1] } else { r[0] < r[1] }),
+            "{action:?} {rows:?}"
+        );
+        f.world.step([]).unwrap();
+        let after = f.world.snapshot(f.id).unwrap();
+        assert_eq!(after.tick, start + action.duration());
+        assert!(after.transaction(tx).is_none());
+        f.current(&after);
+        assert_eq!(f.scene.part_stats().instances, usize::from(rising));
+        assert!(draw(&f)[1] != before[1]);
+    }
+    assert!(draw(&f) == empty);
+}
+
+#[test]
+fn scans_in_one_batch_keep_independent_progress_when_the_first_finishes() {
+    let mut f = Fixture::new();
+    f.bind();
+    f.camera.position = DVec3::new(0.125, -0.28, 0.0625);
+    let mut read = f.read_view();
+    let mut draw = |f: &mut Fixture| {
+        f.current(&f.world.snapshot(f.id).unwrap());
+        read(f, OverlayFrame::default())
+    };
+    let empty = draw(&mut f);
+    let start = f.world.next_tick();
+    let duration = Action::Place.duration();
+    let gap = 12;
+    f.submit(f.install(&[IVec3::ZERO]));
+    f.world.advance_before(start + gap).unwrap();
+    f.submit(f.install(&[IVec3::X]));
+    f.world.advance_before(start + duration - gap + 1).unwrap();
+    let both = draw(&mut f);
+    let left = SIDE / 2 - 4;
+    let right = SIDE / 2 + 4;
+    let row = scan_row(&both[0], &empty[0], left);
+    assert!(row < scan_row(&both[0], &empty[0], right));
+    assert!(both[1] == empty[1]);
+    f.world.advance_before(start + duration + 1).unwrap();
+    let one = draw(&mut f);
+    assert_eq!(scan_row(&one[0], &empty[0], right), row);
+    let depth = |image: &[Vec<u8>; 2], x| pixel::<4>(&image[1], x, SIDE / 2);
+    assert_ne!(depth(&one, left), depth(&empty, left));
+    assert_eq!(depth(&one, right), depth(&empty, right));
+    f.world.advance_before(start + duration + gap + 1).unwrap();
+    let done = draw(&mut f);
+    assert_eq!(depth(&done, left), depth(&one, left));
+    assert_eq!(depth(&done, right), depth(&one, left));
+    assert_eq!(f.scene.part_stats().instances, 2);
+}
+
+#[test]
+fn pending_scans_follow_the_parent_obey_occlusion_and_vanish_on_cancel() {
+    let mut f = Fixture::new();
+    f.bind();
+    let mut read = f.read_view();
+    let mut draw = |f: &Fixture| read(f, OverlayFrame::default());
+    f.current(&f.world.snapshot(f.id).unwrap());
+    let clear = draw(&f);
+    let tx = f.submit(f.install(&[IVec3::ZERO]));
+    let mut state = f.world.snapshot(f.id).unwrap();
+    f.current(&state);
+    let scan = draw(&f);
+    assert!(scan[0] != clear[0] && scan[1] == clear[1]);
+    let pose = Pose {
+        translation: DVec3::splat(1e9),
+        rotation: DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2),
+    };
+    state.pose = pose;
+    f.current(&state);
+    assert!(draw(&f) == clear);
+    let eye = f.camera.position;
+    f.camera.position = pose.translation + pose.rotation * eye;
+    f.camera
+        .look_at(pose.translation + pose.rotation * DVec3::splat(0.0625));
+    f.current(&state);
+    let moved = draw(&f);
+    assert!(moved[1] == clear[1]);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let covered =
+                |image: &[Vec<u8>; 2]| pixel::<4>(&image[0], x, y) != pixel::<4>(&clear[0], x, y);
+            assert_eq!(covered(&scan), covered(&moved));
+        }
+    }
+    f.world
+        .step_commands([Command::Cancel(tx)])
+        .unwrap()
+        .accepted[0]
+        .as_ref()
+        .unwrap();
+    f.camera.position = eye;
+    f.camera.look_at(DVec3::splat(0.0625));
+    f.current(&f.world.snapshot(f.id).unwrap());
+    assert!(draw(&f) == clear);
+    let wall = f
+        .world
+        .step([EditCommand {
+            target: f.id,
+            action: Action::Place,
+            material: Symbol::cube(31),
+            cells: vec![IVec3::NEG_Y],
+        }])
+        .unwrap();
+    assert_eq!(wall.accepted, [Ok(1)]);
+    let installed = f.settle();
+    f.current(&installed);
+    let hidden = draw(&f);
+    assert_ne!(center::<4>(&hidden[1]), center::<4>(&clear[1]));
+    f.submit(f.install(&[IVec3::ZERO]));
+    f.current(&f.world.snapshot(f.id).unwrap());
+    assert!(draw(&f) == hidden);
+}
+
 #[test]
 fn model_preview_uses_real_mesh_and_config_without_touching_scene_or_depth() {
     let mut f = Fixture::new();
@@ -1016,15 +1204,7 @@ fn model_preview_uses_real_mesh_and_config_without_touching_scene_or_depth() {
     let rigid = f.install(&[IVec3::ZERO]).install[0].resolve().unwrap();
     let empty = f.world.snapshot(f.id).unwrap();
     f.current(&empty);
-    let output = f.output();
-    let target = output.create_view(&Default::default());
-    let mut view = RenderView::new(
-        &f.gpu.device,
-        output.format(),
-        SIDE,
-        SIDE,
-        AntiAliasing::Off,
-    );
+    let mut read = f.read_view();
     let mut draw = |f: &Fixture, placement: Option<&isleward_logic::part::ResolvedPlacement>| {
         let part = placement.map(|placement| {
             let mut p = PartPreview::frames(Pose::IDENTITY, &[], PartIntent::Place);
@@ -1034,19 +1214,13 @@ fn model_preview_uses_real_mesh_and_config_without_touching_scene_or_depth() {
             });
             p
         });
-        view.submit(
-            &f.scene,
-            &f.camera,
-            &target,
-            Default::default(),
+        read(
+            f,
             OverlayFrame {
                 part,
                 ..Default::default()
             },
         )
-        .unwrap();
-        [&output, view.view.gbuffer().depth_view().texture()]
-            .map(|tex| f.gpu.read_back_texture(tex, f.target.size(), 4).unwrap())
     };
     let clear = draw(&f, None);
     let panel = draw(&f, Some(&rigid));
@@ -1101,6 +1275,19 @@ fn model_preview_uses_real_mesh_and_config_without_touching_scene_or_depth() {
         (0, 0, 0)
     );
     assert_eq!(f.scene.published_structure(f.id), Some(0));
+    let mut command = f.install(&[]);
+    let mut plant = Placement::new(oak, IVec3::ZERO, Orientation::default());
+    plant.config = PartConfig::Tree(green_cfg);
+    command.install.push(plant);
+    f.submit(command);
+    f.current(&f.world.snapshot(f.id).unwrap());
+    let planted = draw(&f, None);
+    assert_eq!(pixels, mask(&planted));
+    f.world.advance_before(16).unwrap();
+    f.current(&f.world.snapshot(f.id).unwrap());
+    let halfway = draw(&f, None);
+    assert_eq!(pixels, mask(&halfway));
+    assert!(planted[0] != halfway[0]);
 }
 
 #[test]

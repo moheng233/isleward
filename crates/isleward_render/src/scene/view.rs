@@ -3,7 +3,7 @@ use crate::{
     AntiAliasing, Camera, SceneView, ViewTiming,
     compositor::Overlay,
     hud::Hud,
-    parts::GhostView,
+    parts::{GhostView, ScanView},
     preview::{PartPreview, VoxelPreview},
 };
 use bootstarp_render::{BootError, GameResult, profile::GpuTrack};
@@ -19,6 +19,7 @@ pub struct RenderView {
     pub view: SceneView,
     overlay: Overlay,
     ghost: Option<GhostView>,
+    scans: ScanView,
     format: wgpu::TextureFormat,
     track: GpuTrack,
 }
@@ -35,6 +36,7 @@ impl RenderView {
             view: SceneView::new_with_aa(device, format, w, h, aa),
             overlay: Overlay::new(device, format),
             ghost: None,
+            scans: ScanView::default(),
             format,
             track: GpuTrack::default(),
         }
@@ -67,6 +69,15 @@ impl RenderView {
             });
         {
             bootstarp_render::profile_zone!("RenderView.PrepareOverlay");
+            self.scans
+                .update(
+                    device,
+                    queue,
+                    scene.voxels.parent_layout(),
+                    &scene.assets,
+                    &scene.scans,
+                )
+                .map_err(BootError::Generic)?;
             self.overlay
                 .upload(device, queue, camera, projection, overlays)?;
         }
@@ -88,7 +99,7 @@ impl RenderView {
                 timing,
             );
         }
-        if let Some((parent, source)) = ghost {
+        if ghost.is_some() || !scene.scans.is_empty() {
             bootstarp_render::profile_zone!("RenderView.PartPreview");
             self.ghost
                 .get_or_insert_with(|| {
@@ -99,8 +110,14 @@ impl RenderView {
                     &mut encoder,
                     output,
                     self.view.gbuffer(),
-                    parent,
-                    source,
+                    ghost,
+                    |pass| {
+                        self.scans.draw(pass, &scene.assets, |id| {
+                            scene
+                                .preview_parent_binding(id)
+                                .expect("published scan parent")
+                        })
+                    },
                 );
         } else if let Some(ghost) = &mut self.ghost {
             ghost.release_targets();

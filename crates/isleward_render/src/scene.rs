@@ -1,6 +1,6 @@
 use crate::{
     Camera, Material, MeshLod, PartPageSize, SceneStats, Vertex,
-    parts::{Assets, MeshSource, Page, Pages, PartStats, Patch, Projection, StageError},
+    parts::{Assets, MeshSource, Page, Pages, PartStats, Patch, Projection, Scans, StageError},
 };
 use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use glam::{DMat4, DVec3};
@@ -94,6 +94,7 @@ pub struct RenderScene {
     voxels: GpuScene,
     pipeline: Option<PartPipeline>,
     assets: Assets,
+    scans: Scans,
     active: BTreeMap<SpatialId, Resident>,
     requested: BTreeMap<SpatialId, Content>,
     tick: u64,
@@ -130,6 +131,7 @@ impl RenderScene {
             voxels,
             pipeline: None,
             assets: Assets::new(size),
+            scans: Scans::default(),
             active: BTreeMap::new(),
             requested: BTreeMap::new(),
             tick: 0,
@@ -427,6 +429,7 @@ impl RenderScene {
     ) -> Result<Publication, String> {
         let projection = camera.view_projection().ok_or("empty viewport")?;
         let frame = self.extract(tick, states)?;
+        self.scans.clear();
         self.reap();
         if let Err(error) = self.stage_parts(&frame) {
             self.retain_active(&frame, camera, projection)?;
@@ -476,6 +479,13 @@ impl RenderScene {
         }
         self.publish(frame, pending);
         self.select_parts(camera, projection);
+        for state in states {
+            if state.active().len() != 0
+                && let Some(parent) = self.active.get(&state.id)
+            {
+                self.scans.collect(state, &self.assets, &parent.pages);
+            }
+        }
         Ok(pending.map_or(Publication::Current, Publication::WaitingForVoxels))
     }
 

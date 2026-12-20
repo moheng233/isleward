@@ -31,10 +31,10 @@ impl Assets {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct InstanceKey {
-    data: Instance,
-    tree: Option<TreeConfig>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct InstanceKey {
+    pub data: Instance,
+    pub tree: Option<TreeConfig>,
 }
 
 struct Model {
@@ -140,15 +140,11 @@ impl GhostView {
         self.targets = None;
     }
 
-    pub fn encode(
+    fn prepare_model(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        gbuffer: &GBuffer,
-        parent: &wgpu::BindGroup,
-        source: GhostSource<'_>,
-    ) {
+        source: &GhostSource<'_>,
+    ) -> Option<(&PreviewPipeline, &Instances)> {
         let slot = self
             .models
             .iter()
@@ -156,10 +152,7 @@ impl GhostView {
         let model = if let Some(i) = slot {
             &mut self.models[i]
         } else {
-            let Some(pipeline) = PreviewPipeline::new(device, &self.parent_layout, source.encoding)
-            else {
-                return;
-            };
+            let pipeline = PreviewPipeline::new(device, &self.parent_layout, source.encoding)?;
             self.models.push(Model {
                 pipeline,
                 encoding: source.encoding,
@@ -167,9 +160,18 @@ impl GhostView {
             });
             self.models.last_mut().unwrap()
         };
-        let Some((pipeline, instances)) = model.prepare(device, source.key) else {
-            return;
-        };
+        model.prepare(device, source.key)
+    }
+
+    pub fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        gbuffer: &GBuffer,
+        cursor: Option<(&wgpu::BindGroup, GhostSource<'_>)>,
+        draw_scans: impl FnOnce(&mut wgpu::RenderPass<'_>),
+    ) {
         if self
             .targets
             .as_ref()
@@ -195,7 +197,12 @@ impl GhostView {
                 }),
                 ..Default::default()
             });
-            pipeline.draw(&mut pass, parent, source.mesh, instances);
+            draw_scans(&mut pass);
+            if let Some((parent, source)) = cursor
+                && let Some((pipeline, instances)) = self.prepare_model(device, &source)
+            {
+                pipeline.draw(&mut pass, parent, source.mesh, instances);
+            }
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Part preview composite"),
@@ -203,7 +210,7 @@ impl GhostView {
             ..Default::default()
         });
         pass.set_pipeline(&self.composite);
-        pass.set_bind_group(0, &targets.composite, &[]);
+        pass.set_bind_group(0, &self.targets.as_ref().unwrap().composite, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -253,7 +260,12 @@ fn composite_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgp
     }
     let visible_depth = textureLoad(ghost_depth, p, 0);
     let opaque_depth = textureLoad(scene_depth, p, 0);
-    if visible_depth < opaque_depth * (1.0 - 4e-7) {
+    let occluded = visible_depth < opaque_depth * (1.0 - 4e-7);
+    if color.a < 1.0 {
+        if occluded { discard; }
+        return color;
+    }
+    if occluded {
         return vec4f(color.rgb, 0.07);
     }
     let last = vec2i(textureDimensions(ghost_color)) - 1;

@@ -1,7 +1,9 @@
 use super::{Action, IVec3, Modification, Symbol};
 use crate::{
     logic::{Configuration, StructureCommand},
-    part::{Blocks, CellBox, Directory, MAX_BUCKETS, PartChange, PartKey, PartRegistry},
+    part::{
+        Blocks, CellBox, Directory, MAX_BUCKETS, PartChange, PartInstance, PartKey, PartRegistry,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -84,7 +86,7 @@ impl Reservations {
     }
 
     pub fn reserved(&self, cell: IVec3) -> bool {
-        self.owner.get(&cell.to_array()).is_some() || self.installing_at(cell)
+        self.owner.get(&cell.to_array()).is_some() || self.installing_at(cell).is_some()
     }
 
     pub fn overlaps(&self, b: CellBox) -> bool {
@@ -105,12 +107,13 @@ impl Reservations {
         self.removals.contains_key(&key)
     }
 
-    fn installing_at(&self, cell: IVec3) -> bool {
-        self.installs.len() != 0
-            && self
-                .installs
-                .in_block(cell.block())
-                .any(|p| p.occupancy().any(|b| b.contains(cell)))
+    pub fn installing_at(&self, cell: IVec3) -> Option<&PartInstance> {
+        if self.installs.len() == 0 {
+            return None;
+        }
+        self.installs
+            .in_block(cell.block())
+            .find(|p| p.occupancy().any(|b| b.contains(cell)))
     }
 
     fn can_replace(&self, owner: u64, action: Action, tick: u64) -> bool {
@@ -234,7 +237,8 @@ impl Agenda {
         let mut cells = BTreeSet::new();
         let mut superseded = BTreeSet::new();
         for change in command.voxels {
-            if self.reservations.installing_at(change.cell) || !cells.insert(change.cell.to_array())
+            if self.reservations.installing_at(change.cell).is_some()
+                || !cells.insert(change.cell.to_array())
             {
                 return Err("reserved or duplicate voxel".into());
             }
@@ -325,7 +329,7 @@ impl Agenda {
             }
             if action == Action::Place
                 && (config.parts.current.occupant(cell).is_some()
-                    || self.reservations.installing_at(cell))
+                    || self.reservations.installing_at(cell).is_some())
             {
                 continue;
             }

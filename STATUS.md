@@ -116,7 +116,7 @@ Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保�
 | `cargo test --locked --release -p render_view -p part_render -p voxel_render -p isleward_render -p isleward -p voxel --lib -- --test-threads=1` | 各渲染包、宿主和体素库回归；基准示例和独立 Gather 仍按下方基线命令运行 |
 | `cargo run --locked --release --bin isleward` | 第一人称工坊；`--example workshop` 是同一入口 |
 | `cargo run --locked --release --example workshop -- --window-check` | 窗口和交互回归；离屏画面可另用 `--capture-dir`、`--capture-ao`、`--capture-materials`、`--capture-transactions`，各指定新目录 |
-| `cargo run --locked --release --example workshop -- --capture-forest reports/forest` | 甲板、林岛俯瞰、小径、空地、同机位远景 `far-full` / `far-lod`，以及部件库、三种模型虚影、预留、三种占用冲突和拆除，共十五张取景，输出到新目录 |
+| `cargo run --locked --release --example workshop -- --capture-forest reports/forest` | 甲板、林岛、同机位远景 `far-full` / `far-lod`、部件库、三种模型虚影、预留与占用冲突、航标和货箱装卸扫描、货箱顶盖双视角，共 21 张取景，输出到新目录 |
 | `cargo run --locked --release --example benchmark` | 默认最多两帧在途，测无独立 GPU 查询的离屏吞吐；可选 `--size`、`--aa`、`--no-ssao`、`--jsonl` |
 | `cargo run --locked --release --example benchmark -- --gpu-timing --rounds 3` | 单帧在途，独立校准场景 GPU 时间；校准失败不报告 GPU 分位数 |
 
@@ -128,11 +128,11 @@ Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保�
 
 - **选型。** 按 `B` 或滚轮选第 4 个工具。按住 `Tab` 左键点选货箱、航标或橡树，松开 `Tab` 返回场景。瞄准已装部件按左键吸取类型与转角，橡树保留实例种子、尺寸、偏航和配色。货箱与航标是[工坊示例部件](examples/workshop/fittings.rs)，不提供库存或导航功能；原场景中用体素搭建的货箱仍走体素工具。
 - **编辑。** 瞄准体素表面，`R` 每次旋转 90°，右键放置。细线框表示[整体尺寸](docs/DESIGN.md#part-space)，白色菱形标记默认抓取格中心；旋转保持目标格不动。橡树只允许种在平整草地上。按 `X` 切换到拆除，确认橙色框后右键拆除；再按 `X` 返回放置。其他工具空闲时 `T` 保留种树和移除橡树的快捷操作。
-- **冲突。** 整体框可以重叠；仅[实际占用交集](crates/isleward_logic/src/logic.rs#L200-L225)标红，被遮挡的冲突格用暗红斜纹显示。施工预留用琥珀色斜纹，橡树缺少草地支撑标黄。部件冲突一格即整件拒绝；反向拖框放置体素时框出相关部件，只给可放格绘制体素虚影，HUD 分列可放、冲突和预留格数。预览不提交事务，确认时重新检查。
-- **模型虚影。** 复用正式部件的近景网格、实例配置与父变换，在光照和抗锯齿后、标记和 HUD 前[单独合成](crates/isleward_render/src/scene/view.rs#L91-L112)。不写正式场景深度或占用。显示虚影时使用私有颜色与深度附件，合计 8 B/像素（2560 × 1440 约 28.1 MiB，未计驱动开销）；停用时释放附件引用。
+- **冲突。** 整体框可以重叠；仅[实际占用交集](crates/isleward_logic/src/logic.rs#L204-L229)标红，被遮挡的冲突格用暗红斜纹显示。施工预留用琥珀色斜纹，橡树缺少草地支撑标黄。部件冲突一格即整件拒绝；反向拖框放置体素时框出相关部件，只给可放格绘制体素虚影，HUD 分列可放、冲突和预留格数。预览不提交事务，确认时重新检查。
+- **模型虚影与施工。** [放置和拆除](crates/isleward_logic/src/placement.rs#L114-L154)各 30 刻。青色全息带沿部件局部轴向上打印，橙色回收带沿原件向下扫描，到期才改变实景。原位重复瞄准同一配置时保留 HUD 预留格数，不让虚影和斜纹盖住扫描。两者[共用私有颜色与深度附件](crates/isleward_render/src/scene/view.rs#L102-L124)，不写实景深度或占用，合计 8 B/像素（2560 × 1440 约 28.1 MiB，未计驱动开销）；停用时释放附件引用。
 - **归属。** [创建岛屿](examples/workshop/tree.rs#L92-L134)时分别建立局部体素、部件、位姿、预留和结构版本。默认八个实体；单树模式不加载林岛。按[世界射线最近命中](crates/isleward_logic/src/logic/pick.rs#L27)选目标，等距按稳定实体 ID 决定。体素拖拽从按下到松开锁定父实体。当前编辑针对一个父实体，不实现跨岛焊接或联合事务。
-- **验收。** [窗口回放](examples/workshop/audit.rs#L195-L256)在林岛放置、吸取并拆除旋转的货箱，141 → 142 → 141 个部件；甲板及其他岛的结构版本不受这次操作影响。另测独立移动与拾取、跨岛拖拽、[慢消费者的整场快照与回执](crates/isleward_logic/src/logic/tests/multi_entity.rs)。[林岛回放](examples/workshop/audit.rs#L579-L712)验证航标预留 92 格，货箱与航标、已有体素分别冲突 20 格和 3 格；11 × 3 × 6 的体素选区逐格核对 164 格可放、34 格冲突。
-- **回归。** Release 分包 415 项、额外 Gather 2 项通过。1,800 帧关键计数不变。35 张无树取景中 34 张与原基线逐字节一致；仅 `pending` 第 43 刻新增准星格的预留斜纹与 HUD 提示。[该格](examples/workshop/audit.rs#L441-L454)仍为空气且已预留，可放格和放置虚影均为零。未替换历史基线。
+- **验收。** [窗口回放](examples/workshop/audit.rs#L195-L256)在林岛放置、吸取并拆除旋转的货箱，141 → 142 → 141 个部件；甲板及其他岛的结构版本不受这次操作影响。另测独立移动与拾取、跨岛拖拽、[慢消费者的整场快照与回执](crates/isleward_logic/src/logic/tests/multi_entity.rs)。[林岛回放](examples/workshop/audit.rs#L579-L754)验证航标预留 92 格，与货箱预览相交 53 格；完工后货箱与航标、已有体素分别冲突 20 格和 3 格；11 × 3 × 6 的体素选区逐格核对 164 格可放、34 格冲突。[扫描读回](crates/isleward_render/tests/scene.rs#L1025-L1179)核对方向、错峰交接、遮挡、父运动和取消。
+- **回归。** Release 分包 420 项、额外 Gather 2 项通过。1,800 帧关键计数不变。35 张无树取景与 `201957d` 一致，其中 34 张与原基线逐字节一致；仅 `pending` 第 43 刻新增准星格的预留斜纹与 HUD 提示。[该格](examples/workshop/audit.rs#L441-L454)仍为空气且已预留，可放格和放置虚影均为零。未替换历史基线。
 
 - **编译**：[紧凑输入与邻域装配](crates/voxel_render/src/gpu/compiled/gather.rs) → [Chunk8 网格编译](crates/voxel_render/src/gpu/scene_shared/mesh/mod.rs) → 紧凑化与持久宏页。按材质合并矩形，斜面与部分轴面走模板。冷加载和编辑共用这一套编译器。
 - **发布**：[跨帧候选](crates/voxel_render/src/gpu/compiled/build/stream.rs)可在动作期间准备，CPU 核对前驱、回执与授权后发布。当前只有一个活动跨帧目标，同步 `prepare` 仍可能等待。双槽工作区每波至多 32 批、64 MiB，在途工作量严格小于 128 MiB，几何预算 256 MiB；不是整机显存预算。

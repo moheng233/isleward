@@ -8,12 +8,14 @@ use std::{
 
 mod ghost;
 mod lod;
+mod scan;
 mod tree;
 
 pub(super) use ghost::GhostView;
 pub(super) use lod::Projection;
 use lod::{LEVELS, Level};
 pub use lod::{MeshLod, PartPageSize};
+pub(super) use scan::{ScanView, Scans};
 
 const TREE_THRESHOLDS: [f64; LEVELS] = [f64::INFINITY, 112., 44., 16.];
 type TreeMesh = (Vec<PieceVertex>, Vec<u32>);

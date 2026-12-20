@@ -1,26 +1,31 @@
 # 项目状态与空间实体重构路线图
 
-2026-12-18 · 重构前基线 `master@2c26efd` · [游戏设计](docs/DESIGN.md) · [部件与 ECS](docs/CONTENT.md#part-ecs) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
+2026-12-20 · 重构前基线 `master@2c26efd` · [四域与两个运行世界](docs/DESIGN.md#logic-domains) · [游戏内核与内容分工](docs/GAME_CORE.md) · [实体与能力契约](docs/CONTENT.md) · [内容 DSL 与执行模型](docs/DSL.md) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
 
-**下一项：在空间实体的配置域加入 `PartModel`，统一体素和部件的结构事务。** 先验证没有运行实体时的占用与拾取、纯部件编辑不改体素版本、混合事务不部分生效。首个可玩目标是在移动空岛上砍树，停手后树逐渐回血，恢复后可再次砍击直至砍倒。树始终是部件；回收满血树的 ECS 运行实体不移除部件，也不重建它的网格。
+**下一项：Phase 4.0，原生能力契约与最小内容编译路径。** 先用[六种能力](docs/GAME_CORE.md#contract-cases)验证同一份契约描述能否覆盖 `Tank`、`Deconstruction`、`RotaryJoint` 三种原生机制，以及 `Damageable`、`Regeneration`、`Execute` 三种内容行为。对照[类型判例](docs/DSL_TYPES.md#cases)检查来源、执行侧、组合唯一性、授权、效果与答复。先做描述和编译验证，不要求先实现六套运行机制。
+
+Phase 4 的交付目标仍是工坊里的第一片部件森林。[DSL 0.1–0.2](docs/DSL.md#roadmap)先让原版材料与树走公开注册路径，再让参数化树进入配置域和[双管线场景](#phase3)，逐档测到十万棵，保留无树工坊作对照。Phase 5 以 DSL 0.3 在移动空岛上验证砍树、回血、再次受击和致毁。完整战斗、物流、工业和 UI 交互不是森林前置。
 
 <a id="structure-roadmap"></a>
 
 ## 空间实体重构：实施顺序
 
-Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保留单一工坊、离屏基准、CPU 权威体素与 GPU 增量编译器。每阶段保持上一阶段可运行，新增负载不替换原对照。当前已接入 [Phase 1 权威固定刻](#phase1)，Phase 2–6 尚未实现。
+Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保留单一工坊、离屏基准、CPU 权威体素与 GPU 增量编译器。每阶段保持上一阶段可运行，新增负载不替换原对照。已接入 [Phase 1 权威固定刻](#phase1)、[Phase 2 单空间实体结构事务](#phase2)和 [Phase 3 双管线场景](#phase3)。当前由 Rust 注册固定部件，绘制由独立测试场景验证。内容包编译、Trait 与 Behavior、消息求值和渲染域 DSL 尚未实现，默认工坊也尚未生成树木。
 
 | 阶段 | 交付内容 | 退出条件 |
 |---|---|---|
-| 0 · 契约与基线 | [结构版本](docs/DESIGN.md#structure-version)、[可选运行实体](docs/CONTENT.md#part-ecs)、[双管线发布](docs/GPU_SCENE.md#structure-publish) | [重构前回放](#phase0)可复跑，区分行为断言、图像证据和设备计时 |
+| 0 · 契约与基线 | [结构版本](docs/DESIGN.md#structure-version)、[实体与组件存续](docs/CONTENT.md#part-ecs)、[双管线发布](docs/GPU_SCENE.md#structure-publish) | [重构前回放](#phase0)可复跑，区分行为断言、图像证据和设备计时 |
 | 1 · LogicWorld | 空间实体接管 `Agenda` 中的 `VoxelModel`，工坊输入改发命令；同一权威入口供交互、基准和 headless 使用 | 固定刻不依赖窗口与 GPU；同一命令流在无显示、不同帧率下的受理、生效和终态一致，保留现有编辑回归 |
-| 2 · PartModel 与结构事务 | 稳定身份、局部挂接、空间索引、不可变快照和增量；协调体素候选与部件差量 | 无运行实体也能查占用、精确拾取；纯部件编辑沿用体素快照；混合提交、撤销、冲突与失败不留半笔结果 |
+| 2 · PartModel 与结构事务 | 稳定身份、局部挂接、空间索引、不可变快照和增量；协调体素候选与部件差量 | 无模拟状态存储也能查占用、精确拾取；纯部件编辑沿用体素快照；混合提交、撤销、冲突与失败不留半笔结果 |
 | 3 · RenderScene | 受控 Extract、资产与实例、父运动组、统一场景选版；体素和部件共享视图与 G-Buffer | 两侧分别注入迟到或失败，画面保持完整旧代；仅部件变更不重编体素，旧回执不串代 |
-| 4 · 森林 | 首个部件是树。工坊生成森林，按局部实例页共享网格，支持增删、剔除与整岛移动 | 1 / 100 / 1,000 / 10,000 / 100,000 棵分别记录实例字节、网格、上传、批次、CPU/GPU 帧时；满血树的运行实体数为零，移动不逐树上传 |
-| 5 · 砍树 | 工具命中、按需激活、伤害、回血、回收、致毁提交及表现清除 | 跑通[树的生命周期](docs/CONTENT.md#tree-lifecycle)，覆盖并发首击、再激活、离开视野、存读档、旧消息迟到和拆除冲突 |
+| 4.0 · 内容定义 | 用[机制声明](docs/GAME_CORE.md#contracts)和[联动用例](docs/DSL.md#joint-design)约束语法、数据与执行计划，跑通包导入、静态组合、原生绑定及注册 | 原版与测试模组走同一接口；能说明能力来源、公开契约、执行侧和实际依赖。伪造机制、重复答复和非法绑定可定位，失败不发布半套定义 |
+| 4.1 · 参数化部件 | [组合式配置组件](docs/CONTENT.md#config-ec)、可选基面和转角、定义驱动的实例化与派生 | 不强制每件存完整朝向；改色不重算碰撞，改形重验占用，冲突整笔拒绝 |
+| 4.2 · 第一棵树 | 原版包定义树，按种子、尺寸、偏航与颜色生成[低多边形几何树冠](docs/RENDERING.md#tree-geometry) | 树冠部分整格排他，无图形也可判定；同配置可重建，移动和重新驻留不改变树形 |
+| 4.3 · 森林 | 工坊生成森林，按局部实例页共享网格，支持增删、剔除与整岛移动 | 1 / 100 / 1,000 / 10,000 / 100,000 棵分别记录实例字节、网格、上传、批次、CPU/GPU 帧时；每棵可寻址，空闲健康树无逐树生命值副本、恢复任务或模拟轮询，移动不逐树上传 |
+| 5 · 砍树 | 工具命中、伤害请求、生命值状态转移、条件恢复、致毁提交及表现清除 | 跑通[树的生命周期](docs/CONTENT.md#tree-lifecycle)，覆盖并发首击、回满再击、离开视野、存读档、旧消息迟到和拆除冲突 |
 | 6 · 常驻设备与规模 | 用有独立运行状态和活动子件的设备反查通用性，再扩至多岛与独立船队 | 同型号设备不串状态，调参继承兼容状态，父运动不重写固定件；再按下列 GS1 零共享与局部重复两组负载验收 |
 
-树干的占用与拾取形状、砍伐参数、支撑失效、产物和重新种植规则在对应玩法落地前确认。不要把这些规则隐含在模型、着色器或 ECS 的存续条件里。
+树干与树冠的具体占格、碰撞和拾取形状、砍伐参数、支撑失效、产物和重新种植规则在对应玩法落地前确认。不要把这些规则隐含在模型、着色器或组件存储条件里。
 
 ## GPU Scene 专项进度
 
@@ -42,7 +47,7 @@ Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保�
 
 ### 1. 独立资产、几何引用与实例分离（GS1）
 
-目前 [ResidentEntity](crates/voxel_render/src/gpu/compiled/mod.rs#L135-L149) 同时持有源版本、几何页目录和绘制状态。[工坊](src/workshop.rs#L448-L508) 只提交一个实体；底层支持多个实体，但按实体 ID 分别规划编译。CPU 共享 `Arc<ModelVersion>` 不会让 GPU 自动共享几何。
+目前体素侧 [ResidentEntity](crates/voxel_render/src/gpu/compiled/mod.rs#L135-L149) 同时持有源版本、几何页目录和绘制状态。[工坊](examples/workshop/mod.rs#L427-L442) 只提交一个实体；场景支持多个父实体，部件共用网格，但体素仍按实体 ID 分别规划编译。CPU 共享 `Arc<ModelVersion>` 不会让 GPU 自动共享体素几何。
 
 - **资产**各自持有不可变源版本、局部几何页目录和材料映射上下文。游戏层不指定共享关系。蓝图 ID、revision 数字都不能证明几何等价；同一快照只是一条可选快路径。
 - **实例**持有独立身份、世代、资产引用和姿态。绘制包与实例变换解耦；移动只更新变换和空间信息，不复制局部几何。
@@ -101,11 +106,13 @@ Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保�
 
 ## 当前主线与复测入口
 
-[工坊](src/workshop.rs)与[离屏基准](examples/benchmark/main.rs)共用 [LogicWorld](src/logic.rs)、[编辑事务](src/placement/agenda.rs)、[GpuScene](crates/voxel_render/src/gpu/compiled/mod.rs)、[VoxelView](crates/voxel_render/src/gpu/pipeline.rs) 和 [HUD 叠加器](src/workshop/compositor.rs)。甲板、货箱、吊机和周边小岛同属一个可编辑实体，不代表多岛驻留已实现。
+[主包工坊示例](examples/workshop/mod.rs)负责生成场景、输入、选区、面板布局与取景。[离屏基准](examples/benchmark/main.rs)复用该宿主和同一套 [LogicWorld](crates/isleward_logic/src/logic.rs)、[编辑事务](crates/isleward_logic/src/placement/agenda.rs)与 [RenderScene](crates/isleward_render/src/scene.rs)。宿主把预览和 HUD 数据交给 [RenderView](crates/isleward_render/src/scene/view.rs) 完成绘制和提交。甲板、货箱、吊机和周边小岛同属一个可编辑实体，不代表多岛驻留已实现。
 
 | 入口 | 用途 |
 |---|---|
-| `cargo test --locked --release -p isleward --no-default-features` | 不依赖窗口、音频或 GPU，验证固定刻、事务、快照与实时交接 |
+| `cargo test --locked --release -p isleward_logic -p isleward --no-default-features --lib` | 运行无图形逻辑测试并编译根包兼容入口；只指定根包不会执行逻辑测试 |
+| `cargo test --locked --release -p isleward_render --test scene -- --test-threads=1` | 真实设备读回部件和体素共用的附件，验证迟到、失败与重试 |
+| `cargo test --locked --release -p render_view -p part_render -p voxel_render -p isleward_render -p isleward -p voxel --lib -- --test-threads=1` | 各渲染包、宿主和体素库回归；基准示例和独立 Gather 仍按下方基线命令运行 |
 | `cargo run --locked --release --bin isleward` | 第一人称工坊；`--example workshop` 是同一入口 |
 | `cargo run --locked --release --example workshop -- --window-check` | 窗口和交互回归；离屏画面可另用 `--capture-dir`、`--capture-ao`、`--capture-materials`、`--capture-transactions`，各指定新目录 |
 | `cargo run --locked --release --example benchmark` | 默认最多两帧在途，测无独立 GPU 查询的离屏吞吐；可选 `--size`、`--aa`、`--no-ssao`、`--jsonl` |
@@ -119,15 +126,45 @@ Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保�
 
 ## 基线数据与测量边界
 
+<a id="phase3"></a>
+
+### Phase 3 · 分包与双管线场景（2026-12-18）
+
+- `isleward_logic` 持有权威模型和结构事务。`isleward_render` 从同刻快照提取姿态与两个不可变版本，协调[结构发布](crates/isleward_render/src/scene.rs)，负责[预览编码](crates/isleward_render/src/preview.rs)、[HUD 与文字](crates/isleward_render/src/hud.rs)及[帧提交](crates/isleward_render/src/scene/view.rs)。`voxel_render` 和 [part_render](crates/part_render/src/lib.rs) 互不依赖，经 `render_view` 共用父变换、反向深度、G-Buffer、SSAO、光照和抗锯齿。
+- [部件页](crates/isleward_render/src/parts.rs)按父实体、定义和局部 128³ 格分组，每条实例 16 B。直接后继只改受影响的页，跳版全量恢复。活动、预备和退休页分账；已提交更新可驱逐预备页，退休页同时等队列完成信号与两帧保护。网格按注册定义常驻，不按引用重复收费。
+- [场景读回](crates/isleward_render/tests/scene.rs)使用不透明测试面片而非树木。验证同帧遮挡、旋转和远原点、局部换页、跨父共享及移除、取消后同号替换、缺网格和两侧预算不足。混合安装重试结果与冷建一致；同时拆除可见地块与部件时，分配失败保持原颜色、法线与深度，重试后两者一起移除。184 B 反例中，168 B 网格加一条 16 B 实例即满，未授权预备不得阻挡另一父实体的已确认安装。
+- **编译隔离。** 对 `cargo build --release --locked --bin isleward --message-format=json` 预热，确认第二次全部 `fresh`，再分别只更新源文件时间戳。部件着色器触发 `part_render`、`isleward_render` 和根包重编；场景协调代码仅触发 `isleward_render` 和根包。加上 `--example workshop --example benchmark` 后，单独更新[工坊面板](examples/workshop/panel.rs)仅重编根包库、主程序和两个示例，不重编逻辑和渲染包。此检查验证依赖路径，不测冷编译提速。
+- **边界。** 单队列、CPU 选版、一个跨帧体素构建目标；尚未实现通用 GPU 根表、部件剔除、树冠遮罩、运行状态覆盖或任意网格卸载。不能据此判定 GS1–GS3 已退出。
+
+**回归。** Release 逻辑 37、工坊 26、体素 187、体素渲染 75、部件渲染 4、共享视图 11、游戏渲染 2、场景集成 8、基准 12，共 362 项通过；另跑 GPU Gather 2 项通过。无图形构建复跑的 37 项不重复计数。独立视图读回验证旋转父实体预览的深度遮挡、无文字 HUD 覆盖与关闭叠加后无残留；字形缓存按视图增量上传，换代后拒绝旧图层。窗口回放终态版本 3。四组 35 张 P6 与[无树基线](#phase0)逐文件一致。两路各 900 帧的刻号、阶段、版本、实编量、输入与显式等待在工坊迁移前后逐帧一致；每路实编 36 块、输入 230,784 B、编译显式等待 0 次，终态图元 140,384 B。
+
+**计时。** Apple M4 / Metal，1440p 无树工坊。双帧吞吐 511.076 帧/秒；独立单帧 `scene_gpu` p50 / p95 / p99 为 1.850 / 2.048 / 2.201 ms。未做交错对照，不判定提速；此负载不测森林开销。
+
+<a id="phase2"></a>
+
+### Phase 2 · 单空间实体结构事务（2026-12-18）
+
+在 Phase 1（`13e9da2`）的配置域加入[部件模型](crates/isleward_logic/src/part.rs)。定义在世界内注册，安装实例持有不复用的 `PartKey`、定义引用和父网格局部挂接，不需要额外的模拟身份。不可变版本和[分块索引](crates/isleward_logic/src/part/index.rs)同版切换，直接前驱可读增量，跳版读取完整快照。超大盒走稀疏精查，不截断覆盖范围。
+
+- [空间查询](crates/isleward_logic/src/logic/pick.rs)：整格占用与体素双向排他；碰撞盒和显式拾取代理可越出占用。局部或世界射线按米比较部件与真实体素表面，等距先体素、再按部件键。查询上限 4,096 m；工坊笔刷保持 16 m，前方部件挡住笔刷，空洞允许命中后方体素。
+- [权威事务](crates/isleward_logic/src/placement/agenda.rs)：同一父实体内按生效刻和受理序号提交。纯笔刷可逐格筛选，部件和混合单只能整笔受理、抢占、取消或提交。独立保留下一笔含体素写入的候选和下一笔纯部件候选；部件先提交时[重验布局](crates/isleward_logic/src/placement/agenda/prepared.rs)，体素前驱和有效写集未变则沿用同一 `PreparedEdit`。结构只推进一次，不伪造另一侧的版本。
+- [反例](crates/isleward_logic/src/logic/tests/structure.rs)：同号不同前驱、原位重装、失效撤销、同刻争用、致毁抢占和混合失败。修复了第 32 刻受理短工期安装时丢失既有体素候选的问题；覆盖纯体素和混合致毁，断言候选与最终体素版本是同一份快照。
+
+**范围。** 测试使用非对称多盒夹具，不是原版树的定义。未实现跨实体拆合、部件绘制、模拟组件物化或支撑失效规则。逻辑候选不等于 GPU 选版授权。
+
+**回归。** Release 无图形 37 项；默认工坊库 64、体素 187、渲染 85、基准 12 项，另跑 GPU Gather 2 项，均通过。无图形是独立构建，不与默认项相加。窗口回放终态版本 3。按[无树基线](#phase0)复跑，35 张 P6 逐文件一致；两轮各含双帧吞吐与单帧计时各 900 帧，逐帧刻号、阶段、版本、实编块数、输入字节和编译显式等待一致。每次实编 36 块、输入 230,784 B、编译显式等待 0 次，终态图元 140,384 B。
+
+**计时。** Apple M4 / Metal，1440p。两轮双帧吞吐为 501.678、499.297 帧/秒，低于历史基线；独立单帧 `scene_gpu` p50 / p95 / p99 为 1.853 / 2.548 / 2.802 ms 和 1.847 / 1.952 / 2.001 ms。第二轮最长提交间隔 16.393 ms（第 854 刻），渲染宿主 14.405 ms、逻辑 0.004 ms，该帧无重编。未做新旧二进制交错对照，不据此判定性能等价或波动原因。
+
 <a id="phase1"></a>
 
 ### Phase 1 · 权威固定刻（2026-12-18）
 
-[空间实体](src/logic.rs)按世界内不复用的 ID 寻址。配置域持有 `VoxelModel` 与独立结构版本，模拟域当前只持有位姿。`Agenda` 不再拥有模型。每刻先按输入顺序受理，再对有待办的实体提交到期编辑。表现读取不可变版本和预留快照，预编译只接受[精确的直接后继](crates/voxel_render/src/gpu/compiled/build/stream.rs#L38-L67)，不能据版本号提前发布。
+[空间实体](crates/isleward_logic/src/logic.rs)按世界内不复用的 ID 寻址。配置域持有 `VoxelModel` 与独立结构版本，模拟域当前只持有位姿。`Agenda` 不再拥有模型。每刻先按输入顺序受理，再对有待办的实体提交到期编辑。表现读取不可变版本和预留快照，预编译只接受[精确的直接后继](crates/voxel_render/src/gpu/compiled/build/stream.rs#L38-L67)，不能据版本号提前发布。
 
-[交互工坊](src/logic/realtime.rs)以独立线程按 60 Hz 推进。待处理命令和未消费的受理回执合计最多 32 项，满时明确提示重试。单目标的场景投影可合并至最新快照，但回执按序保留。窗口回归、取景和基准由脚本逐刻驱动，复用 `LogicWorld::step`，不测实时线程的输入延迟。
+[交互工坊](crates/isleward_logic/src/logic/realtime.rs)以独立线程按 60 Hz 推进。待处理命令和未消费的受理回执合计最多 32 项，满时明确提示重试。单目标的场景投影可合并至最新快照，但回执按序保留。窗口回归、取景和基准由脚本逐刻驱动，复用 `LogicWorld::step`，不测实时线程的输入延迟。
 
-[无图形测试](src/logic/tests.rs)覆盖不取帧及 15 / 60 / 144 Hz 取样：同一命令流在第 31、70、110 刻分别提交 256、192、64 格。另验证移除和重建实体、同版本候选抢占、旧快照保持不变以及消费者停取期间继续结算和保留回执。
+[无图形测试](crates/isleward_logic/src/logic/tests.rs)覆盖不取帧及 15 / 60 / 144 Hz 取样：同一命令流在第 31、70、110 刻分别提交 256、192、64 格。另验证移除和重建实体、同版本候选抢占、旧快照保持不变以及消费者停取期间继续结算和保留回执。
 
 **回归。** 关闭默认功能后 11 项通过；按[原基线](#phase0)复跑，默认 37 + 85 + 12 项及额外 2 项 GPU Gather 通过，Vulkan 专项仍未运行。窗口回放终态版本 3，四组 35 帧与原始 P6 逐字节一致。两路各 900 帧的刻号、阶段、版本、实编块数、编译输入与显式等待逐帧一致。终态 140,384 B，测量段实编 36 块、输入 230,784 B、编译显式等待 0 次。
 
@@ -144,7 +181,7 @@ Phase 是游戏集成的交付顺序，GS 是渲染专项的验收标准。保�
 
 ### Phase 0 · 无树工坊（2026-12-18）
 
-`2c26efd`，`rustc 1.102.0-nightly (a27f10be2 2026-12-13)`，Apple M4 / Metal，Release，2560×1440，SSAO + SMAA 1x。使用此提交的锁文件、[工坊模型](src/workshop/yard.rs)、[取景与事务](src/workshop/audit.rs)和[基准输入](examples/benchmark/main.rs#L88-L128)。只在工坊模型相同的对照中比较绝对计数。后续森林场景另列，不能用新增树木的负载替换本组。
+`2c26efd`，`rustc 1.102.0-nightly (a27f10be2 2026-12-13)`，Apple M4 / Metal，Release，2560×1440，SSAO + SMAA 1x。使用此提交的锁文件、[工坊模型](examples/workshop/yard.rs)、[取景与事务](examples/workshop/audit.rs)和[基准输入](examples/benchmark/main.rs#L88-L128)。只在工坊模型相同的对照中比较绝对计数。后续森林场景另列，不能用新增树木的负载替换本组。
 
 ```sh
 set -e

@@ -42,7 +42,8 @@ tracy-csvexport -u -p target/bench.tracy > target/bench-events.csv
 | 位置 | 含义 |
 |---|---|
 | `Host.Update` / `Host.Draw` / `Surface.Acquire` / `Surface.Present` | 窗口回调、等待可用表面与呈现调用。`Present` 返回不代表屏幕点亮。离屏用宿主逻辑帧标记，窗口按事件循环更新帧标记。 |
-| `Workshop.*` | 工坊与基准的编辑、准备、场景编码、选择与 HUD、主机提交。按调用树查看包含关系，不能把父区间和子区间累加。 |
+| `Workshop.*` | 工坊与基准的编辑、准备、选择与 HUD 布局。`Workshop.Render` 包含调用渲染器的时间。 |
+| `RenderView.*` | 场景编码、预览和 HUD 叠加、主机提交。按调用树查看包含关系，不能把父区间和子区间累加。 |
 | `Compile.Pack`、`Compile.EncodeWave`、`Compile.EncodeCompact`、`Compile.Submit`、`Compile.Wait` | CPU 输入打包、命令编码、提交、显式等待。等待可能包含队列前序工作，不等于对应 compute shader 耗时。 |
 | `GPU.Gather`、`GPU.MeshCountToEmit`、`GPU.Compact` | 紧凑输入邻域装配、计数开始至发射结束的设备区间、几何压紧。只在实际执行对应阶段时出现。 |
 | `GPU.GBuffer`、`GPU.SSAO`、`GPU.LightingAO`、`GPU.Resolve`、`GPU.SMAA.Edges/Weights/Blend`、`GPU.FXAA`、`GPU.Overlay` | 工坊与基准默认经过 SSAO、LightingAO 和 SMAA，关闭 AO 时走 Resolve；抗锯齿之后叠加选择和 HUD。 |

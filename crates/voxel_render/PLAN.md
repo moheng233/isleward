@@ -1,6 +1,6 @@
 # voxel_render — 网格实现契约
 
-后续工作以 [GPU Scene](../../docs/GPU_SCENE.md) 和 [项目状态](../../STATUS.md) 为准。现行体素渲染入口为 [GpuScene](src/gpu/compiled/mod.rs) 与 [VoxelView](src/gpu/pipeline.rs)。以下 MeshCell 设计契约仅作历史记录，旧实现、测试与专用命令已移除。
+后续工作以 [GPU Scene](../../docs/GPU_SCENE.md) 和 [项目状态](../../STATUS.md) 为准。现行 [RenderScene](../isleward_render/src/scene.rs) 组合体素 [GpuScene](src/gpu/compiled/mod.rs) 与部件绘制，共用 [SceneView](../render_view/src/pipeline.rs)。以下 MeshCell 设计契约仅作历史记录，旧实现、测试与专用命令已移除。
 
 ## 1. 目标与已冻结决策
 

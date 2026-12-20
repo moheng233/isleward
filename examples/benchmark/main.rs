@@ -4,6 +4,7 @@ mod timing;
 use bootstarp_render::{GraphicsOptions, OffscreenDevice, profile};
 use glam::{DVec3, IVec3};
 use isleward::{placement::Action, workshop::Workshop};
+use isleward_render::{AntiAliasing, ViewTiming};
 use report::Frame;
 use std::{
     collections::VecDeque,
@@ -12,7 +13,6 @@ use std::{
 };
 use timing::GpuTiming;
 use voxel::Symbol;
-use voxel_render::gpu::{AntiAliasing, ViewTiming};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;

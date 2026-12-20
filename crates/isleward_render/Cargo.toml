@@ -1,0 +1,18 @@
+[package]
+name = "isleward_render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bootstarp_render = { path = "../bootstarp_render", default-features = false }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+glam.workspace = true
+isleward_logic = { path = "../isleward_logic" }
+part_render = { path = "../part_render" }
+render_view = { path = "../render_view" }
+voxel = { path = "../voxel" }
+voxel_render = { path = "../voxel_render" }
+wgpu.workspace = true
+
+[dev-dependencies]
+render_view = { path = "../render_view", features = ["test-support"] }

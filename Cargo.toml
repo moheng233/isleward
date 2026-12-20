@@ -19,15 +19,15 @@ tracy-client = { version = "=0.19.1", default-features = false, features = ["ena
 
 [features]
 default = ["workshop"]
-workshop = ["dep:bootstarp_render", "dep:cosmic-text", "dep:voxel_render", "dep:wgpu"]
+workshop = ["dep:bootstarp_render", "dep:isleward_render", "dep:wgpu", "dep:glam"]
 tracy = ["workshop", "bootstarp_render/tracy"]
 
 [dependencies]
 bootstarp_render = { path = "crates/bootstarp_render", default-features = false, optional = true }
-cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"], optional = true }
+isleward_logic = { path = "crates/isleward_logic" }
+isleward_render = { path = "crates/isleward_render", optional = true }
 voxel = { path = "crates/voxel" }
-voxel_render = { path = "crates/voxel_render", optional = true }
-glam.workspace = true
+glam = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [[bin]]

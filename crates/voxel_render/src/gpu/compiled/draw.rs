@@ -611,12 +611,32 @@ impl Draw {
         })
     }
 
+    pub(super) fn parent_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.entity_layout
+    }
+
+    pub(super) fn parent_binding(&self, entity: &EntityDraw) -> &wgpu::BindGroup {
+        &self.transforms.bindings[entity.slot]
+    }
+
+    #[cfg(test)]
     pub(super) fn render<'a>(
         &'a self,
         encoder: &mut wgpu::CommandEncoder,
         target: &GBuffer,
         batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> (usize, usize) {
+        self.render_with(encoder, target, batches, timestamp_writes, |_| {})
+    }
+
+    pub(super) fn render_with<'a>(
+        &'a self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &GBuffer,
+        batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        append: impl FnOnce(&mut wgpu::RenderPass<'_>),
     ) -> (usize, usize) {
         let raster = &self.surface;
         let wire = self.wire_enabled.then(|| {
@@ -626,7 +646,7 @@ impl Draw {
         });
         let colors = target.color_attachments(wgpu::Color::BLACK);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Compiled voxel scene"),
+            label: Some("Scene geometry"),
             color_attachments: &colors,
             depth_stencil_attachment: Some(target.depth_attachment()),
             timestamp_writes,
@@ -640,6 +660,7 @@ impl Draw {
         if let Some(wire) = wire {
             draw_streams(&mut pass, Some(wire), self, batches);
         }
+        append(&mut pass);
         (direct, bindings)
     }
 }
@@ -724,7 +745,7 @@ fn bind_group<const N: usize>(
 }
 
 fn pull_shader_source() -> String {
-    let mut source = template_abi_wgsl() + PULL_WGSL;
+    let mut source = template_abi_wgsl() + render_view::PARENT_WGSL + PULL_WGSL;
     material::append_shader(&mut source);
     source.push_str(include_str!("draw/surface.wgsl"));
     source

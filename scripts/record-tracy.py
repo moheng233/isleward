@@ -49,11 +49,11 @@ def verify_benchmark(output, log):
         sys.exit(f"Incomplete trace {output}: {plots['Workshop.Render']}/{expected} workshop draws")
     if "GPU timestamps disabled or unavailable" in log:
         return
-    receipts = re.findall(r" / (Workshop|Voxel compute) .* batches=(\d+) pending=0 dropped=0 invalid=0 emitted=(\d+)", log)
-    if {name for name, _, _ in receipts} != {"Workshop", "Voxel compute"}:
+    receipts = re.findall(r" / (RenderView|Voxel compute) .* batches=(\d+) pending=0 dropped=0 invalid=0 emitted=(\d+)", log)
+    if {name for name, _, _ in receipts} != {"RenderView", "Voxel compute"}:
         sys.exit(f"Missing or invalid GPU readbacks: {output}")
     for name, batches, _ in receipts:
-        metric = "GPU render span ms (readback)" if name == "Workshop" else "GPU compute batch span ms (readback)"
+        metric = "GPU render span ms (readback)" if name == "RenderView" else "GPU compute batch span ms (readback)"
         if plots[metric] != int(batches):
             sys.exit(f"Incomplete trace {output}: {plots[metric]}/{batches} {name} batches")
     actual = sum(counts("-g").values())

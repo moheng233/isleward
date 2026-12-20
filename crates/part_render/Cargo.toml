@@ -1,0 +1,10 @@
+[package]
+name = "part_render"
+version.workspace = true
+edition.workspace = true
+description = "共享索引网格与局部实例的 GPU 部件管线"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+render_view = { path = "../render_view" }
+wgpu.workspace = true

@@ -1270,8 +1270,31 @@ name = "isleward"
 version = "0.1.0"
 dependencies = [
  "bootstarp_render",
+ "glam",
+ "isleward_logic",
+ "isleward_render",
+ "voxel",
+ "wgpu",
+]
+
+[[package]]
+name = "isleward_logic"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "voxel",
+]
+
+[[package]]
+name = "isleward_render"
+version = "0.1.0"
+dependencies = [
+ "bootstarp_render",
  "cosmic-text",
  "glam",
+ "isleward_logic",
+ "part_render",
+ "render_view",
  "voxel",
  "voxel_render",
  "wgpu",
@@ -2177,6 +2200,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "part_render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "render_view",
+ "wgpu",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2624,6 +2656,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "render_view"
+version = "0.1.0"
+dependencies = [
+ "bootstarp_render",
+ "bytemuck",
+ "glam",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]
@@ -3480,7 +3523,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "naga",
- "pollster",
+ "render_view",
  "voxel",
  "wgpu",
 ]

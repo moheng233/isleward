@@ -1,6 +1,6 @@
 //! GPU surface inputs and shared grid coordinates.
+pub use render_view::METERS_PER_VOXEL;
 use voxel::surface_ir::codec::RenderClass;
-pub const METERS_PER_VOXEL: f64 = 0.125;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaterialBuildRules {

@@ -629,14 +629,24 @@ impl GpuScene {
 
     #[cfg(test)]
     fn draw(&self, encoder: &mut wgpu::CommandEncoder, gbuffer: &GBuffer) {
-        self.draw_with_timestamps(encoder, gbuffer, None);
+        self.draw_with(encoder, gbuffer, None, |_| {});
     }
 
-    pub(super) fn draw_with_timestamps(
+    pub fn parent_layout(&self) -> &wgpu::BindGroupLayout {
+        self.draw.parent_layout()
+    }
+
+    pub fn parent_binding(&self, id: LogicalEntityId) -> Option<&wgpu::BindGroup> {
+        let entity = self.entities.get(&id.0)?;
+        Some(self.draw.parent_binding(&entity.draw))
+    }
+
+    pub fn draw_with(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         gbuffer: &GBuffer,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        append: impl FnOnce(&mut wgpu::RenderPass<'_>),
     ) {
         self.workspace.profile.collect(encoder);
         let mut batches = Vec::with_capacity(self.stats.pages.min(2048));
@@ -667,8 +677,13 @@ impl GpuScene {
                 .map(|(_, b)| u64::from(b.counts()[1]))
                 .sum::<u64>()
         );
-        self.draw
-            .render(encoder, gbuffer, batches.iter().copied(), timestamps);
+        self.draw.render_with(
+            encoder,
+            gbuffer,
+            batches.iter().copied(),
+            timestamps,
+            append,
+        );
     }
 
     pub fn set_wireframe(&mut self, enabled: bool) {
@@ -680,6 +695,10 @@ impl GpuScene {
             stream_geometry_bytes: self.workspace.stream_bytes(),
             ..self.stats
         }
+    }
+
+    pub fn set_geometry_budget(&mut self, bytes: u64) {
+        self.geometry_budget = bytes;
     }
 
     pub fn awaiting_commit(&self, id: LogicalEntityId) -> bool {
@@ -697,6 +716,17 @@ impl GpuScene {
     pub fn retry_failed(&mut self) {
         self.failed = None;
         self.stream_failed = None;
+    }
+}
+
+impl render_view::GeometryPass for GpuScene {
+    fn draw_geometry(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &GBuffer,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        self.draw_with(encoder, target, timestamps, |_| {});
     }
 }
 

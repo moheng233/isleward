@@ -1,9 +1,9 @@
 use super::{Options, ROUND, Result, WARMUP, timing::GpuTimingReport};
+use isleward_render::SceneStats;
 use std::{
     io::{self, Write},
     time::Duration,
 };
-use voxel_render::gpu::compiled::SceneStats;
 
 pub(super) struct Frame {
     pub phase: &'static str,

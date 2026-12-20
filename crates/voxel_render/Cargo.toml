@@ -2,11 +2,12 @@
 name = "voxel_render"
 version.workspace = true
 edition.workspace = true
-description = "GPU 体素表面编译、增量发布与工坊共享渲染管线"
+description = "GPU 体素表面编译、增量发布与绘制"
 
 [dependencies]
 bootstarp_render = { path = "../bootstarp_render", default-features = false }
 glam.workspace = true
+render_view = { path = "../render_view" }
 voxel = { path = "../voxel" }
 wgpu.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
@@ -14,6 +15,4 @@ bytemuck = { version = "1", features = ["derive"] }
 [dev-dependencies]
 # WGSL 校验测试用（shader 模块内嵌 WGSL 的语法/语义验证）。
 naga = { version = "31.0.1", features = ["wgsl-in"] }
-# headless GPU 测试基建（gpu::test_support）：驱动 request_adapter/request_device async。
-# bootstarp_render 有传递依赖，但 Rust 不消费传递依赖，需在此直接声明。
-pollster = "1"
+render_view = { path = "../render_view", features = ["test-support"] }

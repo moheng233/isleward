@@ -1,0 +1,505 @@
+//! Deterministic camera and brush inputs, using the actual workshop renderer.
+use super::*;
+use bootstarp_render::{GraphicsOptions, OffscreenDevice};
+use capture::{CaptureTarget, FORMAT, FrameReadbacks, HEIGHT, WIDTH};
+
+fn brush_preview(
+    host: &Workshop,
+    preview: Preview,
+) -> (isleward_render::preview::VoxelPreview<'_>, usize) {
+    overlay::preview(&host.state, host.tick, &host.brush, preview)
+}
+
+fn check_revision(h: &Workshop, expected: u64) {
+    let scene = h.renderer.as_ref().unwrap();
+    assert_eq!(h.state.voxels.version(), expected);
+    assert_eq!(
+        scene.published_structure(h.state.id),
+        Some(h.state.structure_revision)
+    );
+    assert_eq!(
+        scene.published_revision(h.state.id),
+        Some(expected),
+        "tick={} candidate={:?} ready={} waves={} compacts={} meter={:?}",
+        h.tick,
+        scene.planned_revision(),
+        scene.awaiting_commit(h.state.id),
+        scene.stats().stream_waves,
+        scene.stats().compact_waves,
+        h.meter.as_ref().map(|m| m.reading),
+    );
+}
+
+// Drive application callbacks, never synthesise OS input or grab the user's cursor.
+pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
+    h.begin_input(n)?;
+    match n {
+        1 => {
+            h.captured = true;
+            h.mouse_wheel_event(ctx, 0., 1.)?;
+            assert_eq!(h.brush.tool, Tool::Place);
+            h.captured = false;
+            h.menu = true;
+            panel::check_clicks(h, ctx)?;
+        }
+        2 => {
+            h.menu = false;
+            h.captured = true;
+            h.brush.form = Form::Ramp;
+            h.camera.position = DVec3::new(33.5, -8., 3.5) / 8.;
+            h.camera.look_at(DVec3::new(33.5, 8., 3.5) / 8.);
+            let side = h.preview();
+            assert_eq!(side.pose.base, Face::PosY);
+            assert_eq!(side.axis, Some(1));
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            h.mouse_wheel_event(ctx, 0., 1.)?;
+            assert_eq!(h.preview().area.unwrap().size(), IVec3::new(1, 2, 1));
+            h.mouse_wheel_event(ctx, 0., 1.)?;
+            assert_eq!(h.preview().area.unwrap().size(), IVec3::new(1, 3, 1));
+            h.mouse_wheel_event(ctx, 0., -1.)?;
+            assert_eq!(brush_preview(h, h.preview()).1, 2);
+            h.mouse_button_down_event(ctx, MouseButton::Left, 0., 0.)?;
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert!(h.captured && !h.brush.dragging());
+            assert_eq!(h.state.active().count(), 0);
+            h.home();
+            h.camera.look_at(DVec3::new(0.0625, 0.3125, 0.));
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            let anchor = h.preview().area.unwrap();
+            assert_eq!(h.preview().pose.base, Face::NegZ);
+            assert!(h.meter.is_some());
+            h.press_key(ctx, KeyCode::F3, false)?;
+            h.press_key(ctx, KeyCode::F3, true)?;
+            assert!(h.meter.is_none());
+            let next = h.target.view.anti_aliasing().next();
+            h.press_key(ctx, KeyCode::F6, false)?;
+            h.press_key(ctx, KeyCode::F6, true)?;
+            assert_eq!(h.target.view.anti_aliasing(), next);
+            assert!(h.brush.dragging() && h.captured);
+            assert_eq!(h.preview().area, Some(anchor));
+            h.press_key(ctx, KeyCode::KeyR, false)?;
+            let mut expected = Orientation::default().rotate();
+            for _ in Face::ALL {
+                if is_side(expected) {
+                    break;
+                }
+                h.press_key(ctx, KeyCode::KeyF, false)?;
+                expected = expected.cycle_base();
+            }
+            h.press_key(ctx, KeyCode::KeyR, true)?;
+            h.press_key(ctx, KeyCode::KeyF, true)?;
+            assert!(h.brush.dragging());
+            let preview = h.preview();
+            assert!(is_side(preview.pose));
+            assert_eq!(preview.pose, expected);
+            assert_eq!(anchor.lo, IVec3::new(0, 2, 0));
+            assert_eq!(preview.area, Some(anchor));
+            let (voxels, count) = brush_preview(h, preview);
+            assert_eq!(count, 1);
+            assert_eq!(voxels.ghosts.len(), 1);
+            assert_eq!(voxels.ghosts[0].shape, preview.symbol.state().geometry());
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert_eq!(h.state.active().count(), 1);
+            assert_eq!(brush_preview(h, h.preview()).1, 0);
+        }
+        3 => {
+            h.press_key(ctx, KeyCode::F3, false)?;
+            assert_eq!(
+                h.meter.as_ref().unwrap().reading,
+                performance::Reading::Sampling
+            );
+        }
+        36 => {
+            assert_eq!(
+                h.state.voxels.symbol_at(IVec3::new(0, 2, 0)),
+                h.preview().symbol
+            );
+            check_revision(h, 2);
+            h.mouse_wheel_event(ctx, 0., 1.)?;
+            assert_eq!(
+                h.brush.tool,
+                Tool::Remove,
+                "captured={} dragging={} right={} wheel={:?}",
+                h.captured,
+                h.brush.dragging(),
+                ctx.mouse.is_button_down(MouseButton::Right),
+                ctx.mouse.last_wheel_delta,
+            );
+            let [x, _, z] = h
+                .preview()
+                .pose
+                .axes()
+                .map(|a| DVec3::from_array(a.map(f64::from)));
+            h.camera
+                .look_at((DVec3::new(0.5, 2.5, 0.5) - 0.25 * (x + z)) / 8.);
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert_eq!(h.state.active().count(), 1);
+            let pose = h.preview().pose;
+            h.press_key(ctx, KeyCode::KeyR, false)?;
+            assert_eq!(h.camera.position, DVec3::new(0.3, -3.75, 1.62));
+            assert_eq!(h.preview().pose, pose);
+        }
+        72 => {
+            assert!(h.state.voxels.symbol_at(IVec3::new(0, 2, 0)).is_air());
+            check_revision(h, 3);
+            println!(
+                "workshop window check passed: {}x{}, {} choices, 73 solid states, auto face/wheel/cancel, reoriented/placed/removed, revision 3, F3 meter: {:?}",
+                h.camera.width,
+                h.camera.height,
+                MATERIALS.len() + Form::ALL.len(),
+                h.meter.as_ref().unwrap().reading
+            );
+            ctx.request_quit();
+        }
+        _ => {}
+    }
+    h.advance(n)
+}
+
+pub(super) enum Capture {
+    Brush,
+    Transactions,
+    Occlusion,
+    Materials,
+}
+
+fn is_side(pose: Orientation) -> bool {
+    !matches!(pose.base, Face::NegZ | Face::PosZ)
+}
+
+pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
+    let capture_error = |e: &dyn std::fmt::Display| {
+        BootError::Generic(format!("Workshop capture {}: {e}", dir.display()))
+    };
+    std::fs::create_dir(dir).map_err(|e| capture_error(&e))?;
+    let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default())?;
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let target = CaptureTarget::new(d);
+    let mut reads = FrameReadbacks::default();
+    let mut h = Workshop::new(d, FORMAT, WIDTH, HEIGHT, aa);
+    // Offscreen targets have no swapchain backpressure. Bound outstanding draws
+    // here, not in the interactive renderer or the authority/commit path.
+    let mut submitted = std::collections::VecDeque::new();
+    let mut draw = |h: &mut Workshop, name: &str| -> GameResult {
+        if submitted.len() == 2 {
+            capture::wait_for(d, submitted.pop_front().unwrap(), Duration::from_secs(10))
+                .map_err(BootError::Generic)?;
+        }
+        submitted.push_back(h.render(d, q, target.view(), ViewTiming::default())?);
+        bootstarp_render::profile::frame();
+        assert_eq!(
+            h.renderer.as_ref().unwrap().published_revision(h.state.id),
+            Some(h.state.voxels.version()),
+            "visual/authority mismatch at tick {}",
+            h.tick
+        );
+        if !name.is_empty() {
+            if reads.is_full() {
+                std::mem::take(&mut reads)
+                    .finish_sync(d)
+                    .map_err(|e| capture_error(&e))?;
+            }
+            reads
+                .enqueue(d, q, &target, dir.join(format!("{name}.ppm")))
+                .map_err(|e| capture_error(&e))?;
+            println!(
+                "{name} tick={} version={} pending={} drawn={:?}",
+                h.tick,
+                h.state.voxels.version(),
+                h.state.active().count(),
+                h.renderer.as_ref().unwrap().published_revision(h.state.id)
+            );
+        }
+        Ok(())
+    };
+    if !matches!(mode, Capture::Brush) {
+        match mode {
+            Capture::Occlusion => occlusion_replay(&mut h, draw)?,
+            Capture::Transactions => transaction_replay(&mut h, draw)?,
+            Capture::Materials => material_replay(&mut h, draw)?,
+            Capture::Brush => unreachable!(),
+        }
+        h.finish_profile(d, q);
+        return reads.finish_sync(d).map_err(|e| capture_error(&e));
+    }
+    draw(&mut h, "start")?;
+    h.brush.wheel(1);
+    h.menu = true;
+    draw(&mut h, "library")?;
+    h.menu = false;
+    h.captured = true;
+    let aim = |h: &mut Workshop, x: f64, y: f64, z: f64| h.camera.look_at(DVec3::new(x, y, z) / 8.);
+    let press = |h: &mut Workshop| h.brush.press(&h.camera, &h.state, h.tick);
+    aim(&mut h, -8.5, 1.5, 0.);
+    draw(&mut h, "point")?;
+    press(&mut h);
+    h.release()?;
+    let first = IVec3::new(-9, 1, 0);
+    assert!(h.state.voxels.symbol_at(first).is_air());
+    for t in 1..=14 {
+        h.advance(t)?;
+        draw(&mut h, "")?;
+    }
+    aim(&mut h, -6.5, 1.5, 0.);
+    press(&mut h);
+    h.begin_input(27)?;
+    aim(&mut h, 5.5, 8.5, 0.);
+    draw(&mut h, "floor")?;
+    h.release()?;
+    for t in 28..=60 {
+        h.advance(t)?;
+        draw(&mut h, if t == 43 { "pending" } else { "" })?;
+    }
+    assert_eq!(h.state.voxels.symbol_at(first), h.preview().symbol);
+    assert_eq!(
+        h.state.voxels.symbol_at(IVec3::new(5, 8, 0)),
+        h.preview().symbol
+    );
+    h.brush.cycle_plane();
+    h.brush.form = Form::Ramp;
+    h.brush.material = 1;
+    aim(&mut h, -6.5, 8.5, 1.);
+    press(&mut h);
+    h.begin_input(75)?;
+    aim(&mut h, 5.5, 8.5, 7.5);
+    let area = h.preview().area.unwrap();
+    assert_eq!(area.size(), IVec3::new(13, 1, 7));
+    draw(&mut h, "wall-default")?;
+    assert!(
+        h.brush
+            .orientation_key(KeyCode::KeyR, true, &h.camera, &h.state)
+    );
+    draw(&mut h, "wall-turned")?;
+    for _ in Face::ALL {
+        if is_side(h.preview().pose) {
+            break;
+        }
+        assert!(
+            h.brush
+                .orientation_key(KeyCode::KeyF, true, &h.camera, &h.state)
+        );
+    }
+    let oriented = h.preview();
+    assert!(is_side(oriented.pose));
+    assert_eq!(oriented.area, Some(area));
+    draw(&mut h, "wall")?;
+    h.captured = false;
+    h.menu = true;
+    draw(&mut h, "library-oriented")?;
+    h.menu = false;
+    h.captured = true;
+    h.release()?;
+    for t in 76..=108 {
+        h.advance(t)?;
+        draw(&mut h, "")?;
+    }
+    assert_eq!(
+        h.state.voxels.symbol_at(IVec3::new(0, 8, 3)),
+        oriented.symbol
+    );
+    h.brush.cycle_plane();
+    h.brush.cycle_plane();
+    assert_eq!(h.brush.plane, Plane::Auto);
+    assert!(
+        h.brush
+            .orientation_key(KeyCode::KeyG, true, &h.camera, &h.state)
+    );
+    h.brush.form = Form::Cube;
+    h.brush.material = 2;
+    aim(&mut h, -4.5, 1.5, 1.);
+    press(&mut h);
+    h.brush.wheel(3);
+    h.begin_input(124)?;
+    aim(&mut h, 1.5, 4.5, 1.);
+    draw(&mut h, "volume")?;
+    h.release()?;
+    for t in 125..=158 {
+        h.advance(t)?;
+        draw(&mut h, "")?;
+    }
+    let cell = IVec3::new(0, 3, 4);
+    assert_eq!(h.state.voxels.symbol_at(cell), h.preview().symbol);
+    h.brush.form = Form::Ramp;
+    for (tool, tick, name, y) in [
+        (Tool::Place, 171, "side-place", -2),
+        (Tool::Remove, 184, "side-remove", 1),
+    ] {
+        if tool == Tool::Remove {
+            h.brush.wheel(1);
+        }
+        assert_eq!(h.brush.tool, tool);
+        aim(&mut h, -4.5, 1., 2.5);
+        press(&mut h);
+        h.brush.wheel(2);
+        h.advance(tick)?;
+        aim(&mut h, 1.5, 1., 4.5);
+        let preview = h.preview();
+        assert_eq!(preview.pose.base, Face::PosY);
+        assert_eq!(preview.axis, Some(1));
+        assert_eq!(
+            preview.area,
+            Some(Region {
+                lo: IVec3::new(-5, y, 2),
+                hi: IVec3::new(1, y + 2, 4)
+            })
+        );
+        assert_eq!(brush_preview(&h, preview).1, 63);
+        draw(&mut h, name)?;
+        h.brush.cancel();
+    }
+    aim(&mut h, -2.5, 1.5, 5.);
+    press(&mut h);
+    h.brush.wheel(3);
+    h.begin_input(200)?;
+    aim(&mut h, 0.5, 3.5, 5.);
+    assert_eq!(h.preview().area.unwrap().size(), IVec3::new(4, 3, 4));
+    assert_eq!(brush_preview(&h, h.preview()).1, 48);
+    draw(&mut h, "remove")?;
+    h.release()?;
+    for t in 201..=236 {
+        h.advance(t)?;
+        draw(&mut h, "")?;
+    }
+    assert!(h.state.voxels.symbol_at(cell).is_air());
+    assert_eq!(
+        h.renderer.as_ref().unwrap().published_revision(h.state.id),
+        Some(h.state.voxels.version())
+    );
+    h.finish_profile(d, q);
+    reads.finish_sync(d).map_err(|e| capture_error(&e))?;
+    println!(
+        "workshop: all edits published at revision {}",
+        h.state.voxels.version()
+    );
+    Ok(())
+}
+
+fn material_replay(
+    h: &mut Workshop,
+    mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
+) -> GameResult {
+    h.brush.wheel(1);
+    h.menu = true;
+    draw(h, "library")?;
+    h.menu = false;
+    h.brush.wheel(-1);
+    h.captured = true;
+    let edge = DVec3::new(0., 148., 2.) / 8.;
+    for (name, eye, at) in [
+        ("island", [-5., -6., 3.8], [2., 3., -0.7]),
+        ("strata", [0.4, -1.7, 0.15], [1.6, 0., -0.65]),
+        ("corner", [-0.43, -0.62, 0.42], [0.26, 0.24, -0.08]),
+        ("grazing", [1.6, 1.4, 0.14], [2., 0.66, 0.]),
+        ("underside", [0.57, -0.46, -1.25], [1., 0.25, -0.75]),
+        ("wall", [1.25, -0.58, -0.375], [1.25, 0., -0.375]),
+    ] {
+        h.set_view(edge + DVec3::from_array(eye), edge + DVec3::from_array(at));
+        draw(h, name)?;
+    }
+    Ok(())
+}
+
+fn occlusion_replay(
+    h: &mut Workshop,
+    mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
+) -> GameResult {
+    h.captured = true;
+    h.set_ssao(false);
+    draw(h, "yard-off")?;
+    h.set_ssao(true);
+    draw(h, "yard-on")?;
+    let wall = Region {
+        lo: IVec3::new(-12, 2, 0),
+        hi: IVec3::new(11, 3, 17),
+    };
+    let shell = wall
+        .cells()
+        .filter(|c| c.y == 2 || c.x == -12 || c.x == 11 || c.z == 0 || c.z == 17);
+    let accepted = h.request(1, Action::Place, Symbol::cube(31), shell)?;
+    assert_eq!(accepted, 24 * 18 * 2 - 22 * 16);
+    let center = DVec3::new(0., 0.375, 1.125);
+    // Look squarely at the unlit side, aligned with two inner edges.
+    h.camera.position = DVec3::new(-1.375, 3.1, 2.125);
+    h.camera.look_at(h.camera.position - DVec3::Y);
+    for tick in 1..=32 {
+        h.advance(tick)?;
+        draw(h, "")?;
+    }
+    for (name, angle) in [("recess", false), ("side", true)] {
+        if angle {
+            h.camera.position = DVec3::new(2.25, 3.1, 2.3);
+            h.camera.look_at(center);
+        }
+        for enabled in [false, true] {
+            h.set_ssao(enabled);
+            draw(h, &format!("{name}-{}", if enabled { "on" } else { "off" }))?;
+        }
+    }
+    h.wireframe = true;
+    draw(h, "wire")
+}
+
+/// No brush, cursor or animation command. Only the authority gets events.
+fn transaction_replay(
+    h: &mut Workshop,
+    mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
+) -> GameResult {
+    let wall = Region {
+        lo: IVec3::new(-8, 2, 0),
+        hi: IVec3::new(7, 3, 7),
+    };
+    let middle = Region {
+        lo: IVec3::new(-2, 2, 0),
+        hi: IVec3::new(1, 3, 7),
+    };
+    let block = Symbol::cube(31);
+    h.captured = true; // In-flight HUD only; no OS input or active brush.
+    h.camera.look_at(DVec3::new(0., 0.375, 0.5));
+    for tick in 0..=118 {
+        let command = match tick {
+            1 => Some((Action::Place, wall, 256)),
+            40 => Some((Action::Dismantle, wall, 256)),
+            50 => Some((Action::Destroy, middle, 64)),
+            55 => Some((Action::Destroy, middle, 0)),
+            _ => None,
+        };
+        if let Some((action, area, accepted)) = command {
+            assert_eq!(h.request(tick, action, block, area.cells())?, accepted);
+        }
+        h.advance(tick)?;
+        assert_eq!(h.brush.tool, Tool::Hand);
+        assert_eq!(
+            h.state.active().len(),
+            match tick {
+                1..=30 | 40..=49 | 70..=109 => 1,
+                50..=69 => 2,
+                _ => 0,
+            }
+        );
+        for cell in wall.cells() {
+            let occupied = (31..70).contains(&tick)
+                || ((70..110).contains(&tick) && (-2..=1).contains(&cell.x));
+            assert_eq!(
+                h.state.voxels.symbol_at(cell),
+                if occupied { block } else { Symbol::AIR }
+            );
+        }
+        draw(
+            h,
+            match tick {
+                10 => "placing",
+                31 => "placed",
+                46 => "dismantling",
+                50 => "preempted",
+                70 => "second",
+                85 => "between",
+                90 => "third",
+                110 => "gone",
+                _ => "",
+            },
+        )?;
+    }
+    assert_eq!(h.state.voxels.version(), 4);
+    Ok(())
+}

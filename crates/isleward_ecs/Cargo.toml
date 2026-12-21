@@ -1,0 +1,4 @@
+[package]
+name = "isleward_ecs"
+version.workspace = true
+edition.workspace = true

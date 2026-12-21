@@ -1,4 +1,6 @@
-use super::{Command, LogicWorld, Outcome, SpatialId, SpatialSnapshot, TransactionId};
+use super::{
+    Command, Health, HealthCheck, LogicWorld, Outcome, SpatialId, SpatialSnapshot, TransactionId,
+};
 use std::{
     sync::{
         Arc, Mutex,
@@ -19,6 +21,7 @@ pub struct Publication<S = SpatialSnapshot> {
     pub snapshot: S,
     pub receipts: Vec<Receipt>,
     pub outcomes: Vec<Outcome>,
+    pub health_checks: Vec<(HealthCheck, Health)>,
 }
 
 pub struct Receipt {
@@ -103,10 +106,16 @@ impl<S> Realtime<S> {
                     .map(|old| std::mem::take(&mut old.outcomes))
                     .unwrap_or_default();
                 outcomes.extend(report.outcomes);
+                let mut health_checks = slot
+                    .as_mut()
+                    .map(|old| std::mem::take(&mut old.health_checks))
+                    .unwrap_or_default();
+                health_checks.extend(report.health_checks);
                 let old = slot.replace(Publication {
                     snapshot,
                     receipts,
                     outcomes,
+                    health_checks,
                 });
                 drop(slot);
                 drop(old);

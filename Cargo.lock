@@ -1327,6 +1327,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "isleward_ecs"
+version = "0.1.0"
+
+[[package]]
 name = "isleward_flora"
 version = "0.1.0"
 dependencies = [
@@ -1339,6 +1343,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "isleward_defs",
+ "isleward_ecs",
  "isleward_flora",
  "voxel",
 ]

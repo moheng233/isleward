@@ -9,5 +9,6 @@ test-support = []
 [dependencies]
 glam.workspace = true
 isleward_defs = { path = "../isleward_defs" }
+isleward_ecs = { path = "../isleward_ecs" }
 isleward_flora = { path = "../isleward_flora" }
 voxel = { path = "../voxel" }

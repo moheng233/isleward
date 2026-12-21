@@ -5,7 +5,7 @@ use crate::{
 use bootstarp_render::scene::{LogicalEntityId, RigidPose};
 use glam::{DMat4, DVec3};
 use isleward_logic::{
-    logic::{SpatialId, SpatialSnapshot},
+    logic::{SpatialId, SpatialSnapshot, WorldId},
     part::{PartType, PartVersion},
 };
 use part_render::PartPipeline;
@@ -97,6 +97,7 @@ pub struct RenderScene {
     scans: Scans,
     active: BTreeMap<SpatialId, Resident>,
     requested: BTreeMap<SpatialId, Content>,
+    world: Option<WorldId>,
     tick: u64,
     stream: Option<Stream>,
     staged: BTreeMap<SpatialId, Patch>,
@@ -134,6 +135,7 @@ impl RenderScene {
             scans: Scans::default(),
             active: BTreeMap::new(),
             requested: BTreeMap::new(),
+            world: None,
             tick: 0,
             stream: None,
             staged: BTreeMap::new(),
@@ -222,8 +224,13 @@ impl RenderScene {
         if tick < self.tick {
             return Err("out-of-order scene extract".into());
         }
+        // The GPU scene uses world-local IDs, including during an empty subscription.
+        let mut world = self.world;
         let mut frame = Frame::new();
         for &state in states {
+            if *world.get_or_insert(state.id.world()) != state.id.world() {
+                return Err("foreign simulation world".into());
+            }
             if state.tick != tick {
                 return Err("mixed simulation ticks".into());
             }
@@ -238,6 +245,7 @@ impl RenderScene {
                 return Err("duplicate spatial identity".into());
             }
         }
+        self.world = world;
         self.tick = tick;
         self.requested.retain(|id, _| frame.contains_key(id));
         for (&id, e) in &frame {
@@ -603,10 +611,11 @@ impl RenderScene {
         Some(self.active.get(&id)?.content.revision)
     }
     pub fn published_revision(&self, id: SpatialId) -> Option<u64> {
+        self.active.get(&id)?;
         self.voxels.published_revision(LogicalEntityId(id.get()))
     }
     pub fn awaiting_commit(&self, id: SpatialId) -> bool {
-        self.voxels.awaiting_commit(LogicalEntityId(id.get()))
+        self.world == Some(id.world()) && self.voxels.awaiting_commit(LogicalEntityId(id.get()))
     }
     pub fn planned_revision(&self) -> Option<u64> {
         Some(self.stream.as_ref()?.target.version())

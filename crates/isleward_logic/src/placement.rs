@@ -64,6 +64,7 @@ impl Modification {
             start,
             due: start
                 .checked_add(action.duration())
+                .filter(|&due| due < u64::MAX)
                 .ok_or("deadline overflow")?,
             changes: Vec::new(),
             parts: Vec::new(),

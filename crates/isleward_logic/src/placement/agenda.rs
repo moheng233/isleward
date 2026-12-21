@@ -125,7 +125,7 @@ impl Reservations {
         self.orders.get(&serial).map(Arc::as_ref)
     }
 
-    fn retire(&mut self, id: u64) -> usize {
+    fn retire(&mut self, id: u64, mut removed: impl FnMut(PartKey)) -> usize {
         let tx = self.orders.remove(&id).unwrap();
         self.part_only.remove(&(tx.due, id));
         for change in &tx.changes {
@@ -135,6 +135,7 @@ impl Reservations {
             match change {
                 PartChange::Remove(p) => {
                     self.removals.remove(&p.key());
+                    removed(p.key());
                 }
                 PartChange::Install(p) => self.installs.remove(p).expect("reserved installation"),
             }
@@ -180,8 +181,14 @@ impl Agenda {
         self.serial
     }
 
-    pub fn has_orders(&self) -> bool {
-        !self.reservations.orders.is_empty()
+    pub fn prepared_due(&self) -> Option<u64> {
+        let due = [&self.next_voxel, &self.next_part]
+            .into_iter()
+            .flatten()
+            .map(|p| p.due)
+            .min();
+        debug_assert_eq!(due, self.reservations.active().map(Modification::due).min());
+        due
     }
 
     pub fn cancel(&mut self, id: u64) -> Result<(), String> {
@@ -190,7 +197,7 @@ impl Agenda {
             return Err("destruction is not cancellable".into());
         }
         self.invalidate(id);
-        Arc::make_mut(&mut self.reservations).retire(id);
+        Arc::make_mut(&mut self.reservations).retire(id, |_| {});
         Ok(())
     }
 
@@ -211,7 +218,7 @@ impl Agenda {
                     continue;
                 }
             }
-            r.retire(id);
+            r.retire(id, |_| {});
             self.withdrawn.push(id);
         }
     }
@@ -222,7 +229,7 @@ impl Agenda {
         tick: u64,
         command: StructureCommand,
         definitions: &PartDefinitions,
-        last: &mut u64,
+        ids: &mut isleward_ecs::IdSource,
     ) -> Result<usize, String> {
         if command.install.is_empty() && command.remove.is_empty() {
             return Err("structure order requires a part change".into());
@@ -264,9 +271,8 @@ impl Agenda {
                 .ok_or("unknown part on this structure")?;
             tx.parts.push(PartChange::Remove(p.clone()));
         }
-        let mut serial = *last;
         for placement in command.install {
-            let p = definitions.instantiate(&mut serial, placement)?;
+            let p = definitions.instantiate(ids, placement)?;
             if p.occupancy().any(|b| self.reservations.overlaps(b)) {
                 return Err("part space reserved".into());
             }
@@ -297,7 +303,6 @@ impl Agenda {
         }
         r.orders.insert(id, Arc::new(tx));
         self.serial = id;
-        *last = serial;
         Ok(count)
     }
 
@@ -442,12 +447,13 @@ impl Agenda {
         config: &mut Configuration,
         tick: u64,
         mut report: impl FnMut(u64, Result<u64, String>),
+        mut detached: impl FnMut(PartKey),
     ) -> Result<usize, String> {
         let mut committed = 0;
-        while self.has_orders() {
+        while !self.reservations.orders.is_empty() {
             if let Err((id, reason)) = self.prepare_next(config) {
                 self.invalidate(id);
-                Arc::make_mut(&mut self.reservations).retire(id);
+                Arc::make_mut(&mut self.reservations).retire(id, |_| {});
                 self.rejected += 1;
                 report(id, Err(reason));
                 continue;
@@ -464,7 +470,7 @@ impl Agenda {
             let finished = candidate.publish(config)?;
             let reservations = Arc::make_mut(&mut self.reservations);
             for id in finished {
-                committed += reservations.retire(id);
+                committed += reservations.retire(id, &mut detached);
                 report(id, Ok(config.revision));
             }
         }
@@ -485,7 +491,7 @@ mod tests {
 
     impl Agenda {
         fn advance(&mut self, config: &mut Configuration, tick: u64) -> Result<usize, String> {
-            self.settle(config, tick, |_, _| {})
+            self.settle(config, tick, |_, _| {}, |_| {})
         }
     }
 

@@ -266,6 +266,60 @@ fn invalid_levels_or_insufficient_budget_do_not_publish_a_partial_asset() {
 }
 
 #[test]
+fn local_gpu_ids_cannot_cross_worlds_even_after_an_empty_frame() {
+    let mut f = Fixture::new();
+    let mut foreign = LogicWorld::with_definitions(&DEFS);
+    let id = foreign.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
+    assert_eq!(id.get(), f.id.get());
+    assert_ne!(id.world(), f.id.world());
+    let local = f.world.snapshot(f.id).unwrap();
+    let other = foreign.snapshot(id).unwrap();
+    assert_eq!(
+        f.scene
+            .prepare(0, &[&other, &local], &f.camera)
+            .unwrap_err(),
+        "foreign simulation world"
+    );
+    f.current(&local);
+    assert_eq!(f.scene.published_revision(id), None);
+    assert_eq!(f.scene.published_structure(id), None);
+    assert!(!f.scene.awaiting_commit(id));
+    let clear = f.read();
+    f.bind();
+    let mut cmd = f.install(&[IVec3::X * 2]);
+    cmd.voxels.push(block(IVec3::ZERO));
+    f.submit(cmd);
+    let state = f.settle();
+    for _ in 0..16 {
+        let publication = f.prepare(&state).unwrap();
+        if publication == Publication::Current {
+            break;
+        }
+        assert_eq!(publication, Publication::WaitingForVoxels(f.id));
+        assert_eq!(
+            f.scene.published_structure(f.id),
+            Some(local.structure_revision)
+        );
+        assert_eq!(f.scene.part_stats().instances, 0);
+        assert!(f.read() == clear);
+    }
+    assert_eq!(
+        f.scene.published_structure(f.id),
+        Some(state.structure_revision)
+    );
+    let drawn = f.read();
+    assert_eq!(center::<4>(&drawn[0]), GREEN);
+    assert!(drawn[0].as_chunks::<4>().0.contains(&RED));
+    foreign.advance_before(state.tick + 2).unwrap();
+    let other = foreign.snapshot(id).unwrap();
+    assert_eq!(f.prepare(&other).unwrap_err(), "foreign simulation world");
+    f.current(&state);
+    assert!(drawn == f.read());
+    f.scene.prepare(state.tick, &[], &f.camera).unwrap();
+    assert_eq!(f.prepare(&other).unwrap_err(), "foreign simulation world");
+}
+
+#[test]
 fn foreign_definitions_cannot_use_a_registered_mesh_by_name_or_slot() {
     static LOCAL: LazyLock<PartDefinitions> =
         LazyLock::new(|| PartDefinitions::fixture([("test:panel", panel_definition())]).unwrap());

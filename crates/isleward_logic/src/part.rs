@@ -15,16 +15,15 @@ pub use isleward_flora::TreeConfig;
 impl PartDefinitions {
     pub(crate) fn instantiate(
         &self,
-        last: &mut u64,
+        ids: &mut isleward_ecs::IdSource,
         placement: Placement,
     ) -> Result<PartInstance, String> {
         if !self.contains(placement.kind) {
             return Err("foreign part definition".into());
         }
         let resolved = placement.into_resolved()?;
-        *last = last.checked_add(1).ok_or("part id overflow")?;
         Ok(PartInstance {
-            key: PartKey(*last),
+            key: PartKey(ids.issue().ok_or("part id overflow")?),
             resolved,
         })
     }

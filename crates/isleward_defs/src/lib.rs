@@ -19,6 +19,7 @@ impl PartId {
 pub struct PartSpec {
     pub id: PartId,
     name: &'static str,
+    pub initial_health: Option<u32>,
     pub shape: Shape,
 }
 
@@ -36,6 +37,7 @@ pub const PARTS: [PartSpec; 3] = checked_table([
     PartSpec {
         id: PartId::Oak,
         name: "isleward:part/OakTree",
+        initial_health: Some(100),
         shape: Shape::Tree(TreeConfig {
             seed: 73,
             height_mm: 5400,
@@ -49,6 +51,7 @@ pub const PARTS: [PartSpec; 3] = checked_table([
     PartSpec {
         id: PartId::Cargo,
         name: "workshop:part/cargo",
+        initial_health: None,
         shape: Shape::SolidCells {
             size: IVec3::new(7, 5, 5),
             grip: IVec3::new(3, 2, 0),
@@ -58,6 +61,7 @@ pub const PARTS: [PartSpec; 3] = checked_table([
     PartSpec {
         id: PartId::Beacon,
         name: "workshop:part/beacon",
+        initial_health: None,
         shape: Shape::SolidCells {
             size: IVec3::new(5, 5, 12),
             grip: IVec3::new(2, 2, 0),
@@ -92,6 +96,7 @@ const fn checked_table<const N: usize>(specs: [PartSpec; N]) -> [PartSpec; N] {
         let slot = spec.id as usize;
         assert!(slot < N && !seen[slot], "invalid or duplicate part slot");
         assert!(valid_name(spec.name), "invalid part name");
+        assert!(!matches!(spec.initial_health, Some(0)), "invalid health");
         let mut prev = 0;
         while prev < i {
             assert!(

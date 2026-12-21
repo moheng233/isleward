@@ -2,11 +2,11 @@
 
 2026-12-21 · [原生游戏内核](docs/GAME_CORE.md) · [四域与两个运行世界](docs/DESIGN.md#logic-domains) · [定义与实体](docs/CONTENT.md) · [玩家术式](docs/SPELLS.md) · [复测入口](#workshop) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
 
-**多岛工坊：** `cargo run --locked --release --example workshop`。中央甲板、六座草岛和林岛各自是独立空间实体。草岛共 23 棵[原版橡树](crates/isleward_defs/src/lib.rs#L35-L48)，林岛另有 118 棵。左键捕获后按 `B` 使用[部件工具](#workshop-parts)，按 `H` 看林岛，原地再按一次进入林间空地。`--tree` 进入[单树近景](#first-tree)。[五档实测](#forest)覆盖一至十万棵，保留无树工坊与全精度编码对照。
+**多岛工坊：** `cargo run --locked --release --example workshop`。中央甲板、六座草岛和林岛各自是独立空间实体。草岛共 23 棵[原版橡树](crates/isleward_defs/src/lib.rs#L36-L50)，林岛另有 118 棵。左键捕获后按 `B` 使用[部件工具](#workshop-parts)，按 `H` 看林岛，原地再按一次进入林间空地。`--tree` 进入[单树近景](#first-tree)。[五档实测](#forest)覆盖一至十万棵，保留无树工坊与全精度编码对照。
 
 工坊默认开启[部件几何 LOD](#part-lod)，沿用 16 m 实例页以限制单次编辑上传。十万棵隔离负载的近景 GPU p50 从 22.155 降至 12.811 ms，全景从 66.427 降至 23.596 ms，后者仍超出 60 FPS 的帧预算。当前 `T` 是工坊编辑命令，不是伤害模拟。
 
-**[N1 已完成](#native-n1)，下一步是 N2：实体身份、关系与稀疏状态。** 工坊和森林基准使用同一份原生规格，不再加载内容 DSL。保留玩家图形化术式；控制图编译与执行属于 N5。
+**[N2 已完成](#native-n2)，下一步是 N3：移动空岛上的砍击、恢复和致毁。** 橡树已有可查询的生命值和按期读数，尚无自动回血或伤害结算。工坊和森林基准共用 [N1 原生规格](#native-n1)；玩家术式的控制图编译与执行属于 N5。
 
 <a id="native-roadmap"></a>
 
@@ -16,8 +16,8 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 | 步骤 | 交付范围 | 退出条件 |
 |---|---|---|
-| [N1 · 冻结定义（已完成）](#native-n1) | [Rust 规格与只读表](docs/CONTENT.md#definitions)接管橡树、货箱和航标。[世界创建](crates/isleward_logic/src/logic.rs#L259-L279)后不能注册部件；旧语言三包退出游戏构建依赖 | 保留稳定 ID、参数覆盖与非法输入诊断。对照默认与非默认树形、占用、碰撞、拾取、结构事务冲突与撤销、工坊取景及五档森林。重排定义表不改变持久身份 |
-| N2 · 实体与存储 | 保留 `VoxelModel`、`PartModel`，补齐[自研实体设施](docs/CONTENT.md#part-ecs)、关系、稀疏状态和到期索引；从[编辑工作集](crates/isleward_logic/src/logic.rs#L399-L435)推广按需调度 | 空闲身份可查询，未物化与已物化的同值可观察结果相同；原位替换不接收旧回执。重建索引与连续推进一致 |
+| [N1 · 冻结定义（已完成）](#native-n1) | [Rust 规格与只读表](docs/CONTENT.md#definitions)接管橡树、货箱和航标。[世界创建](crates/isleward_logic/src/logic.rs#L299-L313)后不能注册部件；旧语言三包退出游戏构建依赖 | 保留稳定 ID、参数覆盖与非法输入诊断。对照默认与非默认树形、占用、碰撞、拾取、结构事务冲突与撤销、工坊取景及五档森林。重排定义表不改变持久身份 |
+| [N2 · 实体与存储（已完成）](#native-n2) | 保留 `VoxelModel`、`PartModel`，补齐[自研实体设施](docs/CONTENT.md#part-ecs)、关系、稀疏状态和到期索引；[按需推进结构与模拟](crates/isleward_logic/src/logic.rs#L460-L503) | 空闲身份可查询，未物化与已物化的同值可观察结果相同；原位替换不接收旧回执。重建索引与连续推进一致 |
 | N3 · 砍树与附属效果 | 在移动空岛跑通[首击、恢复、致毁](docs/CONTENT.md#tree-lifecycle)，再接入[Status 与 Modifier](docs/CONTENT.md#status)，对应 Phase 5 | 同刻两击保留各自回执；重击、换上限、回满再击、存读档、旧唤醒、燃烧到期和拆除冲突均不多算、不漏算。附加效果不改变宿主行为集合 |
 | N4 · 权威工作 | 手持工具与机器共用[扫描、锁定、预留、供能、解构与交接](docs/GAME_CORE.md#work)，由设备持有未完成的工作 | 两台机器争同格只能回收一次。断能、失锁、接收端满、同格替换或换图时，已消耗、预留、在途货物与结构版本均可核对 |
 | N5 · 玩家编程 | 固定节点与强类型端口、图编译、部署、独立记忆、批量执行、可视化编辑与调试 | [同图多实例](docs/SPELLS.md#program-plan)分别验证绑定、保存记忆和计费；共用设备时仍按实际容量仲裁。自动采掘、工业流水线、火蛇和物质导弹通过[术式验收](docs/SPELLS.md#checks)及[工业验收](docs/INDUSTRY.md) |
@@ -26,7 +26,7 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 ### N1 · 原生定义与等价验收
 
-**身份与构建边界。** [部件规格](crates/isleward_defs/src/lib.rs#L35-L71)在构建时校验；首次取[只读表](crates/isleward_logic/src/part/definitions.rs#L41-L67)时一次性派生默认空间描述。`PartId` 选定原生型号，`PartType` 指向固定条目。持久名[不随声明顺序变化](crates/isleward_defs/src/lib.rs#L160-L172)。[安装](crates/isleward_logic/src/part.rs#L16-L30)、实景与预览按槽位核对条目身份，拒绝异表同名、同槽或越界句柄。`isleward_syntax`、`isleward_compiler`、`isleward_content` 仅保留为独立历史包；仍参加工作区测试，不在游戏或性能示例的依赖闭包内。
+**身份与构建边界。** [部件规格](crates/isleward_defs/src/lib.rs#L36-L75)在构建时校验；首次取[只读表](crates/isleward_logic/src/part/definitions.rs#L47-L73)时一次性派生默认空间描述。`PartId` 选定原生型号，`PartType` 指向固定条目。持久名[不随声明顺序变化](crates/isleward_defs/src/lib.rs#L166-L177)。[安装](crates/isleward_logic/src/part.rs#L16-L30)、实景与预览按槽位核对条目身份，拒绝异表同名、同槽或越界句柄。`isleward_syntax`、`isleward_compiler`、`isleward_content` 仅保留为独立历史包；仍参加工作区测试，不在游戏或性能示例的依赖闭包内。
 
 **兼容性。** [旧橡树](content/isleward/world/oak.isl#L1-L8)与原生默认值一致：种子 `73`、高度 `5.4 m`、冠幅 `4.8 m`、干径 `460 mm`、偏航 `12°`、叶色 `#85ba4b`、树皮色 `#945836`。保留[工坊参数覆盖](examples/workshop/tree/overrides.rs)；38 组非法输入的新旧退出码、标准输出和错误输出一致。[空间测试](crates/isleward_logic/src/part/geometry/tests.rs#L19-L126)核对默认、改色和改形橡树，以及货箱和航标的 24 个朝向、抓取格、实际占用、碰撞与拾取。改色复用默认几何，改形不改变型号。
 
@@ -46,19 +46,52 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 **后续安装优化另测，不计入 N1。**
 
-- [布点](src/scenes/forest.rs#L97-L102)与[非默认实例安装](crates/isleward_logic/src/part.rs#L89-L109)：统计重复派生次数，对照复用同一生成器版本与形状输入的[纯局部几何](crates/isleward_logic/src/part/geometry.rs#L131-L166)。正式提交仍重验当前世界的冲突、支撑、预留和有效代。
+- [布点](src/scenes/forest.rs#L97-L102)与[非默认实例安装](crates/isleward_logic/src/part.rs#L88-L108)：统计重复派生次数，对照复用同一生成器版本与形状输入的[纯局部几何](crates/isleward_logic/src/part/geometry.rs#L131-L166)。正式提交仍重验当前世界的冲突、支撑、预留和有效代。
 - 逐件分配与分页连续记录：一起测常驻字节、构造与查询、局部编辑、旧快照并存峰值；不能只比较结构体大小。
+
+<a id="native-n2"></a>
+
+### N2 · 挂接、稀疏读数与到期调度
+
+- **身份。** [世界作用域和号段](crates/isleward_ecs/src/lib.rs#L6-L50)隔离不同世界中相同的空间序号。`PartKey` 仍为 8 B，取消和拆除均不复用。[挂接查询](crates/isleward_logic/src/logic/state.rs#L147-L184)只读父结构的已提交部件目录。原位替换生效前只能查到原件，生效后旧引用失效；销毁父实体也使其部件引用失效。这些是进程内身份，不是存档 ID。
+- **值与义务。** 定义决定是否有生命值；默认橡树读作 `100/100`，货箱和航标没有这项能力。[稀疏写入和预约](crates/isleward_logic/src/logic/state.rs#L186-L243)分开保存。每件最多一条有效检查，重约即换票，即使截止刻不变。写回默认值不会取消检查；检查只返回当刻读数，不改变生命值。
+- **推进。** 新受理、取消或到期才访问相应岛的编辑队列。[结构发布成功](crates/isleward_logic/src/placement/agenda.rs#L445-L477)才清理拆掉的部件；取消、抢占和重验失败保持原件状态。配置先提交，再按登记序执行同刻检查。[重建](crates/isleward_logic/src/logic.rs#L356-L370)只读实际预留与未完成义务。无输入时可用 [advance_before_with](crates/isleward_logic/src/logic.rs#L509-L538)跳过空刻并收取中途报告，不处理目标刻。
+- **验收。** [公开接口](crates/isleward_logic/tests/entity.rs)核对跨世界、原位重装、旧票及上限变化；[存储测试](crates/isleward_logic/src/logic/state/tests.rs)强制保留同值行、丢弃两类到期索引，分别对照连续推进和跳过空刻，并覆盖取消、抢占、提交失败和溢出。[实时交接](crates/isleward_logic/src/logic/tests/multi_entity.rs#L116)保留慢消费者的回执，[渲染回归](crates/isleward_render/tests/scene.rs#L269)拒绝其他世界的同号父实体。
+
+对照 `07d48c3`，Apple M4 / Metal、Release。窗口回放通过（8 岛、141 株），[N1 回放](#native-n1)的 60 张 P6 逐字节相同，1,776 条记录的字段集合与非计时值一致。15 包测试去掉重复的 36 项工坊用例后通过 448 项，另跑 2 项 GPU Gather 读回；不含物理 Vulkan 测试。
 
 <a id="logic-bench"></a>
 
-### 独立无图形逻辑基准（拟增，不是现有命令）
+### 独立无图形逻辑基准
 
-下表是待验证的负载，不是已达到的规模。沿用独立性能示例的组织方式，直接推进权威刻，不创建窗口或 GPU 设备；不把[现有离屏 `edit` / `forest`](#workshop)当成模拟耗时。工坊只展示玩法与交互。
+已提供 [forest-logic](crates/isleward_logic/examples/forest-logic.rs)。参数为总株数、非默认读数数目、检查数（省略则等于非默认读数数目）。直接推进 `LogicWorld`，不调用工坊、窗口或 GPU。与[离屏 `edit` / `forest`](#workshop)分开计量。
+
+```sh
+cargo run --locked --release --no-default-features -p isleward_logic --example forest-logic -- 100000 27 19
+cargo run --locked --release --no-default-features -p isleward_logic --example forest-logic -- 1000000 100000
+```
+
+Apple M4、Release，每组独立进程一次，按每岛最多 4,096 棵默认橡树批装到空体素模型。逐棵核验身份和读数，每组结束时原位替换第一棵并验证旧票失效。预热 256 刻，写入 `70/100` 和预约，重建索引，逐次 `step([])` 推进 65,536 个空闲刻，另测 1,024 刻分位数。八组在空闲段均为零结构结算、零到期检查、零堆分配。检查分布在 `min(检查数, 256)` 刻，按票核对全部回执。表中时间不含取景、快照发布、物理或回血；内存为 Rust 分配器留存增量，不是 RSS。
+
+| 总株数 | 非默认 / 检查 | 读数 / 义务含索引（B） | 重建索引（µs） | 65,536 空闲刻合计（ms） | 到期刻 p50 / p95 / p99（µs） |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 100 / 100 | 3,552 / 13,088 | 3.33 | 1.092 | 0.084 / 0.250 / 0.625 |
+| 1,000 | 100 / 100 | 3,552 / 13,088 | 3.13 | 1.105 | 0.125 / 0.250 / 0.458 |
+| 10,000 | 100 / 100 | 3,552 / 13,088 | 3.46 | 1.090 | 0.125 / 0.250 / 0.375 |
+| 100,000 | 100 / 100 | 4,800 / 15,040 | 4.96 | 1.191 | 0.167 / 0.292 / 0.542 |
+| 100,000 | 27 / 19 | 4,608 / 6,960 | 2.38 | 1.095 | 0.250 / 2.708 / 2.708 |
+| 1,000,000 | 0 / 0 | 0 / 0 | 19.42 | 1.582 | — |
+| 1,000,000 | 100 / 100 | 19,200 / 36,040 | 19.13 | 1.363 | 0.916 / 1.208 / 1.250 |
+| 1,000,000 | 100,000 / 100,000 | 3,351,456 / 12,528,496 | 11,886.13 | 1.460 | 90.709 / 163.208 / 236.834 |
+
+百万株静态结构及索引留存 1,617,856,670 B，建场 17.20–17.42 s；稀疏状态没有消除安装成本。十万项检查分散在 256 刻，不是同刻十万项。该段回执等共请求 2,048 次分配、12,533,760 B。后续集中到期与可复用回执缓冲须另测。纳秒级空刻计时受时钟粒度影响，不用来推算游戏帧率。
+
+后续负载按下表扩展；除 `forest-logic` 外均为计划，不是可用命令。
 
 | 负载 | 对照与必须核对的结果 |
 |---|---|
 | `entity`、`installation` | 身份创建、查找、回收和旧代拒绝；十万部件批装后只改一件，记录受影响的页、索引与重编范围 |
-| `forest-logic` | 固定活跃量改变总株数，再固定百万株，分别让 0、100、10 万株受损。健康树无逐树生命轮询、恢复任务或额外生命值副本 |
+| `forest-logic` | N2 固定活跃量增加总株数，再固定百万株改变活跃量；N3 加入真实受击与恢复，对照健康树无逐树轮询 |
 | `motor`、`network` | 一万至十万台连续设备；局部增删机构、供能和物流连接，增量结果与全量重建对照，核对实际负载、能源与物资 |
 | `program`、`status` | 同图与异图、单实例与合批；附属贡献直接归并与缓存，集中到期与分散到期。核对程序记忆、计费和失效时序 |
 | `interaction`、`mixed` | 无争用与共享资源争用；工业、机械、术式与移动结构联合运行。比较逐次答复、事实顺序、守恒、终态与未完成义务 |
@@ -197,10 +230,10 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 - **选型。** 按 `B` 或滚轮选第 4 个工具。按住 `Tab` 左键点选货箱、航标或橡树，松开 `Tab` 返回场景。瞄准已装部件按左键吸取类型与转角，橡树保留实例种子、尺寸、偏航和配色。货箱与航标是[工坊示例部件](examples/workshop/fittings.rs)，不提供库存或导航功能；原场景中用体素搭建的货箱仍走体素工具。
 - **编辑。** 瞄准体素表面，`R` 每次旋转 90°，右键放置。细线框表示[整体尺寸](docs/DESIGN.md#part-space)，白色菱形标记默认抓取格中心；旋转保持目标格不动。橡树只允许种在平整草地上。按 `X` 切换到拆除，确认橙色框后右键拆除；再按 `X` 返回放置。其他工具空闲时 `T` 保留种树和移除橡树的快捷操作。
 - **放置网格。** 体素和部件放置时，在[目标实体的局部平面](crates/isleward_render/src/preview.rs#L12-L50)上显示细线，每格 0.125 m，每 8 格加重。以光标落点格为中心，半径 4 格内保持清晰，向外[平滑淡出](crates/isleward_render/src/grid.wgsl)，到 16 格（2 m）完全消失。拖框时跟随末端格，滚轮增厚不移动基面。网格受实景遮挡，画在模型虚影和冲突提示下方；空手、拆除、打开建造库或没有落点时隐藏。
-- **冲突。** 整体框可以重叠；仅[实际占用交集](crates/isleward_logic/src/logic.rs#L204-L229)标红，被遮挡的冲突格用暗红斜纹显示。施工预留用琥珀色斜纹，橡树缺少草地支撑标黄。部件冲突一格即整件拒绝；反向拖框放置体素时框出相关部件，只给可放格绘制体素虚影，HUD 分列可放、冲突和预留格数。预览不提交事务，确认时重新检查。
-- **模型虚影与施工。** [放置和拆除](crates/isleward_logic/src/placement.rs#L114-L154)各 30 刻。青色全息带沿部件局部轴向上打印，橙色回收带沿原件向下扫描，到期才改变实景。原位重复瞄准同一配置时保留 HUD 预留格数，不让虚影和斜纹盖住扫描。两者[共用私有颜色与深度附件](crates/isleward_render/src/scene/view.rs#L103-L131)，不写实景深度或占用，合计 8 B/像素（2560 × 1440 约 28.1 MiB，未计驱动开销）；停用时释放附件引用。网格只需一条 64 B 的叠加实例和一个矩形，不另分配附件。
+- **冲突。** 整体框可以重叠；仅[实际占用交集](crates/isleward_logic/src/logic.rs#L236-L261)标红，被遮挡的冲突格用暗红斜纹显示。施工预留用琥珀色斜纹，橡树缺少草地支撑标黄。部件冲突一格即整件拒绝；反向拖框放置体素时框出相关部件，只给可放格绘制体素虚影，HUD 分列可放、冲突和预留格数。预览不提交事务，确认时重新检查。
+- **模型虚影与施工。** [放置和拆除](crates/isleward_logic/src/placement.rs#L115-L155)各 30 刻。青色全息带沿部件局部轴向上打印，橙色回收带沿原件向下扫描，到期才改变实景。原位重复瞄准同一配置时保留 HUD 预留格数，不让虚影和斜纹盖住扫描。两者[共用私有颜色与深度附件](crates/isleward_render/src/scene/view.rs#L103-L131)，不写实景深度或占用，合计 8 B/像素（2560 × 1440 约 28.1 MiB，未计驱动开销）；停用时释放附件引用。网格只需一条 64 B 的叠加实例和一个矩形，不另分配附件。
 - **归属。** [创建岛屿](examples/workshop/tree.rs#L44-L84)时分别建立局部体素、部件、位姿、预留和结构版本。默认八个实体；单树模式不加载林岛。按[世界射线最近命中](crates/isleward_logic/src/logic/pick.rs#L27)选目标，等距按稳定实体 ID 决定。体素拖拽从按下到松开锁定父实体。当前编辑针对一个父实体，不实现跨岛焊接或联合事务。
-- **验收。** [窗口回放](examples/workshop/audit.rs#L195-L264)在林岛放置、吸取并拆除旋转的货箱，141 → 142 → 141 个部件；甲板及其他岛的结构版本不受这次操作影响。另测独立移动与拾取、跨岛拖拽、[慢消费者的整场快照与回执](crates/isleward_logic/src/logic/tests/multi_entity.rs)。[林岛回放](examples/workshop/audit.rs#L588-L765)验证航标预留 92 格，与货箱预览相交 53 格；完工后货箱与航标、已有体素分别冲突 20 格和 3 格；11 × 3 × 6 的体素选区逐格核对 164 格可放、34 格冲突。[扫描读回](crates/isleward_render/tests/scene.rs#L1150-L1304)核对方向、错峰交接、遮挡、父运动和取消。[网格读回](crates/isleward_render/tests/scene.rs#L870-L924)核对相邻格对齐、径向渐隐、实景深度不变与关闭后无残留。
+- **验收。** [窗口回放](examples/workshop/audit.rs#L195-L264)在林岛放置、吸取并拆除旋转的货箱，141 → 142 → 141 个部件；甲板及其他岛的结构版本不受这次操作影响。另测独立移动与拾取、跨岛拖拽、[慢消费者的整场快照与回执](crates/isleward_logic/src/logic/tests/multi_entity.rs)。[林岛回放](examples/workshop/audit.rs#L588-L765)验证航标预留 92 格，与货箱预览相交 53 格；完工后货箱与航标、已有体素分别冲突 20 格和 3 格；11 × 3 × 6 的体素选区逐格核对 164 格可放、34 格冲突。[扫描读回](crates/isleward_render/tests/scene.rs#L1204-L1358)核对方向、错峰交接、遮挡、父运动和取消。[网格读回](crates/isleward_render/tests/scene.rs#L924-L978)核对相邻格对齐、径向渐隐、实景深度不变与关闭后无残留。
 - **回归。** Release 分包 422 项、额外 Gather 2 项通过。1,800 帧关键计数与 `24480fe` 一致。对照该版的 35 张无树和 21 张林岛取景，仅 8 张体素放置和 7 张林岛放置画面增加网格，其余 41 张逐字节一致。`pending` 第 43 刻的[准星格](examples/workshop/audit.rs#L449-L462)仍为空气且已预留，可放格和放置虚影均为零。未替换历史基线。
 
 - **编译**：[紧凑输入与邻域装配](crates/voxel_render/src/gpu/compiled/gather.rs) → [Chunk8 网格编译](crates/voxel_render/src/gpu/scene_shared/mesh/mod.rs) → 紧凑化与持久宏页。按材质合并矩形，斜面与部分轴面走模板。冷加载和编辑共用这一套编译器。
@@ -332,7 +365,7 @@ done
 
 ### Phase 1 · 权威固定刻（2026-12-18）
 
-[空间实体](crates/isleward_logic/src/logic.rs)按世界内不复用的 ID 寻址。配置域持有 `VoxelModel` 与独立结构版本，模拟域当前只持有位姿。`Agenda` 不再拥有模型。每刻先按输入顺序受理，再对有待办的实体提交到期编辑。表现读取不可变版本和预留快照，预编译只接受[精确的直接后继](crates/voxel_render/src/gpu/compiled/build/stream.rs#L38-L67)，不能据版本号提前发布。
+[空间实体](crates/isleward_logic/src/logic.rs)按世界内不复用的 ID 寻址。Phase 1 的配置域持有 `VoxelModel` 与独立结构版本，模拟域当时只持有位姿。`Agenda` 不再拥有模型。每刻先按输入顺序受理，再对有待办的实体提交到期编辑；[N2](#native-n2) 改为只在输入变化和到期时访问编辑队列。表现读取不可变版本和预留快照，预编译只接受[精确的直接后继](crates/voxel_render/src/gpu/compiled/build/stream.rs#L38-L67)，不能据版本号提前发布。
 
 [交互工坊](crates/isleward_logic/src/logic/realtime.rs)以独立线程按 60 Hz 推进。待处理命令和未消费的受理回执合计最多 32 项，满时明确提示重试。原单目标接口保留；多岛工坊按整场合并至最新同刻快照，回执与结算结果按序保留。窗口回归、取景和基准由脚本逐刻驱动，复用 `LogicWorld::step_commands`，不测实时线程的输入延迟。
 

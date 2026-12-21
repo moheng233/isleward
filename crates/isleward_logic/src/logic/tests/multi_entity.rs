@@ -1,7 +1,7 @@
 use super::{CAPACITY, LogicWorld, Outcome, Realtime, SpatialId, SpatialSnapshot};
 use crate::{
-    logic::{Command, Pose, StructureCommand},
-    part::{CellBox, PartDefinition, PartDefinitions, PartType, Placement},
+    logic::{Command, Health, Pose, StructureCommand},
+    part::{CellBox, PartDefinition, PartDefinitions, PartId, PartType, Placement},
     placement::Action,
 };
 use glam::{DQuat, DVec3, IVec3};
@@ -111,6 +111,52 @@ fn world_snapshots_share_a_tick_but_keep_reservations_and_commits_local() {
     assert_eq!(current[0].id, high);
     assert!(world.despawn(high));
     assert!(world.snapshots().is_empty());
+}
+
+#[test]
+fn coalescing_scene_frames_preserves_each_due_read_exactly_once() {
+    let mut world = LogicWorld::default();
+    let oak = PartType::native(PartId::Oak);
+    let ids = [(); 2].map(|_| world.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap());
+    let accepted = world
+        .step_commands(ids.map(|id| install(id, &oak).into()))
+        .unwrap();
+    world
+        .advance_before(accepted.tick + Action::Place.duration() + 1)
+        .unwrap();
+    let [a, b] = ids.map(|id| world.attachments(id).unwrap().next().unwrap().0);
+    let tick = world.next_tick();
+    let damaged = Health {
+        current: 52,
+        limit: 100,
+    };
+    world.set_health(a, damaged).unwrap();
+    let later = world.schedule_health_check(a, tick + 2).unwrap();
+    let first = world.schedule_health_check(b, tick).unwrap();
+    let full = world.health(b).unwrap();
+    let mut host = Realtime::start_scene(world);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !host
+        .latest
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|p| p.snapshot[0].tick > later.due())
+    {
+        assert!(Instant::now() < limit, "scene worker did not advance");
+        thread::park_timeout(Duration::from_millis(10));
+    }
+    let update = host.poll().unwrap().unwrap();
+    assert_eq!(update.health_checks, [(first, full), (later, damaged)]);
+    assert!(update.receipts.is_empty() && update.outcomes.is_empty());
+    loop {
+        if let Some(update) = host.poll().unwrap() {
+            assert!(update.health_checks.is_empty());
+            break;
+        }
+        assert!(Instant::now() < limit, "scene worker did not advance");
+        thread::park_timeout(Duration::from_millis(10));
+    }
 }
 
 #[test]

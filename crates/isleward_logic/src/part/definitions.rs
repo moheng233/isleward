@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 struct Definition {
     index: usize,
     name: &'static str,
+    initial_health: Option<u32>,
     data: PartDefinition,
 }
 
@@ -29,6 +30,10 @@ impl PartType {
         self.0.name
     }
 
+    pub fn initial_health(self) -> Option<u32> {
+        self.0.initial_health
+    }
+
     pub fn definition(self) -> &'static PartDefinition {
         &self.0.data
     }
@@ -44,6 +49,7 @@ impl PartDefinitions {
             let entries = PARTS.map(|spec| Definition {
                 index: spec.id as usize,
                 name: spec.id.name(),
+                initial_health: spec.initial_health,
                 data: geometry(spec.shape).expect("invalid built-in part geometry"),
             });
             PartDefinitions {
@@ -78,7 +84,12 @@ impl PartDefinitions {
             if entries.iter().any(|e: &Definition| e.name == name) {
                 return Err(format!("duplicate part definition: {name}"));
             }
-            entries.push(Definition { index, name, data });
+            entries.push(Definition {
+                index,
+                name,
+                initial_health: None,
+                data,
+            });
         }
         Ok(Self {
             entries: entries.into_boxed_slice(),

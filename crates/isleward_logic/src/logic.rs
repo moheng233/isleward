@@ -7,6 +7,8 @@ use crate::placement::{
     agenda::{Agenda, Reservations},
 };
 use glam::{DQuat, DVec3, IVec3};
+pub use isleward_ecs::Scope as WorldId;
+use isleward_ecs::{DueIndex, IdSource};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
@@ -15,16 +17,27 @@ use voxel::{ModelVersion, Symbol, VoxelModel};
 
 pub mod pick;
 pub mod realtime;
+mod state;
+
+use state::{CheckQueue, PartState};
+pub use state::{Health, HealthCheck, PartRef, StateCounts};
 
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SpatialId(u64);
+pub struct SpatialId {
+    scope: WorldId,
+    local: u64,
+}
 
 impl SpatialId {
+    pub fn world(self) -> WorldId {
+        self.scope
+    }
+
     pub fn get(self) -> u64 {
-        self.0
+        self.local
     }
 }
 
@@ -50,15 +63,30 @@ pub(crate) struct Configuration {
 
 struct Simulation {
     pose: Pose,
+    parts: PartState,
 }
 
 struct SpatialEntity {
     config: Configuration,
     simulation: Simulation,
     agenda: Agenda,
+    edit_at: Option<u64>,
 }
 
 impl SpatialEntity {
+    fn schedule(&mut self, index: &mut DueIndex<SpatialId>, id: SpatialId, at: Option<u64>) {
+        if self.edit_at == at {
+            return;
+        }
+        if let Some(old) = self.edit_at {
+            index.remove(old, id);
+        }
+        if let Some(tick) = at {
+            index.insert(tick, id);
+        }
+        self.edit_at = at;
+    }
+
     fn snapshot(&self, id: SpatialId, tick: u64) -> SpatialSnapshot {
         SpatialSnapshot {
             id,
@@ -126,6 +154,8 @@ pub struct CommandReport {
     pub accepted: Vec<Result<Acceptance, String>>,
     pub committed: usize,
     pub outcomes: Vec<Outcome>,
+    pub visited_structures: usize,
+    pub health_checks: Vec<(HealthCheck, Health)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +170,8 @@ pub struct TickReport {
     pub accepted: Vec<Result<usize, String>>,
     pub committed: usize,
     pub outcomes: Vec<Outcome>,
+    pub visited_structures: usize,
+    pub health_checks: Vec<(HealthCheck, Health)>,
 }
 
 pub struct SpatialSnapshot {
@@ -250,10 +282,11 @@ impl SpatialSnapshot {
 pub struct LogicWorld {
     next_tick: u64,
     last_id: u64,
-    last_part: u64,
+    ids: IdSource,
     definitions: &'static PartDefinitions,
     entities: BTreeMap<SpatialId, SpatialEntity>,
-    editing: BTreeSet<SpatialId>,
+    editing: DueIndex<SpatialId>,
+    checks: CheckQueue,
 }
 
 impl Default for LogicWorld {
@@ -267,10 +300,11 @@ impl LogicWorld {
         Self {
             next_tick: 0,
             last_id: 0,
-            last_part: 0,
+            ids: IdSource::default(),
             definitions,
             entities: BTreeMap::new(),
-            editing: BTreeSet::new(),
+            editing: DueIndex::default(),
+            checks: CheckQueue::default(),
         }
     }
 
@@ -287,7 +321,10 @@ impl LogicWorld {
         }
         // IDs are never recycled, including after a despawn at the same position.
         self.last_id = self.last_id.checked_add(1).ok_or("spatial id overflow")?;
-        let id = SpatialId(self.last_id);
+        let id = SpatialId {
+            scope: self.ids.scope(),
+            local: self.last_id,
+        };
         self.entities.insert(
             id,
             SpatialEntity {
@@ -296,16 +333,40 @@ impl LogicWorld {
                     parts: PartModel::default(),
                     revision: 0,
                 },
-                simulation: Simulation { pose },
+                simulation: Simulation {
+                    pose,
+                    parts: PartState::default(),
+                },
                 agenda: Agenda::default(),
+                edit_at: None,
             },
         );
         Ok(id)
     }
 
     pub fn despawn(&mut self, id: SpatialId) -> bool {
-        self.editing.remove(&id);
-        self.entities.remove(&id).is_some()
+        let Some(mut entity) = self.entities.remove(&id) else {
+            return false;
+        };
+        entity.schedule(&mut self.editing, id, None);
+        entity.simulation.parts.detach_all(id, &mut self.checks);
+        true
+    }
+
+    pub fn rebuild_indexes(&mut self) {
+        self.editing = DueIndex::default();
+        self.checks.clear_index();
+        for (&id, entity) in &mut self.entities {
+            let due = entity
+                .agenda
+                .reservations
+                .active()
+                .map(Modification::due)
+                .min();
+            entity.edit_at = None;
+            entity.schedule(&mut self.editing, id, due);
+            entity.simulation.parts.reindex(id, &mut self.checks);
+        }
     }
 
     pub fn snapshot(&self, id: SpatialId) -> Option<SpatialSnapshot> {
@@ -340,6 +401,7 @@ impl LogicWorld {
             .get_mut(&target)
             .ok_or("unknown spatial entity")?;
         let agenda = &mut entity.agenda;
+        let cancelling = matches!(&command, Command::Cancel(_));
         let count = match command {
             Command::Brush(c) => agenda.request(
                 &entity.config,
@@ -353,15 +415,12 @@ impl LogicWorld {
                 self.next_tick,
                 c,
                 self.definitions,
-                &mut self.last_part,
+                &mut self.ids,
             )?,
             Command::Cancel(id) => {
                 agenda.cancel(id.serial)?;
                 outcomes.push(Outcome::Cancelled(id));
-                return Ok(Acceptance {
-                    transaction: None,
-                    count: 0,
-                });
+                0
             }
         };
         outcomes.extend(
@@ -369,13 +428,13 @@ impl LogicWorld {
                 .withdrawn()
                 .map(|serial| Outcome::Cancelled(TransactionId { target, serial })),
         );
-        let transaction = (count != 0).then(|| {
-            self.editing.insert(target);
-            TransactionId {
-                target,
-                serial: agenda.serial(),
-            }
+        let transaction = (count != 0).then(|| TransactionId {
+            target,
+            serial: agenda.serial(),
         });
+        if count != 0 || cancelling {
+            entity.schedule(&mut self.editing, target, Some(self.next_tick));
+        }
         Ok(Acceptance { transaction, count })
     }
 
@@ -393,6 +452,8 @@ impl LogicWorld {
                 .collect(),
             committed: report.committed,
             outcomes: report.outcomes,
+            visited_structures: report.visited_structures,
+            health_checks: report.health_checks,
         })
     }
 
@@ -408,42 +469,70 @@ impl LogicWorld {
             .map(|command| self.accept(command, &mut outcomes))
             .collect();
         let mut committed = 0;
-        for id in &self.editing {
-            let entity = self.entities.get_mut(id).expect("live edit target");
-            committed += entity
-                .agenda
-                .settle(&mut entity.config, tick, |serial, result| {
-                    let tx = TransactionId {
-                        target: *id,
-                        serial,
-                    };
+        let mut visited_structures = 0;
+        while let Some((at, id)) = self.editing.pop_due(tick) {
+            let entity = self.entities.get_mut(&id).expect("live edit target");
+            debug_assert_eq!(entity.edit_at, Some(at));
+            visited_structures += 1;
+            let settled = entity.agenda.settle(
+                &mut entity.config,
+                tick,
+                |serial, result| {
+                    let tx = TransactionId { target: id, serial };
                     outcomes.push(match result {
                         Ok(revision) => Outcome::Committed(tx, revision),
                         Err(reason) => Outcome::Rejected(tx, reason),
                     });
-                })?;
+                },
+                |key| entity.simulation.parts.detach(id, key, &mut self.checks),
+            );
+            committed += settled.inspect_err(|_| self.editing.insert(at, id))?;
+            entity.edit_at = None;
+            entity.schedule(&mut self.editing, id, entity.agenda.prepared_due());
         }
-        self.editing
-            .retain(|id| self.entities[id].agenda.has_orders());
+        let health_checks = self.run_checks(tick);
         self.next_tick = next;
         Ok(CommandReport {
             tick,
             accepted,
             committed,
             outcomes,
+            visited_structures,
+            health_checks,
         })
     }
 
     pub fn advance_before(&mut self, tick: u64) -> Result<(), String> {
+        self.advance_before_with(tick, |_| {})
+    }
+
+    pub fn advance_before_with(
+        &mut self,
+        tick: u64,
+        mut on_work: impl FnMut(TickReport),
+    ) -> Result<(), String> {
         if tick < self.next_tick {
             return Err(format!(
                 "tick {tick} already settled; next tick is {}",
                 self.next_tick
             ));
         }
-        while self.next_tick < tick {
-            self.step([])?;
+        // Input-free intervals are inert only until the earliest obligation in any domain.
+        while let Some(at) = self
+            .editing
+            .first_tick()
+            .into_iter()
+            .chain(self.checks.first_tick())
+            .min()
+        {
+            if at >= tick {
+                break;
+            }
+            assert!(at >= self.next_tick);
+            self.next_tick = at;
+            on_work(self.step([])?);
         }
+        self.next_tick = tick;
         Ok(())
     }
 }

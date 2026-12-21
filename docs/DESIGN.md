@@ -658,7 +658,7 @@ LogicWorld 拥有效果触发来源、持续状态和表现参数，通过受控
 | 模块 | 目标职责 |
 |---|---|
 | voxel | 实体局部 VoxelModel、共享形状、事务、不可变快照与变更；CPU/headless 可独立使用，不依赖渲染/ECS |
-| isleward_logic | 权威固定刻、空间实体、部件模型与结构事务；只读快照是渲染提取的输入，不依赖窗口或 GPU |
+| isleward_logic | 权威固定刻、空间实体、部件模型与结构事务、挂接和稀疏模拟状态；只读快照是渲染提取的输入，不依赖窗口或 GPU |
 | render_view | 共享父变换接口、G-Buffer、几何通道接口、SSAO、合成与抗锯齿；不依赖游戏逻辑和具体几何管线 |
 | voxel_render | GPU 体素增量编译、表面与查询派生、几何簇、页池及体素候选发布；不决定部件是否生效 |
 | part_render | 索引网格、实例编码及部件绘制；不依赖体素编译器或模拟组件存储 |
@@ -667,7 +667,7 @@ LogicWorld 拥有效果触发来源、持续状态和表现参数，通过受控
 | isleward_bench | 通用离屏采样、预热、在途限制、时间戳校准和读回；不依赖具体游戏场景 |
 | isleward_benchmark 的 benchmark 示例 | 定义性能负载、输入轨迹、对照组、正确性门槛和报告；不调用工坊宿主 |
 | voxel_render::scheduler | 编辑组、冻结输入、优先级、预算、背压与校验，区别于 GPU Pass 调度 |
-| 实体与存储设施 | 自研强类型身份、有效代、必要的稀疏集合与关系索引；领域拥有具体数据，不要求通过 `bootstarp_ecs` 或 `hecs` 存取 |
+| [isleward_ecs](../crates/isleward_ecs/src/lib.rs) | 世界作用域、不复用的号段和有序到期索引；具体的强类型引用、关系、存储及失效规则由各领域拥有，不依赖 `bootstarp_ecs` 或 `hecs` |
 | bootstarp_tasks | 向共享工作池分发已就绪任务，不决定业务顺序、事务生效刻或资源分配 |
 | bootstarp_net | 远程传输、消息通道、NetId、AOI 复制与确认协议边界；headless 可用，不作为单机命令的必经路径 |
 | bootstarp_render | 通用 Vulkan 设备、资源绑定与同步、场景基础设施、通用着色和后处理接口；不反向依赖 voxel |
@@ -678,7 +678,7 @@ LogicWorld 拥有效果触发来源、持续状态和表现参数，通过受控
 | 模拟系统 | 管理模拟域数据，按阶段驱动角色与载具、[专用物理](PHYSICS.md)、物流、供能、[工业生产与控制](INDUSTRY.md#control)、损伤和反馈；运行结果可请求配置变更 |
 | 游戏宿主与表现适配 | LogicWorld 权威/非权威执行、输入与预测、复制、效果参数映射、客户端视觉碰撞代理、渲染提取与管理器驱动 |
 
-**按功能与变更频率划分 Rust 编译单元。** 表中是职责边界，不是现有 crate 清单。原生规格已由 `isleward_defs` 提供，共用类型与存储可分别落在 `isleward_types`、`isleward_ecs`；物理、供能、物流、工业、战斗可分别落在 `isleward_physics`、`isleward_energy`、`isleward_logistics`、`isleward_industry`、`isleward_combat`。`isleward_spell` 负责真实作用，`isleward_program` 负责玩家图编译与执行。按[迁移进度](../STATUS.md#native-roadmap)在有独立接口、复用或编译隔离收益时拆分，不预建空包，不把程序化植被等专用计算塞进通用实体库。
+**按功能与变更频率划分 Rust 编译单元。** 表中是职责边界，不是现有 crate 清单。原生规格已由 `isleward_defs` 提供，身份分配与到期索引已由 `isleward_ecs` 提供。物理、供能、物流、工业、战斗可分别落在 `isleward_physics`、`isleward_energy`、`isleward_logistics`、`isleward_industry`、`isleward_combat`。`isleward_spell` 负责真实作用，`isleward_program` 负责玩家图编译与执行。按[迁移进度](../STATUS.md#native-roadmap)在有独立接口、复用或编译隔离收益时拆分，不预建空包，不把程序化植被等专用计算塞进通用实体库。
 
 基础渲染层提供通用缓冲/图像、帧图、资源绑定和查询接口；体素管线的适配层提供体素编译与查询的具体资源和 Pass，部件管线的适配层提供网格、蒙皮与代理。权威存储不得反向依赖它们。历史 CPU 网格对照不再提供可执行入口。
 

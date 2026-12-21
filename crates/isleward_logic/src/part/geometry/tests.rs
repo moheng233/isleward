@@ -19,7 +19,7 @@ fn cells_in(size: IVec3) -> impl Iterator<Item = IVec3> {
 fn native_fittings_preserve_grip_occupied_cells_and_metric_proxies() {
     let table = PartDefinitions::native();
     let target = IVec3::new(-32, 33, -1);
-    let mut last = 0;
+    let mut ids = isleward_ecs::IdSource::default();
     for (id, size) in [
         (PartId::Cargo, IVec3::new(7, 5, 5)),
         (PartId::Beacon, IVec3::new(5, 5, 12)),
@@ -30,7 +30,7 @@ fn native_fittings_preserve_grip_occupied_cells_and_metric_proxies() {
         for orientation in orientations() {
             let placement = Placement::new(kind, target, orientation);
             let preview = placement.resolve().unwrap();
-            let installed = table.instantiate(&mut last, placement).unwrap();
+            let installed = table.instantiate(&mut ids, placement).unwrap();
             assert_eq!(preview.extent(), installed.extent());
             assert!(preview.occupancy().eq(installed.occupancy()));
             assert!(
@@ -98,7 +98,7 @@ fn native_oak_preserves_default_recolored_and_reshaped_space() {
             .unwrap()
             .same_definition(&kind)
     );
-    let mut last = 0;
+    let mut ids = isleward_ecs::IdSource::default();
     let target = IVec3::new(-32, 33, -1);
     for (config, expected) in [
         (PartConfig::Default, base),
@@ -107,7 +107,7 @@ fn native_oak_preserves_default_recolored_and_reshaped_space() {
     ] {
         let mut placement = Placement::new(kind, target, Orientation::default());
         placement.config = config;
-        let part = table.instantiate(&mut last, placement).unwrap();
+        let part = table.instantiate(&mut ids, placement).unwrap();
         assert_eq!(part.tree_config(), Some(expected));
         let reference =
             PartDefinition::tree(if expected == colored { base } else { expected }).unwrap();
@@ -149,7 +149,7 @@ fn empty_grip_and_overlapping_occupancy_follow_the_cursor_across_all_orientation
     });
     let kind = DEFS.get("test:grip").unwrap();
     let def = kind.definition();
-    let mut last = 0;
+    let mut ids = isleward_ecs::IdSource::default();
     for orientation in orientations() {
         let at = def.place(target, orientation).unwrap();
         assert_eq!(at.orientation(), orientation);
@@ -160,7 +160,7 @@ fn empty_grip_and_overlapping_occupancy_follow_the_cursor_across_all_orientation
         assert!(!def.occupancy(at).any(|b| b.contains(target)));
         let placement = Placement::new(kind, target, orientation);
         let resolved = placement.resolve().unwrap();
-        let part = DEFS.instantiate(&mut last, placement).unwrap();
+        let part = DEFS.instantiate(&mut ids, placement).unwrap();
         assert_eq!(resolved.extent(), extent);
         assert_eq!(resolved.origin_vertex(), part.origin_vertex());
         assert_eq!(resolved.orientation(), orientation);
@@ -220,11 +220,11 @@ fn resolved_tree_variants_use_the_same_geometry_and_colors_as_installation() {
     let target = IVec3::new(-32, 33, -1);
     let mut placement = Placement::new(kind, target, Orientation::default());
     let original = placement.resolve().unwrap();
-    let mut last = 0;
+    let mut ids = isleward_ecs::IdSource::default();
     for params in [colored, shaped] {
         placement.config = PartConfig::Tree(params);
         let preview = placement.resolve().unwrap();
-        let installed = DEFS.instantiate(&mut last, placement.clone()).unwrap();
+        let installed = DEFS.instantiate(&mut ids, placement.clone()).unwrap();
         assert_eq!(preview.tree_config(), Some(params));
         assert_eq!(preview.tree_config(), installed.tree_config());
         assert_eq!(preview.extent(), installed.extent());

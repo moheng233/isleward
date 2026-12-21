@@ -1,27 +1,30 @@
 # Isleward 文档
 
-从[游戏设计总纲](DESIGN.md)了解[四域与两个运行世界](DESIGN.md#logic-domains)和[权威刻](DESIGN.md#logic-tick)。要判断一条规则应写在引擎、内容包还是玩家程序里，先看[游戏内核、内容 DSL 与玩家术式](GAME_CORE.md)。已实现的功能与下一步工作见[项目状态](../STATUS.md)。
+从[原生游戏内核与玩家创造](GAME_CORE.md)开始：游戏构建时确定机制和类型，配置改变时编译玩家的结构、网络与控制图，模拟时按实际工况和输入结算。再读[游戏设计总纲](DESIGN.md)中的[四域与两个运行世界](DESIGN.md#logic-domains)、[权威刻](DESIGN.md#logic-tick)和[模块边界](DESIGN.md#modules)。实现现状与设计目标分开记录，见[项目状态](../STATUS.md)和[原生化路线](../STATUS.md#native-roadmap)。
 
 ## 世界与玩法
 
 - [世界观与叙事](LORE.md)：空间域、灵能、跃迁与文明背景。
+- [灵能场、供能网络与灵晶采运](ENERGY.md)：[汲取与交接](ENERGY.md#field)、[高低压场态](ENERGY.md#pressure)、[发生器与中继](ENERGY.md#network)、[整矿开采](ENERGY.md#extraction)、[定着场](ENERGY.md#anchoring)和[牵引阵列自动码垛](ENERGY.md#stacking)。
+- [玩家术式、锁定与造物](SPELLS.md)：[载体与通道](SPELLS.md#carriers)、[终端插件与战斗术式](SPELLS.md#terminal-plugins)、[玩家护盾与紧急脱离](SPELLS.md#player-shield)、[控制图编译与实例执行](SPELLS.md#program-plan)、[空间与目标锁定](SPELLS.md#locks)、[灵能形成与物质构造](SPELLS.md#constructs)、[蓝图部署和锁定交接](SPELLS.md#deployment)。
 - [工业生产与自动化](INDUSTRY.md)：工况加工、序列装配、[原料储罐与制品库存](INDUSTRY.md#storage)、图形化控制与生产蓝图。
 - [工业科研与科技树](TECHNOLOGY.md)：制造工艺、科研包、探索与工程挑战。
 
 ## 数据与模拟
 
-- [游戏内核与内容层](GAME_CORE.md#layers)：[原生能力契约](GAME_CORE.md#contracts)、[施术设备与玩家程序](GAME_CORE.md#spells)、[六种能力对照](GAME_CORE.md#contract-cases)。
-- [内容包、实体与能力契约](CONTENT.md)：[文件作用域与导入](CONTENT.md#modules)、[行为组合](CONTENT.md#composition)、[公开能力与内部身份](CONTENT.md#component-identity)、[树的生命周期](CONTENT.md#tree-lifecycle)。
-- [内容 DSL 与执行模型](DSL.md)：[实体分侧](DSL.md#sides)、[属性修饰](DSL.md#attributes)、[模式](DSL.md#patterns)、[类型化答复](DSL.md#messages)、[结算边界](DSL.md#host)、[编译产物](DSL.md#compile)与[分期路线](DSL.md#roadmap)。
-- [类型与绑定草案](DSL_TYPES.md)：[实体引用与行为签名](DSL_TYPES.md#identities)、[调用前提](DSL_TYPES.md#proofs)、[跨段读数](DSL_TYPES.md#lifetime)及[类型判例](DSL_TYPES.md#cases)。
-- 贯穿示例：[剑气斩杀](DSL.md#attack) · [橡树组合与回血](DSL.md#time) · [物流交接](INDUSTRY.md#transfer-request) · [箱子 UI 与光标库存](DSL.md#cursor) · [联动验收](DSL.md#joint-design)。
+- [游戏内核](GAME_CORE.md#layers)：[三个计算时机与增量失效](GAME_CORE.md#incremental)、[原生能力契约](GAME_CORE.md#contracts)、[稀疏调度](GAME_CORE.md#execution)、[请求与事实](GAME_CORE.md#messages)、[设备工作](GAME_CORE.md#work)、[六种能力对照](GAME_CORE.md#contract-cases)。
+- [定义、实体与能力](CONTENT.md)：[只读规格](CONTENT.md#definitions)、[公开能力与内部身份](CONTENT.md#component-identity)、[专用存储](CONTENT.md#part-ecs)、[Status 与 Modifier](CONTENT.md#status)、[存档与联机](CONTENT.md#compatibility)。
+- 贯穿示例：[剑气斩杀](CONTENT.md#attack) · [砍树与恢复](CONTENT.md#tree-lifecycle) · [物流交接](INDUSTRY.md#transfer-request) · [箱子 UI 与光标库存](INDUSTRY.md#cursor) · [火蛇与导弹共用追踪程序](SPELLS.md#guidance)。
 - [专用物理](PHYSICS.md)：重力基座、机械传动、[碰撞组与即时响应](PHYSICS.md#contact-routing)、并行求解。
 - [体素存储架构](VOXEL.md)：32³ 区块、不可变快照与模型层；另见 [voxel 模块入口](../crates/voxel/README.md)。
 
 ## 渲染与测量
 
-- [渲染架构与验收](RENDERING.md)：[渲染域与表现计划](RENDERING.md#render-domain)、画面目标、正确性和性能指标。
+- [渲染架构与验收](RENDERING.md)：[渲染域与原生表现绑定](RENDERING.md#render-domain)、画面目标、正确性和性能指标。
 - [GPU Scene](GPU_SCENE.md)：场景表示、增量编译与 GS0–GS6 验证路线。
 - [Tracy 采集](TRACY.md)：CPU 与 GPU 性能采集方法。
+- [复测入口](../STATUS.md#workshop)：工坊交互回归与独立离屏基准；另见[拟增的无图形逻辑基准](../STATUS.md#logic-bench)和 [voxel_render 计划](../crates/voxel_render/PLAN.md)。
 
-计划和状态文件保留在工作位置：[项目状态与路线图](../STATUS.md) · [voxel_render 计划](../crates/voxel_render/PLAN.md)。
+## 历史方案
+
+[内容 DSL](DSL.md)与[类型及绑定判例](DSL_TYPES.md)保留作[首树原型](../STATUS.md#first-tree)的迁移参考，不再是开发路线。**玩家图形化术式仍是正式玩法**，使用固定节点和受权设备端口，不依赖这门内容语言。

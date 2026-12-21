@@ -40,10 +40,6 @@
 ## 快速开始
 
 ```bash
-# 工坊与离屏基准
-cargo run --release -p isleward --example workshop
-cargo run --release -p isleward --example benchmark
-
 # 体素库回归
 cargo test -p voxel
 

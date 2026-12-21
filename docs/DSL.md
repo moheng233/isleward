@@ -1,8 +1,8 @@
-# Isleward 内容 DSL 与执行模型
+# 历史方案：Isleward 内容 DSL 与执行模型
 
-**Isleward DSL 是建立在[游戏内核](GAME_CORE.md)之上的静态类型内容定义语言。** 作者用 Behavior 组合原生机制和内容行为，用 Trait 描述实体对外提供的能力，用模式选择输入，用消息交互。编译器生成定义、求值和表现计划。宿主按[四域的权限与时序](DESIGN.md#logic-domains)绑定输入版本，组织并行工作并确认结果。DSL 不向脚本公开 ECS 或可写 World，也不取代玩家在游戏内编排的[图形化术式](GAME_CORE.md#spells)。
+> **2026-12-21 起归档，非现行规范。** 原版采用 [Rust 静态定义](CONTENT.md#definitions)，不再扩展内容包、行为语言或 VM。[N1](../STATUS.md#native-n1) 后，工坊和基准不再加载旧[橡树源码](../content/isleward/world/oak.isl)，仅[历史对照测试](../crates/isleward_content/src/tests.rs#L112-L132)保留旧定义与原生定义的比较。[玩家图形化术式](SPELLS.md#program-plan)是独立玩法，不在归档范围内。
 
-这是[目标设计](../STATUS.md#structure-roadmap)。当前可执行的子集见[首棵程序化树](../STATUS.md#first-tree)和[原版定义](../content/isleward/world/oak.isl)。原版和模组使用同一门自研 DSL、一套编译与验证规则、一个执行模型。这里的 VM 指执行已验证计划的运行时，**不预设传统字节码解释器**。不并行维护 Luau、第二套脚本接口或 JIT。选择依据是能约束数据归属、授权和成本，不是已证明自研更快。
+下文保留旧语言的设计推演。旧方案用 Behavior 组合实现、Trait 描述公开能力，编译器生成定义、求值和表现计划。迁移应保留[请求与确认语义](GAME_CORE.md#messages)、[生命与恢复](CONTENT.md#tree-lifecycle)、[属性贡献](CONTENT.md#status)和[库存交接](INDUSTRY.md#cursor)等可观察结果，不要求保留语法、解释器或动态组合。
 
 下文区分**语义契约**、**示意写法**和**实现候选**。代码只展示有关片段，省略导入、错误分支和无关字段；关键字拼写、数值表示、调度算法和二进制格式尚未冻结。
 
@@ -10,7 +10,7 @@
 
 `define 名称: 类别 { ... }` 声明具体内容。`behavior` 声明可复用的组合，`trait` 声明实体能提供的契约。`struct` 和 `enum` 描述普通数据与状态。`fn` 只做纯计算，`action` 可在授权范围内描述状态转换和操作。按顺序书写不要求逐行解释。
 
-语言覆盖整个[内容包](CONTENT.md#packages)。候选类别包括材料与表面 `Material / Surface`、制品 `Item`、部件与射弹 `Part / Projectile`、工艺与装配 `Process / Operation / Assembly`、附魔与科技 `Enchantment / Technology`、术式与控制节点 `Spell / Node`、界面与表现 `UI / Effect`。这是领域分类，不要求每种定义都创建实体或在首版全部实现。文件作用域、默认公开和依赖入口见[模块导入](CONTENT.md#modules)。
+旧方案按母包、子包和相对模块组织内容，入口示例见 [lib.isl](../content/isleward/world/lib.isl)。候选类别包括材料与表面 `Material / Surface`、制品 `Item`、部件与射弹 `Part / Projectile`、工艺与装配 `Process / Operation / Assembly`、附魔与科技 `Enchantment / Technology`、术式与控制节点 `Spell / Node`、界面与表现 `UI / Effect`。这是领域分类，不要求每种定义都创建实体。旧模块与导入规则可查 `40536ae:docs/CONTENT.md`。
 
 | 声明 | 表达的内容 | 不意味着 |
 |---|---|---|
@@ -222,7 +222,7 @@ define ProjectileHit: CollisionGroup {
 
 ### 斩杀由剑气计算，伤害由内核协调确认
 
-剑可以不带斩杀。安装附魔时，由[配置事务](CONTENT.md#component-identity)验证该组合；生成剑气时，把本次可携带的行为与参数交给剑气，不保留对剑当前附魔的动态读取。下面展示**一次带斩杀的剑气展开结果**，不是所有剑气的固定定义。发射后卸下附魔不改变在途剑气。目标的有效生命值则必须等轮到本击时读取。
+> **动态注入行为的设想已取消。** 下例保留旧写法。现行[剑气斩杀](CONTENT.md#attack)在发射时固定合法贡献和参数，不安装行为；卸下附魔不追改在途剑气，目标的有效生命值仍在本击求值时读取。
 
 本例中 `Health` 是只读契约，`DamageReceiver` 是另一个契约。规则选择同时有两项能力且生命值大于零的目标。它不需要知道目标用一个数、一个枚举还是多段结构实现生命值。斩杀阈值在 0 到 1 之间。
 
@@ -264,7 +264,7 @@ define SwordWave: Projectile {
 
 剑气的 `edge` 碰撞体经 `ProjectileHit` 路由到 `Impact`。本例撞到船壳体素就消散；能破坏体素的射弹应请求局部体素损伤，不能向空间实体扣血。`t` 绑定整个实体，`hp` 绑定该次求值可读的生命值视图。目标来自 `hit.target` 或 `req.target`，不是声明时就存在的变量。`PrepareAttack` 的返回类型是 `Preparation`。本击须复核生命值；无权读取或目标过期不能按无生命走兜底分支。
 
-**斩杀改变的是这一击的提案，不是剑气的基础伤害或对方生命值。** 同一剑气命中另一目标时重新计算。换一把没有斩杀能力的武器，无需改树、生命值行为或接触系统。
+**斩杀改变的是这一击的提案，不是剑气的基础伤害或对方生命值。** 同一剑气命中另一目标时重新计算。改用不带斩杀效果的剑气术式，无需改树、生命值行为或接触系统。
 
 ```text
 Combat.ResolveHit(source, target, contact)
@@ -403,8 +403,10 @@ define ChestPanel: UI {
 ### 请求自带答复依赖，原子边界由领域决定
 
 ```text
-let result = request(emitter, StartDeconstruction { target: region });
+let result = request(emitter, StartDeconstruction { target: voxelLock });
 ```
+
+`voxelLock` 来自已绑定的[目标锁定通道](SPELLS.md#handoff)，不是普通选区或实体引用。把它传入请求不会复制锁定，是否仍有效、能否用于本次解构由内核核对。
 
 首版的即时请求默认依赖本次答复。即使写成一条语句、不使用返回值，也不能把请求优化成单向通知或跳过必要的效果顺序。没有独立的 `async`、`await` 或 `Future` 语法。未就绪时，执行器可释放 worker，只保留必要的后继信息、关联身份与普通值，不保留 World 借用、组件指针或写权限。后继新读数按入口契约重新绑定。答复先到不授予结算优先权。
 
@@ -434,7 +436,7 @@ let result = request(emitter, StartDeconstruction { target: region });
 
 <a id="compile"></a>
 
-## 7. 从内容包到执行计划
+## 7. 从内容包到执行计划（已停止规划）
 
 ```text
 原版 / 模组源码、资源引用与引擎机制声明
@@ -506,9 +508,9 @@ define IndustrialStorage: Part {
 
 <a id="roadmap"></a>
 
-### DSL 分期与游戏集成
+### 旧 DSL 分期（已由原生化路线取代）
 
-这些编号表示工程依赖，不是发行版本。每步一起验证语法、数据归属和执行结果。先用[六种能力](GAME_CORE.md#contract-cases)和[类型判例](DSL_TYPES.md#cases)核对声明是否足够，再按下表实现；不把完整战斗、物流或 UI 系统列为[第一片森林](../STATUS.md#structure-roadmap)的前置。
+这些编号仅说明旧方案的依赖关系，不表示交付进度或现行待办。后续按 [N1–N5](../STATUS.md#native-roadmap)推进；[六种能力](GAME_CORE.md#contract-cases)用于核对原生机制，[类型判例](DSL_TYPES.md#cases)仅作历史对照。
 
 | 阶段 | 语言与宿主能力 | 可验收的结果 |
 |---|---|---|

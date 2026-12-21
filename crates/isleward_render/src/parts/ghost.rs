@@ -11,11 +11,7 @@ pub(crate) struct GhostSource<'a> {
 
 impl Assets {
     pub fn ghost_source(&self, placement: &ResolvedPlacement) -> Option<GhostSource<'_>> {
-        let kind = placement.kind();
-        let asset = &self.meshes[*self.names.get(kind.name())?];
-        if !asset.definition.same_definition(kind) {
-            return None;
-        }
+        let asset = &self.meshes[self.mesh_index(placement.kind())?];
         let encoding = match asset.layout {
             Layout::Rigid { .. } => None,
             Layout::Tree(encoding) => Some(encoding),

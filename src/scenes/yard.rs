@@ -1,15 +1,17 @@
-use super::*;
+use super::forest;
+use glam::IVec3;
+use voxel::{MaterialId, Spin, Symbol, VoxelModel};
 
-pub(super) struct Island {
+pub struct Island {
     pub surface: IVec3,
     radius: i32,
     // Local offsets in cells and size as a percentage of the content definition.
     pub oaks: &'static [(i32, i32, u32)],
 }
 
-pub(super) const WEST: IVec3 = IVec3::new(-165, -34, 6);
+pub const WEST: IVec3 = IVec3::new(-165, -34, 6);
 
-pub(super) const ISLANDS: [Island; 6] = [
+pub const ISLANDS: [Island; 6] = [
     Island {
         surface: IVec3::new(-105, 132, -7),
         radius: 36,
@@ -48,7 +50,7 @@ pub(super) const ISLANDS: [Island; 6] = [
     },
 ];
 
-pub(super) fn yard() -> VoxelModel {
+pub fn yard() -> VoxelModel {
     build(true, |block| {
         for island in ISLANDS {
             island.terrain(island.surface, block);
@@ -56,15 +58,15 @@ pub(super) fn yard() -> VoxelModel {
     })
 }
 
-pub(super) fn deck() -> VoxelModel {
+pub fn deck() -> VoxelModel {
     build(true, |_| {})
 }
 
-pub(super) fn forest() -> VoxelModel {
-    build(false, |block| forest::terrain(block))
+pub fn forest() -> VoxelModel {
+    build(false, forest::terrain)
 }
 
-type Block<'a> = dyn FnMut([i32; 3], [i32; 3], u8) + 'a;
+pub(super) type Block<'a> = dyn FnMut([i32; 3], [i32; 3], u8) + 'a;
 
 impl Island {
     pub fn model(&self) -> VoxelModel {
@@ -103,7 +105,7 @@ fn build(with_deck: bool, paint: impl FnOnce(&mut Block<'_>)) -> VoxelModel {
             IVec3::from_array(hi),
             Symbol::cube(material),
         )
-        .expect("valid workshop material");
+        .expect("valid scene material");
     };
     if with_deck {
         deck_blocks(&mut block);

@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
     logic::pick::HitTarget,
-    part::{CellBox, MeterBox, PartChange},
+    part::{CellBox, MeterBox, PartChange, PartDefinition, PartType},
 };
+use std::sync::LazyLock;
 use voxel::Orientation;
 
 const STONE: Symbol = Symbol::cube(31);
@@ -40,9 +41,11 @@ fn frame() -> PartDefinition {
 }
 
 fn setup() -> (LogicWorld, SpatialId, PartType) {
-    let mut world = LogicWorld::default();
+    static DEFS: LazyLock<PartDefinitions> =
+        LazyLock::new(|| PartDefinitions::fixture([("test:part/frame", frame())]).unwrap());
+    let mut world = LogicWorld::with_definitions(&DEFS);
     let id = world.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
-    let kind = world.register_part("test:part/frame", frame()).unwrap();
+    let kind = DEFS.get("test:part/frame").unwrap();
     (world, id, kind)
 }
 
@@ -53,7 +56,7 @@ fn install(id: SpatialId, kind: &PartType, origin: IVec3) -> StructureCommand {
         voxels: vec![],
         remove: vec![],
         install: vec![Placement::new(
-            kind.clone(),
+            *kind,
             origin + IVec3::X,
             Orientation::default(),
         )],
@@ -504,17 +507,26 @@ fn stale_voxel_side_rejects_mixed_removal_without_detaching_the_part() {
 #[test]
 fn definition_scope_and_ownership_do_not_alias_new_installations() {
     let (mut w, id, kind) = setup();
-    let (_, _, foreign) = setup();
-    assert_eq!(kind.name(), foreign.name());
-    assert!(w.register_part(kind.name(), frame()).is_err());
-    assert!(w.register_part("frame", frame()).is_err());
-    assert!(w.register_part("other:part/frame", frame()).is_ok());
-    assert!(
-        w.step_commands([install(id, &foreign, IVec3::ZERO).into()])
+    static OTHER: LazyLock<PartDefinitions> = LazyLock::new(|| {
+        PartDefinitions::fixture([("test:part/frame", frame()), ("other:part/frame", frame())])
             .unwrap()
-            .accepted[0]
-            .is_err()
-    );
+    });
+    let foreign = OTHER.get(kind.name()).unwrap();
+    assert_eq!(kind.name(), foreign.name());
+    assert_eq!(kind.index(), foreign.index());
+    assert!(!kind.same_definition(&foreign));
+    assert!(PartDefinitions::fixture([(kind.name(), frame()), (kind.name(), frame())]).is_err());
+    assert!(PartDefinitions::fixture([("frame", frame())]).is_err());
+    for bad in [foreign, OTHER.get("other:part/frame").unwrap()] {
+        let report = w
+            .step_commands([install(id, &bad, IVec3::ZERO).into()])
+            .unwrap();
+        assert_eq!(
+            report.accepted[0].as_ref().unwrap_err(),
+            "foreign part definition"
+        );
+        assert_eq!(w.snapshot(id).unwrap().active().len(), 0);
+    }
     let other = w.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
     let a = settle(&mut w, install(id, &kind, IVec3::ZERO));
     let key = a.parts.occupant(IVec3::ZERO).unwrap();
@@ -541,18 +553,21 @@ fn definition_scope_and_ownership_do_not_alias_new_installations() {
 
 #[test]
 fn sparse_giant_boxes_remain_queryable_without_expanding_empty_space() {
-    let (mut w, id, kind) = setup();
-    let size = IVec3::splat(1_000_000);
-    let volume = CellBox {
-        min: IVec3::ZERO,
-        max: size,
-    };
-    let giant = w
-        .register_part(
-            "test:part/large",
-            PartDefinition::new(size, IVec3::X, vec![volume], vec![], None).unwrap(),
-        )
-        .unwrap();
+    const SIZE: IVec3 = IVec3::splat(1_000_000);
+    static DEFS: LazyLock<PartDefinitions> = LazyLock::new(|| {
+        let volume = CellBox {
+            min: IVec3::ZERO,
+            max: SIZE,
+        };
+        let giant = PartDefinition::new(SIZE, IVec3::X, vec![volume], vec![], None).unwrap();
+        PartDefinitions::fixture([("test:part/frame", frame()), ("test:part/large", giant)])
+            .unwrap()
+    });
+    let mut w = LogicWorld::with_definitions(&DEFS);
+    let id = w.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
+    let kind = DEFS.get("test:part/frame").unwrap();
+    let giant = DEFS.get("test:part/large").unwrap();
+    let size = SIZE;
     let p = -size / 2;
     let last = p + size - IVec3::ONE;
     w.step([edit(id, Action::Place, vec![last])]).unwrap();
@@ -601,9 +616,11 @@ fn placement_conflicts_are_local_and_keep_committed_cells_ahead_of_reservations(
         .unwrap();
     e.set(IVec3::X, STONE).unwrap();
     e.publish();
-    let mut w = LogicWorld::default();
+    static DEFS: LazyLock<PartDefinitions> =
+        LazyLock::new(|| PartDefinitions::fixture([("test:frame", frame())]).unwrap());
+    let mut w = LogicWorld::with_definitions(&DEFS);
     let id = w.spawn(voxels, Pose::IDENTITY).unwrap();
-    let kind = w.register_part("test:frame", frame()).unwrap();
+    let kind = DEFS.get("test:frame").unwrap();
     let committed = settle(&mut w, install(id, &kind, IVec3::ZERO));
     let key = committed.parts.occupant(IVec3::ZERO).unwrap();
     let space = committed.placement_space();

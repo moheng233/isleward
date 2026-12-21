@@ -197,7 +197,7 @@ impl QueryBatch {
         Self {
             frame_capacity: frame_capacity as usize, // bounded by query_count
             queries: device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("Workshop GPU timing (fresh slots)"),
+                label: Some("Benchmark GPU timing (fresh slots)"),
                 ty: wgpu::QueryType::Timestamp,
                 count,
             }),
@@ -209,11 +209,11 @@ impl QueryBatch {
 impl Calibration {
     fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Workshop GPU timing calibration"),
+            label: Some("Benchmark GPU timing calibration"),
             source: wgpu::ShaderSource::Wgsl(CALIBRATION_WGSL.into()),
         });
         let work_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Workshop GPU timing calibration"),
+            label: Some("Benchmark GPU timing calibration"),
             layout: None,
             module: &shader,
             entry_point: Some("work"),
@@ -224,7 +224,7 @@ impl Calibration {
             cache: None,
         });
         let boundary_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Workshop GPU timing calibration boundaries"),
+            label: Some("Benchmark GPU timing calibration boundaries"),
             layout: None,
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -251,7 +251,7 @@ impl Calibration {
         let boundary_targets = std::array::from_fn(|_| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Workshop GPU timing calibration color"),
+                    label: Some("Benchmark GPU timing calibration color"),
                     size: wgpu::Extent3d {
                         width: PROBE_BOUNDARY_SIZE,
                         height: PROBE_BOUNDARY_SIZE,
@@ -269,13 +269,13 @@ impl Calibration {
                 .create_view(&wgpu::TextureViewDescriptor::default())
         });
         let scratch = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Workshop GPU timing calibration scratch"),
+            label: Some("Benchmark GPU timing calibration scratch"),
             size: u64::from(WORKGROUPS * THREADS_PER_WORKGROUP) * 4,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
         let work_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Workshop GPU timing calibration work inputs"),
+            label: Some("Benchmark GPU timing calibration work inputs"),
             layout: &work_pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
@@ -291,7 +291,7 @@ impl Calibration {
         let boundary_layout = boundary_pipeline.get_bind_group_layout(0);
         let boundary_binds = std::array::from_fn(|target| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Workshop GPU timing calibration boundary inputs"),
+                label: Some("Benchmark GPU timing calibration boundary inputs"),
                 layout: &boundary_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -321,7 +321,7 @@ impl Calibration {
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Workshop GPU timing calibration boundary"),
+            label: Some("Benchmark GPU timing calibration boundary"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &self.boundary_targets[target],
                 depth_slice: None,
@@ -357,7 +357,7 @@ impl Calibration {
         );
         for _ in 0..work {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Workshop GPU timing calibration work"),
+                label: Some("Benchmark GPU timing calibration work"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.work_pipeline);
@@ -387,7 +387,7 @@ impl QueryBatch {
         // boundaries even when a backend can overlap the start of a pass.
         let warmup = scoped_gpu(device, || {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Workshop GPU timing untimed calibration warm-up"),
+                label: Some("Benchmark GPU timing untimed calibration warm-up"),
             });
             self.calibration
                 .probe(&mut encoder, PROBE_WARMUP_DISPATCHES, None);
@@ -402,7 +402,7 @@ impl QueryBatch {
 
         let calibration = scoped_gpu(device, || {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Workshop GPU timing final calibration"),
+                label: Some("Benchmark GPU timing final calibration"),
             });
             for (i, work) in PROBE_WORK.into_iter().enumerate() {
                 self.calibration.probe(
@@ -425,19 +425,19 @@ impl QueryBatch {
         let size = u64::from(count) * u64::from(wgpu::QUERY_SIZE);
         let (staging, submission) = scoped_gpu(device, || {
             let resolved = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Workshop GPU timing resolve"),
+                label: Some("Benchmark GPU timing resolve"),
                 size,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Workshop GPU timing readback"),
+                label: Some("Benchmark GPU timing readback"),
                 size,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Workshop GPU timing final resolve and copy"),
+                label: Some("Benchmark GPU timing final resolve and copy"),
             });
             encoder.resolve_query_set(&self.queries, 0..count, &resolved, 0);
             encoder.copy_buffer_to_buffer(&resolved, 0, &staging, 0, size);
@@ -561,10 +561,10 @@ impl fmt::Display for StampPair {
     }
 }
 
-pub(super) struct GpuTimingReport {
+pub struct GpuTimingReport {
     /// Same ordering and length as the host's submitted frame samples.
-    pub(super) frame_ns: Vec<Option<u64>>,
-    pub(super) failure: Option<&'static str>,
+    pub frame_ns: Vec<Option<u64>>,
+    pub failure: Option<&'static str>,
     period: Option<f32>,
     start: Option<StampPair>,
     calibration: Option<[StampPair; PROBE_WORK.len()]>,

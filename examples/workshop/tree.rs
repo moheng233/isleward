@@ -1,12 +1,11 @@
-use super::{
-    Action, Camera, DVec3, IVec3, LogicWorld, Orientation, Path, Pose, SpatialSnapshot, forest,
-    yard,
-};
+use super::{Action, Camera, DVec3, IVec3, LogicWorld, Pose, SpatialSnapshot, yard};
 use crate::{
     logic::{SpatialId, StructureCommand, pick::HitTarget},
-    part::{PartConfig, PartType, Placement},
+    part::{PartId, PartType, Placement, TreeConfig},
 };
-use isleward_content::{ConfigValue, Package, TreeBlueprint, TreeConfig};
+use isleward::scenes::forest;
+
+mod overrides;
 
 pub(super) enum Planting<'a> {
     Islands,
@@ -22,54 +21,6 @@ pub(super) struct Planted {
 pub(super) struct Oaks {
     pub kind: PartType,
     pub close_up: Option<TreeConfig>,
-}
-
-fn sample(tree: &TreeBlueprint, overrides: &[String]) -> Result<TreeConfig, String> {
-    let fields = overrides
-        .iter()
-        .map(|pair| {
-            let (key, literal) = pair.split_once('=').ok_or("expected --set name=value")?;
-            let value = ConfigValue::parse_literal(literal)
-                .ok_or_else(|| format!("invalid config literal {pair}"))?;
-            Ok::<_, String>((key, value))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    tree.configure(&fields)
-}
-
-fn grove(
-    tree: &TreeBlueprint,
-    kind: &PartType,
-    island: &yard::Island,
-    base: TreeConfig,
-) -> Result<Vec<Placement>, String> {
-    island
-        .oaks
-        .iter()
-        .map(|&(dx, dy, scale)| {
-            let root = IVec3::new(dx, dy, 1);
-            let site = island.surface + root;
-            let site = (u32::from(site.x as u16) << 16) | u32::from(site.y as u16);
-            let seed = base.seed.wrapping_add(site);
-            let size = |mm: u32| ConfigValue::Length(mm * scale / 100);
-            let config = tree.configure(&[
-                ("seed", ConfigValue::UInt(seed)),
-                ("height", size(base.height_mm)),
-                ("crownWidth", size(base.crown_width_mm)),
-                ("trunkDiameter", size(base.trunk_diameter_mm)),
-            ])?;
-            Ok(placement(kind, root, config))
-        })
-        .collect()
-}
-
-pub(super) fn placement(kind: &PartType, target: IVec3, config: TreeConfig) -> Placement {
-    Placement {
-        kind: kind.clone(),
-        target,
-        orientation: Orientation::default(),
-        config: PartConfig::Tree(config),
-    }
 }
 
 fn pose_at(cell: IVec3) -> Pose {
@@ -91,28 +42,28 @@ fn plant_on(target: SpatialId, install: Vec<Placement>) -> StructureCommand {
 
 impl Planted {
     pub fn load(planting: Planting<'_>) -> Result<Self, String> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("content/isleward/world");
-        let package = Package::load("isleward", &root)?;
-        let tree = package.tree("OakTree")?;
-        let mut world = LogicWorld::default();
-        let kind = tree.register(&mut world)?;
+        let kind = PartType::native(PartId::Oak);
         let close_up = match planting {
             Planting::Islands => None,
             Planting::CloseUp(overrides) => {
-                let config = sample(tree, overrides)?;
-                println!("{} {config:?}", tree.id());
+                let base = kind
+                    .definition()
+                    .default_tree_config()
+                    .ok_or("expected oak tree")?;
+                let config = overrides::configure(base, overrides)?;
+                println!("{} {config:?}", kind.name());
                 Some(config)
             }
         };
+        let mut world = LogicWorld::default();
         let id = world.spawn(yard::deck(), Pose::IDENTITY)?;
-        let base = tree.configure(&[])?;
         let mut requests = Vec::new();
         for island in yard::ISLANDS {
             let target = world.spawn(island.model(), pose_at(island.surface))?;
             let install = match close_up {
-                None => grove(tree, &kind, &island, base)?,
+                None => forest::grove(&kind, &island)?,
                 Some(config) if island.surface == yard::WEST => {
-                    vec![placement(&kind, IVec3::Z, config)]
+                    vec![forest::placement(&kind, IVec3::Z, config)]
                 }
                 Some(_) => continue,
             };
@@ -120,7 +71,7 @@ impl Planted {
         }
         if close_up.is_none() {
             let terrain = yard::forest();
-            let install = forest::island(tree, &kind, &terrain.snapshot())?;
+            let install = forest::island(&kind, &terrain.snapshot())?;
             let target = world.spawn(terrain, pose_at(forest::CENTER))?;
             requests.push(plant_on(target, install));
         }
@@ -338,7 +289,7 @@ fn island_projection_moves_its_parts_and_tree_edits_stay_on_the_selected_island(
     let mut camera = Camera::new(DVec3::ZERO);
     camera.position = eye;
     camera.look_at(eye + DVec3::Y);
-    let cmd = forest::edit(&planted.trees.kind, &camera, west).unwrap();
+    let cmd = super::forest::edit(&planted.trees.kind, &camera, west).unwrap();
     assert_eq!(cmd.target, west.id);
     assert_eq!(cmd.remove, [key]);
     forest::settle(&mut planted.world, cmd).unwrap();

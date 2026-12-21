@@ -1,5 +1,6 @@
 use super::*;
-use crate::part::{PartConfig, PartRegistry, Placement};
+use crate::part::{PartConfig, PartDefinitions, PartId, PartType, Placement};
+use std::sync::LazyLock;
 use voxel::{Face, Spin};
 
 fn orientations() -> impl Iterator<Item = Orientation> {
@@ -15,27 +16,138 @@ fn cells_in(size: IVec3) -> impl Iterator<Item = IVec3> {
 }
 
 #[test]
+fn native_fittings_preserve_grip_occupied_cells_and_metric_proxies() {
+    let table = PartDefinitions::native();
+    let target = IVec3::new(-32, 33, -1);
+    let mut last = 0;
+    for (id, size) in [
+        (PartId::Cargo, IVec3::new(7, 5, 5)),
+        (PartId::Beacon, IVec3::new(5, 5, 12)),
+    ] {
+        let kind = PartType::native(id);
+        assert!(table.get(id.name()).unwrap().same_definition(&kind));
+        let grip = IVec3::new(size.x / 2, size.y / 2, 0);
+        for orientation in orientations() {
+            let placement = Placement::new(kind, target, orientation);
+            let preview = placement.resolve().unwrap();
+            let installed = table.instantiate(&mut last, placement).unwrap();
+            assert_eq!(preview.extent(), installed.extent());
+            assert!(preview.occupancy().eq(installed.occupancy()));
+            assert!(
+                installed
+                    .collision()
+                    .eq(installed.occupancy().map(|b| MeterBox {
+                        min: b.min.as_dvec3() / 8.,
+                        max: b.max.as_dvec3() / 8.,
+                    }))
+            );
+            assert!(installed.pickup().eq(installed.collision()));
+            let [x, y, z] = orientation
+                .axes()
+                .map(|a| IVec3::from_array(a.map(i32::from)));
+            let bounds = installed.extent();
+            assert_eq!(
+                (bounds.max - bounds.min).element_product(),
+                size.element_product()
+            );
+            for c in cells_in(size) {
+                let d = c - grip;
+                let cell = target + x * d.x + y * d.y + z * d.z;
+                let occupied = match c.z {
+                    _ if id == PartId::Cargo => true,
+                    0..=1 => true,
+                    2..=7 => d.x == 0 && d.y == 0,
+                    _ => d.x.abs() <= 1 && d.y.abs() <= 1,
+                };
+                assert!(bounds.contains(cell));
+                assert_eq!(installed.occupancy().any(|b| b.contains(cell)), occupied);
+            }
+        }
+    }
+}
+
+#[test]
+fn native_oak_preserves_default_recolored_and_reshaped_space() {
+    let base = TreeConfig {
+        seed: 73,
+        height_mm: 5400,
+        crown_width_mm: 4800,
+        trunk_diameter_mm: 460,
+        yaw_deg: 12,
+        foliage: [0x85, 0xba, 0x4b],
+        bark: [0x94, 0x58, 0x36],
+    };
+    let colored = TreeConfig {
+        foliage: [0xd7, 0x7e, 0x27],
+        bark: [0x89, 0x45, 0x22],
+        ..base
+    };
+    let shaped = TreeConfig {
+        seed: 58,
+        height_mm: 5000,
+        crown_width_mm: 4200,
+        trunk_diameter_mm: 390,
+        yaw_deg: -90,
+        ..colored
+    };
+    let table = PartDefinitions::native();
+    let kind = PartType::native(PartId::Oak);
+    assert!(
+        table
+            .get("isleward:part/OakTree")
+            .unwrap()
+            .same_definition(&kind)
+    );
+    let mut last = 0;
+    let target = IVec3::new(-32, 33, -1);
+    for (config, expected) in [
+        (PartConfig::Default, base),
+        (PartConfig::Tree(colored), colored),
+        (PartConfig::Tree(shaped), shaped),
+    ] {
+        let mut placement = Placement::new(kind, target, Orientation::default());
+        placement.config = config;
+        let part = table.instantiate(&mut last, placement).unwrap();
+        assert_eq!(part.tree_config(), Some(expected));
+        let reference =
+            PartDefinition::tree(if expected == colored { base } else { expected }).unwrap();
+        let at = reference.place(target, Orientation::default()).unwrap();
+        assert_eq!(part.attachment(), at);
+        assert_eq!(part.extent(), reference.extent(at));
+        assert!(part.occupancy().eq(reference.occupancy(at)));
+        assert!(part.collision().eq(reference.collision(at)));
+        assert!(part.pickup().eq(reference.pickup(at)));
+        assert_eq!(
+            std::ptr::eq(part.geometry(), kind.definition()),
+            expected != shaped
+        );
+    }
+}
+
+#[test]
 fn empty_grip_and_overlapping_occupancy_follow_the_cursor_across_all_orientations() {
-    let size = IVec3::new(6, 3, 5);
-    let grip = IVec3::new(2, 1, 1);
+    const SIZE: IVec3 = IVec3::new(6, 3, 5);
+    const GRIP: IVec3 = IVec3::new(2, 1, 1);
     let target = IVec3::new(-32, -1, -65);
-    let boxes = [
+    const BOXES: [CellBox; 3] = [
         CellBox {
             min: IVec3::ZERO,
             max: IVec3::new(1, 3, 5),
         },
         CellBox {
             min: IVec3::new(0, 0, 4),
-            max: size,
+            max: SIZE,
         },
         CellBox {
             min: IVec3::new(5, 1, 0),
-            max: size,
+            max: SIZE,
         },
     ];
-    let def = PartDefinition::new(size, grip, boxes.to_vec(), vec![], None).unwrap();
-    let mut registry = PartRegistry::default();
-    let kind = registry.register("test:grip", def).unwrap();
+    static DEFS: LazyLock<PartDefinitions> = LazyLock::new(|| {
+        let def = PartDefinition::new(SIZE, GRIP, BOXES.to_vec(), vec![], None).unwrap();
+        PartDefinitions::fixture([("test:grip", def)]).unwrap()
+    });
+    let kind = DEFS.get("test:grip").unwrap();
     let def = kind.definition();
     let mut last = 0;
     for orientation in orientations() {
@@ -46,9 +158,9 @@ fn empty_grip_and_overlapping_occupancy_follow_the_cursor_across_all_orientation
         assert_eq!(extent.min, at.origin());
         assert!(extent.contains(target));
         assert!(!def.occupancy(at).any(|b| b.contains(target)));
-        let placement = Placement::new(kind.clone(), target, orientation);
+        let placement = Placement::new(kind, target, orientation);
         let resolved = placement.resolve().unwrap();
-        let part = registry.instantiate(&mut last, placement).unwrap();
+        let part = DEFS.instantiate(&mut last, placement).unwrap();
         assert_eq!(resolved.extent(), extent);
         assert_eq!(resolved.origin_vertex(), part.origin_vertex());
         assert_eq!(resolved.orientation(), orientation);
@@ -59,14 +171,14 @@ fn empty_grip_and_overlapping_occupancy_follow_the_cursor_across_all_orientation
             .map(|a| IVec3::from_array(a.map(i32::from)));
         let mut min = target;
         let mut max = target;
-        for c in cells_in(size) {
-            let delta = c - grip;
+        for c in cells_in(SIZE) {
+            let delta = c - GRIP;
             let placed = target + x * delta.x + y * delta.y + z * delta.z;
             min = min.min(placed);
             max = max.max(placed);
             assert_eq!(
                 def.occupancy(at).filter(|b| b.contains(placed)).count(),
-                boxes.iter().filter(|b| b.contains(c)).count(),
+                BOXES.iter().filter(|b| b.contains(c)).count(),
             );
         }
         assert_eq!(
@@ -81,7 +193,7 @@ fn empty_grip_and_overlapping_occupancy_follow_the_cursor_across_all_orientation
 
 #[test]
 fn resolved_tree_variants_use_the_same_geometry_and_colors_as_installation() {
-    let base = TreeConfig {
+    const BASE: TreeConfig = TreeConfig {
         seed: 3,
         height_mm: 5000,
         crown_width_mm: 4000,
@@ -93,7 +205,7 @@ fn resolved_tree_variants_use_the_same_geometry_and_colors_as_installation() {
     let colored = TreeConfig {
         foliage: [30, 40, 50],
         bark: [50, 60, 70],
-        ..base
+        ..BASE
     };
     let shaped = TreeConfig {
         seed: 99,
@@ -101,10 +213,10 @@ fn resolved_tree_variants_use_the_same_geometry_and_colors_as_installation() {
         yaw_deg: 91,
         ..colored
     };
-    let mut registry = PartRegistry::default();
-    let kind = registry
-        .register("test:tree", PartDefinition::tree(base).unwrap())
-        .unwrap();
+    static DEFS: LazyLock<PartDefinitions> = LazyLock::new(|| {
+        PartDefinitions::fixture([("test:tree", PartDefinition::tree(BASE).unwrap())]).unwrap()
+    });
+    let kind = DEFS.get("test:tree").unwrap();
     let target = IVec3::new(-32, 33, -1);
     let mut placement = Placement::new(kind, target, Orientation::default());
     let original = placement.resolve().unwrap();
@@ -112,7 +224,7 @@ fn resolved_tree_variants_use_the_same_geometry_and_colors_as_installation() {
     for params in [colored, shaped] {
         placement.config = PartConfig::Tree(params);
         let preview = placement.resolve().unwrap();
-        let installed = registry.instantiate(&mut last, placement.clone()).unwrap();
+        let installed = DEFS.instantiate(&mut last, placement.clone()).unwrap();
         assert_eq!(preview.tree_config(), Some(params));
         assert_eq!(preview.tree_config(), installed.tree_config());
         assert_eq!(preview.extent(), installed.extent());

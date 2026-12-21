@@ -1271,9 +1271,31 @@ version = "0.1.0"
 dependencies = [
  "bootstarp_render",
  "glam",
- "isleward_content",
  "isleward_logic",
  "isleward_render",
+ "voxel",
+ "wgpu",
+]
+
+[[package]]
+name = "isleward_bench"
+version = "0.1.0"
+dependencies = [
+ "bootstarp_render",
+ "render_view",
+ "wgpu",
+]
+
+[[package]]
+name = "isleward_benchmark"
+version = "0.1.0"
+dependencies = [
+ "bootstarp_render",
+ "glam",
+ "isleward",
+ "isleward_bench",
+ "isleward_render",
+ "tracy-client",
  "voxel",
  "wgpu",
 ]
@@ -1297,6 +1319,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "isleward_defs"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "isleward_flora",
+]
+
+[[package]]
 name = "isleward_flora"
 version = "0.1.0"
 dependencies = [
@@ -1308,6 +1338,7 @@ name = "isleward_logic"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "isleward_defs",
  "isleward_flora",
  "voxel",
 ]

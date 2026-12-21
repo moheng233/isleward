@@ -2,7 +2,7 @@ use super::{Action, IVec3, Modification, Symbol};
 use crate::{
     logic::{Configuration, StructureCommand},
     part::{
-        Blocks, CellBox, Directory, MAX_BUCKETS, PartChange, PartInstance, PartKey, PartRegistry,
+        Blocks, CellBox, Directory, MAX_BUCKETS, PartChange, PartDefinitions, PartInstance, PartKey,
     },
 };
 use std::{
@@ -221,7 +221,7 @@ impl Agenda {
         config: &mut Configuration,
         tick: u64,
         command: StructureCommand,
-        registry: &PartRegistry,
+        definitions: &PartDefinitions,
         last: &mut u64,
     ) -> Result<usize, String> {
         if command.install.is_empty() && command.remove.is_empty() {
@@ -266,7 +266,7 @@ impl Agenda {
         }
         let mut serial = *last;
         for placement in command.install {
-            let p = registry.instantiate(&mut serial, placement)?;
+            let p = definitions.instantiate(&mut serial, placement)?;
             if p.occupancy().any(|b| self.reservations.overlaps(b)) {
                 return Err("part space reserved".into());
             }

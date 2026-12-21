@@ -1,11 +1,12 @@
 use super::{CAPACITY, LogicWorld, Outcome, Realtime, SpatialId, SpatialSnapshot};
 use crate::{
     logic::{Command, Pose, StructureCommand},
-    part::{CellBox, PartDefinition, PartType, Placement},
+    part::{CellBox, PartDefinition, PartDefinitions, PartType, Placement},
     placement::Action,
 };
 use glam::{DQuat, DVec3, IVec3};
 use std::{
+    sync::LazyLock,
     thread,
     time::{Duration, Instant},
 };
@@ -14,17 +15,17 @@ use voxel::{Orientation, VoxelModel};
 const CELL: IVec3 = IVec3::new(-2, 3, 7);
 
 fn scene() -> (LogicWorld, [(SpatialId, Pose); 2], PartType) {
-    let mut world = LogicWorld::default();
-    let extent = CellBox {
-        min: IVec3::ZERO,
-        max: IVec3::ONE,
-    };
-    let part = world
-        .register_part(
-            "test:part/post",
-            PartDefinition::new(IVec3::ONE, IVec3::ZERO, vec![extent], vec![], None).unwrap(),
-        )
-        .unwrap();
+    static DEFS: LazyLock<PartDefinitions> = LazyLock::new(|| {
+        let extent = CellBox {
+            min: IVec3::ZERO,
+            max: IVec3::ONE,
+        };
+        let post =
+            PartDefinition::new(IVec3::ONE, IVec3::ZERO, vec![extent], vec![], None).unwrap();
+        PartDefinitions::fixture([("test:part/post", post)]).unwrap()
+    });
+    let mut world = LogicWorld::with_definitions(&DEFS);
+    let part = DEFS.get("test:part/post").unwrap();
     let entities = [
         Pose {
             translation: DVec3::new(3., 4., -5.),
@@ -45,7 +46,7 @@ fn install(target: SpatialId, part: &PartType) -> StructureCommand {
         action: Action::Place,
         voxels: vec![],
         remove: vec![],
-        install: vec![Placement::new(part.clone(), CELL, Orientation::default())],
+        install: vec![Placement::new(*part, CELL, Orientation::default())],
     }
 }
 

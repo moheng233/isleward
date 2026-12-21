@@ -1,81 +1,24 @@
 use glam::{DVec3, IVec3};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-};
+use std::sync::{Arc, Weak};
 use voxel::{Orientation, model::I3Ops};
 
+mod definitions;
 mod geometry;
 mod index;
 
+pub use definitions::{PartDefinitions, PartType};
 pub use geometry::{Attachment, CellBox, MeterBox, PartDefinition};
 pub(crate) use index::{Blocks, Directory, MAX_BUCKETS, visit_voxels, voxel_overlap};
+pub use isleward_defs::PartId;
 pub use isleward_flora::TreeConfig;
 
-#[derive(Debug)]
-struct Definition {
-    name: Arc<str>,
-    data: PartDefinition,
-}
-
-#[derive(Clone, Debug)]
-pub struct PartType(Arc<Definition>);
-
-impl PartType {
-    pub fn same_definition(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    pub fn name(&self) -> &str {
-        &self.0.name
-    }
-
-    pub fn definition(&self) -> &PartDefinition {
-        &self.0.data
-    }
-}
-
-#[derive(Default)]
-pub struct PartRegistry {
-    entries: BTreeMap<Arc<str>, PartType>,
-}
-
-impl PartRegistry {
-    pub fn register(&mut self, name: &str, data: PartDefinition) -> Result<PartType, String> {
-        let (namespace, path) = name.split_once(':').ok_or("missing namespace")?;
-        if namespace.is_empty()
-            || namespace.contains('/')
-            || path.contains(':')
-            || path.split('/').any(|s| matches!(s, "" | "." | ".."))
-            || name.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(format!("invalid part name: {name}"));
-        }
-        if self.entries.contains_key(name) {
-            return Err(format!("duplicate part definition: {name}"));
-        }
-        let name: Arc<str> = name.into();
-        let handle = PartType(Arc::new(Definition {
-            name: name.clone(),
-            data,
-        }));
-        self.entries.insert(name, handle.clone());
-        Ok(handle)
-    }
-
-    pub fn get(&self, name: &str) -> Option<&PartType> {
-        self.entries.get(name)
-    }
-
+impl PartDefinitions {
     pub(crate) fn instantiate(
         &self,
         last: &mut u64,
         placement: Placement,
     ) -> Result<PartInstance, String> {
-        if !self
-            .get(placement.kind.name())
-            .is_some_and(|entry| entry.same_definition(&placement.kind))
-        {
+        if !self.contains(placement.kind) {
             return Err("foreign part definition".into());
         }
         let resolved = placement.into_resolved()?;

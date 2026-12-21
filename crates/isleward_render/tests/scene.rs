@@ -4,7 +4,7 @@ use isleward_logic::{
         Command, EditCommand, LogicWorld, Pose, SpatialId, SpatialSnapshot, StructureCommand,
         TransactionId,
     },
-    part::{CellBox, PartConfig, PartDefinition, PartType, Placement, TreeConfig},
+    part::{CellBox, PartConfig, PartDefinition, PartDefinitions, PartType, Placement, TreeConfig},
     placement::{Action, Animation, Change},
 };
 use isleward_render::{
@@ -14,11 +14,39 @@ use isleward_render::{
     preview::{Ghost, PlacementGrid, VoxelPreview},
 };
 use render_view::{GBuffer, GeometryPass, test_support::headless::HeadlessContext};
+use std::sync::LazyLock;
 use voxel::{Face, Orientation, Shape, Symbol, VoxelModel};
 
 const RED: [u8; 4] = [255, 0, 0, 0];
 const GREEN: [u8; 4] = [0, 255, 0, 31];
 const SIDE: u32 = 64;
+const OAK_CONFIG: TreeConfig = TreeConfig {
+    seed: 73,
+    height_mm: 5400,
+    crown_width_mm: 4800,
+    trunk_diameter_mm: 460,
+    yaw_deg: 12,
+    foliage: [255, 0, 0],
+    bark: [255, 0, 0],
+};
+const CANOPY_CONFIG: TreeConfig = TreeConfig {
+    yaw_deg: 197,
+    foliage: [0, 255, 0],
+    ..OAK_CONFIG
+};
+
+static DEFS: LazyLock<PartDefinitions> = LazyLock::new(|| {
+    PartDefinitions::fixture([
+        ("test:panel", panel_definition()),
+        ("test:oak", PartDefinition::tree(OAK_CONFIG).unwrap()),
+        ("test:canopy", PartDefinition::tree(CANOPY_CONFIG).unwrap()),
+        (
+            "test:preview_oak",
+            PartDefinition::tree(OAK_CONFIG).unwrap(),
+        ),
+    ])
+    .unwrap()
+});
 
 struct Fixture {
     gpu: HeadlessContext,
@@ -30,7 +58,7 @@ struct Fixture {
     target: GBuffer,
 }
 
-fn definition() -> PartDefinition {
+fn panel_definition() -> PartDefinition {
     PartDefinition::new(IVec3::ONE, IVec3::ZERO, vec![], vec![], None).unwrap()
 }
 
@@ -50,10 +78,14 @@ fn mesh() -> [Vertex; 4] {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_kind(&DEFS, "test:panel")
+    }
+
+    fn with_kind(definitions: &'static PartDefinitions, name: &str) -> Self {
+        let kind = definitions.get(name).unwrap();
         let gpu = HeadlessContext::create().unwrap();
-        let mut world = LogicWorld::default();
+        let mut world = LogicWorld::with_definitions(definitions);
         let id = world.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
-        let kind = world.register_part("test:panel", definition()).unwrap();
         let scene = RenderScene::with_materials(
             &gpu.device,
             &gpu.queue,
@@ -90,7 +122,7 @@ impl Fixture {
             remove: vec![],
             install: positions
                 .iter()
-                .map(|&target| Placement::new(self.kind.clone(), target, Orientation::default()))
+                .map(|&target| Placement::new(self.kind, target, Orientation::default()))
                 .collect(),
         }
     }
@@ -231,6 +263,68 @@ fn invalid_levels_or_insufficient_budget_do_not_publish_a_partial_asset() {
         .unwrap();
     let p = f.scene.part_stats();
     assert_eq!((p.meshes, p.mesh_levels, p.mesh_bytes), (1, 2, 336));
+}
+
+#[test]
+fn foreign_definitions_cannot_use_a_registered_mesh_by_name_or_slot() {
+    static LOCAL: LazyLock<PartDefinitions> =
+        LazyLock::new(|| PartDefinitions::fixture([("test:panel", panel_definition())]).unwrap());
+    static FOREIGN: LazyLock<PartDefinitions> = LazyLock::new(|| {
+        PartDefinitions::fixture([
+            ("test:other", panel_definition()),
+            ("test:panel", panel_definition()),
+        ])
+        .unwrap()
+    });
+    let mut f = Fixture::with_kind(&FOREIGN, "test:panel");
+    let local = LOCAL.get("test:panel").unwrap();
+    let other = FOREIGN.get("test:other").unwrap();
+    assert_ne!(local.index(), f.kind.index());
+    assert_eq!(local.index(), other.index());
+
+    let v = mesh();
+    let indices = &[0, 1, 2, 2, 3, 0];
+    f.scene.register_mesh(&local, &v, indices).unwrap();
+    assert_eq!(
+        f.scene.register_mesh(&f.kind, &v, indices).unwrap_err(),
+        "mesh already registered: test:panel"
+    );
+    assert_eq!(
+        f.scene.register_mesh(&other, &v, indices).unwrap_err(),
+        "foreign part definition: test:other"
+    );
+    assert_eq!(f.scene.part_stats().meshes, 1);
+
+    let empty = f.world.snapshot(f.id).unwrap();
+    f.current(&empty);
+    let mut read = f.read_view();
+    let clear = read(&f, OverlayFrame::default());
+    for kind in [local, f.kind, other] {
+        let placement = Placement::new(kind, IVec3::ZERO, Orientation::default())
+            .resolve()
+            .unwrap();
+        let mut preview = PartPreview::frames(Pose::IDENTITY, &[], PartIntent::Place);
+        preview.model = Some(PreviewModel {
+            parent: f.id,
+            placement: &placement,
+        });
+        let drawn = read(
+            &f,
+            OverlayFrame {
+                part: Some(preview),
+                ..Default::default()
+            },
+        );
+        assert_eq!(drawn == clear, !kind.same_definition(&local));
+    }
+
+    f.submit(f.install(&[IVec3::ZERO]));
+    let settled = f.settle();
+    assert_eq!(
+        f.prepare(&settled).unwrap_err(),
+        "foreign part definition: test:panel"
+    );
+    assert_eq!(f.scene.published_structure(f.id), Some(0));
 }
 
 #[test]
@@ -411,28 +505,15 @@ fn tree_variants_share_one_page_without_sharing_transforms_or_color() {
 }
 
 fn tree_variants(encoding: isleward_render::PieceEncoding, per_tree: u64) -> Vec<u8> {
-    let mut f = Fixture::new();
-    let a = TreeConfig {
-        seed: 73,
-        height_mm: 5400,
-        crown_width_mm: 4800,
-        trunk_diameter_mm: 460,
-        yaw_deg: 12,
-        foliage: [255, 0, 0],
-        bark: [255, 0, 0],
-    };
+    let mut f = Fixture::with_kind(&DEFS, "test:oak");
     let b = TreeConfig {
         seed: 198,
         height_mm: 4300,
         yaw_deg: 130,
         foliage: [0, 255, 0],
         bark: [0, 255, 0],
-        ..a
+        ..OAK_CONFIG
     };
-    f.kind = f
-        .world
-        .register_part("test:oak", PartDefinition::tree(a).unwrap())
-        .unwrap();
     assert!(f.scene.register_mesh(&f.kind, &mesh(), &[0, 1, 2]).is_err());
     f.scene
         .register_tree_with_encoding(&f.kind, encoding)
@@ -545,20 +626,7 @@ fn tree_variants(encoding: isleward_render::PieceEncoding, per_tree: u64) -> Vec
 
 #[test]
 fn canopy_crossing_the_page_is_not_culled_with_its_root() {
-    let mut f = Fixture::new();
-    let tree = TreeConfig {
-        seed: 73,
-        height_mm: 5400,
-        crown_width_mm: 4800,
-        trunk_diameter_mm: 460,
-        yaw_deg: 197,
-        foliage: [0, 255, 0],
-        bark: [255, 0, 0],
-    };
-    f.kind = f
-        .world
-        .register_part("test:canopy", PartDefinition::tree(tree).unwrap())
-        .unwrap();
+    let mut f = Fixture::with_kind(&DEFS, "test:canopy");
     f.scene.register_tree(&f.kind).unwrap();
     let root = IVec3::new(-96, -64, 120);
     f.submit(f.install(&[root, root + IVec3::X * 512]));
@@ -1239,22 +1307,11 @@ fn pending_scans_follow_the_parent_obey_occlusion_and_vanish_on_cancel() {
 fn model_preview_uses_real_mesh_and_config_without_touching_scene_or_depth() {
     let mut f = Fixture::new();
     f.bind();
-    let cfg = TreeConfig {
-        seed: 73,
-        height_mm: 5400,
-        crown_width_mm: 4800,
-        trunk_diameter_mm: 460,
-        yaw_deg: 12,
-        foliage: [255, 0, 0],
-        bark: [255, 0, 0],
-    };
-    let oak = f
-        .world
-        .register_part("test:preview_oak", PartDefinition::tree(cfg).unwrap())
-        .unwrap();
+    let cfg = OAK_CONFIG;
+    let oak = DEFS.get("test:preview_oak").unwrap();
     f.scene.register_tree(&oak).unwrap();
     let at = |config| {
-        let mut install = Placement::new(oak.clone(), IVec3::ZERO, Orientation::default());
+        let mut install = Placement::new(oak, IVec3::ZERO, Orientation::default());
         install.config = PartConfig::Tree(config);
         install.resolve().unwrap()
     };

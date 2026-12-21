@@ -45,20 +45,19 @@ pub struct TreeShape {
 }
 
 impl TreeConfig {
-    pub fn validate(self) -> Result<(), String> {
-        if !(1500..=18000).contains(&self.height_mm) {
-            return Err("height must be in 1500..=18000 mm".into());
+    pub const fn validate(self) -> Result<(), &'static str> {
+        if self.height_mm < 1500 || self.height_mm > 18000 {
+            return Err("height must be in 1500..=18000 mm");
         }
-        if !(1000..=16000).contains(&self.crown_width_mm) {
-            return Err("crownWidth must be in 1000..=16000 mm".into());
+        if self.crown_width_mm < 1000 || self.crown_width_mm > 16000 {
+            return Err("crownWidth must be in 1000..=16000 mm");
         }
-        if !(100..=2000).contains(&self.trunk_diameter_mm)
+        if self.trunk_diameter_mm < 100
+            || self.trunk_diameter_mm > 2000
             || self.trunk_diameter_mm * 4 > self.crown_width_mm
             || self.trunk_diameter_mm * 5 > self.height_mm
         {
-            return Err(
-                "trunkDiameter must be 100..=2000 mm and fit crownWidth/4 and height/5".into(),
-            );
+            return Err("trunkDiameter must be 100..=2000 mm and fit crownWidth/4 and height/5");
         }
         Ok(())
     }

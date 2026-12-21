@@ -1,0 +1,9 @@
+[package]
+name = "isleward_bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bootstarp_render = { path = "../bootstarp_render", default-features = false }
+render_view = { path = "../render_view" }
+wgpu.workspace = true

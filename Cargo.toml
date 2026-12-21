@@ -2,9 +2,11 @@
 name = "isleward"
 version.workspace = true
 edition.workspace = true
+autoexamples = false
 
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "examples/benchmark"]
+default-members = [".", "examples/benchmark"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,27 +21,28 @@ tracy-client = { version = "=0.19.1", default-features = false, features = ["ena
 
 [features]
 default = ["workshop"]
-workshop = ["dep:bootstarp_render", "dep:isleward_render", "dep:isleward_content", "dep:wgpu", "dep:glam"]
-tracy = ["workshop", "bootstarp_render/tracy"]
+scenes = ["dep:isleward_render", "dep:glam"]
+workshop = ["scenes", "dep:bootstarp_render", "dep:wgpu"]
+tracy = ["bootstarp_render/tracy"]
 
 [dependencies]
 bootstarp_render = { path = "crates/bootstarp_render", default-features = false, optional = true }
-isleward_content = { path = "crates/isleward_content", optional = true }
 isleward_logic = { path = "crates/isleward_logic" }
 isleward_render = { path = "crates/isleward_render", optional = true }
 voxel = { path = "crates/voxel" }
 glam = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
+[dev-dependencies]
+isleward_logic = { path = "crates/isleward_logic", features = ["test-support"] }
+
 [[bin]]
 name = "isleward"
+test = false
 required-features = ["workshop"]
 
 [[example]]
 name = "workshop"
-required-features = ["workshop"]
-
-[[example]]
-name = "benchmark"
+path = "examples/workshop/main.rs"
 test = true
 required-features = ["workshop"]

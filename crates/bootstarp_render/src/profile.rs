@@ -7,7 +7,8 @@ pub use tracy_client as client;
 #[macro_export]
 macro_rules! profile_zone {
     ($label:literal) => {
-        let _zone = $crate::profile::client::span!($label);
+        let _zone = $crate::profile::client::Client::running()
+            .map(|client| client.span($crate::profile::client::span_location!($label), 0));
     };
 }
 #[cfg(not(feature = "tracy"))]
@@ -54,7 +55,9 @@ pub fn start() {
 #[inline]
 pub fn frame() {
     #[cfg(feature = "tracy")]
-    client::Client::start().frame_mark();
+    if let Some(client) = client::Client::running() {
+        client.frame_mark();
+    }
 }
 
 #[cfg(feature = "tracy")]

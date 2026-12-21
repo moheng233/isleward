@@ -103,7 +103,8 @@ impl Layout {
 }
 
 pub(super) struct Assets {
-    names: BTreeMap<String, usize>,
+    names: BTreeSet<String>,
+    mesh_slots: Vec<Option<usize>>,
     meshes: Vec<Asset>,
     page_cells: IVec3,
 }
@@ -111,7 +112,8 @@ pub(super) struct Assets {
 impl Assets {
     pub fn new(size: PartPageSize) -> Self {
         Self {
-            names: BTreeMap::new(),
+            names: BTreeSet::new(),
+            mesh_slots: Vec::new(),
             meshes: Vec::new(),
             page_cells: IVec3::splat(size.meters() * 8),
         }
@@ -125,8 +127,12 @@ impl Assets {
         remaining: u64,
     ) -> Result<(u64, usize), String> {
         let name = definition.name();
-        if self.names.contains_key(name) {
+        if self.names.contains(name) {
             return Err(format!("mesh already registered: {name}"));
+        }
+        let slot = definition.index();
+        if self.mesh_slots.get(slot).is_some_and(Option::is_some) {
+            return Err(format!("foreign part definition: {name}"));
         }
         let required = source.bytes();
         if required > remaining {
@@ -176,25 +182,37 @@ impl Assets {
         let bytes = levels.iter().map(|l| l.mesh.bytes()).sum::<u64>();
         debug_assert_eq!(bytes, required);
         let count = levels.len();
-        self.names.insert(name.to_owned(), self.meshes.len());
+        self.names.insert(name.to_owned());
+        if slot >= self.mesh_slots.len() {
+            self.mesh_slots.resize(slot + 1, None);
+        }
+        self.mesh_slots[slot] = Some(self.meshes.len());
         self.meshes.push(Asset {
-            definition: definition.clone(),
+            definition: *definition,
             levels,
             layout,
         });
         Ok((bytes, count))
     }
 
+    fn mesh_index(&self, definition: &PartType) -> Option<usize> {
+        let index = self.mesh_slots.get(definition.index()).copied().flatten()?;
+        self.meshes[index]
+            .definition
+            .same_definition(definition)
+            .then_some(index)
+    }
+
     fn page(&self, part: &PartInstance) -> Result<PageId, StageError> {
-        let name = part.kind().name();
-        let Some(&index) = self.names.get(name) else {
-            return Err(StageError::Missing(name.to_owned()));
-        };
-        if !self.meshes[index].definition.same_definition(part.kind()) {
-            return Err(StageError::Invalid(format!(
-                "foreign part definition: {name}"
-            )));
-        }
+        let kind = part.kind();
+        let index = self.mesh_index(kind).ok_or_else(|| {
+            let name = kind.name();
+            if self.names.contains(name) {
+                StageError::Invalid(format!("foreign part definition: {name}"))
+            } else {
+                StageError::Missing(name.to_owned())
+            }
+        })?;
         let region = part.attachment().origin().div_euclid(self.page_cells);
         Ok((index, region.to_array()))
     }

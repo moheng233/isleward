@@ -1,0 +1,25 @@
+[package]
+name = "isleward_benchmark"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[example]]
+name = "benchmark"
+path = "main.rs"
+test = true
+
+[features]
+tracy = ["bootstarp_render/tracy", "dep:tracy-client"]
+
+[dependencies]
+tracy-client = { workspace = true, features = ["manual-lifetime"], optional = true }
+
+[dev-dependencies]
+bootstarp_render = { path = "../../crates/bootstarp_render", default-features = false }
+glam.workspace = true
+isleward = { path = "../..", default-features = false, features = ["scenes"] }
+isleward_bench = { path = "../../crates/isleward_bench" }
+isleward_render = { path = "../../crates/isleward_render" }
+voxel = { path = "../../crates/voxel" }
+wgpu.workspace = true

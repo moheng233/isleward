@@ -1,29 +1,13 @@
-use super::{Options, ROUND, Result, WARMUP, timing::GpuTimingReport};
+use super::{Counters, Options, ROUND, Result, WARMUP};
+use isleward_bench::{Run, quantiles};
 use isleward_render::SceneStats;
 use std::{
     io::{self, Write},
     time::Duration,
 };
 
-pub(super) struct Frame {
-    pub phase: &'static str,
-    pub revision: u64,
-    pub interval: Option<Duration>,
-    pub throttle: Duration,
-    pub host: Duration,
-    pub logic: Duration,
-    pub chunks: u64,
-    pub upload: u64,
-    pub waits: u64,
-}
-
 fn ns(d: Duration) -> u64 {
     d.as_nanos() as u64
-}
-
-fn quantiles(mut values: Vec<u64>) -> [u64; 4] {
-    values.sort_unstable();
-    [50, 95, 99, 100].map(|p| values[(values.len() * p).div_ceil(100) - 1])
 }
 
 fn number(value: Option<u64>) -> String {
@@ -47,13 +31,13 @@ fn json_string(s: &str) -> String {
 pub(super) fn print(
     options: &Options,
     adapter: &wgpu::AdapterInfo,
-    frames: &[Frame],
-    elapsed: Duration,
+    run: &Run<Counters>,
     stats: &SceneStats,
-    timing: Option<&GpuTimingReport>,
 ) -> Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
-    let gpu = |i: usize| timing.and_then(|r| r.frame_ns[i]);
+    let frames = &run.samples;
+    let elapsed = run.elapsed;
+    let timing = run.gpu.as_ref();
     let (w, h, aa, ssao, rounds) = (
         options.width,
         options.height,
@@ -67,12 +51,12 @@ pub(super) fn print(
         "release"
     };
     let count = frames.len();
-    let depth = options.max_in_flight();
+    let depth = options.plan.max_in_flight();
     let throughput = count as f64 / elapsed.as_secs_f64();
     if options.jsonl {
         writeln!(
             out,
-            "{{\"record\":\"run_start\",\"scenario\":\"workshop\",\"build\":\"{build}\",\"adapter\":{},\"backend\":\"{:?}\",\"driver\":{},\"width\":{w},\"height\":{h},\"aa\":\"{aa}\",\"ssao\":{ssao},\"warmup\":{WARMUP},\"rounds\":{rounds},\"frames_per_round\":{ROUND},\"max_in_flight\":{depth},\"gpu_timing\":{}}}",
+            "{{\"record\":\"run_start\",\"scenario\":\"edit\",\"build\":\"{build}\",\"adapter\":{},\"backend\":\"{:?}\",\"driver\":{},\"width\":{w},\"height\":{h},\"aa\":\"{aa}\",\"ssao\":{ssao},\"warmup\":{WARMUP},\"rounds\":{rounds},\"frames_per_round\":{ROUND},\"max_in_flight\":{depth},\"gpu_timing\":{}}}",
             json_string(&adapter.name),
             adapter.backend,
             json_string(&adapter.driver_info),
@@ -83,23 +67,23 @@ pub(super) fn print(
                 out,
                 "{{\"record\":\"frame\",\"tick\":{},\"phase\":\"{}\",\"revision\":{},\"interval_ns\":{},\"throttle_ns\":{},\"host_ns\":{},\"logic_ns\":{},\"render_host_ns\":{},\"scene_gpu_ns\":{},\"compiled_chunks\":{},\"input_bytes\":{},\"compile_waits\":{}}}",
                 i + 1,
-                f.phase,
-                f.revision,
+                f.counters.phase,
+                f.counters.revision,
                 number(f.interval.map(ns)),
                 ns(f.throttle),
                 ns(f.host),
                 ns(f.logic),
                 ns(f.host - f.logic),
-                number(gpu(i)),
-                f.chunks,
-                f.upload,
-                f.waits
+                number(run.gpu_ns(i)),
+                f.counters.chunks,
+                f.counters.upload,
+                f.counters.waits
             )?;
         }
     } else {
         writeln!(
             out,
-            "工坊 / {build} / {} {:?} / {w}x{h} / AA {aa} / SSAO {ssao}",
+            "编辑回放 / {build} / {} {:?} / {w}x{h} / AA {aa} / SSAO {ssao}",
             adapter.name, adapter.backend
         )?;
         writeln!(
@@ -115,7 +99,7 @@ pub(super) fn print(
         let items = frames
             .iter()
             .enumerate()
-            .filter(|(_, f)| phase == "all" || f.phase == phase);
+            .filter(|(_, f)| phase == "all" || f.counters.phase == phase);
         for (metric, values) in [
             (
                 "interval",
@@ -136,7 +120,7 @@ pub(super) fn print(
             ),
             (
                 "scene_gpu",
-                items.clone().filter_map(|(i, _)| gpu(i)).collect(),
+                items.clone().filter_map(|(i, _)| run.gpu_ns(i)).collect(),
             ),
         ] {
             let n = values.len();
@@ -159,16 +143,16 @@ pub(super) fn print(
             }
         }
     }
-    let chunks: u64 = frames.iter().map(|f| f.chunks).sum();
-    let bytes: u64 = frames.iter().map(|f| f.upload).sum();
-    let waits: u64 = frames.iter().map(|f| f.waits).sum();
+    let chunks: u64 = frames.iter().map(|f| f.counters.chunks).sum();
+    let bytes: u64 = frames.iter().map(|f| f.counters.upload).sum();
+    let waits: u64 = frames.iter().map(|f| f.counters.waits).sum();
     if options.jsonl {
         let clock = timing.map_or_else(|| "null".into(), ToString::to_string);
         writeln!(
             out,
             "{{\"record\":\"run_end\",\"frames\":{count},\"elapsed_ns\":{},\"offscreen_fps\":{throughput:.3},\"compiled_chunks\":{chunks},\"input_bytes\":{bytes},\"compile_waits\":{waits},\"final_revision\":{},\"final_pages\":{},\"final_chunks\":{},\"final_quads\":{},\"final_slopes\":{},\"geometry_bytes\":{},\"peak_work_bytes\":{},\"gpu_timing\":{clock}}}",
             ns(elapsed),
-            frames.last().unwrap().revision,
+            frames.last().unwrap().counters.revision,
             stats.pages,
             stats.chunks,
             stats.quads,
@@ -199,15 +183,4 @@ pub(super) fn print(
     }
     out.flush()?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quantiles_use_nearest_rank_even_for_small_samples() {
-        assert_eq!(quantiles(vec![9, 7, 1, 2]), [2, 9, 9, 9]);
-        assert_eq!(quantiles((1..=100).rev().collect()), [50, 95, 99, 100]);
-    }
 }

@@ -27,8 +27,12 @@ if sha256(source).hexdigest() != "a3041811a78c361b1de50f953c805e0244951c21c5bd41
 
 font = TTFont(BytesIO(source), recalcTimestamp=False)
 codepoints = set(range(32, 127))
-for path in ("mod.rs", "panel.rs", "forest.rs", "fittings.rs", "overlay.rs"):
-    text = (root / "examples/workshop" / path).read_text(encoding="utf-8")
+for path in (
+    "examples/workshop/mod.rs", "examples/workshop/panel.rs", "examples/workshop/forest.rs",
+    "examples/workshop/fittings.rs", "examples/workshop/overlay.rs",
+    "src/scenes/mod.rs", "src/scenes/hud.rs",
+):
+    text = (root / path).read_text(encoding="utf-8")
     codepoints.update(ord(c) for c in text if not c.isascii())
 if missing := codepoints - font.getBestCmap().keys():
     raise ValueError(f"Missing glyphs: {sorted(map(chr, missing))}")

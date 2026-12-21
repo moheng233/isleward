@@ -16,4 +16,5 @@ voxel_render = { path = "../voxel_render" }
 wgpu.workspace = true
 
 [dev-dependencies]
+isleward_logic = { path = "../isleward_logic", features = ["test-support"] }
 render_view = { path = "../render_view", features = ["test-support"] }

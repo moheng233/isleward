@@ -1,6 +1,6 @@
 use crate::part::{
-    CellBox, PartDefinition, PartInstance, PartKey, PartModel, PartRegistry, PartType, PartVersion,
-    Placement, visit_voxels,
+    CellBox, PartDefinitions, PartInstance, PartKey, PartModel, PartVersion, Placement,
+    visit_voxels,
 };
 use crate::placement::{
     Action, Change, Modification,
@@ -247,23 +247,35 @@ impl SpatialSnapshot {
     }
 }
 
-#[derive(Default)]
 pub struct LogicWorld {
     next_tick: u64,
     last_id: u64,
     last_part: u64,
-    registry: PartRegistry,
+    definitions: &'static PartDefinitions,
     entities: BTreeMap<SpatialId, SpatialEntity>,
     editing: BTreeSet<SpatialId>,
 }
 
+impl Default for LogicWorld {
+    fn default() -> Self {
+        Self::with_definitions(PartDefinitions::native())
+    }
+}
+
 impl LogicWorld {
-    pub fn registry(&self) -> &PartRegistry {
-        &self.registry
+    pub fn with_definitions(definitions: &'static PartDefinitions) -> Self {
+        Self {
+            next_tick: 0,
+            last_id: 0,
+            last_part: 0,
+            definitions,
+            entities: BTreeMap::new(),
+            editing: BTreeSet::new(),
+        }
     }
 
-    pub fn register_part(&mut self, name: &str, data: PartDefinition) -> Result<PartType, String> {
-        self.registry.register(name, data)
+    pub fn definitions(&self) -> &'static PartDefinitions {
+        self.definitions
     }
 
     pub fn spawn(&mut self, voxels: VoxelModel, pose: Pose) -> Result<SpatialId, String> {
@@ -340,7 +352,7 @@ impl LogicWorld {
                 &mut entity.config,
                 self.next_tick,
                 c,
-                &self.registry,
+                self.definitions,
                 &mut self.last_part,
             )?,
             Command::Cancel(id) => {

@@ -1,18 +1,21 @@
-use super::{FORMAT, GpuTiming, OffscreenDevice, Options, Result, stamps, wait};
+use super::Options;
+use bootstarp_render::OffscreenDevice;
 use glam::{DQuat, DVec3};
 use isleward::{
     logic::{LogicWorld, Pose, SpatialSnapshot, StructureCommand},
-    part::{PartType, Placement},
+    part::{PartId, PartType, Placement},
     placement::Action,
-    workshop::forest::{settle, workload},
+    scenes::forest::{distribute, settle},
 };
-use isleward_content::Package;
+use isleward_bench::{Harness, Result, Run, Workload, quantiles};
 use isleward_render::{
-    Camera, Material, PartPageSize, PieceEncoding, Publication, RenderScene, RenderView,
+    Camera, Material, PartPageSize, PartStats, PieceEncoding, Publication, RenderScene, RenderView,
+    ViewTiming,
 };
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 use voxel::VoxelModel;
 
+pub(super) const WARMUP: usize = 10;
 pub(super) const SAMPLES: usize = 10;
 
 #[derive(Clone, Copy)]
@@ -51,31 +54,35 @@ fn variants(compare_lod: bool) -> impl Iterator<Item = Variant> {
     })
 }
 
-struct Trial<'a> {
-    gpu: &'a OffscreenDevice,
-    options: &'a Options,
-    texture: &'a wgpu::Texture,
-    output: wgpu::TextureView,
+struct Trial {
     scene: RenderScene,
     view: RenderView,
     variant: Variant,
 }
 
+struct Shot<'a> {
+    trial: &'a mut Trial,
+    state: &'a SpatialSnapshot,
+    camera: &'a Camera,
+    phase: &'static str,
+    baseline: PartStats,
+}
+
 pub(super) fn run(
-    gpu: &OffscreenDevice,
-    texture: &wgpu::Texture,
+    harness: &Harness,
     options: &Options,
     count: usize,
+    compare_lod: bool,
 ) -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("content/isleward/world");
-    let package = Package::load("isleward", &root)?;
-    let tree = package.tree("OakTree")?;
+    let gpu = &harness.gpu;
+    let cold = Instant::now();
+    let kind = PartType::native(PartId::Oak);
+    let definitions_ns = cold.elapsed().as_nanos();
     let mut world = LogicWorld::default();
     let id = world.spawn(VoxelModel::empty(), Pose::IDENTITY)?;
-    let kind = tree.register(&mut world)?;
     let begin = Instant::now();
-    let install = workload(tree, &kind, count)?;
-    let first = install[0].clone();
+    let install = distribute(&kind, count)?;
+    let first = install.first().ok_or("empty forest")?.clone();
     let start = Instant::now();
     settle(
         &mut world,
@@ -92,7 +99,7 @@ pub(super) fn run(
         return Err("incomplete batch install".into());
     }
     println!(
-        r#"{{"record":"forest","trees":{count},"width":{},"height":{},"backend":"{:?}","aa":"{:?}","ssao":{},"generate_us":{},"install_us":{}}}"#,
+        r#"{{"record":"forest","trees":{count},"width":{},"height":{},"backend":"{:?}","aa":"{:?}","ssao":{},"definitions_ns":{definitions_ns},"generate_us":{},"install_us":{}}}"#,
         options.width,
         options.height,
         gpu.adapter_info.backend,
@@ -103,8 +110,12 @@ pub(super) fn run(
     );
     let edits = edit_snapshots(&mut world, &state, &first)?;
     let mut reference: Option<(Vec<u8>, Vec<u8>)> = None;
-    for variant in variants(options.lod_compare) {
-        let mut trial = Trial::new(gpu, texture, options, &kind, variant)?;
+    bootstarp_render::profile_plot!(
+        "Benchmark expected draws",
+        variants(compare_lod).count() * (2 * options.plan.draws() + 2 + edits.len())
+    );
+    for variant in variants(compare_lod) {
+        let mut trial = Trial::new(gpu, options, &kind, variant)?;
         state.pose = Pose::IDENTITY;
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(options.width, options.height);
@@ -132,13 +143,15 @@ pub(super) fn run(
             r#"{{"record":"resident",{variant},"trees":{count},"mesh_levels":{},"mesh_bytes":{},"instance_bytes":{},"page_uploads":{},"uploaded_bytes":{},"prepare_us":{build_us}}}"#,
             p.mesh_levels, p.mesh_bytes, p.active_bytes, p.page_uploads, p.uploaded_bytes
         );
-        trial.sample("near", &state, &camera)?;
-        let pixels = trial.pixels()?;
+        trial
+            .shot("near", &state, &camera)
+            .sample(harness, options)?;
+        let pixels = harness.pixels()?;
         trial.scene.set_part_culling(false);
         let check = Instant::now();
-        trial.render(&state, &camera, None, None)?;
+        harness.draw_once(&mut trial.shot("unculled", &state, &camera))?;
         let uncull_us = check.elapsed().as_micros();
-        if trial.scene.part_stats().visible_instances != count || pixels != trial.pixels()? {
+        if trial.scene.part_stats().visible_instances != count || pixels != harness.pixels()? {
             return Err("page culling changed the resolved view".into());
         }
         trial.scene.set_part_culling(true);
@@ -153,7 +166,7 @@ pub(super) fn run(
         let mut moving = camera.clone();
         moving.position = motion.translation + motion.rotation * camera.position;
         moving.look_at(motion.translation + motion.rotation * focus);
-        trial.render(&state, &moving, None, None)?;
+        harness.draw_once(&mut trial.shot("motion", &state, &moving))?;
         let moved = trial.scene.part_stats();
         if moved.uploaded_bytes != p.uploaded_bytes
             || moved.page_uploads != p.page_uploads
@@ -179,8 +192,10 @@ pub(super) fn run(
         let mut overview = camera.clone();
         overview.position = center + DVec3::new(0., -0.015, 1.) * distance;
         overview.look_at(center);
-        trial.sample("all", &state, &overview)?;
-        let all = trial.pixels()?;
+        trial
+            .shot("all", &state, &overview)
+            .sample(harness, options)?;
+        let all = harness.pixels()?;
         if let Some((near_ref, all_ref)) = reference.take() {
             compare(variant, "near", &pixels, &near_ref)?;
             compare(variant, "all", &all, &all_ref)?;
@@ -188,7 +203,7 @@ pub(super) fn run(
             reference = Some((pixels, all));
         }
         for edit in &edits {
-            trial.edit(edit, &camera)?;
+            trial.edit(harness, edit, &camera)?;
         }
         trial.view.finish_profile(&gpu.device, &gpu.queue);
         trial.scene.finish_profile();
@@ -247,11 +262,10 @@ fn edit_snapshots(
     Ok(edits)
 }
 
-impl<'a> Trial<'a> {
+impl Trial {
     fn new(
-        gpu: &'a OffscreenDevice,
-        texture: &'a wgpu::Texture,
-        options: &'a Options,
+        gpu: &OffscreenDevice,
+        options: &Options,
         kind: &PartType,
         variant: Variant,
     ) -> Result<Self> {
@@ -263,21 +277,9 @@ impl<'a> Trial<'a> {
         )?;
         scene.set_part_lod(variant.lod);
         scene.register_tree_with_encoding(kind, variant.encoding)?;
-        let mut view = RenderView::new(
-            &gpu.device,
-            FORMAT,
-            options.width,
-            options.height,
-            options.aa,
-        );
-        view.view.ao_enabled = options.ssao;
         Ok(Self {
-            gpu,
-            options,
-            texture,
-            output: texture.create_view(&Default::default()),
             scene,
-            view,
+            view: options.view(&gpu.device),
             variant,
         })
     }
@@ -291,112 +293,31 @@ impl<'a> Trial<'a> {
         Ok(())
     }
 
-    fn render(
-        &mut self,
-        state: &SpatialSnapshot,
-        camera: &Camera,
-        clock: Option<&GpuTiming>,
-        slot: Option<usize>,
-    ) -> Result<[u64; 2]> {
-        let start = Instant::now();
-        self.prepare(state, camera)?;
-        let submission = self.view.submit(
-            &self.scene,
+    fn shot<'a>(
+        &'a mut self,
+        phase: &'static str,
+        state: &'a SpatialSnapshot,
+        camera: &'a Camera,
+    ) -> Shot<'a> {
+        Shot {
+            trial: self,
+            state,
             camera,
-            &self.output,
-            stamps(clock, slot),
-            Default::default(),
-        )?;
-        let cpu = start.elapsed();
-        wait(&self.gpu.device, submission)?;
-        Ok([cpu.as_nanos() as u64, start.elapsed().as_nanos() as u64])
+            phase,
+            baseline: PartStats::default(),
+        }
     }
 
-    fn sample(&mut self, phase: &str, state: &SpatialSnapshot, camera: &Camera) -> Result<()> {
-        let count = self.options.rounds * SAMPLES;
-        let clock = self
-            .options
-            .gpu
-            .then(|| GpuTiming::new(&self.gpu.device, &self.gpu.adapter_info, count as u64));
-        const WARMUP: usize = 10;
-        for i in 0..WARMUP {
-            self.render(
-                state,
-                camera,
-                clock.as_ref().filter(|_| i + 1 == WARMUP),
-                None,
-            )?;
-        }
-        let p = self.scene.part_stats();
-        let variant = self.variant;
-        if phase == "all" && p.visible_instances != state.parts.len() {
-            return Err(format!("overview clipped the forest: {p:?}").into());
-        }
-        if p.lod_instances.iter().sum::<usize>() != p.visible_instances
-            || p.lod_pages.iter().sum::<usize>() != p.visible_pages
-            || (!variant.lod && p.lod_instances[0] != p.visible_instances)
-            || p.triangles
-                != p.lod_instances
-                    .into_iter()
-                    .zip([614, 320, 200, 144])
-                    .map(|(n, t)| n as u64 * t)
-                    .sum::<u64>()
-        {
-            return Err(format!("inconsistent level counts: {p:?}").into());
-        }
-        let mut samples = Vec::with_capacity(count);
-        for i in 0..count {
-            samples.push(self.render(state, camera, clock.as_ref(), Some(i))?);
-            let now = self.scene.part_stats();
-            if now.page_uploads != p.page_uploads
-                || now.lod_instances != p.lod_instances
-                || now.lod_pages != p.lod_pages
-            {
-                return Err(format!("unstable static view: {p:?} -> {now:?}").into());
-            }
-        }
-        let gpu = clock.map(|c| c.finish(&self.gpu.device, &self.gpu.queue, count));
-        if let Some(report) = &gpu {
-            println!(r#"{{"record":"clock",{variant},"phase":"{phase}","timing":{report}}}"#);
-            if let Some(reason) = report.failure {
-                return Err(reason.into());
-            }
-        }
-        let gpu_ns = |i| gpu.as_ref().and_then(|r| r.frame_ns[i]);
-        if self.options.jsonl {
-            for (i, [cpu, wall]) in samples.iter().enumerate() {
-                println!(
-                    r#"{{"record":"frame",{variant},"phase":"{phase}","index":{i},"cpu_ns":{cpu},"wall_ns":{wall},"gpu_ns":{}}}"#,
-                    gpu_ns(i).map_or_else(|| "null".into(), |v| v.to_string())
-                );
-            }
-        }
-        let cpu = quantiles(samples.iter().map(|t| t[0]));
-        let wall = quantiles(samples.iter().map(|t| t[1]));
-        let timing = if gpu.is_some() {
-            let ns = (0..count)
-                .map(gpu_ns)
-                .collect::<Option<Vec<_>>>()
-                .ok_or("missing GPU sample")?;
-            format!("{:?}", quantiles(ns.into_iter()))
-        } else {
-            "null".into()
-        };
-        println!(
-            r#"{{"record":"view",{variant},"phase":"{phase}","frames":{count},"instances":{},"draws":{},"lod_instances":{:?},"lod_pages":{:?},"triangles":{},"cpu_ns_p50_p95":{cpu:?},"wall_ns_p50_p95":{wall:?},"gpu_ns_p50_p95":{timing}}}"#,
-            p.visible_instances, p.visible_pages, p.lod_instances, p.lod_pages, p.triangles
-        );
-        Ok(())
-    }
-
-    fn edit(&mut self, edit: &Edit, camera: &Camera) -> Result<()> {
+    fn edit(&mut self, harness: &Harness, edit: &Edit, camera: &Camera) -> Result<()> {
         let Edit {
             action,
             snapshot,
             logic_us,
         } = edit;
         let before = self.scene.part_stats();
-        let [cpu, _] = self.render(snapshot, camera, None, None)?;
+        let cpu = harness
+            .draw_once(&mut self.shot("edit", snapshot, camera))?
+            .as_nanos();
         let after = self.scene.part_stats();
         let pages = after.page_uploads - before.page_uploads;
         let bytes = after.uploaded_bytes - before.uploaded_bytes;
@@ -413,51 +334,119 @@ impl<'a> Trial<'a> {
         );
         Ok(())
     }
+}
 
-    fn pixels(&self) -> Result<Vec<u8>> {
-        let (d, q) = (&self.gpu.device, &self.gpu.queue);
-        let row = self.texture.width() * 4;
-        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Forest pixel check"),
-            size: u64::from(padded) * u64::from(self.texture.height()),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = d.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            self.texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: None,
-                },
-            },
-            self.texture.size(),
-        );
-        let id = q
-            .submit([encoder.finish()])
-            .ok_or("forest readback submission failed")?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        wait(d, id)?;
-        rx.recv_timeout(std::time::Duration::from_secs(5))??;
-        let data = buffer.slice(..).get_mapped_range()?;
-        Ok(data
-            .chunks_exact(padded as usize)
-            .flat_map(|line| line[..row as usize].iter().copied())
-            .collect())
+impl Workload for Shot<'_> {
+    type Counters = ();
+
+    fn ready(&mut self) -> Result<()> {
+        let p = self.trial.scene.part_stats();
+        if self.phase == "all" && p.visible_instances != self.state.parts.len() {
+            return Err(format!("overview clipped the forest: {p:?}").into());
+        }
+        if p.lod_instances.iter().sum::<usize>() != p.visible_instances
+            || p.lod_pages.iter().sum::<usize>() != p.visible_pages
+            || (!self.trial.variant.lod && p.lod_instances[0] != p.visible_instances)
+            || p.triangles
+                != p.lod_instances
+                    .into_iter()
+                    .zip([614, 320, 200, 144])
+                    .map(|(n, t)| n as u64 * t)
+                    .sum::<u64>()
+        {
+            return Err(format!("inconsistent level counts: {p:?}").into());
+        }
+        self.baseline = p;
+        Ok(())
+    }
+
+    fn advance(&mut self, _: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        output: &wgpu::TextureView,
+        timing: ViewTiming<'_>,
+    ) -> Result<wgpu::SubmissionIndex> {
+        self.trial.prepare(self.state, self.camera)?;
+        Ok(self.trial.view.submit(
+            &self.trial.scene,
+            self.camera,
+            output,
+            timing,
+            Default::default(),
+        )?)
+    }
+
+    fn verify(&mut self, _: usize) -> Result<()> {
+        let p = self.baseline;
+        let now = self.trial.scene.part_stats();
+        if now.page_uploads != p.page_uploads
+            || now.uploaded_bytes != p.uploaded_bytes
+            || now.lod_instances != p.lod_instances
+            || now.lod_pages != p.lod_pages
+        {
+            return Err(format!("unstable static view: {p:?} -> {now:?}").into());
+        }
+        Ok(())
     }
 }
 
-fn quantiles(samples: impl Iterator<Item = u64>) -> [u64; 2] {
-    let mut sorted: Vec<_> = samples.collect();
-    sorted.sort_unstable();
-    [50, 95].map(|q| sorted[(sorted.len() * q).div_ceil(100) - 1])
+impl Shot<'_> {
+    fn sample(&mut self, harness: &Harness, options: &Options) -> Result<()> {
+        harness.run(options.plan, self, |shot, run| {
+            shot.print(run, options.jsonl)
+        })
+    }
+
+    fn print(&self, run: &Run<()>, jsonl: bool) -> Result<()> {
+        let p = self.baseline;
+        let variant = self.trial.variant;
+        let phase = self.phase;
+        let count = run.samples.len();
+        if let Some(report) = &run.gpu {
+            println!(r#"{{"record":"clock",{variant},"phase":"{phase}","timing":{report}}}"#);
+            if report.failure.is_some() {
+                return Ok(());
+            }
+        }
+        let mut cpu_samples = Vec::with_capacity(count);
+        let mut wall_samples = Vec::with_capacity(count);
+        for (i, sample) in run.samples.iter().enumerate() {
+            let cpu = sample.host.as_nanos() as u64;
+            let wall = sample
+                .completion
+                .ok_or("missing completion fence")?
+                .as_nanos() as u64;
+            cpu_samples.push(cpu);
+            wall_samples.push(wall);
+            if jsonl {
+                println!(
+                    r#"{{"record":"frame",{variant},"phase":"{phase}","index":{i},"cpu_ns":{cpu},"wall_ns":{wall},"gpu_ns":{}}}"#,
+                    run.gpu_ns(i)
+                        .map_or_else(|| "null".into(), |v| v.to_string())
+                );
+            }
+        }
+        let cpu = quantiles(cpu_samples);
+        let wall = quantiles(wall_samples);
+        let (cpu, wall) = (&cpu[..2], &wall[..2]);
+        let timing = if run.gpu.is_some() {
+            let ns = (0..count)
+                .map(|i| run.gpu_ns(i))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("missing GPU sample")?;
+            format!("{:?}", &quantiles(ns)[..2])
+        } else {
+            "null".into()
+        };
+        println!(
+            r#"{{"record":"view",{variant},"phase":"{phase}","frames":{count},"instances":{},"draws":{},"lod_instances":{:?},"lod_pages":{:?},"triangles":{},"cpu_ns_p50_p95":{cpu:?},"wall_ns_p50_p95":{wall:?},"gpu_ns_p50_p95":{timing}}}"#,
+            p.visible_instances, p.visible_pages, p.lod_instances, p.lod_pages, p.triangles
+        );
+        Ok(())
+    }
 }
 
 fn compare(variant: Variant, phase: &str, candidate: &[u8], reference: &[u8]) -> Result<()> {
@@ -490,4 +479,30 @@ fn compare(variant: Variant, phase: &str, candidate: &[u8], reference: &[u8]) ->
         r#"{{"record":"{record}",{variant},"phase":"{phase}","pixels":{pixels},"changed":{changed},"above_eight":{above_eight},"rgb_mae":{mae}}}"#
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_distribution_extends_the_same_forest() {
+        let kind = PartType::native(PartId::Oak);
+        let signature = |p: Placement| {
+            let isleward::part::PartConfig::Tree(c) = p.config else {
+                unreachable!()
+            };
+            (p.target, c)
+        };
+        let small = distribute(&kind, 100).unwrap();
+        let large = distribute(&kind, 1000).unwrap();
+        assert_eq!(large.len(), 1000);
+        assert!(
+            small
+                .into_iter()
+                .map(signature)
+                .eq(large.into_iter().take(100).map(signature))
+        );
+        assert!(Options::parse(["forest".into(), "0".into()].into_iter()).is_err());
+    }
 }

@@ -423,9 +423,8 @@ mod tests {
     fn brush_on_rotated_parent_respects_part_pickup_but_not_empty_extent() {
         use crate::{
             logic::StructureCommand,
-            part::{CellBox, MeterBox, PartDefinition, Placement},
+            part::{CellBox, MeterBox, PartDefinition, PartDefinitions, Placement},
         };
-        let mut world = LogicWorld::default();
         let pose = Pose {
             translation: DVec3::new(9., -13., 7.),
             rotation: glam::DQuat::from_rotation_z(0.83),
@@ -436,22 +435,26 @@ mod tests {
         edit.set(rear, Symbol::cube(31)).unwrap();
         edit.set(rear + IVec3::X, Symbol::cube(31)).unwrap();
         edit.publish();
+        static DEFS: std::sync::LazyLock<PartDefinitions> = std::sync::LazyLock::new(|| {
+            let definition = PartDefinition::new(
+                IVec3::new(2, 1, 1),
+                IVec3::ZERO,
+                vec![CellBox {
+                    min: IVec3::ZERO,
+                    max: IVec3::ONE,
+                }],
+                vec![MeterBox {
+                    min: DVec3::ZERO,
+                    max: DVec3::splat(0.125),
+                }],
+                None,
+            )
+            .unwrap();
+            PartDefinitions::fixture([("test:part/post", definition)]).unwrap()
+        });
+        let mut world = LogicWorld::with_definitions(&DEFS);
         let target = world.spawn(model, pose).unwrap();
-        let definition = PartDefinition::new(
-            IVec3::new(2, 1, 1),
-            IVec3::ZERO,
-            vec![CellBox {
-                min: IVec3::ZERO,
-                max: IVec3::ONE,
-            }],
-            vec![MeterBox {
-                min: DVec3::ZERO,
-                max: DVec3::splat(0.125),
-            }],
-            None,
-        )
-        .unwrap();
-        let kind = world.register_part("test:part/post", definition).unwrap();
+        let kind = DEFS.get("test:part/post").unwrap();
         let cmd = StructureCommand {
             target,
             action: Action::Place,

@@ -1,13 +1,10 @@
 use super::{
-    Action, DVec3, IVec3, LogicWorld, Orientation, RenderScene, SpatialSnapshot, Spin, brush,
-    forest, overlay::Guidance,
+    Action, DVec3, IVec3, Orientation, RenderScene, SpatialSnapshot, Spin, brush, forest,
+    overlay::Guidance,
 };
 use crate::{
     logic::{StructureCommand, pick::HitTarget},
-    part::{
-        CellBox, MeterBox, PartConfig, PartDefinition, PartInstance, PartType, Placement,
-        TreeConfig,
-    },
+    part::{PartConfig, PartId, PartInstance, PartType, Placement, TreeConfig},
 };
 use isleward_render::{PartIntent, Vertex};
 
@@ -44,12 +41,10 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
-    pub fn register(world: &mut LogicWorld, oak: &PartType) -> Result<Self, String> {
-        let cargo = world.register_part("workshop:part/cargo", definition(&CARGO)?)?;
-        let beacon = world.register_part("workshop:part/beacon", definition(&BEACON)?)?;
-        Ok(Self {
-            kinds: [cargo, beacon, oak.clone()],
-        })
+    pub fn native() -> Self {
+        Self {
+            kinds: [PartId::Cargo, PartId::Beacon, PartId::Oak].map(PartType::native),
+        }
     }
 
     pub fn meshes(&self, scene: &mut RenderScene) -> Result<(), String> {
@@ -137,9 +132,9 @@ impl PartTool {
                 }
                 let (_, base) = brush::mounting_face(normal).ok_or("请瞄准体素表面")?;
                 let target = cell.checked_add(normal).ok_or("超出操作范围")?;
-                let kind = &catalog.kinds[self.selected as usize];
+                let kind = catalog.kinds[self.selected as usize];
                 let mut install = Placement::new(
-                    kind.clone(),
+                    kind,
                     target,
                     Orientation {
                         base,
@@ -222,43 +217,6 @@ impl PartTool {
             command: blocked.map_or(Ok(cmd), Err),
         })
     }
-}
-
-const CARGO: [CellBox; 1] = [CellBox {
-    min: IVec3::ZERO,
-    max: IVec3::new(7, 5, 5),
-}];
-const BEACON: [CellBox; 3] = [
-    CellBox {
-        min: IVec3::ZERO,
-        max: IVec3::new(5, 5, 2),
-    },
-    CellBox {
-        min: IVec3::new(2, 2, 2),
-        max: IVec3::new(3, 3, 8),
-    },
-    CellBox {
-        min: IVec3::new(1, 1, 8),
-        max: IVec3::new(4, 4, 12),
-    },
-];
-
-fn definition(boxes: &[CellBox]) -> Result<PartDefinition, String> {
-    let size = boxes.iter().fold(IVec3::ZERO, |s, b| s.max(b.max));
-    let collision = boxes
-        .iter()
-        .map(|b| MeterBox {
-            min: b.min.as_dvec3() / 8.,
-            max: b.max.as_dvec3() / 8.,
-        })
-        .collect();
-    PartDefinition::new(
-        size,
-        IVec3::new(size.x / 2, size.y / 2, 0),
-        boxes.to_vec(),
-        collision,
-        None,
-    )
 }
 
 #[derive(Default)]

@@ -1,0 +1,9 @@
+[package]
+name = "isleward_defs"
+version.workspace = true
+edition.workspace = true
+description = "原生部件规格与稳定身份"
+
+[dependencies]
+glam.workspace = true
+isleward_flora = { path = "../isleward_flora" }

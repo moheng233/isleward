@@ -1,26 +1,14 @@
 //! Virtual canvas shared by picking and drawing; physical pointer coordinates.
 use super::*;
-use isleward_render::hud::{Hud, Item, Kind, Line, Text};
+use isleward::scenes::hud::{
+    self, Canvas, Color, HAND_HELP, INK, MUTED, TEAL, TILE, Viewport, WHITE,
+};
+use isleward_render::hud::{Hud, Item, Text};
 use performance::Reading;
 
-fn workshop_text() -> Text {
-    Text::new(
-        include_bytes!("../../assets/fonts/NotoSansSC-Hud.ttf").to_vec(),
-        "Noto Sans SC",
-        "zh-CN",
-    )
-}
-
-type Color = [f32; 4];
-const INK: Color = [0.009, 0.021, 0.039, 0.96];
-const TILE: Color = [0.027, 0.055, 0.083, 1.];
 const HOVER: Color = [0.075, 0.155, 0.20, 1.];
-const TEAL: Color = [0.08, 0.85, 0.79, 1.];
-const WHITE: Color = [0.91, 0.96, 1., 1.];
-const MUTED: Color = [0.44, 0.61, 0.70, 1.];
 const CORAL: Color = [1., 0.28, 0.12, 1.];
 const BLACK: Color = [0.003, 0.009, 0.014, 0.73];
-const NAMES: [&str; 4] = ["空手", "放置", "拆除", "部件"];
 const LIBRARY_WIDTH: f32 = 780.;
 const LIBRARY_HEIGHT: f32 = 452.;
 const METER_HEIGHT: f32 = 172.;
@@ -62,36 +50,20 @@ fn plane_name(mode: Plane, axis: Option<usize>) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct Viewport {
-    w: f32,
-    h: f32,
-    scale: f32,
+fn library_origin(view: Viewport) -> [f32; 2] {
+    [
+        (view.w - LIBRARY_WIDTH) / 2.,
+        (view.h - LIBRARY_HEIGHT) / 2.,
+    ]
 }
-impl Viewport {
-    fn new(camera: &Camera) -> Self {
-        let (w, h) = (camera.width as f32, camera.height as f32);
-        let scale = (w / 1120.).min(h / 720.);
-        Self {
-            w: w / scale,
-            h: h / scale,
-            scale,
-        }
-    }
-    fn library_origin(self) -> [f32; 2] {
-        [
-            (self.w - LIBRARY_WIDTH) / 2.,
-            (self.h - LIBRARY_HEIGHT) / 2.,
-        ]
-    }
-    fn hover(self, mouse: [f32; 2], tool: Tool) -> Option<Choice> {
-        let [left, top] = self.library_origin();
-        let x = mouse[0] / self.scale - left;
-        let y = mouse[1] / self.scale - top;
-        choices(tool)
-            .find(|(_, [u, v, w, h])| (*u..*u + *w).contains(&x) && (*v..*v + *h).contains(&y))
-            .map(|p| p.0)
-    }
+
+fn hover(view: Viewport, mouse: [f32; 2], tool: Tool) -> Option<Choice> {
+    let [left, top] = library_origin(view);
+    let x = mouse[0] / view.scale - left;
+    let y = mouse[1] / view.scale - top;
+    choices(tool)
+        .find(|(_, [u, v, w, h])| (*u..*u + *w).contains(&x) && (*v..*v + *h).contains(&y))
+        .map(|p| p.0)
 }
 
 #[derive(PartialEq)]
@@ -158,7 +130,7 @@ impl State {
             orientation: preview.pose,
             menu: h.menu,
             over: if h.menu {
-                view.hover(h.mouse, b.tool)
+                hover(view, h.mouse, b.tool)
             } else {
                 None
             },
@@ -184,7 +156,7 @@ impl Panel {
         Self {
             previous: None,
             meter: None,
-            text: workshop_text(),
+            text: hud::text(),
             layers: Default::default(),
         }
     }
@@ -195,11 +167,7 @@ impl Panel {
         let meter = reading.filter(|_| !state.menu).map(|r| (state.view, r));
         if self.previous.as_ref() != Some(&state) || self.meter.is_some() != meter.is_some() {
             tools.clear();
-            let mut c = Canvas {
-                view: state.view,
-                items: tools,
-                text: &mut self.text,
-            };
+            let mut c = Canvas::new(view, tools, &mut self.text);
             if state.menu {
                 library(&mut c, &state);
             } else {
@@ -210,11 +178,7 @@ impl Panel {
         if self.meter != meter {
             performance.clear();
             if let Some((view, reading)) = meter {
-                let mut c = Canvas {
-                    view,
-                    items: performance,
-                    text: &mut self.text,
-                };
+                let mut c = Canvas::new(view, performance, &mut self.text);
                 performance_panel(&mut c, reading);
             }
             self.meter = meter;
@@ -224,49 +188,6 @@ impl Panel {
             layers: &self.layers,
             text: Some(&self.text),
         }
-    }
-}
-
-struct Canvas<'a> {
-    view: Viewport,
-    items: &'a mut Vec<Item>,
-    text: &'a mut Text,
-}
-impl Canvas<'_> {
-    fn rect(&mut self, rect: [f32; 4], color: Color, radius: f32) {
-        self.items.push(Item {
-            rect,
-            color,
-            kind: Kind::Rect { radius },
-        });
-    }
-    fn icon(&mut self, x: f32, y: f32, size: f32, shape: Shape, rgb: [f32; 3]) {
-        self.items.push(Item {
-            rect: [x, y, size, size],
-            color: [rgb[0], rgb[1], rgb[2], 1.],
-            kind: Kind::Icon(shape),
-        });
-    }
-    fn line(&mut self, left: f32, center_y: f32, color: Color, line: Line) {
-        line.append(self.items, left, center_y, color);
-    }
-    fn text(&mut self, x: f32, y: f32, size: f32, color: Color, message: &str) {
-        let line = self.text.line(size, message);
-        self.line(x, y, color, line);
-    }
-    fn center(&mut self, x: f32, y: f32, size: f32, color: Color, message: &str) {
-        let line = self.text.line(size, message);
-        self.line(x - line.width / 2., y, color, line);
-    }
-    fn right(&mut self, x: f32, y: f32, size: f32, color: Color, message: &str) {
-        let line = self.text.line(size, message);
-        self.line(x - line.width, y, color, line);
-    }
-    fn banner(&mut self, y: f32, min_width: f32, size: f32, color: Color, message: &str) {
-        let line = self.text.line(size, message);
-        let w = min_width.max(line.width + 30.);
-        self.rect([(self.view.w - w) / 2., y - 16., w, 32.], INK, 6.);
-        self.line((self.view.w - line.width) / 2., y, color, line);
     }
 }
 
@@ -299,7 +220,7 @@ fn choices(tool: Tool) -> impl Iterator<Item = (Choice, [f32; 4])> {
         .filter(move |(c, _)| matches!(c, Choice::Part(_)) == (tool == Tool::Part))
 }
 pub(super) fn click(h: &mut Workshop) {
-    match Viewport::new(&h.camera).hover(h.mouse, h.brush.tool) {
+    match hover(Viewport::new(&h.camera), h.mouse, h.brush.tool) {
         Some(Choice::Material(i)) => h.brush.material = i,
         Some(Choice::Shape(form)) => h.brush.form = form,
         Some(Choice::Part(kind)) => {
@@ -311,7 +232,7 @@ pub(super) fn click(h: &mut Workshop) {
 }
 pub(super) fn check_clicks(h: &mut Workshop, ctx: &mut Context) -> GameResult {
     let view = Viewport::new(&h.camera);
-    let [left, top] = view.library_origin();
+    let [left, top] = library_origin(view);
     let mut reached = std::collections::BTreeSet::new();
     let tool = h.brush.tool;
     let expected = if tool == Tool::Part {
@@ -324,7 +245,7 @@ pub(super) fn check_clicks(h: &mut Workshop, ctx: &mut Context) -> GameResult {
         let x = (left + u + w * 0.5) * view.scale;
         let y = (top + v + a * 0.5) * view.scale;
         h.mouse_motion_event(ctx, x, y, 0., 0.)?;
-        assert_eq!(view.hover(h.mouse, tool), Some(choice));
+        assert_eq!(hover(view, h.mouse, tool), Some(choice));
         h.mouse_button_down_event(ctx, MouseButton::Left, x, y)?;
         match choice {
             Choice::Shape(form) => {
@@ -397,7 +318,7 @@ fn part_card(c: &mut Canvas, kind: fittings::Kind, x: f32, y: f32) {
 }
 
 fn library(c: &mut Canvas, b: &State) {
-    let [x, y] = c.view.library_origin();
+    let [x, y] = library_origin(c.view);
     let mat = if let Some(Choice::Material(i)) = b.over {
         i
     } else {
@@ -427,8 +348,7 @@ fn library(c: &mut Canvas, b: &State) {
             "建造库"
         },
     );
-    let close = c.text.line(16., "松开 Tab 关闭");
-    c.line(x + 750. - close.width, y + 37., MUTED, close);
+    c.right(x + 750., y + 37., 16., MUTED, "松开 Tab 关闭");
     if b.tool == Tool::Part {
         for (choice, [u, v, w, a]) in choices(b.tool) {
             let Choice::Part(kind) = choice else {
@@ -476,8 +396,7 @@ fn library(c: &mut Canvas, b: &State) {
     c.text(x + 30., y + 195., 17., TEAL, "02   形状");
     c.text(x + 194., y + 195., 17., WHITE, form_name(form));
     if form != Form::Cube {
-        let pose = c.text.line(17., &pose_name(b.orientation));
-        c.line(x + 750. - pose.width, y + 195., TEAL, pose);
+        c.right(x + 750., y + 195., 17., TEAL, &pose_name(b.orientation));
     }
     for (choice, [u, v, w, a]) in choices(b.tool) {
         let l = x + u;
@@ -589,25 +508,12 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
     } else {
         TEAL
     };
-    c.rect([22., 22., 235., 40.], INK, 7.);
-    c.rect([35., 34., 5., 16.], accent, 2.);
-    c.text(50., 42., 19., WHITE, "体素工坊");
-    c.text(158., 42., 16., TEAL, "自由建造");
-    if b.active > 0 {
-        let top = if show_meter {
-            68. + METER_HEIGHT + 6.
-        } else {
-            68.
-        };
-        c.rect([22., top, 235., 32.], INK, 6.);
-        c.text(
-            36.,
-            top + 16.,
-            16.,
-            TEAL,
-            &format!("进行中的订单  {}", b.active),
-        );
-    }
+    let order_top = if show_meter {
+        68. + METER_HEIGHT + 6.
+    } else {
+        68.
+    };
+    hud::title(c, accent, b.active, order_top);
     if b.captured {
         for (size, color) in [(3.5, BLACK), (1.5, WHITE)] {
             for d in [-1., 1.] {
@@ -620,22 +526,13 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
             c.banner(h - 142., 0., 17., WHITE, message);
         }
     } else {
-        c.rect([x - 219., y - 40., 438., 80.], INK, 10.);
-        c.center(x, y - 15., 20., TEAL, "单击左键进入飞行模式");
-        c.center(
-            x,
-            y + 15.,
-            16.,
-            WHITE,
-            "WASD 移动    空格 上升    Ctrl 下降    Shift 加速",
-        );
+        hud::flight_hint(c);
     }
-    let bar = h - 78.;
     let help = match b.tool {
         Tool::Hand if b.forest => {
             "B 部件工具   H 林岛   T 种树或移除   滚轮切换工具   R 复位   Esc 释放"
         }
-        Tool::Hand => "滚轮切换工具   O 环境光遮蔽   L 线框   R 复位   Esc 释放鼠标",
+        Tool::Hand => HAND_HELP,
         Tool::Place if b.dragging => "滚轮增减层数    松开右键放置    左键取消",
         Tool::Remove if b.dragging => "滚轮增减层数    松开右键拆除    左键取消",
         Tool::Place => "右键放置    按住拖动框选、滚轮调厚度    Tab 建造库",
@@ -643,42 +540,17 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
         Tool::Part if b.removing => "右键拆除部件    X 切换放置    左键吸取    Tab 部件库",
         Tool::Part => "右键放置    R 旋转    左键吸取    X 切换拆除    Tab 部件库",
     };
-    let count = if b.part.is_some() { 4 } else { 3 };
-    let width = count as f32 * 144. + 6.;
-    c.banner(bar - 24., width, 15., MUTED, help);
-    c.rect([x - width / 2., bar, width, 54.], INK, 10.);
-    for (i, title) in NAMES[..count].iter().enumerate() {
-        let left = x - width / 2. + 7. + i as f32 * 144.;
-        let selected = i == b.tool as usize;
-        c.rect(
-            [left, bar + 6., 136., 42.],
-            if selected { accent } else { TILE },
-            6.,
-        );
-        let tint = if selected { INK } else { MUTED };
-        if i == 1 {
-            c.icon(
-                left + 18.,
-                bar + 8.,
-                38.,
-                b.form.state(b.orientation).geometry(),
-                MATERIALS[b.material].0.color,
-            );
-        } else {
-            c.center(
-                left + 37.,
-                bar + 27.,
-                22.,
-                tint,
-                match i {
-                    0 => "/",
-                    3 => "B",
-                    _ => "−",
-                },
-            );
-        }
-        c.center(left + 86., bar + 27., 18., tint, title);
-    }
+    hud::tool_strip(
+        c,
+        help,
+        b.tool as usize,
+        b.part.is_some(),
+        (
+            b.form.state(b.orientation).geometry(),
+            MATERIALS[b.material].0.color,
+        ),
+        accent,
+    );
     if b.tool == Tool::Part {
         c.rect([w - 224., 22., 202., 82.], INK, 7.);
         c.text(
@@ -739,6 +611,7 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isleward_render::hud::Kind;
 
     #[test]
     fn embedded_font_rasterizes_the_hud_without_fallback() {
@@ -746,13 +619,15 @@ mod tests {
             include_str!("mod.rs"),
             include_str!("panel.rs"),
             include_str!("forest.rs"),
-            include_str!("fittings.rs")
+            include_str!("fittings.rs"),
+            include_str!("../../src/scenes/hud.rs")
         )
         .chars()
+        .chain(MATERIALS.iter().flat_map(|(_, name)| name.chars()))
         .filter(|c| !c.is_ascii())
         .chain('!'..='~')
         .collect();
-        let mut text = workshop_text();
+        let mut text = hud::text();
         let mut antialiased = false;
         for ch in chars {
             let line = text.line(16., &ch.to_string());
@@ -768,7 +643,7 @@ mod tests {
 
     #[test]
     fn shaped_labels_fit_their_panels() {
-        let mut text = workshop_text();
+        let mut text = hud::text();
         text.set_scale(1.);
         assert_eq!(text.line(16., "体素工坊").width, 64.);
         for base in Face::ALL {
@@ -798,7 +673,7 @@ mod tests {
                 };
                 let x = w as f32 / 2. + (u + width / 2. - 390.) * view.scale;
                 let y = h as f32 / 2. + (v + height / 2. - 226.) * view.scale;
-                assert_eq!(view.hover([x, y], tool), Some(choice));
+                assert_eq!(hover(view, [x, y], tool), Some(choice));
             }
         }
     }

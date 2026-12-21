@@ -6,10 +6,6 @@ mod tests;
 pub use isleward_compiler::ConfigValue;
 use isleward_compiler::{Binding, CompiledContent, CompiledDefinition, ConfigType};
 pub use isleward_flora::TreeConfig;
-use isleward_logic::{
-    logic::LogicWorld,
-    part::{PartDefinition, PartType},
-};
 use std::{collections::BTreeMap, path::Path};
 
 pub struct Package {
@@ -130,10 +126,6 @@ impl TreeBlueprint {
 
     pub fn id(&self) -> &str {
         &self.id
-    }
-
-    pub fn register(&self, world: &mut LogicWorld) -> Result<PartType, String> {
-        world.register_part(&self.id, PartDefinition::tree(self.configure(&[])?)?)
     }
 
     pub fn fields(&self) -> impl Iterator<Item = (&str, ConfigType)> {

@@ -3,7 +3,11 @@ name = "isleward_logic"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 glam.workspace = true
+isleward_defs = { path = "../isleward_defs" }
 isleward_flora = { path = "../isleward_flora" }
 voxel = { path = "../voxel" }

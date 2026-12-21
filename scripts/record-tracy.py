@@ -17,8 +17,9 @@ import time
 
 
 def build(example):
+    package = "isleward_benchmark" if example == "benchmark" else "isleward"
     result = sp.run(
-        ["cargo", "build", "--locked", "--release", "--features", "tracy",
+        ["cargo", "build", "--locked", "--release", "-p", package, "--features", "tracy",
          "--example", example, "--message-format=json-render-diagnostics"],
         cwd=Path(__file__).resolve().parents[1], check=True, stdout=sp.PIPE, text=True,
     )
@@ -45,17 +46,22 @@ def verify_benchmark(output, log):
 
     plots = counts("-u", "-p")
     expected = plots["Benchmark expected draws"]
-    if not expected or plots["Workshop.Render"] != expected:
-        sys.exit(f"Incomplete trace {output}: {plots['Workshop.Render']}/{expected} workshop draws")
-    if "GPU timestamps disabled or unavailable" in log:
+    if not expected or plots["Benchmark.Render"] != expected:
+        sys.exit(f"Incomplete trace {output}: {plots['Benchmark.Render']}/{expected} benchmark draws")
+    tracks = Counter(re.findall(r" / (RenderView|Voxel compute): .* ns/tick", log))
+    if not tracks and "GPU timestamps disabled or unavailable" in log:
         return
     receipts = re.findall(r" / (RenderView|Voxel compute) .* batches=(\d+) pending=0 dropped=0 invalid=0 emitted=(\d+)", log)
-    if {name for name, _, _ in receipts} != {"RenderView", "Voxel compute"}:
+    if (not tracks["RenderView"] or (plots["Benchmark.Authority"] and not tracks["Voxel compute"])
+            or Counter(name for name, _, _ in receipts) != tracks):
         sys.exit(f"Missing or invalid GPU readbacks: {output}")
+    totals = Counter()
     for name, batches, _ in receipts:
-        metric = "GPU render span ms (readback)" if name == "RenderView" else "GPU compute batch span ms (readback)"
-        if plots[metric] != int(batches):
-            sys.exit(f"Incomplete trace {output}: {plots[metric]}/{batches} {name} batches")
+        totals[name] += int(batches)
+    for name, metric in [("RenderView", "GPU render span ms (readback)"),
+                         ("Voxel compute", "GPU compute batch span ms (readback)")]:
+        if plots[metric] != totals[name]:
+            sys.exit(f"Incomplete trace {output}: {plots[metric]}/{totals[name]} {name} batches")
     actual = sum(counts("-g").values())
     emitted = sum(int(n) for _, _, n in receipts)
     if actual != emitted:

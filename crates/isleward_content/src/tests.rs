@@ -3,8 +3,8 @@ use ConfigValue::*;
 use glam::{DVec3, IVec3};
 use isleward_compiler::compile_sources;
 use isleward_logic::{
-    logic::{EditCommand, Outcome, Pose, StructureCommand, pick::HitTarget},
-    part::{PartConfig, Placement},
+    logic::{EditCommand, LogicWorld, Outcome, Pose, StructureCommand, pick::HitTarget},
+    part::{PartConfig, PartId, PartType, Placement},
     placement::{Action, Change},
 };
 use std::sync::Arc;
@@ -114,7 +114,12 @@ fn installed_variants_share_identity_of_definition_but_not_space_or_picking() {
     let package = vanilla();
     let tree = package.tree("OakTree").unwrap();
     let mut world = LogicWorld::default();
-    let kind = tree.register(&mut world).unwrap();
+    let kind = PartType::native(PartId::Oak);
+    assert_eq!(kind.name(), tree.id());
+    assert_eq!(
+        kind.definition().default_tree_config(),
+        Some(tree.configure(&[]).unwrap())
+    );
     let id = world.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
     let old = world.snapshot(id).unwrap();
     let cfg = tree
@@ -136,14 +141,14 @@ fn installed_variants_share_identity_of_definition_but_not_space_or_picking() {
         voxels: vec![],
         remove: vec![],
         install: vec![
-            Placement::new(kind.clone(), other, Orientation::default()),
+            Placement::new(kind, other, Orientation::default()),
             Placement {
                 config: PartConfig::Tree(cfg),
-                ..Placement::new(kind.clone(), root, Orientation::default())
+                ..Placement::new(kind, root, Orientation::default())
             },
             Placement {
                 config: PartConfig::Tree(colors),
-                ..Placement::new(kind.clone(), recolored, Orientation::default())
+                ..Placement::new(kind, recolored, Orientation::default())
             },
         ],
     };

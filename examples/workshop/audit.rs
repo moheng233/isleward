@@ -369,7 +369,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
             .enqueue(d, q, &target, dir.join("tree.ppm"))
             .map_err(|e| capture_error(&e))?;
         h.captured = true;
-        h.render(d, q, target.view(), ViewTiming::default())?;
+        h.render(d, q, target.view())?;
         reads
             .enqueue(d, q, &target, dir.join("tree-hud.ppm"))
             .map_err(|e| capture_error(&e))?;
@@ -385,7 +385,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
             capture::wait_for(d, submitted.pop_front().unwrap(), Duration::from_secs(10))
                 .map_err(BootError::Generic)?;
         }
-        submitted.push_back(h.render(d, q, target.view(), ViewTiming::default())?);
+        submitted.push_back(h.render(d, q, target.view())?);
         bootstarp_render::profile::frame();
         assert_eq!(
             h.renderer.as_ref().unwrap().published_revision(h.deck_id),
@@ -599,7 +599,7 @@ fn capture_parts(
                 .finish_sync(device)
                 .map_err(|e| BootError::Generic(format!("capture before {name}: {e}")))?;
         }
-        h.render(device, queue, target.view(), ViewTiming::default())?;
+        h.render(device, queue, target.view())?;
         reads
             .enqueue(device, queue, target, dir.join(format!("{name}.ppm")))
             .map_err(|e| BootError::Generic(format!("capture {name}: {e}")))

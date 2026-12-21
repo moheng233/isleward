@@ -18,8 +18,9 @@ use bootstarp_render::{
 };
 use brush::{Brush, Form, Plane, Preview, Region, Tool};
 use glam::{DVec3, IVec3};
+use isleward::scenes::{MATERIALS, yard};
 use isleward_render::{
-    AntiAliasing, Camera, Material, OverlayFrame, Publication, RenderScene, RenderView, SceneStats,
+    AntiAliasing, Camera, OverlayFrame, Publication, RenderScene, RenderView, SceneStats,
     ViewTiming,
 };
 use std::{
@@ -27,36 +28,18 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use voxel::{
-    Face, MaterialId, ModelVersion, Orientation, Shape, ShapeKind, Spin, StateId, Symbol,
-    VoxelModel,
-};
+use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId, Symbol};
+#[cfg(test)]
+use voxel::{Shape, VoxelModel};
 mod audit;
 mod brush;
 mod capture;
 mod fittings;
-pub mod forest;
+mod forest;
 mod overlay;
 mod panel;
 mod performance;
 mod tree;
-mod yard;
-
-const MATERIALS: [(Material, &str); 13] = [
-    (Material::solid(31, [1., 0.45, 0.08]), "琥珀橙"),
-    (Material::solid(25, [0.06, 0.41, 0.61]), "海蓝"),
-    (Material::solid(24, [0.85, 0.17, 0.09]), "余烬红"),
-    (Material::solid(27, [0.67, 0.75, 0.77]), "冰蓝"),
-    (Material::solid(26, [0.90, 0.65, 0.07]), "金黄"),
-    (Material::solid(30, [0.08, 0.60, 0.73]), "青蓝"),
-    (Material::solid(20, [0.19, 0.43, 0.13]), "苔绿"),
-    (Material::solid(21, [0.31, 0.36, 0.40]), "钢灰"),
-    (Material::solid(22, [0.27, 0.16, 0.08]), "橡木棕"),
-    (Material::solid(23, [0.17, 0.22, 0.26]), "板岩灰"),
-    (Material::solid(28, [0.96, 0.85, 0.30]), "柠檬黄"),
-    (Material::solid(29, [0.07, 0.28, 0.11]), "松绿"),
-    (Material::solid(32, [0.52, 0.62, 0.67]), "雾灰"),
-];
 
 const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F6 cycles AA";
 
@@ -224,7 +207,7 @@ enum Driver {
     Live(Realtime<Vec<SpatialSnapshot>>),
 }
 
-pub struct Workshop {
+struct Workshop {
     check: Option<u64>,
     trees: Option<tree::Oaks>,
     catalog: Option<fittings::Catalog>,
@@ -249,7 +232,7 @@ pub struct Workshop {
 }
 
 impl Workshop {
-    pub fn new(
+    fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         w: u32,
@@ -271,7 +254,7 @@ impl Workshop {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
         let target = RenderView::new(device, format, w, h, aa);
-        let (mut world, id, trees) = if let Some(planted) = planted {
+        let (world, id, trees) = if let Some(planted) = planted {
             (planted.world, planted.id, Some(planted.trees))
         } else {
             let mut world = LogicWorld::default();
@@ -280,9 +263,7 @@ impl Workshop {
                 .expect("valid yard");
             (world, id, None)
         };
-        let catalog = trees.as_ref().map(|oaks| {
-            fittings::Catalog::register(&mut world, &oaks.kind).expect("valid workshop fittings")
-        });
+        let catalog = trees.as_ref().map(|_| fittings::Catalog::native());
         let states = world.snapshots();
         let tick = states[0].tick;
         let driver = if live {
@@ -509,16 +490,16 @@ impl Workshop {
         self.captured = lock;
         Ok(())
     }
-    pub fn set_view(&mut self, position: DVec3, target: DVec3) {
+    fn set_view(&mut self, position: DVec3, target: DVec3) {
         self.camera.position = position;
         self.camera.look_at(target);
     }
 
-    pub fn set_ssao(&mut self, enabled: bool) {
+    fn set_ssao(&mut self, enabled: bool) {
         self.target.view.ao_enabled = enabled;
     }
 
-    pub fn request(
+    fn request(
         &mut self,
         tick: u64,
         action: Action,
@@ -534,19 +515,7 @@ impl Workshop {
         self.replay_tick(tick, Some(command.into()))
     }
 
-    pub fn model(&self) -> &ModelVersion {
-        &self.deck().voxels
-    }
-
-    pub fn published_revision(&self) -> Option<u64> {
-        self.renderer.as_ref()?.published_revision(self.deck_id)
-    }
-
-    pub fn scene_stats(&self) -> Option<SceneStats> {
-        self.renderer.as_ref().map(RenderScene::stats)
-    }
-
-    pub fn advance(&mut self, tick: u64) -> GameResult {
+    fn advance(&mut self, tick: u64) -> GameResult {
         self.replay_tick(tick, None).map(|_| ())
     }
 
@@ -603,7 +572,7 @@ impl Workshop {
             .map_or(Ok(0), |r| r.map(|a| a.count))
             .map_err(BootError::Generic)
     }
-    pub fn finish_profile(&self, d: &wgpu::Device, q: &wgpu::Queue) {
+    fn finish_profile(&self, d: &wgpu::Device, q: &wgpu::Queue) {
         self.target.finish_profile(d, q);
         if let Some(scene) = &self.renderer {
             scene.finish_profile();
@@ -675,20 +644,22 @@ impl Workshop {
         }
         Ok(())
     }
-    pub fn render(
+    fn render(
         &mut self,
         d: &wgpu::Device,
         q: &wgpu::Queue,
         view: &wgpu::TextureView,
-        timing: ViewTiming<'_>,
     ) -> GameResult<wgpu::SubmissionIndex> {
         bootstarp_render::profile_zone!("Workshop.Render");
         self.prepare(d, q)?;
         let scene = self.renderer.as_ref().unwrap();
-        bootstarp_render::profile_plot!("Workshop authority revision", self.model().version());
+        bootstarp_render::profile_plot!(
+            "Workshop authority revision",
+            self.deck().voxels.version()
+        );
         bootstarp_render::profile_plot!(
             "Workshop published revision",
-            self.published_revision().unwrap_or(0)
+            scene.published_revision(self.deck_id).unwrap_or(0)
         );
         bootstarp_render::profile_plot!("Scene geometry bytes", scene.stats().geometry_bytes);
         let (previews, grid, part, state) = {
@@ -761,7 +732,7 @@ impl Workshop {
             hud: Some(self.panel.update(state, reading)),
         };
         self.target
-            .submit(scene, &self.camera, view, timing, overlays)
+            .submit(scene, &self.camera, view, ViewTiming::default(), overlays)
     }
 }
 
@@ -833,7 +804,7 @@ impl EventHandler for Workshop {
             Err(e) => return Err(e),
         };
         let start = self.meter.as_ref().map(|_| Instant::now());
-        self.render(&g.device, &g.queue, frame.view(), ViewTiming::default())?;
+        self.render(&g.device, &g.queue, frame.view())?;
         let render = start.map(|t| t.elapsed());
         frame.present();
         if let (Some(meter), Some(render)) = (&mut self.meter, render) {

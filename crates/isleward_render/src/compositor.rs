@@ -1,6 +1,6 @@
 use crate::{Camera, OverlayFrame, hud::MaskCursor, parts::GhostView, preview::Guides};
 use bootstarp_render::{
-    GameResult,
+    BootError, GameResult,
     profile::{GpuBatch, Pass},
 };
 use glam::DMat4;
@@ -45,15 +45,53 @@ pub(crate) struct Overlay {
     masks: Storage,
     cursor: MaskCursor,
     data: Vec<Item>,
-    world_draws: Vec<Range<u32>>,
+    world_draws: Vec<(usize, Range<u32>)>,
     split: u32,
-    instances: Storage,
+    instances: Vec<Storage>,
     layout: wgpu::BindGroupLayout,
 }
 struct Storage {
     buffer: wgpu::Buffer,
     bind: wgpu::BindGroup,
 }
+
+fn binding_limit(d: &wgpu::Device) -> u64 {
+    let limits = d.limits();
+    limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size)
+}
+
+// One parent matrix and the ordered animation descriptors precede each draw range.
+fn world_pages(
+    data: &[Item],
+    start: usize,
+    range: Range<u32>,
+    capacity: usize,
+    mut emit: impl FnMut(&[Item], Range<u32>),
+) -> GameResult {
+    let first = range.start as usize;
+    let header = &data[start..first];
+    if header.len() >= capacity {
+        return Err(BootError::Generic(
+            "too many simultaneous construction effects".into(),
+        ));
+    }
+    let mut page = header.to_vec();
+    for items in data[first..range.end as usize].chunks(capacity - header.len()) {
+        page.truncate(header.len());
+        page.extend(items.iter().copied().map(|mut item| {
+            item[2][3] = 0.;
+            if item[0][3] == 1. {
+                item[3][3] -= start as f32;
+            }
+            item
+        }));
+        emit(&page, header.len() as u32..page.len() as u32);
+    }
+    Ok(())
+}
+
 impl Storage {
     fn new(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: u64) -> Self {
         let label = Some("Voxel overlay storage");
@@ -82,12 +120,29 @@ impl Storage {
         mut start: usize,
     ) {
         if self.buffer.size() < bytes.len() as u64 {
-            *self = Self::new(d, layout, bytes.len().next_power_of_two() as u64);
+            let size = (bytes.len().next_power_of_two() as u64).min(binding_limit(d));
+            *self = Self::new(d, layout, size);
             start = 0;
         }
         if start < bytes.len() {
             q.write_buffer(&self.buffer, start as u64, &bytes[start..]);
         }
+    }
+
+    fn write_items(
+        &mut self,
+        d: &wgpu::Device,
+        q: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        items: &[Item],
+    ) {
+        let bytes: Vec<_> = items
+            .iter()
+            .flatten()
+            .flatten()
+            .flat_map(|f| f.to_ne_bytes())
+            .collect();
+        self.write(d, q, layout, &bytes, 0);
     }
 }
 impl Overlay {
@@ -170,7 +225,7 @@ impl Overlay {
             data: Vec::new(),
             world_draws: Vec::new(),
             split: 0,
-            instances: Storage::new(d, &layout, 256 * 1024),
+            instances: vec![Storage::new(d, &layout, 256 * 1024)],
             layout,
         }
     }
@@ -190,12 +245,32 @@ impl Overlay {
                 .push(grid.encode(camera.position, projection, camera.height));
             index
         });
-        self.world_draws.extend(
-            overlays
-                .previews
-                .iter()
-                .map(|preview| preview.encode(camera.position, projection, &mut self.data)),
-        );
+        let capacity = (binding_limit(d) as usize / size_of::<Item>()).min(1 << 24);
+        let mut next = 1;
+        for preview in overlays.previews {
+            let start = self.data.len();
+            let range = preview.encode(camera.position, projection, &mut self.data);
+            if range.is_empty() {
+                self.data.truncate(start);
+            } else if self.data.len() <= capacity / 2 {
+                self.world_draws.push((0, range));
+            } else {
+                world_pages(&self.data, start, range, capacity, |page, draw| {
+                    if next == self.instances.len() {
+                        self.instances.push(Storage::new(
+                            d,
+                            &self.layout,
+                            size_of_val(page) as u64,
+                        ));
+                    }
+                    self.instances[next].write_items(d, q, &self.layout, page);
+                    self.world_draws.push((next, draw));
+                    next += 1;
+                })?;
+                self.data.truncate(start);
+            }
+        }
+        self.instances.truncate(next);
         self.guides = overlays.part.map_or_else(Guides::default, |part| {
             part.encode(
                 camera.position,
@@ -204,7 +279,6 @@ impl Overlay {
                 &mut self.data,
             )
         });
-        self.world_draws.retain(|range| !range.is_empty());
         self.split = self.data.len() as u32;
         if let Some(hud) = overlays.hud {
             hud.encode(&mut self.data)?;
@@ -213,14 +287,12 @@ impl Overlay {
                 self.masks.write(d, q, &self.layout, masks, dirty_from);
             }
         }
-        let bytes: Vec<_> = self
-            .data
-            .iter()
-            .flatten()
-            .flatten()
-            .flat_map(|f| f.to_ne_bytes())
-            .collect();
-        self.instances.write(d, q, &self.layout, &bytes, 0);
+        if self.data.len() > capacity {
+            return Err(BootError::Generic(
+                "overlay guides exceed storage binding".into(),
+            ));
+        }
+        self.instances[0].write_items(d, q, &self.layout, &self.data);
         Ok(())
     }
     pub fn draw(
@@ -262,17 +334,18 @@ impl Overlay {
         });
         if let Some(index) = self.grid_index {
             pass.set_pipeline(&self.grid);
-            pass.set_bind_group(0, &self.instances.bind, &[]);
+            pass.set_bind_group(0, &self.instances[0].bind, &[]);
             pass.draw(0..6, index..index + 1);
         }
         if let Some(ghost) = ghost {
             ghost.composite(&mut pass);
         }
         pass.set_pipeline(&self.world);
-        pass.set_bind_group(0, &self.instances.bind, &[]);
-        for range in &self.world_draws {
+        for (page, range) in &self.world_draws {
+            pass.set_bind_group(0, &self.instances[*page].bind, &[]);
             pass.draw(0..36, range.clone());
         }
+        pass.set_bind_group(0, &self.instances[0].bind, &[]);
         if !self.guides.is_empty() {
             for pipeline in [&self.hidden, &self.visible] {
                 pass.set_pipeline(pipeline);
@@ -295,5 +368,56 @@ impl Overlay {
             pass.set_bind_group(1, &self.masks.bind, &[]);
             pass.draw(0..6, self.split..end);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_preview_rebases_matrix_and_effects_without_losing_cells() {
+        let mut data = vec![[[0.; 4]; 4]; 7];
+        data[4][0][0] = 7.;
+        data[5][2][1] = 0.3;
+        data[6][2][1] = 0.8;
+        for i in 0..11 {
+            let animated = i < 7;
+            let mut item = [[0.; 4]; 4];
+            item[0] = [i as f32, 0., 0., if animated { 1. } else { 2. }];
+            item[2][3] = 4.;
+            item[3] = [
+                257.,
+                1.,
+                0.,
+                if animated {
+                    if i < 3 { 5. } else { 6. }
+                } else {
+                    0.
+                },
+            ];
+            data.push(item);
+        }
+        let mut count = 0;
+        world_pages(&data, 4, 7..18, 7, |page, draw| {
+            assert!(page.len() <= 7);
+            for i in draw {
+                let item = page[i as usize];
+                assert_eq!(item[0][0], count as f32);
+                assert_eq!(page[item[2][3] as usize], data[4]);
+                assert_eq!(item[3][..3], [257., 1., 0.]);
+                if count < 7 {
+                    assert_eq!(
+                        page[item[3][3] as usize],
+                        data[if count < 3 { 5 } else { 6 }]
+                    );
+                } else {
+                    assert_eq!(item[3][3], 0.);
+                }
+                count += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(count, 11);
     }
 }

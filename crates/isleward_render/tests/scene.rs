@@ -1358,6 +1358,101 @@ fn pending_scans_follow_the_parent_obey_occlusion_and_vanish_on_cancel() {
 }
 
 #[test]
+fn grouped_preview_draws_multiple_meshes_and_cursor_with_blocked_tint() {
+    static PANELS: LazyLock<PartDefinitions> = LazyLock::new(|| {
+        PartDefinitions::fixture([
+            ("test:panel", panel_definition()),
+            ("test:triangle", panel_definition()),
+        ])
+        .unwrap()
+    });
+    let mut f = Fixture::with_kind(&PANELS, "test:panel");
+    f.bind();
+    let triangle = PANELS.get("test:triangle").unwrap();
+    let blue = mesh().map(|v| Vertex {
+        color: [0., 0., 1.],
+        ..v
+    });
+    f.scene.register_mesh(&triangle, &blue, &[0, 1, 2]).unwrap();
+    f.camera.position.y = -1.2;
+    f.current(&f.world.snapshot(f.id).unwrap());
+    let cursor = f.install(&[IVec3::X * 3]).install[0].resolve().unwrap();
+    let mut command = f.install(&[-IVec3::X * 3, -IVec3::X]);
+    command
+        .install
+        .push(Placement::new(triangle, IVec3::X, Orientation::default()));
+    f.submit(command);
+    let parts: Vec<_> = f.settle().parts.iter().cloned().collect();
+    assert_eq!(parts.len(), 3);
+    let mut read = f.read_view();
+    let [clear, depth] = read(&f, OverlayFrame::default());
+    let mut draw = |instances: &[isleward_logic::part::PartInstance],
+                    model: Option<&isleward_logic::part::ResolvedPlacement>,
+                    intent| {
+        let mut preview =
+            PartPreview::frames(Pose::IDENTITY, &[], intent).with_instances(f.id, instances);
+        preview.model = model.map(|placement| PreviewModel {
+            parent: f.id,
+            placement,
+        });
+        let [color, z] = read(
+            &f,
+            OverlayFrame {
+                part: Some(preview),
+                ..Default::default()
+            },
+        );
+        assert_eq!(z, depth);
+        color
+    };
+    let mut expected = clear.clone();
+    for placement in parts.iter().map(|p| p.resolved()).chain([&cursor]) {
+        let single = draw(&[], Some(placement), PartIntent::Place);
+        assert!(single != clear);
+        assert!(draw(&[], Some(placement), PartIntent::Blocked) == single);
+        for ((dst, background), pixel) in expected
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(clear.as_chunks::<4>().0)
+            .zip(single.as_chunks::<4>().0)
+        {
+            if pixel != background {
+                assert_eq!(dst, background);
+                *dst = *pixel;
+            }
+        }
+    }
+    assert!(draw(&parts, Some(&cursor), PartIntent::Place) == expected);
+    let blocked = draw(&parts, Some(&cursor), PartIntent::Blocked);
+    let mut blue_pixels = 0;
+    for ((valid, invalid), background) in expected
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(blocked.as_chunks::<4>().0)
+        .zip(clear.as_chunks::<4>().0)
+    {
+        if valid != background && valid[2] > valid[0] {
+            assert!(invalid[0] > invalid[2], "{valid:?} -> {invalid:?}");
+            blue_pixels += 1;
+        }
+    }
+    assert!(blue_pixels > 0);
+    let group_only = draw(&parts, None, PartIntent::Place);
+    assert!(group_only != expected && group_only != clear);
+    let panel = parts
+        .iter()
+        .find(|p| p.kind().same_definition(&f.kind))
+        .unwrap();
+    let mut many = vec![panel.clone(); 1024];
+    many.extend_from_slice(&parts);
+    assert!(draw(&many, None, PartIntent::Place) == group_only);
+    assert!(draw(&[], None, PartIntent::Blocked) == clear);
+    assert_eq!(f.scene.part_stats().instances, 0);
+}
+
+#[test]
 fn model_preview_uses_real_mesh_and_config_without_touching_scene_or_depth() {
     let mut f = Fixture::new();
     f.bind();

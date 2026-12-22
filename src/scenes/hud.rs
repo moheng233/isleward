@@ -132,7 +132,7 @@ pub fn tool_strip(
     placement: (Shape, [f32; 3]),
     accent: Color,
 ) {
-    const NAMES: [&str; 5] = ["空手", "放置", "拆除", "部件", "重力枪"];
+    const NAMES: [&str; 6] = ["空手", "放置", "拆除", "部件", "重力枪", "焊枪"];
     let x = c.view.w / 2.;
     let bar = c.view.h - 78.;
     let width = count as f32 * 144. + 6.;
@@ -159,6 +159,7 @@ pub fn tool_strip(
                     0 => "/",
                     3 => "B",
                     4 => "Q",
+                    5 => "E",
                     _ => "−",
                 },
             );

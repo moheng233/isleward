@@ -72,15 +72,15 @@ impl RenderView {
         let projection = camera
             .view_projection()
             .ok_or_else(|| BootError::Generic("empty viewport".into()))?;
-        let ghost = overlays
+        let ghosts = overlays
             .part
             .as_ref()
-            .and_then(|p| p.model.as_ref())
-            .and_then(|model| {
-                let parent = scene.preview_parent_binding(model.parent)?;
-                let source = scene.assets.ghost_source(model.placement)?;
-                Some((parent, source))
-            });
+            .map(|p| {
+                scene
+                    .assets
+                    .ghosts(p, |id| scene.preview_parent_binding(id))
+            })
+            .unwrap_or_default();
         {
             bootstarp_render::profile_zone!("RenderView.PrepareOverlay");
             self.scans
@@ -113,18 +113,20 @@ impl RenderView {
                 timing,
             );
         }
-        let composite = if ghost.is_some() || !scene.scans.is_empty() {
+        let composite = if !ghosts.is_empty() || !scene.scans.is_empty() {
             bootstarp_render::profile_zone!("RenderView.PartPreview");
             let preview = self.ghost.get_or_insert_with(|| {
                 GhostView::new(device, self.format, scene.voxels.parent_layout())
             });
-            preview.encode_geometry(device, &mut encoder, self.view.gbuffer(), ghost, |pass| {
-                self.scans.draw(pass, &scene.assets, |id| {
-                    scene
-                        .preview_parent_binding(id)
-                        .expect("published scan parent")
+            preview
+                .encode_geometry(device, &mut encoder, self.view.gbuffer(), ghosts, |pass| {
+                    self.scans.draw(pass, &scene.assets, |id| {
+                        scene
+                            .preview_parent_binding(id)
+                            .expect("published scan parent")
+                    })
                 })
-            });
+                .map_err(BootError::Generic)?;
             Some(&*preview)
         } else {
             if let Some(ghost) = &mut self.ghost {

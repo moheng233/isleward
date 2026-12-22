@@ -169,8 +169,15 @@ impl PartDefinition {
         if self.tree.is_some() && orientation != Orientation::default() {
             return Err("tree attachment is fixed; use the local yaw parameter".into());
         }
-        let frame = Frame::new(self.size, orientation);
-        let grip = frame
+        self.attach(target, orientation)
+    }
+
+    pub(super) fn target(&self, at: Attachment) -> IVec3 {
+        at.origin + self.grip(&Frame::new(self.size, at.orientation))
+    }
+
+    fn grip(&self, frame: &Frame) -> IVec3 {
+        frame
             .cells(
                 IVec3::ZERO,
                 CellBox {
@@ -178,11 +185,18 @@ impl PartDefinition {
                     max: self.placement_offset + IVec3::ONE,
                 },
             )
-            .min;
-        if !target.cmpge(IVec3::splat(i32::MIN) + grip).all() {
-            return Err("part origin underflow".into());
-        }
-        let origin = target - grip;
+            .min
+    }
+
+    pub(super) fn attach(
+        &self,
+        target: IVec3,
+        orientation: Orientation,
+    ) -> Result<Attachment, String> {
+        let frame = Frame::new(self.size, orientation);
+        let origin = target
+            .checked_sub(self.grip(&frame))
+            .ok_or("part origin underflow")?;
         if !origin.cmple(IVec3::splat(i32::MAX) - frame.size).all() {
             return Err("part extent overflow".into());
         }

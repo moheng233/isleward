@@ -42,8 +42,9 @@ mod panel;
 mod performance;
 mod physics_replay;
 mod tree;
+mod weld;
 
-const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA";
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA";
 
 enum Mode {
     WindowCheck,
@@ -115,6 +116,7 @@ fn parse_args(
         let capture = match name {
             "--capture-forest" => audit::Capture::Forest,
             "--capture-gravity" => audit::Capture::Gravity,
+            "--capture-weld" => audit::Capture::Weld,
             "--capture-dir" => audit::Capture::Brush,
             "--capture-transactions" => audit::Capture::Transactions,
             "--capture-ao" => audit::Capture::Occlusion,
@@ -165,7 +167,7 @@ pub fn run() -> GameResult {
                 .title(&window_title(aa)),
         )
         .build()?;
-    event::run(config, events, move |ctx| {
+    let make_host = move |ctx: &mut Context| {
         let g = &ctx.gfx;
         let s = g.window.inner_size();
         let mut host = Workshop::with_clock(
@@ -178,9 +180,15 @@ pub fn run() -> GameResult {
             Some(planted),
         );
         host.meter = Some(performance::Meter::default());
-        host.check = window_check.then_some(0);
         host
-    })
+    };
+    if window_check {
+        event::run(config, events, move |ctx| {
+            audit::Window::new(make_host(ctx))
+        })
+    } else {
+        event::run(config, events, make_host)
+    }
 }
 
 #[derive(Default)]
@@ -221,7 +229,6 @@ enum Driver {
 }
 
 struct Workshop {
-    check: Option<u64>,
     trees: Option<tree::Oaks>,
     catalog: Option<fittings::Catalog>,
     parts: fittings::PartTool,
@@ -231,6 +238,8 @@ struct Workshop {
     states: Vec<SpatialSnapshot>,
     brush: Brush,
     held: Option<gravity::Handle>,
+    weld: Option<weld::Selection>,
+    weld_feedback: weld::Feedback,
     camera: Camera,
     debug_camera: bool,
     jump_pending: bool,
@@ -307,14 +316,13 @@ impl Workshop {
         let states = world.snapshots();
         let tick = states[0].tick;
         let mut brush = Brush::default();
-        brush.with_gravity = states[0].player.is_some();
+        brush.physical_tools = states[0].player.is_some();
         let driver = if live {
             Driver::Live(Realtime::start_scene(world))
         } else {
             Driver::Replay(Box::new(world))
         };
         let mut host = Self {
-            check: None,
             trees,
             catalog,
             parts: fittings::PartTool::default(),
@@ -324,6 +332,8 @@ impl Workshop {
             states,
             brush,
             held: None,
+            weld: None,
+            weld_feedback: weld::Feedback::default(),
             camera,
             debug_camera,
             jump_pending: false,
@@ -380,23 +390,31 @@ impl Workshop {
             }
             KeyCode::KeyB if self.captured && self.catalog.is_some() => {
                 self.drop_held()?;
+                self.weld = None;
                 self.brush.cancel();
                 self.brush.tool = Tool::Part;
                 self.parts.removing = false;
                 self.notice = None;
             }
-            KeyCode::KeyQ if self.captured && self.brush.with_gravity => {
+            KeyCode::KeyQ | KeyCode::KeyE if self.captured && self.brush.physical_tools => {
                 self.drop_held()?;
+                self.weld = None;
                 self.brush.cancel();
-                self.brush.tool = if self.brush.tool == Tool::Gravity {
+                let tool = if key == KeyCode::KeyQ {
+                    Tool::Gravity
+                } else {
+                    Tool::Weld
+                };
+                self.brush.tool = if self.brush.tool == tool {
                     Tool::Hand
                 } else {
-                    Tool::Gravity
+                    tool
                 };
                 self.notice = None;
                 self.scroll = PixelScroll::default();
             }
             KeyCode::KeyR if self.brush.tool == Tool::Gravity => {}
+            KeyCode::KeyR if self.brush.tool == Tool::Weld => self.turn_weld(),
             KeyCode::KeyX if self.captured && self.brush.tool == Tool::Part => {
                 self.parts.removing = !self.parts.removing;
                 self.notice = None;
@@ -451,7 +469,7 @@ impl Workshop {
             KeyCode::KeyT
                 if self.captured
                     && !self.brush.dragging()
-                    && !matches!(self.brush.tool, Tool::Part | Tool::Gravity) =>
+                    && matches!(self.brush.tool, Tool::Hand | Tool::Place | Tool::Remove) =>
             {
                 self.edit_oak()?
             }
@@ -533,7 +551,7 @@ impl Workshop {
             }
         };
         if let Driver::Live(live) = &mut self.driver {
-            let queued = live.submit(command).map_err(BootError::Generic)?;
+            let queued = self.weld_feedback.send(live, command)?;
             self.notice = Some((
                 self.tick + 30,
                 if queued {
@@ -556,6 +574,7 @@ impl Workshop {
     fn release_control(&mut self) -> GameResult {
         self.jump_pending = false;
         self.held = None;
+        self.weld = None;
         match &mut self.driver {
             Driver::Live(live) => live.release_control().map_err(BootError::Generic)?,
             Driver::Replay(world) => world.tractor(crate::logic::TractorInput::Release),
@@ -633,7 +652,13 @@ impl Workshop {
 
     fn install(&mut self, states: Vec<SpatialSnapshot>) {
         self.tick = states[0].tick;
-        self.brush.with_gravity = states[0].player.is_some();
+        self.brush.physical_tools = states[0].player.is_some();
+        if let Some(weld) = &self.weld
+            && !weld.valid_in(&states)
+        {
+            self.weld = None;
+            self.notice = Some((self.tick + 70, "源结构已变更，请重新选面"));
+        }
         if states.iter().any(|s| {
             self.states
                 .binary_search_by_key(&s.id, |old| old.id)
@@ -656,10 +681,13 @@ impl Workshop {
         let Driver::Replay(world) = &mut self.driver else {
             return Err(BootError::Generic("cannot seek a live world".into()));
         };
-        world.advance_before(tick).map_err(BootError::Generic)?;
+        let message = self.weld_feedback.advance(world, tick)?;
         let states = world.snapshots();
         self.install(states);
         self.tick = tick;
+        if let Some(text) = message {
+            self.notice = Some((tick + 80, text));
+        }
         Ok(())
     }
 
@@ -675,15 +703,23 @@ impl Workshop {
         if command.is_none() && world.next_tick().checked_sub(1) == Some(tick) {
             return Ok(0);
         }
-        world.advance_before(tick).map_err(BootError::Generic)?;
+        let skipped = self.weld_feedback.advance(world, tick)?;
+        let weld = matches!(command, Some(crate::logic::Command::Weld(_)));
         let mut report = world.step_commands(command).map_err(BootError::Generic)?;
         let states = world.snapshots();
         self.install(states);
-        report
-            .accepted
-            .pop()
-            .map_or(Ok(0), |r| r.map(|a| a.count))
-            .map_err(BootError::Generic)
+        if let Some(text) = self.weld_feedback.settle(&report.outcomes).or(skipped) {
+            self.notice = Some((tick + 80, text));
+        }
+        let Some(result) = report.accepted.pop() else {
+            return Ok(0);
+        };
+        let accepted = result.map_err(BootError::Generic)?;
+        if weld {
+            self.weld_feedback
+                .replay(accepted.transaction.expect("accepted weld"));
+        }
+        Ok(accepted.count)
     }
     fn finish_profile(&self, d: &wgpu::Device, q: &wgpu::Queue) {
         self.target.finish_profile(d, q);
@@ -723,7 +759,7 @@ impl Workshop {
             return Ok(());
         };
         if let Driver::Live(live) = &mut self.driver {
-            if !live.submit(command).map_err(BootError::Generic)? {
+            if !self.weld_feedback.send(live, command)? {
                 self.notice = Some((self.tick + 65, "编辑队列已满，请重试"));
             }
         } else {
@@ -768,6 +804,7 @@ impl Workshop {
     ) -> GameResult<wgpu::SubmissionIndex> {
         bootstarp_render::profile_zone!("Workshop.Render");
         self.prepare(d, q)?;
+        let weld = (self.captured && self.brush.tool == Tool::Weld).then(|| self.weld_aim());
         let scene = self.renderer.as_ref().unwrap();
         bootstarp_render::profile_plot!(
             "Workshop authority revision",
@@ -802,9 +839,14 @@ impl Workshop {
             };
             overlay::Cache::update(&mut self.guides, target, focus, self.catalog.as_ref());
             let guidance = self.guides.as_ref().map(|c| &c.guidance);
-            let grid = preview.grid.or_else(|| guidance?.grid(target.pose));
-            let (selected, editable) =
+            let mut grid = preview.grid.or_else(|| guidance?.grid(target.pose));
+            let (mut selected, editable) =
                 overlay::preview(target, self.tick, &self.brush, preview, guidance);
+            let part = if let Some(aim) = &weld {
+                aim.present(self.weld.as_ref(), target, &mut selected, &mut grid)
+            } else {
+                guidance.and_then(|g| g.preview(target))
+            };
             let mut previews = vec![selected];
             for (other, s) in self.states.iter().enumerate() {
                 if other != index && s.active().len() != 0 {
@@ -832,13 +874,9 @@ impl Workshop {
                 (Tool::Part, None, _) if self.captured => Some("超出操作范围".into()),
                 _ => label.map(str::to_owned),
             };
+            let hint = weld.map(|aim| aim.message().into()).or(hint);
             let state = panel::State::new(self, preview, editable, hint);
-            (
-                previews,
-                grid,
-                guidance.and_then(|g| g.preview(target)),
-                state,
-            )
+            (previews, grid, part, state)
         };
         let reading = self.meter.as_ref().map(|m| m.reading);
         let overlays = OverlayFrame {
@@ -849,6 +887,37 @@ impl Workshop {
         };
         self.target
             .submit(scene, &self.camera, view, ViewTiming::default(), overlays)
+    }
+
+    fn present(&mut self, ctx: &Context) -> GameResult<bool> {
+        if self.camera.view_projection().is_none() {
+            return Ok(false);
+        }
+        let g = &ctx.gfx;
+        let frame = match g.acquire_frame() {
+            Ok(f) => f,
+            Err(BootError::Wgpu(WgpuError::SurfaceTimeout)) => return Ok(false),
+            Err(BootError::Wgpu(WgpuError::SurfaceOccluded)) => {
+                self.reset_meter();
+                return Ok(false);
+            }
+            Err(BootError::Wgpu(WgpuError::SurfaceOutdated | WgpuError::SurfaceLost)) => {
+                self.reset_meter();
+                g.surface.configure(&g.device, &g.config);
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        let start = self.meter.as_ref().map(|_| Instant::now());
+        self.render(&g.device, &g.queue, frame.view())?;
+        let render = start.map(|t| t.elapsed());
+        frame.present();
+        if let (Some(meter), Some(render)) = (&mut self.meter, render) {
+            meter.presented(Instant::now(), render, || {
+                self.renderer.as_ref().unwrap().stats()
+            });
+        }
+        Ok(true)
     }
 }
 
@@ -876,21 +945,25 @@ impl EventHandler for Workshop {
         Ok(false)
     }
     fn update(&mut self, ctx: &mut Context) -> GameResult {
-        if let Some(frame) = self.check {
-            return audit::step(self, ctx, frame);
-        }
         if let Driver::Live(live) = &mut self.driver
             && let Some(publication) = live.poll().map_err(BootError::Generic)?
         {
             self.install(publication.snapshot);
             for receipt in publication.receipts {
+                let weld = self.weld_feedback.receive(receipt.transaction);
                 match receipt.accepted {
+                    Ok(_) if weld => {
+                        self.notice = Some((receipt.tick + Action::Place.duration(), "正在焊接"))
+                    }
                     Ok(n) => self.accepted(n),
                     Err(reason) => {
                         eprintln!("workshop edit rejected: {reason}");
                         self.notice = Some((self.tick + 90, "操作冲突，请检查选区"));
                     }
                 }
+            }
+            if let Some(text) = self.weld_feedback.settle(&publication.outcomes) {
+                self.notice = Some((self.tick + 80, text));
             }
         }
         let control = self.player_control(ctx);
@@ -906,37 +979,7 @@ impl EventHandler for Workshop {
         Ok(())
     }
     fn draw(&mut self, ctx: &mut Context) -> GameResult {
-        if self.camera.view_projection().is_none() {
-            return Ok(());
-        }
-        let g = &ctx.gfx;
-        let frame = match g.acquire_frame() {
-            Ok(f) => f,
-            Err(BootError::Wgpu(WgpuError::SurfaceTimeout)) => return Ok(()),
-            Err(BootError::Wgpu(WgpuError::SurfaceOccluded)) => {
-                self.reset_meter();
-                return Ok(());
-            }
-            Err(BootError::Wgpu(WgpuError::SurfaceOutdated | WgpuError::SurfaceLost)) => {
-                self.reset_meter();
-                g.surface.configure(&g.device, &g.config);
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        let start = self.meter.as_ref().map(|_| Instant::now());
-        self.render(&g.device, &g.queue, frame.view())?;
-        let render = start.map(|t| t.elapsed());
-        frame.present();
-        if let (Some(meter), Some(render)) = (&mut self.meter, render) {
-            meter.presented(Instant::now(), render, || {
-                self.renderer.as_ref().unwrap().stats()
-            });
-        }
-        if let Some(n) = &mut self.check {
-            *n += 1;
-        }
-        Ok(())
+        self.present(ctx).map(drop)
     }
     fn resize_event(&mut self, ctx: &mut Context, w: f32, h: f32) -> GameResult {
         self.reset_meter();
@@ -987,6 +1030,12 @@ impl EventHandler for Workshop {
             self.notice = Some((self.tick + 45, "已取消选区"));
         } else if button == MouseButton::Left && !self.captured {
             self.grab(ctx, true)?;
+        } else if self.captured && self.brush.tool == Tool::Weld {
+            match button {
+                MouseButton::Right => self.select_weld()?,
+                MouseButton::Left => self.cancel_weld(),
+                _ => (),
+            }
         } else if self.captured && self.brush.tool == Tool::Gravity {
             match button {
                 MouseButton::Right => self.start_grab()?,
@@ -1063,6 +1112,7 @@ impl EventHandler for Workshop {
         }
         if steps != 0 && (editing || !pressed) {
             self.notice = None;
+            self.weld = None;
             self.brush
                 .wheel(if editing { steps } else { steps.signum() });
         }
@@ -1098,6 +1148,7 @@ mod tests {
         for flag in [
             "--capture-dir",
             "--capture-gravity",
+            "--capture-weld",
             "--capture-transactions",
             "--capture-ao",
             "--capture-materials",
@@ -1112,6 +1163,7 @@ mod tests {
                 (flag, capture),
                 ("--capture-dir", audit::Capture::Brush)
                     | ("--capture-gravity", audit::Capture::Gravity)
+                    | ("--capture-weld", audit::Capture::Weld)
                     | ("--capture-transactions", audit::Capture::Transactions)
                     | ("--capture-ao", audit::Capture::Occlusion)
                     | ("--capture-materials", audit::Capture::Materials)

@@ -1,6 +1,6 @@
 use super::{Action, IVec3, Modification, Symbol};
 use crate::{
-    logic::{Configuration, SpatialId, StructureCommand},
+    logic::{Configuration, SpatialId, StructureCommand, TransactionId, weld::WeldPreview},
     part::{
         Blocks, CellBox, Directory, MAX_BUCKETS, PartChange, PartDefinitions, PartInstance, PartKey,
     },
@@ -73,6 +73,7 @@ impl Owners {
 
 #[derive(Default, Clone)]
 pub(crate) struct Reservations {
+    pub(crate) export: Option<TransactionId>,
     orders: BTreeMap<u64, Arc<Modification>>,
     migrated: BTreeMap<u64, SpatialId>,
     part_only: BTreeSet<(u64, u64)>,
@@ -95,14 +96,20 @@ impl Reservations {
     }
 
     pub fn reserved(&self, cell: IVec3) -> bool {
-        self.owner.get(&cell.to_array()).is_some() || self.installing_at(cell).is_some()
+        self.export.is_some()
+            || self.owner.get(&cell.to_array()).is_some()
+            || self.installing_at(cell).is_some()
     }
 
     pub fn overlaps(&self, b: CellBox) -> bool {
-        self.owner.any_in(b, |_| true) || self.installs.overlaps(b)
+        self.export.is_some() || self.owner.any_in(b, |_| true) || self.installs.overlaps(b)
     }
 
     pub(crate) fn visit_reserved(&self, bounds: CellBox, mut visit: impl FnMut(IVec3)) {
+        if self.export.is_some() {
+            bounds.cells().for_each(visit);
+            return;
+        }
         self.owner.any_in(bounds, |cell| {
             visit(cell);
             false
@@ -394,8 +401,28 @@ impl Agenda {
             tx.parts.push(PartChange::Install(p));
         }
         let prepared = Prepared::build(config, &[(id, &tx)], None).map_err(|(_, msg)| msg)?;
-        let count = tx.changes.len() + tx.parts.len();
         self.supersede(superseded, &cells);
+        Ok(self.enqueue(id, tx, prepared))
+    }
+
+    pub fn weld(
+        &mut self,
+        config: &mut Configuration,
+        tick: u64,
+        serial: u64,
+        preview: WeldPreview,
+    ) -> Result<usize, String> {
+        let mut tx = Modification::new(tick, Action::Place)?;
+        tx.atomic = true;
+        tx.weld = Some(preview.command);
+        tx.changes = preview.voxels;
+        tx.parts = preview.parts.into_iter().map(PartChange::Install).collect();
+        let prepared = Prepared::build(config, &[(serial, &tx)], None).map_err(|(_, msg)| msg)?;
+        Ok(self.enqueue(serial, tx, prepared))
+    }
+
+    fn enqueue(&mut self, id: u64, tx: Modification, prepared: Prepared) -> usize {
+        let count = tx.changes.len() + tx.parts.len();
         let r = Arc::make_mut(&mut self.reservations);
         if tx.changes.is_empty() {
             r.part_only.insert((tx.due, id));
@@ -418,7 +445,7 @@ impl Agenda {
         }
         r.orders.insert(id, Arc::new(tx));
         self.serial = id;
-        Ok(count)
+        count
     }
 
     /// Brush semantics: skip occupied placement cells, empty removal cells and

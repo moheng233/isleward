@@ -2,7 +2,7 @@ use crate::compositor::Item;
 use glam::{DMat4, DVec3, IVec3, Vec3};
 use isleward_logic::{
     logic::{Pose, SpatialId},
-    part::{CellBox, ResolvedPlacement},
+    part::{CellBox, PartInstance, ResolvedPlacement},
     placement::{Action, Animation, Change},
 };
 use render_view::METERS_PER_VOXEL;
@@ -86,6 +86,7 @@ pub struct PartPreview<'a> {
     pub boxes: &'a [CellBox],
     pub intent: PartIntent,
     pub model: Option<PreviewModel<'a>>,
+    pub(crate) instances: Option<(SpatialId, &'a [PartInstance])>,
     pub anchor: Option<IVec3>,
     pub occupied: &'a [IVec3],
     pub reserved: &'a [IVec3],
@@ -139,11 +140,17 @@ impl<'a> PartPreview<'a> {
             boxes,
             intent,
             model: None,
+            instances: None,
             anchor: None,
             occupied: &[],
             reserved: &[],
             unsupported: &[],
         }
+    }
+
+    pub fn with_instances(mut self, parent: SpatialId, instances: &'a [PartInstance]) -> Self {
+        self.instances = (!instances.is_empty()).then_some((parent, instances));
+        self
     }
 
     pub(crate) fn encode(
@@ -276,6 +283,19 @@ impl VoxelPreview<'_> {
             data.push(bounds(s.min, s.max, s.color, 1, 3.));
         }
         link_ghosts(data, &cells);
+        // The vertex shader clips all six faces of these cubes. Keep their links on the shell.
+        let mut end = first;
+        for index in first..data.len() {
+            let item = &data[index];
+            if item[1][3] == 1. && item[3][..3] == [257.; 3] {
+                continue;
+            }
+            if index != end {
+                data[end] = data[index];
+            }
+            end += 1;
+        }
+        data.truncate(end);
         first as u32..data.len() as u32
     }
 }
@@ -336,6 +356,44 @@ mod tests {
             assert_eq!(data[5 + i][3][i], 1.);
             assert_eq!(data[2 + i][3][(i + 1) % 3], 0.);
         }
+    }
+
+    #[test]
+    fn full_neighbours_hide_only_the_core_of_a_weld_preview() {
+        let mut preview = VoxelPreview {
+            pose: Pose::IDENTITY,
+            animations: vec![],
+            ghosts: vec![],
+            selection: None,
+        };
+        for z in -1..=1 {
+            for y in -1..=1 {
+                for x in -1..=1 {
+                    preview.ghosts.push(Ghost {
+                        cell: IVec3::new(x, y, z),
+                        shape: Shape::Full,
+                        color: [1.; 3],
+                    });
+                }
+            }
+        }
+        let mut data = Vec::new();
+        assert_eq!(
+            preview.encode(DVec3::ZERO, DMat4::IDENTITY, &mut data),
+            1..27
+        );
+        assert_eq!(data[14][3][0], 1.);
+        let slope = Shape::solids()
+            .into_iter()
+            .find(|s| *s != Shape::Full)
+            .unwrap();
+        preview.ghosts[14].shape = slope;
+        data.clear();
+        assert_eq!(
+            preview.encode(DVec3::ZERO, DMat4::IDENTITY, &mut data),
+            1..28
+        );
+        assert_eq!(data[14][3][0], 1. + 256. * slope.as_u8() as f32);
     }
 
     #[test]

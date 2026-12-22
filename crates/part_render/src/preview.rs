@@ -47,7 +47,7 @@ impl PreviewPipeline {
         self.upload(device, std::slice::from_ref(instance), pieces)
     }
 
-    fn upload(
+    pub fn upload(
         &self,
         device: &wgpu::Device,
         data: &[Instance],

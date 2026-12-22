@@ -13,6 +13,7 @@ pub(super) enum Tool {
     Remove,
     Part,
     Gravity,
+    Weld,
 }
 
 pub(super) fn mounting_face(normal: IVec3) -> Option<(usize, Face)> {
@@ -144,7 +145,7 @@ pub(super) struct Preview {
 #[derive(Default)]
 pub(super) struct Brush {
     pub tool: Tool,
-    pub with_gravity: bool,
+    pub physical_tools: bool,
     pub plane: Plane,
     pub material: usize,
     pub form: Form,
@@ -211,11 +212,12 @@ impl Brush {
             Tool::Remove,
             Tool::Part,
             Tool::Gravity,
+            Tool::Weld,
         ];
-        let count = if self.with_gravity {
+        let count = if self.physical_tools {
             tools.len()
         } else {
-            tools.len() - 1
+            Tool::Gravity as usize
         };
         self.tool = tools[(self.tool as i32 + step).rem_euclid(count as i32) as usize];
     }
@@ -223,7 +225,7 @@ impl Brush {
         if let Some(drag) = &self.drag {
             return (drag.owner == state.id).then_some(drag.contact);
         }
-        if matches!(self.tool, Tool::Hand | Tool::Part | Tool::Gravity) {
+        if !matches!(self.tool, Tool::Place | Tool::Remove) {
             return None;
         }
         let (origin, dir) = state.pose.local_ray(cam.position, cam.forward());
@@ -308,7 +310,7 @@ impl Brush {
         self.cancel();
         let r = preview.area.filter(|r| r.volume() <= MAX_CELLS)?;
         let action = match self.tool {
-            Tool::Hand | Tool::Part | Tool::Gravity => return None,
+            Tool::Hand | Tool::Part | Tool::Gravity | Tool::Weld => return None,
             Tool::Place => Action::Place,
             Tool::Remove => Action::Dismantle,
         };

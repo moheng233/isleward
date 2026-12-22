@@ -196,6 +196,28 @@ impl PartInstance {
         self.resolved.supported_on(|cell| model.symbol_at(cell))
     }
 
+    pub fn resolved(&self) -> &ResolvedPlacement {
+        &self.resolved
+    }
+
+    pub(crate) fn relocated(
+        &self,
+        orientation: Orientation,
+        cell: impl Fn(IVec3) -> Option<IVec3>,
+    ) -> Result<Self, String> {
+        let geometry = self.geometry();
+        let target = cell(geometry.target(self.attachment())).ok_or("part target overflow")?;
+        let at = geometry.attach(target, orientation)?;
+        let support = self
+            .support()
+            .map(|p| cell(p).ok_or("part support overflow"))
+            .transpose()?;
+        let mut moved = self.clone();
+        moved.resolved.at = at;
+        moved.resolved.support = support;
+        Ok(moved)
+    }
+
     pub fn support(&self) -> Option<IVec3> {
         self.resolved.support
     }

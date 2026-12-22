@@ -1,25 +1,71 @@
-use super::{Assets, instance, tree};
-use isleward_logic::part::{ResolvedPlacement, TreeConfig};
-use part_render::{Instance, Instances, Mesh, PieceEncoding, PreviewPipeline};
+use super::{Asset, Assets, instance, tree};
+use crate::preview::{PartIntent, PartPreview};
+use isleward_logic::{
+    logic::SpatialId,
+    part::{ResolvedPlacement, TreeConfig},
+};
+use part_render::{Instance, Instances, PieceEncoding, PreviewPipeline};
 use render_view::GBuffer;
+use std::collections::BTreeMap;
 
-pub(crate) struct GhostSource<'a> {
-    mesh: &'a Mesh,
-    encoding: Option<PieceEncoding>,
-    key: InstanceKey,
+struct Source<'a> {
+    parent: &'a wgpu::BindGroup,
+    asset: &'a Asset,
+    keys: Vec<InstanceKey>,
+}
+
+#[derive(Default)]
+pub(crate) struct Ghosts<'a> {
+    groups: BTreeMap<(SpatialId, usize), Source<'a>>,
+    blocked: bool,
+}
+
+impl Ghosts<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
 }
 
 impl Assets {
-    pub fn ghost_source(&self, placement: &ResolvedPlacement) -> Option<GhostSource<'_>> {
-        let asset = &self.meshes[self.mesh_index(placement.kind())?];
-        Some(GhostSource {
-            mesh: &asset.levels.first()?.mesh,
-            encoding: asset.layout.encoding(),
-            key: InstanceKey {
+    pub fn ghosts<'a>(
+        &'a self,
+        preview: &PartPreview<'_>,
+        binding: impl Fn(SpatialId) -> Option<&'a wgpu::BindGroup>,
+    ) -> Ghosts<'a> {
+        let mut ghosts = Ghosts {
+            blocked: preview.intent == PartIntent::Blocked
+                && preview
+                    .instances
+                    .is_some_and(|(_, parts)| !parts.is_empty()),
+            ..Default::default()
+        };
+        let mut push = |id, parent: &'a wgpu::BindGroup, placement: &ResolvedPlacement| {
+            let Some(index) = self.mesh_index(placement.kind()) else {
+                return;
+            };
+            let source = ghosts.groups.entry((id, index)).or_insert_with(|| Source {
+                parent,
+                asset: &self.meshes[index],
+                keys: Vec::new(),
+            });
+            source.keys.push(InstanceKey {
                 data: instance(placement.origin_vertex(), placement.orientation()),
                 tree: placement.tree_config(),
-            },
-        })
+            });
+        };
+        if let Some(model) = &preview.model
+            && let Some(parent) = binding(model.parent)
+        {
+            push(model.parent, parent, model.placement);
+        }
+        if let Some((id, instances)) = preview.instances
+            && let Some(parent) = binding(id)
+        {
+            for part in instances {
+                push(id, parent, part.resolved());
+            }
+        }
+        ghosts
     }
 }
 
@@ -29,34 +75,35 @@ pub(super) struct InstanceKey {
     pub tree: Option<TreeConfig>,
 }
 
-struct Model {
-    pipeline: PreviewPipeline,
-    encoding: Option<PieceEncoding>,
-    cached: Option<(InstanceKey, Option<Instances>)>,
+struct Batch {
+    pipeline: usize,
+    keys: Vec<InstanceKey>,
+    instances: Instances,
 }
 
-impl Model {
-    fn prepare(
-        &mut self,
+impl Batch {
+    fn new(
         device: &wgpu::Device,
-        key: InstanceKey,
-    ) -> Option<(&PreviewPipeline, &Instances)> {
-        if self.cached.as_ref().is_none_or(|(old, _)| *old != key) {
-            let instances = self.upload(device, &key);
-            self.cached = Some((key, instances));
-        }
-        Some((&self.pipeline, self.cached.as_ref()?.1.as_ref()?))
-    }
-
-    fn upload(&self, device: &wgpu::Device, key: &InstanceKey) -> Option<Instances> {
+        renderer: &PreviewPipeline,
+        pipeline: usize,
+        keys: &[InstanceKey],
+    ) -> Result<Self, String> {
+        let data: Vec<_> = keys.iter().map(|key| key.data).collect();
         let mut pieces = Vec::new();
-        let palette = if let Some(config) = key.tree {
-            tree::append(config, &mut pieces).ok()?;
+        let palette = if keys[0].tree.is_some() {
+            pieces.reserve(keys.len() * tree::PIECES);
+            for key in keys {
+                tree::append(key.tree.ok_or("missing preview tree config")?, &mut pieces)?;
+            }
             Some((tree::PIECES as u32, pieces.as_slice()))
         } else {
             None
         };
-        self.pipeline.instances(device, &key.data, palette).ok()
+        Ok(Self {
+            pipeline,
+            keys: keys.to_vec(),
+            instances: renderer.upload(device, &data, palette)?,
+        })
     }
 }
 
@@ -110,7 +157,9 @@ impl Targets {
 pub(crate) struct GhostView {
     composite: wgpu::RenderPipeline,
     parent_layout: wgpu::BindGroupLayout,
-    models: Vec<Model>,
+    pipelines: Vec<(Option<PieceEncoding>, PreviewPipeline)>,
+    batches: Vec<Batch>,
+    blocked: bool,
     targets: Option<Targets>,
 }
 
@@ -123,13 +172,16 @@ impl GhostView {
         Self {
             composite: composite_pipeline(device, format),
             parent_layout: parent_layout.clone(),
-            models: Vec::new(),
+            pipelines: Vec::new(),
+            batches: Vec::new(),
+            blocked: false,
             targets: None,
         }
     }
 
     pub fn release_targets(&mut self) {
         self.targets = None;
+        self.batches.clear();
     }
 
     pub fn prepare_pipeline(
@@ -137,15 +189,14 @@ impl GhostView {
         device: &wgpu::Device,
         encoding: Option<PieceEncoding>,
     ) -> Option<usize> {
-        if let Some(slot) = self.models.iter().position(|m| m.encoding == encoding) {
+        if let Some(slot) = self.pipelines.iter().position(|p| p.0 == encoding) {
             return Some(slot);
         }
-        self.models.push(Model {
-            pipeline: PreviewPipeline::new(device, &self.parent_layout, encoding)?,
+        self.pipelines.push((
             encoding,
-            cached: None,
-        });
-        Some(self.models.len() - 1)
+            PreviewPipeline::new(device, &self.parent_layout, encoding)?,
+        ));
+        Some(self.pipelines.len() - 1)
     }
 
     pub fn encode_geometry(
@@ -153,9 +204,10 @@ impl GhostView {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         gbuffer: &GBuffer,
-        cursor: Option<(&wgpu::BindGroup, GhostSource<'_>)>,
+        ghosts: Ghosts<'_>,
         draw_scans: impl FnOnce(&mut wgpu::RenderPass<'_>),
-    ) {
+    ) -> Result<(), String> {
+        self.blocked = ghosts.blocked;
         if self
             .targets
             .as_ref()
@@ -182,19 +234,48 @@ impl GhostView {
                 ..Default::default()
             });
             draw_scans(&mut pass);
-            if let Some((parent, source)) = cursor
-                && let Some(i) = self.prepare_pipeline(device, source.encoding)
-                && let Some((pipeline, instances)) = self.models[i].prepare(device, source.key)
-            {
-                pipeline.draw(&mut pass, parent, source.mesh, instances);
+            self.draw_models(device, &mut pass, ghosts)
+        }
+    }
+
+    fn draw_models(
+        &mut self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        ghosts: Ghosts<'_>,
+    ) -> Result<(), String> {
+        let mut slot = 0;
+        for source in ghosts.groups.values() {
+            let pipeline = self
+                .prepare_pipeline(device, source.asset.layout.encoding())
+                .ok_or("device limits do not support part previews")?;
+            let renderer = &self.pipelines[pipeline].1;
+            for keys in source.keys.chunks(1024) {
+                match self.batches.get_mut(slot) {
+                    Some(b) if b.pipeline == pipeline && b.keys == keys => (),
+                    Some(b) => *b = Batch::new(device, renderer, pipeline, keys)?,
+                    None => self
+                        .batches
+                        .push(Batch::new(device, renderer, pipeline, keys)?),
+                }
+                renderer.draw(
+                    pass,
+                    source.parent,
+                    &source.asset.levels[0].mesh,
+                    &self.batches[slot].instances,
+                );
+                slot += 1;
             }
         }
+        self.batches.truncate(slot);
+        Ok(())
     }
 
     pub fn composite(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.composite);
         pass.set_bind_group(0, &self.targets.as_ref().unwrap().composite, &[]);
-        pass.draw(0..3, 0..1);
+        let intent = u32::from(self.blocked);
+        pass.draw(0..3, intent..intent + 1);
     }
 }
 
@@ -230,13 +311,18 @@ fn composite_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgp
 @group(0) @binding(1) var ghost_depth: texture_depth_2d;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
-    return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
+struct Vertex {
+    @builtin(position) position: vec4f,
+    @location(0) @interpolate(flat) blocked: u32,
 }
 
-@fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
-    let p = vec2i(pixel.xy);
+@vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) blocked: u32) -> Vertex {
+    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    return Vertex(vec4f(corner * 2.0 - 1.0, 0.0, 1.0), blocked);
+}
+
+@fragment fn fs_main(v: Vertex) -> @location(0) vec4f {
+    let p = vec2i(v.position.xy);
     let color = textureLoad(ghost_color, p, 0);
     if color.a == 0.0 {
         discard;
@@ -248,8 +334,10 @@ fn composite_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgp
         if occluded { discard; }
         return color;
     }
+    let warning = vec3f(1., 0.018, 0.036);
+    let tint = select(color.rgb, mix(color.rgb, warning, 0.78), v.blocked != 0u);
     if occluded {
-        return vec4f(color.rgb, 0.07);
+        return vec4f(tint, 0.07);
     }
     let last = vec2i(textureDimensions(ghost_color)) - 1;
     let ex = vec2i(1, 0);
@@ -259,9 +347,10 @@ fn composite_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgp
                  + textureLoad(ghost_color, max(p-ey, vec2i(0)), 0).a
                  + textureLoad(ghost_color, min(p+ey, last), 0).a;
     if coverage < 4.0 {
-        return vec4f(mix(color.rgb, vec3f(0.25, 1., 0.88), 0.83), 0.83);
+        let rim = select(vec3f(0.25, 1., 0.88), warning, v.blocked != 0u);
+        return vec4f(mix(tint, rim, 0.83), 0.83);
     }
-    return vec4f(color.rgb, 0.4);
+    return vec4f(tint, 0.4);
 }
 "#
             .into(),

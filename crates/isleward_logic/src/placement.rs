@@ -36,6 +36,7 @@ pub struct Change {
 pub struct Modification {
     action: Action,
     atomic: bool,
+    pub(crate) weld: Option<crate::logic::weld::WeldCommand>,
     start: u64,
     due: u64,
     changes: Vec<Change>,
@@ -63,6 +64,7 @@ impl Modification {
         Ok(Self {
             action,
             atomic: false,
+            weld: None,
             start,
             due: start
                 .checked_add(action.duration())

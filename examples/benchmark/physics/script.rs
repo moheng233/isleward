@@ -133,7 +133,7 @@ impl Script {
             let (id, action, count) = match c {
                 Command::Brush(c) => (c.target, c.action, c.cells.len()),
                 Command::Structure(c) => (c.target, c.action, c.install.len()),
-                Command::Cancel(_) => unreachable!(),
+                Command::Weld(_) | Command::Cancel(_) => unreachable!(),
             };
             let revision = self
                 .states

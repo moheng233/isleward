@@ -25,6 +25,7 @@ mod physics;
 pub mod pick;
 pub mod realtime;
 mod state;
+pub mod weld;
 
 pub use physics::tractor::{Grip, TractorInput};
 use physics::{Physics, Rigid};
@@ -136,6 +137,7 @@ pub struct StructureCommand {
 pub enum Command {
     Brush(EditCommand),
     Structure(StructureCommand),
+    Weld(weld::WeldCommand),
     Cancel(TransactionId),
 }
 
@@ -378,6 +380,11 @@ impl LogicWorld {
         let Some(mut entity) = self.entities.remove(&id) else {
             return false;
         };
+        for (serial, order) in entity.agenda.reservations.iter() {
+            if let Some(weld) = order.weld {
+                self.release_source(weld, TransactionId { target: id, serial });
+            }
+        }
         entity.schedule(&mut self.editing, id, None);
         entity.simulation.parts.detach_all(id, &mut self.checks);
         if entity.simulation.rigid.is_some() {
@@ -427,6 +434,7 @@ impl LogicWorld {
         let target = match &command {
             Command::Brush(c) => c.target,
             Command::Structure(c) => c.target,
+            Command::Weld(c) => return self.accept_weld(*c),
             Command::Cancel(id) => self
                 .entities
                 .iter()
@@ -441,6 +449,9 @@ impl LogicWorld {
             .entities
             .get_mut(&target)
             .ok_or("unknown spatial entity")?;
+        if entity.agenda.reservations.export.is_some() {
+            return Err("weld source reserved".into());
+        }
         if entity.simulation.rigid.is_some() {
             self.physics.check_input(
                 target,
@@ -452,7 +463,9 @@ impl LogicWorld {
         let agenda = &mut entity.agenda;
         agenda.sequence_after(self.order_serial);
         let cancelling = matches!(&command, Command::Cancel(_));
+        let mut release = None;
         let count = match command {
+            Command::Weld(_) => unreachable!(),
             Command::Brush(c) => agenda.request(
                 &entity.config,
                 self.next_tick,
@@ -471,6 +484,11 @@ impl LogicWorld {
                 if agenda.reservations.origin(id.serial, target) != id.target {
                     return Err("foreign transaction".into());
                 }
+                release = agenda
+                    .reservations
+                    .order(id.serial)
+                    .and_then(|tx| tx.weld)
+                    .map(|w| (w, id));
                 agenda.cancel(id.serial)?;
                 outcomes.push(Outcome::Cancelled(id));
                 0
@@ -489,6 +507,9 @@ impl LogicWorld {
         if count != 0 || cancelling {
             self.order_serial = agenda.serial();
             entity.schedule(&mut self.editing, target, Some(self.next_tick));
+        }
+        if let Some((weld, ticket)) = release {
+            self.release_source(weld, ticket);
         }
         Ok(Acceptance { transaction, count })
     }

@@ -3,6 +3,52 @@ use super::*;
 use bootstarp_render::{GraphicsOptions, OffscreenDevice};
 use capture::{CaptureTarget, FORMAT, FrameReadbacks, HEIGHT, WIDTH};
 mod gravity_check;
+mod weld_check;
+
+// Only the script sends input to the workshop; real focus and pointer events can interleave draws.
+pub(super) struct Window {
+    host: Workshop,
+    frame: u64,
+    awaiting_present: bool,
+}
+
+impl Window {
+    pub fn new(host: Workshop) -> Self {
+        Self {
+            host,
+            frame: 0,
+            awaiting_present: false,
+        }
+    }
+}
+
+impl EventHandler for Window {
+    fn update(&mut self, ctx: &mut Context) -> GameResult {
+        if !self.awaiting_present {
+            ctx.mouse = Default::default();
+            ctx.keyboard = Default::default();
+            step(&mut self.host, ctx, self.frame)?;
+            self.awaiting_present = true;
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, ctx: &mut Context) -> GameResult {
+        if self.host.present(ctx)? {
+            self.frame += 1;
+            self.awaiting_present = false;
+        }
+        Ok(())
+    }
+
+    fn resize_event(&mut self, ctx: &mut Context, w: f32, h: f32) -> GameResult {
+        self.host.resize_event(ctx, w, h)
+    }
+
+    fn quit_event(&mut self, ctx: &mut Context) -> GameResult<bool> {
+        self.host.quit_event(ctx)
+    }
+}
 
 fn brush_preview(
     host: &Workshop,
@@ -47,7 +93,7 @@ fn check_revision(h: &Workshop, expected: u64) {
 }
 
 // Drive application callbacks, never synthesise OS input or grab the user's cursor.
-pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
+fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
     let Driver::Replay(world) = &h.driver else {
         return Err(BootError::Generic("window check requires replay".into()));
     };
@@ -318,7 +364,8 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             };
             gravity::practice_crate(world).map_err(BootError::Generic)?;
         }
-        310.. => gravity_check::window(h, ctx, n - 310)?,
+        310..=343 => weld_check::window(h, ctx, n - 310)?,
+        360.. => gravity_check::window(h, ctx, n - 360)?,
         _ => {}
     }
     h.advance(tick)?;
@@ -329,6 +376,7 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
 pub(super) enum Capture {
     Forest,
     Gravity,
+    Weld,
     Brush,
     Transactions,
     Occlusion,
@@ -428,7 +476,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         h.finish_profile(d, q);
         return reads.finish_sync(d).map_err(|e| capture_error(&e));
     }
-    let mut h = if matches!(mode, Capture::Gravity) {
+    let mut h = if matches!(mode, Capture::Gravity | Capture::Weld) {
         let mut planted =
             tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?;
         initialize_live_physics(&mut planted.world).map_err(BootError::Generic)?;
@@ -475,6 +523,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     if !matches!(mode, Capture::Brush) {
         match mode {
             Capture::Gravity => gravity_check::replay(&mut h, draw)?,
+            Capture::Weld => weld_check::replay(&mut h, draw)?,
             Capture::Occlusion => occlusion_replay(&mut h, draw)?,
             Capture::Transactions => transaction_replay(&mut h, draw)?,
             Capture::Materials => material_replay(&mut h, draw)?,

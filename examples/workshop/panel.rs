@@ -10,6 +10,7 @@ use performance::Reading;
 const HOVER: Color = [0.075, 0.155, 0.20, 1.];
 const CORAL: Color = [1., 0.28, 0.12, 1.];
 const BEAM: Color = [0.11, 0.78, 1., 1.];
+const AMBER: Color = [1., 0.65, 0.14, 1.];
 const BLACK: Color = [0.003, 0.009, 0.014, 0.73];
 const LIBRARY_WIDTH: f32 = 780.;
 const LIBRARY_HEIGHT: f32 = 452.;
@@ -83,7 +84,8 @@ pub(super) struct State {
     captured: bool,
     forest: bool,
     player: bool,
-    gravity: bool,
+    physical_tools: bool,
+    weld: Option<(u8, u64, usize)>,
     sight: Option<Sight>,
     part: Option<fittings::Kind>,
     spin: Spin,
@@ -146,8 +148,12 @@ impl State {
             },
             captured: h.captured,
             forest: h.trees.as_ref().is_some_and(|o| o.close_up.is_none()),
-            player: b.with_gravity && !h.debug_camera,
-            gravity: b.with_gravity,
+            player: b.physical_tools && !h.debug_camera,
+            physical_tools: b.physical_tools,
+            weld: h.weld.as_ref().and_then(|w| {
+                let s = h.states.iter().find(|s| s.id == w.source.entity)?;
+                Some((w.turns, s.voxels.occupied_voxels(), s.parts.len()))
+            }),
             sight,
             part: h.catalog.as_ref().map(|_| h.parts.selected),
             spin: h.parts.spin,
@@ -592,6 +598,8 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
         CORAL
     } else if b.tool == Tool::Gravity {
         BEAM
+    } else if b.tool == Tool::Weld {
+        AMBER
     } else {
         TEAL
     };
@@ -623,14 +631,14 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
             y + 15.,
             16.,
             WHITE,
-            "WASD 移动    空格 跳跃    Shift 奔跑    Q 重力枪",
+            "WASD 移动    空格 跳跃    Shift 奔跑    Q 重力枪    E 焊枪",
         );
     } else {
         hud::flight_hint(c);
     }
     let help = match b.tool {
         Tool::Hand if b.player => {
-            "Q 重力枪   B 部件   H 林岛   T 种树或移除   滚轮切换工具   Esc 释放"
+            "Q 重力枪   E 焊枪   B 部件   H 林岛   T 种树或移除   滚轮切换工具   Esc 释放"
         }
         Tool::Hand if b.forest => {
             "B 部件工具   H 林岛   T 种树或移除   滚轮切换工具   R 复位   Esc 释放"
@@ -646,13 +654,17 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
             "松开右键放下    滚轮调距    按住 R 移动鼠标旋转    左键发射"
         }
         Tool::Gravity => "按住右键抓取    左键推射    滚轮切换工具    Q 收起",
+        Tool::Weld if b.weld.is_some() => {
+            "右键确认焊接    R 绕目标面旋转 90°    左键取消选面    E 收起"
+        }
+        Tool::Weld => "右键选择独立结构的体素面    滚轮切换工具    E 收起",
     };
     hud::tool_strip(
         c,
         help,
         b.tool as usize,
-        if b.gravity {
-            5
+        if b.physical_tools {
+            6
         } else if b.part.is_some() {
             4
         } else {
@@ -664,7 +676,30 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
         ),
         accent,
     );
-    if b.tool == Tool::Part {
+    if b.tool == Tool::Weld {
+        let left = w - 272.;
+        c.rect([left, 22., 250., 82.], INK, 7.);
+        if let Some((turns, cells, parts)) = b.weld {
+            c.text(left + 15., 45., 17., accent, "02   贴合目标面");
+            c.right(
+                w - 37.,
+                45.,
+                18.,
+                WHITE,
+                &format!("{}°", u16::from(turns) * 90),
+            );
+            c.text(
+                left + 15.,
+                79.,
+                16.,
+                MUTED,
+                &format!("{cells} 格    {parts} 个部件"),
+            );
+        } else {
+            c.text(left + 15., 45., 17., accent, "01   选择源面");
+            c.text(left + 15., 79., 16., MUTED, "整件结构将并入目标网格");
+        }
+    } else if b.tool == Tool::Part {
         c.rect([w - 224., 22., 202., 82.], INK, 7.);
         c.text(
             w - 209.,
@@ -733,6 +768,7 @@ mod tests {
             include_str!("panel.rs"),
             include_str!("forest.rs"),
             include_str!("gravity.rs"),
+            include_str!("weld.rs"),
             include_str!("fittings.rs"),
             include_str!("../../src/scenes/hud.rs")
         )
@@ -810,7 +846,8 @@ mod tests {
             captured: true,
             forest: false,
             player: false,
-            gravity: false,
+            physical_tools: false,
+            weld: None,
             sight: None,
             part: None,
             spin: Spin::Deg0,

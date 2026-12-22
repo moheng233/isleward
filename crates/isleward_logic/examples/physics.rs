@@ -244,7 +244,7 @@ impl Replay<'_> {
         let (id, action, count) = match &command {
             Command::Brush(c) => (c.target, c.action, c.cells.len()),
             Command::Structure(c) => (c.target, c.action, c.install.len()),
-            Command::Cancel(_) => unreachable!(),
+            Command::Weld(_) | Command::Cancel(_) => unreachable!(),
         };
         let revision = self.world.snapshot(id).unwrap().structure_revision;
         let due = self.world.next_tick() + action.duration();

@@ -117,7 +117,11 @@ pub(super) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult 
         77 => {
             assert!(load(h).grip.is_none() && load(h).linear.dot(h.camera.forward()) > 14.);
             h.mouse_wheel_event(ctx, 0., 1.)?;
+            assert_eq!(h.brush.tool, Tool::Weld);
+            h.mouse_wheel_event(ctx, 0., 1.)?;
             assert_eq!(h.brush.tool, Tool::Hand);
+            h.mouse_wheel_event(ctx, 0., -1.)?;
+            assert_eq!(h.brush.tool, Tool::Weld);
             h.mouse_wheel_event(ctx, 0., -1.)?;
             assert_eq!(h.brush.tool, Tool::Gravity);
             h.press_key(ctx, KeyQ, false)?;

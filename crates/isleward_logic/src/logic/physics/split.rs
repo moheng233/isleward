@@ -25,16 +25,19 @@ impl Partition {
         physics: &Physics,
     ) -> Result<Self, String> {
         let source = entity.simulation.rigid.as_ref().unwrap();
-        let blocked = |shape: &Collider| {
-            obstructed(
-                id,
-                source.body.pose,
-                physics.player,
-                &physics.projection,
-                shape,
-            )
-        };
         let order = entity.agenda.reservations.order(serial).unwrap();
+        // A weld checks the entire moved collision set, excluding the retiring source.
+        let weld = order.weld;
+        let blocked = |shape: &Collider| {
+            weld.is_none()
+                && obstructed(
+                    id,
+                    source.body.pose,
+                    physics.player,
+                    &physics.projection,
+                    shape,
+                )
+        };
         for change in order.part_changes() {
             if let PartChange::Install(p) = change
                 && p.collision().any(|b| blocked(&part_shape(b)))
@@ -46,10 +49,13 @@ impl Partition {
             entity
                 .agenda
                 .project(&entity.config, serial, |cell, symbol| {
-                    cell_colliders(cell, symbol).iter().any(blocked)
+                    weld.is_none() && cell_colliders(cell, symbol).iter().any(blocked)
                 })?;
         let version = config.voxels.snapshot();
         let topology = Topology::compile(&version, Some(&source.topology));
+        if weld.is_some() && topology.len() != 1 {
+            return Err("weld must produce one connected grid".into());
+        }
         if topology.is_empty() {
             if source.body.prescribed
                 || !config.parts.current.is_empty()
@@ -193,6 +199,10 @@ fn order_owner(
     tx: &Modification,
     keep: usize,
 ) -> Result<usize, String> {
+    if tx.weld.is_some() {
+        // The selected face is version-bound; the weld will fail its recheck after this split.
+        return Ok(keep);
+    }
     let mut owner = None;
     let mut claim = |candidate| {
         if owner
@@ -271,22 +281,34 @@ impl LogicWorld {
         let mut relocated = BTreeMap::new();
         for (_, serial, original) in due {
             let id = relocated.get(&serial).copied().unwrap_or(original);
-            let e = self.entities.get_mut(&id).unwrap();
+            let e = &self.entities[&id];
             let tx = TransactionId {
                 target: e.agenda.reservations.origin(serial, id),
                 serial,
             };
-            let plan = match Partition::build(id, e, serial, self.last_id, &self.physics) {
+            let weld = e.agenda.reservations.order(serial).unwrap().weld;
+            let checked = weld.map_or(Ok(()), |w| self.check_weld(w, tx));
+            let e = self.entities.get_mut(&id).unwrap();
+            let plan = match checked
+                .and_then(|()| Partition::build(id, e, serial, self.last_id, &self.physics))
+            {
                 Ok(p) => p,
                 Err(reason) => {
                     e.agenda.rejected += 1;
                     e.agenda.finish_order(serial, |_| {});
+                    if let Some(weld) = weld {
+                        self.release_source(weld, tx);
+                    }
                     outcomes.push(Outcome::Rejected(tx, reason));
                     continue;
                 }
             };
             // All fallible work, including every destination index, precedes this hand-off.
             let mut e = self.entities.remove(&id).unwrap();
+            if let Some(weld) = weld {
+                self.consume_source(weld, &mut e);
+                changed.remove(&weld.source.entity);
+            }
             e.agenda.finish_order(serial, |key| {
                 e.simulation.parts.detach(id, key, &mut self.checks)
             });

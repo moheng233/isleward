@@ -2,7 +2,7 @@
 
 2026-12-22 · [原生游戏内核](docs/GAME_CORE.md) · [四域与两个运行世界](docs/DESIGN.md#logic-domains) · [定义与实体](docs/CONTENT.md) · [专用物理路线](#physics-roadmap) · [玩家术式](docs/SPELLS.md) · [复测入口](#workshop) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
 
-**多岛工坊：** `cargo run --locked --release --example workshop`。左键捕获鼠标，`WASD` 行走，`Shift` 奔跑，空格跳跃，`F4` 切换玩家与调试自由相机。按 `Q` 使用[重力枪](#workshop-gravity)，出生点右前方有一个可搬运的橙色绑带箱。中央甲板、六座草岛和林岛各自是独立空间实体。草岛共 23 棵[原版橡树](crates/isleward_defs/src/lib.rs#L37-L52)，林岛另有 118 棵。按 `B` 使用[部件工具](#workshop-parts)，`H` 切到林岛调试视点，原地再按一次进入林间空地。`--tree` 进入[单树近景](#first-tree)。[五档实测](#forest)覆盖一至十万棵，保留无树工坊与全精度编码对照。
+**多岛工坊：** `cargo run --locked --release --example workshop`。左键捕获鼠标，`WASD` 行走，`Shift` 奔跑，空格跳跃，`F4` 切换玩家与调试自由相机。出生点右前方的橙色绑带箱可按 `Q` 用[重力枪](#workshop-gravity)搬运，或按 `E` 用[焊枪](#workshop-weld)并入甲板。中央甲板、六座草岛和林岛各自是独立空间实体。草岛共 23 棵[原版橡树](crates/isleward_defs/src/lib.rs#L37-L52)，林岛另有 118 棵。按 `B` 使用[部件工具](#workshop-parts)，`H` 切到林岛调试视点，原地再按一次进入林间空地。`--tree` 进入[单树近景](#first-tree)。[五档实测](#forest)覆盖一至十万棵，保留无树工坊与全精度编码对照。
 
 工坊默认开启[部件几何 LOD](#part-lod)，沿用 16 m 实例页以限制单次编辑上传。十万棵隔离负载的近景 GPU p50 从 22.155 降至 12.811 ms，全景从 66.427 降至 23.596 ms，后者仍超出 60 FPS 的帧预算。当前 `T` 是工坊编辑命令，不是伤害模拟。
 
@@ -26,7 +26,7 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 ## 专用物理实施顺序
 
-**起点 `73526e3`。** [权威刻](crates/isleward_logic/src/logic.rs#L515-L566)在提交到期编辑时完成分区，随后用新结构处理读数与物理。`LogicWorld` 拥有身份、时钟和位姿，[物理包](crates/isleward_physics/src/lib.rs)只依赖 `glam` 与 `voxel`。[射线拾取](crates/isleward_logic/src/logic/pick.rs)负责选中目标，不代替体积碰撞。未启用物理的旧取景和基准保持原行为。
+**起点 `73526e3`。** [权威刻](crates/isleward_logic/src/logic.rs#L536-L587)在提交到期编辑时完成分区，随后用新结构处理读数与物理。`LogicWorld` 拥有身份、时钟和位姿，[物理包](crates/isleward_physics/src/lib.rs)只依赖 `glam` 与 `voxel`。[射线拾取](crates/isleward_logic/src/logic/pick.rs)负责选中目标，不代替体积碰撞。未启用物理的旧取景和基准保持原行为。
 
 ### 第一轮交付：玩家亲手搭建、拆开、落地后再编辑（P0–P4 已完成）
 
@@ -261,6 +261,7 @@ Apple M4、Release，每组独立进程一次，按每岛最多 4,096 棵默认�
 | `cargo run --locked --release -p isleward_logic --no-default-features --example physics` | 无图形双场景，核对显示采样与慢消费者不影响模拟 |
 | `cargo run --locked --release --example workshop -- --capture-physics reports/physics` | [八岛 P4](#physics-p4) 两条实景回放，输出目录须不存在 |
 | `cargo run --locked --release --example workshop -- --capture-gravity reports/gravity` | [重力枪回放](examples/workshop/audit/gravity_check.rs)：出生、固定结构、瞄准、提起、悬停、旋转、松手和发射，输出到新目录 |
+| `cargo run --locked --release --example workshop -- --capture-weld reports/weld` | [焊枪回放](examples/workshop/audit/weld_check.rs)：选面、受阻、贴合、旋转、施工和带部件合并，共 8 张取景，输出到新目录 |
 | `cargo run --locked --release --example benchmark -- physics --rounds 3 --gpu-timing --jsonl` | 独立单甲板负载，静止与平移各三轮；移除 `--gpu-timing` 测流水吞吐 |
 | `cargo run --locked --release --example workshop -- --window-check` | 窗口和交互回归；离屏画面可另用 `--capture-dir`、`--capture-ao`、`--capture-materials`、`--capture-transactions`，各指定新目录 |
 | `cargo run --locked --release --example workshop -- --capture-forest reports/forest` | 甲板、林岛、同机位远景 `far-full` / `far-lod`、部件库、三种模型虚影、预留与占用冲突、航标和货箱装卸扫描、货箱顶盖双视角，共 21 张取景，输出到新目录 |
@@ -282,8 +283,17 @@ Apple M4、Release，每组独立进程一次，按每岛最多 4,096 棵默认�
 
 - **搬运。** 在玩家视角按 `Q` 或滚轮选第 5 个工具。瞄准 16 m 内的自由刚体，按住右键并抬高准星；蓝线连到实际抓点。滚轮每档调距 0.25 m，范围 1.5–12 m。按住 `R` 移动鼠标可绕抓点旋转，观察方向不变。松开右键保留惯性，左键沿准星方向发射，也可以不抓取直接左键推射。再按 `Q` 收起。
 - **目标。** 拆掉与岛的最后一处连接后才能移动整件结构，安装的部件随所属刚体移动。不能抓取固定岛体或脚下支撑。视线被挡、抓点超距或结构换版会失锁；松开右键后重抓。切换工具、进入自由相机、`Esc` 或窗口失焦会放手。
-- **物理边界。** [工坊输入](examples/workshop/gravity.rs)只发意图；[权威逻辑](crates/isleward_logic/src/logic/physics/tractor.rs)从玩家眼位重验命中与身份，按固定刻施加[受限牵引](crates/isleward_physics/src/traction.rs)。出力上限 60 kN、力矩上限 48 kN·m，单次推射最多 16 kN·s 且增速不超过 16 m/s。重物可能提不动，阻挡仍由接触求解处理。工坊工具不消耗灵能，不提供定着、焊接或船载阵列。
+- **物理边界。** [工坊输入](examples/workshop/gravity.rs)只发意图；[权威逻辑](crates/isleward_logic/src/logic/physics/tractor.rs)从玩家眼位重验命中与身份，按固定刻施加[受限牵引](crates/isleward_physics/src/traction.rs)。出力上限 60 kN、力矩上限 48 kN·m，单次推射最多 16 kN·s 且增速不超过 16 m/s。重物可能提不动，阻挡仍由接触求解处理。重力枪不消耗灵能，不提供定着、焊接或船载阵列。
 - **验收。** [牵引回归](crates/isleward_logic/src/logic/physics/tractor/tests.rs)涵盖移动甲板、偏心抓点、断梁后重抓、27 吨重载、单格薄墙和旧指令失效。[窗口回放](examples/workshop/audit/gravity_check.rs)验证操作与异常释放。两次重力枪回放的 8 帧逐字节相同；对照 P4，60 张历史取景不变，未加练习箱的 18 张双岛回放只有底部工具栏区域变化，900 帧编辑与 708 帧物理基准的非计时字段相同。
+
+<a id="workshop-weld"></a>
+
+### 焊枪
+
+- **选面。** 玩家视角按 `E` 或滚轮选第 6 个工具。右键点选可移动结构上的体素面，再瞄准另一个实体的体素面。两次瞄准各限 16 m；固定岛只可作目标。选的是整件结构的贴合面，不是单个待搬走的体素。部件表面和斜切面不能作为网格轴面。
+- **预览。** [焊枪](examples/workshop/weld.rs)让两面相对，整件体素和已装部件随目标网格显示虚影。每按一次 `R` 绕目标面外法线旋转 90°，贴合格不动。青绿色可焊，红色表示受阻；左键取消选面，再按 `E` 收起。
+- **确认。** 第二次右键提交[网格焊接](crates/isleward_logic/src/logic/weld.rs)。施工 30 刻（0.5 s），期间原件仍在原网格承载。到期一次性把源体素写进目标网格，保留目标实体，迁移原部件、支撑和模拟状态，移除源实体。可像普通结构一样再切开。两端结构换版或玩家及第三实体挡位时整笔拒绝，不复制部件，也不覆盖已有结构。
+- **验证。** [变换对照](crates/isleward_logic/src/logic/weld/grid.rs)覆盖 6 × 6 对格面、4 个转角与 74 种体素状态。[无图形回归](crates/isleward_logic/tests/weld.rs)核对原件身份、同刻读数、移动目标、取消及重试。[工坊回放](examples/workshop/audit/weld_check.rs)先在练习箱上安装货箱，第 82 刻确认，第 111 刻仍是九体，第 112 刻变为八体。甲板多 288 格，货箱的 `PartKey` 不变，全场仍为 142 件部件。
 
 <a id="workshop-parts"></a>
 

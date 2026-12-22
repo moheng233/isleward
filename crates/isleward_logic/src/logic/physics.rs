@@ -164,6 +164,28 @@ fn obstructed(
 }
 
 impl SpatialSnapshot {
+    pub(super) fn has_body(&self) -> bool {
+        self.bodies.iter().any(|b| b.body.id == self.id.local)
+    }
+
+    pub(super) fn weld_obstructed(&self, source: SpatialId, relative: Pose) -> bool {
+        let Some(moved) = self.bodies.iter().find(|b| b.body.id == source.local) else {
+            return true;
+        };
+        let pose = Pose {
+            rotation: self.pose.rotation * relative.rotation,
+            translation: self.pose.point(relative.translation),
+        };
+        moved.body.colliders.iter().any(|shape| {
+            self.player.is_some_and(|p| p.overlaps(pose, shape))
+                || self.bodies.iter().any(|b| {
+                    b.body.id != self.id.local
+                        && b.body.id != source.local
+                        && b.intersects(pose, shape)
+                })
+        })
+    }
+
     pub(super) fn physics_tick(&self) -> Option<u64> {
         (!self.bodies.is_empty() || self.player.is_some()).then_some(self.tick)
     }

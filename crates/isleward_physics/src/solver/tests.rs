@@ -2,6 +2,8 @@ use super::*;
 use glam::DQuat;
 use std::sync::Arc;
 
+mod sliding;
+
 fn body(id: u64, translation: DVec3, mass: f64, gravity: DVec3) -> Body {
     Body {
         id,

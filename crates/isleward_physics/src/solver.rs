@@ -1,6 +1,6 @@
 use crate::{
     Body, Collider, Pose,
-    broad_phase::{Aabb, BroadPhase, Pair, SKIN},
+    broad_phase::{Aabb, BroadPhase, LocalTree, Pair, SKIN},
     character::{Character, Landing},
 };
 use glam::{DMat3, DVec3};
@@ -52,14 +52,15 @@ fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
     let b = &bodies[pair.b];
     let ca = &a.colliders[pair.ca];
     let cb = &b.colliders[pair.cb];
-    let spin = orbital_speed(a, ca) + orbital_speed(b, cb);
+    let spin_a = orbital_speed(a, ca);
+    let spin_b = orbital_speed(b, cb);
+    let spin = spin_a + spin_b;
     let relative = a.linear - b.linear;
     let mut time = 0.;
     for _ in 0..64 {
-        let plane = separation(
-            &Shape::new(pose_at(a, time), ca),
-            &Shape::new(pose_at(b, time), cb),
-        );
+        let sa = Shape::new(pose_at(a, time), ca);
+        let sb = Shape::new(pose_at(b, time), cb);
+        let plane = separation(&sa, &sb);
         if plane.gap <= SKIN {
             if time > 0. {
                 return time;
@@ -75,9 +76,40 @@ fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
         if closing <= 0. {
             return horizon;
         }
-        let advance = (plane.gap - SKIN * 0.25) / closing;
+        let reserve = SKIN * 0.25;
+        let mut advance = (plane.gap - reserve) / closing;
         if time + advance >= horizon {
             return horizon;
+        }
+        if spin > 0. {
+            let n = plane.normal;
+            let curvature = |axis: DVec3| {
+                axis.cross(a.angular).length() * spin_a + axis.cross(b.angular).length() * spin_b
+            };
+            let accel = curvature(n);
+            // 固定轴上任意两点的间距偏离端点连线至多 M·h²/8；两端可由不同顶点支撑。
+            let mut h = horizon - time;
+            while h > advance {
+                let threshold = reserve + accel * h * h * 0.125;
+                if plane.gap > threshold {
+                    let end_a = Shape::new(pose_at(a, time + h), ca);
+                    let end_b = Shape::new(pose_at(b, time + h), cb);
+                    if end_a.gap_on(&end_b, n) > threshold {
+                        advance = h;
+                        break;
+                    }
+                    // 棱边擦过时，分离轴本身也在转动。线性插值两端法线，二阶界须再计 2n'·v。
+                    let end = separation(&end_a, &end_b);
+                    let delta = end.normal - n;
+                    let bending = accel.max(curvature(end.normal)) * h * h * 0.125;
+                    let turning = (delta.dot(relative).abs() + delta.length() * spin) * h * 0.25;
+                    if plane.gap.min(end.gap) > reserve + bending + turning {
+                        advance = h;
+                        break;
+                    }
+                }
+                h *= 0.5;
+            }
         }
         time += advance;
     }
@@ -130,6 +162,21 @@ struct Constraint {
 }
 
 impl Constraint {
+    fn internal(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
+        let Pair { a, b, ca, cb } = self.pair;
+        [(a, ca, self.normal), (b, cb, -self.normal)]
+            .into_iter()
+            .any(|(i, leaf, outward)| {
+                let body = &bodies[i];
+                if body.colliders.len() == 1 || body.colliders[leaf].hull.is_some() {
+                    return false;
+                }
+                let point = body.pose.local(self.point + outward * (0.5 * self.depth));
+                let normal = body.pose.rotation.conjugate() * outward;
+                internal_face(broad.local(i), leaf, point, normal)
+            })
+    }
+
     fn solve(&mut self, bodies: &mut [Body], inv: &[Inverse]) -> f64 {
         let Pair { a: i, b: k, .. } = self.pair;
         let (left, right) = bodies.split_at_mut(k);
@@ -160,6 +207,35 @@ impl Constraint {
         apply(a, b, df);
         (dj.abs() + df.length()) * normal_mass_inv
     }
+}
+
+fn internal_face(tree: &LocalTree, leaf: usize, point: DVec3, normal: DVec3) -> bool {
+    let shape = &tree.colliders()[leaf];
+    let probe = Aabb {
+        min: point,
+        max: point,
+    }
+    .expanded(SKIN);
+    let lo = probe.min.max(shape.min);
+    let hi = probe.max.min(shape.max);
+    if !lo.cmplt(hi).all() {
+        return false;
+    }
+    // 相邻实心盒必须覆盖接触点处的一小片共面区域。只共棱、留缝或露出的台阶仍可承载。
+    tree.any(probe, |index| {
+        let other = &tree.colliders()[index];
+        if index == leaf || other.hull.is_some() {
+            return false;
+        }
+        (0..3).any(|axis| {
+            let shared =
+                (normal[axis] > EPS && hi[axis] == shape.max[axis] && other.min[axis] == hi[axis])
+                    || (normal[axis] < -EPS
+                        && lo[axis] == shape.min[axis]
+                        && other.max[axis] == lo[axis]);
+            shared && (0..3).all(|j| j == axis || (other.min[j] <= lo[j] && other.max[j] >= hi[j]))
+        })
+    })
 }
 
 pub(crate) fn settle_character(
@@ -199,6 +275,7 @@ fn solve_contacts(
             });
         }
     }
+    contacts.retain(|c| !c.internal(broad, bodies));
     if contacts.is_empty() && actor.is_none() {
         return;
     }

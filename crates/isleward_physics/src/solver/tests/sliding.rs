@@ -1,0 +1,181 @@
+use super::*;
+use crate::{DT, geometry::Geometry, traction::Drive};
+use glam::IVec3;
+use voxel::{Symbol, VoxelModel};
+
+const START: DVec3 = DVec3::new(1.875, -0.5, 0.);
+
+fn deck(size: i32) -> Body {
+    let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    let mut tiles = Vec::new();
+    for x in (-40..40).step_by(size as usize) {
+        for y in (-40..40).step_by(size as usize) {
+            let min = DVec3::new(x as f64, y as f64, -0.5);
+            tiles.push(Collider::cuboid(
+                min,
+                min + DVec3::new(size as f64, size as f64, 0.5),
+            ));
+        }
+    }
+    floor.colliders = tiles.into();
+    floor
+}
+
+fn load(yaw: f64, pitch: f64, roll: f64) -> Body {
+    // 保留跨四块的底面和偏心配重；单盒在整块平面上无法复现接缝冲量。
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    for z in 0..6 {
+        for y in -3..3 {
+            for x in -4..4 {
+                let dense = match (x, y, z) {
+                    (-1 | 0, -3, 2 | 4) => true,
+                    (-3 | 2, _, _) => false,
+                    _ => x == -4 || x == 3 || z == 0 || z == 5,
+                };
+                edit.set(
+                    IVec3::new(x, y, z),
+                    Symbol::cube(if dense { 23 } else { 31 }),
+                )
+                .unwrap();
+            }
+        }
+    }
+    edit.publish();
+    let geometry = Geometry::compile(&model.snapshot(), None, |m| {
+        if m.0 == 23 { 2700. } else { 1000. }
+    });
+    let mut load = body(2, START, 1., -9.81 * DVec3::Z);
+    load.mass = geometry.mass();
+    load.colliders = geometry.colliders().into();
+    assert_eq!(load.colliders.len(), 4);
+    load.pose.rotation =
+        DQuat::from_rotation_z(yaw) * DQuat::from_rotation_y(roll) * DQuat::from_rotation_x(pitch);
+    let up = load.pose.rotation.conjugate() * DVec3::Z;
+    load.pose.translation.z = up.x.abs() * 0.5 + up.y.abs() * 0.375;
+    load
+}
+
+#[test]
+fn near_plane_spin_does_not_subdivide_tangential_motion() {
+    let mut box_ = body(2, DVec3::Z * (0.5 + 1.1 * SKIN), 1., DVec3::ZERO);
+    box_.linear = DVec3::Y * 16.;
+    box_.angular = DVec3::Z * 2.;
+    let bodies = [deck(80), box_];
+    let mut broad = BroadPhase::default();
+    let pairs = broad.pairs(&bodies, DT);
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(safe_interval(&bodies, pairs[0], DT), DT);
+}
+
+#[test]
+fn flat_launch_matches_unbroken_floor_until_stopped() {
+    for (yaw, down, angle) in [(0.56, 1.2, 0_f64), (0.01, 0.25, 0.), (0.17, 0., 0.24)] {
+        let mut b = load(yaw, 0., 0.);
+        b.linear = DVec3::new(angle.sin(), angle.cos(), -down).normalize() * 16.;
+        let mut tiled = [deck(4), b.clone()];
+        let mut reference = [deck(80), b];
+        let mut broad = BroadPhase::default();
+        let mut unbroken = BroadPhase::default();
+        for tick in 0..165 {
+            let reports = broad.step_with_diagnostics(&mut tiled, DT).unwrap();
+            unbroken.step(&mut reference, DT).unwrap();
+            assert!(broad.step_stats().sweep_queries < 32, "tick {tick}");
+            assert!(
+                reports.iter().all(|c| c.normal.z > 1. - EPS),
+                "tick {tick}: {reports:?}"
+            );
+            assert!(
+                tiled[1]
+                    .pose
+                    .translation
+                    .abs_diff_eq(reference[1].pose.translation, 1e-7),
+                "tick {tick}"
+            );
+            assert!(
+                tiled[1].linear.abs_diff_eq(reference[1].linear, 1e-7),
+                "tick {tick}"
+            );
+            assert!(
+                tiled[1].angular.abs_diff_eq(reference[1].angular, 1e-7),
+                "tick {tick}"
+            );
+        }
+        assert!(tiled[1].sleeping);
+    }
+}
+
+#[test]
+fn towing_and_turning_across_seams_does_not_kick_the_load_up() {
+    let drive = Drive {
+        max_force: 60000.,
+        max_torque: 48000.,
+        max_speed: 10.,
+        max_spin: 4.,
+        response: 18.,
+    };
+    let grip = DVec3::new(-0.18, -0.375, 0.375);
+    for (yaw, tilt, rate, spin) in [(0., 0., 2., 0.), (0.3, 0.02, 5., 2.5)] {
+        let mut bodies = [deck(4), load(yaw, tilt, 0.)];
+        let initial = bodies[1].pose.rotation;
+        let mut broad = BroadPhase::default();
+        let mut crossed = false;
+        for tick in 0..300 {
+            let t = tick as f64 * DT;
+            let offset = (t * rate).sin();
+            drive.track(
+                &mut bodies[1],
+                grip,
+                START + DVec3::new(grip.x + 2. * offset, grip.y + 1.2 * offset, grip.z - 0.25),
+                DQuat::from_rotation_z(spin * t) * initial,
+                DVec3::ZERO,
+                DT,
+            );
+            broad.step(&mut bodies, DT).unwrap();
+            assert!(broad.step_stats().sweep_queries < 32, "tick {tick}");
+            assert!(
+                bodies[1].linear.z.abs() < 0.5,
+                "tick {tick}: {:?}",
+                bodies[1].linear
+            );
+            crossed |= bodies[1].pose.translation.y > 0.3;
+        }
+        assert!(crossed);
+    }
+}
+
+#[test]
+fn tilted_landing_does_not_hit_a_buried_tile_edge() {
+    let mut b = load(0.01, 0.03, 0.12);
+    b.pose.translation.z += 0.3;
+    b.linear = DVec3::new(0.5_f64.sin(), 0.5_f64.cos(), -0.3).normalize() * 16.;
+    let mut bodies = [deck(4), b];
+    let mut broad = BroadPhase::default();
+    for tick in 0..23 {
+        broad.step(&mut bodies, DT).unwrap();
+        assert!(broad.step_stats().sweep_queries < 32, "tick {tick}");
+    }
+    assert!(bodies[1].linear.z.abs() < 0.1, "{:?}", bodies[1].linear);
+    assert!(bodies[1].linear.y > 8.);
+}
+
+#[test]
+fn exposed_step_still_blocks_motion_across_a_shared_face() {
+    let mut floor = deck(4);
+    let step = Arc::make_mut(&mut floor.colliders)
+        .iter_mut()
+        .find(|c| c.min.x == 0. && c.min.y == 0.)
+        .unwrap();
+    step.max.z = 0.125;
+    let mut b = load(0., 0., 0.);
+    b.linear = DVec3::Y * 16.;
+    let mut bodies = [floor, b];
+    let contacts = step_with_diagnostics(&mut bodies, DT).unwrap();
+    assert!(
+        contacts
+            .iter()
+            .any(|c| c.normal.y < -0.99 && c.normal_impulse > 0.),
+        "{contacts:?}"
+    );
+    assert!(bodies[1].linear.y < 12.);
+}

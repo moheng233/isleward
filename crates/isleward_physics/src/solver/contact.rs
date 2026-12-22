@@ -1,4 +1,4 @@
-use super::{Collider, DVec3, EPS, Pose, SKIN};
+use super::{Collider, DVec3, EPS, Pose, SKIN, SPEED_EPS};
 use glam::{DMat3, DVec2};
 
 pub(super) struct Shape<'a> {
@@ -35,6 +35,10 @@ impl<'a> Shape<'a> {
             a.min(b).element_sum() + offset,
             a.max(b).element_sum() + offset,
         )
+    }
+
+    pub(super) fn gap_on(&self, other: &Self, axis: DVec3) -> f64 {
+        other.project(axis, self.pose.translation).0 - self.project(axis, self.pose.translation).1
     }
 
     fn normals(&self, mut push: impl FnMut(DVec3)) {
@@ -103,8 +107,9 @@ pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Pla
         normal: DVec3::ZERO,
     };
     let mut consider = |gap: f64, normal: DVec3| {
-        // 共棱时只要有一条轴保持分离，沿另一轴的擦过就不能变成承载。
-        let separating = |d: f64, n: DVec3| (-EPS..=SKIN).contains(&d) && closing.dot(n) <= 0.;
+        // 已解支撑上的舍入残速不能让共棱擦过变成迎面撞击。
+        let separating =
+            |d: f64, n: DVec3| (-EPS..=SKIN).contains(&d) && closing.dot(n) <= SPEED_EPS;
         let replace = if gap > SKIN || best.gap > SKIN {
             gap > best.gap
         } else {

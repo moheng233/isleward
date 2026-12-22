@@ -1,7 +1,12 @@
 use crate::{
     Body, Collider, Pose,
-    broad_phase::{Aabb, BroadPhase, LocalTree, Pair, SKIN},
+    broad_phase::{Aabb, BroadPhase, LocalTree, Pair},
     character::{Character, Landing},
+    precision::{
+        CCD_ORBITAL_MPS, CCD_RESERVE_M, CORRECTION_RESIDUAL_M, OVERLAP_M, PENETRATION_M,
+        REPORT_IMPULSE_NS, REST_MIN_ARM_M, REST_SLIP_MPS, REST_SURFACE_MPS, RIGID_CONTACT_M,
+        SEAM_NORMAL_COMPONENT, SEAM_PROBE_M, SOLVER_DELTA_MPS, SUPPORT_IMPULSE_NS, TANGENT_MPS,
+    },
 };
 use glam::{DMat3, DVec3};
 
@@ -11,9 +16,8 @@ mod tests;
 
 use contact::{Shape, manifold, separation};
 
-const EPS: f64 = 1e-10;
-const SPEED_EPS: f64 = 1e-13;
 const FRICTION: f64 = 0.65;
+const REST_FRICTION_LIMIT: f64 = FRICTION * (1. - 4. * f64::EPSILON);
 const SOLVER_ITERATIONS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,8 +32,24 @@ pub struct ContactDiagnostic {
     pub friction_impulse: DVec3,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolveDiagnostic {
+    pub time: f64,
+    pub constraints: usize,
+    pub iterations: usize,
+    pub stopped_by_delta: bool,
+    pub last_delta_mps: f64,
+    pub max_normal_error_mps: f64,
+}
+
+enum Report<'a> {
+    Off,
+    Contacts(&'a mut Vec<ContactDiagnostic>),
+    Convergence(&'a mut Vec<SolveDiagnostic>),
+}
+
 pub fn overlaps(a: Pose, ca: &Collider, b: Pose, cb: &Collider) -> bool {
-    separation(&Shape::new(a, ca), &Shape::new(b, cb)).gap < -EPS
+    separation(&Shape::new(a, ca), &Shape::new(b, cb)).gap < -OVERLAP_M
 }
 
 fn pose_at(body: &Body, dt: f64) -> Pose {
@@ -61,11 +81,11 @@ fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
         let sa = Shape::new(pose_at(a, time), ca);
         let sb = Shape::new(pose_at(b, time), cb);
         let plane = separation(&sa, &sb);
-        if plane.gap <= SKIN {
+        if plane.gap <= RIGID_CONTACT_M {
             if time > 0. {
                 return time;
             }
-            if spin <= EPS {
+            if spin <= CCD_ORBITAL_MPS {
                 return horizon;
             }
             // 既有接触已解法向速度，转动会改变支撑面，不能沿用到整个余程。
@@ -76,8 +96,7 @@ fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
         if closing <= 0. {
             return horizon;
         }
-        let reserve = SKIN * 0.25;
-        let mut advance = (plane.gap - reserve) / closing;
+        let mut advance = (plane.gap - CCD_RESERVE_M) / closing;
         if time + advance >= horizon {
             return horizon;
         }
@@ -90,7 +109,7 @@ fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
             // 固定轴上任意两点的间距偏离端点连线至多 M·h²/8；两端可由不同顶点支撑。
             let mut h = horizon - time;
             while h > advance {
-                let threshold = reserve + accel * h * h * 0.125;
+                let threshold = CCD_RESERVE_M + accel * h * h * 0.125;
                 if plane.gap > threshold {
                     let end_a = Shape::new(pose_at(a, time + h), ca);
                     let end_b = Shape::new(pose_at(b, time + h), cb);
@@ -103,7 +122,7 @@ fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
                     let delta = end.normal - n;
                     let bending = accel.max(curvature(end.normal)) * h * h * 0.125;
                     let turning = (delta.dot(relative).abs() + delta.length() * spin) * h * 0.25;
-                    if plane.gap.min(end.gap) > reserve + bending + turning {
+                    if plane.gap.min(end.gap) > CCD_RESERVE_M + bending + turning {
                         advance = h;
                         break;
                     }
@@ -117,38 +136,46 @@ fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
     time
 }
 
-#[derive(Clone, Copy)]
-struct Inverse {
-    linear: f64,
-    angular: DMat3,
+enum Rest {
+    Unloaded,
+    Supported(usize),
+    Moving,
 }
 
-impl Inverse {
+struct SolverBody {
+    inv_mass: f64,
+    inv_inertia: DMat3,
+    rest: Rest,
+}
+
+impl SolverBody {
     fn of(b: &Body) -> Self {
         if b.prescribed {
             return Self {
-                linear: 0.,
-                angular: DMat3::ZERO,
+                inv_mass: 0.,
+                inv_inertia: DMat3::ZERO,
+                rest: Rest::Unloaded,
             };
         }
         let rot = DMat3::from_quat(b.pose.rotation);
         Self {
-            linear: 1. / b.mass.kg,
-            angular: rot * b.mass.inertia.inverse() * rot.transpose(),
+            inv_mass: 1. / b.mass.kg,
+            inv_inertia: rot * b.mass.inertia.inverse() * rot.transpose(),
+            rest: Rest::Unloaded,
         }
     }
 
-    fn response(self, r: DVec3, direction: DVec3) -> f64 {
+    fn response(&self, r: DVec3, direction: DVec3) -> f64 {
         let torque = r.cross(direction);
-        self.linear + torque.dot(self.angular * torque)
+        self.inv_mass + torque.dot(self.inv_inertia * torque)
     }
 
-    fn apply(self, b: &mut Body, r: DVec3, j: DVec3) {
+    fn apply(&self, b: &mut Body, r: DVec3, j: DVec3) {
         if j != DVec3::ZERO {
             b.sleeping = false;
         }
-        b.linear += j * self.linear;
-        b.angular += self.angular * r.cross(j);
+        b.linear += j * self.inv_mass;
+        b.angular += self.inv_inertia * r.cross(j);
     }
 }
 
@@ -177,7 +204,7 @@ impl Constraint {
             })
     }
 
-    fn solve(&mut self, bodies: &mut [Body], inv: &[Inverse]) -> f64 {
+    fn solve(&mut self, bodies: &mut [Body], inv: &[SolverBody]) -> f64 {
         let Pair { a: i, b: k, .. } = self.pair;
         let (left, right) = bodies.split_at_mut(k);
         let a = &mut left[i];
@@ -198,7 +225,7 @@ impl Constraint {
         let v = relative(a, b);
         let tangent = v - self.normal * v.dot(self.normal);
         let mut candidate = self.friction;
-        if tangent.length_squared() > SPEED_EPS * SPEED_EPS {
+        if tangent.length_squared() > TANGENT_MPS * TANGENT_MPS {
             candidate -= tangent / response(tangent.normalize());
         }
         let friction = candidate.clamp_length_max(FRICTION * self.j);
@@ -206,6 +233,47 @@ impl Constraint {
         self.friction = friction;
         apply(a, b, df);
         (dj.abs() + df.length()) * normal_mass_inv
+    }
+
+    fn normal_error_mps(&self, bodies: &[Body]) -> f64 {
+        let Pair { a, b, .. } = self.pair;
+        let dv = bodies[b].velocity_at(self.point) - bodies[a].velocity_at(self.point);
+        let speed = dv.dot(self.normal);
+        // 无可报告压力时允许分离，只计仍在闭合的速度。
+        if self.j > REPORT_IMPULSE_NS {
+            speed.abs()
+        } else {
+            (-speed).max(0.)
+        }
+    }
+
+    fn collect_rest(&self, bodies: &[Body], state: &mut [SolverBody]) {
+        if self.j <= SUPPORT_IMPULSE_NS {
+            return;
+        }
+        let Pair { a, b, .. } = self.pair;
+        // 多点静摩擦可以只有个别行饱和；须用整轮求解后的相对点速复核滑移。
+        if self.friction.length() >= REST_FRICTION_LIMIT * self.j {
+            let v = bodies[b].velocity_at(self.point) - bodies[a].velocity_at(self.point);
+            let tangent = v - self.normal * v.dot(self.normal);
+            if tangent.length_squared() > REST_SLIP_MPS * REST_SLIP_MPS {
+                state[a].rest = Rest::Moving;
+                state[b].rest = Rest::Moving;
+                return;
+            }
+        }
+        for (i, k, n) in [(a, b, -self.normal), (b, a, self.normal)] {
+            if !bodies[k].prescribed || n.dot(bodies[i].gravity) >= 0. {
+                continue;
+            }
+            match state[i].rest {
+                Rest::Unloaded => state[i].rest = Rest::Supported(k),
+                Rest::Supported(prev) if bodies[prev].linear != bodies[k].linear => {
+                    state[i].rest = Rest::Moving;
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -215,7 +283,7 @@ fn internal_face(tree: &LocalTree, leaf: usize, point: DVec3, normal: DVec3) -> 
         min: point,
         max: point,
     }
-    .expanded(SKIN);
+    .expanded(SEAM_PROBE_M);
     let lo = probe.min.max(shape.min);
     let hi = probe.max.min(shape.max);
     if !lo.cmplt(hi).all() {
@@ -228,11 +296,12 @@ fn internal_face(tree: &LocalTree, leaf: usize, point: DVec3, normal: DVec3) -> 
             return false;
         }
         (0..3).any(|axis| {
-            let shared =
-                (normal[axis] > EPS && hi[axis] == shape.max[axis] && other.min[axis] == hi[axis])
-                    || (normal[axis] < -EPS
-                        && lo[axis] == shape.min[axis]
-                        && other.max[axis] == lo[axis]);
+            let shared = (normal[axis] > SEAM_NORMAL_COMPONENT
+                && hi[axis] == shape.max[axis]
+                && other.min[axis] == hi[axis])
+                || (normal[axis] < -SEAM_NORMAL_COMPONENT
+                    && lo[axis] == shape.min[axis]
+                    && other.max[axis] == lo[axis]);
             shared && (0..3).all(|j| j == axis || (other.min[j] <= lo[j] && other.max[j] >= hi[j]))
         })
     })
@@ -244,14 +313,20 @@ pub(crate) fn settle_character(
     player: &mut Character,
     landings: &mut [Landing],
 ) {
-    solve_contacts(broad, bodies, 0., None, Some((player, landings)));
+    solve_contacts(
+        broad,
+        bodies,
+        0.,
+        &mut Report::Off,
+        Some((player, landings)),
+    );
 }
 
 fn solve_contacts(
     broad: &mut BroadPhase,
     bodies: &mut [Body],
     time: f64,
-    mut report: Option<&mut Vec<ContactDiagnostic>>,
+    report: &mut Report<'_>,
     mut actor: Option<(&mut Character, &mut [Landing])>,
 ) {
     let mut contacts = Vec::new();
@@ -261,7 +336,7 @@ fn solve_contacts(
         let sa = Shape::new(a.pose, &a.colliders[pair.ca]);
         let sb = Shape::new(b.pose, &b.colliders[pair.cb]);
         let plane = contact::contact_plane(&sa, &sb, a.linear - b.linear);
-        if plane.gap > SKIN {
+        if plane.gap > RIGID_CONTACT_M {
             continue;
         }
         for point in manifold(&sa, &sb, &plane) {
@@ -279,27 +354,41 @@ fn solve_contacts(
     if contacts.is_empty() && actor.is_none() {
         return;
     }
-    let inv: Vec<_> = bodies.iter().map(Inverse::of).collect();
-    for _ in 0..SOLVER_ITERATIONS {
-        let mut change: f64 = 0.;
+    let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
+    for iteration in 1..=SOLVER_ITERATIONS {
+        let mut max_delta_mps: f64 = 0.;
         if let Some((player, landings)) = &mut actor {
             for c in landings.iter_mut() {
-                change = change.max(c.solve(player, bodies));
+                max_delta_mps = max_delta_mps.max(c.solve(player, bodies));
             }
         }
         for c in &mut contacts {
-            change = change.max(c.solve(bodies, &inv));
+            max_delta_mps = max_delta_mps.max(c.solve(bodies, &state));
         }
-        if change < SPEED_EPS {
-            break;
-        }
-    }
-    for c in &contacts {
-        if c.j <= EPS {
+        let stopped_by_delta = max_delta_mps < SOLVER_DELTA_MPS;
+        if !stopped_by_delta && iteration != SOLVER_ITERATIONS {
             continue;
         }
+        if let Report::Convergence(buffer) = report {
+            buffer.push(SolveDiagnostic {
+                time,
+                constraints: contacts.len(),
+                iterations: iteration,
+                stopped_by_delta,
+                last_delta_mps: max_delta_mps,
+                max_normal_error_mps: contacts
+                    .iter()
+                    .map(|c| c.normal_error_mps(bodies))
+                    .fold(0., f64::max),
+            });
+        }
+        break;
+    }
+    for c in &contacts {
         let Pair { a, b, .. } = c.pair;
-        if let Some(buffer) = &mut report {
+        if c.j > REPORT_IMPULSE_NS
+            && let Report::Contacts(buffer) = report
+        {
             buffer.push(ContactDiagnostic {
                 first: bodies[a].id,
                 second: bodies[b].id,
@@ -311,22 +400,27 @@ fn solve_contacts(
                 friction_impulse: c.friction,
             });
         }
-        for (i, k, n) in [(a, b, -c.normal), (b, a, c.normal)] {
-            let base = bodies[k].linear;
-            let body = &bodies[i];
-            if !body.prescribed
-                && bodies[k].prescribed
-                && n.dot(body.gravity) < 0.
-                && body.linear.distance_squared(base) < 1e-16
-                && body.angular.length_squared() < 1e-16
-            {
-                bodies[i].sleeping = true;
-                bodies[i].linear = base;
-                bodies[i].angular = DVec3::ZERO;
-            }
+        c.collect_rest(bodies, &mut state);
+    }
+    for (i, solved) in state.iter().enumerate() {
+        let Rest::Supported(k) = solved.rest else {
+            continue;
+        };
+        let base = bodies[k].linear;
+        let body = &mut bodies[i];
+        let relative = body.linear.distance(base);
+        if relative >= REST_SURFACE_MPS {
+            continue;
+        }
+        // 规定运动基座只平移。局部包围半径给出所有表面点的相对速率上界。
+        let radius = broad.local(i).bounds().unwrap().radius(body.mass.center);
+        if relative + body.angular.length() * radius.max(REST_MIN_ARM_M) < REST_SURFACE_MPS {
+            body.linear = base;
+            body.sleeping = true;
+            body.angular = DVec3::ZERO;
         }
     }
-    if contacts.iter().all(|c| c.depth <= EPS) {
+    if contacts.iter().all(|c| c.depth <= PENETRATION_M) {
         return;
     }
     let mut shift = vec![DVec3::ZERO; bodies.len()];
@@ -335,12 +429,12 @@ fn solve_contacts(
         for c in &contacts {
             let Pair { a, b, .. } = c.pair;
             let remaining = c.depth - (shift[b] - shift[a]).dot(c.normal);
-            if remaining <= EPS * 0.25 {
+            if remaining <= CORRECTION_RESIDUAL_M {
                 continue;
             }
-            let d = c.normal * (remaining / (inv[a].linear + inv[b].linear));
-            shift[a] -= d * inv[a].linear;
-            shift[b] += d * inv[b].linear;
+            let d = c.normal * (remaining / (state[a].inv_mass + state[b].inv_mass));
+            shift[a] -= d * state[a].inv_mass;
+            shift[b] += d * state[b].inv_mass;
             changed = true;
         }
         if !changed {
@@ -356,7 +450,7 @@ fn advance(
     broad: &mut BroadPhase,
     bodies: &mut [Body],
     dt: f64,
-    mut report: Option<&mut Vec<ContactDiagnostic>>,
+    mut report: Report<'_>,
 ) -> Result<(), String> {
     broad.step_stats = Default::default();
     if !dt.is_finite() || dt < 0. {
@@ -396,7 +490,7 @@ fn advance(
     let mut time = 0.;
     loop {
         broad.step_stats.contact_queries += 1;
-        solve_contacts(broad, bodies, time, report.as_deref_mut(), None);
+        solve_contacts(broad, bodies, time, &mut report, None);
         if time >= dt {
             return Ok(());
         }
@@ -428,7 +522,7 @@ pub fn step(bodies: &mut [Body], dt: f64) -> Result<(), String> {
 
 impl BroadPhase {
     pub fn step(&mut self, bodies: &mut [Body], dt: f64) -> Result<(), String> {
-        advance(self, bodies, dt, None)
+        advance(self, bodies, dt, Report::Off)
     }
 
     pub fn step_with_diagnostics(
@@ -437,7 +531,17 @@ impl BroadPhase {
         dt: f64,
     ) -> Result<Vec<ContactDiagnostic>, String> {
         let mut report = Vec::new();
-        advance(self, bodies, dt, Some(&mut report))?;
+        advance(self, bodies, dt, Report::Contacts(&mut report))?;
+        Ok(report)
+    }
+
+    pub fn step_with_convergence(
+        &mut self,
+        bodies: &mut [Body],
+        dt: f64,
+    ) -> Result<Vec<SolveDiagnostic>, String> {
+        let mut report = Vec::new();
+        advance(self, bodies, dt, Report::Convergence(&mut report))?;
         Ok(report)
     }
 }

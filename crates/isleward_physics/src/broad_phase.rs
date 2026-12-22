@@ -12,7 +12,6 @@ mod tests;
 mod tree;
 
 pub use bounds::Aabb;
-pub(crate) use bounds::SKIN;
 pub(crate) use local::BlockTree;
 pub use local::LocalTree;
 pub use tree::{DynamicTree, Leaf};

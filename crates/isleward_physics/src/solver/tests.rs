@@ -2,7 +2,11 @@ use super::*;
 use glam::DQuat;
 use std::sync::Arc;
 
+mod precision;
 mod sliding;
+
+const EPS: f64 = 1e-10;
+const SKIN: f64 = 1e-8;
 
 fn body(id: u64, translation: DVec3, mass: f64, gravity: DVec3) -> Body {
     Body {

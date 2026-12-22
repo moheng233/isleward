@@ -4,6 +4,7 @@ use std::sync::Arc;
 pub mod broad_phase;
 pub mod character;
 pub mod geometry;
+mod precision;
 pub mod solver;
 pub mod topology;
 pub mod traction;

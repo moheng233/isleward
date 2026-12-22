@@ -1,4 +1,8 @@
-use super::{Collider, DVec3, EPS, Pose, SKIN, SPEED_EPS};
+use super::{Collider, DVec3, Pose};
+use crate::precision::{
+    AXIS_CLOSING_MPS, AXIS_MIN_LENGTH_SQ, AXIS_TIE_DEPTH_M, EDGE_DET_MIN_M2, HULL_MERGE_M,
+    MANIFOLD_MARGIN_M, RIGID_CONTACT_M,
+};
 use glam::{DMat3, DVec2};
 
 pub(super) struct Shape<'a> {
@@ -108,9 +112,10 @@ pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Pla
     };
     let mut consider = |gap: f64, normal: DVec3| {
         // 已解支撑上的舍入残速不能让共棱擦过变成迎面撞击。
-        let separating =
-            |d: f64, n: DVec3| (-EPS..=SKIN).contains(&d) && closing.dot(n) <= SPEED_EPS;
-        let replace = if gap > SKIN || best.gap > SKIN {
+        let separating = |d: f64, n: DVec3| {
+            (-AXIS_TIE_DEPTH_M..=RIGID_CONTACT_M).contains(&d) && closing.dot(n) <= AXIS_CLOSING_MPS
+        };
+        let replace = if gap > RIGID_CONTACT_M || best.gap > RIGID_CONTACT_M {
             gap > best.gap
         } else {
             (separating(gap, normal), gap) > (separating(best.gap, best.normal), best.gap)
@@ -121,7 +126,7 @@ pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Pla
     };
     let mut test = |axis: DVec3| {
         let len = axis.length_squared();
-        if len < 1e-24 {
+        if len < AXIS_MIN_LENGTH_SQ {
             return;
         }
         let axis = axis / len.sqrt();
@@ -138,7 +143,7 @@ pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Pla
 
 fn convex_hull(mut points: Vec<DVec2>) -> Vec<DVec2> {
     points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
-    points.dedup_by(|a, b| a.abs_diff_eq(*b, EPS));
+    points.dedup_by(|a, b| a.abs_diff_eq(*b, HULL_MERGE_M));
     if points.len() <= 2 {
         return points;
     }
@@ -149,7 +154,7 @@ fn convex_hull(mut points: Vec<DVec2>) -> Vec<DVec2> {
             while hull.len() >= start + 2 {
                 let n = hull.len();
                 let edge = hull[n - 1] - hull[n - 2];
-                if edge.perp_dot(p - hull[n - 1]) > EPS * edge.length() {
+                if edge.perp_dot(p - hull[n - 1]) > HULL_MERGE_M * edge.length() {
                     break;
                 }
                 hull.pop();
@@ -174,13 +179,14 @@ fn edges(poly: &[DVec2]) -> impl Iterator<Item = (DVec2, DVec2)> + '_ {
 fn contains(poly: &[DVec2], p: DVec2) -> bool {
     match poly {
         [] => false,
-        [a] => a.abs_diff_eq(p, SKIN),
+        [a] => a.abs_diff_eq(p, MANIFOLD_MARGIN_M),
         [a, b] => {
             let d = *b - *a;
-            d.perp_dot(p - *a).abs() <= SKIN * d.length()
-                && (p - *a).dot(p - *b) <= SKIN * d.length()
+            d.perp_dot(p - *a).abs() <= MANIFOLD_MARGIN_M * d.length()
+                && (p - *a).dot(p - *b) <= MANIFOLD_MARGIN_M * d.length()
         }
-        _ => edges(poly).all(|(a, b)| (b - a).perp_dot(p - a) >= -SKIN * (b - a).length()),
+        _ => edges(poly)
+            .all(|(a, b)| (b - a).perp_dot(p - a) >= -MANIFOLD_MARGIN_M * (b - a).length()),
     }
 }
 
@@ -192,7 +198,7 @@ fn intersection(a: &[DVec2], b: &[DVec2]) -> Vec<DVec2> {
         for (r, s) in edges(b) {
             let e = s - r;
             let det = d.perp_dot(e);
-            if det.abs() < 1e-16 {
+            if det.abs() < EDGE_DET_MIN_M2 {
                 continue;
             }
             let t = (r - p).perp_dot(e) / det;
@@ -211,8 +217,8 @@ pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<DVec3
     let u = n.any_orthonormal_vector();
     let v = n.cross(u);
     let depth = (-plane.gap).max(0.);
-    let face_a = a.feature(n, origin, depth + SKIN, u, v);
-    let face_b = b.feature(-n, origin, depth + SKIN, u, v);
+    let face_a = a.feature(n, origin, depth + MANIFOLD_MARGIN_M, u, v);
+    let face_b = b.feature(-n, origin, depth + MANIFOLD_MARGIN_M, u, v);
     let z = (a.project(n, origin).1 + b.project(n, origin).0) * 0.5;
     let mut patch = intersection(&face_a, &face_b);
     if patch.is_empty() {

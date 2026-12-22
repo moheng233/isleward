@@ -114,6 +114,7 @@ fn convex(
     normals: &[DVec3],
     edges: &[(usize, usize)],
 ) -> Nearest {
+    const FACE_ROUNDOFF_M: f64 = 1e-10;
     let plane = |n: DVec3| {
         vertices
             .iter()
@@ -143,7 +144,10 @@ fn convex(
                 continue;
             }
             let q = p + n * d;
-            if normals.iter().all(|&m| q.dot(m) <= plane(m) + 1e-10) {
+            if normals
+                .iter()
+                .all(|&m| q.dot(m) <= plane(m) + FACE_ROUNDOFF_M)
+            {
                 closest = (d * d, p, q);
             }
         }
@@ -169,6 +173,8 @@ fn convex(
 }
 
 fn closest_segments(p1: DVec3, q1: DVec3, p2: DVec3, q2: DVec3) -> (f64, f64) {
+    const SEGMENT_MIN_M2: f64 = 1.0e-30;
+    const GRAM_DET_MIN_M4: f64 = 1.0e-30;
     let d1 = q1 - p1;
     let d2 = q2 - p2;
     let r = p1 - p2;
@@ -176,21 +182,21 @@ fn closest_segments(p1: DVec3, q1: DVec3, p2: DVec3, q2: DVec3) -> (f64, f64) {
     let e = d2.dot(d2);
     let f = d2.dot(r);
     let (mut s, mut t);
-    if a <= 1.0e-30 && e <= 1.0e-30 {
+    if a <= SEGMENT_MIN_M2 && e <= SEGMENT_MIN_M2 {
         return (0.0, 0.0);
     }
-    if a <= 1.0e-30 {
+    if a <= SEGMENT_MIN_M2 {
         s = 0.0;
         t = (f / e).clamp(0.0, 1.0);
     } else {
         let c = d1.dot(r);
-        if e <= 1.0e-30 {
+        if e <= SEGMENT_MIN_M2 {
             t = 0.0;
             s = (-c / a).clamp(0.0, 1.0);
         } else {
             let b = d1.dot(d2);
             let denom = a * e - b * b;
-            s = if denom.abs() > 1.0e-30 {
+            s = if denom.abs() > GRAM_DET_MIN_M4 {
                 ((b * f - c * e) / denom).clamp(0.0, 1.0)
             } else {
                 0.0

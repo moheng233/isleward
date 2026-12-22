@@ -1,7 +1,5 @@
-use crate::{Body, Collider, Pose};
+use crate::{Body, Collider, Pose, precision::RIGID_CONTACT_M};
 use glam::{DMat3, DVec3};
-
-pub(crate) const SKIN: f64 = 1e-8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
@@ -131,7 +129,7 @@ impl Sweep {
         } else {
             self.spin * bounds.radius(self.center)
         };
-        let extent = self.axes * bounds.half() + DVec3::splat(SKIN + speed * self.dt);
+        let extent = self.axes * bounds.half() + DVec3::splat(RIGID_CONTACT_M + speed * self.dt);
         let end = center + self.delta;
         Aabb {
             min: center.min(end) - extent,

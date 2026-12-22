@@ -23,6 +23,16 @@ const JUMP_SPEED: f64 = 7.0;
 const WALKABLE: f64 = 0.6427876096865394;
 const SKIN: f64 = 1.0e-6;
 const CONTACT_MARGIN: f64 = 1.0e-5;
+const OVERLAP_M: f64 = 1.0e-9;
+const LATERAL_GRAVITY_MPS2: f64 = 1.0e-9;
+const SUPPORT_IMPULSE_NS: f64 = 1.0e-8;
+const CLOSING_MPS: f64 = 1.0e-10;
+const DRIVE_DELTA_MPS_SQ: f64 = 1.0e-18;
+const DIRECTION_LENGTH_SQ: f64 = 1.0e-12;
+const STEP_DOWN_NORMAL_Z: f64 = -1.0e-6;
+const STEP_APPROACH_MPS: f64 = 1.0e-9;
+const STEP_EDGE_M: f64 = 1.0e-5;
+const INERTIA_DET_MIN: f64 = 1.0e-18;
 const SUPPORT_GAP: f64 = 5.0e-2;
 const SUPPORT_SEPARATION_SPEED: f64 = 0.75;
 const MAX_TRAVEL: f64 = 0.02;
@@ -102,7 +112,7 @@ impl Character {
     }
 
     pub fn overlaps(&self, pose: Pose, collider: &Collider) -> bool {
-        contact(self.feet, pose, collider, 0.0).is_some_and(|hit| hit.depth > 1.0e-9)
+        contact(self.feet, pose, collider, 0.0).is_some_and(|hit| hit.depth > OVERLAP_M)
     }
 
     pub fn bounds_in(&self, pose: Pose) -> Aabb {
@@ -131,7 +141,10 @@ impl Character {
         if !dt.is_finite() || dt < 0.0 || !gravity.is_finite() || !control.direction.is_finite() {
             return Err("invalid character step input".into());
         }
-        if gravity.x.abs() > 1.0e-9 || gravity.y.abs() > 1.0e-9 || gravity.z > 0.0 {
+        if gravity.x.abs() > LATERAL_GRAVITY_MPS2
+            || gravity.y.abs() > LATERAL_GRAVITY_MPS2
+            || gravity.z > 0.0
+        {
             return Err("upright character requires gravity along -Z or zero".into());
         }
         if dt == 0.0 {
@@ -140,7 +153,7 @@ impl Character {
         broad.predict(bodies, dt);
         self.validate_support(broad, bodies);
         let base = self.support;
-        let grounded = self.support.is_some() && self.support_load > 1.0e-8;
+        let grounded = self.support.is_some() && self.support_load > SUPPORT_IMPULSE_NS;
         let mut direction = DVec3::new(control.direction.x, control.direction.y, 0.0);
         direction = direction.clamp_length_max(1.0);
         self.drive(bodies, direction, control.run, grounded, dt);
@@ -158,7 +171,7 @@ impl Character {
             self.support = None;
             self.support_load = 0.0;
         }
-        self.stride = if direction.length_squared() <= 1e-12 {
+        self.stride = if direction.length_squared() <= DIRECTION_LENGTH_SQ {
             Stride::Idle
         } else if grounded && !control.jump {
             Stride::Walking
@@ -198,7 +211,7 @@ impl Character {
                 self.try_step(&mut sweep, original, bodies, t, h);
             }
             let (support, impulse) = self.resolve(&mut sweep, bodies, t);
-            if support.is_some() && impulse > 1.0e-8 {
+            if support.is_some() && impulse > SUPPORT_IMPULSE_NS {
                 loaded = support;
                 load += impulse;
             }
@@ -239,12 +252,13 @@ impl Character {
             }
         }
         if contacts.iter().any(|c| {
-            (self.velocity - bodies[c.body].velocity_at(c.hit.point)).dot(c.hit.normal) < -1e-10
+            (self.velocity - bodies[c.body].velocity_at(c.hit.point)).dot(c.hit.normal)
+                < -CLOSING_MPS
         }) {
             // 脚下的自由平台也可能在承载；只结算速度约束，不再积分或重复施加重力。
             crate::solver::settle_character(broad, bodies, self, &mut contacts);
             for c in contacts {
-                if c.impulse > 1e-8 && c.hit.normal.z >= WALKABLE {
+                if c.impulse > SUPPORT_IMPULSE_NS && c.hit.normal.z >= WALKABLE {
                     let body = &bodies[c.body];
                     self.support = Some(Support {
                         body: body.id,
@@ -332,14 +346,14 @@ impl Character {
                 * speed;
             let tangent = relative - normal * relative.dot(normal);
             let change = desired - tangent;
-            if change.length_squared() <= 1.0e-18 {
+            if change.length_squared() <= DRIVE_DELTA_MPS_SQ {
                 return;
             }
             let axis = change.normalize();
             let impulse = (change.length() / effective_inverse_mass(body, point, axis, self.mass))
                 .min(self.max_force * dt);
             self.apply_impulse(body, point, axis * impulse);
-        } else if direction.length_squared() > 1.0e-12 {
+        } else if direction.length_squared() > DIRECTION_LENGTH_SQ {
             let horizontal = (self.velocity - self.takeoff_velocity).with_z(0.);
             let desired = direction * speed;
             let change =
@@ -373,7 +387,7 @@ impl Character {
                 let surface = predicted_velocity(body, pose, hit.point, dt);
                 let normal = hit.normal;
                 let closing = (player.velocity - surface).dot(normal);
-                if closing >= -1.0e-10 {
+                if closing >= -CLOSING_MPS {
                     return;
                 }
                 let impulse = -closing
@@ -413,11 +427,11 @@ impl Character {
                 };
                 let velocity = predicted_velocity(body, pose, hit.point, dt);
                 if (self.stride == Stride::Walking && hit.normal.z >= WALKABLE)
-                    || hit.normal.z < -SKIN
+                    || hit.normal.z < STEP_DOWN_NORMAL_Z
                     || (self.velocity - velocity)
                         .truncate()
                         .dot(hit.normal.truncate())
-                        >= -1e-9
+                        >= -STEP_APPROACH_MPS
                 {
                     continue;
                 }
@@ -452,7 +466,7 @@ impl Character {
                 let edge = hit.point.with_z(top);
                 if let Stride::Crossing { local, .. } = self.stride {
                     let delta = pose.point(local) - edge;
-                    if delta.z.abs() > CONTACT_MARGIN || delta.truncate().length() > RADIUS {
+                    if delta.z.abs() > STEP_EDGE_M || delta.truncate().length() > RADIUS {
                         continue;
                     }
                 }
@@ -487,7 +501,7 @@ fn inverse_mass(body: &Body) -> f64 {
 }
 
 fn inverse_inertia_at(body: &Body, pose: Pose) -> DMat3 {
-    if inverse_mass(body) == 0.0 || body.mass.inertia.determinant().abs() <= 1.0e-18 {
+    if inverse_mass(body) == 0.0 || body.mass.inertia.determinant().abs() <= INERTIA_DET_MIN {
         return DMat3::ZERO;
     }
     let rotation = DMat3::from_quat(pose.rotation);

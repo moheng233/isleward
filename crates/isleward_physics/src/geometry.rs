@@ -199,6 +199,7 @@ pub fn cell_colliders(cell: IVec3, symbol: Symbol) -> Vec<Collider> {
 }
 
 fn collider_from_triangles(cell: IVec3, triangles: &[TemplateTriangle]) -> Collider {
+    const NORMAL_MERGE: f64 = 1e-12;
     let offset = cell_meters(cell);
     let mut vertices = Vec::<DVec3>::new();
     let mut normals = Vec::<DVec3>::new();
@@ -218,7 +219,7 @@ fn collider_from_triangles(cell: IVec3, triangles: &[TemplateTriangle]) -> Colli
             max = max.max(p);
         }
         let normal = DVec3::from(triangle.normal()).normalize_or_zero();
-        if !normals.iter().any(|n| n.abs_diff_eq(normal, 1e-12)) {
+        if !normals.iter().any(|n| n.abs_diff_eq(normal, NORMAL_MERGE)) {
             normals.push(normal);
         }
         for &(a, b) in &[(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
@@ -232,7 +233,7 @@ fn collider_from_triangles(cell: IVec3, triangles: &[TemplateTriangle]) -> Colli
             (faces.len() <= 1
                 || faces[1..]
                     .iter()
-                    .any(|normal| !normal.abs_diff_eq(faces[0], 1e-12)))
+                    .any(|normal| !normal.abs_diff_eq(faces[0], NORMAL_MERGE)))
             .then_some(edge)
         })
         .collect();

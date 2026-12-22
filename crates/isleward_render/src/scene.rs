@@ -32,6 +32,7 @@ pub enum Publication {
 
 #[derive(Clone)]
 struct Content {
+    family: SpatialId,
     revision: u64,
     voxels: Arc<ModelVersion>,
     parts: Arc<PartVersion>,
@@ -44,7 +45,8 @@ impl Content {
 
     fn validate(&self, state: &SpatialSnapshot) -> Result<(), String> {
         let valid_model = |old, new, same| new > old || (new == old && same);
-        if state.structure_revision < self.revision
+        if state.family != self.family
+            || state.structure_revision < self.revision
             || (state.structure_revision == self.revision) != self.matches(state)
             || !valid_model(
                 self.voxels.version(),
@@ -65,12 +67,14 @@ impl Content {
 
 struct Extract<'a> {
     state: &'a SpatialSnapshot,
+    family: SpatialId,
     pose: RigidPose,
 }
 
 type Frame<'a> = BTreeMap<SpatialId, Extract<'a>>;
 
 struct Resident {
+    family: SpatialId,
     content: Content,
     pages: Pages,
     pose: RigidPose,
@@ -227,6 +231,7 @@ impl RenderScene {
         // The GPU scene uses world-local IDs, including during an empty subscription.
         let mut world = self.world;
         let mut frame = Frame::new();
+        let mut families = BTreeMap::<SpatialId, usize>::new();
         for &state in states {
             if *world.get_or_insert(state.id.world()) != state.id.world() {
                 return Err("foreign simulation world".into());
@@ -239,11 +244,31 @@ impl RenderScene {
             } else if let Some(old) = self.active.get(&state.id) {
                 old.content.validate(state)?;
             }
+            if state.family.world() != state.id.world() {
+                return Err("foreign structure family".into());
+            }
+            *families.entry(state.family).or_default() += 1;
             let pose = RigidPose::new(state.pose.translation, state.pose.rotation)
                 .map_err(|_| "invalid spatial pose")?;
-            if frame.insert(state.id, Extract { state, pose }).is_some() {
+            if frame
+                .insert(
+                    state.id,
+                    Extract {
+                        state,
+                        family: state.family,
+                        pose,
+                    },
+                )
+                .is_some()
+            {
                 return Err("duplicate spatial identity".into());
             }
+        }
+        if states
+            .iter()
+            .any(|s| families[&s.family] != s.family_size())
+        {
+            return Err("incomplete structure family".into());
         }
         self.world = world;
         self.tick = tick;
@@ -254,6 +279,7 @@ impl RenderScene {
                 self.requested.insert(
                     id,
                     Content {
+                        family: state.family,
                         revision: state.structure_revision,
                         voxels: state.voxels.clone(),
                         parts: state.parts.clone(),
@@ -485,7 +511,8 @@ impl RenderScene {
             self.retain_active(&frame, camera, projection)?;
             return Err(error.to_string());
         }
-        self.publish(frame, pending);
+        let pending_family = pending.map(|id| frame[&id].family);
+        self.publish(frame, pending_family);
         self.select_parts(camera, projection);
         for state in states {
             if state.active().len() != 0
@@ -523,17 +550,25 @@ impl RenderScene {
         }
     }
 
-    fn publish(&mut self, frame: Frame<'_>, pending: Option<SpatialId>) {
+    fn publish(&mut self, frame: Frame<'_>, pending_family: Option<SpatialId>) {
         let mut retired = Vec::new();
-        for (_, old) in self.active.extract_if(.., |id, _| !frame.contains_key(id)) {
+        for (_, old) in self.active.extract_if(.., |id, old| {
+            !frame.contains_key(id) && pending_family != Some(old.family)
+        }) {
             self.stats.instances -= old.content.parts.len();
             self.stats.pages -= old.pages.len();
             old.pages.retire(&mut retired);
         }
         for (id, e) in frame {
+            if pending_family == Some(e.family) {
+                if let Some(old) = self.active.get_mut(&id) {
+                    old.pose = e.pose;
+                }
+                continue;
+            }
             if let Some(old) = self.active.get_mut(&id) {
                 old.pose = e.pose;
-                if pending == Some(id) || old.content.matches(e.state) {
+                if old.content.matches(e.state) {
                     continue;
                 }
             }
@@ -559,6 +594,7 @@ impl RenderScene {
             self.active.insert(
                 id,
                 Resident {
+                    family: e.family,
                     content,
                     pages,
                     pose: e.pose,

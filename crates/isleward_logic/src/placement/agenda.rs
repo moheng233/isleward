@@ -1,6 +1,6 @@
 use super::{Action, IVec3, Modification, Symbol};
 use crate::{
-    logic::{Configuration, StructureCommand},
+    logic::{Configuration, SpatialId, StructureCommand},
     part::{
         Blocks, CellBox, Directory, MAX_BUCKETS, PartChange, PartDefinitions, PartInstance, PartKey,
     },
@@ -74,6 +74,7 @@ impl Owners {
 #[derive(Default, Clone)]
 pub(crate) struct Reservations {
     orders: BTreeMap<u64, Arc<Modification>>,
+    migrated: BTreeMap<u64, SpatialId>,
     part_only: BTreeSet<(u64, u64)>,
     owner: Owners,
     removals: BTreeMap<PartKey, u64>,
@@ -81,6 +82,14 @@ pub(crate) struct Reservations {
 }
 
 impl Reservations {
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &Modification)> {
+        self.orders.iter().map(|(&id, tx)| (id, tx.as_ref()))
+    }
+
+    pub fn origin(&self, serial: u64, current: SpatialId) -> SpatialId {
+        self.migrated.get(&serial).copied().unwrap_or(current)
+    }
+
     pub fn active(&self) -> impl ExactSizeIterator<Item = &Modification> {
         self.orders.values().map(Arc::as_ref)
     }
@@ -127,6 +136,7 @@ impl Reservations {
 
     fn retire(&mut self, id: u64, mut removed: impl FnMut(PartKey)) -> usize {
         let tx = self.orders.remove(&id).unwrap();
+        self.migrated.remove(&id);
         self.part_only.remove(&(tx.due, id));
         for change in &tx.changes {
             self.owner.remove(&change.cell.to_array());
@@ -151,10 +161,114 @@ pub(crate) struct Agenda {
     pub reservations: Arc<Reservations>,
     next_voxel: Option<Prepared>,
     next_part: Option<Prepared>,
-    withdrawn: Vec<u64>,
+    withdrawn: Vec<(u64, Option<SpatialId>)>,
 }
 
 impl Agenda {
+    pub fn sequence_after(&mut self, serial: u64) {
+        self.serial = serial;
+    }
+
+    pub fn preview_physical(&mut self, config: &mut Configuration) -> Option<u64> {
+        let (id, tx) = self
+            .reservations
+            .iter()
+            .min_by_key(|(id, tx)| (tx.due, *id))?;
+        let (slot, other) = if tx.changes.is_empty() {
+            (&mut self.next_part, &mut self.next_voxel)
+        } else {
+            (&mut self.next_voxel, &mut self.next_part)
+        };
+        *other = None;
+        if !slot
+            .as_ref()
+            .is_some_and(|p| p.matches(config) && p.ids == [id])
+        {
+            *slot = Prepared::build(config, &[(id, tx)], None).ok();
+        }
+        Some(tx.due)
+    }
+
+    pub fn project(
+        &mut self,
+        config: &Configuration,
+        id: u64,
+        mut blocked: impl FnMut(IVec3, Symbol) -> bool,
+    ) -> Result<(Configuration, usize), String> {
+        let mut candidate = config.clone();
+        let mut order = self.reservations.orders[&id].clone();
+        let mut previous = [&mut self.next_voxel, &mut self.next_part]
+            .into_iter()
+            .find_map(|slot| slot.take_if(|p| p.ids == [id] && p.matches(config)));
+        if order.atomic {
+            if order
+                .changes
+                .iter()
+                .any(|c| !c.after.is_air() && blocked(c.cell, c.after))
+            {
+                return Err("structure intersects another body".into());
+            }
+        } else {
+            let mut valid = |c: &super::Change| {
+                config.voxels.symbol_at(c.cell) == c.before
+                    && (c.after.is_air()
+                        || (config.parts.current.occupant(c.cell).is_none()
+                            && !blocked(c.cell, c.after)))
+            };
+            if let Some(first) = order.changes.iter().position(|c| !valid(c)) {
+                previous = None;
+                let cells = &mut Arc::make_mut(&mut order).changes;
+                let mut i = 0;
+                cells.retain(|c| {
+                    let keep = i < first || (i > first && valid(c));
+                    i += 1;
+                    keep
+                });
+                if cells.is_empty() {
+                    return Err("no valid brush cells at deadline".into());
+                }
+            }
+        }
+        let count = order.changes.len() + order.parts.len();
+        let edit = match previous {
+            Some(p) => p,
+            None => Prepared::build(&mut candidate, &[(id, &order)], None)
+                .map_err(|(_, reason)| reason)?,
+        };
+        edit.publish(&mut candidate)?;
+        Ok((candidate, count))
+    }
+
+    pub fn finish_order(&mut self, id: u64, removed: impl FnMut(PartKey)) {
+        self.invalidate(id);
+        Arc::make_mut(&mut self.reservations).retire(id, removed);
+    }
+
+    pub fn transfer(&mut self, id: u64, from: SpatialId, destination: &mut Self) {
+        let order = self.reservations.orders[&id].clone();
+        let origin = self.reservations.origin(id, from);
+        self.finish_order(id, |_| {});
+        let r = Arc::make_mut(&mut destination.reservations);
+        if order.changes.is_empty() {
+            r.part_only.insert((order.due, id));
+        }
+        for c in &order.changes {
+            r.owner.insert(c.cell.to_array(), id);
+        }
+        for p in &order.parts {
+            match p {
+                PartChange::Remove(p) => {
+                    r.removals.insert(p.key(), id);
+                }
+                PartChange::Install(p) => {
+                    r.installs.insert(p).expect("disjoint source reservations")
+                }
+            }
+        }
+        r.migrated.insert(id, origin);
+        r.orders.insert(id, order);
+    }
+
     pub fn pending(&self) -> Option<&PreparedEdit> {
         self.next_voxel.as_ref()?.edit.as_ref()
     }
@@ -206,7 +320,7 @@ impl Agenda {
             self.invalidate(id);
             let r = Arc::make_mut(&mut self.reservations);
             let tx = r.orders.get_mut(&id).unwrap();
-            if tx.parts.is_empty() {
+            if !tx.atomic {
                 Arc::make_mut(tx).changes.retain(|c| {
                     if !cells.contains(&c.cell.to_array()) {
                         return true;
@@ -218,8 +332,8 @@ impl Agenda {
                     continue;
                 }
             }
+            self.withdrawn.push((id, r.migrated.get(&id).copied()));
             r.retire(id, |_| {});
-            self.withdrawn.push(id);
         }
     }
 
@@ -231,8 +345,8 @@ impl Agenda {
         definitions: &PartDefinitions,
         ids: &mut isleward_ecs::IdSource,
     ) -> Result<usize, String> {
-        if command.install.is_empty() && command.remove.is_empty() {
-            return Err("structure order requires a part change".into());
+        if command.install.is_empty() && command.remove.is_empty() && command.voxels.is_empty() {
+            return Err("empty structure order".into());
         }
         if command.action != Action::Place
             && (!command.install.is_empty() || command.voxels.iter().any(|c| !c.after.is_air()))
@@ -241,6 +355,7 @@ impl Agenda {
         }
         let id = self.serial.checked_add(1).ok_or("order id overflow")?;
         let mut tx = Modification::new(tick, command.action)?;
+        tx.atomic = true;
         let mut cells = BTreeSet::new();
         let mut superseded = BTreeSet::new();
         for change in command.voxels {
@@ -359,8 +474,7 @@ impl Agenda {
         if count != 0 {
             if self.next_voxel.as_ref().is_some_and(|p| {
                 transaction.due < p.due
-                    || (transaction.due == p.due
-                        && self.reservations.orders[&p.ids[0]].parts.is_empty())
+                    || (transaction.due == p.due && !self.reservations.orders[&p.ids[0]].atomic)
             }) {
                 self.next_voxel = None;
             }
@@ -386,7 +500,7 @@ impl Agenda {
             .map(|(&id, tx)| (id, tx.due))
             .min_by_key(|&(id, due)| (due, id))
             .expect("reserved voxel without an order");
-        if !orders[&first].parts.is_empty() {
+        if orders[&first].atomic {
             self.next_voxel = Some(Prepared::build(
                 config,
                 &[(first, &orders[&first])],
@@ -397,7 +511,7 @@ impl Agenda {
         let ids: Vec<_> = orders
             .range(first..)
             .filter(|(_, order)| order.due == due)
-            .take_while(|(_, order)| order.parts.is_empty())
+            .take_while(|(_, order)| !order.atomic)
             .map(|(&id, _)| id)
             .collect();
         for &id in &ids {
@@ -477,7 +591,7 @@ impl Agenda {
         Ok(committed)
     }
 
-    pub fn withdrawn(&mut self) -> impl Iterator<Item = u64> + '_ {
+    pub fn withdrawn(&mut self) -> impl Iterator<Item = (u64, Option<SpatialId>)> + '_ {
         self.withdrawn.drain(..)
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     logic::{
-        EditCommand, LogicWorld, Pose, SpatialId, SpatialSnapshot, StructureCommand,
+        Control, EditCommand, LogicWorld, Pose, SpatialId, SpatialSnapshot, StructureCommand,
         pick::{self, Hit, HitTarget},
         realtime::Realtime,
     },
@@ -36,16 +36,19 @@ mod brush;
 mod capture;
 mod fittings;
 mod forest;
+mod gravity;
 mod overlay;
 mod panel;
 mod performance;
+mod physics_replay;
 mod tree;
 
-const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F6 cycles AA";
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA";
 
 enum Mode {
     WindowCheck,
     Capture(audit::Capture, PathBuf),
+    Physics(PathBuf),
     Tree(Option<PathBuf>, Vec<String>),
 }
 
@@ -89,6 +92,14 @@ fn parse_args(
             mode = Some(Mode::WindowCheck);
             continue;
         }
+        if name == "--capture-physics" {
+            let dir = args.next().ok_or_else(usage)?;
+            if dir.to_string_lossy().starts_with("--") {
+                return Err(usage());
+            }
+            mode = Some(Mode::Physics(dir.into()));
+            continue;
+        }
         if name == "--tree" {
             mode = Some(Mode::Tree(None, Vec::new()));
             continue;
@@ -103,6 +114,7 @@ fn parse_args(
         }
         let capture = match name {
             "--capture-forest" => audit::Capture::Forest,
+            "--capture-gravity" => audit::Capture::Gravity,
             "--capture-dir" => audit::Capture::Brush,
             "--capture-transactions" => audit::Capture::Transactions,
             "--capture-ao" => audit::Capture::Occlusion,
@@ -133,6 +145,7 @@ pub fn run() -> GameResult {
     let window_check = matches!(mode, Some(Mode::WindowCheck));
     let planted = match mode {
         Some(Mode::Capture(capture, dir)) => return audit::run(&dir, capture, aa),
+        Some(Mode::Physics(dir)) => return physics_replay::run(&dir, aa),
         Some(Mode::Tree(dir, overrides)) => {
             let planted = tree::Planted::load(tree::Planting::CloseUp(&overrides))
                 .map_err(BootError::Config)?;
@@ -203,7 +216,7 @@ impl PixelScroll {
 }
 
 enum Driver {
-    Replay(LogicWorld),
+    Replay(Box<LogicWorld>),
     Live(Realtime<Vec<SpatialSnapshot>>),
 }
 
@@ -217,7 +230,10 @@ struct Workshop {
     deck_id: SpatialId,
     states: Vec<SpatialSnapshot>,
     brush: Brush,
+    held: Option<gravity::Handle>,
     camera: Camera,
+    debug_camera: bool,
+    jump_pending: bool,
     tick: u64,
     captured: bool,
     menu: bool,
@@ -229,6 +245,23 @@ struct Workshop {
     target: RenderView,
     panel: panel::Panel,
     renderer: Option<RenderScene>,
+}
+
+fn initialize_live_physics(world: &mut LogicWorld) -> Result<(), String> {
+    initialize_physics(world, None)
+}
+
+fn initialize_physics(
+    world: &mut LogicWorld,
+    moving: Option<(SpatialId, DVec3)>,
+) -> Result<(), String> {
+    for state in world.snapshots() {
+        let velocity = moving
+            .filter(|&(id, _)| id == state.id)
+            .map_or(DVec3::ZERO, |(_, v)| v);
+        world.enable_island(state.id, IVec3::NEG_Z, velocity)?;
+    }
+    world.spawn_player(DVec3::new(0.3, -3.75, 0.))
 }
 
 impl Workshop {
@@ -254,7 +287,8 @@ impl Workshop {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
         let target = RenderView::new(device, format, w, h, aa);
-        let (world, id, trees) = if let Some(planted) = planted {
+        let debug_camera = planted.as_ref().is_some_and(|p| p.trees.close_up.is_some());
+        let (mut world, id, trees) = if let Some(planted) = planted {
             (planted.world, planted.id, Some(planted.trees))
         } else {
             let mut world = LogicWorld::default();
@@ -263,13 +297,21 @@ impl Workshop {
                 .expect("valid yard");
             (world, id, None)
         };
+        if live {
+            initialize_live_physics(&mut world).expect("valid workshop physics");
+            if !debug_camera {
+                gravity::practice_crate(&mut world).expect("clear deck for practice crate");
+            }
+        }
         let catalog = trees.as_ref().map(|_| fittings::Catalog::native());
         let states = world.snapshots();
         let tick = states[0].tick;
+        let mut brush = Brush::default();
+        brush.with_gravity = states[0].player.is_some();
         let driver = if live {
             Driver::Live(Realtime::start_scene(world))
         } else {
-            Driver::Replay(world)
+            Driver::Replay(Box::new(world))
         };
         let mut host = Self {
             check: None,
@@ -280,8 +322,11 @@ impl Workshop {
             driver,
             deck_id: id,
             states,
-            brush: Brush::default(),
+            brush,
+            held: None,
             camera,
+            debug_camera,
+            jump_pending: false,
             tick,
             captured: false,
             menu: false,
@@ -323,8 +368,10 @@ impl Workshop {
         match key {
             KeyCode::Escape => {
                 self.menu = false;
+                self.jump_pending = false;
                 self.grab(ctx, false)?;
             }
+            KeyCode::Space if self.captured && !self.debug_camera => self.jump_pending = true,
             KeyCode::Tab
                 if self.captured && matches!(self.brush.tool, Tool::Place | Tool::Part) =>
             {
@@ -332,11 +379,24 @@ impl Workshop {
                 self.menu = true;
             }
             KeyCode::KeyB if self.captured && self.catalog.is_some() => {
+                self.drop_held()?;
                 self.brush.cancel();
                 self.brush.tool = Tool::Part;
                 self.parts.removing = false;
                 self.notice = None;
             }
+            KeyCode::KeyQ if self.captured && self.brush.with_gravity => {
+                self.drop_held()?;
+                self.brush.cancel();
+                self.brush.tool = if self.brush.tool == Tool::Gravity {
+                    Tool::Hand
+                } else {
+                    Tool::Gravity
+                };
+                self.notice = None;
+                self.scroll = PixelScroll::default();
+            }
+            KeyCode::KeyR if self.brush.tool == Tool::Gravity => {}
             KeyCode::KeyX if self.captured && self.brush.tool == Tool::Part => {
                 self.parts.removing = !self.parts.removing;
                 self.notice = None;
@@ -357,6 +417,19 @@ impl Workshop {
                 self.brush.cycle_plane()
             }
             KeyCode::F3 => self.meter = self.meter.is_none().then(performance::Meter::default),
+            KeyCode::F4 => {
+                self.brush.cancel();
+                self.release_control()?;
+                self.debug_camera = !self.debug_camera;
+                self.notice = Some((
+                    self.tick + 90,
+                    if self.debug_camera {
+                        "调试自由相机"
+                    } else {
+                        "玩家相机"
+                    },
+                ));
+            }
             KeyCode::F6 => {
                 let aa = self.target.view.anti_aliasing().next();
                 self.target.view.set_anti_aliasing(&ctx.gfx.device, aa);
@@ -371,10 +444,14 @@ impl Workshop {
                 if self.trees.as_ref().is_some_and(|o| o.close_up.is_none()) && !self.menu =>
             {
                 self.brush.cancel();
+                self.release_control()?;
+                self.debug_camera = true;
                 forest::visit(&mut self.camera);
             }
             KeyCode::KeyT
-                if self.captured && !self.brush.dragging() && self.brush.tool != Tool::Part =>
+                if self.captured
+                    && !self.brush.dragging()
+                    && !matches!(self.brush.tool, Tool::Part | Tool::Gravity) =>
             {
                 self.edit_oak()?
             }
@@ -476,9 +553,22 @@ impl Workshop {
             *meter = performance::Meter::default();
         }
     }
+    fn release_control(&mut self) -> GameResult {
+        self.jump_pending = false;
+        self.held = None;
+        match &mut self.driver {
+            Driver::Live(live) => live.release_control().map_err(BootError::Generic)?,
+            Driver::Replay(world) => world.tractor(crate::logic::TractorInput::Release),
+        }
+        Ok(())
+    }
+
     fn grab(&mut self, ctx: &Context, lock: bool) -> GameResult {
         self.brush.cancel();
         self.scroll = PixelScroll::default();
+        if !lock {
+            self.release_control()?;
+        }
         let win = &ctx.gfx.window;
         if lock {
             win.set_cursor_grab(CursorGrabMode::Locked)
@@ -493,6 +583,28 @@ impl Workshop {
     fn set_view(&mut self, position: DVec3, target: DVec3) {
         self.camera.position = position;
         self.camera.look_at(target);
+    }
+
+    fn player_control(&self, ctx: &Context) -> Control {
+        if self.debug_camera || !self.captured {
+            return Control::default();
+        }
+        let velocity = flight_velocity(self.camera.yaw, |key| ctx.keyboard.is_key_down(key));
+        let direction = DVec3::new(velocity.x, velocity.y, 0.).normalize_or_zero();
+        Control {
+            direction,
+            run: ctx.keyboard.is_key_down(KeyCode::ShiftLeft)
+                || ctx.keyboard.is_key_down(KeyCode::ShiftRight),
+            jump: self.jump_pending,
+        }
+    }
+
+    fn follow_player(&mut self) {
+        if !self.debug_camera
+            && let Some(player) = self.deck().player
+        {
+            self.camera.position = player.eye();
+        }
     }
 
     fn set_ssao(&mut self, enabled: bool) {
@@ -521,6 +633,7 @@ impl Workshop {
 
     fn install(&mut self, states: Vec<SpatialSnapshot>) {
         self.tick = states[0].tick;
+        self.brush.with_gravity = states[0].player.is_some();
         if states.iter().any(|s| {
             self.states
                 .binary_search_by_key(&s.id, |old| old.id)
@@ -630,6 +743,9 @@ impl Workshop {
             let mut scene = RenderScene::with_materials(d, q, &materials).map_err(gpu_error)?;
             if let Some(catalog) = &self.catalog {
                 catalog.meshes(&mut scene).map_err(gpu_error)?;
+                self.target
+                    .prepare_construction(&scene)
+                    .map_err(gpu_error)?;
             }
             self.renderer = Some(scene);
         }
@@ -679,7 +795,7 @@ impl Workshop {
             let focus = match (self.brush.tool, preview.area, hit.map(|h| h.target)) {
                 (Tool::Part, _, Some(hit)) => Some(Focus::Part(self.parts, hit)),
                 (Tool::Place, Some(area), _) if area.volume() <= brush::MAX_CELLS => {
-                    Some(Focus::Brush(area))
+                    Some(Focus::Brush(area, preview.symbol))
                 }
                 (Tool::Place, None, Some(HitTarget::Part(key))) => Some(Focus::Inspect(key)),
                 _ => None,
@@ -777,10 +893,15 @@ impl EventHandler for Workshop {
                 }
             }
         }
-        let dt = ctx.time.delta;
-        if self.captured {
+        let control = self.player_control(ctx);
+        if let Driver::Live(live) = &self.driver {
+            live.control(control).map_err(BootError::Generic)?;
+        }
+        self.jump_pending = false;
+        self.follow_player();
+        if self.debug_camera && self.captured {
             let velocity = flight_velocity(self.camera.yaw, |key| ctx.keyboard.is_key_down(key));
-            self.camera.position += velocity * dt.as_secs_f64().min(0.1);
+            self.camera.position += velocity * ctx.time.delta.as_secs_f64().min(0.1);
         }
         Ok(())
     }
@@ -830,6 +951,7 @@ impl EventHandler for Workshop {
         if !gained {
             ctx.keyboard = Default::default();
             ctx.mouse = Default::default();
+            self.jump_pending = false;
             self.menu = false;
             self.grab(ctx, false)?;
         }
@@ -865,6 +987,12 @@ impl EventHandler for Workshop {
             self.notice = Some((self.tick + 45, "已取消选区"));
         } else if button == MouseButton::Left && !self.captured {
             self.grab(ctx, true)?;
+        } else if self.captured && self.brush.tool == Tool::Gravity {
+            match button {
+                MouseButton::Right => self.start_grab()?,
+                MouseButton::Left => self.launch_held()?,
+                _ => (),
+            }
         } else if button == MouseButton::Left && self.brush.tool == Tool::Part {
             self.sample_part();
         } else if self.captured && button == MouseButton::Right {
@@ -886,15 +1014,23 @@ impl EventHandler for Workshop {
         _: f32,
         _: f32,
     ) -> GameResult {
-        if self.captured && button == MouseButton::Right && self.brush.dragging() {
-            self.release()?;
+        if self.captured && button == MouseButton::Right {
+            if self.brush.tool == Tool::Gravity {
+                self.drop_held()?;
+            } else if self.brush.dragging() {
+                self.release()?;
+            }
         }
         Ok(())
     }
-    fn raw_mouse_motion_event(&mut self, _: &mut Context, dx: f64, dy: f64) -> GameResult {
-        if self.captured {
+    fn raw_mouse_motion_event(&mut self, ctx: &mut Context, dx: f64, dy: f64) -> GameResult {
+        if self.captured && dx.is_finite() && dy.is_finite() {
+            if self.held.is_some() && ctx.keyboard.is_key_down(KeyCode::KeyR) {
+                return self.rotate_held(dx, dy);
+            }
             self.camera.yaw -= dx * 0.002;
             self.camera.pitch = (self.camera.pitch - dy * 0.002).clamp(-1.56, 1.56);
+            self.aim_held()?;
         }
         Ok(())
     }
@@ -913,7 +1049,7 @@ impl EventHandler for Workshop {
         if !self.captured || !y.is_finite() || y == 0. {
             return Ok(());
         }
-        let editing = self.brush.dragging();
+        let editing = self.brush.dragging() || self.held.is_some();
         let pressed = ctx.mouse.is_button_down(MouseButton::Right);
         let steps = match ctx.mouse.last_wheel_delta {
             Some(MouseScrollDelta::PixelDelta(p)) => {
@@ -922,7 +1058,11 @@ impl EventHandler for Workshop {
             }
             _ => (y.signum() * y.abs().round().max(1.)) as i32,
         };
+        if steps != 0 && self.held.is_some() {
+            return self.reel_held(steps);
+        }
         if steps != 0 && (editing || !pressed) {
+            self.notice = None;
             self.brush
                 .wheel(if editing { steps } else { steps.signum() });
         }
@@ -951,9 +1091,13 @@ mod tests {
         );
         let (mode, _) = parse(&["--capture-tree", "new"]).unwrap();
         assert!(matches!(mode, Some(Mode::Tree(Some(dir), _)) if dir == Path::new("new")));
+        let (mode, aa) = parse(&["--capture-physics", "physics", "--aa", "fxaa"]).unwrap();
+        assert_eq!(aa, AntiAliasing::Fxaa);
+        assert!(matches!(mode, Some(Mode::Physics(dir)) if dir == Path::new("physics")));
 
         for flag in [
             "--capture-dir",
+            "--capture-gravity",
             "--capture-transactions",
             "--capture-ao",
             "--capture-materials",
@@ -967,6 +1111,7 @@ mod tests {
             assert!(matches!(
                 (flag, capture),
                 ("--capture-dir", audit::Capture::Brush)
+                    | ("--capture-gravity", audit::Capture::Gravity)
                     | ("--capture-transactions", audit::Capture::Transactions)
                     | ("--capture-ao", audit::Capture::Occlusion)
                     | ("--capture-materials", audit::Capture::Materials)
@@ -987,6 +1132,57 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn live_physics_initialization_keeps_eight_islands_and_player_support() {
+        let mut planted = tree::Planted::load(tree::Planting::Islands).unwrap();
+        initialize_live_physics(&mut planted.world).unwrap();
+        let spawn = DVec3::new(0.3, -3.75, 0.);
+        assert_eq!(planted.world.player().unwrap().feet, spawn);
+        planted.world.step_commands([]).unwrap();
+
+        let before = planted.world.snapshots();
+        assert_eq!(before.len(), 8);
+        assert!(before.iter().all(|state| {
+            state.family == state.id && state.linear == DVec3::ZERO && state.angular == DVec3::ZERO
+        }));
+        let player = planted.world.player().expect("default player");
+        assert!(player.feet.abs_diff_eq(spawn, 1.1e-6), "{player:?}");
+        assert_eq!(player.support.unwrap().body, planted.id.get());
+
+        planted.world.control(Control {
+            direction: DVec3::Y,
+            run: false,
+            jump: false,
+        });
+        planted.world.step_commands([]).unwrap();
+        assert!(planted.world.player().unwrap().velocity.y > 0.);
+
+        let command = EditCommand {
+            target: planted.id,
+            action: Action::Place,
+            material: Symbol::cube(21),
+            cells: vec![IVec3::new(0, 0, 0)],
+        };
+        planted.world.control(Control::default());
+        let report = planted.world.step_commands([command.into()]).unwrap();
+        assert_eq!(report.accepted[0].as_ref().unwrap().count, 1);
+        planted
+            .world
+            .advance_before(report.tick + Action::Place.duration())
+            .unwrap();
+        assert_eq!(planted.world.step([]).unwrap().committed, 1);
+        let after = planted.world.snapshots();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            after
+                .iter()
+                .map(|state| state.id)
+                .collect::<std::collections::BTreeSet<_>>(),
+            before.iter().map(|state| state.id).collect()
+        );
+        assert!(after.iter().all(|state| state.family == state.id));
     }
 
     #[test]

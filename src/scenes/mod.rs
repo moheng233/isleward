@@ -1,5 +1,6 @@
 use isleward_render::Material;
 
+pub mod fittings;
 pub mod forest;
 pub mod hud;
 pub mod yard;

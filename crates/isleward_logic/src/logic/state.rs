@@ -97,6 +97,24 @@ impl CheckQueue {
 }
 
 impl PartState {
+    pub(super) fn transfer(
+        &mut self,
+        from: SpatialId,
+        to: SpatialId,
+        key: PartKey,
+        destination: &mut Self,
+        queue: &mut CheckQueue,
+    ) {
+        if let Some(value) = self.health.remove(&key) {
+            destination.health.insert(key, value);
+        }
+        if let Some(at) = self.checks.remove(&key) {
+            queue.remove(PartRef { parent: from, key }, at);
+            destination.checks.insert(key, at);
+            queue.insert(PartRef { parent: to, key }, at);
+        }
+    }
+
     pub(super) fn detach(&mut self, parent: SpatialId, key: PartKey, queue: &mut CheckQueue) {
         self.health.remove(&key);
         if let Some(at) = self.checks.remove(&key) {

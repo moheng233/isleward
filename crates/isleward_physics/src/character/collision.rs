@@ -1,0 +1,209 @@
+use super::{HEIGHT, RADIUS};
+use crate::{Collider, Pose};
+use glam::DVec3;
+
+#[derive(Clone, Copy)]
+pub(super) struct Contact {
+    pub normal: DVec3,
+    pub depth: f64,
+    pub point: DVec3,
+}
+
+pub(super) fn contact(
+    feet: DVec3,
+    pose: Pose,
+    collider: &Collider,
+    margin: f64,
+) -> Option<Contact> {
+    let foot = pose.local(feet);
+    let up = pose.rotation.conjugate() * DVec3::Z;
+    let a = foot + up * RADIUS;
+    let b = foot + up * (HEIGHT - RADIUS);
+    let reach = RADIUS + margin;
+    if (a.min(b) - reach).cmpgt(collider.max).any() || (a.max(b) + reach).cmplt(collider.min).any()
+    {
+        return None;
+    }
+    let local = if let Some(hull) = &collider.hull {
+        convex(a, b, &hull.vertices, &hull.normals, &hull.edges)
+    } else {
+        let lo = collider.min;
+        let hi = collider.max;
+        if up == DVec3::Z {
+            let p = a.with_z(a.z.max(lo.z).min(b.z));
+            let q = p.clamp(lo, hi);
+            if p != q {
+                return from_points(pose, p, q, reach);
+            }
+        }
+        let vertices = std::array::from_fn::<_, 8, _>(|i| {
+            DVec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            )
+        });
+        convex(
+            a,
+            b,
+            &vertices,
+            &[
+                DVec3::X,
+                -DVec3::X,
+                DVec3::Y,
+                -DVec3::Y,
+                DVec3::Z,
+                -DVec3::Z,
+            ],
+            &[
+                (0, 1),
+                (0, 2),
+                (0, 4),
+                (1, 3),
+                (1, 5),
+                (2, 3),
+                (2, 6),
+                (3, 7),
+                (4, 5),
+                (4, 6),
+                (5, 7),
+                (6, 7),
+            ],
+        )
+    };
+    match local {
+        Nearest::Exterior(p, q) => from_points(pose, p, q, reach),
+        Nearest::Interior {
+            normal,
+            point,
+            depth,
+        } => Some(Contact {
+            normal: pose.rotation * normal,
+            point: pose.point(point),
+            depth: RADIUS + depth,
+        }),
+    }
+}
+
+fn from_points(pose: Pose, p: DVec3, q: DVec3, reach: f64) -> Option<Contact> {
+    let v = p - q;
+    let distance = v.length();
+    if distance > reach || distance == 0. {
+        return None;
+    }
+    Some(Contact {
+        normal: pose.rotation * (v / distance),
+        point: pose.point(q),
+        depth: RADIUS - distance,
+    })
+}
+
+enum Nearest {
+    Exterior(DVec3, DVec3),
+    Interior {
+        normal: DVec3,
+        point: DVec3,
+        depth: f64,
+    },
+}
+
+fn convex(
+    a: DVec3,
+    b: DVec3,
+    vertices: &[DVec3],
+    normals: &[DVec3],
+    edges: &[(usize, usize)],
+) -> Nearest {
+    let plane = |n: DVec3| {
+        vertices
+            .iter()
+            .map(|v| v.dot(n))
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let mut enter = 0_f64;
+    let mut leave = 1_f64;
+    let mut exit = (f64::INFINITY, DVec3::ZERO, a);
+    let mut closest = (f64::INFINITY, a, a);
+    for &n in normals {
+        let offset = plane(n);
+        let da = offset - a.dot(n);
+        let db = offset - b.dot(n);
+        if da.max(db) < exit.0 {
+            exit = (da.max(db), n, if da > db { a } else { b });
+        }
+        if da < 0. && db < 0. {
+            enter = f64::INFINITY;
+        } else if da < 0. {
+            enter = enter.max(da / (da - db));
+        } else if db < 0. {
+            leave = leave.min(da / (da - db));
+        }
+        for (p, d) in [(a, da), (b, db)] {
+            if d > 0. || d * d >= closest.0 {
+                continue;
+            }
+            let q = p + n * d;
+            if normals.iter().all(|&m| q.dot(m) <= plane(m) + 1e-10) {
+                closest = (d * d, p, q);
+            }
+        }
+    }
+    if enter <= leave {
+        let (depth, normal, p) = exit;
+        return Nearest::Interior {
+            normal,
+            point: p + normal * depth,
+            depth,
+        };
+    }
+    for &(i, j) in edges {
+        let (s, t) = closest_segments(a, b, vertices[i], vertices[j]);
+        let p = a.lerp(b, s);
+        let q = vertices[i].lerp(vertices[j], t);
+        let d2 = p.distance_squared(q);
+        if d2 < closest.0 {
+            closest = (d2, p, q);
+        }
+    }
+    Nearest::Exterior(closest.1, closest.2)
+}
+
+fn closest_segments(p1: DVec3, q1: DVec3, p2: DVec3, q2: DVec3) -> (f64, f64) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let (mut s, mut t);
+    if a <= 1.0e-30 && e <= 1.0e-30 {
+        return (0.0, 0.0);
+    }
+    if a <= 1.0e-30 {
+        s = 0.0;
+        t = (f / e).clamp(0.0, 1.0);
+    } else {
+        let c = d1.dot(r);
+        if e <= 1.0e-30 {
+            t = 0.0;
+            s = (-c / a).clamp(0.0, 1.0);
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            s = if denom.abs() > 1.0e-30 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+        }
+    }
+    (s, t)
+}

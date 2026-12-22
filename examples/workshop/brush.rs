@@ -12,6 +12,7 @@ pub(super) enum Tool {
     Place,
     Remove,
     Part,
+    Gravity,
 }
 
 pub(super) fn mounting_face(normal: IVec3) -> Option<(usize, Face)> {
@@ -143,6 +144,7 @@ pub(super) struct Preview {
 #[derive(Default)]
 pub(super) struct Brush {
     pub tool: Tool,
+    pub with_gravity: bool,
     pub plane: Plane,
     pub material: usize,
     pub form: Form,
@@ -203,14 +205,25 @@ impl Brush {
             d.layers = d.layers.saturating_add(step).clamp(1, 64);
             return;
         }
-        let tools = [Tool::Hand, Tool::Place, Tool::Remove, Tool::Part];
-        self.tool = tools[(self.tool as i32 + step).rem_euclid(tools.len() as i32) as usize];
+        let tools = [
+            Tool::Hand,
+            Tool::Place,
+            Tool::Remove,
+            Tool::Part,
+            Tool::Gravity,
+        ];
+        let count = if self.with_gravity {
+            tools.len()
+        } else {
+            tools.len() - 1
+        };
+        self.tool = tools[(self.tool as i32 + step).rem_euclid(count as i32) as usize];
     }
     fn contact(&self, cam: &Camera, state: &SpatialSnapshot) -> Option<Contact> {
         if let Some(drag) = &self.drag {
             return (drag.owner == state.id).then_some(drag.contact);
         }
-        if matches!(self.tool, Tool::Hand | Tool::Part) {
+        if matches!(self.tool, Tool::Hand | Tool::Part | Tool::Gravity) {
             return None;
         }
         let (origin, dir) = state.pose.local_ray(cam.position, cam.forward());
@@ -295,7 +308,7 @@ impl Brush {
         self.cancel();
         let r = preview.area.filter(|r| r.volume() <= MAX_CELLS)?;
         let action = match self.tool {
-            Tool::Hand | Tool::Part => return None,
+            Tool::Hand | Tool::Part | Tool::Gravity => return None,
             Tool::Place => Action::Place,
             Tool::Remove => Action::Dismantle,
         };

@@ -128,14 +128,13 @@ pub fn tool_strip(
     c: &mut Canvas,
     help: &str,
     selected: usize,
-    parts: bool,
+    count: usize,
     placement: (Shape, [f32; 3]),
     accent: Color,
 ) {
-    const NAMES: [&str; 4] = ["空手", "放置", "拆除", "部件"];
+    const NAMES: [&str; 5] = ["空手", "放置", "拆除", "部件", "重力枪"];
     let x = c.view.w / 2.;
     let bar = c.view.h - 78.;
-    let count = if parts { 4 } else { 3 };
     let width = count as f32 * 144. + 6.;
     c.banner(bar - 24., width, 15., MUTED, help);
     c.rect([x - width / 2., bar, width, 54.], INK, 10.);
@@ -159,6 +158,7 @@ pub fn tool_strip(
                 match i {
                     0 => "/",
                     3 => "B",
+                    4 => "Q",
                     _ => "−",
                 },
             );

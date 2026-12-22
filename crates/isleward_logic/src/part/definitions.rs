@@ -7,6 +7,7 @@ struct Definition {
     index: usize,
     name: &'static str,
     initial_health: Option<u32>,
+    mass_kg: f64,
     data: PartDefinition,
 }
 
@@ -34,6 +35,10 @@ impl PartType {
         self.0.initial_health
     }
 
+    pub fn mass_kg(self) -> f64 {
+        self.0.mass_kg
+    }
+
     pub fn definition(self) -> &'static PartDefinition {
         &self.0.data
     }
@@ -50,6 +55,7 @@ impl PartDefinitions {
                 index: spec.id as usize,
                 name: spec.id.name(),
                 initial_health: spec.initial_health,
+                mass_kg: spec.mass_kg,
                 data: geometry(spec.shape).expect("invalid built-in part geometry"),
             });
             PartDefinitions {
@@ -88,6 +94,7 @@ impl PartDefinitions {
                 index,
                 name,
                 initial_health: None,
+                mass_kg: 1.,
                 data,
             });
         }

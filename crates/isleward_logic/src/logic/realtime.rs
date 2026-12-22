@@ -1,7 +1,10 @@
 use super::{
-    Command, Health, HealthCheck, LogicWorld, Outcome, SpatialId, SpatialSnapshot, TransactionId,
+    Command, Control, Health, HealthCheck, LogicWorld, Outcome, SpatialId, SpatialSnapshot,
+    TractorInput, TransactionId,
 };
+use isleward_physics::HZ;
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         mpsc::{self, SyncSender, TryRecvError, TrySendError},
@@ -10,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HZ: u64 = 60;
 const CAPACITY: usize = 32;
 
 fn boundary(tick: u64) -> Duration {
@@ -33,8 +35,93 @@ pub struct Receipt {
 type Inbox = SyncSender<(Instant, Command)>;
 type Mailbox<S> = Arc<Mutex<Option<Publication<S>>>>;
 
+#[derive(Default)]
+struct Controls {
+    next: u64,
+    movement: VecDeque<(u64, Control)>,
+    tractor: VecDeque<(u64, TractorInput)>,
+}
+
+impl Controls {
+    fn release(&mut self, elapsed: Duration) -> Result<(), String> {
+        let tick = self.target_tick(elapsed);
+        self.tool(elapsed, TractorInput::Release)?;
+        if let Some((at, intent)) = self.movement.back_mut()
+            && *at == tick
+        {
+            *intent = Control::default();
+            return Ok(());
+        }
+        self.record(elapsed, Control::default())
+    }
+
+    fn target_tick(&self, elapsed: Duration) -> u64 {
+        let floor = (elapsed.as_nanos() * HZ as u128 / 1_000_000_000) as u64;
+        self.next.max(floor + u64::from(elapsed > boundary(floor)))
+    }
+
+    fn record(&mut self, elapsed: Duration, mut intent: Control) -> Result<(), String> {
+        let tick = self.target_tick(elapsed);
+        if let Some((last, previous)) = self.movement.back_mut() {
+            if *last == tick {
+                intent.jump |= previous.jump;
+                *previous = intent;
+                return Ok(());
+            }
+            if !intent.jump && previous.direction == intent.direction && previous.run == intent.run
+            {
+                return Ok(());
+            }
+        }
+        if self.movement.len() == CAPACITY {
+            return Err("player input backlog exceeded".into());
+        }
+        self.movement.push_back((tick, intent));
+        Ok(())
+    }
+
+    fn tool(&mut self, elapsed: Duration, input: TractorInput) -> Result<u64, String> {
+        let tick = self.target_tick(elapsed);
+        if let Some((last, previous)) = self.tractor.back_mut()
+            && *last == tick
+            && matches!(
+                (*previous, input),
+                (TractorInput::Aim { .. }, TractorInput::Aim { .. })
+                    | (TractorInput::Release, TractorInput::Release)
+            )
+        {
+            *previous = input;
+            return Ok(tick);
+        }
+        if self.tractor.len() == CAPACITY {
+            return Err("tractor input backlog exceeded".into());
+        }
+        self.tractor.push_back((tick, input));
+        Ok(tick)
+    }
+
+    fn consume(&mut self, tick: u64) -> Option<Control> {
+        self.movement
+            .pop_front_if(|(at, _)| *at <= tick)
+            .map(|(_, input)| input)
+    }
+
+    fn deliver(&mut self, tick: u64, world: &mut LogicWorld) {
+        self.next = tick + 1;
+        if let Some(control) = self.consume(tick) {
+            world.control(control);
+        }
+        while let Some((_, input)) = self.tractor.pop_front_if(|(at, _)| *at <= tick) {
+            world.tractor(input);
+        }
+    }
+}
+
 pub struct Realtime<S = SpatialSnapshot> {
     inbox: Option<Inbox>,
+    epoch: Instant,
+    first: u64,
+    controls: Arc<Mutex<Controls>>,
     outstanding: usize,
     latest: Mailbox<S>,
     worker: Option<JoinHandle<Result<(), String>>>,
@@ -63,11 +150,13 @@ impl<S> Realtime<S> {
         S: Send + 'static,
     {
         let (tx, rx) = mpsc::sync_channel(CAPACITY);
+        let controls = Arc::new(Mutex::new(Controls::default()));
+        let inputs = controls.clone();
         let latest = Mailbox::<S>::default();
         let output = latest.clone();
+        let epoch = Instant::now();
+        let first = world.next_tick();
         let worker = thread::spawn(move || {
-            let epoch = Instant::now();
-            let first = world.next_tick();
             let mut deferred = None;
             let mut commands = Vec::new();
             loop {
@@ -89,6 +178,10 @@ impl<S> Realtime<S> {
                     }
                     commands.push(command);
                 }
+                inputs
+                    .lock()
+                    .unwrap()
+                    .deliver(world.next_tick() - first, &mut world);
                 let report = world.step_commands(commands.drain(..))?;
                 let snapshot = project(&world)?;
                 let mut slot = output.lock().unwrap();
@@ -123,10 +216,36 @@ impl<S> Realtime<S> {
         });
         Self {
             inbox: Some(tx),
+            epoch,
+            first,
+            controls,
             outstanding: 0,
             latest,
             worker: Some(worker),
         }
+    }
+
+    pub fn control(&self, input: Control) -> Result<(), String> {
+        if !input.direction.is_finite() {
+            return Err("invalid movement direction".into());
+        }
+        self.controls
+            .lock()
+            .unwrap()
+            .record(self.epoch.elapsed(), input)
+    }
+
+    pub fn release_control(&self) -> Result<(), String> {
+        self.controls.lock().unwrap().release(self.epoch.elapsed())
+    }
+
+    pub fn tractor(&self, input: TractorInput) -> Result<u64, String> {
+        let tick = self
+            .controls
+            .lock()
+            .unwrap()
+            .tool(self.epoch.elapsed(), input)?;
+        Ok(self.first + tick)
     }
 
     pub fn submit(&mut self, command: impl Into<Command>) -> Result<bool, String> {
@@ -196,6 +315,182 @@ mod tests {
         assert_eq!(boundary(1), Duration::from_nanos(16_666_667));
         assert_eq!(boundary(60), Duration::from_secs(1));
         assert_eq!(boundary(5_184_000), Duration::from_secs(86_400));
+    }
+
+    #[test]
+    fn catch_up_preserves_tick_of_turn_stop_and_single_jump() {
+        let mut pending = Controls::default();
+        let jump = Control {
+            direction: glam::DVec3::X,
+            run: false,
+            jump: true,
+        };
+        let turn = Control {
+            direction: glam::DVec3::Y,
+            run: true,
+            jump: false,
+        };
+        pending.record(Duration::from_nanos(1), jump).unwrap();
+        pending.record(boundary(1), turn).unwrap();
+        pending
+            .record(boundary(1) + Duration::from_nanos(1), Control::default())
+            .unwrap();
+        assert_eq!(pending.consume(0), None);
+        assert_eq!(pending.consume(1), Some(Control { jump: true, ..turn }));
+        assert_eq!(pending.consume(2), Some(Control::default()));
+        assert_eq!(pending.consume(3), None);
+    }
+
+    #[test]
+    fn releasing_input_stops_motion_without_a_render_frame_and_drops_only_unissued_jump() {
+        let moving = Control {
+            direction: glam::DVec3::X,
+            run: true,
+            jump: true,
+        };
+        let mut pending = Controls::default();
+        pending.record(boundary(1), moving).unwrap();
+        pending.record(boundary(2), moving).unwrap();
+        pending.release(boundary(2)).unwrap();
+        assert_eq!(pending.consume(1), Some(moving));
+        assert_eq!(pending.consume(2), Some(Control::default()));
+        assert_eq!(pending.consume(3), None);
+    }
+
+    #[test]
+    fn tool_events_keep_their_tick_and_edges_while_aim_samples_coalesce() {
+        use glam::{DQuat, DVec3};
+        let mut controls = Controls::default();
+        let aim = |distance| TractorInput::Aim {
+            direction: DVec3::Y,
+            distance,
+            turn: DQuat::IDENTITY,
+        };
+        for sample in 0..100 {
+            assert_eq!(controls.tool(boundary(1), aim(sample as f64)), Ok(1));
+        }
+        let shot = TractorInput::Launch {
+            direction: DVec3::X,
+        };
+        controls.tool(boundary(1), shot).unwrap();
+        controls.tool(boundary(1), aim(2.)).unwrap();
+        controls.tool(boundary(2), aim(3.)).unwrap();
+        controls.release(boundary(2)).unwrap();
+        assert_eq!(
+            controls.tractor,
+            [
+                (1, aim(99.)),
+                (1, shot),
+                (1, aim(2.)),
+                (2, aim(3.)),
+                (2, TractorInput::Release)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_press_at_an_already_dispatched_boundary_waits_for_the_next_snapshot() {
+        let mut controls = Controls::default();
+        let mut world = LogicWorld::default();
+        controls.deliver(5, &mut world);
+        assert_eq!(controls.tool(boundary(5), TractorInput::Release), Ok(6));
+        assert_eq!(
+            controls.tractor.pop_front(),
+            Some((6, TractorInput::Release))
+        );
+    }
+
+    #[test]
+    fn live_grab_and_release_are_acknowledged_on_the_world_clock() {
+        use glam::DVec3;
+
+        let mut world = LogicWorld::default();
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        edit.set(IVec3::ZERO, Symbol::cube(31)).unwrap();
+        edit.publish();
+        world.spawn_player(DVec3::ZERO).unwrap();
+        let mut pose = Pose::IDENTITY;
+        pose.translation = world.player().unwrap().eye() + 3. * DVec3::Y - DVec3::splat(0.0625);
+        let id = world.spawn_rigid(model, pose, DVec3::ZERO).unwrap();
+        world.advance_before(100).unwrap();
+        let mut host = Realtime::start(world, id);
+        let grab = TractorInput::Grab {
+            target: id,
+            revision: 0,
+            direction: DVec3::Y,
+        };
+        let mut latest = 99;
+        let timeout = Instant::now() + Duration::from_secs(5);
+        for input in [grab, TractorInput::Release, grab] {
+            let issued_for = host.tractor(input).unwrap();
+            assert!(issued_for > latest);
+            loop {
+                assert!(Instant::now() < timeout, "no snapshot for {issued_for}");
+                if let Some(update) = host.poll().unwrap() {
+                    latest = update.snapshot.tick;
+                    if latest >= issued_for {
+                        assert_eq!(update.snapshot.grip.is_some(), input == grab);
+                        break;
+                    }
+                }
+                thread::park_timeout(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[test]
+    fn stalled_scene_still_splits_falls_and_publishes_the_whole_family() {
+        let mut world = LogicWorld::default();
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        for z in 0..3 {
+            edit.set(IVec3::Z * z, Symbol::cube(31)).unwrap();
+        }
+        edit.publish();
+        let id = world.spawn(model, Pose::IDENTITY).unwrap();
+        world
+            .enable_island(id, IVec3::ZERO, glam::DVec3::ZERO)
+            .unwrap();
+        let mut host = Realtime::start_scene(world);
+        assert!(
+            host.submit(EditCommand {
+                target: id,
+                action: Action::Dismantle,
+                material: Symbol::cube(31),
+                cells: vec![IVec3::Z],
+            })
+            .unwrap()
+        );
+        let timeout = Instant::now() + Duration::from_secs(5);
+        while !host
+            .latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.snapshot.len() == 2 && p.snapshot[1].sleeping)
+        {
+            assert!(
+                Instant::now() < timeout,
+                "fall did not settle without a consumer"
+            );
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        let publication = host.poll().unwrap().unwrap();
+        assert_eq!(publication.receipts.len(), 1);
+        let receipt = &publication.receipts[0];
+        assert_eq!(
+            publication.outcomes,
+            [Outcome::Committed(receipt.transaction.unwrap(), 1)]
+        );
+        let [island, platform] = publication.snapshot.as_slice() else {
+            panic!("incomplete group")
+        };
+        assert_eq!(island.tick, platform.tick);
+        assert_eq!(island.family_size(), 2);
+        assert_eq!(platform.family, id);
+        assert!(platform.tick > receipt.tick + Action::Dismantle.duration());
+        assert!((platform.pose.translation.z + isleward_physics::CELL).abs() < 1e-4);
     }
 
     #[test]

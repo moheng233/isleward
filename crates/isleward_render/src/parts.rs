@@ -94,6 +94,13 @@ enum Layout {
 }
 
 impl Layout {
+    fn encoding(&self) -> Option<PieceEncoding> {
+        match self {
+            Self::Rigid { .. } => None,
+            Self::Tree(encoding) => Some(*encoding),
+        }
+    }
+
     fn stride(&self) -> u64 {
         match self {
             Self::Rigid { .. } => Instances::STRIDE,
@@ -110,6 +117,10 @@ pub(super) struct Assets {
 }
 
 impl Assets {
+    pub fn encodings(&self) -> impl Iterator<Item = Option<PieceEncoding>> + '_ {
+        self.meshes.iter().map(|m| m.layout.encoding())
+    }
+
     pub fn new(size: PartPageSize) -> Self {
         Self {
             names: BTreeSet::new(),

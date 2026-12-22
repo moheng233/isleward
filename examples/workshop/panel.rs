@@ -1,5 +1,6 @@
 //! Virtual canvas shared by picking and drawing; physical pointer coordinates.
 use super::*;
+use gravity::Sight;
 use isleward::scenes::hud::{
     self, Canvas, Color, HAND_HELP, INK, MUTED, TEAL, TILE, Viewport, WHITE,
 };
@@ -8,6 +9,7 @@ use performance::Reading;
 
 const HOVER: Color = [0.075, 0.155, 0.20, 1.];
 const CORAL: Color = [1., 0.28, 0.12, 1.];
+const BEAM: Color = [0.11, 0.78, 1., 1.];
 const BLACK: Color = [0.003, 0.009, 0.014, 0.73];
 const LIBRARY_WIDTH: f32 = 780.;
 const LIBRARY_HEIGHT: f32 = 452.;
@@ -80,6 +82,9 @@ pub(super) struct State {
     over: Option<Choice>,
     captured: bool,
     forest: bool,
+    player: bool,
+    gravity: bool,
+    sight: Option<Sight>,
     part: Option<fittings::Kind>,
     spin: Spin,
     removing: bool,
@@ -90,6 +95,7 @@ impl State {
     pub fn new(h: &Workshop, preview: Preview, editable: usize, hint: Option<String>) -> Self {
         let view = Viewport::new(&h.camera);
         let b = &h.brush;
+        let sight = (b.tool == Tool::Gravity && h.captured).then(|| h.gravity_sight());
         let message = if b.dragging() {
             Some(match (preview.area, preview.axis) {
                 (Some(r), _) if r.volume() > brush::MAX_CELLS => "选区过大".into(),
@@ -117,7 +123,11 @@ impl State {
                 .filter(|(t, _)| *t > h.tick)
                 .map(|(_, s)| s.to_owned())
                 .or(hint)
-                .or_else(|| h.trees.as_ref()?.label(&h.camera, h.hit()?.0))
+                .or_else(|| match &sight {
+                    Some(Sight::Unavailable(reason)) => Some((*reason).into()),
+                    Some(_) => None,
+                    None => h.trees.as_ref()?.label(&h.camera, h.hit()?.0),
+                })
         };
         Self {
             view,
@@ -136,6 +146,9 @@ impl State {
             },
             captured: h.captured,
             forest: h.trees.as_ref().is_some_and(|o| o.close_up.is_none()),
+            player: b.with_gravity && !h.debug_camera,
+            gravity: b.with_gravity,
+            sight,
             part: h.catalog.as_ref().map(|_| h.parts.selected),
             spin: h.parts.spin,
             removing: h.parts.removing,
@@ -499,12 +512,86 @@ fn performance_panel(c: &mut Canvas, reading: Reading) {
     }
 }
 
+fn tractor(c: &mut Canvas, sight: &Sight) {
+    let Viewport { w, h, .. } = c.view;
+    let (x, y) = (w * 0.5, h * 0.5);
+    let (title, tint, reading) = match *sight {
+        Sight::Unavailable(_) => ("未锁定", MUTED, None),
+        Sight::Pending => ("锁定中", TEAL, None),
+        Sight::Ready { mass, range } => ("可抓取", TEAL, Some((mass, range))),
+        Sight::Holding { mass, range, .. } => ("牵引中", BEAM, Some((mass, range))),
+    };
+    let holding = matches!(sight, Sight::Holding { .. });
+    let left = w - 245.;
+    c.rect(
+        [
+            left,
+            22.,
+            223.,
+            if holding {
+                111.
+            } else if reading.is_some() {
+                79.
+            } else {
+                42.
+            },
+        ],
+        INK,
+        7.,
+    );
+    c.text(left + 15., 43., 18., WHITE, "重力枪");
+    c.right(w - 37., 43., 16., tint, title);
+    if let Some((mass, range)) = reading {
+        c.rect([left + 15., 62., 193., 1.], TILE, 0.);
+        c.text(left + 15., 81., 16., WHITE, &format!("{mass:.1} kg"));
+        c.right(w - 37., 81., 16., WHITE, &format!("{range:.2} m"));
+    }
+    if let Sight::Holding {
+        distance, anchor, ..
+    } = *sight
+    {
+        c.text(left + 15., 110., 15., MUTED, "目标距离");
+        c.right(w - 37., 110., 16., BEAM, &format!("{distance:.2} m"));
+        if let Some([u, v]) = anchor {
+            let (ax, ay) = (u * w, v * h);
+            let (dx, dy) = (w * 0.82 - ax, h * 1.03 - ay);
+            let n = ((dx.hypot(dy) / 9.).ceil() as usize).clamp(8, 160);
+            for i in 1..n {
+                let t = i as f32 / n as f32;
+                let px = ax + t * dx;
+                let py = ay + t * dy + t * (1. - t) * h * 0.27;
+                let r = 1.5 + t * 1.9;
+                c.rect(
+                    [px - r * 2., py - r * 2., r * 4., r * 4.],
+                    [0., 0.48, 1., 0.25],
+                    r * 2.,
+                );
+                c.rect([px - r, py - r, r * 2., r * 2.], [0.25, 0.93, 1., 0.95], r);
+            }
+            c.rect([ax - 6., ay - 6., 12., 12.], BLACK, 6.);
+            c.rect([ax - 4., ay - 4., 8., 8.], BEAM, 4.);
+        }
+    }
+    let r = if holding { 17. } else { 23. };
+    for sx in [-1., 1.] {
+        for sy in [-1., 1.] {
+            let (cx, cy) = (x + sx * r, y + sy * r);
+            for (width, color) in [(4., BLACK), (2., tint)] {
+                c.rect([cx - sx * 4. - 5., cy - width / 2., 10., width], color, 1.);
+                c.rect([cx - width / 2., cy - sy * 4. - 5., width, 10.], color, 1.);
+            }
+        }
+    }
+}
+
 fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
     let Viewport { w, h, .. } = c.view;
     let x = w / 2.;
     let y = h / 2.;
     let accent = if b.tool == Tool::Remove || (b.tool == Tool::Part && b.removing) {
         CORAL
+    } else if b.tool == Tool::Gravity {
+        BEAM
     } else {
         TEAL
     };
@@ -515,6 +602,9 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
     };
     hud::title(c, accent, b.active, order_top);
     if b.captured {
+        if let Some(sight) = &b.sight {
+            tractor(c, sight);
+        }
         for (size, color) in [(3.5, BLACK), (1.5, WHITE)] {
             for d in [-1., 1.] {
                 c.rect([x - 3.5 + d * 8., y - size / 2., 7., size], color, 0.);
@@ -525,10 +615,23 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
         if let Some(message) = &b.message {
             c.banner(h - 142., 0., 17., WHITE, message);
         }
+    } else if b.player {
+        c.rect([x - 245., y - 40., 490., 80.], INK, 10.);
+        c.center(x, y - 15., 20., TEAL, "单击左键操控玩家");
+        c.center(
+            x,
+            y + 15.,
+            16.,
+            WHITE,
+            "WASD 移动    空格 跳跃    Shift 奔跑    Q 重力枪",
+        );
     } else {
         hud::flight_hint(c);
     }
     let help = match b.tool {
+        Tool::Hand if b.player => {
+            "Q 重力枪   B 部件   H 林岛   T 种树或移除   滚轮切换工具   Esc 释放"
+        }
         Tool::Hand if b.forest => {
             "B 部件工具   H 林岛   T 种树或移除   滚轮切换工具   R 复位   Esc 释放"
         }
@@ -539,12 +642,22 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
         Tool::Remove => "右键拆除    按住拖动框选、滚轮调深度    R 复位",
         Tool::Part if b.removing => "右键拆除部件    X 切换放置    左键吸取    Tab 部件库",
         Tool::Part => "右键放置    R 旋转    左键吸取    X 切换拆除    Tab 部件库",
+        Tool::Gravity if matches!(b.sight, Some(Sight::Holding { .. } | Sight::Pending)) => {
+            "松开右键放下    滚轮调距    按住 R 移动鼠标旋转    左键发射"
+        }
+        Tool::Gravity => "按住右键抓取    左键推射    滚轮切换工具    Q 收起",
     };
     hud::tool_strip(
         c,
         help,
         b.tool as usize,
-        b.part.is_some(),
+        if b.gravity {
+            5
+        } else if b.part.is_some() {
+            4
+        } else {
+            3
+        },
         (
             b.form.state(b.orientation).geometry(),
             MATERIALS[b.material].0.color,
@@ -576,7 +689,7 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
                 &format!("转角 {}°", b.spin as u16 * 90),
             );
         }
-    } else if b.tool != Tool::Hand {
+    } else if matches!(b.tool, Tool::Place | Tool::Remove) {
         c.rect([w - 224., 22., 202., 40.], INK, 7.);
         c.text(w - 209., 42., 18., accent, "V");
         c.text(w - 179., 42., 17., WHITE, b.plane);
@@ -619,6 +732,7 @@ mod tests {
             include_str!("mod.rs"),
             include_str!("panel.rs"),
             include_str!("forest.rs"),
+            include_str!("gravity.rs"),
             include_str!("fittings.rs"),
             include_str!("../../src/scenes/hud.rs")
         )
@@ -695,6 +809,9 @@ mod tests {
             over: None,
             captured: true,
             forest: false,
+            player: false,
+            gravity: false,
+            sight: None,
             part: None,
             spin: Spin::Deg0,
             removing: false,

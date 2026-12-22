@@ -43,6 +43,19 @@ impl RenderView {
         }
     }
 
+    pub fn prepare_construction(&mut self, scene: &RenderScene) -> Result<(), String> {
+        let device = &scene.device;
+        let parent = scene.voxels.parent_layout();
+        for encoding in scene.assets.encodings() {
+            self.scans.prepare_pipeline(device, parent, encoding)?;
+            self.ghost
+                .get_or_insert_with(|| GhostView::new(device, self.format, parent))
+                .prepare_pipeline(device, encoding)
+                .ok_or("device limits do not support part previews")?;
+        }
+        Ok(())
+    }
+
     pub fn finish_profile(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.track.finish(device, queue);
     }

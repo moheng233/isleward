@@ -1,4 +1,4 @@
-use super::{Assets, Layout, instance, tree};
+use super::{Assets, instance, tree};
 use isleward_logic::part::{ResolvedPlacement, TreeConfig};
 use part_render::{Instance, Instances, Mesh, PieceEncoding, PreviewPipeline};
 use render_view::GBuffer;
@@ -12,13 +12,9 @@ pub(crate) struct GhostSource<'a> {
 impl Assets {
     pub fn ghost_source(&self, placement: &ResolvedPlacement) -> Option<GhostSource<'_>> {
         let asset = &self.meshes[self.mesh_index(placement.kind())?];
-        let encoding = match asset.layout {
-            Layout::Rigid { .. } => None,
-            Layout::Tree(encoding) => Some(encoding),
-        };
         Some(GhostSource {
             mesh: &asset.levels.first()?.mesh,
-            encoding,
+            encoding: asset.layout.encoding(),
             key: InstanceKey {
                 data: instance(placement.origin_vertex(), placement.orientation()),
                 tree: placement.tree_config(),
@@ -136,27 +132,20 @@ impl GhostView {
         self.targets = None;
     }
 
-    fn prepare_model(
+    pub fn prepare_pipeline(
         &mut self,
         device: &wgpu::Device,
-        source: &GhostSource<'_>,
-    ) -> Option<(&PreviewPipeline, &Instances)> {
-        let slot = self
-            .models
-            .iter()
-            .position(|m| m.encoding == source.encoding);
-        let model = if let Some(i) = slot {
-            &mut self.models[i]
-        } else {
-            let pipeline = PreviewPipeline::new(device, &self.parent_layout, source.encoding)?;
-            self.models.push(Model {
-                pipeline,
-                encoding: source.encoding,
-                cached: None,
-            });
-            self.models.last_mut().unwrap()
-        };
-        model.prepare(device, source.key)
+        encoding: Option<PieceEncoding>,
+    ) -> Option<usize> {
+        if let Some(slot) = self.models.iter().position(|m| m.encoding == encoding) {
+            return Some(slot);
+        }
+        self.models.push(Model {
+            pipeline: PreviewPipeline::new(device, &self.parent_layout, encoding)?,
+            encoding,
+            cached: None,
+        });
+        Some(self.models.len() - 1)
     }
 
     pub fn encode_geometry(
@@ -194,7 +183,8 @@ impl GhostView {
             });
             draw_scans(&mut pass);
             if let Some((parent, source)) = cursor
-                && let Some((pipeline, instances)) = self.prepare_model(device, &source)
+                && let Some(i) = self.prepare_pipeline(device, source.encoding)
+                && let Some((pipeline, instances)) = self.models[i].prepare(device, source.key)
             {
                 pipeline.draw(&mut pass, parent, source.mesh, instances);
             }

@@ -15,7 +15,7 @@
 - [游戏内核](GAME_CORE.md#layers)：[三个计算时机与增量失效](GAME_CORE.md#incremental)、[原生能力契约](GAME_CORE.md#contracts)、[稀疏调度](GAME_CORE.md#execution)、[请求与事实](GAME_CORE.md#messages)、[设备工作](GAME_CORE.md#work)、[六种能力对照](GAME_CORE.md#contract-cases)。
 - [定义、实体与能力](CONTENT.md)：[只读规格](CONTENT.md#definitions)、[公开能力与内部身份](CONTENT.md#component-identity)、[专用存储](CONTENT.md#part-ecs)、[Status 与 Modifier](CONTENT.md#status)、[存档与联机](CONTENT.md#compatibility)。
 - 贯穿示例：[剑气斩杀](CONTENT.md#attack) · [砍树与恢复](CONTENT.md#tree-lifecycle) · [物流交接](INDUSTRY.md#transfer-request) · [箱子 UI 与光标库存](INDUSTRY.md#cursor) · [火蛇与导弹共用追踪程序](SPELLS.md#guidance)。
-- [专用物理](PHYSICS.md)：重力基座、机械传动、[碰撞组与即时响应](PHYSICS.md#contact-routing)、并行求解。
+- [专用物理](PHYSICS.md)：[工坊断梁回放 P4](../STATUS.md#physics-p4)、[实施顺序 P0–P7](../STATUS.md#physics-roadmap)、[结构拆分](PHYSICS.md#structure-split)、[玩家与支撑](PHYSICS.md#character)、[双箱落船](PHYSICS.md#two-boxes)、[机构传根](PHYSICS.md#root-feedback)、[碰撞组与即时响应](PHYSICS.md#contact-routing)、[并行边界](PHYSICS.md#parallel)。
 - [体素存储架构](VOXEL.md)：32³ 区块、不可变快照与模型层；另见 [voxel 模块入口](../crates/voxel/README.md)。
 
 ## 渲染与测量

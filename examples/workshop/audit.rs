@@ -2,6 +2,7 @@
 use super::*;
 use bootstarp_render::{GraphicsOptions, OffscreenDevice};
 use capture::{CaptureTarget, FORMAT, FrameReadbacks, HEIGHT, WIDTH};
+mod gravity_check;
 
 fn brush_preview(
     host: &Workshop,
@@ -11,7 +12,7 @@ fn brush_preview(
     let info = preview
         .area
         .filter(|r| host.brush.tool == Tool::Place && r.volume() <= brush::MAX_CELLS)
-        .map(|r| overlay::Focus::Brush(r).query(state, host.catalog.as_ref()));
+        .map(|r| overlay::Focus::Brush(r, preview.symbol).query(state, host.catalog.as_ref()));
     overlay::preview(state, host.tick, &host.brush, preview, info.as_ref())
 }
 
@@ -268,15 +269,66 @@ pub(super) fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
                 MATERIALS.len() + Form::ALL.len() + fittings::Kind::ALL.len(),
                 h.meter.as_ref().unwrap().reading
             );
-            ctx.request_quit();
+            h.home();
+            h.debug_camera = false;
+            let Driver::Replay(world) = &mut h.driver else {
+                unreachable!()
+            };
+            initialize_live_physics(world).map_err(BootError::Generic)?;
         }
+        210 => {
+            let player = h.deck().player.unwrap();
+            assert_eq!(player.support.unwrap().body, h.deck_id.get());
+            assert_eq!(h.camera.position, player.eye());
+            let Driver::Replay(world) = &mut h.driver else {
+                unreachable!()
+            };
+            world.control(Control {
+                direction: DVec3::Y,
+                ..Control::default()
+            });
+        }
+        219 => {
+            assert!(h.camera.position.y > -3.6);
+            h.captured = true;
+            h.press_key(ctx, KeyCode::Space, false)?;
+            let input = h.player_control(ctx);
+            assert!(input.jump);
+            h.jump_pending = false;
+            let Driver::Replay(world) = &mut h.driver else {
+                unreachable!()
+            };
+            world.control(input);
+        }
+        222 => {
+            assert!(h.camera.position.z > 1.8);
+            assert!(h.deck().player.unwrap().support.is_none());
+            h.press_key(ctx, KeyCode::F4, false)?;
+            assert_eq!(h.player_control(ctx), Control::default());
+        }
+        225 => {
+            assert_ne!(h.camera.position, h.deck().player.unwrap().eye());
+            h.press_key(ctx, KeyCode::F4, false)?;
+        }
+        226 => {
+            assert_eq!(h.camera.position, h.deck().player.unwrap().eye());
+            println!("workshop player check passed: walk, jump, detached camera and follow");
+            let Driver::Replay(world) = &mut h.driver else {
+                unreachable!()
+            };
+            gravity::practice_crate(world).map_err(BootError::Generic)?;
+        }
+        310.. => gravity_check::window(h, ctx, n - 310)?,
         _ => {}
     }
-    h.advance(tick)
+    h.advance(tick)?;
+    h.follow_player();
+    Ok(())
 }
 
 pub(super) enum Capture {
     Forest,
+    Gravity,
     Brush,
     Transactions,
     Occlusion,
@@ -376,7 +428,15 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         h.finish_profile(d, q);
         return reads.finish_sync(d).map_err(|e| capture_error(&e));
     }
-    let mut h = Workshop::new(d, FORMAT, WIDTH, HEIGHT, aa);
+    let mut h = if matches!(mode, Capture::Gravity) {
+        let mut planted =
+            tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?;
+        initialize_live_physics(&mut planted.world).map_err(BootError::Generic)?;
+        gravity::practice_crate(&mut planted.world).map_err(BootError::Generic)?;
+        Workshop::with_clock(d, FORMAT, WIDTH, HEIGHT, aa, false, Some(planted))
+    } else {
+        Workshop::new(d, FORMAT, WIDTH, HEIGHT, aa)
+    };
     // Offscreen targets have no swapchain backpressure. Bound outstanding draws
     // here, not in the interactive renderer or the authority/commit path.
     let mut submitted = std::collections::VecDeque::new();
@@ -414,6 +474,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     };
     if !matches!(mode, Capture::Brush) {
         match mode {
+            Capture::Gravity => gravity_check::replay(&mut h, draw)?,
             Capture::Occlusion => occlusion_replay(&mut h, draw)?,
             Capture::Transactions => transaction_replay(&mut h, draw)?,
             Capture::Materials => material_replay(&mut h, draw)?,

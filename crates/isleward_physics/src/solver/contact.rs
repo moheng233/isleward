@@ -1,0 +1,231 @@
+use super::{Collider, DVec3, EPS, Pose, SKIN};
+use glam::{DMat3, DVec2};
+
+pub(super) struct Shape<'a> {
+    pose: Pose,
+    shape: &'a Collider,
+    axes: DMat3,
+}
+
+impl<'a> Shape<'a> {
+    pub(super) fn new(pose: Pose, shape: &'a Collider) -> Self {
+        Self {
+            pose,
+            shape,
+            axes: DMat3::from_quat(pose.rotation),
+        }
+    }
+
+    fn project(&self, axis: DVec3, origin: DVec3) -> (f64, f64) {
+        let local = self.axes.transpose() * axis;
+        let offset = (self.pose.translation - origin).dot(axis);
+        if let Some(h) = &self.shape.hull {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for p in &h.vertices {
+                let d = local.dot(*p);
+                lo = lo.min(d);
+                hi = hi.max(d);
+            }
+            return (lo + offset, hi + offset);
+        }
+        let a = self.shape.min * local;
+        let b = self.shape.max * local;
+        (
+            a.min(b).element_sum() + offset,
+            a.max(b).element_sum() + offset,
+        )
+    }
+
+    fn normals(&self, mut push: impl FnMut(DVec3)) {
+        if let Some(h) = &self.shape.hull {
+            for n in &h.normals {
+                push(self.axes * *n);
+            }
+        } else {
+            for i in 0..3 {
+                push(self.axes.col(i));
+            }
+        }
+    }
+
+    fn edges(&self, mut push: impl FnMut(DVec3)) {
+        if let Some(h) = &self.shape.hull {
+            for &(a, b) in &h.edges {
+                push(self.axes * (h.vertices[b] - h.vertices[a]).normalize());
+            }
+        } else {
+            for i in 0..3 {
+                push(self.axes.col(i));
+            }
+        }
+    }
+
+    fn feature(&self, normal: DVec3, origin: DVec3, band: f64, u: DVec3, v: DVec3) -> Vec<DVec2> {
+        let limit = self.project(normal, origin).1 - band;
+        let mut points = Vec::with_capacity(4);
+        let mut visit = |local: DVec3| {
+            let p = self.axes * local + (self.pose.translation - origin);
+            if p.dot(normal) >= limit {
+                points.push(DVec2::new(p.dot(u), p.dot(v)));
+            }
+        };
+        if let Some(hull) = &self.shape.hull {
+            hull.vertices.iter().copied().for_each(visit);
+        } else {
+            let lo = self.shape.min;
+            let hi = self.shape.max;
+            for x in [lo.x, hi.x] {
+                for y in [lo.y, hi.y] {
+                    for z in [lo.z, hi.z] {
+                        visit(DVec3::new(x, y, z));
+                    }
+                }
+            }
+        }
+        convex_hull(points)
+    }
+}
+
+pub(super) struct Plane {
+    pub gap: f64,
+    pub normal: DVec3,
+}
+
+pub(super) fn separation(a: &Shape<'_>, b: &Shape<'_>) -> Plane {
+    contact_plane(a, b, DVec3::ZERO)
+}
+
+pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
+    let origin = a.pose.translation;
+    let mut best = Plane {
+        gap: f64::NEG_INFINITY,
+        normal: DVec3::ZERO,
+    };
+    let mut consider = |gap: f64, normal: DVec3| {
+        // 共棱时只要有一条轴保持分离，沿另一轴的擦过就不能变成承载。
+        let separating = |d: f64, n: DVec3| (-EPS..=SKIN).contains(&d) && closing.dot(n) <= 0.;
+        let replace = if gap > SKIN || best.gap > SKIN {
+            gap > best.gap
+        } else {
+            (separating(gap, normal), gap) > (separating(best.gap, best.normal), best.gap)
+        };
+        if replace {
+            best = Plane { gap, normal };
+        }
+    };
+    let mut test = |axis: DVec3| {
+        let len = axis.length_squared();
+        if len < 1e-24 {
+            return;
+        }
+        let axis = axis / len.sqrt();
+        let (amin, amax) = a.project(axis, origin);
+        let (bmin, bmax) = b.project(axis, origin);
+        consider(bmin - amax, axis);
+        consider(amin - bmax, -axis);
+    };
+    a.normals(&mut test);
+    b.normals(&mut test);
+    a.edges(|ea| b.edges(|eb| test(ea.cross(eb))));
+    best
+}
+
+fn convex_hull(mut points: Vec<DVec2>) -> Vec<DVec2> {
+    points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    points.dedup_by(|a, b| a.abs_diff_eq(*b, EPS));
+    if points.len() <= 2 {
+        return points;
+    }
+    let mut hull = Vec::<DVec2>::with_capacity(points.len() + 1);
+    for _ in 0..2 {
+        let start = hull.len();
+        for &p in &points {
+            while hull.len() >= start + 2 {
+                let n = hull.len();
+                let edge = hull[n - 1] - hull[n - 2];
+                if edge.perp_dot(p - hull[n - 1]) > EPS * edge.length() {
+                    break;
+                }
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+        points.reverse();
+    }
+    hull
+}
+
+fn edges(poly: &[DVec2]) -> impl Iterator<Item = (DVec2, DVec2)> + '_ {
+    let count = if poly.len() < 3 {
+        poly.len().saturating_sub(1)
+    } else {
+        poly.len()
+    };
+    (0..count).map(|i| (poly[i], poly[(i + 1) % poly.len()]))
+}
+
+fn contains(poly: &[DVec2], p: DVec2) -> bool {
+    match poly {
+        [] => false,
+        [a] => a.abs_diff_eq(p, SKIN),
+        [a, b] => {
+            let d = *b - *a;
+            d.perp_dot(p - *a).abs() <= SKIN * d.length()
+                && (p - *a).dot(p - *b) <= SKIN * d.length()
+        }
+        _ => edges(poly).all(|(a, b)| (b - a).perp_dot(p - a) >= -SKIN * (b - a).length()),
+    }
+}
+
+fn intersection(a: &[DVec2], b: &[DVec2]) -> Vec<DVec2> {
+    let mut points: Vec<_> = a.iter().copied().filter(|&p| contains(b, p)).collect();
+    points.extend(b.iter().copied().filter(|&p| contains(a, p)));
+    for (p, q) in edges(a) {
+        let d = q - p;
+        for (r, s) in edges(b) {
+            let e = s - r;
+            let det = d.perp_dot(e);
+            if det.abs() < 1e-16 {
+                continue;
+            }
+            let t = (r - p).perp_dot(e) / det;
+            let u = (r - p).perp_dot(d) / det;
+            if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                points.push(p + t * d);
+            }
+        }
+    }
+    convex_hull(points)
+}
+
+pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<DVec3> {
+    let origin = a.pose.translation;
+    let n = plane.normal;
+    let u = n.any_orthonormal_vector();
+    let v = n.cross(u);
+    let depth = (-plane.gap).max(0.);
+    let face_a = a.feature(n, origin, depth + SKIN, u, v);
+    let face_b = b.feature(-n, origin, depth + SKIN, u, v);
+    let z = (a.project(n, origin).1 + b.project(n, origin).0) * 0.5;
+    let mut patch = intersection(&face_a, &face_b);
+    if patch.is_empty() {
+        // 容差内的擦边接触可能只剩一对互不覆盖的点。
+        let mut shortest = f64::INFINITY;
+        let mut witness = DVec2::ZERO;
+        for &x in &face_a {
+            for &y in &face_b {
+                if x.distance_squared(y) < shortest {
+                    shortest = x.distance_squared(y);
+                    witness = (x + y) * 0.5;
+                }
+            }
+        }
+        patch.push(witness);
+    }
+    patch
+        .into_iter()
+        .map(|p| origin + u * p.x + v * p.y + n * z)
+        .collect()
+}

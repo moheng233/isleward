@@ -1518,6 +1518,183 @@ fn late_mesh_and_failed_part_or_voxel_budget_keep_old_pixels_then_retry() {
     assert_eq!(f.read(), pixels);
 }
 
+fn split_bridge(f: &mut Fixture) -> (SpatialSnapshot, SpatialSnapshot, SpatialSnapshot) {
+    f.bind();
+    f.camera.position.x = 0.1875;
+    f.camera.look_at(DVec3::new(0.1875, 0.0625, 0.0625));
+    let mut setup = f.install(&[]);
+    setup.voxels = (0..3).map(|i| block(IVec3::X * i)).collect();
+    setup.install = [IVec3::ZERO, IVec3::X * 2]
+        .map(|cell| {
+            Placement::new(f.kind, cell + IVec3::Z, Orientation::default()).supported_by(cell)
+        })
+        .into();
+    f.submit(setup);
+    let old = f.settle();
+    f.world
+        .enable_island(f.id, IVec3::ZERO, DVec3::ZERO)
+        .unwrap();
+    f.current(&old);
+    let cut = EditCommand {
+        target: f.id,
+        action: Action::Dismantle,
+        material: Symbol::cube(31),
+        cells: vec![IVec3::X],
+    };
+    assert_eq!(f.world.step([cut]).unwrap().accepted, [Ok(1)]);
+    let parent = f.settle();
+    let child = f
+        .world
+        .snapshots()
+        .into_iter()
+        .find(|s| s.id != f.id)
+        .unwrap();
+    assert_eq!(child.family, parent.id);
+    assert_eq!(parent.family_size(), 2);
+    assert_eq!(child.family_size(), 2);
+    assert_eq!(parent.parts.len(), 1);
+    assert_eq!(child.parts.len(), 1);
+    assert!(
+        old.parts
+            .iter()
+            .any(|p| p.key() == child.parts.iter().next().unwrap().key())
+    );
+    (old, parent, child)
+}
+
+#[test]
+fn split_family_keeps_old_a_until_voxel_and_parts_for_new_b_are_ready() {
+    let mut f = Fixture::new();
+    let (old_a, new_a, new_b) = split_bridge(&mut f);
+    let before = f.read();
+    assert_eq!(center::<4>(&before[0]), GREEN);
+    for partial in [&new_a, &new_b] {
+        assert_eq!(
+            f.prepare(partial).unwrap_err(),
+            "incomplete structure family"
+        );
+        assert_eq!(f.read(), before);
+    }
+    let budget = f.scene.part_stats().resident_bytes();
+    f.scene.set_budgets(1 << 20, budget);
+    assert_eq!(
+        f.scene
+            .prepare(new_a.tick, &[&new_a, &new_b], &f.camera)
+            .unwrap_err(),
+        "part instance budget exceeded"
+    );
+    assert_eq!(
+        f.scene.published_revision(f.id),
+        Some(old_a.voxels.version())
+    );
+    assert_eq!(f.scene.published_revision(new_b.id), None);
+    assert_eq!(f.scene.part_stats().instances, 2);
+    assert_eq!(f.read(), before);
+
+    assert!(f.prepare(&old_a).is_err());
+    assert_eq!(
+        f.scene.published_revision(f.id),
+        Some(old_a.voxels.version())
+    );
+    assert_eq!(f.scene.published_revision(new_b.id), None);
+    assert_eq!(f.read(), before);
+
+    f.scene.set_budgets(1 << 20, 1 << 20);
+    for _ in 0..16 {
+        if f.scene
+            .prepare(new_a.tick, &[&new_a, &new_b], &f.camera)
+            .unwrap()
+            == Publication::Current
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        f.scene.published_revision(f.id),
+        Some(new_a.voxels.version())
+    );
+    assert_eq!(
+        f.scene.published_revision(new_b.id),
+        Some(new_b.voxels.version())
+    );
+    assert_eq!(f.scene.part_stats().instances, 2);
+    let pixels = f.read();
+    assert_ne!(center::<4>(&pixels[0]), GREEN);
+    assert!(pixels[0].as_chunks::<4>().0.contains(&RED));
+    assert!(pixels[0].as_chunks::<4>().0.contains(&GREEN));
+}
+
+#[test]
+fn pending_voxel_stream_keeps_same_family_resident_as_one_old_group() {
+    let mut f = Fixture::new();
+    let (_, mut a, mut initial_b) = split_bridge(&mut f);
+    let b = initial_b.id;
+    let mut edit_a = f.install(&[]);
+    edit_a.voxels = (1..=512).map(|i| block(IVec3::NEG_X * i)).collect();
+    edit_a.install.push(
+        Placement::new(f.kind, IVec3::NEG_X + IVec3::Z, Orientation::default())
+            .supported_by(IVec3::NEG_X),
+    );
+    let mut edit_b = f.install(&[]);
+    edit_b.target = b;
+    edit_b.action = Action::Dismantle;
+    edit_b
+        .remove
+        .push(initial_b.parts.iter().next().unwrap().key());
+    let input = f
+        .world
+        .step_commands([edit_a.into(), edit_b.into()])
+        .unwrap();
+    assert!(input.accepted.iter().all(Result::is_ok));
+    let new_a = f.settle();
+    let new_b = f.world.snapshot(b).unwrap();
+    assert_ne!(a.voxels.version(), new_a.voxels.version());
+    assert!(new_b.parts.is_empty());
+    a.pose = new_a.pose;
+    initial_b.pose = new_b.pose;
+    assert_eq!(
+        f.scene
+            .prepare(a.tick, &[&a, &initial_b], &f.camera)
+            .unwrap(),
+        Publication::Current
+    );
+    let old_a_revision = a.voxels.version();
+    let old_b_revision = initial_b.voxels.version();
+    let before = f.read();
+
+    let mut waited = false;
+    for _ in 0..64 {
+        let publication = f
+            .scene
+            .prepare(new_a.tick, &[&new_a, &new_b], &f.camera)
+            .unwrap();
+        if publication == Publication::WaitingForVoxels(f.id) {
+            waited = true;
+            assert_eq!(f.scene.published_revision(f.id), Some(old_a_revision));
+            assert_eq!(f.scene.published_revision(b), Some(old_b_revision));
+            assert_eq!(
+                f.scene.published_structure(b),
+                Some(initial_b.structure_revision)
+            );
+            assert_eq!(f.scene.part_stats().instances, 2);
+            assert_eq!(f.read(), before);
+        } else {
+            assert_eq!(publication, Publication::Current);
+            break;
+        }
+    }
+    assert!(waited);
+    assert_eq!(
+        f.scene.published_revision(f.id),
+        Some(new_a.voxels.version())
+    );
+    assert_eq!(f.scene.published_revision(b), Some(old_b_revision));
+    assert_eq!(
+        f.scene.published_structure(b),
+        Some(new_b.structure_revision)
+    );
+}
+
 #[test]
 fn dismantling_a_visible_part_and_block_never_displays_half_a_removal() {
     let mut f = Fixture::new();

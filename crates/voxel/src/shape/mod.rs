@@ -136,6 +136,10 @@ const _: () = {
 };
 
 impl Shape {
+    pub fn axis_sectors(self) -> [u8; 6] {
+        template::AXIS_MASKS[self as usize]
+    }
+
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8

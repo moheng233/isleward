@@ -6,19 +6,28 @@ use crate::placement::{
     Action, Change, Modification,
     agenda::{Agenda, Reservations},
 };
-use glam::{DQuat, DVec3, IVec3};
+#[cfg(test)]
+use glam::DQuat;
+use glam::{DVec3, IVec3};
 pub use isleward_ecs::Scope as WorldId;
 use isleward_ecs::{DueIndex, IdSource};
+pub use isleward_physics::{
+    Pose,
+    character::{Character, Control, Support},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
 use voxel::{ModelVersion, Symbol, VoxelModel};
 
+mod physics;
 pub mod pick;
 pub mod realtime;
 mod state;
 
+pub use physics::tractor::{Grip, TractorInput};
+use physics::{Physics, Rigid};
 use state::{CheckQueue, PartState};
 pub use state::{Health, HealthCheck, PartRef, StateCounts};
 
@@ -41,20 +50,7 @@ impl SpatialId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pose {
-    pub translation: DVec3,
-    pub rotation: DQuat,
-}
-
-impl Pose {
-    pub const IDENTITY: Self = Self {
-        translation: DVec3::ZERO,
-        rotation: DQuat::IDENTITY,
-    };
-}
-
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Configuration {
     pub voxels: VoxelModel,
     pub parts: PartModel,
@@ -64,9 +60,11 @@ pub(crate) struct Configuration {
 struct Simulation {
     pose: Pose,
     parts: PartState,
+    rigid: Option<Rigid>,
 }
 
 struct SpatialEntity {
+    family: SpatialId,
     config: Configuration,
     simulation: Simulation,
     agenda: Agenda,
@@ -87,9 +85,19 @@ impl SpatialEntity {
         self.edit_at = at;
     }
 
-    fn snapshot(&self, id: SpatialId, tick: u64) -> SpatialSnapshot {
+    fn snapshot(&self, id: SpatialId, tick: u64, physics: &Physics) -> SpatialSnapshot {
+        let body = self.simulation.rigid.as_ref().map(|r| &r.body);
         SpatialSnapshot {
             id,
+            family: self.family,
+            family_size: physics.family_sizes.get(&self.family).copied().unwrap_or(1),
+            player: physics.player,
+            free_mass: body.filter(|b| !b.prescribed).map(|b| b.mass.kg),
+            grip: physics.tractor.grip(id, self.config.revision),
+            bodies: physics.projection.clone(),
+            linear: body.map_or(DVec3::ZERO, |b| b.linear),
+            angular: body.map_or(DVec3::ZERO, |b| b.angular),
+            sleeping: body.is_some_and(|b| b.sleeping),
             tick,
             structure_revision: self.config.revision,
             pose: self.simulation.pose,
@@ -176,6 +184,15 @@ pub struct TickReport {
 
 pub struct SpatialSnapshot {
     pub id: SpatialId,
+    pub family: SpatialId,
+    family_size: usize,
+    pub player: Option<Character>,
+    pub free_mass: Option<f64>,
+    pub grip: Option<Grip>,
+    pub linear: DVec3,
+    pub angular: DVec3,
+    pub sleeping: bool,
+    bodies: Arc<[physics::Boundary]>,
     pub tick: u64,
     pub structure_revision: u64,
     pub pose: Pose,
@@ -197,6 +214,7 @@ pub struct PlacementConflicts {
 #[derive(Clone)]
 pub struct PlacementSpace {
     id: SpatialId,
+    physics_tick: Option<u64>,
     voxels: Weak<ModelVersion>,
     parts: Weak<PartVersion>,
     reservations: Weak<Reservations>,
@@ -205,6 +223,7 @@ pub struct PlacementSpace {
 impl PlacementSpace {
     pub fn matches(&self, snapshot: &SpatialSnapshot) -> bool {
         self.id == snapshot.id
+            && self.physics_tick == snapshot.physics_tick()
             && self.voxels.as_ptr() == Arc::as_ptr(&snapshot.voxels)
             && self.parts.as_ptr() == Arc::as_ptr(&snapshot.parts)
             && self.reservations.as_ptr() == Arc::as_ptr(&snapshot.reservations)
@@ -212,6 +231,10 @@ impl PlacementSpace {
 }
 
 impl SpatialSnapshot {
+    pub fn family_size(&self) -> usize {
+        self.family_size
+    }
+
     pub fn active(&self) -> impl ExactSizeIterator<Item = &Modification> {
         self.reservations.active()
     }
@@ -227,6 +250,7 @@ impl SpatialSnapshot {
     pub fn placement_space(&self) -> PlacementSpace {
         PlacementSpace {
             id: self.id,
+            physics_tick: self.physics_tick(),
             voxels: Arc::downgrade(&self.voxels),
             parts: Arc::downgrade(&self.parts),
             reservations: Arc::downgrade(&self.reservations),
@@ -272,7 +296,7 @@ impl SpatialSnapshot {
     }
 
     pub fn transaction(&self, id: TransactionId) -> Option<&Modification> {
-        if self.id != id.target {
+        if self.reservations.origin(id.serial, self.id) != id.target {
             return None;
         }
         self.reservations.order(id.serial)
@@ -281,6 +305,8 @@ impl SpatialSnapshot {
 
 pub struct LogicWorld {
     next_tick: u64,
+    physics: Physics,
+    order_serial: u64,
     last_id: u64,
     ids: IdSource,
     definitions: &'static PartDefinitions,
@@ -299,6 +325,8 @@ impl LogicWorld {
     pub fn with_definitions(definitions: &'static PartDefinitions) -> Self {
         Self {
             next_tick: 0,
+            physics: Physics::default(),
+            order_serial: 0,
             last_id: 0,
             ids: IdSource::default(),
             definitions,
@@ -328,6 +356,7 @@ impl LogicWorld {
         self.entities.insert(
             id,
             SpatialEntity {
+                family: id,
                 config: Configuration {
                     voxels,
                     parts: PartModel::default(),
@@ -336,6 +365,7 @@ impl LogicWorld {
                 simulation: Simulation {
                     pose,
                     parts: PartState::default(),
+                    rigid: None,
                 },
                 agenda: Agenda::default(),
                 edit_at: None,
@@ -350,6 +380,9 @@ impl LogicWorld {
         };
         entity.schedule(&mut self.editing, id, None);
         entity.simulation.parts.detach_all(id, &mut self.checks);
+        if entity.simulation.rigid.is_some() {
+            self.refresh_bodies();
+        }
         true
     }
 
@@ -371,14 +404,14 @@ impl LogicWorld {
 
     pub fn snapshot(&self, id: SpatialId) -> Option<SpatialSnapshot> {
         let entity = self.entities.get(&id)?;
-        Some(entity.snapshot(id, self.next_tick.saturating_sub(1)))
+        Some(entity.snapshot(id, self.next_tick.saturating_sub(1), &self.physics))
     }
 
     pub fn snapshots(&self) -> Vec<SpatialSnapshot> {
         let tick = self.next_tick.saturating_sub(1);
         self.entities
             .iter()
-            .map(|(&id, entity)| entity.snapshot(id, tick))
+            .map(|(&id, entity)| entity.snapshot(id, tick, &self.physics))
             .collect()
     }
 
@@ -388,19 +421,36 @@ impl LogicWorld {
 
     fn accept(
         &mut self,
-        command: Command,
+        mut command: Command,
         outcomes: &mut Vec<Outcome>,
     ) -> Result<Acceptance, String> {
         let target = match &command {
             Command::Brush(c) => c.target,
             Command::Structure(c) => c.target,
-            Command::Cancel(id) => id.target,
+            Command::Cancel(id) => self
+                .entities
+                .iter()
+                .find_map(|(&current, e)| {
+                    let r = &e.agenda.reservations;
+                    (r.order(id.serial).is_some() && r.origin(id.serial, current) == id.target)
+                        .then_some(current)
+                })
+                .unwrap_or(id.target),
         };
         let entity = self
             .entities
             .get_mut(&target)
             .ok_or("unknown spatial entity")?;
+        if entity.simulation.rigid.is_some() {
+            self.physics.check_input(
+                target,
+                entity.simulation.pose,
+                &entity.config.voxels,
+                &mut command,
+            )?;
+        }
         let agenda = &mut entity.agenda;
+        agenda.sequence_after(self.order_serial);
         let cancelling = matches!(&command, Command::Cancel(_));
         let count = match command {
             Command::Brush(c) => agenda.request(
@@ -418,21 +468,26 @@ impl LogicWorld {
                 &mut self.ids,
             )?,
             Command::Cancel(id) => {
+                if agenda.reservations.origin(id.serial, target) != id.target {
+                    return Err("foreign transaction".into());
+                }
                 agenda.cancel(id.serial)?;
                 outcomes.push(Outcome::Cancelled(id));
                 0
             }
         };
-        outcomes.extend(
-            agenda
-                .withdrawn()
-                .map(|serial| Outcome::Cancelled(TransactionId { target, serial })),
-        );
+        outcomes.extend(agenda.withdrawn().map(|(serial, original)| {
+            Outcome::Cancelled(TransactionId {
+                target: original.unwrap_or(target),
+                serial,
+            })
+        }));
         let transaction = (count != 0).then(|| TransactionId {
             target,
             serial: agenda.serial(),
         });
         if count != 0 || cancelling {
+            self.order_serial = agenda.serial();
             entity.schedule(&mut self.editing, target, Some(self.next_tick));
         }
         Ok(Acceptance { transaction, count })
@@ -470,10 +525,16 @@ impl LogicWorld {
             .collect();
         let mut committed = 0;
         let mut visited_structures = 0;
+        let mut physical = Vec::new();
         while let Some((at, id)) = self.editing.pop_due(tick) {
             let entity = self.entities.get_mut(&id).expect("live edit target");
             debug_assert_eq!(entity.edit_at, Some(at));
             visited_structures += 1;
+            if entity.simulation.rigid.is_some() {
+                entity.edit_at = None;
+                physical.push(id);
+                continue;
+            }
             let settled = entity.agenda.settle(
                 &mut entity.config,
                 tick,
@@ -490,7 +551,9 @@ impl LogicWorld {
             entity.edit_at = None;
             entity.schedule(&mut self.editing, id, entity.agenda.prepared_due());
         }
+        committed += self.settle_physical(physical, tick, &mut outcomes);
         let health_checks = self.run_checks(tick);
+        self.simulate()?;
         self.next_tick = next;
         Ok(CommandReport {
             tick,
@@ -523,6 +586,7 @@ impl LogicWorld {
             .first_tick()
             .into_iter()
             .chain(self.checks.first_tick())
+            .chain(self.physics.active().then_some(self.next_tick))
             .min()
         {
             if at >= tick {

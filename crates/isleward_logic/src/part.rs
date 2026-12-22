@@ -41,6 +41,7 @@ pub struct Placement {
     pub target: IVec3,
     pub orientation: Orientation,
     pub config: PartConfig,
+    pub support: Option<IVec3>,
 }
 
 impl Placement {
@@ -50,7 +51,13 @@ impl Placement {
             target,
             orientation,
             config: PartConfig::Default,
+            support: None,
         }
+    }
+
+    pub fn supported_by(mut self, cell: IVec3) -> Self {
+        self.support = Some(cell);
+        self
     }
 
     pub fn occupancy(&self) -> Result<Vec<CellBox>, String> {
@@ -62,6 +69,13 @@ impl Placement {
     }
 
     fn into_resolved(self) -> Result<ResolvedPlacement, String> {
+        let normal = IVec3::from_array(self.orientation.axes()[2].map(i32::from));
+        if self
+            .support
+            .is_some_and(|cell| cell.checked_add(normal) != Some(self.target))
+        {
+            return Err("support is not on the mounting face".into());
+        }
         let local = InstanceVariant::resolve(self.kind.definition(), self.config)?;
         let at = local
             .geometry(&self.kind)
@@ -70,6 +84,7 @@ impl Placement {
             kind: self.kind,
             at,
             local,
+            support: self.support,
         })
     }
 }
@@ -120,15 +135,28 @@ pub struct ResolvedPlacement {
     kind: PartType,
     at: Attachment,
     local: InstanceVariant,
+    support: Option<IVec3>,
 }
 
 impl ResolvedPlacement {
+    pub(crate) fn supported_on(&self, mut read: impl FnMut(IVec3) -> voxel::Symbol) -> bool {
+        let Some(cell) = self.support else {
+            return false;
+        };
+        let normal = IVec3::from_array(self.orientation().axes()[2].map(i32::from));
+        isleward_physics::topology::connected(read(cell), voxel::Symbol::cube(0), normal)
+    }
+
     pub fn kind(&self) -> &PartType {
         &self.kind
     }
 
     pub fn orientation(&self) -> Orientation {
         self.at.orientation()
+    }
+
+    pub fn collision(&self) -> impl Iterator<Item = MeterBox> {
+        self.geometry().collision(self.at)
     }
 
     fn geometry(&self) -> &PartDefinition {
@@ -164,6 +192,14 @@ pub struct PartInstance {
 }
 
 impl PartInstance {
+    pub(crate) fn supported_on(&self, model: &voxel::ModelVersion) -> bool {
+        self.resolved.supported_on(|cell| model.symbol_at(cell))
+    }
+
+    pub fn support(&self) -> Option<IVec3> {
+        self.resolved.support
+    }
+
     pub fn key(&self) -> PartKey {
         self.key
     }
@@ -211,6 +247,7 @@ impl PartInstance {
     pub(crate) fn same_installation(&self, other: &Self) -> bool {
         self.key == other.key
             && self.attachment() == other.attachment()
+            && self.support() == other.support()
             && self.kind().same_definition(other.kind())
             && std::ptr::eq(self.geometry(), other.geometry())
             && self.tree_config() == other.tree_config()
@@ -284,7 +321,7 @@ impl PartVersion {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PartModel {
     pub current: Arc<PartVersion>,
 }

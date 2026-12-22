@@ -91,6 +91,20 @@ pub(crate) struct ScanView {
 }
 
 impl ScanView {
+    pub fn prepare_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        parent: &wgpu::BindGroupLayout,
+        encoding: Option<PieceEncoding>,
+    ) -> Result<usize, String> {
+        if let Some(i) = self.pipelines.iter().position(|p| p.0 == encoding) {
+            return Ok(i);
+        }
+        self.pipelines
+            .push((encoding, ScanPipeline::new(device, parent, encoding)?));
+        Ok(self.pipelines.len() - 1)
+    }
+
     pub fn update(
         &mut self,
         device: &wgpu::Device,
@@ -107,18 +121,8 @@ impl ScanView {
                 .is_some_and(|s| chunk * CHUNK < s.keys.len())
         });
         for (&group, source) in &scans.0 {
-            let encoding = match assets.meshes[group.1].layout {
-                Layout::Rigid { .. } => None,
-                Layout::Tree(encoding) => Some(encoding),
-            };
-            let pipeline = match self.pipelines.iter().position(|p| p.0 == encoding) {
-                Some(i) => i,
-                None => {
-                    self.pipelines
-                        .push((encoding, ScanPipeline::new(device, parent, encoding)?));
-                    self.pipelines.len() - 1
-                }
-            };
+            let encoding = assets.meshes[group.1].layout.encoding();
+            let pipeline = self.prepare_pipeline(device, parent, encoding)?;
             for (chunk, (keys, effects)) in source
                 .keys
                 .chunks(CHUNK)

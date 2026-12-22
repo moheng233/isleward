@@ -1,9 +1,10 @@
-use super::{edit, forest};
+use super::{edit, forest, physics};
 use isleward_bench::{Mode, Plan, Result};
 use isleward_render::AntiAliasing;
 
-pub const HELP: &str = "benchmark [edit | forest N [--lod-compare]] [选项]
+pub const HELP: &str = "benchmark [edit | physics | forest N [--lod-compare]] [选项]
   edit           默认。静止 60 帧、环绕 120 帧、建造/拆除/破坏 120 帧。预热 30 帧，最多两帧在途。
+  physics        每轮静止、平移甲板各独立建场，预热 10 帧，逐刻实测双梁搭拆、载货下落、登台再切。
   forest N       1..=100000 棵，原始/紧凑布局分别测林内和全景。每机位预热 10 帧，每轮实测 10 帧，逐帧等待。兼容 --forest N。
   --lod-compare  森林场景固定紧凑布局，在 16/32/64 米实例页上对比全细节与投影分级。
   --rounds N     实测轮数，默认 3，范围 1..=100。
@@ -14,6 +15,7 @@ pub const HELP: &str = "benchmark [edit | forest N [--lod-compare]] [选项]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Case {
     Edit,
+    Physics,
     Forest { trees: usize, compare_lod: bool },
 }
 
@@ -36,12 +38,12 @@ impl Options {
         let mut ssao = true;
         let mut gpu = false;
         let mut jsonl = false;
-        let mut trees = None;
+        let mut case = Case::Edit;
         let mut compare_lod = false;
         let mut seen = std::collections::HashSet::new();
         while let Some(arg) = args.next() {
             let key = match arg.as_str() {
-                "edit" | "forest" | "--forest" => "scenario",
+                "edit" | "physics" | "forest" | "--forest" => "scenario",
                 other => other,
             };
             if !seen.insert(key.to_owned()) {
@@ -50,12 +52,16 @@ impl Options {
             let mut value = || args.next().ok_or_else(|| format!("{arg} 缺少参数值"));
             match arg.as_str() {
                 "edit" => (),
+                "physics" => case = Case::Physics,
                 "forest" | "--forest" => {
                     let n = value()?.parse()?;
                     if !(1..=100_000).contains(&n) {
                         return Err("森林规模须为 1..=100000".into());
                     }
-                    trees = Some(n);
+                    case = Case::Forest {
+                        trees: n,
+                        compare_lod: false,
+                    };
                 }
                 "--rounds" => rounds = value()?.parse()?,
                 "--size" => {
@@ -76,13 +82,17 @@ impl Options {
         if !(1..=100).contains(&rounds) || width == 0 || height == 0 {
             return Err("轮数须为 1..=100，宽高须为正数".into());
         }
-        let (case, plan) = match trees {
-            Some(trees) => (
+        let (case, plan) = match case {
+            Case::Forest { trees, .. } => (
                 Case::Forest { trees, compare_lod },
                 Plan::new(forest::WARMUP, rounds, forest::SAMPLES, Mode::Latency, gpu)?,
             ),
-            None if compare_lod => return Err("--lod-compare 需要 forest N".into()),
-            None => (
+            _ if compare_lod => return Err("--lod-compare 需要 forest N".into()),
+            Case::Physics => (
+                case,
+                Plan::new(physics::WARMUP, 1, physics::ROUND, Mode::Throughput, gpu)?,
+            ),
+            Case::Edit => (
                 Case::Edit,
                 Plan::new(edit::WARMUP, rounds, edit::ROUND, Mode::Throughput, gpu)?,
             ),
@@ -125,6 +135,11 @@ mod tests {
             "--forest 1 --lod-compare --lod-compare",
             "forest 3 --forest 1",
             "edit forest 10",
+            "physics edit",
+            "physics --forest 10",
+            "physics physics",
+            "physics --lod-compare",
+            "physics --rounds 101",
             "forest",
             "edit edit",
             "unknown",
@@ -142,6 +157,18 @@ mod tests {
         assert_eq!(options.aa, AntiAliasing::Fxaa);
         assert!(options.gpu && options.jsonl && !options.ssao);
         assert_eq!(options.plan.max_in_flight(), 1);
+    }
+
+    #[test]
+    fn physics_warms_each_deck_and_round_separately() {
+        let opts = parse("physics --rounds 2 --jsonl --gpu-timing")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.case, Case::Physics);
+        assert_eq!(opts.rounds, 2);
+        assert!(opts.jsonl);
+        assert_eq!(opts.plan.draws(), physics::WARMUP + physics::ROUND);
+        assert_eq!(opts.plan.max_in_flight(), 1);
     }
 
     #[test]

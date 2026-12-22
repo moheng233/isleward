@@ -123,6 +123,7 @@ pub fn placement(kind: &PartType, target: IVec3, config: TreeConfig) -> Placemen
         target,
         orientation: Orientation::default(),
         config: PartConfig::Tree(config),
+        support: target.checked_sub(IVec3::Z),
     }
 }
 

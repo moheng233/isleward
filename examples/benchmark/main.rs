@@ -1,6 +1,7 @@
 mod cli;
 mod edit;
 mod forest;
+mod physics;
 
 use cli::{Case, Options};
 use isleward_bench::{FORMAT, Harness, Result};
@@ -34,6 +35,7 @@ fn run(options: Options) -> Result<()> {
     let harness = Harness::new(options.width, options.height, options.gpu, readback)?;
     match options.case {
         Case::Edit => edit::run(&harness, &options),
+        Case::Physics => physics::run(&harness, &options),
         Case::Forest { trees, compare_lod } => forest::run(&harness, &options, trees, compare_lod),
     }
 }

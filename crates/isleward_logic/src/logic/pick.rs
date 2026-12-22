@@ -1,5 +1,5 @@
-use super::{Pose, SpatialSnapshot};
-use crate::part::PartKey;
+use super::{LogicWorld, SpatialEntity, SpatialId, SpatialSnapshot};
+use crate::part::{PartKey, PartVersion};
 use glam::{DVec3, IVec3};
 use voxel::{BLOCK_SIZE, ModelVersion, ShapeKind, StateId};
 
@@ -30,16 +30,30 @@ pub fn pick_scene(
     direction: DVec3,
     reach: f64,
 ) -> Option<(&SpatialSnapshot, Hit)> {
-    states
-        .iter()
-        .filter_map(|s| Some((s, s.pick(origin, direction, reach)?)))
-        .min_by(|(a, lhs), (b, rhs)| lhs.distance.total_cmp(&rhs.distance).then(a.id.cmp(&b.id)))
+    closest(
+        states
+            .iter()
+            .filter_map(|s| Some((s.id, s, s.pick(origin, direction, reach)?))),
+    )
 }
 
-impl Pose {
-    pub fn local_ray(self, origin: DVec3, direction: DVec3) -> (DVec3, DVec3) {
-        let inverse = self.rotation.conjugate();
-        (inverse * (origin - self.translation), inverse * direction)
+fn closest<T>(hits: impl Iterator<Item = (SpatialId, T, Hit)>) -> Option<(T, Hit)> {
+    hits.min_by(|(a, _, lhs), (b, _, rhs)| lhs.distance.total_cmp(&rhs.distance).then(a.cmp(b)))
+        .map(|(_, entity, hit)| (entity, hit))
+}
+
+impl LogicWorld {
+    pub(super) fn pick(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        reach: f64,
+    ) -> Option<(SpatialId, Hit)> {
+        closest(
+            self.entities
+                .iter()
+                .filter_map(|(&id, e)| Some((id, id, e.pick(origin, direction, reach)?))),
+        )
     }
 }
 
@@ -50,61 +64,84 @@ impl SpatialSnapshot {
     }
 
     pub fn pick_local(&self, origin: DVec3, direction: DVec3, reach: f64) -> Option<Hit> {
-        if !origin.is_finite() || !(reach > 0. && reach <= MAX_REACH_METERS) {
-            return None;
-        }
-        self.nearest(
+        nearest(
+            &self.voxels,
+            &self.parts,
             origin,
             direction.try_normalize()?,
             reach,
             InitialCell::Include,
         )
     }
+}
 
-    fn nearest(&self, origin: DVec3, dir: DVec3, reach: f64, initial: InitialCell) -> Option<Hit> {
-        let mut best = voxel_hit(
-            &self.voxels,
-            origin * CELLS_PER_METER,
-            dir,
-            reach * CELLS_PER_METER,
-            initial,
+impl SpatialEntity {
+    pub(super) fn pick(&self, eye: DVec3, direction: DVec3, reach: f64) -> Option<Hit> {
+        let (origin, dir) = self.simulation.pose.local_ray(eye, direction);
+        nearest(
+            &self.config.voxels.snapshot(),
+            &self.config.parts.current,
+            origin,
+            dir.try_normalize()?,
+            reach,
+            InitialCell::Include,
         )
-        .map(|(cell, normal, t)| Hit {
-            distance: t / CELLS_PER_METER,
-            target: HitTarget::Voxel { cell, normal },
-        });
-        if self.parts.is_empty() {
-            return best;
-        }
+    }
+}
 
-        for block in grid(origin / BLOCK_METERS, dir, 0., reach / BLOCK_METERS) {
-            if best.is_some_and(|hit| block.enter * BLOCK_METERS > hit.distance) {
-                break;
-            }
-            for part in self.parts.in_block(block.cell) {
-                for bounds in part.pickup() {
-                    let Some((distance, _)) = slab(origin, dir, bounds.min, bounds.max) else {
-                        continue;
-                    };
-                    if distance >= reach {
-                        continue;
-                    }
-                    let key = part.key();
-                    if best.is_none_or(|hit| {
-                        distance < hit.distance
-                            || (distance == hit.distance
-                                && matches!(hit.target, HitTarget::Part(old) if key < old))
-                    }) {
-                        best = Some(Hit {
-                            distance,
-                            target: HitTarget::Part(key),
-                        });
-                    }
+fn nearest(
+    voxels: &ModelVersion,
+    parts: &PartVersion,
+    origin: DVec3,
+    dir: DVec3,
+    reach: f64,
+    initial: InitialCell,
+) -> Option<Hit> {
+    if !origin.is_finite() || !(reach > 0. && reach <= MAX_REACH_METERS) {
+        return None;
+    }
+    let mut best = voxel_hit(
+        voxels,
+        origin * CELLS_PER_METER,
+        dir,
+        reach * CELLS_PER_METER,
+        initial,
+    )
+    .map(|(cell, normal, t)| Hit {
+        distance: t / CELLS_PER_METER,
+        target: HitTarget::Voxel { cell, normal },
+    });
+    if parts.is_empty() {
+        return best;
+    }
+
+    for block in grid(origin / BLOCK_METERS, dir, 0., reach / BLOCK_METERS) {
+        if best.is_some_and(|hit| block.enter * BLOCK_METERS > hit.distance) {
+            break;
+        }
+        for part in parts.in_block(block.cell) {
+            for bounds in part.pickup() {
+                let Some((distance, _)) = slab(origin, dir, bounds.min, bounds.max) else {
+                    continue;
+                };
+                if distance >= reach {
+                    continue;
+                }
+                let key = part.key();
+                if best.is_none_or(|hit| {
+                    distance < hit.distance
+                        || (distance == hit.distance
+                            && matches!(hit.target, HitTarget::Part(old) if key < old))
+                }) {
+                    best = Some(Hit {
+                        distance,
+                        target: HitTarget::Part(key),
+                    });
                 }
             }
         }
-        best
     }
+    best
 }
 
 fn slab(origin: DVec3, dir: DVec3, min: DVec3, max: DVec3) -> Option<(f64, f64)> {
@@ -198,7 +235,9 @@ pub fn brush_hit(
     {
         return None;
     }
-    let hit = state.nearest(
+    let hit = nearest(
+        &state.voxels,
+        &state.parts,
         origin / CELLS_PER_METER,
         dir,
         reach / CELLS_PER_METER,

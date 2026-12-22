@@ -35,6 +35,7 @@ pub struct Change {
 #[derive(Clone)]
 pub struct Modification {
     action: Action,
+    atomic: bool,
     start: u64,
     due: u64,
     changes: Vec<Change>,
@@ -61,6 +62,7 @@ impl Modification {
     pub fn new(start: u64, action: Action) -> Result<Self, String> {
         Ok(Self {
             action,
+            atomic: false,
             start,
             due: start
                 .checked_add(action.duration())

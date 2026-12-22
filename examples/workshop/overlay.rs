@@ -13,6 +13,7 @@ pub(super) struct Guidance {
     pub intent: PartIntent,
     pub model: Option<(ResolvedPlacement, IVec3, Face)>,
     pub conflicts: PlacementConflicts,
+    pub geometric_conflict: bool,
     pub unsupported: Vec<IVec3>,
     pub label: Option<String>,
     excluded: Vec<bool>,
@@ -25,6 +26,7 @@ impl Default for Guidance {
             intent: PartIntent::Inspect,
             model: None,
             conflicts: PlacementConflicts::default(),
+            geometric_conflict: false,
             unsupported: Vec::new(),
             label: None,
             excluded: Vec::new(),
@@ -38,6 +40,7 @@ impl Guidance {
         for (count, reason) in [
             (self.conflicts.occupied.len(), "冲突"),
             (self.conflicts.reserved.len(), "预留"),
+            (usize::from(self.geometric_conflict), "实体穿入"),
             (self.unsupported.len(), "缺少草地支撑"),
         ] {
             if count > 0 {
@@ -70,13 +73,25 @@ impl Guidance {
         Some(preview)
     }
 
-    fn brush(state: &SpatialSnapshot, region: Region) -> Self {
+    fn brush(state: &SpatialSnapshot, region: Region, symbol: Symbol) -> Self {
         let mut result = Self::default();
         let bounds = CellBox {
             min: region.lo,
             max: region.hi + IVec3::ONE,
         };
-        let conflicts = state.placement_conflicts(&[bounds]);
+        let mut conflicts = state.placement_conflicts(&[bounds]);
+        let mut occupied = conflicts
+            .occupied
+            .iter()
+            .map(|cell| cell.to_array())
+            .collect::<std::collections::BTreeSet<_>>();
+        occupied.extend(
+            region
+                .cells()
+                .filter(|&cell| state.blocked_cell(cell, symbol))
+                .map(|cell| cell.to_array()),
+        );
+        conflicts.occupied = occupied.into_iter().map(IVec3::from).collect();
         if conflicts.occupied.is_empty() && conflicts.reserved.is_empty() {
             return result;
         }
@@ -103,13 +118,13 @@ impl Guidance {
 pub(super) enum Focus {
     Part(fittings::PartTool, HitTarget),
     Inspect(PartKey),
-    Brush(Region),
+    Brush(Region, Symbol),
 }
 
 impl Focus {
     pub fn query(self, state: &SpatialSnapshot, catalog: Option<&fittings::Catalog>) -> Guidance {
         match self {
-            Self::Brush(area) => Guidance::brush(state, area),
+            Self::Brush(area, symbol) => Guidance::brush(state, area, symbol),
             Self::Inspect(key) => {
                 let mut info = Guidance::default();
                 if let Some(part) = state.parts.get(key) {

@@ -36,7 +36,7 @@ impl Overlay {
                 &mut c,
                 HAND_HELP,
                 0,
-                false,
+                3,
                 (StateId::CUBE.geometry(), MATERIALS[0].0.color),
                 TEAL,
             );

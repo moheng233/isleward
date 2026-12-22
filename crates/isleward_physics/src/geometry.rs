@@ -1,15 +1,19 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glam::{DMat3, DVec3, IVec3, Mat3, Vec3};
 use voxel::{ModelVersion, SHAPE_TEMPLATES, Shape, Symbol, TemplateTriangle, geometry_frame};
 
-use crate::{CELL, Collider, Hull, Mass};
+use crate::{
+    CELL, Collider, Hull, Mass,
+    broad_phase::{BlockTree, LocalTree},
+};
 
 #[derive(Clone)]
 pub struct Geometry {
     mass: Mass,
-    colliders: Vec<Collider>,
+    colliders: Arc<[Collider]>,
+    local: OnceLock<LocalTree>,
     blocks: HashMap<IVec3, Arc<BlockGeometry>>,
     source: Option<Arc<ModelVersion>>,
     source_version: u64,
@@ -20,7 +24,8 @@ impl Default for Geometry {
     fn default() -> Self {
         Self {
             mass: Mass::default(),
-            colliders: Vec::new(),
+            colliders: Arc::default(),
+            local: OnceLock::new(),
             blocks: HashMap::new(),
             source: None,
             source_version: 0,
@@ -29,10 +34,10 @@ impl Default for Geometry {
     }
 }
 
-#[derive(Clone)]
 struct BlockGeometry {
     mass: Mass,
     colliders: Vec<Collider>,
+    tree: OnceLock<BlockTree>,
 }
 
 impl Geometry {
@@ -95,7 +100,8 @@ impl Geometry {
         blocks.shrink_to_fit();
         Geometry {
             mass,
-            colliders,
+            colliders: colliders.into(),
+            local: OnceLock::new(),
             blocks,
             source: Some(Arc::clone(model)),
             source_version: model.version(),
@@ -108,7 +114,15 @@ impl Geometry {
     }
 
     pub fn colliders(&self) -> Vec<Collider> {
-        self.colliders.clone()
+        self.colliders.to_vec()
+    }
+
+    pub fn collision_tree(&self, parts: impl Iterator<Item = Collider>) -> LocalTree {
+        self.local
+            .get_or_init(|| {
+                LocalTree::from_blocks(self.colliders.clone(), |block| &self.blocks[&block].tree)
+            })
+            .with_parts(parts)
     }
 }
 
@@ -124,6 +138,7 @@ fn build_block(block: IVec3, slot: &voxel::model::Slot, densities: &[f64; 256]) 
         return BlockGeometry {
             mass: Mass::cuboid(min, max, rho * volume),
             colliders: vec![Collider::cuboid(min, max)],
+            tree: OnceLock::new(),
         };
     }
 
@@ -157,7 +172,11 @@ fn build_block(block: IVec3, slot: &voxel::model::Slot, densities: &[f64; 256]) 
     colliders.extend(merge_cubes(block, cubes));
     let mut mass = moment.finish();
     mass.center += block_min;
-    BlockGeometry { mass, colliders }
+    BlockGeometry {
+        mass,
+        colliders,
+        tree: OnceLock::new(),
+    }
 }
 
 pub fn cell_colliders(cell: IVec3, symbol: Symbol) -> Vec<Collider> {
@@ -719,6 +738,61 @@ mod tests {
             &incremental.blocks[&IVec3::new(1, 0, 0)],
             &same_version.blocks[&IVec3::new(1, 0, 0)]
         ));
+    }
+
+    #[test]
+    fn unchanged_block_tree_survives_interleaved_flat_leaf_renumbering() {
+        use crate::broad_phase::Aabb;
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        for x in (0..32).step_by(2) {
+            edit.set(IVec3::new(x, 32, 0), Symbol::cube(1)).unwrap();
+        }
+        edit.publish();
+        let first = Geometry::compile(&model.snapshot(), None, density_one);
+        let old_tree = first.collision_tree(std::iter::empty());
+        let saved = first.blocks[&IVec3::Y].tree.get().unwrap();
+        let mut edit = model.begin_edit();
+        for x in (0..32).step_by(2) {
+            edit.set(IVec3::new(x, -32, 0), Symbol::cube(1)).unwrap();
+        }
+        edit.publish();
+        let next = Geometry::compile(&model.snapshot(), Some(&first), density_one);
+        let tree = next.collision_tree(std::iter::empty());
+        assert!(std::ptr::eq(
+            saved,
+            next.blocks[&IVec3::Y].tree.get().unwrap()
+        ));
+        for i in 0..16 {
+            let shape = &old_tree.colliders()[i];
+            let query = Aabb::from(shape);
+            assert!(old_tree.any(query, |j| j == i));
+            assert!(tree.any(query, |j| j == 2 * i + 1));
+            assert_eq!(&tree.colliders()[2 * i + 1], shape);
+        }
+    }
+
+    #[test]
+    fn every_template_at_a_negative_block_corner_keeps_its_source_block() {
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        for (i, shape) in Shape::solids().into_iter().enumerate() {
+            let cell = IVec3::new(-32 * (1 + i as i32), -32, -32);
+            edit.set(cell, Symbol::from_geometry(shape as u8, 1))
+                .unwrap();
+        }
+        edit.publish();
+        let geometry = Geometry::compile(&model.snapshot(), None, density_one);
+        let tree = geometry.collision_tree(std::iter::empty());
+        assert!(
+            geometry
+                .blocks
+                .values()
+                .all(|block| block.tree.get().is_some())
+        );
+        for (i, c) in geometry.colliders.iter().enumerate() {
+            assert!(tree.any(c.into(), |j| j == i));
+        }
     }
 
     #[test]

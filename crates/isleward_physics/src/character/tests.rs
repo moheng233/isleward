@@ -85,6 +85,56 @@ fn tick(c: &mut Character, bodies: &mut [Body], control: Control, dt: f64) {
 }
 
 #[test]
+fn correction_requeries_unvisited_shapes_and_bodies_in_original_order() {
+    let ceiling = Collider::cuboid(DVec3::new(-2., -2., 1.73), DVec3::new(2., 2., 2.));
+    for shared in [false, true] {
+        let mut bodies = vec![floor()];
+        if shared {
+            let mut shapes = bodies[0].colliders.to_vec();
+            for i in 0..64 {
+                let p = DVec3::Y * (10. * f64::from(i + 1));
+                shapes.push(Collider::cuboid(p, p + DVec3::ONE));
+            }
+            shapes.push(ceiling.clone());
+            bodies[0].colliders = shapes.into();
+        } else {
+            bodies.push(box_body(2, ceiling.min, ceiling.max, 0., true));
+        }
+        let mut actor = Character::new(DVec3::NEG_Z * 0.15);
+        let mut broad = BroadPhase::default();
+        broad.sync(&bodies, 0.);
+        let mut sweep = Sweep::new(&mut broad, 0.);
+        let mut contacts = Vec::new();
+        sweep.contacts(&mut actor, &mut bodies, None, |_, i, _, _, hit| {
+            contacts.push((i, hit.normal))
+        });
+        assert_eq!(
+            contacts,
+            [(0, DVec3::Z), (usize::from(!shared), DVec3::NEG_Z)]
+        );
+    }
+}
+
+#[test]
+fn a_distant_high_speed_body_still_controls_the_original_substep_limit() {
+    let mut body = floor();
+    body.pose.translation = DVec3::Y * 1000.;
+    body.linear = DVec3::X * 100_000.;
+    let mut actor = Character::new(DVec3::ZERO);
+    let result = actor.step_indexed(
+        &mut BroadPhase::default(),
+        &mut [body],
+        Control::default(),
+        DVec3::ZERO,
+        crate::DT,
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        "character sweep exceeds 32768 substeps"
+    );
+}
+
+#[test]
 fn z_up_walk_lands_and_stays_supported() {
     let mut c = Character::new(DVec3::new(0.0, 0.0, 2.0));
     let mut b = [floor()];

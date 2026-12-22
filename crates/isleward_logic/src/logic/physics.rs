@@ -2,22 +2,26 @@ use super::*;
 use crate::part::{MeterBox, PartChange, ResolvedPlacement};
 use isleward_physics::{
     Body, CELL, Collider, DT, Mass,
+    broad_phase::{BroadPhase, LocalTree},
     geometry::{Geometry, cell_colliders},
     solver,
     topology::Topology,
 };
 
+mod scene;
 mod split;
 #[cfg(test)]
 mod tests;
 pub(super) mod tractor;
+pub(super) use scene::Projection;
 
 #[derive(Default)]
 pub(super) struct Physics {
     pub(super) player: Option<Character>,
-    pub(super) projection: Arc<[Boundary]>,
+    pub(super) projection: Arc<Projection>,
     pub(super) family_sizes: BTreeMap<SpatialId, usize>,
     pub(super) tractor: tractor::Tractor,
+    broad: BroadPhase,
     input: Control,
     balanced: bool,
 }
@@ -27,51 +31,8 @@ pub(super) struct Rigid {
     anchor: IVec3,
     field: Option<MeterBox>,
     geometry: Geometry,
+    local: LocalTree,
     topology: Topology,
-}
-
-pub(super) struct Boundary {
-    body: Body,
-    min: DVec3,
-    max: DVec3,
-}
-
-impl Boundary {
-    fn new(body: &Body) -> Self {
-        let mut min = DVec3::INFINITY;
-        let mut max = DVec3::NEG_INFINITY;
-        for shape in body.colliders.iter() {
-            min = min.min(shape.min);
-            max = max.max(shape.max);
-        }
-        Self {
-            body: body.clone(),
-            min,
-            max,
-        }
-    }
-
-    fn moved(&self, body: &Body) -> Self {
-        Self {
-            body: body.clone(),
-            min: self.min,
-            max: self.max,
-        }
-    }
-
-    fn intersects(&self, pose: Pose, shape: &Collider) -> bool {
-        let body = &self.body;
-        let center = body.pose.local(pose.point((shape.min + shape.max) * 0.5));
-        let r = (shape.max - shape.min).length() * 0.5;
-        if (center + r).cmple(self.min).any() || (center - r).cmpge(self.max).any() {
-            return false;
-        }
-        body.colliders.iter().any(|other| {
-            (center + r).cmpgt(other.min).all()
-                && (center - r).cmplt(other.max).all()
-                && solver::overlaps(pose, shape, body.pose, other)
-        })
-    }
 }
 
 fn density(material: voxel::MaterialId) -> f64 {
@@ -102,7 +63,6 @@ impl Rigid {
             density,
         );
         let mut mass = geometry.mass();
-        let mut colliders = geometry.colliders();
         for part in config.parts.current.iter() {
             let extent = part.extent();
             mass = mass.combined(Mass::cuboid(
@@ -110,7 +70,6 @@ impl Rigid {
                 extent.max.as_dvec3() * CELL,
                 part.kind().mass_kg(),
             ));
-            colliders.extend(part.collision().map(part_shape));
         }
         if !(mass.kg > 0.
             && mass.kg.is_finite()
@@ -119,13 +78,21 @@ impl Rigid {
         {
             return Err("invalid physical mass".into());
         }
+        let local = geometry.collision_tree(
+            config
+                .parts
+                .current
+                .iter()
+                .flat_map(PartInstance::collision)
+                .map(part_shape),
+        );
         let body = Body {
             id: id.local,
             pose: Pose::IDENTITY,
             linear: DVec3::ZERO,
             angular: DVec3::ZERO,
             mass,
-            colliders: colliders.into(),
+            colliders: local.colliders().clone(),
             prescribed: false,
             sleeping: false,
             gravity: DVec3::ZERO,
@@ -133,6 +100,7 @@ impl Rigid {
         Ok(Self {
             anchor,
             geometry,
+            local,
             topology,
             field: None,
             body,
@@ -154,35 +122,28 @@ fn obstructed(
     id: SpatialId,
     pose: Pose,
     player: Option<Character>,
-    bodies: &[Boundary],
+    bodies: &Projection,
     shape: &Collider,
 ) -> bool {
-    player.is_some_and(|c| c.overlaps(pose, shape))
-        || bodies
-            .iter()
-            .any(|b| b.body.id != id.local && b.intersects(pose, shape))
+    player.is_some_and(|c| c.overlaps(pose, shape)) || bodies.intersects(pose, shape, &[id])
 }
 
 impl SpatialSnapshot {
     pub(super) fn has_body(&self) -> bool {
-        self.bodies.iter().any(|b| b.body.id == self.id.local)
+        self.bodies.body(self.id).is_some()
     }
 
     pub(super) fn weld_obstructed(&self, source: SpatialId, relative: Pose) -> bool {
-        let Some(moved) = self.bodies.iter().find(|b| b.body.id == source.local) else {
+        let Some(moved) = self.bodies.body(source) else {
             return true;
         };
         let pose = Pose {
             rotation: self.pose.rotation * relative.rotation,
             translation: self.pose.point(relative.translation),
         };
-        moved.body.colliders.iter().any(|shape| {
+        moved.colliders.iter().any(|shape| {
             self.player.is_some_and(|p| p.overlaps(pose, shape))
-                || self.bodies.iter().any(|b| {
-                    b.body.id != self.id.local
-                        && b.body.id != source.local
-                        && b.intersects(pose, shape)
-                })
+                || self.bodies.intersects(pose, shape, &[self.id, source])
         })
     }
 
@@ -243,7 +204,7 @@ impl Physics {
             return Ok(());
         }
         self.balanced = false;
-        solver::step(bodies, DT)?;
+        self.broad.step(bodies, DT)?;
         if let Some(velocity) = motion {
             self.balanced = self.common_motion(bodies) == motion
                 && self.projection.iter().zip(bodies).all(|(before, b)| {
@@ -345,7 +306,7 @@ impl LogicWorld {
         rigid.body.pose = pose;
         rigid.body.linear = velocity;
         self.entities.get_mut(&id).unwrap().simulation.rigid = Some(rigid);
-        self.refresh_bodies();
+        self.physics.publish(id, self.entities.get(&id));
         Ok(id)
     }
 
@@ -387,7 +348,7 @@ impl LogicWorld {
         rigid.body.pose = entity.simulation.pose;
         rigid.body.linear = velocity;
         entity.simulation.rigid = Some(rigid);
-        self.refresh_bodies();
+        self.physics.publish(id, Some(entity));
         Ok(())
     }
 
@@ -396,14 +357,8 @@ impl LogicWorld {
             return Err("invalid or duplicate player".into());
         }
         let mut player = Character::new(feet);
-        for b in &*self.physics.projection {
-            if b.body
-                .colliders
-                .iter()
-                .any(|c| player.overlaps(b.body.pose, c))
-            {
-                return Err("player spawn is obstructed".into());
-            }
+        if self.physics.projection.overlaps_player(&player) {
+            return Err("player spawn is obstructed".into());
         }
         if let Some(base) = self.field_at(feet) {
             player.velocity = base.velocity_at(feet);
@@ -422,40 +377,12 @@ impl LogicWorld {
     }
 
     fn field_at(&self, point: DVec3) -> Option<&Body> {
-        self.entities
-            .values()
-            .filter_map(|s| {
-                let rigid = s.simulation.rigid.as_ref()?;
-                let field = rigid.field?;
-                let local = rigid.body.pose.local(point);
-                (field.min.cmple(local).all() && local.cmplt(field.max).all())
-                    .then_some(&rigid.body)
-            })
-            .min_by(|a, b| {
-                a.center()
-                    .distance_squared(point)
-                    .total_cmp(&b.center().distance_squared(point))
-            })
+        self.physics.projection.field_at(point)
     }
 
     fn gravity(&self, point: DVec3) -> DVec3 {
         self.field_at(point)
             .map_or(DVec3::ZERO, |_| DVec3::NEG_Z * 9.81)
-    }
-
-    pub(super) fn refresh_bodies(&mut self) {
-        self.physics.balanced = false;
-        let families = &mut self.physics.family_sizes;
-        families.clear();
-        self.physics.projection = self
-            .entities
-            .values()
-            .filter_map(|e| {
-                let rigid = e.simulation.rigid.as_ref()?;
-                *families.entry(e.family).or_default() += 1;
-                Some(Boundary::new(&rigid.body))
-            })
-            .collect();
     }
 
     pub(super) fn simulate(&mut self) -> Result<(), String> {
@@ -477,16 +404,18 @@ impl LogicWorld {
         let mut actor = self.physics.player;
         let grip = self.physics.tractor.apply(self, &mut bodies);
         if let Some(player) = actor.as_mut() {
-            player.step(
+            let gravity = self.gravity(player.feet);
+            player.step_indexed(
+                &mut self.physics.broad,
                 &mut bodies,
                 self.physics.input,
-                self.gravity(player.feet),
+                gravity,
                 DT,
             )?;
         }
         self.physics.advance_bodies(&mut bodies)?;
         if let Some(player) = actor.as_mut() {
-            player.finish(&mut bodies)?;
+            player.finish_indexed(&mut self.physics.broad, &mut bodies)?;
             if player
                 .support
                 .is_some_and(|s| bodies.iter().any(|b| !b.prescribed && b.id == s.body))
@@ -497,18 +426,20 @@ impl LogicWorld {
         self.physics.input.jump = false;
         self.physics.tractor.finish(grip, actor);
         self.physics.player = actor;
-        self.physics.projection = self
-            .physics
-            .projection
-            .iter()
-            .zip(&bodies)
-            .map(|(old, b)| old.moved(b))
-            .collect();
         for body in bodies {
             let id = SpatialId {
                 scope: self.ids.scope(),
                 local: body.id,
             };
+            let old = self.physics.projection.body(id).unwrap();
+            if old.pose != body.pose
+                || old.linear != body.linear
+                || old.angular != body.angular
+                || old.gravity != body.gravity
+                || old.sleeping != body.sleeping
+            {
+                Arc::make_mut(&mut self.physics.projection).moved(id, &body);
+            }
             let sim = &mut self
                 .entities
                 .get_mut(&id)

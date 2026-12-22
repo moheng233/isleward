@@ -253,6 +253,62 @@ fn independent_proxies_and_voxels_compete_in_parent_space_without_runtime_entiti
 }
 
 #[test]
+fn pickup_only_part_outside_its_anchor_survives_snapshot_and_geometry_changes() {
+    use crate::logic::pick::pick_scene;
+    static DEFS: LazyLock<PartDefinitions> = LazyLock::new(|| {
+        let footprint = CellBox {
+            min: IVec3::ZERO,
+            max: IVec3::ONE,
+        };
+        let pickup = MeterBox {
+            min: DVec3::new(-9., 0., 0.),
+            max: DVec3::new(-8., 0.125, 0.125),
+        };
+        let kind = PartDefinition::new(
+            IVec3::new(2, 1, 1),
+            IVec3::X,
+            vec![footprint],
+            vec![],
+            Some(vec![pickup]),
+        )
+        .unwrap();
+        PartDefinitions::fixture([("test:part/pickup", kind)]).unwrap()
+    });
+    let mut world = LogicWorld::with_definitions(&DEFS);
+    let pose = Pose {
+        translation: DVec3::new(1e6, -1e6, 3.),
+        rotation: DQuat::from_rotation_z(0.6),
+    };
+    let id = world.spawn(VoxelModel::empty(), pose).unwrap();
+    let kind = DEFS.get("test:part/pickup").unwrap();
+    let active = settle(&mut world, install(id, &kind, IVec3::ZERO));
+    let key = active.parts.occupant(IVec3::ZERO).unwrap();
+    let eye = pose.point(DVec3::new(-8.5, -1., 0.0625));
+    let dir = pose.rotation * DVec3::Y;
+    assert_eq!(
+        world.pick(eye, dir, 2.).unwrap().1.target,
+        HitTarget::Part(key)
+    );
+    assert!(world.pick_except(eye, dir, 2., Some(id)).is_none());
+    assert!(world.pick(eye, dir, 0.99).is_none());
+    let mut removed = settle(&mut world, remove(id, key));
+    assert!(world.pick(eye, dir, 2.).is_none());
+    assert!(pick_scene(std::slice::from_ref(&removed), eye, dir, 2.).is_none());
+    assert_eq!(
+        pick_scene(std::slice::from_ref(&active), eye, dir, 2.)
+            .unwrap()
+            .1
+            .target,
+        HitTarget::Part(key)
+    );
+    removed.parts = active.parts.clone();
+    assert_eq!(
+        pick_scene(&[removed], eye, dir, 2.).unwrap().1.target,
+        HitTarget::Part(key)
+    );
+}
+
+#[test]
 fn mixed_edits_validate_the_final_layout_and_switch_both_models_once() {
     let (mut w, id, kind) = setup();
     let pos = IVec3::new(-1, 33, 31);

@@ -194,7 +194,7 @@ pub struct SpatialSnapshot {
     pub linear: DVec3,
     pub angular: DVec3,
     pub sleeping: bool,
-    bodies: Arc<[physics::Boundary]>,
+    bodies: Arc<physics::Projection>,
     pub tick: u64,
     pub structure_revision: u64,
     pub pose: Pose,
@@ -373,6 +373,7 @@ impl LogicWorld {
                 edit_at: None,
             },
         );
+        self.physics.publish(id, self.entities.get(&id));
         Ok(id)
     }
 
@@ -387,15 +388,14 @@ impl LogicWorld {
         }
         entity.schedule(&mut self.editing, id, None);
         entity.simulation.parts.detach_all(id, &mut self.checks);
-        if entity.simulation.rigid.is_some() {
-            self.refresh_bodies();
-        }
+        self.physics.publish(id, None);
         true
     }
 
     pub fn rebuild_indexes(&mut self) {
         self.editing = DueIndex::default();
         self.checks.clear_index();
+        self.physics.clear_indexes();
         for (&id, entity) in &mut self.entities {
             let due = entity
                 .agenda
@@ -406,6 +406,7 @@ impl LogicWorld {
             entity.edit_at = None;
             entity.schedule(&mut self.editing, id, due);
             entity.simulation.parts.reindex(id, &mut self.checks);
+            self.physics.publish(id, Some(entity));
         }
     }
 
@@ -556,6 +557,7 @@ impl LogicWorld {
                 physical.push(id);
                 continue;
             }
+            let before = entity.config.revision;
             let settled = entity.agenda.settle(
                 &mut entity.config,
                 tick,
@@ -569,6 +571,9 @@ impl LogicWorld {
                 |key| entity.simulation.parts.detach(id, key, &mut self.checks),
             );
             committed += settled.inspect_err(|_| self.editing.insert(at, id))?;
+            if entity.config.revision != before {
+                self.physics.publish(id, Some(entity));
+            }
             entity.edit_at = None;
             entity.schedule(&mut self.editing, id, entity.agenda.prepared_due());
         }

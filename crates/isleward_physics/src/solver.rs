@@ -1,5 +1,6 @@
 use crate::{
     Body, Collider, Pose,
+    broad_phase::{Aabb, BroadPhase, Pair, SKIN},
     character::{Character, Landing},
 };
 use glam::{DMat3, DVec3};
@@ -12,7 +13,6 @@ use contact::{Shape, manifold, separation};
 
 const EPS: f64 = 1e-10;
 const SPEED_EPS: f64 = 1e-13;
-const SKIN: f64 = 1e-8;
 const FRICTION: f64 = 0.65;
 const SOLVER_ITERATIONS: usize = 128;
 
@@ -44,94 +44,7 @@ fn orbital_speed(body: &Body, c: &Collider) -> f64 {
     if body.prescribed || body.angular == DVec3::ZERO {
         return 0.;
     }
-    let radius = (c.min - body.mass.center)
-        .abs()
-        .max((c.max - body.mass.center).abs())
-        .length();
-    body.angular.length() * radius
-}
-
-#[derive(Clone, Copy)]
-struct Bounds {
-    min: DVec3,
-    max: DVec3,
-}
-
-impl Bounds {
-    fn swept(body: &Body, c: &Collider, dt: f64) -> Self {
-        let center = body.pose.point((c.min + c.max) * 0.5);
-        let extent = DMat3::from_quat(body.pose.rotation).abs() * ((c.max - c.min) * 0.5)
-            + DVec3::splat(SKIN + orbital_speed(body, c) * dt);
-        let end = center + body.linear * dt;
-        Self {
-            min: center.min(end) - extent,
-            max: center.max(end) + extent,
-        }
-    }
-
-    fn intersects(self, other: Self) -> bool {
-        self.min.cmple(other.max).all() && self.max.cmpge(other.min).all()
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Pair {
-    a: usize,
-    b: usize,
-    ca: usize,
-    cb: usize,
-}
-
-fn candidates(bodies: &[Body], dt: f64) -> Vec<Pair> {
-    let mut leaves = Vec::new();
-    let mut active_min = DVec3::INFINITY;
-    let mut active_max = DVec3::NEG_INFINITY;
-    for (i, b) in bodies.iter().enumerate().filter(|(_, b)| !b.prescribed) {
-        for (j, c) in b.colliders.iter().enumerate() {
-            let bounds = Bounds::swept(b, c, dt);
-            active_min = active_min.min(bounds.min);
-            active_max = active_max.max(bounds.max);
-            leaves.push((i, j, bounds));
-        }
-    }
-    let dynamic = leaves.len();
-    let active = Bounds {
-        min: active_min,
-        max: active_max,
-    };
-    for (i, b) in bodies.iter().enumerate().filter(|(_, b)| b.prescribed) {
-        for (j, c) in b.colliders.iter().enumerate() {
-            let bounds = Bounds::swept(b, c, dt);
-            if active.intersects(bounds) {
-                leaves.push((i, j, bounds));
-            }
-        }
-    }
-    let mut pairs = Vec::new();
-    for (k, &(i, ci, bi)) in leaves[..dynamic].iter().enumerate() {
-        for &(j, cj, bj) in &leaves[k + 1..] {
-            if i == j || !bi.intersects(bj) {
-                continue;
-            }
-            pairs.push(if i < j {
-                Pair {
-                    a: i,
-                    b: j,
-                    ca: ci,
-                    cb: cj,
-                }
-            } else {
-                Pair {
-                    a: j,
-                    b: i,
-                    ca: cj,
-                    cb: ci,
-                }
-            });
-        }
-    }
-    pairs.sort_unstable();
-    pairs
+    body.angular.length() * Aabb::from(c).radius(body.mass.center)
 }
 
 fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
@@ -250,21 +163,23 @@ impl Constraint {
 }
 
 pub(crate) fn settle_character(
+    broad: &mut BroadPhase,
     bodies: &mut [Body],
     player: &mut Character,
     landings: &mut [Landing],
 ) {
-    solve_contacts(bodies, 0., None, Some((player, landings)));
+    solve_contacts(broad, bodies, 0., None, Some((player, landings)));
 }
 
 fn solve_contacts(
+    broad: &mut BroadPhase,
     bodies: &mut [Body],
     time: f64,
     mut report: Option<&mut Vec<ContactDiagnostic>>,
     mut actor: Option<(&mut Character, &mut [Landing])>,
 ) {
     let mut contacts = Vec::new();
-    for pair in candidates(bodies, 0.) {
+    for &pair in broad.pairs(bodies, 0.) {
         let a = &bodies[pair.a];
         let b = &bodies[pair.b];
         let sa = Shape::new(a.pose, &a.colliders[pair.ca]);
@@ -361,10 +276,12 @@ fn solve_contacts(
 }
 
 fn advance(
+    broad: &mut BroadPhase,
     bodies: &mut [Body],
     dt: f64,
     mut report: Option<&mut Vec<ContactDiagnostic>>,
 ) -> Result<(), String> {
+    broad.step_stats = Default::default();
     if !dt.is_finite() || dt < 0. {
         return Err("invalid physics step duration".into());
     }
@@ -401,12 +318,14 @@ fn advance(
     }
     let mut time = 0.;
     loop {
-        solve_contacts(bodies, time, report.as_deref_mut(), None);
+        broad.step_stats.contact_queries += 1;
+        solve_contacts(broad, bodies, time, report.as_deref_mut(), None);
         if time >= dt {
             return Ok(());
         }
         let mut interval = dt - time;
-        for pair in candidates(bodies, interval) {
+        broad.step_stats.sweep_queries += 1;
+        for &pair in broad.pairs(bodies, interval) {
             interval = safe_interval(bodies, pair, interval);
         }
         if !interval.is_finite() || time + interval <= time {
@@ -423,11 +342,25 @@ pub fn step_with_diagnostics(
     bodies: &mut [Body],
     dt: f64,
 ) -> Result<Vec<ContactDiagnostic>, String> {
-    let mut report = Vec::new();
-    advance(bodies, dt, Some(&mut report))?;
-    Ok(report)
+    BroadPhase::default().step_with_diagnostics(bodies, dt)
 }
 
 pub fn step(bodies: &mut [Body], dt: f64) -> Result<(), String> {
-    advance(bodies, dt, None)
+    BroadPhase::default().step(bodies, dt)
+}
+
+impl BroadPhase {
+    pub fn step(&mut self, bodies: &mut [Body], dt: f64) -> Result<(), String> {
+        advance(self, bodies, dt, None)
+    }
+
+    pub fn step_with_diagnostics(
+        &mut self,
+        bodies: &mut [Body],
+        dt: f64,
+    ) -> Result<Vec<ContactDiagnostic>, String> {
+        let mut report = Vec::new();
+        advance(self, bodies, dt, Some(&mut report))?;
+        Ok(report)
+    }
 }

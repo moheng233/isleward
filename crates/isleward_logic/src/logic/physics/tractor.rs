@@ -97,10 +97,9 @@ impl Lock {
             return false;
         }
         let direction = ray / length;
-        !world
-            .entities
-            .iter()
-            .any(|(&id, e)| id != self.target && e.pick(eye, direction, length - 1e-6).is_some())
+        world
+            .pick_except(eye, direction, length - 1e-6, Some(self.target))
+            .is_none()
     }
 
     fn resolve<'a>(

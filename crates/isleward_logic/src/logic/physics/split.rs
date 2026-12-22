@@ -307,6 +307,7 @@ impl LogicWorld {
             let mut e = self.entities.remove(&id).unwrap();
             if let Some(weld) = weld {
                 self.consume_source(weld, &mut e);
+                self.physics.publish(weld.source.entity, None);
                 changed.remove(&weld.source.entity);
             }
             e.agenda.finish_order(serial, |key| {
@@ -340,6 +341,7 @@ impl LogicWorld {
                         edit_at: None,
                     },
                 );
+                self.physics.publish(child, self.entities.get(&child));
                 changed.insert(child);
             }
             outcomes.push(Outcome::Committed(tx, plan.config.revision));
@@ -351,7 +353,7 @@ impl LogicWorld {
             } else {
                 changed.remove(&id);
             }
-            self.refresh_bodies();
+            self.physics.publish(id, self.entities.get(&id));
         }
         for id in changed {
             let e = self.entities.get_mut(&id).unwrap();

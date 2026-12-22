@@ -44,6 +44,31 @@ fn scene_picks_the_nearest_parent_then_stable_identity_even_if_reordered() {
 }
 
 #[test]
+fn diagonal_finite_ray_prunes_off_axis_entities_inside_its_bounding_box() {
+    let mut world = LogicWorld::default();
+    let mut spawn = |x, y| {
+        let pose = Pose {
+            translation: DVec3::new(x, y, 0.),
+            ..Pose::IDENTITY
+        };
+        world
+            .spawn(model(IVec3::ZERO, Symbol::cube(22)), pose)
+            .unwrap()
+    };
+    let on_ray = spawn(10., 10.);
+    spawn(80., 80.);
+    for i in 1..50 {
+        spawn(f64::from(i), f64::from(i) + 1.);
+    }
+    let origin = DVec3::Z * 0.0625;
+    let dir = DVec3::X + DVec3::Y;
+    let ray = segment(origin, dir, 75.).unwrap();
+    assert_eq!(world.physics.projection.pick_candidates(ray), [on_ray]);
+    assert_eq!(world.pick(origin, dir, 75.).unwrap().0, on_ray);
+    assert!(world.pick(origin, -dir, 75.).is_none());
+}
+
+#[test]
 fn all_slope_poses_keep_the_logical_base_and_exact_surface() {
     let cell = IVec3::new(-33, -2, 31);
     let center = cell.as_dvec3() + DVec3::splat(0.5);

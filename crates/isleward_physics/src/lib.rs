@@ -1,6 +1,7 @@
 use glam::{DMat3, DQuat, DVec3};
 use std::sync::Arc;
 
+pub mod broad_phase;
 pub mod character;
 pub mod geometry;
 pub mod solver;

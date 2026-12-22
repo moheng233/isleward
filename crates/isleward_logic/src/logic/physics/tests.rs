@@ -72,6 +72,29 @@ fn child(world: &LogicWorld, parent: SpatialId) -> SpatialSnapshot {
 }
 
 #[test]
+fn overlapping_fields_keep_identity_ties_and_do_not_survive_retirement() {
+    let (mut world, first) = island([BASE], DVec3::X);
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    edit.set(BASE, FULL).unwrap();
+    edit.publish();
+    let second = world.spawn(model, Pose::IDENTITY).unwrap();
+    world.enable_island(second, BASE, -DVec3::X).unwrap();
+    let point = DVec3::Y * 3.;
+    let old = world.snapshot(first).unwrap();
+    for _ in 0..2 {
+        assert_eq!(world.field_at(point).unwrap().id, first.local);
+        assert!(world.field_at(DVec3::Y * (6. + CELL)).is_none());
+        world.rebuild_indexes();
+    }
+    assert!(world.despawn(first));
+    assert_eq!(world.field_at(point).unwrap().id, second.local);
+    assert!(world.despawn(second));
+    assert!(world.field_at(point).is_none());
+    assert_eq!(old.bodies.field_at(point).unwrap().id, first.local);
+}
+
+#[test]
 fn same_tick_cross_block_cuts_and_retirement_do_not_resurrect_old_owners() {
     let cell = |x| IVec3::new(x, 0, 0);
     let (mut world, island) = island((-66..=0).map(cell), DVec3::ZERO);

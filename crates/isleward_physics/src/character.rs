@@ -1,12 +1,17 @@
 use glam::{DMat3, DVec3};
 
-use crate::{Body, Collider, Pose};
+use crate::{
+    Body, Collider, Pose,
+    broad_phase::{Aabb, BroadPhase},
+};
 
 mod collision;
+mod sweep;
 #[cfg(test)]
 mod tests;
 
 use collision::{Contact, contact};
+use sweep::{Sweep, capsule};
 
 pub const RADIUS: f64 = 0.3;
 pub const HEIGHT: f64 = 1.8;
@@ -100,8 +105,23 @@ impl Character {
         contact(self.feet, pose, collider, 0.0).is_some_and(|hit| hit.depth > 1.0e-9)
     }
 
+    pub fn bounds_in(&self, pose: Pose) -> Aabb {
+        capsule(self.feet, pose, 0.)
+    }
+
     pub fn step(
         &mut self,
+        bodies: &mut [Body],
+        control: Control,
+        gravity: DVec3,
+        dt: f64,
+    ) -> Result<(), String> {
+        self.step_indexed(&mut BroadPhase::default(), bodies, control, gravity, dt)
+    }
+
+    pub fn step_indexed(
+        &mut self,
+        broad: &mut BroadPhase,
         bodies: &mut [Body],
         control: Control,
         gravity: DVec3,
@@ -117,7 +137,9 @@ impl Character {
         if dt == 0.0 {
             return Ok(());
         }
-        self.validate_support(bodies);
+        broad.predict(bodies, dt);
+        self.validate_support(broad, bodies);
+        let base = self.support;
         let grounded = self.support.is_some() && self.support_load > 1.0e-8;
         let mut direction = DVec3::new(control.direction.x, control.direction.y, 0.0);
         direction = direction.clamp_length_max(1.0);
@@ -146,21 +168,14 @@ impl Character {
             Stride::Idle
         };
         let mut max_speed = 0_f64;
-        for body in bodies.iter() {
+        for (i, body) in bodies.iter().enumerate() {
+            if base.is_some_and(|s| s.body == body.id) {
+                broad.repredict(i, body, dt);
+            }
             let spin = if body.angular == DVec3::ZERO {
                 0.
             } else {
-                let reach = body
-                    .colliders
-                    .iter()
-                    .map(|c| {
-                        (c.min - body.mass.center)
-                            .abs()
-                            .max((c.max - body.mass.center).abs())
-                            .length()
-                    })
-                    .fold(0., f64::max);
-                reach * body.angular.length()
+                broad.orbital_radius(i, body.mass.center) * body.angular.length()
             };
             let relative = self.velocity + gravity * dt - body.linear_after_gravity(dt);
             max_speed = max_speed.max(relative.length() + spin);
@@ -172,6 +187,7 @@ impl Character {
         let h = dt / count as f64;
         let mut loaded = None;
         let mut load = 0.0;
+        let mut sweep = Sweep::new(broad, dt);
         // 与刚体共用整刻重力冲量，改变扫掠密度不能让共同下落的两者分离。
         self.velocity += gravity * dt;
         for i in 0..count {
@@ -179,9 +195,9 @@ impl Character {
             let original = self.feet;
             self.feet = original + self.velocity * h;
             if self.stride != Stride::Idle {
-                self.try_step(original, bodies, t, h, dt);
+                self.try_step(&mut sweep, original, bodies, t, h);
             }
-            let (support, impulse) = self.resolve(bodies, t, dt);
+            let (support, impulse) = self.resolve(&mut sweep, bodies, t);
             if support.is_some() && impulse > 1.0e-8 {
                 loaded = support;
                 load += impulse;
@@ -193,32 +209,32 @@ impl Character {
     }
 
     pub fn finish(&mut self, bodies: &mut [Body]) -> Result<(), String> {
+        self.finish_indexed(&mut BroadPhase::default(), bodies)
+    }
+
+    pub fn finish_indexed(
+        &mut self,
+        broad: &mut BroadPhase,
+        bodies: &mut [Body],
+    ) -> Result<(), String> {
         self.validate()?;
+        broad.sync(bodies, 0.);
+        let mut sweep = Sweep::new(broad, 0.);
         // 台阶本身可能刚被地面托住；用实际末态复核预测时尚未碰到的台沿。
         if self.stride != Stride::Idle {
-            self.try_step(self.feet, bodies, 0., 0., 0.);
+            self.try_step(&mut sweep, self.feet, bodies, 0., 0.);
         }
         let mut contacts = Vec::new();
         for _ in 0..8 {
             contacts.clear();
-            let mut corrected = false;
-            for (index, body) in bodies.iter().enumerate() {
-                for shape in body.colliders.iter() {
-                    let Some(hit) = contact(self.feet, body.pose, shape, CONTACT_MARGIN) else {
-                        continue;
-                    };
-                    if hit.depth > 0. {
-                        self.feet += hit.normal * (hit.depth + SKIN);
-                        corrected = true;
-                    }
-                    contacts.push(Landing {
-                        body: index,
-                        hit,
-                        impulse: 0.,
-                    });
-                }
-            }
-            if !corrected {
+            let depth = sweep.contacts(self, bodies, None, |_, index, _, _, hit| {
+                contacts.push(Landing {
+                    body: index,
+                    hit,
+                    impulse: 0.,
+                });
+            });
+            if depth == 0. {
                 break;
             }
         }
@@ -226,7 +242,7 @@ impl Character {
             (self.velocity - bodies[c.body].velocity_at(c.hit.point)).dot(c.hit.normal) < -1e-10
         }) {
             // 脚下的自由平台也可能在承载；只结算速度约束，不再积分或重复施加重力。
-            crate::solver::settle_character(bodies, self, &mut contacts);
+            crate::solver::settle_character(broad, bodies, self, &mut contacts);
             for c in contacts {
                 if c.impulse > 1e-8 && c.hit.normal.z >= WALKABLE {
                     let body = &bodies[c.body];
@@ -239,7 +255,7 @@ impl Character {
                 }
             }
         }
-        self.validate_support(bodies);
+        self.validate_support(broad, bodies);
         Ok(())
     }
 
@@ -256,18 +272,22 @@ impl Character {
         Ok(())
     }
 
-    fn validate_support(&mut self, bodies: &[Body]) {
+    fn validate_support(&mut self, broad: &BroadPhase, bodies: &[Body]) {
         let valid = self.support.is_some_and(|support| {
             bodies
                 .iter()
-                .find(|body| body.id == support.body)
-                .is_some_and(|body| {
-                    body.colliders.iter().any(|collider| {
-                        contact(self.feet, body.pose, collider, SUPPORT_GAP).is_some_and(|hit| {
-                            hit.normal.z >= WALKABLE
-                                && (self.velocity - body.velocity_at(hit.point)).dot(hit.normal)
-                                    <= SUPPORT_SEPARATION_SPEED
-                        })
+                .position(|body| body.id == support.body)
+                .is_some_and(|i| {
+                    let body = &bodies[i];
+                    let bounds = capsule(self.feet, body.pose, SUPPORT_GAP);
+                    broad.local(i).any(bounds, |ci| {
+                        contact(self.feet, body.pose, &body.colliders[ci], SUPPORT_GAP).is_some_and(
+                            |hit| {
+                                hit.normal.z >= WALKABLE
+                                    && (self.velocity - body.velocity_at(hit.point)).dot(hit.normal)
+                                        <= SUPPORT_SEPARATION_SPEED
+                            },
+                        )
                     })
                 })
         });
@@ -339,42 +359,36 @@ impl Character {
         body.sleeping = false;
     }
 
-    fn resolve(&mut self, bodies: &mut [Body], t: f64, dt: f64) -> (Option<Support>, f64) {
+    fn resolve(
+        &mut self,
+        sweep: &mut Sweep,
+        bodies: &mut [Body],
+        t: f64,
+    ) -> (Option<Support>, f64) {
         let mut support = None;
         let mut total = 0.0;
+        let dt = sweep.dt;
         for _ in 0..8 {
-            let mut deepest = 0.0_f64;
-            for body in bodies.iter_mut() {
-                let pose = body.project(body.linear_after_gravity(dt), t);
-                for ci in 0..body.colliders.len() {
-                    let Some(hit) = contact(self.feet, pose, &body.colliders[ci], CONTACT_MARGIN)
-                    else {
-                        continue;
-                    };
-                    let surface = predicted_velocity(body, pose, hit.point, dt);
-                    let normal = hit.normal;
-                    if hit.depth > 0.0 {
-                        self.feet += normal * (hit.depth + SKIN);
-                        deepest = deepest.max(hit.depth);
-                    }
-                    let closing = (self.velocity - surface).dot(normal);
-                    if closing >= -1.0e-10 {
-                        continue;
-                    }
-                    let impulse = -closing
-                        / effective_inverse_mass_at(body, pose, hit.point, normal, self.mass);
-                    let local_point = pose.local(hit.point);
-                    self.apply_impulse(body, body.pose.point(local_point), normal * impulse);
-                    if normal.z >= WALKABLE {
-                        support = Some(Support {
-                            body: body.id,
-                            point: local_point,
-                            normal: pose.rotation.conjugate() * normal,
-                        });
-                        total += impulse;
-                    }
+            let deepest = sweep.contacts(self, bodies, Some(t), |player, _, body, pose, hit| {
+                let surface = predicted_velocity(body, pose, hit.point, dt);
+                let normal = hit.normal;
+                let closing = (player.velocity - surface).dot(normal);
+                if closing >= -1.0e-10 {
+                    return;
                 }
-            }
+                let impulse = -closing
+                    / effective_inverse_mass_at(body, pose, hit.point, normal, player.mass);
+                let local_point = pose.local(hit.point);
+                player.apply_impulse(body, body.pose.point(local_point), normal * impulse);
+                if normal.z >= WALKABLE {
+                    support = Some(Support {
+                        body: body.id,
+                        point: local_point,
+                        normal: pose.rotation.conjugate() * normal,
+                    });
+                    total += impulse;
+                }
+            });
             if deepest <= SKIN {
                 break;
             }
@@ -382,13 +396,18 @@ impl Character {
         (support, total)
     }
 
-    fn try_step(&mut self, original: DVec3, bodies: &[Body], t: f64, h: f64, dt: f64) {
-        for body in bodies {
+    fn try_step(&mut self, sweep: &mut Sweep, original: DVec3, bodies: &[Body], t: f64, h: f64) {
+        let dt = sweep.dt;
+        sweep.bodies(self.feet, 0);
+        while let Some(i) = sweep.nearby.pop() {
+            let body = &bodies[i];
             if matches!(self.stride, Stride::Crossing { body: id, .. } if id != body.id) {
                 continue;
             }
             let pose = body.project(body.linear_after_gravity(dt), t);
-            for collider in body.colliders.iter() {
+            sweep.leaves(self.feet, i, pose, 0);
+            while let Some(ci) = sweep.shapes.pop() {
+                let collider = &body.colliders[ci];
                 let Some(hit) = contact(self.feet, pose, collider, CONTACT_MARGIN) else {
                     continue;
                 };
@@ -439,8 +458,8 @@ impl Character {
                 }
                 let raised = original + DVec3::Z * (rise + SKIN);
                 let across = self.feet.with_z(top + SKIN);
-                if path_clear(original, raised, bodies, t - h, dt)
-                    && path_clear(raised, across, bodies, t, dt)
+                if sweep.path_clear(original, raised, bodies, t - h)
+                    && sweep.path_clear(raised, across, bodies, t)
                 {
                     self.feet = across;
                     self.velocity.z = velocity.z;
@@ -453,20 +472,6 @@ impl Character {
             }
         }
     }
-}
-
-fn clear(feet: DVec3, bodies: &[Body], t: f64, dt: f64) -> bool {
-    bodies.iter().all(|body| {
-        let pose = body.project(body.linear_after_gravity(dt), t);
-        body.colliders
-            .iter()
-            .all(|collider| contact(feet, pose, collider, 0.0).is_none_or(|hit| hit.depth <= SKIN))
-    })
-}
-
-fn path_clear(a: DVec3, b: DVec3, bodies: &[Body], t: f64, dt: f64) -> bool {
-    let n = ((b - a).length() / MAX_TRAVEL).ceil().max(1.0) as usize;
-    (1..=n).all(|i| clear(a.lerp(b, i as f64 / n as f64), bodies, t, dt))
 }
 
 fn predicted_velocity(body: &Body, pose: Pose, point: DVec3, dt: f64) -> DVec3 {

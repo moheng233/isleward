@@ -1,6 +1,8 @@
 use super::{LogicWorld, SpatialEntity, SpatialId, SpatialSnapshot};
 use crate::part::{PartKey, PartVersion};
 use glam::{DVec3, IVec3};
+use isleward_physics::broad_phase::Aabb;
+use std::sync::Arc;
 use voxel::{BLOCK_SIZE, ModelVersion, ShapeKind, StateId};
 
 #[cfg(test)]
@@ -30,11 +32,48 @@ pub fn pick_scene(
     direction: DVec3,
     reach: f64,
 ) -> Option<(&SpatialSnapshot, Hit)> {
+    let projection = &states.first()?.bodies;
+    let ids = projection.pick_candidates(segment(origin, direction, reach)?);
     closest(
         states
             .iter()
+            .filter(|s| {
+                !Arc::ptr_eq(&s.bodies, projection)
+                    || ids.binary_search(&s.id).is_ok()
+                    || !projection.matches(s)
+            })
             .filter_map(|s| Some((s.id, s, s.pick(origin, direction, reach)?))),
     )
+}
+
+fn segment(origin: DVec3, direction: DVec3, reach: f64) -> Option<impl Fn(Aabb) -> bool> {
+    if !origin.is_finite() || !(reach > 0. && reach <= MAX_REACH_METERS) {
+        return None;
+    }
+    let dir = (direction / direction.abs().max_element()).try_normalize()?;
+    let margin = (origin.abs().max_element() + reach) * 64. * f64::EPSILON + 1e-8;
+    Some(move |bounds: Aabb| {
+        // 粗筛取闭区间；最终开闭边界和同距裁决由局部 DDA 与拾取盒决定。
+        let bounds = bounds.expanded(margin);
+        let mut near = 0_f64;
+        let mut far = reach;
+        for i in 0..3 {
+            if dir[i] == 0. {
+                if origin[i] < bounds.min[i] || origin[i] > bounds.max[i] {
+                    return false;
+                }
+                continue;
+            }
+            let a = (bounds.min[i] - origin[i]) / dir[i];
+            let b = (bounds.max[i] - origin[i]) / dir[i];
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+            if near > far {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 fn closest<T>(hits: impl Iterator<Item = (SpatialId, T, Hit)>) -> Option<(T, Hit)> {
@@ -49,10 +88,27 @@ impl LogicWorld {
         direction: DVec3,
         reach: f64,
     ) -> Option<(SpatialId, Hit)> {
+        self.pick_except(origin, direction, reach, None)
+    }
+
+    pub(super) fn pick_except(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        reach: f64,
+        exclude: Option<SpatialId>,
+    ) -> Option<(SpatialId, Hit)> {
+        let ids = self
+            .physics
+            .projection
+            .pick_candidates(segment(origin, direction, reach)?);
         closest(
-            self.entities
-                .iter()
-                .filter_map(|(&id, e)| Some((id, id, e.pick(origin, direction, reach)?))),
+            ids.into_iter()
+                .filter(|id| Some(*id) != exclude)
+                .filter_map(|id| {
+                    let entity = self.entities.get(&id)?;
+                    Some((id, id, entity.pick(origin, direction, reach)?))
+                }),
         )
     }
 }

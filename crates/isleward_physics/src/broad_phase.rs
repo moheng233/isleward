@@ -1,0 +1,339 @@
+use std::{collections::HashMap, sync::Arc};
+
+use crate::Body;
+use bounds::Sweep;
+use glam::DVec3;
+use local::Traversal;
+
+mod bounds;
+mod local;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+pub use bounds::Aabb;
+pub(crate) use bounds::SKIN;
+pub(crate) use local::BlockTree;
+pub use local::LocalTree;
+pub use tree::{DynamicTree, Leaf};
+
+const PRESCRIBED: u8 = 1;
+const ACTIVE: u8 = 2;
+const STABLE: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Pair {
+    pub a: usize,
+    pub b: usize,
+    pub ca: usize,
+    pub cb: usize,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepStats {
+    pub contact_queries: usize,
+    pub sweep_queries: usize,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub proxies: usize,
+    pub leaves: usize,
+    pub root_tests: usize,
+    pub world_node_tests: usize,
+    pub local_node_tests: usize,
+    pub leaf_tests: usize,
+    pub local_builds: usize,
+    pub inserts: usize,
+    pub reinserts: usize,
+    pub removals: usize,
+    pub candidates: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Motion {
+    Segment(f64),
+    CharacterPrediction(f64),
+}
+
+struct Proxy {
+    id: u64,
+    local: LocalTree,
+    sweep: Sweep,
+    bounds: Option<Aabb>,
+    mask: u8,
+    root_is_leaf: bool,
+    leaf: Option<Leaf>,
+    reach: Option<(DVec3, f64)>,
+}
+
+impl Proxy {
+    fn update(&mut self, body: &Body, motion: Motion) {
+        self.mask = if body.prescribed {
+            PRESCRIBED
+        } else if body.sleeping {
+            STABLE
+        } else {
+            ACTIVE
+        };
+        self.sweep = match motion {
+            Motion::Segment(dt) => Sweep::new(body, body.linear, dt),
+            Motion::CharacterPrediction(dt) => Sweep::prediction(body, dt),
+        };
+        self.root_is_leaf = matches!(motion, Motion::Segment(_)) && body.colliders.len() == 1;
+        self.bounds = if self.root_is_leaf {
+            Some(self.sweep.leaf((&body.colliders[0]).into()))
+        } else {
+            self.local.bounds().map(|b| self.sweep.node(b))
+        };
+    }
+
+    fn publish(&mut self, index: usize, tree: &mut DynamicTree<usize>, stats: &mut Stats) {
+        match (&mut self.leaf, self.bounds) {
+            (Some(handle), Some(bounds)) => {
+                stats.reinserts += usize::from(tree.update_sweep(handle, bounds, index, self.mask));
+            }
+            (None, Some(bounds)) => {
+                self.leaf = Some(tree.insert(bounds, index, self.mask));
+                stats.inserts += 1;
+            }
+            (Some(handle), None) => {
+                tree.remove(*handle);
+                self.leaf = None;
+                stats.removals += 1;
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct BroadPhase {
+    proxies: Vec<Proxy>,
+    compiled: HashMap<u64, LocalTree>,
+    tree: DynamicTree<usize>,
+    indexed: bool,
+    roots: Vec<(usize, usize)>,
+    pairs: Vec<Pair>,
+    stats: Stats,
+    pub(crate) step_stats: StepStats,
+}
+
+impl BroadPhase {
+    pub fn step_stats(&self) -> StepStats {
+        self.step_stats
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    pub fn root_pairs(&self) -> &[(usize, usize)] {
+        &self.roots
+    }
+
+    pub fn set_local(&mut self, id: u64, local: Option<LocalTree>) {
+        if let Some(local) = local {
+            self.compiled.insert(id, local);
+        } else {
+            self.compiled.remove(&id);
+        }
+    }
+
+    fn retire(&mut self, proxy: Proxy) {
+        if let Some(leaf) = proxy.leaf {
+            self.tree.remove(leaf);
+            self.stats.removals += 1;
+        }
+    }
+
+    fn align(&mut self, bodies: &[Body]) {
+        let prefix = self
+            .proxies
+            .iter()
+            .zip(bodies)
+            .take_while(|(p, b)| p.id == b.id)
+            .count();
+        if prefix == self.proxies.len() && prefix == bodies.len() {
+            return;
+        }
+        let mut moved = HashMap::new();
+        while self.proxies.len() > prefix {
+            let old = self.proxies.pop().unwrap();
+            if let Some(previous) = moved.insert(old.id, old) {
+                self.retire(previous);
+            }
+        }
+        self.proxies.reserve(bodies.len() - prefix);
+        for b in &bodies[prefix..] {
+            self.proxies
+                .push(moved.remove(&b.id).unwrap_or_else(|| Proxy {
+                    id: b.id,
+                    local: LocalTree::default(),
+                    sweep: Sweep::new(b, b.linear, 0.),
+                    bounds: None,
+                    mask: 0,
+                    root_is_leaf: false,
+                    leaf: None,
+                    reach: None,
+                }));
+        }
+        for old in moved.into_values() {
+            self.retire(old);
+        }
+    }
+
+    fn prepare(&mut self, bodies: &[Body], motion: Motion) {
+        self.stats = Stats::default();
+        self.roots.clear();
+        self.pairs.clear();
+        self.indexed = false;
+        self.align(bodies);
+        for (p, b) in self.proxies.iter_mut().zip(bodies) {
+            if !Arc::ptr_eq(p.local.colliders(), &b.colliders) {
+                p.reach = None;
+                p.local = match self
+                    .compiled
+                    .get(&b.id)
+                    .filter(|t| Arc::ptr_eq(t.colliders(), &b.colliders))
+                {
+                    Some(local) => local.clone(),
+                    None => {
+                        self.stats.local_builds += usize::from(!b.colliders.is_empty());
+                        LocalTree::new(b.colliders.clone())
+                    }
+                };
+            }
+            p.update(b, motion);
+            self.stats.proxies += usize::from(p.bounds.is_some());
+            self.stats.leaves += b.colliders.len();
+        }
+    }
+
+    fn publish(&mut self) {
+        for (index, p) in self.proxies.iter_mut().enumerate() {
+            p.publish(index, &mut self.tree, &mut self.stats);
+        }
+        self.indexed = true;
+    }
+
+    pub fn sync(&mut self, bodies: &[Body], dt: f64) {
+        self.prepare(bodies, Motion::Segment(dt));
+        self.publish();
+    }
+
+    pub(crate) fn predict(&mut self, bodies: &[Body], dt: f64) {
+        self.prepare(bodies, Motion::CharacterPrediction(dt));
+        self.publish();
+    }
+
+    pub(crate) fn repredict(&mut self, i: usize, b: &Body, dt: f64) {
+        let p = &mut self.proxies[i];
+        p.update(b, Motion::CharacterPrediction(dt));
+        p.publish(i, &mut self.tree, &mut self.stats);
+    }
+
+    pub(crate) fn orbital_radius(&mut self, i: usize, center: DVec3) -> f64 {
+        let p = &mut self.proxies[i];
+        if let Some((old, r)) = p.reach
+            && old == center
+        {
+            return r;
+        }
+        let radius = p
+            .local
+            .colliders()
+            .iter()
+            .map(|c| Aabb::from(c).radius(center))
+            .fold(0., f64::max);
+        p.reach = Some((center, radius));
+        radius
+    }
+
+    pub(crate) fn local(&self, i: usize) -> &LocalTree {
+        &self.proxies[i].local
+    }
+
+    pub(crate) fn any(&self, query: Aabb, mut visit: impl FnMut(usize) -> bool) -> bool {
+        debug_assert!(self.indexed);
+        self.tree.any(query, u8::MAX, |i| {
+            self.proxies[i].bounds.unwrap().intersects(query) && visit(i)
+        })
+    }
+
+    pub fn pairs(&mut self, bodies: &[Body], dt: f64) -> &[Pair] {
+        self.sync(bodies, dt);
+        self.query_pairs()
+    }
+
+    pub fn query_pairs(&mut self) -> &[Pair] {
+        if !self.indexed {
+            self.publish();
+        }
+        self.roots.clear();
+        self.stats.root_tests = 0;
+        self.stats.world_node_tests = self.tree.pairs(ACTIVE | STABLE, &mut |i, j| {
+            self.stats.root_tests += 1;
+            if self.proxies[i]
+                .bounds
+                .unwrap()
+                .intersects(self.proxies[j].bounds.unwrap())
+            {
+                self.roots.push((i.min(j), i.max(j)));
+            }
+        });
+        self.roots.sort_unstable();
+        self.roots.dedup();
+        self.expand()
+    }
+
+    pub fn pairs_linear(&mut self, bodies: &[Body], dt: f64) -> &[Pair] {
+        self.prepare(bodies, Motion::Segment(dt));
+        for (i, a) in self.proxies.iter().enumerate() {
+            let Some(left) = a.bounds else { continue };
+            if a.mask == PRESCRIBED {
+                continue;
+            }
+            for (j, b) in self.proxies.iter().enumerate() {
+                if j <= i && b.mask != PRESCRIBED {
+                    continue;
+                }
+                let Some(right) = b.bounds else { continue };
+                self.stats.root_tests += 1;
+                if left.intersects(right) {
+                    self.roots.push((i.min(j), i.max(j)));
+                }
+            }
+        }
+        self.roots.sort_unstable();
+        self.expand()
+    }
+
+    fn expand(&mut self) -> &[Pair] {
+        self.pairs.clear();
+        self.stats.local_node_tests = 0;
+        self.stats.leaf_tests = 0;
+        self.pairs.reserve(self.roots.len());
+        for &(a, b) in &self.roots {
+            let (x, y) = (&self.proxies[a], &self.proxies[b]);
+            if x.root_is_leaf && y.root_is_leaf {
+                self.pairs.push(Pair { a, b, ca: 0, cb: 0 });
+                continue;
+            }
+            let start = self.pairs.len();
+            Traversal {
+                trees: [&x.local, &y.local],
+                sweeps: [&x.sweep, &y.sweep],
+                bodies: (a, b),
+                stats: &mut self.stats,
+                output: &mut self.pairs,
+            }
+            .run();
+            // 根对已按 (a,b) 排序，只需恢复这一对内部的叶序。
+            self.pairs[start..].sort_unstable_by_key(|p| (p.ca, p.cb));
+        }
+        self.pairs.dedup();
+        self.stats.candidates = self.pairs.len();
+        &self.pairs
+    }
+}

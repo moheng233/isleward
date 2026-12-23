@@ -4,60 +4,72 @@ use super::{
     pair_contacts, safe_interval, separation, support,
 };
 use crate::{CELL, DT};
+use glam::DQuat;
 
 fn radius(broad: &BroadPhase, i: usize, b: &Body) -> f64 {
     broad.local(i).bounds().unwrap().radius(b.mass.center)
 }
 
-fn rocking(broad: &BroadPhase, bodies: &[Body], pair: Pair) -> bool {
-    let Pair { a, b, .. } = pair;
-    !bodies[a].prescribed
-        && !bodies[b].prescribed
-        && [a, b].into_iter().any(|i| {
+#[derive(Clone, Copy)]
+struct Load {
+    pair: Pair,
+    time: f64,
+}
+
+impl Load {
+    fn rocking(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
+        [self.pair.a, self.pair.b].into_iter().any(|i| {
             let body = &bodies[i];
-            body.angular != DVec3::ZERO
+            !body.prescribed
+                && body.angular != DVec3::ZERO
                 && body.angular.length() * radius(broad, i, body) > REST_SLIP_MPS
         })
+    }
 }
 
 #[derive(Default)]
-pub(super) struct Loads(Vec<Pair>);
+pub(super) struct Loads(Vec<Load>);
 
 impl Loads {
-    pub(super) fn record(&mut self, contacts: &[Constraint]) {
+    pub(super) fn record(&mut self, contacts: &[Constraint], time: f64) {
         let start = self.0.len();
         for patch in contacts.chunk_by(|a, b| a.pair == b.pair) {
             if patch.iter().any(|c| c.j > SUPPORT_IMPULSE_NS) {
-                self.0.push(patch[0].pair);
+                self.0.push(Load {
+                    pair: patch[0].pair,
+                    time,
+                });
             }
         }
         if start != 0 && self.0.len() != start {
-            self.0.sort_unstable();
-            self.0.dedup();
+            self.0.sort_unstable_by(|a, b| {
+                a.pair.cmp(&b.pair).then_with(|| b.time.total_cmp(&a.time))
+            });
+            self.0.dedup_by_key(|load| load.pair);
         }
     }
 
     pub(super) fn fit(&self, broad: &BroadPhase, bodies: &mut [Body]) -> bool {
-        if self.0.len() < 2 || !self.0.iter().any(|&p| rocking(broad, bodies, p)) {
+        if !self.0.iter().any(|load| load.rocking(broad, bodies)) {
             return false;
         }
         let mut prior_motion = 0_f64;
-        for group in block::groups(self.0.iter().copied(), bodies) {
-            if group.len() < 2 || !group.iter().any(|&i| rocking(broad, bodies, self.0[i])) {
+        for group in block::groups(self.0.iter().map(|load| load.pair), bodies) {
+            if !group.iter().any(|&i| self.0[i].rocking(broad, bodies)) {
                 continue;
             }
-            let mut pairs: Vec<_> = group.iter().map(|&i| self.0[i]).collect();
-            let mut indices: Vec<_> = pairs.iter().flat_map(|p| [p.a, p.b]).collect();
+            let mut loads: Vec<_> = group.into_iter().map(|i| self.0[i]).collect();
+            let mut indices: Vec<_> = loads.iter().flat_map(|l| [l.pair.a, l.pair.b]).collect();
             indices.sort_unstable();
             indices.dedup();
-            for p in &mut pairs {
+            for Load { pair: p, .. } in &mut loads {
                 p.a = indices.binary_search(&p.a).unwrap();
                 p.b = indices.binary_search(&p.b).unwrap();
             }
             let island = Island {
                 broad,
                 indices: &indices,
-                pairs: &pairs,
+                loads: &loads,
             };
             if let Some(distance) = island.try_fit(bodies, prior_motion) {
                 prior_motion = prior_motion.max(distance);
@@ -70,7 +82,29 @@ impl Loads {
 struct Island<'a> {
     broad: &'a BroadPhase,
     indices: &'a [usize],
-    pairs: &'a [Pair],
+    loads: &'a [Load],
+}
+
+// 质心沿切线走、力臂随刚体转，静止支点在刻末也可能出现二阶开缝。
+// 只在没有其他受力对时回推同一点，不能把真实抬离当作数值残差。
+fn pivot_at_load(
+    a: &Body,
+    b: &Body,
+    normal: DVec3,
+    c: &contact::ContactPoint,
+    elapsed: f64,
+) -> bool {
+    let (body, base, n) = if a.prescribed {
+        (b, a, normal)
+    } else {
+        (a, b, -normal)
+    };
+    let arm = c.point - 0.5 * c.depth * n - body.center();
+    let initial = DQuat::from_scaled_axis(-body.angular * elapsed) * arm;
+    let velocity = body.linear - base.linear;
+    let normal_speed = (velocity + body.angular.cross(initial)).dot(n);
+    let gap = -c.depth - (velocity * elapsed + (arm - initial)).dot(n);
+    normal_speed.abs() <= REST_SLIP_MPS && gap.abs() <= RIGID_CONTACT_M
 }
 
 impl Island<'_> {
@@ -137,7 +171,7 @@ impl Island<'_> {
         let mut rows = Vec::new();
         for pass in 0..6 {
             rows.clear();
-            for &pair in self.pairs {
+            for &Load { pair, time } in self.loads {
                 let Pair { a, b, ca, cb } = pair;
                 let left = self.broad.local(self.indices[a]).surface();
                 let right = self.broad.local(self.indices[b]).surface();
@@ -152,6 +186,14 @@ impl Island<'_> {
                     && gaps.iter().all(|c| {
                         let v = trial[b].velocity_at(c.point) - trial[a].velocity_at(c.point);
                         v.dot(normal) > REST_SLIP_MPS
+                            && !(self.loads.len() == 1
+                                && pivot_at_load(
+                                    &trial[a],
+                                    &trial[b],
+                                    normal,
+                                    c,
+                                    self.broad.supports.duration - time,
+                                ))
                     })
                 {
                     return false;
@@ -185,7 +227,7 @@ impl Island<'_> {
 
     fn balanced(&self, trial: &mut [Body], dt: f64) -> bool {
         let mut rows = Vec::new();
-        for &p in self.pairs {
+        for &Load { pair: p, .. } in self.loads {
             let left = self.broad.local(self.indices[p.a]).surface();
             let right = self.broad.local(self.indices[p.b]).surface();
             let start = rows.len();
@@ -244,7 +286,11 @@ impl Island<'_> {
                         cb: ca,
                     }
                 };
-                if self.pairs.binary_search(&p).is_ok() {
+                if self
+                    .loads
+                    .binary_search_by_key(&p, |load| load.pair)
+                    .is_ok()
+                {
                     continue;
                 }
                 &paths[j]

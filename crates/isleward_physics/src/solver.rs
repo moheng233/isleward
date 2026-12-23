@@ -533,7 +533,7 @@ fn solve_contacts(
         break;
     }
     if !last && actor.is_none() {
-        loads.record(&contacts);
+        loads.record(&contacts, time);
     }
     for c in &contacts {
         let Pair { a, b, .. } = c.pair;

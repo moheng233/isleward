@@ -551,3 +551,122 @@ fn prism_rolls_over_successive_edges_then_clears_toe() {
         "{supported:?}"
     );
 }
+
+fn practice_box() -> Body {
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    for x in -4..4 {
+        for y in -3..3 {
+            for z in 0..6 {
+                let material = match (x, y, z) {
+                    (-1 | 0, -3, 3) => 30,
+                    (-1 | 0, -3, 2 | 4) => 23,
+                    (-3 | 2, _, _) => 27,
+                    _ if x == -4 || x == 3 || z == 0 || z == 5 => 23,
+                    _ => 31,
+                };
+                edit.set(IVec3::new(x, y, z), Symbol::cube(material))
+                    .unwrap();
+            }
+        }
+    }
+    edit.publish();
+    let geometry = Geometry::compile(&model.snapshot(), None, |m| {
+        if m.0 == 23 { 2700. } else { DENSITY }
+    });
+    let mut b = dynamic(geometry.mass(), geometry.colliders());
+    b.pose.translation = DVec3::Z * b.mass.center.z - b.mass.center;
+    assert_eq!(b.mass.kg, 974.21875);
+    b
+}
+
+#[test]
+fn rolling_off_unloads_the_box_without_hiding_the_landing_on_the_same_deck() {
+    let h = DVec3::new(32., 32., 0.25);
+    let island = Body {
+        id: 1,
+        pose: Pose {
+            translation: -h.z * DVec3::Z,
+            ..Pose::IDENTITY
+        },
+        prescribed: true,
+        gravity: DVec3::ZERO,
+        ..dynamic(Mass::default(), vec![Collider::cuboid(-h, h)])
+    };
+    let b = practice_box();
+    let geometry = drum();
+    let mut a = dynamic(geometry.mass(), geometry.colliders());
+    a.id = 3;
+    a.pose.translation = DVec3::new(0.21, 0.03, 0.75 + 3.5 * CELL) - a.mass.center;
+    for remove in [false, true] {
+        let mut bodies = vec![island.clone(), b.clone(), a.clone()];
+        let mut ordinary = bodies.clone();
+        let mut observed = BroadPhase::default();
+        let mut reference = BroadPhase::default();
+        let mut peak = None;
+        let mut last_ab = 0;
+        let mut landed = false;
+        for tick in 1..=720 {
+            for scene in [&mut bodies, &mut ordinary] {
+                if tick == 31 {
+                    scene[2].linear.x += 2.5;
+                    scene[2].angular.y += 5.;
+                }
+                if remove && tick == 151 {
+                    scene.truncate(2);
+                }
+            }
+            let f = observed.step_with_contact_debug(&mut bodies, DT).unwrap();
+            reference.step(&mut ordinary, DT).unwrap();
+            assert!(!f.truncated);
+            for (x, y) in bodies.iter().zip(&ordinary) {
+                assert_eq!(x.pose, y.pose);
+                assert_eq!(
+                    (x.linear, x.angular, x.sleeping),
+                    (y.linear, y.angular, y.sleeping)
+                );
+            }
+            let mut max_normal = 0_f64;
+            let mut max_friction = 0_f64;
+            let mut support = 0;
+            let mut force = DVec3::ZERO;
+            let mut torque = DVec3::ZERO;
+            let mut drum_load = 0.;
+            for c in f.events.iter().chain(&f.final_contacts) {
+                match (c.first, c.second) {
+                    (2, 3) => last_ab = tick,
+                    (1, 3) => {
+                        drum_load += c.normal_impulse;
+                        if !landed && c.normal_impulse > 0. {
+                            assert!((31..tick).contains(&last_ab));
+                            assert!(c.normal_impulse > 4. * a.mass.kg * G * DT);
+                            assert!(bodies[2].angular.length() > 1.);
+                            landed = true;
+                        }
+                    }
+                    (1, 2) => {
+                        support += usize::from(c.supporting);
+                        let j = c.normal_impulse * c.normal + c.friction_impulse;
+                        force += j;
+                        torque += (c.point - bodies[1].center()).cross(j);
+                        max_normal = max_normal.max(c.normal_impulse);
+                        max_friction = max_friction.max(c.friction_impulse.length());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if landed {
+                assert!(last_ab < tick && support == 4, "tick {tick}: {support}");
+                assert!((force + b.gravity * b.mass.kg * DT).length() < 1e-7);
+                assert!(torque.length() < 1e-7);
+                assert!(max_friction < 1e-7 && bodies[1].angular.length() < 1e-8);
+                assert!((max_normal - *peak.get_or_insert(max_normal)).abs() < 1e-7);
+            }
+            if !remove && tick > 600 {
+                assert!(bodies[2].angular.length() < 1e-8);
+                assert!((drum_load - a.mass.kg * G * DT).abs() < 1e-7);
+            }
+        }
+        assert!(landed);
+    }
+}

@@ -57,6 +57,52 @@ fn old_pressure_cannot_pull_a_departing_or_fast_spinning_load_back() {
 }
 
 #[test]
+fn rocking_pivot_requires_zero_separation_speed_at_the_last_load() {
+    let mut broad = BroadPhase::default();
+    broad.supports.begin(DT);
+    let mut deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    deck.colliders = [Collider::cuboid(-DVec3::splat(4.), DVec3::new(4., 4., 0.))].into();
+    let mut box_ = body(2, DVec3::ZERO, 100., -9.81 * DVec3::Z);
+    box_.pose.rotation = DQuat::from_rotation_y(0.0004);
+    let arm = box_.pose.rotation * DVec3::new(0.5, 0., -0.5);
+    box_.pose.translation.z = -arm.z;
+    box_.angular.y = 0.04;
+    box_.linear = -box_.angular.cross(arm);
+    let pivot = Constraint {
+        pair: Pair {
+            a: 0,
+            b: 1,
+            ca: 0,
+            cb: 0,
+        },
+        point: box_.center() + arm,
+        normal: DVec3::Z,
+        j: 1.,
+        depth: 0.,
+        friction: DVec3::ZERO,
+        steady: false,
+    };
+    let mut loads = settling::Loads::default();
+    let elapsed = DT * 0.5;
+    loads.record(std::slice::from_ref(&pivot), 0.);
+    loads.record(&[pivot], DT - elapsed);
+    for lift in [0., 1e-8] {
+        let mut bodies = [deck.clone(), box_.clone()];
+        let b = &mut bodies[1];
+        b.linear.z += lift;
+        b.pose = b.project(b.linear, elapsed);
+        let low = b.pose.point(DVec3::new(0.5, 0., -0.5));
+        assert!(low.z > RIGID_CONTACT_M && b.velocity_at(low).z > lift);
+        let before = b.pose;
+        broad.sync(&bodies, 0.);
+        assert_eq!(loads.fit(&broad, &mut bodies), lift == 0.);
+        if lift > 0. {
+            assert_eq!(bodies[1].pose, before);
+        }
+    }
+}
+
+#[test]
 fn correction_cannot_cross_another_leaf_or_a_thin_third_body() {
     for separate in [false, true] {
         let (mut broad, mut bodies, loads) = leaning_stack();

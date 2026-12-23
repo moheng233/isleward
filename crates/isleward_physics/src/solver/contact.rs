@@ -68,6 +68,17 @@ impl<'a> Shape<'a> {
         (self.axes.col(i) * q[i].signum(), span)
     }
 
+    fn nearest_axis(&self, n: DVec3) -> DVec3 {
+        let mut best = DVec3::ZERO;
+        self.normals(|axis| {
+            let cosine = axis.dot(n);
+            if cosine.abs() > best.dot(n) {
+                best = axis * cosine.signum();
+            }
+        });
+        best
+    }
+
     fn clipped_face(&self, n: DVec3, origin: DVec3, limit: f64, u: DVec3, v: DVec3) -> Vec<DVec2> {
         let q = self.axes.transpose() * n;
         let i = q.abs().max_position();
@@ -331,19 +342,19 @@ pub(super) struct ContactPoint {
 
 // 有符号的面间距只供试算位姿，不能把未落下的角作为冲量约束。
 pub(super) fn face_gaps(a: &Shape<'_>, b: &Shape<'_>, n: DVec3) -> Vec<ContactPoint> {
-    if a.shape.hull.is_some() || b.shape.hull.is_some() {
-        return Vec::new();
-    }
-    let na = a.box_face(n).0;
-    let nb = b.box_face(n).0;
+    let na = a.nearest_axis(n);
+    let nb = b.nearest_axis(n);
     if na.dot(nb) < 0.85 || na.dot(n) < 0.85 || nb.dot(n) < 0.85 {
         return Vec::new();
     }
     let origin = a.pose.translation;
     let u = n.any_orthonormal_vector();
     let v = n.cross(u);
-    let left = a.clipped_face(n, origin, f64::NEG_INFINITY, u, v);
-    let right = b.clipped_face(-n, origin, f64::NEG_INFINITY, u, v);
+    let left = a.feature(na, origin, HULL_MERGE_M, u, v);
+    let right = b.feature(-nb, origin, HULL_MERGE_M, u, v);
+    if left.len() < 3 || right.len() < 3 {
+        return Vec::new();
+    }
     let top = a.project(na, origin).1;
     let bottom = b.project(nb, origin).0;
     intersection(&left, &right)

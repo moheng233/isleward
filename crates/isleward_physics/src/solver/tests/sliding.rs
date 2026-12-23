@@ -65,7 +65,17 @@ fn near_plane_spin_does_not_subdivide_tangential_motion() {
     let mut broad = BroadPhase::default();
     let pairs = broad.pairs(&bodies, DT);
     assert_eq!(pairs.len(), 1);
-    assert_eq!(safe_interval(&bodies, pairs[0], DT), DT);
+    let Pair { a, b, ca, cb } = pairs[0];
+    assert_eq!(
+        safe_interval(
+            &bodies[a],
+            &bodies[a].colliders[ca],
+            &bodies[b],
+            &bodies[b].colliders[cb],
+            DT
+        ),
+        DT
+    );
 }
 
 #[test]
@@ -105,15 +115,19 @@ fn flat_launch_matches_unbroken_floor_until_stopped() {
     }
 }
 
-#[test]
-fn towing_and_turning_across_seams_does_not_kick_the_load_up() {
-    let drive = Drive {
+fn tractor() -> Drive {
+    Drive {
         max_force: 60000.,
         max_torque: 48000.,
         max_speed: 10.,
         max_spin: 4.,
         response: 18.,
-    };
+    }
+}
+
+#[test]
+fn towing_and_turning_across_seams_does_not_kick_the_load_up() {
+    let drive = tractor();
     let grip = DVec3::new(-0.18, -0.375, 0.375);
     for (yaw, tilt, rate, spin) in [(0., 0., 2., 0.), (0.3, 0.02, 5., 2.5)] {
         let mut bodies = [deck(4), load(yaw, tilt, 0.)];
@@ -145,6 +159,46 @@ fn towing_and_turning_across_seams_does_not_kick_the_load_up() {
 }
 
 #[test]
+fn tiled_part_floor_matches_solid_floor_while_towing_and_rotating() {
+    let mut floor = deck(4);
+    let local = Geometry::default().collision_tree(floor.colliders.iter().cloned());
+    floor.colliders = local.colliders().clone();
+    let mut tiled = BroadPhase::default();
+    tiled.set_local(floor.id, Some(local));
+    let mut solid = BroadPhase::default();
+    let mut a = [floor, load(0.3, 0.02, 0.)];
+    let mut b = [deck(80), a[1].clone()];
+    let initial = a[1].pose.rotation;
+    let grip = DVec3::new(-0.18, -0.375, 0.375);
+    let drive = tractor();
+    for tick in 0..300 {
+        let t = tick as f64 * DT;
+        let offset = (t * 5.).sin();
+        for load in [&mut a[1], &mut b[1]] {
+            drive.track(
+                load,
+                grip,
+                START + grip + DVec3::new(2. * offset, 1.2 * offset, -0.25),
+                DQuat::from_rotation_z(2.5 * t) * initial,
+                DVec3::ZERO,
+                DT,
+            );
+        }
+        let events = tiled.step_with_diagnostics(&mut a, DT).unwrap();
+        solid.step(&mut b, DT).unwrap();
+        assert!(events.iter().all(|c| c.penetration < 1e-5), "tick {tick}");
+        assert!(
+            a[1].pose
+                .translation
+                .abs_diff_eq(b[1].pose.translation, 1e-7),
+            "tick {tick}"
+        );
+        assert!(a[1].linear.abs_diff_eq(b[1].linear, 1e-7), "tick {tick}");
+        assert!(a[1].angular.abs_diff_eq(b[1].angular, 1e-7), "tick {tick}");
+    }
+}
+
+#[test]
 fn tilted_landing_does_not_hit_a_buried_tile_edge() {
     let mut b = load(0.01, 0.03, 0.12);
     b.pose.translation.z += 0.3;
@@ -157,6 +211,51 @@ fn tilted_landing_does_not_hit_a_buried_tile_edge() {
     }
     assert!(bodies[1].linear.z.abs() < 0.1, "{:?}", bodies[1].linear);
     assert!(bodies[1].linear.y > 8.);
+}
+
+#[test]
+fn nearly_flush_box_keeps_the_far_edge_across_unequal_tiles() {
+    let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    floor.colliders = Arc::from([
+        Collider::cuboid(DVec3::new(-4., -2., -0.5), DVec3::new(0., 2., 0.)),
+        Collider::cuboid(DVec3::new(0., -2., -0.75), DVec3::new(4., 2., 0.)),
+    ]);
+    let mut b = body(2, DVec3::new(0.46, 0., 0.5 + 0.475 * SKIN), 1., DVec3::ZERO);
+    b.pose.rotation = DQuat::from_rotation_y(-0.8 * SKIN);
+    b.linear = -DVec3::Z;
+    for mut bodies in [[floor.clone(), b.clone()], [b, floor]] {
+        let events = step_with_diagnostics(&mut bodies, DT).unwrap();
+        assert!(
+            events.iter().any(|c| c.time == 0. && c.point.x > 0.9),
+            "{events:?}"
+        );
+        assert!(events.iter().all(|c| c.penetration < SKIN));
+    }
+}
+
+#[test]
+fn slanted_footprint_keeps_the_three_corners_in_contact() {
+    let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    floor.colliders = Arc::from([
+        Collider::cuboid(DVec3::new(-4., -4., -0.5), DVec3::new(0., 0., 0.)),
+        Collider::cuboid(DVec3::new(0., -4., -0.75), DVec3::new(4., 0., 0.)),
+    ]);
+    let mut b = load(0., -0.30 * SKIN, -0.76 * SKIN);
+    b.pose.translation = DVec3::new(0.04, -1.6, 0.59 * SKIN);
+    b.linear = DVec3::new(0.61, 0.37, -0.75);
+    for mut bodies in [[floor.clone(), b.clone()], [b, floor]] {
+        let events = step_with_diagnostics(&mut bodies, DT).unwrap();
+        assert!(
+            events.iter().any(|c| c.time == 0. && c.point.x > 0.5),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|c| c.time == 0. && c.point.x > 0.53 && c.point.y < -1.97)
+        );
+        assert!(events.iter().all(|c| c.penetration <= SKIN), "{events:?}");
+    }
 }
 
 #[test]

@@ -266,6 +266,29 @@ impl BroadPhase {
     }
 
     pub fn query_pairs(&mut self) -> &[Pair] {
+        self.find_roots();
+        self.expand(|tree| tree)
+    }
+
+    pub(crate) fn for_each_contact_pair(
+        &mut self,
+        bodies: &[Body],
+        dt: f64,
+        mut visit: impl FnMut(Pair, &LocalTree, &LocalTree),
+    ) {
+        self.sync(bodies, dt);
+        self.find_roots();
+        self.expand(LocalTree::surface);
+        for &pair in &self.pairs {
+            visit(
+                pair,
+                self.local(pair.a).surface(),
+                self.local(pair.b).surface(),
+            );
+        }
+    }
+
+    fn find_roots(&mut self) {
         if !self.indexed {
             self.publish();
         }
@@ -283,7 +306,6 @@ impl BroadPhase {
         });
         self.roots.sort_unstable();
         self.roots.dedup();
-        self.expand()
     }
 
     pub fn pairs_linear(&mut self, bodies: &[Body], dt: f64) -> &[Pair] {
@@ -305,10 +327,10 @@ impl BroadPhase {
             }
         }
         self.roots.sort_unstable();
-        self.expand()
+        self.expand(|tree| tree)
     }
 
-    fn expand(&mut self) -> &[Pair] {
+    fn expand(&mut self, view: impl Fn(&LocalTree) -> &LocalTree) -> &[Pair] {
         self.pairs.clear();
         self.stats.local_node_tests = 0;
         self.stats.leaf_tests = 0;
@@ -321,7 +343,7 @@ impl BroadPhase {
             }
             let start = self.pairs.len();
             Traversal {
-                trees: [&x.local, &y.local],
+                trees: [view(&x.local), view(&y.local)],
                 sweeps: [&x.sweep, &y.sweep],
                 bodies: (a, b),
                 stats: &mut self.stats,

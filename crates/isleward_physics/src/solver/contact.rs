@@ -45,6 +45,46 @@ impl<'a> Shape<'a> {
         other.project(axis, self.pose.translation).0 - self.project(axis, self.pose.translation).1
     }
 
+    fn box_face(&self, normal: DVec3) -> (DVec3, f64) {
+        let q = self.axes.transpose() * normal;
+        let mut slope = q.abs();
+        let i = slope.max_position();
+        slope[i] = 0.;
+        let span = slope.dot(self.shape.max - self.shape.min);
+        (self.axes.col(i) * q[i].signum(), span)
+    }
+
+    fn clipped_face(&self, n: DVec3, origin: DVec3, limit: f64, u: DVec3, v: DVec3) -> Vec<DVec2> {
+        let q = self.axes.transpose() * n;
+        let i = q.abs().max_position();
+        let lo = self.shape.min;
+        let hi = self.shape.max;
+        let corners = [(false, false), (true, false), (true, true), (false, true)].map(|(x, y)| {
+            let mut p = lo;
+            for (axis, high) in [(i, q[i] > 0.), ((i + 1) % 3, x), ((i + 2) % 3, y)] {
+                if high {
+                    p[axis] = hi[axis];
+                }
+            }
+            self.axes * p + (self.pose.translation - origin)
+        });
+        let project = |p: DVec3| DVec2::new(p.dot(u), p.dot(v));
+        let mut points = Vec::with_capacity(5);
+        let mut a = corners[3];
+        for b in corners {
+            let da = a.dot(n) - limit;
+            let db = b.dot(n) - limit;
+            if (da >= 0.) != (db >= 0.) {
+                points.push(project(a.lerp(b, da / (da - db))));
+            }
+            if db >= 0. {
+                points.push(project(b));
+            }
+            a = b;
+        }
+        convex_hull(points)
+    }
+
     fn normals(&self, mut push: impl FnMut(DVec3)) {
         if let Some(h) = &self.shape.hull {
             for n in &h.normals {
@@ -101,10 +141,36 @@ pub(super) struct Plane {
 }
 
 pub(super) fn separation(a: &Shape<'_>, b: &Shape<'_>) -> Plane {
-    contact_plane(a, b, DVec3::ZERO)
+    separating_axis(a, b, DVec3::ZERO)
 }
 
 pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
+    let best = separating_axis(a, b, closing);
+    if best.gap > RIGID_CONTACT_M || a.shape.hull.is_some() || b.shape.hull.is_some() {
+        return best;
+    }
+    // 微倾小盒的法线会把大平面裁成一条缝边，改用大面的法线裁剪对面。
+    let (na, sa) = a.box_face(best.normal);
+    let (nb, sb) = b.box_face(best.normal);
+    if sa.max(sb) <= MANIFOLD_MARGIN_M {
+        return best;
+    }
+    let (normal, span) = if sa > sb {
+        (na, b.box_face(na).1)
+    } else {
+        (nb, a.box_face(nb).1)
+    };
+    if span > MANIFOLD_MARGIN_M {
+        return best;
+    }
+    let gap = a.gap_on(b, normal);
+    if (gap - best.gap).abs() > MANIFOLD_MARGIN_M {
+        return best;
+    }
+    Plane { gap, normal }
+}
+
+fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
     let origin = a.pose.translation;
     let mut best = Plane {
         gap: f64::NEG_INFINITY,
@@ -217,9 +283,20 @@ pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<DVec3
     let u = n.any_orthonormal_vector();
     let v = n.cross(u);
     let depth = (-plane.gap).max(0.);
-    let face_a = a.feature(n, origin, depth + MANIFOLD_MARGIN_M, u, v);
-    let face_b = b.feature(-n, origin, depth + MANIFOLD_MARGIN_M, u, v);
-    let z = (a.project(n, origin).1 + b.project(n, origin).0) * 0.5;
+    let top = a.project(n, origin).1;
+    let bottom = b.project(n, origin).0;
+    let feature = |s: &Shape<'_>, axis, opposite| {
+        if s.shape.hull.is_none() && plane.gap > 0. {
+            let span = s.box_face(axis).1;
+            if span <= MANIFOLD_MARGIN_M && span + plane.gap > RIGID_CONTACT_M {
+                return s.clipped_face(axis, origin, opposite - RIGID_CONTACT_M, u, v);
+            }
+        }
+        s.feature(axis, origin, depth + MANIFOLD_MARGIN_M, u, v)
+    };
+    let face_a = feature(a, n, bottom);
+    let face_b = feature(b, -n, -top);
+    let z = (top + bottom) * 0.5;
     let mut patch = intersection(&face_a, &face_b);
     if patch.is_empty() {
         // 容差内的擦边接触可能只剩一对互不覆盖的点。

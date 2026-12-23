@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{Aabb, Pair, Stats, bounds::Sweep};
-use crate::{CELL, Collider};
+use crate::{CELL, Collider, geometry::surface};
 use glam::IVec3;
 
 const SMALL: usize = 4;
@@ -13,6 +13,14 @@ const SMALL: usize = 4;
 pub struct LocalTree {
     colliders: Arc<[Collider]>,
     root: Option<Arc<Node>>,
+    surface: Option<Arc<SurfaceView>>,
+    remap: Option<Arc<[usize]>>,
+}
+
+#[derive(Default)]
+struct SurfaceView {
+    voxels: Option<LocalTree>,
+    tree: OnceLock<Option<LocalTree>>,
 }
 
 struct Node {
@@ -55,17 +63,17 @@ impl<'a> Cursor<'a> {
         self.indices.map_or(i, |map| map[i])
     }
 
-    fn visit(self, query: Aabb, shapes: &[Collider], f: &mut impl FnMut(usize) -> bool) -> bool {
+    fn visit(self, query: Aabb, tree: &LocalTree, f: &mut impl FnMut(usize) -> bool) -> bool {
         if !self.node.bounds.intersects(query) {
             return false;
         }
         match &self.node.kind {
             Kind::Branch(children) => children
                 .iter()
-                .any(|c| Self::at(c, self.indices).visit(query, shapes, f)),
+                .any(|c| Self::at(c, self.indices).visit(query, tree, f)),
             Kind::Leaves(indices) => indices.iter().any(|&j| {
-                let i = self.index(j);
-                query.intersects(Aabb::from(&shapes[i])) && f(i)
+                let i = tree.slot(self.index(j));
+                i != usize::MAX && query.intersects(Aabb::from(&tree.colliders[i])) && f(i)
             }),
             Kind::Block { .. } => unreachable!(),
         }
@@ -135,6 +143,60 @@ fn block_of(c: &Collider) -> IVec3 {
 }
 
 impl LocalTree {
+    fn raw(colliders: Arc<[Collider]>, root: Arc<Node>) -> Self {
+        Self {
+            surface: (colliders.len() > 1).then(Arc::default),
+            colliders,
+            root: Some(root),
+            remap: None,
+        }
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        self.remap.as_ref().map_or(i, |map| map[i])
+    }
+
+    fn patched(&self, colliders: Arc<[Collider]>, mut patch: surface::LeafPatch) -> Self {
+        // 原树仅保留范围未变的叶。合并后的形状可能越过原节点边界，必须独立入树。
+        let start = patch.retained.len();
+        patch.retained.append(&mut patch.added);
+        let mut indices: Vec<_> = (start..patch.retained.len()).collect();
+        let branch = Node::build(|i| (&colliders[patch.retained[i]]).into(), &mut indices);
+        Self {
+            colliders,
+            root: Some(Node::join(self.root.clone().unwrap(), branch)),
+            remap: Some(patch.retained.into()),
+            surface: None,
+        }
+    }
+
+    pub(super) fn surface(&self) -> &Self {
+        let Some(cache) = &self.surface else {
+            return self;
+        };
+        cache
+            .tree
+            .get_or_init(|| {
+                if let Some(voxels) = &cache.voxels {
+                    let view = voxels.surface();
+                    let parts = &self.colliders[voxels.colliders.len()..];
+                    let merged = surface::compile(parts);
+                    if std::ptr::eq(view, voxels) && merged.is_none() {
+                        return None;
+                    }
+                    let shapes = merged.as_ref().map_or(parts, |s| &s.colliders);
+                    return Some(view.attach(shapes.iter().cloned()));
+                }
+                let surface = surface::compile(&self.colliders)?;
+                Some(match surface.patch {
+                    Some(patch) => self.patched(surface.colliders, patch),
+                    None => Self::new(surface.colliders),
+                })
+            })
+            .as_ref()
+            .unwrap_or(self)
+    }
+
     pub(crate) fn from_blocks<'a>(
         colliders: Arc<[Collider]>,
         cache: impl Fn(IVec3) -> &'a OnceLock<BlockTree>,
@@ -142,7 +204,7 @@ impl LocalTree {
         if colliders.is_empty() {
             return Self {
                 colliders,
-                root: None,
+                ..Self::default()
             };
         }
         // 全局叶序可因别的块增删而交错，只有块内相对次序随 BlockGeometry 一起复用。
@@ -172,15 +234,14 @@ impl LocalTree {
                 })
             })
             .collect();
-        let root = Some(Node::directory(&mut blocks));
-        Self { colliders, root }
+        Self::raw(colliders, Node::directory(&mut blocks))
     }
 
     pub fn new(colliders: Arc<[Collider]>) -> Self {
         if colliders.is_empty() {
             return Self {
                 colliders,
-                root: None,
+                ..Self::default()
             };
         }
         let mut indices: Vec<_> = (0..colliders.len()).collect();
@@ -196,21 +257,42 @@ impl LocalTree {
                 .collect();
             Node::directory(&mut blocks)
         };
-        Self {
-            colliders,
-            root: Some(root),
-        }
+        Self::raw(colliders, root)
     }
 
     pub(crate) fn with_parts(&self, mut parts: impl Iterator<Item = Collider>) -> Self {
         let Some(first) = parts.next() else {
             return self.clone();
         };
+        let mut tree = self.attach(std::iter::once(first).chain(parts));
+        tree.surface = (self.surface.is_some() || tree.colliders.len() > self.colliders.len() + 1)
+            .then(|| {
+                Arc::new(SurfaceView {
+                    voxels: self.root.as_ref().map(|_| self.clone()),
+                    tree: OnceLock::new(),
+                })
+            });
+        tree
+    }
+
+    fn attach(&self, parts: impl Iterator<Item = Collider>) -> Self {
         let mut shapes = self.colliders.to_vec();
-        shapes.push(first);
         shapes.extend(parts);
-        let mut indices: Vec<_> = (self.colliders.len()..shapes.len()).collect();
-        let parts = Node::build(|i| Aabb::from(&shapes[i]), &mut indices);
+        let start = self
+            .remap
+            .as_ref()
+            .map_or(self.colliders.len(), |m| m.len());
+        let mut indices: Vec<_> = (start..start + shapes.len() - self.colliders.len()).collect();
+        let parts = Node::build(
+            |i| Aabb::from(&shapes[i - start + self.colliders.len()]),
+            &mut indices,
+        );
+        let remap = self.remap.as_ref().map(|m| {
+            m.iter()
+                .copied()
+                .chain(self.colliders.len()..shapes.len())
+                .collect()
+        });
         let root = match &self.root {
             Some(voxels) => Node::join(voxels.clone(), parts),
             None => parts,
@@ -218,6 +300,8 @@ impl LocalTree {
         Self {
             colliders: shapes.into(),
             root: Some(root),
+            remap,
+            surface: None,
         }
     }
 
@@ -232,7 +316,7 @@ impl LocalTree {
     pub fn any(&self, query: Aabb, mut visit: impl FnMut(usize) -> bool) -> bool {
         self.root
             .as_ref()
-            .is_some_and(|r| Cursor::at(r, None).visit(query, &self.colliders, &mut visit))
+            .is_some_and(|r| Cursor::at(r, None).visit(query, self, &mut visit))
     }
 
     pub(crate) fn ordered(&self, query: Aabb, start: usize, result: &mut Vec<usize>) {
@@ -268,10 +352,16 @@ impl Traversal<'_> {
             (Kind::Leaves(left), Kind::Leaves(right)) => {
                 let [ta, tb] = self.trees;
                 for &i in left {
-                    let ca = a.index(i);
+                    let ca = ta.slot(a.index(i));
+                    if ca == usize::MAX {
+                        continue;
+                    }
                     let first = self.sweeps[0].leaf((&ta.colliders[ca]).into());
                     for &j in right {
-                        let cb = b.index(j);
+                        let cb = tb.slot(b.index(j));
+                        if cb == usize::MAX {
+                            continue;
+                        }
                         self.stats.leaf_tests += 1;
                         let second = self.sweeps[1].leaf((&tb.colliders[cb]).into());
                         if first.intersects(second) {

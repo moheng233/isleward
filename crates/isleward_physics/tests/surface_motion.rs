@@ -209,7 +209,7 @@ fn dynamic(mass: Mass, colliders: Vec<Collider>) -> Body {
     }
 }
 
-fn load(kind: Load, lateral: f64) -> Body {
+fn load(kind: Load, vy: f64) -> Body {
     let mut body = match kind {
         Load::Slider => {
             let h = DVec3::new(3., 2., 1.) * CELL;
@@ -228,7 +228,8 @@ fn load(kind: Load, lateral: f64) -> Body {
             dynamic(geometry.mass(), parts)
         }
     };
-    let origin = DVec3::new(3. * CELL, SPAN / 2. + lateral, TOE - 3. * CELL);
+    body.linear.y = vy;
+    let origin = DVec3::new(3. * CELL, SPAN / 2., TOE - 3. * CELL);
     let normal = (DVec3::X + DVec3::Z).normalize();
     let rotation = DQuat::from_rotation_y(FRAC_PI_4);
     let center = body.mass.center;
@@ -323,38 +324,50 @@ fn ramps_share_surface_but_only_thin_allows_passage() {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Frame {
     center: DVec3,
     rotation: DQuat,
     velocity: DVec3,
+    angular: DVec3,
     on_slope: bool,
     floor: bool,
     clear: bool,
 }
 
-fn trajectory(track: Ramp, kind: Load, lateral: f64) -> Vec<Frame> {
-    let mut bodies = [ramp(track), load(kind, lateral)];
+fn trajectory(track: Ramp, kind: Load, vy: f64) -> Vec<Frame> {
+    relative_trajectory(track, kind, vy, DVec3::ZERO)
+}
+
+fn relative_trajectory(track: Ramp, kind: Load, vy: f64, base: DVec3) -> Vec<Frame> {
+    let mut bodies = [ramp(track), load(kind, vy)];
+    for body in &mut bodies {
+        body.linear += base;
+    }
     let points = vertices(&bodies[1].colliders);
     let mut broad = BroadPhase::default();
     (1..=210)
-        .map(|_| {
+        .map(|tick| {
             let contacts = broad.step_with_diagnostics(&mut bodies, DT).unwrap();
             let b = &bodies[1];
+            let offset = base * (tick as f64 * DT);
             Frame {
-                center: b.center(),
+                center: b.center() - offset,
                 rotation: b.pose.rotation,
-                velocity: b.linear,
+                velocity: b.linear - base,
+                angular: b.angular,
                 on_slope: contacts.iter().any(|c| {
                     c.normal.distance((DVec3::X + DVec3::Z).normalize()) < 1e-7
                         && c.normal_impulse > 0.
                 }),
                 floor: contacts.iter().any(|c| {
+                    let point = c.point - base * ((tick - 1) as f64 * DT + c.time);
                     c.normal.distance(DVec3::Z) < 1e-7
-                        && c.point.x >= TOE - 1e-6
-                        && c.point.z.abs() < 1e-5
+                        && point.x >= TOE - 1e-6
+                        && point.z.abs() < 1e-5
                         && c.normal_impulse > 0.
                 }),
-                clear: points.iter().all(|&p| b.pose.point(p).x > TOE),
+                clear: points.iter().all(|&p| b.pose.point(p).x > TOE + offset.x),
             }
         })
         .collect()
@@ -365,6 +378,130 @@ fn events(frames: &[Frame]) -> (usize, usize) {
         frames.iter().position(|f| f.floor).expect("未触地") + 1,
         frames.iter().position(|f| f.clear).expect("未越坡") + 1,
     )
+}
+
+fn assert_motion(expected: &[Frame], actual: &[Frame], case: &str) {
+    assert_eq!(expected.len(), actual.len());
+    for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
+        let position = a.center.distance(b.center);
+        let angle = a.rotation.angle_between(b.rotation);
+        let speed = a.velocity.distance(b.velocity);
+        let spin = a.angular.distance(b.angular);
+        assert!(
+            position <= 1e-5 && angle <= 1e-5 && speed <= 1e-4 && spin <= 1e-4,
+            "{case} tick {}: Δx={position:e} m Δθ={angle:e} rad Δv={speed:e} m/s Δω={spin:e} rad/s",
+            i + 1
+        );
+    }
+}
+
+const ROLL_CASES: &[(Ramp, Load)] = &[
+    (Ramp::Wedge, Load::Drum),
+    (Ramp::Cross, Load::Prism),
+    (Ramp::Solid, Load::Drum),
+    (Ramp::Cross, Load::Drum),
+    (Ramp::Thin, Load::Drum),
+    (Ramp::Reversed, Load::Drum),
+    (Ramp::Cross, Load::ReversedDrum),
+];
+
+fn assert_partition(reference: &[Frame], track: Ramp, kind: Load, vy: f64) {
+    let frames = trajectory(track, kind, vy);
+    let case = format!("{track:?}/{kind:?} vy={vy}");
+    assert_motion(reference, &frames, &case);
+    assert_eq!(events(&frames), events(reference), "{case}");
+    if vy == 0. {
+        assert!(
+            frames
+                .iter()
+                .all(|f| (f.center.y - SPAN / 2.).abs() <= 1e-5),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn slide_is_independent_of_ramp_partition() {
+    let reference = trajectory(Ramp::Wedge, Load::Slider, 0.);
+    for track in [Ramp::Solid, Ramp::Cross, Ramp::Thin, Ramp::Reversed] {
+        assert_partition(&reference, track, Load::Slider, 0.);
+    }
+}
+
+#[test]
+fn roll_is_independent_of_both_partitions() {
+    let reference = trajectory(Ramp::Wedge, Load::Prism, 0.);
+    for &(track, kind) in ROLL_CASES {
+        assert_partition(&reference, track, kind, 0.);
+    }
+}
+
+#[test]
+fn moving_deck_preserves_relative_slide_and_roll() {
+    let base = DVec3::new(0.75, 0.25, 0.);
+    for (solid, split) in [(Load::Slider, Load::Slider), (Load::Prism, Load::Drum)] {
+        let stationary = trajectory(Ramp::Wedge, solid, 0.);
+        for (track, kind) in [
+            (Ramp::Wedge, solid),
+            (Ramp::Cross, split),
+            (Ramp::Thin, split),
+        ] {
+            let frames = relative_trajectory(track, kind, 0., base);
+            let case = format!("{track:?}/{kind:?} base={base}");
+            assert_motion(&stationary, &frames, &case);
+            assert_eq!(events(&stationary), events(&frames), "{case}");
+        }
+    }
+}
+
+#[test]
+fn lateral_roll_is_independent_of_both_partitions() {
+    for vy in [0.25, -0.25] {
+        let reference = trajectory(Ramp::Wedge, Load::Prism, vy);
+        for &(track, kind) in ROLL_CASES {
+            assert_partition(&reference, track, kind, vy);
+        }
+    }
+}
+
+fn assert_mirror(track: Ramp, kind: Load) {
+    let plus = trajectory(track, kind, 0.25);
+    let minus = trajectory(track, kind, -0.25);
+    let case = format!("{track:?}/{kind:?} ±0.25");
+    let reflect = DVec3::new(1., -1., 1.);
+    let mirrored: Vec<_> = plus[..85]
+        .iter()
+        .map(|&f| {
+            let q = f.rotation;
+            Frame {
+                center: reflect * f.center + SPAN * DVec3::Y,
+                rotation: DQuat::from_xyzw(-q.x, q.y, -q.z, q.w),
+                velocity: reflect * f.velocity,
+                angular: -reflect * f.angular,
+                ..f
+            }
+        })
+        .collect();
+    assert_motion(&mirrored, &minus[..85], &case);
+    for i in [0, 84] {
+        assert!(
+            plus[i].center.y > SPAN / 2. && minus[i].center.y < SPAN / 2.,
+            "{case} tick {}",
+            i + 1
+        );
+    }
+}
+
+#[test]
+fn prism_mirrors_lateral_push_on_wedge() {
+    assert_mirror(Ramp::Wedge, Load::Prism);
+}
+
+#[test]
+fn partitioned_roll_mirrors_lateral_push() {
+    for &(track, kind) in ROLL_CASES {
+        assert_mirror(track, kind);
+    }
 }
 
 #[test]

@@ -24,6 +24,166 @@ fn body(id: u64, x: f64) -> Body {
 }
 
 #[test]
+fn surface_views_follow_geometry_not_body_id_and_preserve_query_indices() {
+    use crate::{CELL, geometry::Geometry};
+    use glam::IVec3;
+    use voxel::{Symbol, VoxelModel};
+
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    for x in -4..4 {
+        for y in -2..2 {
+            edit.set(IVec3::new(x, y, 0), Symbol::cube(1)).unwrap();
+        }
+    }
+    edit.publish();
+    let full = Geometry::compile(&model.snapshot(), None, |_| 1000.);
+    let mut edit = model.begin_edit();
+    edit.set(IVec3::ZERO, Symbol::AIR).unwrap();
+    edit.publish();
+    let open = Geometry::compile(&model.snapshot(), Some(&full), |_| 1000.);
+    let first = full.collision_tree(std::iter::empty());
+    let second = open.collision_tree(std::iter::empty());
+    assert_eq!(first.colliders().len(), 4);
+    assert_eq!(first.surface().colliders().len(), 1);
+    let saved = first.surface().colliders().clone();
+    let mut bodies = [body(1, 0.), body(2, 0.)];
+    bodies[0].prescribed = true;
+    let pin = Collider::cuboid(DVec3::splat(0.25 * CELL), DVec3::splat(0.75 * CELL));
+    bodies[1].colliders = Arc::from([pin.clone()]);
+    let mut phase = BroadPhase::default();
+    for (local, expected) in [(&first, 1), (&second, 0), (&first, 1)] {
+        phase.set_local(1, Some(local.clone()));
+        bodies[0].colliders = local.colliders().clone();
+        let mut hits = 0;
+        phase.for_each_contact_pair(&bodies, DT, |_, _, _| hits += 1);
+        assert_eq!(hits, expected);
+        let query = phase.query_pairs();
+        assert_eq!(query.len(), expected);
+        if expected != 0 {
+            assert_eq!(query[0].ca, 3);
+            assert!(Arc::ptr_eq(&saved, phase.local(0).surface().colliders()));
+        }
+    }
+    let plate = Collider::cuboid(DVec3::new(-1., -1., CELL), DVec3::new(1., 1., CELL + 0.003));
+    let mixed = first.with_parts(std::iter::once(plate.clone()));
+    assert_eq!(mixed.colliders()[4], plate);
+    assert_eq!(mixed.surface().colliders()[1], plate);
+    assert!(Arc::ptr_eq(&saved, first.surface().colliders()));
+}
+
+#[test]
+fn joined_parts_keep_metric_endpoints_and_leave_real_gaps_open() {
+    let plate = |a, b| Collider::cuboid(DVec3::new(a, 0., 0.), DVec3::new(b, 2., 0.003));
+    let tiles = [plate(-0.91, 0.04), plate(0.04, 0.51), plate(0.510001, 0.8)];
+    for base in [LocalTree::default(), LocalTree::new(Arc::from([cube(2.)]))] {
+        let floor = base.with_parts(tiles.iter().cloned());
+        let start = base.colliders().len();
+        assert_eq!(&floor.colliders()[start..], &tiles);
+        assert_eq!(
+            &floor.surface().colliders()[start..],
+            &[plate(-0.91, 0.51), tiles[2].clone()]
+        );
+    }
+}
+
+#[test]
+fn sparse_joins_and_attached_parts_query_like_a_fresh_surface_tree() {
+    use std::sync::OnceLock;
+    let mut raw: Vec<_> = (0..1024).map(|i| cube(3. * i as f64)).collect();
+    raw.push(cube(-1.));
+    raw[0].min.x = -0.;
+    raw.push(cube(301.));
+    raw.reverse();
+    let source: Arc<[_]> = raw.into();
+    let blocks: Vec<_> = (0..1024).map(|_| OnceLock::new()).collect();
+    for tree in [
+        LocalTree::new(source.clone()),
+        LocalTree::from_blocks(source.clone(), |b| &blocks[(b.x + 1) as usize]),
+    ] {
+        let mut expected: Vec<_> = (0..1024).map(|i| cube(3. * i as f64)).collect();
+        expected[0].min.x = -1.;
+        expected[100].max.x = 302.;
+        let part = cube(-5.);
+        let joined = tree.with_parts(std::iter::once(part.clone()));
+        expected.push(part);
+        let view = joined.surface();
+        assert_eq!(view.colliders().as_ref(), &expected);
+        let fresh = LocalTree::new(expected.into());
+        for x in [-5., -0.9, 0.1, 1.5, 301.8, 303., 3069.] {
+            let query = Aabb::from(&cube(x));
+            let mut actual = vec![];
+            let mut wanted = vec![];
+            view.ordered(query, 0, &mut actual);
+            fresh.ordered(query, 0, &mut wanted);
+            assert_eq!(actual, wanted, "x={x}");
+        }
+        let mut a = body(1, 0.);
+        a.colliders = joined.colliders().clone();
+        let mut b = body(2, 0.);
+        b.colliders = [-5., -0.9, 0.1, 301.8, 303., 3069.].map(cube).into();
+        b.angular = DVec3::Y * 0.01;
+        let mut bodies = [a, b];
+        let mut phase = BroadPhase::default();
+        phase.set_local(1, Some(joined));
+        let mut actual = Vec::new();
+        phase.for_each_contact_pair(&bodies, DT, |p, _, _| actual.push(p));
+        bodies[0].colliders = fresh.colliders().clone();
+        assert_eq!(actual, BroadPhase::default().pairs(&bodies, DT));
+        assert_eq!(tree.colliders().len(), 1026);
+    }
+}
+
+#[test]
+fn sparse_ramp_edits_keep_swept_and_local_queries_in_sync() {
+    use crate::{CELL, geometry::cell_colliders};
+    use glam::IVec3;
+    use voxel::{Shape, Symbol};
+
+    let base: Vec<_> = (0..1024).map(|i| cube(4. + i as f64 * 3.)).collect();
+    let ramp = |y| {
+        let s = Symbol::from_geometry(Shape::RampUpXPos as u8, 1);
+        cell_colliders(IVec3::new(0, y, 0), s).pop().unwrap()
+    };
+    let mut whole = ramp(0);
+    whole.max.y = CELL * 2.;
+    for p in &mut Arc::make_mut(whole.hull.as_mut().unwrap()).vertices {
+        p.y *= 2.;
+    }
+    let mut probe = body(2, 0.);
+    probe.angular = DVec3::Y * 0.25;
+    probe.linear = -DVec3::X * 6.;
+    let pin = |x| {
+        let lo = DVec3::new(x, 1.5 * CELL, CELL * 0.25);
+        Collider::cuboid(lo, lo + DVec3::splat(0.01))
+    };
+    probe.colliders = Arc::from([pin(0.02), pin(0.2), pin(4.5), pin(103.5)]);
+    let mut phase = BroadPhase::default();
+    for installed in [false, true, false, true] {
+        let mut deck = body(1, 0.);
+        deck.prescribed = true;
+        let mut parts = base.clone();
+        let mut expected = base.clone();
+        if installed {
+            parts.extend([ramp(0), ramp(1)]);
+            parts.reverse();
+            expected.insert(0, whole.clone());
+        }
+        deck.colliders = parts.into();
+        let mut bodies = [deck, probe.clone()];
+        let mut found = Vec::new();
+        phase.for_each_contact_pair(&bodies, DT, |pair, _, _| found.push(pair));
+        let view = phase.local(0).surface();
+        assert_eq!(view.colliders().len(), expected.len());
+        assert_eq!(view.any(Aabb::from(&pin(0.02)), |_| true), installed);
+        assert!(view.any(Aabb::from(&pin(103.5)), |_| true));
+        assert_eq!(found.iter().any(|p| p.cb == 1), installed);
+        bodies[0].colliders = expected.into();
+        assert_eq!(found, BroadPhase::default().pairs(&bodies, DT));
+    }
+}
+
+#[test]
 fn sparse_compounds_prune_whole_blocks_and_large_part_keeps_its_far_end() {
     let mut a = body(9, 0.);
     let mut b = body(2, 0.);

@@ -3,9 +3,10 @@ use crate::{
     broad_phase::{Aabb, BroadPhase, LocalTree, Pair},
     character::{Character, Landing},
     precision::{
-        CCD_ORBITAL_MPS, CCD_RESERVE_M, CORRECTION_RESIDUAL_M, OVERLAP_M, PENETRATION_M,
-        REPORT_IMPULSE_NS, REST_MIN_ARM_M, REST_SLIP_MPS, REST_SURFACE_MPS, RIGID_CONTACT_M,
-        SEAM_NORMAL_COMPONENT, SEAM_PROBE_M, SOLVER_DELTA_MPS, SUPPORT_IMPULSE_NS, TANGENT_MPS,
+        CCD_ORBITAL_MPS, CCD_RESERVE_M, CORRECTION_RESIDUAL_M, MANIFOLD_MARGIN_M, OVERLAP_M,
+        PENETRATION_M, REPORT_IMPULSE_NS, REST_MIN_ARM_M, REST_SLIP_MPS, REST_SURFACE_MPS,
+        RIGID_CONTACT_M, SEAM_NORMAL_COMPONENT, SEAM_PROBE_M, SOLVER_DELTA_MPS, SUPPORT_IMPULSE_NS,
+        TANGENT_MPS,
     },
 };
 use glam::{DMat3, DVec3};
@@ -67,11 +68,43 @@ fn orbital_speed(body: &Body, c: &Collider) -> f64 {
     body.angular.length() * Aabb::from(c).radius(body.mass.center)
 }
 
-fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
-    let a = &bodies[pair.a];
-    let b = &bodies[pair.b];
-    let ca = &a.colliders[pair.ca];
-    let cb = &b.colliders[pair.cb];
+// 已承载的整盒没有其他叶来报告下一条棱落地。边在当前分离轴上的投影过零即换棱。
+fn box_transition(b: &Body, c: &Collider, normal: DVec3, horizon: f64) -> f64 {
+    if c.hull.is_some() || b.angular == DVec3::ZERO {
+        return horizon;
+    }
+    let speed = b.angular.length();
+    let axis = b.angular / speed;
+    let rotation = DMat3::from_quat(b.pose.rotation);
+    let side = c.max - c.min;
+    let mut limit = horizon;
+    for i in 0..3 {
+        let edge = rotation.col(i);
+        let height = normal.dot(edge);
+        if height.abs() * side[i] <= MANIFOLD_MARGIN_M {
+            continue;
+        }
+        let rate = normal.dot(axis.cross(edge));
+        if height.abs() > speed * limit {
+            continue;
+        }
+        // Rodrigues 投影以 tan(θ/2) 为变量，取首次过零的正根。
+        let quadratic = 2. * axis.dot(edge) * axis.dot(normal) - height;
+        let disc = rate * rate - quadratic * height;
+        if disc <= 0. {
+            continue;
+        }
+        let denominator = -rate - disc.sqrt().copysign(rate);
+        for root in [height / denominator, denominator / quadratic] {
+            if root > 0. {
+                limit = limit.min(2. * root.atan() / speed);
+            }
+        }
+    }
+    limit
+}
+
+fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64) -> f64 {
     let spin_a = orbital_speed(a, ca);
     let spin_b = orbital_speed(b, cb);
     let spin = spin_a + spin_b;
@@ -90,7 +123,9 @@ fn safe_interval(bodies: &[Body], pair: Pair, horizon: f64) -> f64 {
             }
             // 既有接触已解法向速度，转动会改变支撑面，不能沿用到整个余程。
             let feature = (ca.max - ca.min).min(cb.max - cb.min).min_element();
-            return horizon.min(feature * 0.125 / spin);
+            let limit = horizon.min(feature * 0.125 / spin);
+            let limit = box_transition(a, ca, plane.normal, limit);
+            return box_transition(b, cb, plane.normal, limit);
         }
         let closing = relative.dot(plane.normal) + spin;
         if closing <= 0. {
@@ -189,18 +224,18 @@ struct Constraint {
 }
 
 impl Constraint {
-    fn internal(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
+    fn internal(&self, bodies: &[Body], left: &LocalTree, right: &LocalTree) -> bool {
         let Pair { a, b, ca, cb } = self.pair;
-        [(a, ca, self.normal), (b, cb, -self.normal)]
+        [(a, left, ca, self.normal), (b, right, cb, -self.normal)]
             .into_iter()
-            .any(|(i, leaf, outward)| {
+            .any(|(i, tree, leaf, outward)| {
                 let body = &bodies[i];
-                if body.colliders.len() == 1 || body.colliders[leaf].hull.is_some() {
+                if tree.colliders().len() == 1 || tree.colliders()[leaf].hull.is_some() {
                     return false;
                 }
                 let point = body.pose.local(self.point + outward * (0.5 * self.depth));
                 let normal = body.pose.rotation.conjugate() * outward;
-                internal_face(broad.local(i), leaf, point, normal)
+                internal_face(tree, leaf, point, normal)
             })
     }
 
@@ -330,27 +365,29 @@ fn solve_contacts(
     mut actor: Option<(&mut Character, &mut [Landing])>,
 ) {
     let mut contacts = Vec::new();
-    for &pair in broad.pairs(bodies, 0.) {
+    broad.for_each_contact_pair(bodies, 0., |pair, left, right| {
         let a = &bodies[pair.a];
         let b = &bodies[pair.b];
-        let sa = Shape::new(a.pose, &a.colliders[pair.ca]);
-        let sb = Shape::new(b.pose, &b.colliders[pair.cb]);
+        let sa = Shape::new(a.pose, &left.colliders()[pair.ca]);
+        let sb = Shape::new(b.pose, &right.colliders()[pair.cb]);
         let plane = contact::contact_plane(&sa, &sb, a.linear - b.linear);
         if plane.gap > RIGID_CONTACT_M {
-            continue;
+            return;
         }
         for point in manifold(&sa, &sb, &plane) {
-            contacts.push(Constraint {
+            let c = Constraint {
                 pair,
                 point,
                 normal: plane.normal,
                 depth: (-plane.gap).max(0.),
                 j: 0.,
                 friction: DVec3::ZERO,
-            });
+            };
+            if !c.internal(bodies, left, right) {
+                contacts.push(c);
+            }
         }
-    }
-    contacts.retain(|c| !c.internal(broad, bodies));
+    });
     if contacts.is_empty() && actor.is_none() {
         return;
     }
@@ -496,9 +533,15 @@ fn advance(
         }
         let mut interval = dt - time;
         broad.step_stats.sweep_queries += 1;
-        for &pair in broad.pairs(bodies, interval) {
-            interval = safe_interval(bodies, pair, interval);
-        }
+        broad.for_each_contact_pair(bodies, interval, |pair, left, right| {
+            interval = safe_interval(
+                &bodies[pair.a],
+                &left.colliders()[pair.ca],
+                &bodies[pair.b],
+                &right.colliders()[pair.cb],
+                interval,
+            );
+        });
         if !interval.is_finite() || time + interval <= time {
             return Err("invalid continuous collision step".into());
         }

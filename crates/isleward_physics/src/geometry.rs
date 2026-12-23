@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod plane;
+pub(crate) mod surface;
 use plane::GridPlane;
 
 #[derive(Clone)]
@@ -347,17 +348,19 @@ fn merge_cubes(block: IVec3, mut cells: HashSet<IVec3>) -> Vec<Collider> {
     out
 }
 
+fn collider_order(a: &Collider, b: &Collider) -> std::cmp::Ordering {
+    a.min
+        .x
+        .total_cmp(&b.min.x)
+        .then_with(|| a.min.y.total_cmp(&b.min.y))
+        .then_with(|| a.min.z.total_cmp(&b.min.z))
+        .then_with(|| a.max.x.total_cmp(&b.max.x))
+        .then_with(|| a.max.y.total_cmp(&b.max.y))
+        .then_with(|| a.max.z.total_cmp(&b.max.z))
+}
+
 fn sort_colliders(colliders: &mut [Collider]) {
-    colliders.sort_unstable_by(|a, b| {
-        a.min
-            .x
-            .total_cmp(&b.min.x)
-            .then_with(|| a.min.y.total_cmp(&b.min.y))
-            .then_with(|| a.min.z.total_cmp(&b.min.z))
-            .then_with(|| a.max.x.total_cmp(&b.max.x))
-            .then_with(|| a.max.y.total_cmp(&b.max.y))
-            .then_with(|| a.max.z.total_cmp(&b.max.z))
-    });
+    colliders.sort_unstable_by(collider_order);
 }
 
 struct Moment {

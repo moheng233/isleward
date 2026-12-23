@@ -132,3 +132,21 @@ fn reservations_are_local_and_stale_targets_cannot_edit_replacements() {
     assert!(world.snapshot(a).is_none());
     assert_eq!(world.snapshot(replacement).unwrap().voxels.version(), 0);
 }
+
+#[test]
+fn contact_debug_is_opt_in_and_does_not_fabricate_empty_body_samples() {
+    let mut world = LogicWorld::default();
+    let id = world.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
+    let initial = world.snapshot(id).unwrap();
+    assert!(initial.debug_contacts().is_none());
+    assert!(initial.debug_body().is_none());
+    assert!(initial.debug_player_support().is_none());
+
+    world.set_contact_debug(true);
+    world.step([]).unwrap();
+    let enabled = world.snapshot(id).unwrap();
+    assert!(enabled.debug_contacts().is_none());
+
+    world.set_contact_debug(false);
+    assert!(world.snapshot(id).unwrap().debug_contacts().is_none());
+}

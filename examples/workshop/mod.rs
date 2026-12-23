@@ -37,6 +37,7 @@ mod capture;
 mod fittings;
 mod forest;
 mod gravity;
+mod inspector;
 mod overlay;
 mod panel;
 mod performance;
@@ -44,7 +45,7 @@ mod physics_replay;
 mod tree;
 mod weld;
 
-const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA";
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
 
 enum Mode {
     WindowCheck,
@@ -117,6 +118,7 @@ fn parse_args(
             "--capture-forest" => audit::Capture::Forest,
             "--capture-gravity" => audit::Capture::Gravity,
             "--capture-weld" => audit::Capture::Weld,
+            "--capture-inspector" => audit::Capture::Inspector,
             "--capture-dir" => audit::Capture::Brush,
             "--capture-transactions" => audit::Capture::Transactions,
             "--capture-ao" => audit::Capture::Occlusion,
@@ -247,6 +249,7 @@ struct Workshop {
     captured: bool,
     menu: bool,
     wireframe: bool,
+    inspector: inspector::Inspector,
     meter: Option<performance::Meter>,
     mouse: [f32; 2],
     scroll: PixelScroll,
@@ -341,6 +344,7 @@ impl Workshop {
             captured: false,
             menu: false,
             wireframe: false,
+            inspector: inspector::Inspector::default(),
             meter: None,
             mouse: [-1.; 2],
             scroll: PixelScroll::default(),
@@ -363,6 +367,9 @@ impl Workshop {
     }
     fn press_key(&mut self, ctx: &Context, key: KeyCode, repeat: bool) -> GameResult {
         if repeat {
+            return Ok(());
+        }
+        if !self.menu && self.inspector_key(ctx, key)? {
             return Ok(());
         }
         if self.brush.tool == Tool::Place
@@ -588,6 +595,10 @@ impl Workshop {
         if !lock {
             self.release_control()?;
         }
+        if matches!(self.driver, Driver::Replay(_)) {
+            self.captured = lock;
+            return Ok(());
+        }
         let win = &ctx.gfx.window;
         if lock {
             win.set_cursor_grab(CursorGrabMode::Locked)
@@ -673,6 +684,7 @@ impl Workshop {
         {
             self.brush.cancel();
         }
+        self.inspector.reconcile(&self.states, &states);
         self.states = states;
     }
 
@@ -879,14 +891,23 @@ impl Workshop {
             (previews, grid, part, state)
         };
         let reading = self.meter.as_ref().map(|m| m.reading);
+        let inspection = self.inspection(scene);
+        self.panel
+            .inspection(&inspection, &self.camera, reading.is_some());
         let overlays = OverlayFrame {
             grid,
             previews: &previews,
             part,
             hud: Some(self.panel.update(state, reading)),
         };
-        self.target
-            .submit(scene, &self.camera, view, ViewTiming::default(), overlays)
+        self.target.submit_debug(
+            scene,
+            &self.camera,
+            view,
+            ViewTiming::default(),
+            overlays,
+            &inspection.draw,
+        )
     }
 
     fn present(&mut self, ctx: &Context) -> GameResult<bool> {
@@ -996,6 +1017,7 @@ impl EventHandler for Workshop {
             ctx.mouse = Default::default();
             self.jump_pending = false;
             self.menu = false;
+            self.inspector.settings = false;
             self.grab(ctx, false)?;
         }
         Ok(())
@@ -1020,11 +1042,18 @@ impl EventHandler for Workshop {
         x: f32,
         y: f32,
     ) -> GameResult {
-        if self.menu {
+        if self.inspector.settings {
+            self.mouse = [x, y];
+            if button == MouseButton::Left {
+                self.inspector_click(ctx)?;
+            }
+        } else if self.menu {
             if button == MouseButton::Left {
                 self.mouse = [x, y];
                 panel::click(self);
             }
+        } else if self.captured && button == MouseButton::Middle {
+            self.pin_target(ctx);
         } else if button == MouseButton::Left && self.brush.dragging() {
             self.brush.cancel();
             self.notice = Some((self.tick + 45, "已取消选区"));

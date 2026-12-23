@@ -17,6 +17,81 @@ fn broad_candidate_does_not_load_a_real_gap() {
 }
 
 #[test]
+fn debug_reads_the_whole_load_on_warm_and_cold_solves_without_mutating_motion() {
+    let mut bodies = [
+        body(1, DVec3::ZERO, 0., DVec3::ZERO),
+        body(2, DVec3::Z, 100., DVec3::NEG_Z * 9.81),
+    ];
+    for b in &mut bodies {
+        b.linear = DVec3::new(0.75, 0.25, 0.);
+    }
+    let mut reference = bodies.clone();
+    let mut observed = BroadPhase::default();
+    let mut plain = BroadPhase::default();
+    for tick in 0..8 {
+        let report = observed.step_with_contact_debug(&mut bodies, DT).unwrap();
+        let impulses = plain.step_with_diagnostics(&mut reference, DT).unwrap();
+        let points = &report.final_contacts;
+        assert_eq!(points.len(), 4);
+        assert!(points.iter().all(|p| p.supporting), "{tick}: {points:?}");
+        let carried = points.iter().map(|p| p.normal_impulse).sum::<f64>();
+        assert!((carried - 100. * 9.81 * DT).abs() < 1e-9);
+        assert!((carried - impulses.iter().map(|c| c.normal_impulse).sum::<f64>()).abs() < 1e-9);
+        assert!(report.events.is_empty());
+        for (a, b) in bodies.iter().zip(&reference) {
+            assert_eq!(a.pose, b.pose);
+            assert_eq!(a.linear, b.linear);
+            assert_eq!(a.angular, b.angular);
+            assert_eq!(a.sleeping, b.sleeping);
+        }
+    }
+}
+
+#[test]
+fn debug_retains_ccd_impacts_without_granting_static_support() {
+    let mut bodies = [
+        body(1, DVec3::ZERO, 0., DVec3::ZERO),
+        body(2, DVec3::Z * 1.1, 100., DVec3::ZERO),
+    ];
+    bodies[1].linear = DVec3::NEG_Z * 12.;
+    let mut phase = BroadPhase::default();
+    let report = phase.step_with_contact_debug(&mut bodies, DT).unwrap();
+    assert!(!report.truncated && !report.events.is_empty());
+    assert!(report.events.iter().all(|e| e.time > 0. && e.time < DT));
+    assert!(report.final_contacts.iter().all(|p| !p.supporting));
+    let total: f64 = report
+        .events
+        .iter()
+        .chain(&report.final_contacts)
+        .map(|c| c.normal_impulse)
+        .sum();
+    assert!((total - 1200.).abs() < 1e-8);
+}
+
+#[test]
+fn contact_debug_caps_final_contacts_and_marks_truncation() {
+    let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    floor.colliders = Arc::from([Collider::cuboid(
+        DVec3::new(-2048., -1., -0.5),
+        DVec3::new(2048., 1., 0.5),
+    )]);
+    let mut bodies = Vec::with_capacity(1026);
+    bodies.push(floor);
+    bodies.extend((0..1025).map(|index| {
+        body(
+            index + 2,
+            DVec3::new(index as f64 * 2., 0., 1.),
+            1.,
+            DVec3::NEG_Z * 9.81,
+        )
+    }));
+    let mut broad = BroadPhase::default();
+    let report = broad.step_with_contact_debug(&mut bodies, DT).unwrap();
+    assert_eq!(report.final_contacts.len(), 1024);
+    assert!(report.truncated);
+}
+
+#[test]
 fn shallow_penetration_is_corrected_without_velocity_or_load() {
     for (depth, penetrates) in [(5e-11, false), (2e-10, true), (5e-7, true)] {
         let mut bodies = [

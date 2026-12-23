@@ -313,6 +313,25 @@ impl LocalTree {
         self.root.as_ref().map(|r| r.bounds)
     }
 
+    pub fn debug_colliders(
+        &self,
+        raw_parts_start: usize,
+    ) -> impl Iterator<Item = (&Collider, bool)> {
+        let tree = self.surface();
+        let parts_start = if std::ptr::eq(self, tree) {
+            raw_parts_start
+        } else if let Some(voxels) = self.surface.as_ref().and_then(|view| view.voxels.as_ref()) {
+            voxels.surface().colliders.len()
+        } else {
+            usize::MAX
+        };
+        // 稀疏换版只重映射旧树叶；当前碰撞体目录本身已紧凑化。
+        tree.colliders
+            .iter()
+            .enumerate()
+            .map(move |(i, c)| (c, i >= parts_start))
+    }
+
     pub fn any(&self, query: Aabb, mut visit: impl FnMut(usize) -> bool) -> bool {
         self.root
             .as_ref()

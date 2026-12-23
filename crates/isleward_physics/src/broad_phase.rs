@@ -120,6 +120,13 @@ pub struct BroadPhase {
 }
 
 impl BroadPhase {
+    pub fn debug_cached_contacts(
+        &self,
+        bodies: &[Body],
+    ) -> (Vec<crate::solver::ContactSample>, bool) {
+        self.supports.debug_contacts(bodies)
+    }
+
     pub fn step_stats(&self) -> StepStats {
         self.step_stats
     }

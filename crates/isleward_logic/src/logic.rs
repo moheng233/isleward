@@ -21,6 +21,7 @@ use std::{
 };
 use voxel::{ModelVersion, Symbol, VoxelModel};
 
+pub mod debug;
 mod physics;
 pub mod pick;
 pub mod realtime;
@@ -108,6 +109,7 @@ impl SpatialEntity {
             part_candidate: self.agenda.pending_parts().cloned(),
             rejected: self.agenda.rejected,
             reservations: self.agenda.reservations.clone(),
+            debug_contacts: physics.contact_frame.clone(),
         }
     }
 }
@@ -204,6 +206,7 @@ pub struct SpatialSnapshot {
     pub part_candidate: Option<Arc<PartVersion>>,
     pub rejected: u64,
     reservations: Arc<Reservations>,
+    debug_contacts: Option<Arc<debug::ContactFrame>>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -233,6 +236,34 @@ impl PlacementSpace {
 }
 
 impl SpatialSnapshot {
+    pub fn debug_body(&self) -> Option<debug::BodyView<'_>> {
+        let boundary = self.bodies.debug_boundary(self.id)?;
+        Some(debug::BodyView::new(
+            boundary.body.center(),
+            boundary.body.mass.kg,
+            boundary.body.gravity,
+            boundary.body.prescribed,
+            &boundary.body.colliders,
+            boundary.local(),
+            boundary.voxel_colliders,
+        ))
+    }
+
+    pub fn debug_contacts(&self) -> Option<&debug::ContactFrame> {
+        self.debug_contacts.as_deref()
+    }
+
+    pub fn debug_player_support(&self) -> Option<(SpatialId, DVec3, DVec3)> {
+        let support = self.player?.support?;
+        let id = self.bodies.id_for_local(support.body)?;
+        let body = self.bodies.debug_boundary(id)?;
+        Some((
+            id,
+            body.body.pose.point(support.point),
+            body.body.pose.rotation * support.normal,
+        ))
+    }
+
     pub fn family_size(&self) -> usize {
         self.family_size
     }
@@ -324,6 +355,13 @@ impl Default for LogicWorld {
 }
 
 impl LogicWorld {
+    pub fn set_contact_debug(&mut self, enabled: bool) {
+        self.physics.contact_debug = enabled;
+        if !enabled {
+            self.physics.contact_frame = None;
+        }
+    }
+
     pub fn with_definitions(definitions: &'static PartDefinitions) -> Self {
         Self {
             next_tick: 0,

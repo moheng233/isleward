@@ -24,6 +24,14 @@ pub(super) struct Physics {
     broad: BroadPhase,
     input: Control,
     balanced: bool,
+    pub(super) contact_debug: bool,
+    pub(super) contact_frame: Option<Arc<super::debug::ContactFrame>>,
+    pub(super) contact_source_tick: Option<u64>,
+}
+
+struct AdvanceResult {
+    contacts: Option<(solver::ContactStep, bool)>,
+    skipped_motion: Option<DVec3>,
 }
 
 pub(super) struct Rigid {
@@ -192,19 +200,35 @@ impl Physics {
         stable.then_some(velocity)
     }
 
-    fn advance_bodies(&mut self, bodies: &mut [Body]) -> Result<(), String> {
+    fn advance_bodies(&mut self, bodies: &mut [Body]) -> Result<AdvanceResult, String> {
         // 先由完整解证明整组处于相对平衡；结构换版、不同速基座和角色冲量都会使证明失效。
         let motion = self.common_motion(bodies);
         if self.balanced
             && let Some(velocity) = motion
         {
-            for b in bodies {
+            for b in bodies.iter_mut() {
                 b.pose.translation += velocity * DT;
             }
-            return Ok(());
+            if self.contact_debug && self.contact_frame.is_none() {
+                let mut step = solver::ContactStep::default();
+                (step.final_contacts, step.truncated) = self.broad.debug_cached_contacts(bodies);
+                return Ok(AdvanceResult {
+                    contacts: Some((step, true)),
+                    skipped_motion: Some(velocity),
+                });
+            }
+            return Ok(AdvanceResult {
+                contacts: None,
+                skipped_motion: Some(velocity),
+            });
         }
         self.balanced = false;
-        self.broad.step(bodies, DT)?;
+        let contacts = if self.contact_debug {
+            Some((self.broad.step_with_contact_debug(bodies, DT)?, false))
+        } else {
+            self.broad.step(bodies, DT)?;
+            None
+        };
         if let Some(velocity) = motion {
             self.balanced = self.common_motion(bodies) == motion
                 && self.projection.iter().zip(bodies).all(|(before, b)| {
@@ -213,7 +237,10 @@ impl Physics {
                         && b.pose.translation == pose.translation + velocity * DT
                 });
         }
-        Ok(())
+        Ok(AdvanceResult {
+            contacts,
+            skipped_motion: None,
+        })
     }
 
     pub(super) fn check_input(
@@ -413,7 +440,13 @@ impl LogicWorld {
                 DT,
             )?;
         }
-        self.physics.advance_bodies(&mut bodies)?;
+        let AdvanceResult {
+            contacts: contact_step,
+            skipped_motion,
+        } = self.physics.advance_bodies(&mut bodies)?;
+        if skipped_motion.is_none() {
+            self.physics.contact_source_tick = Some(self.next_tick);
+        }
         if let Some(player) = actor.as_mut() {
             player.finish_indexed(&mut self.physics.broad, &mut bodies)?;
             if player
@@ -447,6 +480,49 @@ impl LogicWorld {
                 .simulation;
             sim.pose = body.pose;
             sim.rigid.as_mut().unwrap().body = body;
+        }
+        if self.physics.contact_debug {
+            if let Some((step, cached)) = contact_step {
+                let map_contact = |sample: solver::ContactSample| super::debug::Contact {
+                    first: SpatialId {
+                        scope: self.ids.scope(),
+                        local: sample.first,
+                    },
+                    second: SpatialId {
+                        scope: self.ids.scope(),
+                        local: sample.second,
+                    },
+                    point: sample.point,
+                    normal: sample.normal,
+                    normal_impulse: sample.normal_impulse,
+                    friction_impulse: sample.friction_impulse,
+                    penetration: sample.penetration,
+                    time: sample.time,
+                    supporting: sample.supporting,
+                };
+                let source_tick = if cached {
+                    self.physics.contact_source_tick.unwrap_or(self.next_tick)
+                } else {
+                    self.next_tick
+                };
+                self.physics.contact_frame = Some(Arc::new(super::debug::ContactFrame {
+                    tick: self.next_tick,
+                    source_tick,
+                    events: step.events.into_iter().map(map_contact).collect(),
+                    final_contacts: step.final_contacts.into_iter().map(map_contact).collect(),
+                    truncated: step.truncated,
+                }));
+            } else if let Some(velocity) = skipped_motion
+                && let Some(frame) = &mut self.physics.contact_frame
+            {
+                let frame = Arc::make_mut(frame);
+                let delta = velocity * DT;
+                for contact in frame.events.iter_mut().chain(&mut frame.final_contacts) {
+                    contact.point += delta;
+                }
+                frame.tick = self.next_tick;
+                frame.events.clear();
+            }
         }
         Ok(())
     }

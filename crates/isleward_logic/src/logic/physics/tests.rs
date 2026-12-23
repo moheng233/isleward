@@ -491,6 +491,42 @@ fn falling_strut_stops_one_cell_lower_then_wakes_when_floor_is_removed() {
 }
 
 #[test]
+fn observing_before_landing_and_reopening_after_balance_show_the_same_load() {
+    let (mut world, id) = island(
+        [BASE, IVec3::X, IVec3::X + STRUT, IVec3::X + TOP],
+        DVec3::ZERO,
+    );
+    let (at, _) = accept(&mut world, [brush(id, Action::Dismantle, IVec3::X + STRUT)]);
+    world.set_contact_debug(true);
+    world.advance_before(at + 60).unwrap();
+    assert!(world.physics.balanced);
+    let fragment = child(&world, id).id;
+    let measure = |frame: &super::super::debug::ContactFrame| {
+        let mut points: Vec<_> = frame
+            .final_contacts
+            .iter()
+            .filter(|c| c.supporting)
+            .map(|c| (c.point, c.normal_impulse))
+            .collect();
+        points.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)));
+        assert_eq!(points.len(), 4);
+        (frame.source_tick, points)
+    };
+    let initial = world.snapshot(fragment).unwrap();
+    let live = measure(initial.debug_contacts().unwrap());
+    world.set_contact_debug(false);
+    world.step([]).unwrap();
+    world.set_contact_debug(true);
+    world.step([]).unwrap();
+    let reopened = world.snapshot(fragment).unwrap();
+    let cached = measure(reopened.debug_contacts().unwrap());
+    assert_eq!(live.0, cached.0);
+    for ((a, ja), (b, jb)) in live.1.iter().zip(cached.1) {
+        assert!(a.distance(b) < 1e-12 && (ja - jb).abs() < 1e-10);
+    }
+}
+
+#[test]
 fn balanced_motion_matches_full_solves_until_the_floor_changes() {
     for velocity in [DVec3::ZERO, DVec3::new(0.75, 0.25, 0.)] {
         let (mut world, id) = island([BASE, IVec3::X, IVec3::X + STRUT, IVec3::X + TOP], velocity);
@@ -498,6 +534,48 @@ fn balanced_motion_matches_full_solves_until_the_floor_changes() {
         world.advance_before(at + 60).unwrap();
         let fragment = child(&world, id).id;
         assert!(world.physics.balanced);
+        let before_debug = world.snapshot(fragment).unwrap();
+        world.set_contact_debug(true);
+        world.step([]).unwrap();
+        let debug = world.snapshot(fragment).unwrap();
+        let contacts = debug.debug_contacts().unwrap();
+        assert_eq!(contacts.tick, debug.tick);
+        assert!(contacts.source_tick < contacts.tick);
+        assert!(contacts.events.is_empty());
+        assert!(!contacts.final_contacts.is_empty());
+        assert!(
+            contacts
+                .final_contacts
+                .iter()
+                .all(|contact| contact.supporting)
+        );
+        let source_tick = contacts.source_tick;
+        let prior_points: Vec<_> = contacts.final_contacts.iter().map(|c| c.point).collect();
+        for offset in 1..=3 {
+            world.step([]).unwrap();
+            let frame = world.snapshot(fragment).unwrap();
+            let contacts = frame.debug_contacts().unwrap();
+            assert_eq!(contacts.source_tick, source_tick);
+            assert_eq!(contacts.tick, frame.tick);
+            assert_eq!(contacts.final_contacts.len(), prior_points.len());
+            for (contact, point) in contacts.final_contacts.iter().zip(&prior_points) {
+                let expected = *point + velocity * (DT * offset as f64);
+                assert!(contact.point.distance(expected) <= 1e-14);
+            }
+        }
+        world.set_contact_debug(false);
+        assert!(world.snapshot(fragment).unwrap().debug_contacts().is_none());
+        assert!(world.physics.balanced);
+        assert!(
+            world
+                .snapshot(fragment)
+                .unwrap()
+                .pose
+                .translation
+                .distance(debug.pose.translation + velocity * (DT * 3.))
+                <= 1e-14
+        );
+        assert_ne!(before_debug.tick, debug.tick);
         let mut reference: Vec<_> = world
             .physics
             .projection

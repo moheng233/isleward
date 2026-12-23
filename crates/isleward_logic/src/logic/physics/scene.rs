@@ -7,13 +7,18 @@ const COLLISION: u8 = 2;
 const FIELD: u8 = 4;
 
 #[derive(Clone)]
-pub(super) struct Boundary {
+pub(in crate::logic) struct Boundary {
     pub body: Body,
     local: LocalTree,
     family: SpatialId,
+    pub(in crate::logic) voxel_colliders: usize,
 }
 
 impl Boundary {
+    pub(in crate::logic) fn local(&self) -> &LocalTree {
+        &self.local
+    }
+
     fn intersects(&self, pose: Pose, shape: &Collider) -> bool {
         let body = &self.body;
         let center = body.pose.local(pose.point((shape.min + shape.max) * 0.5));
@@ -108,6 +113,14 @@ pub(in crate::logic) struct Projection {
 }
 
 impl Projection {
+    pub(in crate::logic) fn debug_boundary(&self, id: SpatialId) -> Option<&Boundary> {
+        self.bodies.get(&id)
+    }
+
+    pub(in crate::logic) fn id_for_local(&self, local: u64) -> Option<SpatialId> {
+        self.bodies.keys().find(|id| id.local == local).copied()
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = &Boundary> {
         self.bodies.values()
     }
@@ -244,6 +257,7 @@ impl Physics {
                     body: rigid.body.clone(),
                     local: rigid.local.clone(),
                     family: entity.family,
+                    voxel_colliders: rigid.geometry.colliders().len(),
                 },
             );
         }

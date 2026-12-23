@@ -179,6 +179,35 @@ fn sides<'a>(c: &Constraint, bodies: &'a [Body]) -> (Key, [&'a Body; 2], f64) {
 }
 
 impl SupportCache {
+    pub(crate) fn debug_contacts(&self, bodies: &[Body]) -> (Vec<super::ContactSample>, bool) {
+        let by_id: HashMap<_, _> = bodies.iter().map(|body| (body.id, body)).collect();
+        let mut contacts = Vec::with_capacity(self.points.len().min(super::CONTACT_DEBUG_LIMIT));
+        let mut truncated = false;
+        for (&[first, second], patch) in &self.patches {
+            let (Some(a), Some(b)) = (by_id.get(&first.0), by_id.get(&second.0)) else {
+                continue;
+            };
+            for anchor in &self.points[patch.range.clone()] {
+                if contacts.len() == super::CONTACT_DEBUG_LIMIT {
+                    truncated = true;
+                    return (contacts, truncated);
+                }
+                contacts.push(super::ContactSample {
+                    first: first.0,
+                    second: second.0,
+                    time: 0.,
+                    point: (a.pose.point(anchor.local[0]) + b.pose.point(anchor.local[1])) * 0.5,
+                    normal: anchor.normal,
+                    penetration: 0.,
+                    normal_impulse: anchor.j,
+                    friction_impulse: anchor.friction,
+                    supporting: true,
+                });
+            }
+        }
+        (contacts, truncated)
+    }
+
     pub(super) fn begin(&mut self, dt: f64) {
         if self.duration != dt {
             self.clear();

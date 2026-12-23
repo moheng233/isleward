@@ -364,7 +364,10 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             };
             gravity::practice_crate(world).map_err(BootError::Generic)?;
         }
+        250..=261 => inspector::check::window(h, ctx, n - 250)?,
+        309 => inspector::check::window(h, ctx, 12)?,
         310..=343 => weld_check::window(h, ctx, n - 310)?,
+        344 => inspector::check::window(h, ctx, 13)?,
         360.. => gravity_check::window(h, ctx, n - 360)?,
         _ => {}
     }
@@ -376,6 +379,7 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
 pub(super) enum Capture {
     Forest,
     Gravity,
+    Inspector,
     Weld,
     Brush,
     Transactions,
@@ -476,7 +480,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         h.finish_profile(d, q);
         return reads.finish_sync(d).map_err(|e| capture_error(&e));
     }
-    let mut h = if matches!(mode, Capture::Gravity | Capture::Weld) {
+    let mut h = if matches!(mode, Capture::Gravity | Capture::Weld | Capture::Inspector) {
         let mut planted =
             tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?;
         initialize_live_physics(&mut planted.world).map_err(BootError::Generic)?;
@@ -523,6 +527,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     if !matches!(mode, Capture::Brush) {
         match mode {
             Capture::Gravity => gravity_check::replay(&mut h, draw)?,
+            Capture::Inspector => inspector::check::replay(&mut h, draw)?,
             Capture::Weld => weld_check::replay(&mut h, draw)?,
             Capture::Occlusion => occlusion_replay(&mut h, draw)?,
             Capture::Transactions => transaction_replay(&mut h, draw)?,

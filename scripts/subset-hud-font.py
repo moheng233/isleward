@@ -31,6 +31,8 @@ for path in (
     "examples/workshop/mod.rs", "examples/workshop/panel.rs", "examples/workshop/forest.rs",
     "examples/workshop/fittings.rs", "examples/workshop/overlay.rs", "examples/workshop/gravity.rs",
     "examples/workshop/weld.rs", "src/scenes/mod.rs", "src/scenes/hud.rs",
+    "examples/workshop/inspector.rs", "examples/workshop/inspector/display.rs",
+    "examples/workshop/inspector/draw.rs",
 ):
     text = (root / path).read_text(encoding="utf-8")
     codepoints.update(ord(c) for c in text if not c.isascii())

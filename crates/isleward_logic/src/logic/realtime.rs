@@ -7,6 +7,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -122,6 +123,7 @@ pub struct Realtime<S = SpatialSnapshot> {
     epoch: Instant,
     first: u64,
     controls: Arc<Mutex<Controls>>,
+    contact_debug: Arc<AtomicBool>,
     outstanding: usize,
     latest: Mailbox<S>,
     worker: Option<JoinHandle<Result<(), String>>>,
@@ -152,6 +154,8 @@ impl<S> Realtime<S> {
         let (tx, rx) = mpsc::sync_channel(CAPACITY);
         let controls = Arc::new(Mutex::new(Controls::default()));
         let inputs = controls.clone();
+        let contact_debug = Arc::new(AtomicBool::new(false));
+        let debug_enabled = contact_debug.clone();
         let latest = Mailbox::<S>::default();
         let output = latest.clone();
         let epoch = Instant::now();
@@ -182,6 +186,7 @@ impl<S> Realtime<S> {
                     .lock()
                     .unwrap()
                     .deliver(world.next_tick() - first, &mut world);
+                world.set_contact_debug(debug_enabled.load(Ordering::Relaxed));
                 let report = world.step_commands(commands.drain(..))?;
                 let snapshot = project(&world)?;
                 let mut slot = output.lock().unwrap();
@@ -219,6 +224,7 @@ impl<S> Realtime<S> {
             epoch,
             first,
             controls,
+            contact_debug,
             outstanding: 0,
             latest,
             worker: Some(worker),
@@ -233,6 +239,10 @@ impl<S> Realtime<S> {
             .lock()
             .unwrap()
             .record(self.epoch.elapsed(), input)
+    }
+
+    pub fn set_contact_debug(&self, enabled: bool) {
+        self.contact_debug.store(enabled, Ordering::Relaxed);
     }
 
     pub fn release_control(&self) -> Result<(), String> {

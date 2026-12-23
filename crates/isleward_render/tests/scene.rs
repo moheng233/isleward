@@ -847,6 +847,79 @@ fn both_pipelines_write_one_reverse_z_buffer_before_lighting() {
 }
 
 #[test]
+fn debug_draw_respects_occlusion_pixel_size_and_read_only_depth() {
+    use isleward_render::debug::{DebugDraw, Depth, Marker};
+    let mut f = Fixture::new();
+    f.bind();
+    f.submit(f.install(&[IVec3::ZERO]));
+    let state = f.settle();
+    f.current(&state);
+    let output = f.output();
+    let target = output.create_view(&Default::default());
+    let mut view = RenderView::new(
+        &f.gpu.device,
+        output.format(),
+        SIDE,
+        SIDE,
+        AntiAliasing::Off,
+    );
+    let mut draw = |items: &DebugDraw| {
+        view.submit_debug(
+            &f.scene,
+            &f.camera,
+            &target,
+            Default::default(),
+            Default::default(),
+            items,
+        )
+        .unwrap();
+        [&output, view.view.gbuffer().depth_view().texture()]
+            .map(|tex| f.gpu.read_back_texture(tex, f.target.size(), 4).unwrap())
+    };
+    let base = draw(&DebugDraw::default());
+    let spot = |mode, distance| {
+        let mut items = DebugDraw::default();
+        items.set_depth(mode);
+        items.marker(
+            f.camera.position + f.camera.forward() * distance,
+            Marker::Dot,
+            [0., 1., 0., 1.],
+            8.,
+        );
+        items
+    };
+    let hidden = draw(&spot(Depth::Visible, 1.));
+    let xray = draw(&spot(Depth::XRay, 1.));
+    let through = draw(&spot(Depth::Always, 1.));
+    assert_eq!(hidden, base);
+    assert_eq!(through, draw(&spot(Depth::Visible, 0.25)));
+    assert_eq!(through, draw(&spot(Depth::XRay, 0.25)));
+    assert_eq!(through, draw(&spot(Depth::Always, 200.)));
+    let g = |frame: &[Vec<u8>; 2]| center::<4>(&frame[0])[1];
+    assert!(g(&hidden) < g(&xray) && g(&xray) < g(&through));
+    assert_eq!(through[1], base[1]);
+    assert_eq!(xray[1], base[1]);
+    let mut items = DebugDraw::default();
+    let p = f.camera.position + f.camera.forward() * 0.25;
+    let white = [1.; 4];
+    items.polygon(
+        &[p - DVec3::X * 0.1, p + DVec3::X * 0.1, p + DVec3::Z * 0.1],
+        white,
+    );
+    items.arrow(p, p + DVec3::X * 0.12, white, 2.);
+    items.dashed(p, p - DVec3::Z * 0.12, white, 2.);
+    let overlay = draw(&items);
+    assert_eq!(overlay[1], base[1]);
+    assert!(pixel::<4>(&overlay[0], 32, 26)[0] > 240);
+    assert!(pixel::<4>(&overlay[0], 43, 32)[2] > 200);
+    assert_ne!(
+        pixel::<4>(&overlay[0], 32, 34),
+        pixel::<4>(&overlay[0], 32, 40)
+    );
+    assert_eq!(draw(&DebugDraw::default()), base);
+}
+
+#[test]
 fn render_view_composes_optional_previews_and_hud_without_stale_draws() {
     let mut f = Fixture::new();
     f.bind();

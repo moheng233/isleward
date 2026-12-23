@@ -1,4 +1,5 @@
 mod compositor;
+pub mod debug;
 pub mod hud;
 mod parts;
 pub mod preview;

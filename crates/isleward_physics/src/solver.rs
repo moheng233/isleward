@@ -13,6 +13,7 @@ use glam::{DMat3, DVec3};
 
 mod block;
 mod contact;
+mod debug;
 mod support;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,28 @@ pub struct ContactDiagnostic {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactSample {
+    pub first: u64,
+    pub second: u64,
+    pub time: f64,
+    pub point: DVec3,
+    pub normal: DVec3,
+    pub penetration: f64,
+    pub normal_impulse: f64,
+    pub friction_impulse: DVec3,
+    pub supporting: bool,
+}
+
+#[derive(Default)]
+pub struct ContactStep {
+    pub events: Vec<ContactSample>,
+    pub final_contacts: Vec<ContactSample>,
+    pub truncated: bool,
+}
+
+const CONTACT_DEBUG_LIMIT: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolveDiagnostic {
     pub time: f64,
     pub constraints: usize,
@@ -50,6 +73,7 @@ pub struct SolveDiagnostic {
 enum Report<'a> {
     Off,
     Contacts(&'a mut Vec<ContactDiagnostic>),
+    ContactDebug(&'a mut debug::Trace),
     Convergence(&'a mut Vec<SolveDiagnostic>),
 }
 
@@ -507,6 +531,9 @@ fn solve_contacts(
         }
         c.collect_rest(bodies, &mut state);
     }
+    if let Report::ContactDebug(trace) = report {
+        trace.capture(&contacts, bodies, time, broad.supports.duration);
+    }
     chains.certify(&contacts, bodies, &mut state, broad);
     for (i, solved) in state.iter().enumerate() {
         let (k, threshold) = match solved.rest {
@@ -627,6 +654,16 @@ impl BroadPhase {
         let mut report = Vec::new();
         advance(self, bodies, dt, Report::Contacts(&mut report))?;
         Ok(report)
+    }
+
+    pub fn step_with_contact_debug(
+        &mut self,
+        bodies: &mut [Body],
+        dt: f64,
+    ) -> Result<ContactStep, String> {
+        let mut report = debug::Trace::default();
+        advance(self, bodies, dt, Report::ContactDebug(&mut report))?;
+        Ok(report.finish())
     }
 
     pub fn step_with_convergence(

@@ -2,6 +2,7 @@ use super::RenderScene;
 use crate::{
     AntiAliasing, Camera, SceneView, ViewTiming,
     compositor::Overlay,
+    debug::{DebugDraw, GpuRenderer},
     hud::Hud,
     parts::{GhostView, ScanView},
     preview::{PartPreview, PlacementGrid, VoxelPreview},
@@ -23,6 +24,7 @@ pub struct RenderView {
     scans: ScanView,
     format: wgpu::TextureFormat,
     track: GpuTrack,
+    debug_renderer: Option<GpuRenderer>,
 }
 
 impl RenderView {
@@ -40,6 +42,7 @@ impl RenderView {
             scans: ScanView::default(),
             format,
             track: GpuTrack::default(),
+            debug_renderer: None,
         }
     }
 
@@ -67,6 +70,25 @@ impl RenderView {
         output: &wgpu::TextureView,
         timing: ViewTiming<'_>,
         overlays: OverlayFrame<'_>,
+    ) -> GameResult<wgpu::SubmissionIndex> {
+        self.submit_debug(
+            scene,
+            camera,
+            output,
+            timing,
+            overlays,
+            &DebugDraw::default(),
+        )
+    }
+
+    pub fn submit_debug(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        output: &wgpu::TextureView,
+        timing: ViewTiming<'_>,
+        overlays: OverlayFrame<'_>,
+        debug: &DebugDraw,
     ) -> GameResult<wgpu::SubmissionIndex> {
         let (device, queue) = (&scene.device, &scene.queue);
         let projection = camera
@@ -112,6 +134,19 @@ impl RenderView {
                 &mut gpu,
                 timing,
             );
+        }
+        if !debug.is_empty() {
+            bootstarp_render::profile_zone!("RenderView.Debug");
+            self.debug_renderer
+                .get_or_insert_with(|| GpuRenderer::new(device, self.format))
+                .draw(
+                    queue,
+                    &mut encoder,
+                    output,
+                    self.view.gbuffer().depth_view(),
+                    camera,
+                    debug,
+                );
         }
         let composite = if !ghosts.is_empty() || !scene.scans.is_empty() {
             bootstarp_render::profile_zone!("RenderView.PartPreview");

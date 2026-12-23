@@ -168,7 +168,8 @@ pub(super) struct Panel {
     previous: Option<State>,
     meter: Option<(Viewport, Reading)>,
     text: Text,
-    layers: [Vec<Item>; 2],
+    layers: [Vec<Item>; 3],
+    settings: bool,
 }
 impl Panel {
     pub fn new() -> Self {
@@ -177,12 +178,35 @@ impl Panel {
             meter: None,
             text: hud::text(),
             layers: Default::default(),
+            settings: false,
+        }
+    }
+    pub fn inspection(
+        &mut self,
+        data: &super::inspector::Frame,
+        camera: &isleward_render::Camera,
+        meter: bool,
+    ) {
+        let items = &mut self.layers[2];
+        items.clear();
+        self.settings = data.display.as_ref().is_some_and(|d| d.settings);
+        if let Some(display) = &data.display {
+            let view = Viewport::new(camera);
+            self.text.set_scale(view.scale);
+            display.paint(&mut Canvas::new(view, items, &mut self.text), meter);
         }
     }
     pub fn update(&mut self, state: State, reading: Option<Reading>) -> Hud<'_> {
         let view = state.view;
         self.text.set_scale(view.scale);
-        let [tools, performance] = &mut self.layers;
+        if self.settings {
+            return Hud {
+                size: [view.w, view.h],
+                layers: &self.layers[2..],
+                text: Some(&self.text),
+            };
+        }
+        let [tools, performance, _] = &mut self.layers;
         let meter = reading.filter(|_| !state.menu).map(|r| (state.view, r));
         if self.previous.as_ref() != Some(&state) || self.meter.is_some() != meter.is_some() {
             tools.clear();
@@ -769,6 +793,9 @@ mod tests {
             include_str!("forest.rs"),
             include_str!("gravity.rs"),
             include_str!("weld.rs"),
+            include_str!("inspector.rs"),
+            include_str!("inspector/display.rs"),
+            include_str!("inspector/draw.rs"),
             include_str!("fittings.rs"),
             include_str!("../../src/scenes/hud.rs")
         )

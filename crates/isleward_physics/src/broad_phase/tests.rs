@@ -109,6 +109,9 @@ fn sparse_joins_and_attached_parts_query_like_a_fresh_surface_tree() {
         expected.push(part);
         let view = joined.surface();
         assert_eq!(view.colliders().as_ref(), &expected);
+        let solved: Vec<_> = joined.debug_colliders(1026).collect();
+        assert_eq!(solved.len(), view.colliders().len());
+        assert_eq!(solved.iter().filter(|(_, part)| *part).count(), 1);
         let fresh = LocalTree::new(expected.into());
         for x in [-5., -0.9, 0.1, 1.5, 301.8, 303., 3069.] {
             let query = Aabb::from(&cube(x));
@@ -132,6 +135,17 @@ fn sparse_joins_and_attached_parts_query_like_a_fresh_surface_tree() {
         assert_eq!(actual, BroadPhase::default().pairs(&bodies, DT));
         assert_eq!(tree.colliders().len(), 1026);
     }
+}
+
+#[test]
+fn surface_colliders_keep_part_source_after_part_merging() {
+    let joined = LocalTree::new(Arc::from([cube(0.)])).with_parts([cube(1.), cube(2.)].into_iter());
+    let solved: Vec<_> = joined.debug_colliders(1).collect();
+    assert_eq!(solved.iter().filter(|(_, part)| *part).count(), 1);
+
+    let direct = LocalTree::new(Arc::from([cube(0.), cube(4.)]));
+    let solved: Vec<_> = direct.debug_colliders(1).collect();
+    assert_eq!(solved.iter().filter(|(_, part)| *part).count(), 1);
 }
 
 #[test]

@@ -493,9 +493,14 @@ fn solve_contacts(
         return;
     }
     let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
-    let history = initial.then_some(&mut broad.supports);
     let mut chains = support::Chains::default();
-    let warm_rows = block::seed(&mut contacts, bodies, &state, history, &mut chains);
+    let warm_rows = block::seed(
+        &mut contacts,
+        bodies,
+        &state,
+        initial.then_some(&mut *broad),
+        &mut chains,
+    );
     for iteration in 1..=SOLVER_ITERATIONS {
         let mut max_delta_mps: f64 = 0.;
         if let Some((player, landings)) = &mut actor {

@@ -580,10 +580,9 @@ fn practice_box() -> Body {
     b
 }
 
-#[test]
-fn rolling_off_unloads_the_box_without_hiding_the_landing_on_the_same_deck() {
+fn flat_island() -> Body {
     let h = DVec3::new(32., 32., 0.25);
-    let island = Body {
+    Body {
         id: 1,
         pose: Pose {
             translation: -h.z * DVec3::Z,
@@ -592,7 +591,12 @@ fn rolling_off_unloads_the_box_without_hiding_the_landing_on_the_same_deck() {
         prescribed: true,
         gravity: DVec3::ZERO,
         ..dynamic(Mass::default(), vec![Collider::cuboid(-h, h)])
-    };
+    }
+}
+
+#[test]
+fn rolling_off_unloads_the_box_without_hiding_the_landing_on_the_same_deck() {
+    let island = flat_island();
     let b = practice_box();
     let geometry = drum();
     let mut a = dynamic(geometry.mass(), geometry.colliders());
@@ -668,5 +672,83 @@ fn rolling_off_unloads_the_box_without_hiding_the_landing_on_the_same_deck() {
             }
         }
         assert!(landed);
+    }
+}
+
+#[test]
+fn a_bridge_on_two_rotated_boxes_sleeps_as_one_and_wakes_on_release() {
+    let mut left = practice_box();
+    let mut right = left.clone();
+    right.id = 3;
+    left.pose.translation = DVec3::new(-0.72, -0.05, 0.);
+    right.pose.translation = -left.pose.translation;
+    left.pose.rotation = DQuat::from_rotation_z(31_f64.to_radians());
+    right.pose.rotation = DQuat::from_rotation_z(-7_f64.to_radians());
+    let h = DVec3::new(0.625, 0.3125, 0.375);
+    let mut top = dynamic(
+        Mass::cuboid(-h, h, 8. * h.element_product() * DENSITY),
+        vec![Collider::cuboid(-h, h)],
+    );
+    top.id = 4;
+    let tilt = 1_f64.to_radians();
+    let q = DQuat::from_rotation_z(3_f64.to_radians())
+        * DQuat::from_rotation_y(tilt)
+        * DQuat::from_rotation_x(0.31 * tilt);
+    top.pose = Pose {
+        rotation: q,
+        translation: DVec3::new(
+            0.04,
+            0.,
+            0.75 + 0.04 + h.dot((q.inverse() * DVec3::Z).abs()),
+        ),
+    };
+    let moving = DVec3::new(0.75, -0.25, 0.);
+    for (velocity, lift) in [
+        (DVec3::ZERO, false),
+        (DVec3::ZERO, true),
+        (moving, false),
+        (moving, true),
+    ] {
+        let mut bodies = vec![flat_island(), left.clone(), right.clone(), top.clone()];
+        for b in &mut bodies {
+            b.linear = velocity;
+        }
+        let mut broad = BroadPhase::default();
+        for tick in 1..=600 {
+            let f = broad.step_with_contact_debug(&mut bodies, DT).unwrap();
+            if tick <= 120 {
+                continue;
+            }
+            let load = [left.id, right.id].map(|id| {
+                f.final_contacts
+                    .iter()
+                    .filter(|c| {
+                        c.supporting
+                            && ((c.first, c.second) == (id, top.id)
+                                || (c.second, c.first) == (id, top.id))
+                    })
+                    .map(|c| c.normal_impulse)
+                    .sum::<f64>()
+            });
+            assert!(load.iter().all(|&j| j > 0.), "tick {tick}: {load:?}");
+            assert!((load[0] + load[1] - top.mass.kg * G * DT).abs() < 1e-7);
+            for b in &bodies[1..] {
+                assert!(b.sleeping, "tick {tick}: body {}", b.id);
+                assert_eq!((b.linear, b.angular), (velocity, DVec3::ZERO));
+            }
+        }
+        if lift {
+            bodies[3].linear.z += 1.;
+        } else {
+            bodies.remove(2);
+        }
+        broad.step(&mut bodies, DT).unwrap();
+        let released = bodies.last().unwrap();
+        assert!(!released.sleeping);
+        if lift {
+            assert!((released.linear.z - (1. - G * DT)).abs() < 1e-12);
+        } else {
+            assert!(released.linear.z < 0. && released.angular.y > 0.);
+        }
     }
 }

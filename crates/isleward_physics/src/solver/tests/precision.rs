@@ -328,8 +328,18 @@ fn reverse_pressure_chain_needs_a_loaded_path_and_balanced_tip_speed() {
     }
     let mut broad = BroadPhase::default();
     broad.sync(&bodies, DT);
+    broad.supports.begin(DT);
+    let mut incoming = bodies.clone();
+    for b in &mut incoming {
+        b.linear = b.linear_after_gravity(DT);
+    }
     for (loaded, spin, supported) in [(true, 0., TOP), (false, 0., MID - 1), (true, 1e-14, 0)] {
         let group: Vec<_> = (0..TOP).rev().collect();
+        incoming[MID].angular = spin * DVec3::Z;
+        assert_eq!(
+            support::Chains::base(&group, &contacts, &incoming, &broad),
+            (spin == 0.).then_some(0)
+        );
         let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
         let mut chains = support::Chains::default();
         chains.push(0, group);

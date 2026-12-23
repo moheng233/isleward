@@ -1,5 +1,5 @@
 use super::{
-    Body, CORRECTION_RESIDUAL_M, Constraint, DVec3, FRICTION, PENETRATION_M, Pair,
+    Body, BroadPhase, CORRECTION_RESIDUAL_M, Constraint, DVec3, FRICTION, PENETRATION_M, Pair,
     SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, SolverBody, SupportCache,
     support::Chains,
 };
@@ -525,12 +525,10 @@ pub(super) fn seed(
     contacts: &mut [Constraint],
     bodies: &mut [Body],
     state: &[SolverBody],
-    mut history: Option<&mut SupportCache>,
+    mut initial: Option<&mut BroadPhase>,
     chains: &mut Chains,
 ) -> usize {
     let mut warm = 0;
-    let cached = history.as_ref().is_some_and(|h| !h.is_empty());
-    let duration = history.as_ref().map(|h| h.duration);
     if contacts.is_empty()
         || (contacts[0].pair == contacts.last().unwrap().pair && !contacts[0].steady)
     {
@@ -539,7 +537,10 @@ pub(super) fn seed(
     let mut delta = Vec::new();
     let mut rows = Vec::new();
     for group in groups(contacts.iter().map(|c| c.pair), bodies) {
-        if cached && contacts[group[0]].steady {
+        if contacts[group[0]].steady
+            && let Some(broad) = initial.as_deref_mut()
+            && !broad.supports.is_empty()
+        {
             delta.resize(bodies.len(), Change::default());
             for &i in &group {
                 let p = contacts[i].pair;
@@ -552,10 +553,10 @@ pub(super) fn seed(
                 bodies,
                 state,
                 &mut delta,
-                history.as_deref_mut().unwrap(),
+                &mut broad.supports,
             ) {
                 warm += group.len();
-                commit(group, contacts, bodies, &mut delta, duration, chains);
+                commit(group, contacts, bodies, &mut delta, Some(broad), chains);
                 continue;
             }
             for &i in &group {
@@ -580,13 +581,20 @@ pub(super) fn seed(
         }
         delta.resize(bodies.len(), Change::default());
         if contacts[group[0]].pair != contacts[*group.last().unwrap()].pair
-            && (duration.is_some()
+            && (initial.is_some()
                 || rows.iter().all(|r| {
                     bodies[r.a].angular == DVec3::ZERO && bodies[r.b].angular == DVec3::ZERO
                 }))
             && gravity_seed(&group, contacts, bodies, state, &mut delta, &rows)
         {
-            commit(group, contacts, bodies, &mut delta, duration, chains);
+            commit(
+                group,
+                contacts,
+                bodies,
+                &mut delta,
+                initial.as_deref(),
+                chains,
+            );
             continue;
         }
         if !solve(&mut rows, state, &mut delta, SOLVER_DELTA_MPS) {
@@ -616,7 +624,14 @@ pub(super) fn seed(
                 contacts[index].friction = u.impulse * u.normal + v.impulse * v.normal;
             }
         }
-        commit(group, contacts, bodies, &mut delta, duration, chains);
+        commit(
+            group,
+            contacts,
+            bodies,
+            &mut delta,
+            initial.as_deref(),
+            chains,
+        );
     }
     warm
 }
@@ -626,10 +641,10 @@ fn commit(
     contacts: &[Constraint],
     bodies: &mut [Body],
     delta: &mut [Change],
-    duration: Option<f64>,
+    initial: Option<&BroadPhase>,
     chains: &mut Chains,
 ) {
-    let base = duration.and_then(|dt| Chains::base(&group, contacts, bodies, dt));
+    let base = initial.and_then(|broad| Chains::base(&group, contacts, bodies, broad));
     for &i in &group {
         let p = contacts[i].pair;
         for k in [p.a, p.b] {

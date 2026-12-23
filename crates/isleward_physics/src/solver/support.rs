@@ -34,7 +34,7 @@ impl Chains {
         group: &[usize],
         contacts: &[Constraint],
         bodies: &[Body],
-        dt: f64,
+        broad: &BroadPhase,
     ) -> Option<usize> {
         if contacts[group[0]].pair == contacts[*group.last()?].pair {
             return None;
@@ -51,12 +51,15 @@ impl Chains {
             }
             for k in [c.pair.a, c.pair.b] {
                 let b = &bodies[k];
-                let expected = if b.prescribed {
-                    velocity
-                } else {
-                    velocity + dt * b.gravity
-                };
-                if b.angular != DVec3::ZERO || b.linear != expected {
+                if b.prescribed {
+                    if b.linear != velocity || b.angular != DVec3::ZERO {
+                        return None;
+                    }
+                    continue;
+                }
+                // 初解已施加本刻重力。上刻的求解残差不能阻止整条承载链再次认证。
+                let expected = velocity + broad.supports.duration * b.gravity;
+                if !still_relative_to(b, broad, k, expected, SOLVER_DELTA_MPS) {
                     return None;
                 }
             }

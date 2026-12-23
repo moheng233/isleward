@@ -3,6 +3,7 @@ use glam::DQuat;
 use std::sync::Arc;
 
 mod precision;
+mod settling_guards;
 mod sliding;
 
 #[test]

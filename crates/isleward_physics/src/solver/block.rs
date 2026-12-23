@@ -1,6 +1,7 @@
 use super::{
-    Body, CORRECTION_RESIDUAL_M, Constraint, DVec3, FRICTION, PENETRATION_M, SOLVER_DELTA_MPS,
-    SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, SolverBody, SupportCache, support::Chains,
+    Body, CORRECTION_RESIDUAL_M, Constraint, DVec3, FRICTION, PENETRATION_M, Pair,
+    SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, SolverBody, SupportCache,
+    support::Chains,
 };
 use glam::DQuat;
 
@@ -12,10 +13,12 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-fn groups(contacts: &[Constraint], bodies: &[Body]) -> Vec<Vec<usize>> {
+pub(super) fn groups(
+    pairs: impl Iterator<Item = Pair> + Clone,
+    bodies: &[Body],
+) -> Vec<Vec<usize>> {
     let mut parent: Vec<_> = (0..bodies.len()).collect();
-    for c in contacts {
-        let (a, b) = (c.pair.a, c.pair.b);
+    for Pair { a, b, .. } in pairs.clone() {
         if !bodies[a].prescribed && !bodies[b].prescribed {
             let i = root(&mut parent, a);
             let j = root(&mut parent, b);
@@ -24,10 +27,10 @@ fn groups(contacts: &[Constraint], bodies: &[Body]) -> Vec<Vec<usize>> {
     }
     let mut indices = vec![usize::MAX; bodies.len()];
     let mut sets = Vec::new();
-    for (i, c) in contacts.iter().enumerate() {
-        let mut body = c.pair.a;
+    for (i, p) in pairs.enumerate() {
+        let mut body = p.a;
         if bodies[body].prescribed {
-            body = c.pair.b;
+            body = p.b;
         }
         let group = &mut indices[root(&mut parent, body)];
         if *group == usize::MAX {
@@ -203,13 +206,13 @@ fn stick(rows: &mut Vec<Row>, bodies: &[Body], state: &[SolverBody], delta: &mut
         .all(|(r, [u, v])| u.impulse.hypot(v.impulse) <= FRICTION * r.impulse)
 }
 
-fn project_pose(rows: &mut [Row], state: &[SolverBody], delta: &mut [Change]) {
+fn project_pose(rows: &mut [Row], state: &[SolverBody], delta: &mut [Change], iterations: usize) {
     for r in rows.iter_mut() {
         r.impulse = 0.;
         delta[r.a] = Change::default();
         delta[r.b] = Change::default();
     }
-    for _ in 0..SOLVER_ITERATIONS {
+    for _ in 0..iterations {
         let mut changed = false;
         for r in rows.iter_mut() {
             let moved = r.normal.dot(delta[r.b].at(r.rb) - delta[r.a].at(r.ra));
@@ -231,10 +234,54 @@ fn project_pose(rows: &mut [Row], state: &[SolverBody], delta: &mut [Change]) {
     }
 }
 
+pub(super) enum Fit {
+    Aligned,
+    Adjusted,
+    Rejected,
+}
+
+pub(super) fn fit_pose(contacts: &[Constraint], bodies: &mut [Body], dt: f64) -> Fit {
+    let state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
+    let mut delta = vec![Change::default(); bodies.len()];
+    let fall = |i: usize| {
+        if bodies[i].prescribed {
+            DVec3::ZERO
+        } else {
+            bodies[i].gravity * dt * dt
+        }
+    };
+    let mut rows: Vec<_> = contacts
+        .iter()
+        .map(|c| {
+            let load = (fall(c.pair.a) - fall(c.pair.b)).dot(c.normal);
+            Row::new(c, bodies, c.depth + load)
+        })
+        .collect();
+    // 只用假想下落筛选受压角点。不能强求不共面的所有棱端同时着地。
+    project_pose(&mut rows, &state, &mut delta, 16);
+    for (row, c) in rows.iter_mut().zip(contacts) {
+        row.target = c.depth;
+    }
+    rows.retain(|row| row.impulse > 0.);
+    if rows.is_empty() {
+        return Fit::Rejected;
+    }
+    if rows.iter().all(|r| r.target.abs() <= PENETRATION_M) {
+        return Fit::Aligned;
+    }
+    // 筛选后可能有刚体不再出现在任何行中，不能带入假想下落的残差。
+    delta.fill(Change::default());
+    if !bilateral(&mut rows, &state, &mut delta, CORRECTION_RESIDUAL_M) {
+        return Fit::Rejected;
+    }
+    apply_pose(bodies, delta);
+    Fit::Adjusted
+}
+
 pub(super) fn correct_pose(contacts: &[Constraint], bodies: &mut [Body], state: &[SolverBody]) {
     let mut delta = vec![Change::default(); bodies.len()];
     let mut rows = Vec::new();
-    for group in groups(contacts, bodies) {
+    for group in groups(contacts.iter().map(|c| c.pair), bodies) {
         if !group.iter().any(|&i| contacts[i].depth > PENETRATION_M) {
             continue;
         }
@@ -244,7 +291,7 @@ pub(super) fn correct_pose(contacts: &[Constraint], bodies: &mut [Body], state: 
             Row::new(c, bodies, c.depth)
         }));
         if !solve(&mut rows, state, &mut delta, CORRECTION_RESIDUAL_M) {
-            project_pose(&mut rows, state, &mut delta);
+            project_pose(&mut rows, state, &mut delta, SOLVER_ITERATIONS);
         }
 
         // 线性化的转角只用于分配位姿修正；用两侧真实锚点旋转后的距离消掉余量。
@@ -272,6 +319,10 @@ pub(super) fn correct_pose(contacts: &[Constraint], bodies: &mut [Body], state: 
             }
         }
     }
+    apply_pose(bodies, delta);
+}
+
+fn apply_pose(bodies: &mut [Body], delta: Vec<Change>) {
     for (b, ds) in bodies.iter_mut().zip(delta) {
         if ds.angular == DVec3::ZERO {
             b.pose.translation += ds.linear;
@@ -310,6 +361,166 @@ fn restore(
     })
 }
 
+// 平行承载面可能同时达到摩擦极限。只在逐点验证整组能共同滑行后采用锥边界解。
+fn slide_seed(
+    group: &[usize],
+    contacts: &mut [Constraint],
+    bodies: &[Body],
+    state: &[SolverBody],
+    delta: &mut [Change],
+    rows: &[Row],
+) -> bool {
+    let Some(base) = rows
+        .iter()
+        .find(|r| bodies[r.a].prescribed || bodies[r.b].prescribed)
+    else {
+        return false;
+    };
+    let n = if bodies[base.a].prescribed {
+        base.normal
+    } else {
+        -base.normal
+    };
+    if base.target <= SOLVER_DELTA_MPS
+        || !rows
+            .iter()
+            .any(|r| !bodies[r.a].prescribed && !bodies[r.b].prescribed)
+        || rows
+            .iter()
+            .any(|r| r.normal.cross(n).length_squared() > crate::precision::AXIS_MIN_LENGTH_SQ)
+    {
+        return false;
+    }
+    let dv = bodies[base.b].linear - bodies[base.a].linear;
+    let tangent = dv.reject_from_normalized(n) * base.normal.dot(n);
+    let speed = tangent.length();
+    let slip = speed - FRICTION * base.target;
+    if slip <= SOLVER_DELTA_MPS {
+        return false;
+    }
+    let along = tangent / speed;
+    let velocity = |i: usize, arm| {
+        if bodies[i].prescribed {
+            bodies[i].linear + slip * along
+        } else {
+            bodies[i].linear + bodies[i].angular.cross(arm)
+        }
+    };
+    let mut load: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let normal = r.normal - (FRICTION * r.normal.dot(n).signum()) * along;
+            let target = (velocity(r.a, r.ra) - velocity(r.b, r.rb)).dot(normal);
+            Row {
+                normal,
+                target,
+                ..*r
+            }
+        })
+        .collect();
+    if !solve(&mut load, state, delta, SOLVER_DELTA_MPS)
+        || !load.iter().all(|r| {
+            let after = |i: usize, arm| velocity(i, arm) + delta[i].at(arm);
+            after(r.a, r.ra).distance_squared(after(r.b, r.rb)) <= SOLVER_DELTA_MPS.powi(2)
+        })
+    {
+        return false;
+    }
+    for (&i, r) in group.iter().zip(&load) {
+        let c = &mut contacts[i];
+        c.j = r.impulse;
+        c.friction = (r.normal - c.normal) * c.j;
+    }
+    true
+}
+
+// 斜搭时沿各自法线先解会把静载变成相反的侧推。以抗重力方向分配载荷，
+// 再消除各点剩余的三轴相对速度；任一点超出真实摩擦锥都交回原解。
+fn gravity_seed(
+    group: &[usize],
+    contacts: &mut [Constraint],
+    bodies: &[Body],
+    state: &[SolverBody],
+    delta: &mut [Change],
+    rows: &[Row],
+) -> bool {
+    let indices = || rows.iter().flat_map(|r| [r.a, r.b]);
+    if group.len() < 3 || !indices().any(|i| bodies[i].prescribed) {
+        return false;
+    }
+    let Some(up) = indices()
+        .find(|&i| !bodies[i].prescribed)
+        .and_then(|i| (-bodies[i].gravity).try_normalize())
+    else {
+        return false;
+    };
+    if rows
+        .iter()
+        .all(|r| r.normal.cross(up).length_squared() <= crate::precision::AXIS_MIN_LENGTH_SQ)
+    {
+        return false;
+    }
+    if rows
+        .iter()
+        .any(|r| (1. + FRICTION * FRICTION) * r.normal.dot(up).powi(2) < 1.)
+    {
+        return slide_seed(group, contacts, bodies, state, delta, rows);
+    }
+    let velocity = |i: usize, arm| bodies[i].linear + bodies[i].angular.cross(arm);
+    let mut vertical: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let normal = up * r.normal.dot(up).signum();
+            let target = (velocity(r.a, r.ra) - velocity(r.b, r.rb)).dot(normal);
+            Row {
+                normal,
+                target,
+                ..*r
+            }
+        })
+        .collect();
+    if !solve(&mut vertical, state, delta, SOLVER_DELTA_MPS) {
+        return false;
+    }
+    let mut residual = Vec::with_capacity(3 * rows.len());
+    for r in &vertical {
+        if r.impulse <= SUPPORT_IMPULSE_NS {
+            return false;
+        }
+        let dv =
+            velocity(r.a, r.ra) - velocity(r.b, r.rb) + delta[r.a].at(r.ra) - delta[r.b].at(r.rb);
+        for normal in [DVec3::X, DVec3::Y, DVec3::Z] {
+            residual.push(Row {
+                normal,
+                target: dv.dot(normal),
+                ..*r
+            });
+        }
+    }
+    if !bilateral(&mut residual, state, delta, SOLVER_DELTA_MPS) {
+        return false;
+    }
+    let impulses = vertical
+        .iter()
+        .zip(residual.as_chunks::<3>().0)
+        .map(|(p, d)| p.normal * p.impulse + DVec3::new(d[0].impulse, d[1].impulse, d[2].impulse));
+    for (r, j) in rows.iter().zip(impulses.clone()) {
+        let n = j.dot(r.normal);
+        if n <= SUPPORT_IMPULSE_NS || (j - r.normal * n).length() > FRICTION * n {
+            return false;
+        }
+    }
+    for ((&i, r), j) in group.iter().zip(&vertical).zip(impulses) {
+        let c = &mut contacts[i];
+        c.j = j.dot(c.normal);
+        c.friction = j - c.normal * c.j;
+        let initial = r.normal * r.impulse;
+        delta[r.a].add(&state[r.a], r.ra, -initial);
+        delta[r.b].add(&state[r.b], r.rb, initial);
+    }
+    true
+}
+
 pub(super) fn seed(
     contacts: &mut [Constraint],
     bodies: &mut [Body],
@@ -327,7 +538,7 @@ pub(super) fn seed(
     }
     let mut delta = Vec::new();
     let mut rows = Vec::new();
-    for group in groups(contacts, bodies) {
+    for group in groups(contacts.iter().map(|c| c.pair), bodies) {
         if cached && contacts[group[0]].steady {
             delta.resize(bodies.len(), Change::default());
             for &i in &group {
@@ -368,6 +579,16 @@ pub(super) fn seed(
             continue;
         }
         delta.resize(bodies.len(), Change::default());
+        if contacts[group[0]].pair != contacts[*group.last().unwrap()].pair
+            && (duration.is_some()
+                || rows.iter().all(|r| {
+                    bodies[r.a].angular == DVec3::ZERO && bodies[r.b].angular == DVec3::ZERO
+                }))
+            && gravity_seed(&group, contacts, bodies, state, &mut delta, &rows)
+        {
+            commit(group, contacts, bodies, &mut delta, duration, chains);
+            continue;
+        }
         if !solve(&mut rows, state, &mut delta, SOLVER_DELTA_MPS) {
             continue;
         }

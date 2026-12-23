@@ -219,6 +219,7 @@ fn settle(bodies: &mut [Body]) -> Vec<ContactDiagnostic> {
         0.,
         &mut Report::Contacts(&mut events),
         None,
+        &mut settling::Loads::default(),
     );
     events
 }

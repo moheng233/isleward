@@ -329,6 +329,37 @@ pub(super) struct ContactPoint {
     pub depth: f64,
 }
 
+// 有符号的面间距只供试算位姿，不能把未落下的角作为冲量约束。
+pub(super) fn face_gaps(a: &Shape<'_>, b: &Shape<'_>, n: DVec3) -> Vec<ContactPoint> {
+    if a.shape.hull.is_some() || b.shape.hull.is_some() {
+        return Vec::new();
+    }
+    let na = a.box_face(n).0;
+    let nb = b.box_face(n).0;
+    if na.dot(nb) < 0.85 || na.dot(n) < 0.85 || nb.dot(n) < 0.85 {
+        return Vec::new();
+    }
+    let origin = a.pose.translation;
+    let u = n.any_orthonormal_vector();
+    let v = n.cross(u);
+    let left = a.clipped_face(n, origin, f64::NEG_INFINITY, u, v);
+    let right = b.clipped_face(-n, origin, f64::NEG_INFINITY, u, v);
+    let top = a.project(na, origin).1;
+    let bottom = b.project(nb, origin).0;
+    intersection(&left, &right)
+        .into_iter()
+        .map(|uv| {
+            let p = uv.x * u + uv.y * v;
+            let high = (top - p.dot(na)) / na.dot(n);
+            let low = (bottom - p.dot(nb)) / nb.dot(n);
+            ContactPoint {
+                point: origin + p + (high + low) * 0.5 * n,
+                depth: high - low,
+            }
+        })
+        .collect()
+}
+
 pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<ContactPoint> {
     let origin = a.pose.translation;
     let n = plane.normal;

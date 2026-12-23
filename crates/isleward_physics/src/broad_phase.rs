@@ -296,6 +296,43 @@ impl BroadPhase {
         }
     }
 
+    // 此时世界树对应刻末。只扫校正路径，不把真实速度再积分一次。
+    pub(crate) fn correction_pairs(
+        &self,
+        bodies: &[Body],
+        indices: &[usize],
+        paths: &[Body],
+        other_motion: f64,
+    ) -> Vec<Pair> {
+        let mut pairs = Vec::new();
+        let mut stats = Stats::default();
+        for (&a, path) in indices.iter().zip(paths) {
+            if path.prescribed {
+                continue;
+            }
+            let x = Sweep::new(path, path.linear, 1.);
+            let tree = self.local(a).surface();
+            let query = x.node(tree.bounds().unwrap()).expanded(other_motion);
+            self.any(query, |b| {
+                let y = match indices.binary_search(&b) {
+                    Ok(i) if !paths[i].prescribed && b <= a => return false,
+                    Ok(i) => Sweep::new(&paths[i], paths[i].linear, 1.),
+                    Err(_) => Sweep::new(&bodies[b], DVec3::ZERO, 0.),
+                };
+                Traversal {
+                    trees: [tree, self.local(b).surface()],
+                    sweeps: [&x, &y],
+                    bodies: (a, b),
+                    stats: &mut stats,
+                    output: &mut pairs,
+                }
+                .run();
+                false
+            });
+        }
+        pairs
+    }
+
     fn find_roots(&mut self) {
         if !self.indexed {
             self.publish();

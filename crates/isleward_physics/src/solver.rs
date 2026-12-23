@@ -14,6 +14,7 @@ use glam::{DMat3, DVec3};
 mod block;
 mod contact;
 mod debug;
+mod settling;
 mod support;
 #[cfg(test)]
 mod tests;
@@ -420,7 +421,40 @@ pub(crate) fn settle_character(
         0.,
         &mut Report::Off,
         Some((player, landings)),
+        &mut settling::Loads::default(),
     );
+}
+
+fn pair_contacts(
+    bodies: &[Body],
+    pair: Pair,
+    left: &LocalTree,
+    right: &LocalTree,
+    initial_dt: Option<f64>,
+    contacts: &mut Vec<Constraint>,
+) {
+    let a = &bodies[pair.a];
+    let b = &bodies[pair.b];
+    let sa = Shape::new(a.pose, &left.colliders()[pair.ca]);
+    let sb = Shape::new(b.pose, &right.colliders()[pair.cb]);
+    let plane = contact::contact_plane(&sa, &sb, a.linear - b.linear);
+    if plane.gap > RIGID_CONTACT_M {
+        return;
+    }
+    for contact::ContactPoint { point, depth } in manifold(&sa, &sb, &plane) {
+        let c = Constraint {
+            pair,
+            point,
+            normal: plane.normal,
+            depth,
+            j: 0.,
+            friction: DVec3::ZERO,
+            steady: initial_dt.is_some_and(|dt| support::was_still(a, b, point, dt)),
+        };
+        if !c.internal(bodies, left, right) {
+            contacts.push(c);
+        }
+    }
 }
 
 fn collect_contacts(
@@ -429,31 +463,10 @@ fn collect_contacts(
     contacts: &mut Vec<Constraint>,
     initial: bool,
 ) {
-    let duration = broad.supports.duration;
+    let initial_dt = initial.then_some(broad.supports.duration);
     contacts.clear();
     broad.for_each_contact_pair(bodies, 0., |pair, left, right| {
-        let a = &bodies[pair.a];
-        let b = &bodies[pair.b];
-        let sa = Shape::new(a.pose, &left.colliders()[pair.ca]);
-        let sb = Shape::new(b.pose, &right.colliders()[pair.cb]);
-        let plane = contact::contact_plane(&sa, &sb, a.linear - b.linear);
-        if plane.gap > RIGID_CONTACT_M {
-            return;
-        }
-        for contact::ContactPoint { point, depth } in manifold(&sa, &sb, &plane) {
-            let c = Constraint {
-                pair,
-                point,
-                normal: plane.normal,
-                depth,
-                j: 0.,
-                friction: DVec3::ZERO,
-                steady: initial && support::was_still(a, b, point, duration),
-            };
-            if !c.internal(bodies, left, right) {
-                contacts.push(c);
-            }
-        }
+        pair_contacts(bodies, pair, left, right, initial_dt, contacts);
     });
 }
 
@@ -463,10 +476,16 @@ fn solve_contacts(
     time: f64,
     report: &mut Report<'_>,
     mut actor: Option<(&mut Character, &mut [Landing])>,
+    loads: &mut settling::Loads,
 ) {
     let initial = actor.is_none() && time == 0.;
     let mut contacts = Vec::new();
     collect_contacts(broad, bodies, &mut contacts, initial);
+    let last = time >= broad.supports.duration;
+    if last && loads.fit(broad, bodies) {
+        broad.step_stats.contact_queries += 1;
+        collect_contacts(broad, bodies, &mut contacts, false);
+    }
     if contacts.is_empty() && actor.is_none() {
         if initial {
             broad.supports.clear();
@@ -512,6 +531,9 @@ fn solve_contacts(
             chains = support::Chains::default();
         }
         break;
+    }
+    if !last && actor.is_none() {
+        loads.record(&contacts);
     }
     for c in &contacts {
         let Pair { a, b, .. } = c.pair;
@@ -602,10 +624,11 @@ fn advance(
         body.sleeping = false;
         body.linear = body.linear_after_gravity(dt);
     }
+    let mut loads = settling::Loads::default();
     let mut time = 0.;
     loop {
         broad.step_stats.contact_queries += 1;
-        solve_contacts(broad, bodies, time, &mut report, None);
+        solve_contacts(broad, bodies, time, &mut report, None, &mut loads);
         if time >= dt {
             return Ok(());
         }

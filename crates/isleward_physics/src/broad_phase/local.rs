@@ -170,7 +170,7 @@ impl LocalTree {
         }
     }
 
-    pub(super) fn surface(&self) -> &Self {
+    pub(crate) fn surface(&self) -> &Self {
         let Some(cache) = &self.surface else {
             return self;
         };

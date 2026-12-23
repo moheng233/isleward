@@ -39,6 +39,78 @@ fn shallow_penetration_is_corrected_without_velocity_or_load() {
 }
 
 #[test]
+fn tilted_patch_reports_local_depth_in_both_orders() {
+    let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    floor.colliders = Arc::from([Collider::cuboid(DVec3::splat(-2.), DVec3::new(2., 2., 0.5))]);
+    let mut cube = body(2, DVec3::Z * 0.999, 100., DVec3::ZERO);
+    let angle: f64 = 0.001;
+    cube.pose.rotation = DQuat::from_rotation_y(angle);
+    cube.linear = -DVec3::Z;
+    for reverse in [false, true] {
+        let mut bodies = [floor.clone(), cube.clone()];
+        if reverse {
+            bodies.reverse();
+        }
+        let events = settle(&mut bodies);
+        assert_eq!(events.len(), 4, "{events:?}");
+        for event in events {
+            let x = event.point.x.signum() * 0.5;
+            let depth = 0.5 - cube.center().z + 0.5 * angle.cos() + x * angle.sin();
+            assert!(
+                (event.penetration - depth).abs() < 1e-12,
+                "{event:?} vs {depth}"
+            );
+            assert!((event.point.z - (0.5 - depth * 0.5)).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn eccentric_overlap_repairs_pose_not_momentum() {
+    for sign in [-1., 1.] {
+        let mut cube = body(2, DVec3::Z, 100., DVec3::ZERO);
+        let h = DVec3::splat(0.5);
+        cube.mass = Mass::cuboid(-h, h, 100.);
+        cube.pose.rotation = DQuat::from_rotation_y(0.01 * sign);
+        let post = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+        let mut bodies = [post, cube];
+        let start = bodies[1].center();
+        assert!(settle(&mut bodies).is_empty());
+        let [base, repaired] = &bodies;
+        let tilt = sign * repaired.pose.rotation.to_scaled_axis().y;
+        assert!((0.0..0.009).contains(&tilt), "{repaired:?}");
+        assert!((0.0..0.004).contains(&(repaired.center().z - start.z)));
+        assert!(!overlaps(
+            base.pose,
+            &base.colliders[0],
+            repaired.pose,
+            &repaired.colliders[0]
+        ));
+        assert_eq!(repaired.linear, DVec3::ZERO);
+        assert_eq!(repaired.angular, DVec3::ZERO);
+        assert_eq!(base.pose, Pose::IDENTITY);
+    }
+}
+
+#[test]
+fn free_pair_correction_rotates_about_mass_centres_without_moving_the_combined_centre() {
+    let mut bodies = [
+        body(1, DVec3::ZERO, 20., DVec3::ZERO),
+        body(2, DVec3::new(0.8, 0., 0.9999), 80., DVec3::ZERO),
+    ];
+    bodies[0].mass.center.x = -0.1;
+    let center = |pair: &[Body]| pair[0].center() * 0.2 + pair[1].center() * 0.8;
+    let start = center(&bodies);
+    assert!(settle(&mut bodies).is_empty());
+    assert!(center(&bodies).distance(start) < 1e-13);
+    for b in &bodies {
+        assert!(b.pose.rotation.to_scaled_axis().y > 1e-6, "{b:?}");
+        assert_eq!(b.angular, DVec3::ZERO);
+        assert_eq!(b.linear, DVec3::ZERO);
+    }
+}
+
+#[test]
 fn loaded_rest_tracks_the_moving_base_until_removal() {
     for sign in [-1., 1.] {
         let origin = DVec3::splat(sign * 1e6);
@@ -147,6 +219,59 @@ fn weak_gravity_does_not_cancel_slow_separation() {
     assert!(!bodies[1].sleeping);
     assert_eq!(bodies[1].linear.z, 3e-9 - DT * 1e-8);
     assert!(bodies[1].center().z > 1.);
+}
+
+#[test]
+fn reverse_pressure_chain_needs_a_loaded_path_and_balanced_tip_speed() {
+    const TOP: usize = 256;
+    const MID: usize = TOP / 2;
+    let mut bodies = vec![body(1, DVec3::ZERO, 0., DVec3::ZERO)];
+    let mut contacts = Vec::new();
+    for k in 1..=TOP {
+        let mut cargo = body(k as u64 + 1, DVec3::Z * k as f64, 1., -DVec3::Z * 9.81);
+        if k == MID {
+            let h = DVec3::new(512., 0.5, 0.5);
+            cargo.colliders = Arc::from([Collider::cuboid(-h, h)]);
+            cargo.mass = Mass::cuboid(-h, h, 1.);
+        }
+        bodies.push(cargo);
+        contacts.push(Constraint {
+            pair: Pair {
+                a: k - 1,
+                b: k,
+                ca: 0,
+                cb: 0,
+            },
+            point: DVec3::Z * (k as f64 - 0.5),
+            normal: DVec3::Z,
+            depth: 0.,
+            j: (TOP + 1 - k) as f64 * DT * 9.81,
+            friction: DVec3::ZERO,
+            steady: true,
+        });
+    }
+    let mut broad = BroadPhase::default();
+    broad.sync(&bodies, DT);
+    for (loaded, spin, supported) in [(true, 0., TOP), (false, 0., MID - 1), (true, 1e-14, 0)] {
+        let group: Vec<_> = (0..TOP).rev().collect();
+        let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
+        let mut chains = support::Chains::default();
+        chains.push(0, group);
+        contacts[MID - 1].j = if loaded {
+            (TOP + 1 - MID) as f64 * DT * 9.81
+        } else {
+            0.
+        };
+        bodies[MID].angular = spin * DVec3::Z;
+        chains.certify(&contacts, &bodies, &mut state, &broad);
+        for (k, s) in state.iter().enumerate().skip(1) {
+            assert_eq!(
+                matches!(s.rest, Rest::Chain(0)),
+                k <= supported,
+                "layer={k}"
+            );
+        }
+    }
 }
 
 #[test]

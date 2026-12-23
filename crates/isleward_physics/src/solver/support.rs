@@ -1,0 +1,255 @@
+use super::{
+    Body, BroadPhase, Collider, Constraint, DVec3, FRICTION, PENETRATION_M, REST_MIN_ARM_M,
+    REST_SLIP_MPS, Rest, SOLVER_DELTA_MPS, SUPPORT_IMPULSE_NS, SolverBody,
+};
+use crate::precision::HULL_MERGE_M;
+use std::{collections::HashMap, ops::Range, sync::Arc};
+
+type Key = [(u64, usize); 2];
+
+pub(super) fn still_relative_to(
+    body: &Body,
+    broad: &BroadPhase,
+    index: usize,
+    base: DVec3,
+    threshold: f64,
+) -> bool {
+    let speed = body.linear.distance(base);
+    if speed >= threshold || body.angular == DVec3::ZERO {
+        return speed < threshold;
+    }
+    let radius = broad
+        .local(index)
+        .bounds()
+        .unwrap()
+        .radius(body.mass.center);
+    speed + body.angular.length() * radius.max(REST_MIN_ARM_M) < threshold
+}
+
+#[derive(Default)]
+pub(super) struct Chains(Vec<(usize, Vec<usize>)>);
+
+impl Chains {
+    pub(super) fn base(
+        group: &[usize],
+        contacts: &[Constraint],
+        bodies: &[Body],
+        dt: f64,
+    ) -> Option<usize> {
+        if contacts[group[0]].pair == contacts[*group.last()?].pair {
+            return None;
+        }
+        let base = group.iter().find_map(|&i| {
+            let p = contacts[i].pair;
+            [p.a, p.b].into_iter().find(|&k| bodies[k].prescribed)
+        })?;
+        let velocity = bodies[base].linear;
+        for &i in group {
+            let c = &contacts[i];
+            if !c.steady || c.depth > PENETRATION_M {
+                return None;
+            }
+            for k in [c.pair.a, c.pair.b] {
+                let b = &bodies[k];
+                let expected = if b.prescribed {
+                    velocity
+                } else {
+                    velocity + dt * b.gravity
+                };
+                if b.angular != DVec3::ZERO || b.linear != expected {
+                    return None;
+                }
+            }
+        }
+        Some(base)
+    }
+
+    pub(super) fn push(&mut self, base: usize, group: Vec<usize>) {
+        self.0.push((base, group));
+    }
+
+    pub(super) fn certify(
+        self,
+        contacts: &[Constraint],
+        bodies: &[Body],
+        state: &mut [SolverBody],
+        broad: &BroadPhase,
+    ) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut heads = vec![usize::MAX; bodies.len()];
+        let mut links = Vec::new();
+        let mut stack = Vec::new();
+        for (base, group) in self.0 {
+            // 块初值不能证明静止。摩擦迭代后再核对整组的线性与角运动。
+            let settled = |k: usize| {
+                bodies[k].prescribed
+                    || (!matches!(state[k].rest, Rest::Moving)
+                        && still_relative_to(
+                            &bodies[k],
+                            broad,
+                            k,
+                            bodies[base].linear,
+                            SOLVER_DELTA_MPS,
+                        ))
+            };
+            if !group.iter().all(|&i| {
+                let p = contacts[i].pair;
+                settled(p.a) && settled(p.b)
+            }) {
+                continue;
+            }
+            for i in group {
+                let c = &contacts[i];
+                if c.j <= SUPPORT_IMPULSE_NS {
+                    continue;
+                }
+                let (a, b) = (c.pair.a, c.pair.b);
+                for (below, above, n) in [(a, b, c.normal), (b, a, -c.normal)] {
+                    if bodies[above].prescribed || n.dot(bodies[above].gravity) >= 0. {
+                        continue;
+                    }
+                    if bodies[below].prescribed {
+                        if !matches!(state[above].rest, Rest::Chain(_)) {
+                            state[above].rest = Rest::Chain(base);
+                            stack.push(above);
+                        }
+                    } else {
+                        links.push((above, heads[below]));
+                        heads[below] = links.len() - 1;
+                    }
+                }
+            }
+            while let Some(k) = stack.pop() {
+                let mut edge = heads[k];
+                while edge != usize::MAX {
+                    let (above, next) = links[edge];
+                    if !matches!(state[above].rest, Rest::Chain(_)) {
+                        state[above].rest = Rest::Chain(base);
+                        stack.push(above);
+                    }
+                    edge = next;
+                }
+            }
+        }
+    }
+}
+
+struct Patch {
+    shapes: [Arc<[Collider]>; 2],
+    range: Range<usize>,
+}
+
+struct Anchor {
+    local: [DVec3; 2],
+    normal: DVec3,
+    j: f64,
+    friction: DVec3,
+}
+
+#[derive(Default)]
+pub(crate) struct SupportCache {
+    pub(super) duration: f64,
+    patches: HashMap<Key, Patch>,
+    points: Vec<Anchor>,
+}
+
+pub(super) fn was_still(a: &Body, b: &Body, p: DVec3, dt: f64) -> bool {
+    let before = |body: &Body| {
+        let v = body.velocity_at(p);
+        if body.prescribed {
+            v
+        } else {
+            v - dt * body.gravity
+        }
+    };
+    before(a).distance_squared(before(b)) <= REST_SLIP_MPS.powi(2)
+}
+
+fn sides<'a>(c: &Constraint, bodies: &'a [Body]) -> (Key, [&'a Body; 2], f64) {
+    let p = c.pair;
+    let (a, b) = (&bodies[p.a], &bodies[p.b]);
+    let (i, k) = ((a.id, p.ca), (b.id, p.cb));
+    if a.id < b.id {
+        ([i, k], [a, b], 1.)
+    } else {
+        ([k, i], [b, a], -1.)
+    }
+}
+
+impl SupportCache {
+    pub(super) fn begin(&mut self, dt: f64) {
+        if self.duration != dt {
+            self.clear();
+            self.duration = dt;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.patches.clear();
+        self.points.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    pub(super) fn capture(&mut self, contacts: &[Constraint], bodies: &[Body]) {
+        self.clear();
+        for patch in contacts.chunk_by(|a, b| a.pair == b.pair) {
+            let (key, sides, sign) = sides(&patch[0], bodies);
+            if !patch.iter().all(|c| {
+                c.steady
+                    && c.j > SUPPORT_IMPULSE_NS
+                    && c.depth <= PENETRATION_M
+                    && sides[0]
+                        .velocity_at(c.point)
+                        .distance_squared(sides[1].velocity_at(c.point))
+                        <= REST_SLIP_MPS.powi(2)
+            }) {
+                continue;
+            }
+            let start = self.points.len();
+            self.points.extend(patch.iter().map(|c| Anchor {
+                local: sides.map(|b| b.pose.local(c.point)),
+                normal: sign * c.normal,
+                j: c.j,
+                friction: sign * c.friction,
+            }));
+            self.patches.insert(
+                key,
+                Patch {
+                    shapes: sides.map(|b| b.colliders.clone()),
+                    range: start..self.points.len(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn take(&mut self, c: &mut Constraint, bodies: &[Body]) -> bool {
+        if !c.steady || c.depth > PENETRATION_M {
+            return false;
+        }
+        let (key, sides, sign) = sides(c, bodies);
+        let Some(patch) = self.patches.get(&key) else {
+            return false;
+        };
+        if !(0..2).all(|i| Arc::ptr_eq(&sides[i].colliders, &patch.shapes[i])) {
+            return false;
+        }
+        let local = sides.map(|b| b.pose.local(c.point));
+        let Some(old) = self.points[patch.range.clone()].iter_mut().find(|p| {
+            p.j > 0.
+                && (0..2).all(|i| p.local[i].abs_diff_eq(local[i], HULL_MERGE_M))
+                && p.normal.dot(sign * c.normal) >= 1. - 8. * f64::EPSILON
+        }) else {
+            return false;
+        };
+        // 同一旧锚点至多匹配一次；切向量投影到本刻的摩擦圆盘。
+        c.j = std::mem::take(&mut old.j);
+        let t = sign * old.friction;
+        c.friction = (t - c.normal * t.dot(c.normal)).clamp_length_max(FRICTION * c.j);
+        true
+    }
+}

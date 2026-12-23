@@ -5,8 +5,75 @@ use std::sync::Arc;
 mod precision;
 mod sliding;
 
+#[test]
+fn coincident_edges_preserve_all_corners_under_roundoff() {
+    let deck = Collider::cuboid(DVec3::new(-2., -0.5, -0.0625), DVec3::new(2., 0.5, 0.0625));
+    let cube = Collider::cuboid(-DVec3::splat(0.5), DVec3::splat(0.5));
+    let a = Shape::new(
+        Pose {
+            translation: DVec3::Z * 0.0625,
+            ..Pose::IDENTITY
+        },
+        &deck,
+    );
+    for dx in [-1., 1.] {
+        for dy in [-1., 1.] {
+            let b = Shape::new(
+                Pose {
+                    translation: DVec3::new(dx * 1.5, 0., 0.625),
+                    rotation: DQuat::from_xyzw(
+                        dy * 4.114946225554055e-17,
+                        -dx * 1.9053546992097476e-18,
+                        0.,
+                        1.,
+                    ),
+                },
+                &cube,
+            );
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let plane = contact::contact_plane(first, second, DVec3::ZERO);
+                let points = manifold(first, second, &plane);
+                assert_eq!(points.len(), 4, "{points:?}");
+                for x in [1., 2.] {
+                    for y in [-0.5, 0.5] {
+                        assert!(
+                            points
+                                .iter()
+                                .any(|p| p.point.abs_diff_eq(DVec3::new(dx * x, y, 0.125), EPS))
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 const EPS: f64 = 1e-10;
 const SKIN: f64 = 1e-8;
+
+#[test]
+fn changing_edges_follow_the_support_normal_not_the_world_frame() {
+    let mut deck = body(1, DVec3::ZERO, 1., DVec3::ZERO);
+    let angle: f64 = 5e-8;
+    let height = (1. + angle.cos() + angle.sin()) * 0.5;
+    let mut top = body(2, height * DVec3::Z, 1., DVec3::ZERO);
+    top.pose.rotation = DQuat::from_rotation_y(-angle);
+    deck.colliders = Arc::from([Collider::cuboid(
+        DVec3::new(-2., -1., -0.5),
+        DVec3::new(2., 1., 0.5),
+    )]);
+    deck.angular = DVec3::Y * 0.229;
+    let next =
+        |a: &Body, b: &Body| safe_interval(a, &a.colliders[0], b, &b.colliders[0], crate::DT);
+    top.angular = deck.angular;
+    assert_eq!(next(&deck, &top), crate::DT);
+    assert_eq!(next(&top, &deck), crate::DT);
+    top.angular.y += 0.01;
+    for t in [next(&deck, &top), next(&top, &deck)] {
+        let crossing = angle / 0.01;
+        assert!((crossing * 0.999..=crossing + 1e-14).contains(&t), "t={t}");
+    }
+}
 
 fn body(id: u64, translation: DVec3, mass: f64, gravity: DVec3) -> Body {
     Body {

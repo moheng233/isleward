@@ -116,6 +116,7 @@ pub struct BroadPhase {
     pairs: Vec<Pair>,
     stats: Stats,
     pub(crate) step_stats: StepStats,
+    pub(crate) supports: crate::solver::SupportCache,
 }
 
 impl BroadPhase {

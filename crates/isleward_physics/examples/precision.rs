@@ -30,12 +30,14 @@ fn stack(layers: u64, top_ratio: f64) -> Result<(), String> {
     let mut solves = 0;
     let mut capped = 0;
     let mut rows = 0;
+    let mut warm_rows = 0;
     let mut peak_delta = 0_f64;
     let mut peak_limit = 0_f64;
     for _ in 0..HZ {
         for s in broad.step_with_convergence(&mut bodies, DT)? {
             solves += 1;
             rows += s.constraints * s.iterations;
+            warm_rows += s.warm_rows;
             if s.stopped_by_delta {
                 peak_delta = peak_delta.max(s.max_normal_error_mps);
             } else {
@@ -46,7 +48,7 @@ fn stack(layers: u64, top_ratio: f64) -> Result<(), String> {
     }
     let top_z = bodies[layers as usize].center().z;
     println!(
-        r#"{{"layers":{layers},"top_ratio":{top_ratio},"ticks":{HZ},"solves":{solves},"at_limit":{capped},"row_visits":{rows},"delta_exit_peak_normal_error_mps":{peak_delta:e},"limit_exit_peak_normal_error_mps":{peak_limit:e},"top_z_m":{top_z}}}"#
+        r#"{{"layers":{layers},"top_ratio":{top_ratio},"ticks":{HZ},"solves":{solves},"at_limit":{capped},"row_visits":{rows},"warm_rows":{warm_rows},"delta_exit_peak_normal_error_mps":{peak_delta:e},"limit_exit_peak_normal_error_mps":{peak_limit:e},"top_z_m":{top_z}}}"#
     );
     Ok(())
 }

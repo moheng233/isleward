@@ -11,11 +11,14 @@ use crate::{
 };
 use glam::{DMat3, DVec3};
 
+mod block;
 mod contact;
+mod support;
 #[cfg(test)]
 mod tests;
 
-use contact::{Shape, manifold, separation};
+use contact::{AxisSource, Shape, manifold, separation};
+pub(crate) use support::SupportCache;
 
 const FRICTION: f64 = 0.65;
 const REST_FRICTION_LIMIT: f64 = FRICTION * (1. - 4. * f64::EPSILON);
@@ -37,6 +40,7 @@ pub struct ContactDiagnostic {
 pub struct SolveDiagnostic {
     pub time: f64,
     pub constraints: usize,
+    pub warm_rows: usize,
     pub iterations: usize,
     pub stopped_by_delta: bool,
     pub last_delta_mps: f64,
@@ -69,23 +73,52 @@ fn orbital_speed(body: &Body, c: &Collider) -> f64 {
 }
 
 // 已承载的整盒没有其他叶来报告下一条棱落地。边在当前分离轴上的投影过零即换棱。
-fn box_transition(b: &Body, c: &Collider, normal: DVec3, horizon: f64) -> f64 {
-    if c.hull.is_some() || b.angular == DVec3::ZERO {
+fn box_transition(
+    b: &Body,
+    c: &Collider,
+    other: &Body,
+    normal: DVec3,
+    crossing: Option<(DVec3, DVec3)>,
+    horizon: f64,
+) -> f64 {
+    let relative = b.angular - other.angular;
+    if c.hull.is_some() || relative == DVec3::ZERO {
         return horizon;
     }
-    let speed = b.angular.length();
-    let axis = b.angular / speed;
+    let speed = relative.length();
+    let axis = relative / speed;
     let rotation = DMat3::from_quat(b.pose.rotation);
     let side = c.max - c.min;
     let mut limit = horizon;
     for i in 0..3 {
         let edge = rotation.col(i);
-        let height = normal.dot(edge);
-        if height.abs() * side[i] <= MANIFOLD_MARGIN_M {
+        if normal.dot(edge).abs() * side[i] <= MANIFOLD_MARGIN_M {
             continue;
         }
+        // 棱轴换向取混合积的零点：(a×b)·e = b·(e×a)，避免冻结或微分归一化的叉积。
+        let (normal, edge) = match crossing {
+            Some((own, opposite)) => (opposite, edge.cross(own)),
+            None => (normal, edge),
+        };
+        let height = normal.dot(edge);
         let rate = normal.dot(axis.cross(edge));
-        if height.abs() > speed * limit {
+        if height == 0. || height.abs() > speed * limit {
+            continue;
+        }
+        if other.angular != DVec3::ZERO && b.angular != DVec3::ZERO {
+            // h = n·e，h' = n·(Δω × e)。两侧异轴转动时用二阶下界，不能把法线冻结在世界系。
+            let curve = speed * (other.angular.length() + b.angular.length());
+            let closing = -rate * speed * height.signum();
+            let distance = height.abs();
+            if distance <= (closing + 0.5 * curve * limit) * limit {
+                let root = (closing * closing + 2. * curve * distance).sqrt();
+                let t = if closing >= 0. {
+                    2. * distance / (root + closing)
+                } else {
+                    (root - closing) / curve
+                };
+                limit = limit.min(t);
+            }
             continue;
         }
         // Rodrigues 投影以 tan(θ/2) 为变量，取首次过零的正根。
@@ -124,8 +157,15 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
             // 既有接触已解法向速度，转动会改变支撑面，不能沿用到整个余程。
             let feature = (ca.max - ca.min).min(cb.max - cb.min).min_element();
             let limit = horizon.min(feature * 0.125 / spin);
-            let limit = box_transition(a, ca, plane.normal, limit);
-            return box_transition(b, cb, plane.normal, limit);
+            let n = plane.normal;
+            return match plane.source {
+                AxisSource::FirstFace => box_transition(b, cb, a, n, None, limit),
+                AxisSource::SecondFace => box_transition(a, ca, b, n, None, limit),
+                AxisSource::Edges(ea, eb) => {
+                    let limit = box_transition(a, ca, b, n, Some((ea, eb)), limit);
+                    box_transition(b, cb, a, n, Some((eb, ea)), limit)
+                }
+            };
         }
         let closing = relative.dot(plane.normal) + spin;
         if closing <= 0. {
@@ -174,6 +214,7 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
 enum Rest {
     Unloaded,
     Supported(usize),
+    Chain(usize),
     Moving,
 }
 
@@ -221,6 +262,7 @@ struct Constraint {
     depth: f64,
     j: f64,
     friction: DVec3,
+    steady: bool,
 }
 
 impl Constraint {
@@ -357,14 +399,14 @@ pub(crate) fn settle_character(
     );
 }
 
-fn solve_contacts(
+fn collect_contacts(
     broad: &mut BroadPhase,
-    bodies: &mut [Body],
-    time: f64,
-    report: &mut Report<'_>,
-    mut actor: Option<(&mut Character, &mut [Landing])>,
+    bodies: &[Body],
+    contacts: &mut Vec<Constraint>,
+    initial: bool,
 ) {
-    let mut contacts = Vec::new();
+    let duration = broad.supports.duration;
+    contacts.clear();
     broad.for_each_contact_pair(bodies, 0., |pair, left, right| {
         let a = &bodies[pair.a];
         let b = &bodies[pair.b];
@@ -374,24 +416,43 @@ fn solve_contacts(
         if plane.gap > RIGID_CONTACT_M {
             return;
         }
-        for point in manifold(&sa, &sb, &plane) {
+        for contact::ContactPoint { point, depth } in manifold(&sa, &sb, &plane) {
             let c = Constraint {
                 pair,
                 point,
                 normal: plane.normal,
-                depth: (-plane.gap).max(0.),
+                depth,
                 j: 0.,
                 friction: DVec3::ZERO,
+                steady: initial && support::was_still(a, b, point, duration),
             };
             if !c.internal(bodies, left, right) {
                 contacts.push(c);
             }
         }
     });
+}
+
+fn solve_contacts(
+    broad: &mut BroadPhase,
+    bodies: &mut [Body],
+    time: f64,
+    report: &mut Report<'_>,
+    mut actor: Option<(&mut Character, &mut [Landing])>,
+) {
+    let initial = actor.is_none() && time == 0.;
+    let mut contacts = Vec::new();
+    collect_contacts(broad, bodies, &mut contacts, initial);
     if contacts.is_empty() && actor.is_none() {
+        if initial {
+            broad.supports.clear();
+        }
         return;
     }
     let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
+    let history = initial.then_some(&mut broad.supports);
+    let mut chains = support::Chains::default();
+    let warm_rows = block::seed(&mut contacts, bodies, &state, history, &mut chains);
     for iteration in 1..=SOLVER_ITERATIONS {
         let mut max_delta_mps: f64 = 0.;
         if let Some((player, landings)) = &mut actor {
@@ -410,6 +471,7 @@ fn solve_contacts(
             buffer.push(SolveDiagnostic {
                 time,
                 constraints: contacts.len(),
+                warm_rows,
                 iterations: iteration,
                 stopped_by_delta,
                 last_delta_mps: max_delta_mps,
@@ -418,6 +480,12 @@ fn solve_contacts(
                     .map(|c| c.normal_error_mps(bodies))
                     .fold(0., f64::max),
             });
+        }
+        if initial {
+            broad.supports.capture(&contacts, bodies);
+        }
+        if !stopped_by_delta {
+            chains = support::Chains::default();
         }
         break;
     }
@@ -439,47 +507,28 @@ fn solve_contacts(
         }
         c.collect_rest(bodies, &mut state);
     }
+    chains.certify(&contacts, bodies, &mut state, broad);
     for (i, solved) in state.iter().enumerate() {
-        let Rest::Supported(k) = solved.rest else {
-            continue;
+        let (k, threshold) = match solved.rest {
+            Rest::Supported(k) => (k, REST_SURFACE_MPS),
+            Rest::Chain(k) => (k, SOLVER_DELTA_MPS),
+            _ => continue,
         };
         let base = bodies[k].linear;
         let body = &mut bodies[i];
-        let relative = body.linear.distance(base);
-        if relative >= REST_SURFACE_MPS {
-            continue;
-        }
-        // 规定运动基座只平移。局部包围半径给出所有表面点的相对速率上界。
-        let radius = broad.local(i).bounds().unwrap().radius(body.mass.center);
-        if relative + body.angular.length() * radius.max(REST_MIN_ARM_M) < REST_SURFACE_MPS {
+        if support::still_relative_to(body, broad, i, base, threshold) {
             body.linear = base;
             body.sleeping = true;
             body.angular = DVec3::ZERO;
         }
     }
-    if contacts.iter().all(|c| c.depth <= PENETRATION_M) {
-        return;
-    }
-    let mut shift = vec![DVec3::ZERO; bodies.len()];
     for _ in 0..SOLVER_ITERATIONS {
-        let mut changed = false;
-        for c in &contacts {
-            let Pair { a, b, .. } = c.pair;
-            let remaining = c.depth - (shift[b] - shift[a]).dot(c.normal);
-            if remaining <= CORRECTION_RESIDUAL_M {
-                continue;
-            }
-            let d = c.normal * (remaining / (state[a].inv_mass + state[b].inv_mass));
-            shift[a] -= d * state[a].inv_mass;
-            shift[b] += d * state[b].inv_mass;
-            changed = true;
-        }
-        if !changed {
+        if !contacts.iter().any(|c| c.depth > PENETRATION_M) {
             break;
         }
-    }
-    for (b, ds) in bodies.iter_mut().zip(shift) {
-        b.pose.translation += ds;
+        block::correct_pose(&contacts, bodies, &state);
+        broad.step_stats.contact_queries += 1;
+        collect_contacts(broad, bodies, &mut contacts, false);
     }
 }
 
@@ -515,11 +564,13 @@ fn advance(
         return Ok(());
     }
     if bodies.iter().all(|b| b.prescribed) {
+        broad.supports.clear();
         for b in bodies {
             integrate(b, dt);
         }
         return Ok(());
     }
+    broad.supports.begin(dt);
     for body in bodies.iter_mut() {
         body.sleeping = false;
         body.linear = body.linear_after_gravity(dt);

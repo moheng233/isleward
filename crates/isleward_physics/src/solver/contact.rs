@@ -1,7 +1,7 @@
 use super::{Collider, DVec3, Pose};
 use crate::precision::{
     AXIS_CLOSING_MPS, AXIS_MIN_LENGTH_SQ, AXIS_TIE_DEPTH_M, EDGE_DET_MIN_M2, HULL_MERGE_M,
-    MANIFOLD_MARGIN_M, RIGID_CONTACT_M,
+    MANIFOLD_MARGIN_M, PENETRATION_M, RIGID_CONTACT_M,
 };
 use glam::{DMat3, DVec2};
 
@@ -43,6 +43,20 @@ impl<'a> Shape<'a> {
 
     pub(super) fn gap_on(&self, other: &Self, axis: DVec3) -> f64 {
         other.project(axis, self.pose.translation).0 - self.project(axis, self.pose.translation).1
+    }
+
+    fn surface_height(&self, origin: DVec3, p: DVec3, n: DVec3, support: f64) -> f64 {
+        let mut height = support;
+        self.normals(|axis| {
+            let cosine = axis.dot(n);
+            if cosine * cosine < AXIS_MIN_LENGTH_SQ {
+                return;
+            }
+            let (lo, hi) = self.project(axis, origin);
+            let limit = if cosine > 0. { hi } else { lo };
+            height = height.min((limit - p.dot(axis)) / cosine);
+        });
+        height
     }
 
     fn box_face(&self, normal: DVec3) -> (DVec3, f64) {
@@ -135,9 +149,17 @@ impl<'a> Shape<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum AxisSource {
+    FirstFace,
+    SecondFace,
+    Edges(DVec3, DVec3),
+}
+
 pub(super) struct Plane {
     pub gap: f64,
     pub normal: DVec3,
+    pub source: AxisSource,
 }
 
 pub(super) fn separation(a: &Shape<'_>, b: &Shape<'_>) -> Plane {
@@ -155,10 +177,10 @@ pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Pla
     if sa.max(sb) <= MANIFOLD_MARGIN_M {
         return best;
     }
-    let (normal, span) = if sa > sb {
-        (na, b.box_face(na).1)
+    let (normal, span, source) = if sa > sb {
+        (na, b.box_face(na).1, AxisSource::FirstFace)
     } else {
-        (nb, a.box_face(nb).1)
+        (nb, a.box_face(nb).1, AxisSource::SecondFace)
     };
     if span > MANIFOLD_MARGIN_M {
         return best;
@@ -167,7 +189,11 @@ pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Pla
     if (gap - best.gap).abs() > MANIFOLD_MARGIN_M {
         return best;
     }
-    Plane { gap, normal }
+    Plane {
+        gap,
+        normal,
+        source,
+    }
 }
 
 fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
@@ -175,8 +201,9 @@ fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
     let mut best = Plane {
         gap: f64::NEG_INFINITY,
         normal: DVec3::ZERO,
+        source: AxisSource::FirstFace,
     };
-    let mut consider = |gap: f64, normal: DVec3| {
+    let mut consider = |gap: f64, normal: DVec3, source| {
         // 已解支撑上的舍入残速不能让共棱擦过变成迎面撞击。
         let separating = |d: f64, n: DVec3| {
             (-AXIS_TIE_DEPTH_M..=RIGID_CONTACT_M).contains(&d) && closing.dot(n) <= AXIS_CLOSING_MPS
@@ -187,10 +214,14 @@ fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
             (separating(gap, normal), gap) > (separating(best.gap, best.normal), best.gap)
         };
         if replace {
-            best = Plane { gap, normal };
+            best = Plane {
+                gap,
+                normal,
+                source,
+            };
         }
     };
-    let mut test = |axis: DVec3| {
+    let mut test = |axis: DVec3, source| {
         let len = axis.length_squared();
         if len < AXIS_MIN_LENGTH_SQ {
             return;
@@ -198,18 +229,33 @@ fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
         let axis = axis / len.sqrt();
         let (amin, amax) = a.project(axis, origin);
         let (bmin, bmax) = b.project(axis, origin);
-        consider(bmin - amax, axis);
-        consider(amin - bmax, -axis);
+        consider(bmin - amax, axis, source);
+        consider(amin - bmax, -axis, source);
     };
-    a.normals(&mut test);
-    b.normals(&mut test);
-    a.edges(|ea| b.edges(|eb| test(ea.cross(eb))));
+    a.normals(|n| test(n, AxisSource::FirstFace));
+    b.normals(|n| test(n, AxisSource::SecondFace));
+    a.edges(|ea| b.edges(|eb| test(ea.cross(eb), AxisSource::Edges(ea, eb))));
     best
 }
 
 fn convex_hull(mut points: Vec<DVec2>) -> Vec<DVec2> {
     points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
-    points.dedup_by(|a, b| a.abs_diff_eq(*b, HULL_MERGE_M));
+    // 同一角的两个交点可能相差一个 ULP，按 x 排序后中间还会夹着另一端的角。
+    let mut count = 0;
+    for i in 0..points.len() {
+        let p = points[i];
+        if points[..count]
+            .iter()
+            .rev()
+            .take_while(|q| p.x - q.x <= HULL_MERGE_M)
+            .any(|q| (p.y - q.y).abs() <= HULL_MERGE_M)
+        {
+            continue;
+        }
+        points[count] = p;
+        count += 1;
+    }
+    points.truncate(count);
     if points.len() <= 2 {
         return points;
     }
@@ -277,7 +323,13 @@ fn intersection(a: &[DVec2], b: &[DVec2]) -> Vec<DVec2> {
     convex_hull(points)
 }
 
-pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<DVec3> {
+#[derive(Debug)]
+pub(super) struct ContactPoint {
+    pub point: DVec3,
+    pub depth: f64,
+}
+
+pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<ContactPoint> {
     let origin = a.pose.translation;
     let n = plane.normal;
     let u = n.any_orthonormal_vector();
@@ -296,8 +348,8 @@ pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<DVec3
     };
     let face_a = feature(a, n, bottom);
     let face_b = feature(b, -n, -top);
-    let z = (top + bottom) * 0.5;
     let mut patch = intersection(&face_a, &face_b);
+    let local_depth = depth > PENETRATION_M && !patch.is_empty();
     if patch.is_empty() {
         // 容差内的擦边接触可能只剩一对互不覆盖的点。
         let mut shortest = f64::INFINITY;
@@ -314,6 +366,20 @@ pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<DVec3
     }
     patch
         .into_iter()
-        .map(|p| origin + u * p.x + v * p.y + n * z)
+        .filter_map(|p| {
+            let offset = u * p.x + v * p.y;
+            let (high, low) = if local_depth {
+                (
+                    a.surface_height(origin, offset, n, top),
+                    -b.surface_height(origin, offset, -n, -bottom),
+                )
+            } else {
+                (top, bottom)
+            };
+            (low - high <= RIGID_CONTACT_M).then_some(ContactPoint {
+                point: origin + u * p.x + v * p.y + n * ((high + low) * 0.5),
+                depth: (high - low).max(0.),
+            })
+        })
         .collect()
 }

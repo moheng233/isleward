@@ -9,6 +9,9 @@ use crate::{
     broad_phase::{BlockTree, LocalTree},
 };
 
+mod plane;
+use plane::GridPlane;
+
 #[derive(Clone)]
 pub struct Geometry {
     mass: Mass,
@@ -187,29 +190,46 @@ pub fn cell_colliders(cell: IVec3, symbol: Symbol) -> Vec<Collider> {
         let min = cell_meters(cell);
         return vec![Collider::cuboid(min, min + DVec3::splat(CELL))];
     }
-    let template = &SHAPE_TEMPLATES[symbol.shape() as usize];
-    if template.triangles.is_empty() {
-        return Vec::new();
+    static PIECES: [OnceLock<Box<[Collider]>>; voxel::MAX_SHAPES] =
+        [const { OnceLock::new() }; voxel::MAX_SHAPES];
+    let id = symbol.shape() as usize;
+    let pieces = PIECES[id].get_or_init(|| {
+        let template = &SHAPE_TEMPLATES[id];
+        if template.triangles.is_empty() {
+            return Box::default();
+        }
+        let shape = Shape::from_u8(id as u8).expect("已注册形状");
+        if is_inner_corner(shape) {
+            return Box::new(
+                inner_corner_parts(shape, template).map(|t| collider_from_triangles(&t)),
+            );
+        }
+        Box::new([collider_from_triangles(&template.triangles)])
+    });
+    let mut out = pieces.to_vec();
+    if cell != IVec3::ZERO {
+        let offset = cell_meters(cell);
+        for c in &mut out {
+            c.min += offset;
+            c.max += offset;
+            for p in &mut Arc::make_mut(c.hull.as_mut().unwrap()).vertices {
+                *p += offset;
+            }
+        }
     }
-    let shape = Shape::from_u8(symbol.shape()).expect("已注册形状");
-    if is_inner_corner(shape) {
-        return inner_corner_colliders(cell, shape, template);
-    }
-    vec![collider_from_triangles(cell, &template.triangles)]
+    out
 }
 
-fn collider_from_triangles(cell: IVec3, triangles: &[TemplateTriangle]) -> Collider {
-    const NORMAL_MERGE: f64 = 1e-12;
-    let offset = cell_meters(cell);
+fn collider_from_triangles(triangles: &[TemplateTriangle]) -> Collider {
     let mut vertices = Vec::<DVec3>::new();
-    let mut normals = Vec::<DVec3>::new();
-    let mut edge_faces: HashMap<(usize, usize), Vec<DVec3>> = HashMap::new();
+    let mut planes = Vec::new();
+    let mut edge_faces = HashMap::new();
     let mut min = DVec3::splat(f64::INFINITY);
     let mut max = DVec3::splat(f64::NEG_INFINITY);
     for triangle in triangles {
         let mut ids = [0usize; 3];
         for (i, vertex) in triangle.vertices.iter().enumerate() {
-            let p = offset + DVec3::from(*vertex) * CELL;
+            let p = DVec3::from(*vertex) * CELL;
             let id = vertices.iter().position(|q| *q == p).unwrap_or_else(|| {
                 vertices.push(p);
                 vertices.len() - 1
@@ -218,24 +238,20 @@ fn collider_from_triangles(cell: IVec3, triangles: &[TemplateTriangle]) -> Colli
             min = min.min(p);
             max = max.max(p);
         }
-        let normal = DVec3::from(triangle.normal()).normalize_or_zero();
-        if !normals.iter().any(|n| n.abs_diff_eq(normal, NORMAL_MERGE)) {
-            normals.push(normal);
+        let plane = GridPlane::of(IVec3::ZERO, triangle);
+        if !planes.contains(&plane) {
+            planes.push(plane);
         }
         for &(a, b) in &[(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
             let edge = if a < b { (a, b) } else { (b, a) };
-            edge_faces.entry(edge).or_default().push(normal);
+            let (first, crease, count) = edge_faces.entry(edge).or_insert((plane, false, 0));
+            *crease |= *first != plane;
+            *count += 1;
         }
     }
     let mut edges: Vec<(usize, usize)> = edge_faces
         .into_iter()
-        .filter_map(|(edge, faces)| {
-            (faces.len() <= 1
-                || faces[1..]
-                    .iter()
-                    .any(|normal| !normal.abs_diff_eq(faces[0], NORMAL_MERGE)))
-            .then_some(edge)
-        })
+        .filter_map(|(edge, (_, crease, count))| (crease || count == 1).then_some(edge))
         .collect();
     edges.sort_unstable();
     Collider {
@@ -243,21 +259,10 @@ fn collider_from_triangles(cell: IVec3, triangles: &[TemplateTriangle]) -> Colli
         max,
         hull: Some(Arc::new(Hull {
             vertices: vertices.into_boxed_slice(),
-            normals: normals.into_boxed_slice(),
+            normals: planes.into_iter().map(GridPlane::normal).collect(),
             edges: edges.into_boxed_slice(),
         })),
     }
-}
-
-fn inner_corner_colliders(
-    cell: IVec3,
-    shape: Shape,
-    template: &voxel::ShapeTemplate,
-) -> Vec<Collider> {
-    inner_corner_parts(shape, template)
-        .into_iter()
-        .map(|triangles| collider_from_triangles(cell, &triangles))
-        .collect()
 }
 
 fn inner_corner_parts(shape: Shape, template: &voxel::ShapeTemplate) -> [Vec<TemplateTriangle>; 2] {

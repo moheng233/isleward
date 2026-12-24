@@ -1,5 +1,5 @@
 use super::{Body, Change, DVec3, Load, Row, SOLVER_DELTA_MPS, SolverBody};
-use crate::precision::REST_MIN_ARM_M;
+use crate::precision::{REST_MIN_ARM_M, TANGENT_MPS};
 use glam::{DMat2, DVec2};
 use std::collections::BTreeMap;
 
@@ -13,6 +13,7 @@ struct Port {
 struct Node {
     pending: usize,
     outlets: Vec<Port>,
+    pressure: f64,
     incoming: Load,
 }
 
@@ -68,7 +69,9 @@ pub(super) fn solve(
     for (i, r) in rows.iter().enumerate() {
         for k in [r.a, r.b] {
             let b = &bodies[k];
-            if b.angular != DVec3::ZERO || (b.linear - origin).cross(axis) != DVec3::ZERO {
+            if b.angular != DVec3::ZERO
+                || (b.linear - origin).cross(axis).length_squared() > TANGENT_MPS.powi(2)
+            {
                 return None;
             }
         }
@@ -93,26 +96,32 @@ pub(super) fn solve(
         nodes.entry(to).or_default().pending += 1;
     }
     let mut ready = Vec::new();
-    let mut momentum = 0.;
+    let mut momentum = DVec3::ZERO;
     let mut mass = 0.;
     for (&i, node) in &nodes {
         if node.pending == 0 {
             ready.push(i);
         }
         mass += bodies[i].mass.kg;
-        momentum += bodies[i].mass.kg * (bodies[i].linear - origin).dot(axis);
+        momentum += bodies[i].mass.kg * (bodies[i].linear - origin);
     }
+    // 先移入近似质心系再算小量，避免重载体的动量相减把误差集中在链端。
+    let (reference, correction) = if prescribed {
+        (origin, DVec3::ZERO)
+    } else {
+        let reference = origin + momentum / mass;
+        let residual = nodes
+            .keys()
+            .map(|&i| bodies[i].mass.kg * (bodies[i].linear - reference))
+            .sum::<DVec3>();
+        (reference, residual / mass)
+    };
     let mut visited = 0;
     while let Some(i) = ready.pop() {
         visited += 1;
         let node = nodes.get_mut(&i).unwrap();
-        let v = (bodies[i].linear - origin).dot(axis);
-        let dv = if prescribed {
-            v
-        } else {
-            (mass * v - momentum) / mass
-        };
-        let total = node.incoming.impulse.dot(axis) + bodies[i].mass.kg * dv;
+        let dv = (bodies[i].linear - reference - correction).dot(axis);
+        let total = node.pressure + bodies[i].mass.kg * dv;
         let moment = plane(axis.cross(node.incoming.torque));
         if !node.outlets.is_empty() && !node.distribute(total, moment, rows) {
             return None;
@@ -129,6 +138,7 @@ pub(super) fn solve(
             };
             outgoing.add(here, j);
             let next = nodes.get_mut(&port.to).unwrap();
+            next.pressure += r.impulse;
             next.incoming.add(there, j);
             next.pending -= 1;
             if next.pending == 0 {
@@ -143,11 +153,7 @@ pub(super) fn solve(
         return None;
     }
     // 受压图的原变量是同一平移速度。分体累加舍入后的 Δv 会在余程制造二次闭合。
-    let common = if prescribed {
-        origin
-    } else {
-        origin + axis * (momentum / mass)
-    };
+    let common = reference + correction;
     let after = |i: usize, arm| bodies[i].linear + delta[i].at(arm);
     let valid = |i: usize, arm: DVec3| {
         let d = delta[i];

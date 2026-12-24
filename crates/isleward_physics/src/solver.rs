@@ -16,6 +16,7 @@ mod block;
 mod contact;
 mod debug;
 mod events;
+mod friction;
 mod settling;
 mod support;
 #[cfg(test)]
@@ -558,9 +559,10 @@ fn solve_active(
         &mut chains,
         sample.as_deref_mut(),
     );
-    if let Some(s) = sample {
+    if let Some(s) = &mut sample {
         s.seeded(&contacts, bodies);
     }
+    let mut groups = None;
     for iteration in 1..=SOLVER_ITERATIONS {
         let mut max_delta_mps: f64 = 0.;
         if let Some((player, landings)) = &mut actor {
@@ -568,8 +570,21 @@ fn solve_active(
                 max_delta_mps = max_delta_mps.max(c.solve(player, bodies));
             }
         }
-        for c in &mut contacts {
-            max_delta_mps = max_delta_mps.max(c.solve(bodies, &state));
+        if actor.is_none() && friction::window(iteration) {
+            let islands = groups
+                .get_or_insert_with(|| block::groups(contacts.iter().map(|c| c.pair), bodies));
+            max_delta_mps = friction::sweep(
+                islands,
+                &mut contacts,
+                bodies,
+                &state,
+                iteration,
+                sample.as_deref_mut(),
+            );
+        } else {
+            for c in &mut contacts {
+                max_delta_mps = max_delta_mps.max(c.solve(bodies, &state));
+            }
         }
         let stopped_by_delta = max_delta_mps < SOLVER_DELTA_MPS;
         if !stopped_by_delta && iteration != SOLVER_ITERATIONS {

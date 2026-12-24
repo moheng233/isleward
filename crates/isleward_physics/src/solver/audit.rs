@@ -33,6 +33,7 @@ pub enum AttemptKind {
     Gravity,
     Normal,
     Stick,
+    Friction { iteration: usize },
 }
 
 #[derive(Debug, Clone)]

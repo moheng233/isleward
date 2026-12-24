@@ -1,6 +1,6 @@
 # Isleward 物理正确性测试套件开发计划（PVS）
 
-**状态：设计与基线评估，尚未实现 PVS。** 评估版本 `3edf1c6`，2026-12-24。已有物理测试继续生效。本文记录要验证的行为、可独立重建的反例和实施顺序，不是求解器改造方案，也不是已通过的验收报告。
+**状态：PVS0–PVS4 核心验收已落地，PVS5–PVS8 有首批扩展。** 2026-12-24，原评估 `3edf1c6`，本次验证 `f47ed1f`。[执行命令](#execution)和[实测边界](#handoff)见末节。下文保留修复前的反例及原始预算；路线图不是全部已测清单。
 
 目标是让自动测试先于玩家发现这几类错误：货箱没有穿墙却接收了错误的冲量；上层滚走后下层一直颤动；同一座桥只因支座顺序不同而无法休眠；远处空岛发生碰撞，本地机器却改变运动。判断依据是玩家搭建的**真实几何、接触时序、逐体响应和可写自由度**，不是某版引擎恰好输出的轨迹。
 
@@ -11,7 +11,7 @@
 ## 1. 新会话从这里开始
 
 1. 读[仓库约束](../AGENTS.md)、[接触与基座结算](PHYSICS.md#contact-feedback)、[并行边界](PHYSICS.md#parallel)、[现有验收](PHYSICS.md#verification)和[宽相对照](BROAD_PHASE.md#validation)。记录实际提交、工作区、工具链与平台；若已经晚于评估版本，不回退或覆盖当前工作区。
-2. 先跑[现有无图形入口](#baseline)。首个改动只做 **PVS0 和两个最小反例**：65/66 箱正序与反序，以及 65/66 箱分别无远端、远端静止、远端半刻碰撞。前者能判绝对正确性，后者能判隔离性，两项不能互相替代。
+2. 先跑[现有无图形入口](#baseline)和 [Quick](#execution)。首批 **PVS0 和两个最小反例** 已在 `ee5560b` 独立提交：65/66 箱正序与反序，以及 65/66 箱分别无远端、远端静止、远端半刻碰撞。前者能判绝对正确性，后者能判隔离性，两项不能互相替代。
 3. 用公开生产入口，从同一初态独立复跑，打印首个超差实体、界面和刻。先确认控制组、断言和失败报告有效，再扩到原始 **396 + 40** 组。不能依赖临时探针、旧会话、未入库日志或截图。
 4. **先交付能揭示错误的测试，再另做修复。** 当前版本未修时，相关验收应真实失败并返回非零；不得用 `#[ignore]`、`should_panic`、放宽阈值、只测 65 箱、延后取样或把错误轨迹固化成通过值。若当前提交已经通过，核对参数、样本数和判据灵敏度，必要时用隔离的评估版本反证，不制造失败。
 
@@ -46,7 +46,7 @@ cargo test --offline --locked --release --no-default-features -p isleward_logic 
 
 共同约定：SI 单位，`f64`，`DT = 1/60 s`，每组从冷态走**恰好一个权威刻**。用[物理包类型](../crates/isleward_physics/src/lib.rs)构造 `Body`：`h = (0.5, 0.5, 0.5) m`，单个 `Collider::cuboid(-h, h)`，`Mass::cuboid(-h, h, m)`；单位旋转，零角速度、零重力，无地板、角色或外力，`prescribed = false`、`sleeping = false`。使用生产碰撞规则，不替换成一维引擎或关闭生产摩擦。对心无初始切向运动时，解析解不需要切向冲量。
 
-每组克隆初态，分别用全新的 `BroadPhase::default()` 跑 `step`、`step_with_diagnostics`、`step_with_convergence`，不得在同一末态上顺次跑三遍。先按相同 ID 核对三条路径的 `pose / linear / angular / sleeping` 完全相同，再与物理判据比较。评估时三入口同轨，**同轨不等于正确**。后续增加 `step_with_contact_debug` 与账本开关对照。多刻场景则在各自回放内复用索引和缓存。
+每组克隆初态，分别用全新的 `BroadPhase::default()` 跑 `step`、`step_with_diagnostics`、`step_with_convergence`、`step_with_contact_debug` 和 `step_with_audit`，不得在同一末态上顺次执行。先按相同 ID 核对五条路径的 `pose / linear / angular / sleeping` 完全相同，再与物理判据比较。评估时前三个入口同轨，**同轨不等于正确**。多刻场景则在各自回放内复用索引和缓存。
 
 <a id="chain"></a>
 
@@ -107,7 +107,7 @@ u = p / M
 
 `3edf1c6` 上，增加静止两箱的本地位置、速度差为零。远端发生碰撞后，65 箱最大速度差约 `4.51e-16 m/s`；66、80、128 箱分别约 `0.06879 / 0.07686 / 0.09380 m/s`。66 箱半刻远碰时，本地首箱从 `0.1099472264` 变为 `0.0438304715 m/s`，全场求解从 2 次变为 159 次，159 次均触顶。结果更接近共速仍然违反隔离性。
 
-**只作为定位线索：** [块求解](../crates/isleward_physics/src/solver/block.rs#L111-L142)的共轭梯度循环至多 64 轮；[顺序冲量](../crates/isleward_physics/src/solver.rs#L504-L539)至多 128 轮；[全场推进](../crates/isleward_physics/src/solver.rs#L627-L658)使用共同最早安全时间。分别记录块解接受/回退、每次重解前后残差和全局时间切分，以同一输入一次只变一个因素。尚未证明是哪一项导致突变，也不能预设提高上限、拆组或 BP3 必然解决问题。
+**定位结果：** 65 箱的块解被接受，66 箱两次块解回退且顺序冲量触顶。单独去掉 CG 的 64 轮截断可使原矩阵通过，但不能解决顶重柱和金字塔，未采用。[块求解](../crates/isleward_physics/src/solver/block.rs#L143)与[顺序冲量](../crates/isleward_physics/src/solver.rs#L564)仍分别至多 64、128 轮。现在先尝试[按受压图传力](../crates/isleward_physics/src/solver/block/transfer.rs)，用真实力臂回代验证后才接受；[中间安全时刻](../crates/isleward_physics/src/solver/events.rs)只沿到期的可写接触组重解，改轨后重查余程，刻首刻末仍全量结算。
 
 <a id="checks"></a>
 
@@ -148,7 +148,7 @@ u = p / M
 
 ## 5. 工程边界
 
-新增独立工作区包 `crates/isleward_physics_test`（计划名），首版只用现有 Rust 依赖和标准库。`crates/*` 已纳入工作区；同步锁文件，明确执行 `-p`，不靠改变默认成员隐藏测试成本。新外部依赖须先按仓库规则验证。
+独立工作区包 [isleward_physics_test](../crates/isleward_physics_test/Cargo.toml) 只用现有 Rust 依赖和标准库。`crates/*` 已纳入工作区；同步锁文件，明确执行 `-p`，不靠改变默认成员隐藏测试成本。新外部依赖须先按仓库规则验证。
 
 ```text
 isleward_physics_test  ──→  isleward_physics  ──→  voxel / glam
@@ -161,7 +161,8 @@ isleward_physics_test  ──→  isleward_physics  ──→  voxel / glam
 
 | 数据 | 当前可用的入口与限制 |
 |---|---|
-| 权威末态 | [`BroadPhase::step`](../crates/isleward_physics/src/solver.rs#L672-L706)；普通路径是诊断开关不干扰求解的对照 |
+| 权威末态 | [`BroadPhase::step`](../crates/isleward_physics/src/solver.rs#L740)；普通路径是诊断开关不干扰求解的对照 |
+| 净冲量 | [审计出口](../crates/isleward_physics/src/solver/audit.rs)无上报阈值，保留每行初值与最终累计值；[逐体账本](../crates/isleward_physics_test/src/ledger.rs)只记最终值，分开核对外力、纠位与休眠 |
 | 已上报接触 | `step_with_diagnostics` 按 `REPORT_IMPULSE_NS` 筛选，不能证明所有小冲量都未发生 |
 | 收敛信息 | `step_with_convergence` 返回逐次 `SolveDiagnostic`，含最后修正、最大法向误差和 `stopped_by_delta`；不等于逐约束账本 |
 | 观察器 | `step_with_contact_debug` 的[事件与末态](../crates/isleward_physics/src/solver/debug.rs)存在锚点交接、归并和条数上限（当前 1,024），不相加当原始冲量 |
@@ -275,7 +276,20 @@ isleward_physics_test  ──→  isleward_physics  ──→  voxel / glam
 
 ### 7.1 测试档位
 
-以下是拟定的执行契约，**不是现有命令或已测耗时**。PVS0 提供统一无图形入口，支持 `档位 / 案例 ID / 参数 / 种子 / 回放`，约定唯一的参数优先级；导出真实命令并回填此处。Quick 为日常入口，Full 包含 Quick。新包建好后至少可用 `cargo test --offline --locked --release -p isleward_physics_test -- --test-threads=1` 执行默认回归；既有物理与逻辑包仍显式运行。
+从仓库根目录执行。默认回归包含 Quick、判据负例和 CLI 测试。Full 包含 Quick，Stress、Soak 单独运行；[物理与逻辑两包](#baseline)仍须显式执行，逻辑交接不重复计入下表的物理案例数。
+
+```sh
+cargo test --offline --locked --release -p isleward_physics_test -- --test-threads=1
+cargo run --offline --locked --release -p isleward_physics_test -- --tier full
+cargo run --offline --locked --release -p isleward_physics_test -- --tier stress
+cargo run --offline --locked --release -p isleward_physics_test -- --tier soak
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-CHAIN-001 --param n=66,gap=0,r=1,u=0,order=asc
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-ISO-001 --param n=66,remote=0.5
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-ISO-002 --param branch=true,moving=true
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GEN-001 --seed 12
+```
+
+无选项默认 Quick；指定 `--case` 或 `--seed` 默认 Full，显式 `--tier` 优先。`--param` 按完整键值取交集。`--replay` 独占，不允许覆盖参数；使用失败时输出的命令。空集、未知选项和无效回放返回 2，物理失败或未判定返回 1。CLI 对[清单](../crates/isleward_physics_test/src/report/inventory.rs)设置超时，Quick 120 s、Full/Stress 1,800 s、Soak 28,800 s，超时返回 124，不把部分完成计为通过。下表是日常预算，不是超时门槛。
 
 | 档位 | 执行时机和内容 | 候选墙钟预算（不含编译） |
 |---|---|---:|
@@ -290,12 +304,34 @@ isleward_physics_test  ──→  isleward_physics  ──→  voxel / glam
 
 ### 7.2 最小失败产物
 
+每次运行独立写入 `reports/pvs/<时间戳>-<进程号>/`：`manifest.tsv` 为应跑清单，`results.tsv` 为逐组结果和收敛统计，`metrics.tsv` 为逐项峰值与位置，`run.txt` 为环境和复跑命令。失败时 `<序号>.pvs` 绑定场景版本和完整参数，从初态重跑；`<序号>.trace` 保存初刻与首错前后各两刻的原始观测，不用末态作输入。生成案例缩减成功时另存 `.min.pvs` 和 `.min.trace`，不替换原例。
+
 - **重建输入**：场景 ID 和版本、参数、种子与生成器版本、`DT`、计划刻数、ID/排列、几何、姿态、速度、质量矩、重力、基座类型、初始睡眠、每刻外力/命令/结构变化及执行顺序。要复现热启动则带上前置输入，不只保存失败刻末态。
 - **定位**：首个失败刻、子步时刻、实体/接触对、判据 ID、实际值、期望值、单位、预算、最大误差与对应对象；前后状态、原始冲量、接触顺序、迭代和 CCD 统计。数值用可往返精度，变形案例保留两组输入和 ID 映射。
 - **复跑**：提交与本地改动标识、工具链、平台、构建配置、可复制的单例命令。报告写入独立目录；正式回归只提交最小夹具与判据，不依赖易失目录。简报和机器可读结果共用一个判定来源。
 - **汇总**：应跑、实跑、通过、失败、未判定、跳过、超时分别计数。必测案例缺失、筛选结果为空、断言未执行、诊断截断或运行错误不能算绿。已知失败保留原期望、责任阶段及复现命令；修复后保留原输入再扩到邻近参数。
 
-### 7.3 每次移交时更新
+<a id="handoff"></a>
+
+### 7.3 本次移交与实测边界
+
+2026-12-24，Darwin 27.2.0 arm64，rustc `1.102.0-nightly (a27f10be2)`，Cargo `1.102.0-nightly (7eba9fe95)`，离线锁定 release。基线 `c608c1a` 仅提交原工作区文档，原有物理 144、逻辑 99 项通过。`f47ed1f` 复跑时仅有无关文档改动：物理 144/144、逻辑 103/103（含 [4 项新增交接](../crates/isleward_logic/src/logic/physics/tests/pvs5.rs)）、测试包 11/11。以下为一次热构建 CLI 墙钟，含五入口及审计，不代表生产性能；各档未判定、跳过、超时均为 0。
+
+| 档位 | 通过 / 应跑 | 墙钟 | 边界 |
+|---|---:|---:|---|
+| Quick | 85/85 | 0.145 s | 包含 65/66 正反序、无远端/静止/半刻和 13 组 CCD |
+| Full | 649/649 | 0.857 s | 包含原始 396 + 40、24 组旋转箱列、预压侧撞隔离和 2 组临界交时 |
+| Stress | 28/28 | 4.649 s | 至 1,024 箱、256 层、1:10,000；100/1,000/10,000 体各分宽相、稀疏对撞、密集承载撤底 |
+| Soak | 1/1 | 4.698 s | 30 m/s 基座反复装卸 216,000 刻；相对漂移、高度峰峰值均为 0 |
+
+| 冻结反例 | 修复前 | 独立修复及原输入复验 |
+|---|---|---|
+| `ee5560b` 最小组，`5ca9a00` 审计，`23e6ddf` 核心判据 | 最小 13 组失败 5；66 箱正/反序最大速度误差 0.06764 / 0.09148 m/s。三入口版全矩阵及 5 个控制跑满 441 组，171 组失败 | `e6af216`、`49ee6ea`、`1377362`：原 396 组最大速度误差 1.583e−15 m/s、界面误差 9.104e−13 N·s；40 组远碰本地速度与界面差均为 0。单对块解、真实棱维数、合力矩回代和滑移次序另验 |
+| `9e6c41f` 非轴向变换 | 24/24 失败 | `1377362`：质心系校正、标量传压，最大速度误差 1.801e−15 m/s |
+| `8e5f3a5` 动态拓扑 | 贴壁开槽在刻末重复提交 1.388e−15 N·s | `1c16b9e`：区分无压侧壁和轴向支座；10/10 通过，不滤微冲量 |
+| `ae63ac8` 摩擦组隔离、`505c412` 临界交时 | 半刻远碰引入最大 2.016e−5 m/s、0.003034 N·s 串扰；间隙相差 4 nm 的独立碰撞被合并，提前 3.333e−10 s，末速仍正确 | `f47ed1f`：4 组隔离本地速度与界面差均为 0；同时和错时分别通过 |
+
+**剩余边界：** Full 中移动过桥、侧撞及其隔离对照共 8 组出现迭代触顶，最大法向残差 4.12041e−5 m/s；这些组通过的是各自的载荷、冲量、耗散或隔离判据，不是无残差证明。非主轴转动按恒世界角速度模型对照，另报相对无力矩对称陀螺的偏差。PVS5–PVS8 已接入表面、结构交接、独立参考、种子缩减和分档；法向参考限 2–16 体、至多 15 行，超域不计通过。下一步扩展侧撞摩擦独立参考、双体追滚与结构组合操作；不把已测规模外推到任意密集运动或并行调度。
 
 记录阶段、实际提交、可运行命令、已覆盖的场景与数量、最大偏差、未通过案例及下一项工作。验收依据优先级为玩法与权威契约、适用的独立真值、物理不变量、变形对照、历史轨迹。若判据冲突，先核对模型前提与参考实现，不用新跑分覆盖旧问题。
 

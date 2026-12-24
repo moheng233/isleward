@@ -448,6 +448,31 @@ fn independent(c: &mut Checks, world: &mut World, bodies: &mut [Body], hits: &[H
     }
 }
 
+fn adjacent_deadlines(c: &mut Checks, extra: f64) {
+    let mut bodies = Vec::new();
+    let mut isolated = Vec::new();
+    let mut hits = Vec::new();
+    for (id, gap, start) in [(1, 0.05, ZERO), (3, 0.05 + extra, 10. * Y)] {
+        let pair = vec![
+            cube(id, 1., start, 12. * X),
+            cube(id + 1, 1., start + (1. + gap) * X, ZERO),
+        ];
+        let f = once(c, pair.clone());
+        let hit = axial(id, gap / 12., 6.);
+        linear(c, &f, &[hit], BAND_M / 12. + CLOCK_S);
+        isolated.push(f.contacts[0].time);
+        bodies.extend(pair);
+        hits.push(hit);
+    }
+    let f = once(c, bodies);
+    linear(c, &f, &hits, BAND_M / 12. + CLOCK_S);
+    for (event, time) in hits.iter().zip(isolated) {
+        for row in f.contacts.iter().filter(|r| event.pair.contains(&r.first)) {
+            c.scalar("iso-time[s]", row.first, row.time, time, CLOCK_S);
+        }
+    }
+}
+
 fn regroup(c: &mut Checks) {
     let mut world = World::default();
     let mut bodies = [
@@ -545,6 +570,14 @@ fn wake(c: &mut Checks) {
 
 pub(crate) fn register(out: &mut Vec<Case>) {
     const ID: &str = "PVS-CCD-001";
+    for extra in [0., 4e-9] {
+        out.push(Case::new(
+            "PVS-CCD-002",
+            format!("extra_m={extra}"),
+            Tier::Full,
+            move |c| adjacent_deadlines(c, extra),
+        ));
+    }
     for (scene, wall) in [("wall", true), ("plates", false)] {
         out.push(Case::new(
             ID,

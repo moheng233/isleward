@@ -67,6 +67,8 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 以焊枪提交 `5c457cc` 为[扁平枚举基线](docs/BROAD_PHASE.md#bp0)，设计见 `68d0e2f`。**BP1–BP2 已接入**，保留原扫掠余量、叶序、接触求解与角色子步规则。
 
+**BP3 前的正确性验证（计划，未实现）。** `3edf1c6` 的隔离评估发现[长接触链求解失真与远处碰撞干扰](docs/PHYSICS_VALIDATION.md#repro)。下一步从 [PVS0 与首批反例](docs/PHYSICS_VALIDATION.md#start)开始，先建可独立复跑的判据，再分开修复求解问题；完整范围见 [PVS0–PVS8](docs/PHYSICS_VALIDATION.md#roadmap)。
+
 - **[BP1](docs/BROAD_PHASE.md#bp1) · 先排除整艘船。** [局部树](crates/isleward_physics/src/broad_phase/local.rs)随几何编译。纯运动只更新运动代理，重叠的刚体才遍历两棵树；刚体的单叶根复用精确叶界。改造后复用未变 `32³` 块的子树，重建该刚体的块目录与扁平叶号映射，部件另挂分支。输出按输入刚体序和各自原叶序归并，不按空间访问次序施加冲量。
 - **[BP2](docs/BROAD_PHASE.md#bp2) · 持久世界索引。** [固定刻](crates/isleward_logic/src/logic/physics.rs#L386-L445)复用[动态二叉树](crates/isleward_physics/src/broad_phase/tree.rs)，按规定运动、活跃和稳定类别筛选。每次查询先同步当前时段，越出 0.125 m 预留盒立即重插；显著过宽时扫掠索引连续四次才收紧，瞬时场景一次收紧。重排按身份对齐，同 ID 换版须核对实际几何。
 - **查询不混用时点。** [角色预测](crates/isleward_physics/src/character/sweep.rs)复用运动索引，纠位后按原序重查，决定子步数的速度上界仍看全场。[场景投影](crates/isleward_logic/src/logic/physics/scene.rs)单独保存瞬时树，快照共享、写时复制；索引先筛选，重力枪与焊枪再查实际拾取面，施工与合并再验真实碰撞、玩家和预约。任意快照切片仍校验成员，混版或位姿覆写时[回退精查](crates/isleward_logic/src/logic/pick.rs)，不拿新版查询旧图。

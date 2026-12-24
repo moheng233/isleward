@@ -1,3 +1,4 @@
+mod dynamic;
 mod impact;
 mod stack;
 mod support;
@@ -21,6 +22,7 @@ pub(crate) fn register(out: &mut Vec<Case>) {
     impact::register(out);
     support::register(out);
     stack::register(out);
+    dynamic::register(out);
 }
 
 fn weighted(mut b: Body) -> Body {

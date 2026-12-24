@@ -53,6 +53,17 @@ struct Local {
 
 fn observe(c: &mut Checks, frame: Frame, chain: Chain, remote: &str) -> Local {
     let n = chain.n;
+    for row in frame.audit.substeps.iter().flat_map(|s| &s.rows) {
+        let a = row.net.first.min(row.net.second);
+        let b = row.net.first.max(row.net.second);
+        let local = b == a + 1 && b <= n as u64;
+        let distant = remote != "none" && (a, b) == (1001, 1002);
+        c.require(
+            "contact-pair",
+            format_args!("{a}:{b}@{}", row.net.time),
+            local || distant,
+        );
+    }
     let mut bodies: Vec<_> = frame
         .after
         .into_iter()
@@ -71,7 +82,7 @@ fn observe(c: &mut Checks, frame: Frame, chain: Chain, remote: &str) -> Local {
                 && row.normal_impulse >= 0.
                 && (0.0..=DT).contains(&row.time)
         );
-        if (a, b) == (1001, 1002) {
+        if remote != "none" && (a, b) == (1001, 1002) {
             if row.normal_impulse > 0. {
                 far.get_or_insert(row.time);
             }
@@ -120,6 +131,8 @@ fn absolute(c: &mut Checks, local: &Local, chain: Chain) {
         let w = b.pose.rotation.conjugate() * b.angular;
         let kg = b.mass.kg;
         c.vector("v[m/s]", b.id, v, u * X, if n <= 2 { 1e-8 } else { 1e-6 });
+        let x = i as f64 + chain.speed * DT + u * (DT - chain.gap / 3.);
+        c.vector("position[m]", b.id, b.center(), x * X, 1e-5);
         c.vector("omega[rad/s]", b.id, w, DVec3::ZERO, OMEGA_RAD_S);
         momentum += kg * v;
         energy += 0.5 * (kg * v.length_squared() + w.dot(b.mass.inertia * w));
@@ -213,6 +226,76 @@ fn standard(n: usize) -> Chain {
     }
 }
 
+fn loaded(c: &mut Checks, kind: &str) {
+    let n = 16;
+    let hit = if kind == "middle" { n / 2 } else { 0 };
+    let mut bodies: Vec<_> = (0..n)
+        .map(|i| {
+            let kg = match kind {
+                "rising" => 100. * (i + 1) as f64,
+                "falling" => 100. * (n - i) as f64,
+                _ => 100.,
+            };
+            let speed = if i == hit {
+                3.
+            } else if kind == "clamp" && i == n - 1 {
+                -3.
+            } else {
+                0.
+            };
+            cube(i as u64 + 1, kg, X * i as f64, X * speed)
+        })
+        .collect();
+    let (p, m) = match kind {
+        "rising" => (300., 13600.),
+        "falling" => (4800., 13600.),
+        "middle" => (300., 800.),
+        "clamp" => (0., 1600.),
+        _ => unreachable!(),
+    };
+    let mut exchange = 0.;
+    let mut interfaces = Vec::new();
+    for (i, b) in bodies.iter().enumerate().take(n - 1) {
+        let speed = if i < hit { 0. } else { p / m };
+        exchange += b.mass.kg * (b.linear.x - speed);
+        interfaces.push(exchange);
+    }
+    bodies.reverse();
+    let frame = once(c, bodies);
+    let local = observe(c, frame, standard(n), "none");
+    for (i, b) in local.bodies.iter().enumerate() {
+        let v = if i < hit { DVec3::ZERO } else { X * (p / m) };
+        c.vector("v[m/s]", b.id, b.linear, v, 1e-6);
+        c.vector("omega[rad/s]", b.id, b.angular, DVec3::ZERO, OMEGA_RAD_S);
+        c.vector("position[m]", b.id, b.center(), X * i as f64 + v * DT, 1e-5);
+        if i + 1 == n {
+            continue;
+        }
+        c.scalar("J[Ns]", b.id, local.impulses[i], interfaces[i], IMPULSE_NS);
+        if i >= hit {
+            c.require("initial-impact", b.id, local.times[i] == Some(0.));
+        }
+    }
+    if hit > 0 {
+        c.require(
+            "opened",
+            hit,
+            local.bodies[hit].center().x - local.bodies[hit - 1].center().x > 1.,
+        );
+    }
+}
+
+const LENGTHS: [usize; 11] = [4, 8, 16, 24, 32, 48, 64, 65, 66, 80, 128];
+const ISOLATED: [usize; 8] = [3, 8, 32, 64, 65, 66, 80, 128];
+
+fn chain_case(id: &'static str, chain: Chain, tier: Tier) -> Case {
+    Case::new(id, chain.params(), tier, move |c| {
+        let frame = once(c, chain.bodies());
+        let local = observe(c, frame, chain, "none");
+        absolute(c, &local, chain);
+    })
+}
+
 pub(crate) fn register(out: &mut Vec<Case>) {
     out.push(Case::new("PVS-FREE-001", "n=1", Tier::Quick, |c| {
         let frame = once(c, standard(1).bodies());
@@ -226,33 +309,68 @@ pub(crate) fn register(out: &mut Vec<Case>) {
         );
         c.vector("v[m/s]", 1, frame.after[0].linear, 3. * X, 1e-8);
     }));
-    for n in [2, 65, 66] {
-        for order in ["asc", "desc"] {
-            let chain = Chain {
-                order,
-                ..standard(n)
-            };
-            out.push(Case::new(
-                "PVS-CHAIN-001",
-                chain.params(),
-                Tier::Quick,
-                move |c| {
-                    let frame = once(c, chain.bodies());
-                    let local = observe(c, frame, chain, "none");
-                    absolute(c, &local, chain);
-                },
-            ));
+    let start = out.len();
+    for n in LENGTHS {
+        for gap in [0., 1. / 64.] {
+            for ratio in [1., 8., 100.] {
+                for speed in [0., 30.] {
+                    for order in ["asc", "desc", "even"] {
+                        let chain = Chain {
+                            n,
+                            gap,
+                            ratio,
+                            speed,
+                            order,
+                        };
+                        let quick = matches!(n, 65 | 66)
+                            && gap == 0.
+                            && ratio == 1.
+                            && speed == 0.
+                            && order != "even";
+                        out.push(chain_case(
+                            "PVS-CHAIN-001",
+                            chain,
+                            if quick { Tier::Quick } else { Tier::Full },
+                        ));
+                    }
+                }
+            }
         }
     }
-    for n in [65, 66] {
-        for remote in ["none", "static", "0.5"] {
+    assert_eq!(out.len() - start, 396);
+    let start = out.len();
+    for n in ISOLATED {
+        for remote in ["none", "static", "0.25", "0.5", "0.75"] {
+            let quick = matches!(n, 65 | 66) && matches!(remote, "none" | "static" | "0.5");
             out.push(Case::new(
                 "PVS-ISO-001",
                 format!("n={n},remote={remote}"),
-                Tier::Quick,
+                if quick { Tier::Quick } else { Tier::Full },
                 move |c| isolation(c, standard(n), remote),
             ));
         }
+    }
+    assert_eq!(out.len() - start, 40);
+    for n in [2, 3, 256, 512, 1024] {
+        for order in ["asc", "desc"] {
+            let tier = if n <= 3 { Tier::Quick } else { Tier::Stress };
+            out.push(chain_case(
+                "PVS-CHAIN-002",
+                Chain {
+                    order,
+                    ..standard(n)
+                },
+                tier,
+            ));
+        }
+    }
+    for kind in ["rising", "falling", "clamp", "middle"] {
+        out.push(Case::new(
+            "PVS-CHAIN-003",
+            format!("load={kind}"),
+            Tier::Full,
+            move |c| loaded(c, kind),
+        ));
     }
 }
 

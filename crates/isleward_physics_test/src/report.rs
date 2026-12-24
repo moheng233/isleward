@@ -67,11 +67,16 @@ pub(crate) struct Checks {
     pub tick: usize,
     count: usize,
     first: Option<String>,
+    violations: BTreeSet<&'static str>,
     peaks: BTreeMap<&'static str, (f64, String)>,
     trace: Option<BufWriter<File>>,
     solves: usize,
     capped: usize,
     sweeps: usize,
+    normal_blocks: [usize; 2],
+    max_residual: f64,
+    penetration: f64,
+    warm: usize,
 }
 
 impl Checks {
@@ -83,6 +88,20 @@ impl Checks {
         self.solves += frame.solves.len();
         self.capped += frame.solves.iter().filter(|s| !s.stopped_by_delta).count();
         self.sweeps += frame.stats.sweep_queries;
+        for solve in &frame.solves {
+            self.max_residual = self.max_residual.max(solve.max_normal_error_mps);
+            self.warm += solve.warm_rows;
+        }
+        for sub in &frame.audit.substeps {
+            for attempt in &sub.attempts {
+                if attempt.kind == isleward_physics::solver::audit::AttemptKind::Normal {
+                    self.normal_blocks[usize::from(attempt.accepted)] += 1;
+                }
+            }
+            for row in &sub.rows {
+                self.penetration = self.penetration.max(row.net.penetration);
+            }
+        }
         if let Some(trace) = &mut self.trace {
             writeln!(trace, "tick={} {frame:?}", self.tick).unwrap();
         }
@@ -129,6 +148,9 @@ impl Checks {
         assert!(budget >= 0. && budget.is_finite());
         self.count += 1;
         let failed = !error.is_finite() || error > budget;
+        if failed {
+            self.violations.insert(name);
+        }
         let peak = self
             .peaks
             .get(name)
@@ -260,6 +282,8 @@ pub(crate) fn run(args: impl Iterator<Item = String>, cases: Vec<Case>) -> Resul
     let dir = dir.canonicalize().map_err(|e| e.to_string())?;
     println!("PVS {} expected={} ", dir.display(), selected.len());
     let mut output = BufWriter::new(File::create(dir.join("results.tsv")).unwrap());
+    let mut peaks = BufWriter::new(File::create(dir.join("metrics.tsv")).unwrap());
+    writeln!(peaks, "id\tparams\tmetric\tfailed\tmax_error\tlocation").unwrap();
     let mut metadata = File::create(dir.join("run.txt")).unwrap();
     writeln!(
         metadata,
@@ -275,10 +299,12 @@ pub(crate) fn run(args: impl Iterator<Item = String>, cases: Vec<Case>) -> Resul
     .unwrap();
     writeln!(
         output,
-        "id\tparams\tstatus\tchecks\tcapped\tsolves\tsweeps\tfirst\tpeaks"
+        "id\tparams\tstatus\tchecks\tcapped\tsolves\tsweeps\tblock_ok\tblock_rejected\twarm\tresidual_mps\tpenetration_m\tviolations\tfirst"
     )
     .unwrap();
     let mut failed = 0;
+    let mut by_case = BTreeMap::new();
+    let mut totals = BTreeMap::new();
     for (i, case) in selected.iter().enumerate() {
         let c = case.execute(None);
         let status = if let Some(first) = &c.first {
@@ -303,13 +329,55 @@ pub(crate) fn run(args: impl Iterator<Item = String>, cases: Vec<Case>) -> Resul
         } else {
             "pass"
         };
+        let counts = by_case.entry(case.id).or_insert([0, 0]);
+        counts[usize::from(c.first.is_some())] += 1;
+        for (key, (error, location)) in &c.peaks {
+            let violation = c.violations.contains(key);
+            writeln!(
+                peaks,
+                "{}\t{}\t{key}\t{violation}\t{error:e}\t{location}",
+                case.id, case.params
+            )
+            .unwrap();
+            let entry = totals.entry((case.id, *key)).or_insert((0, 0_f64));
+            entry.0 += usize::from(violation);
+            if !error.is_finite() || *error > entry.1 {
+                entry.1 = *error;
+            }
+        }
         writeln!(
             output,
-            "{}\t{}\t{status}\t{}\t{}\t{}\t{}\t{:?}\t{:?}",
-            case.id, case.params, c.count, c.capped, c.solves, c.sweeps, c.first, c.peaks
+            "{}\t{}\t{status}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{:e}\t{:?}\t{:?}",
+            case.id,
+            case.params,
+            c.count,
+            c.capped,
+            c.solves,
+            c.sweeps,
+            c.normal_blocks[1],
+            c.normal_blocks[0],
+            c.warm,
+            c.max_residual,
+            c.penetration,
+            c.violations,
+            c.first
         )
         .unwrap();
         output.flush().unwrap();
+        peaks.flush().unwrap();
+    }
+    for (id, [pass, fail]) in by_case {
+        println!("{id} passed={pass} failed={fail}");
+    }
+    for ((id, key), (count, max)) in totals {
+        if count > 0
+            || matches!(
+                key,
+                "v[m/s]" | "iso-v[m/s]" | "J[Ns]" | "iso-J[Ns]" | "p[kg.m/s]"
+            )
+        {
+            println!("{id} {key} failed={count} max={max:e}");
+        }
     }
     let n = selected.len();
     let summary = format!(

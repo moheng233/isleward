@@ -27,6 +27,10 @@ pub(super) fn connected(contacts: &mut Vec<Constraint>, bodies: &[Body], active:
 }
 
 impl Events {
+    pub(super) fn active_since(&self, i: usize) -> Option<f64> {
+        self.active[i].then(|| self.origins[i].1)
+    }
+
     pub(super) fn advance(
         &mut self,
         broad: &mut BroadPhase,

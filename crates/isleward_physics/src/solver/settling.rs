@@ -33,6 +33,87 @@ impl Load {
 #[derive(Default)]
 pub(super) struct Loads(Vec<Load>);
 
+struct Roll {
+    body: usize,
+    base: usize,
+    shift: DVec3,
+    leaves: [(usize, usize); 2],
+    held: [bool; 2],
+    blocked: bool,
+}
+
+impl Roll {
+    fn from_pivots(
+        patches: &[Load],
+        bodies: &[Body],
+        time: f64,
+        active_since: &impl Fn(usize) -> Option<f64>,
+    ) -> Option<Self> {
+        let Pair { a, b, .. } = patches[0].pair;
+        let (i, k) = if bodies[a].prescribed { (b, a) } else { (a, b) };
+        let start = active_since(i)?;
+        let dt = time - start;
+        let body = &bodies[i];
+        let base = &bodies[k];
+        if !base.prescribed || body.prescribed || body.angular == DVec3::ZERO || dt <= 0. || dt > DT
+        {
+            return None;
+        }
+        let force = if i == b { -body.gravity } else { body.gravity };
+        let mut pivots = patches.iter().filter(|l| {
+            l.time == start
+                && l.normal.dot(force) > 0.
+                && body
+                    .velocity_at(l.point + body.linear * dt)
+                    .distance(base.linear)
+                    <= REST_SLIP_MPS
+        });
+        let first = pivots.next()?;
+        let second = pivots.find(|p| p.point.distance(first.point) > RIGID_CONTACT_M)?;
+        // 双粘着支点确定瞬时转轴。质心沿切线而非圆弧走到换棱事件会让旧支点虚假离地。
+        let r = first.point + body.linear * dt - body.center();
+        let shift =
+            r - DQuat::from_scaled_axis(body.angular * dt) * r + (base.linear - body.linear) * dt;
+        let distance = shift.length();
+        if distance < PENETRATION_M
+            || distance > 0.5 * body.gravity.length() * dt * dt
+            || shift.dot(body.gravity) <= 0.
+        {
+            return None;
+        }
+        let leaves = [first, second].map(|load| {
+            let p = load.pair;
+            if i == a { (p.ca, p.cb) } else { (p.cb, p.ca) }
+        });
+        Some(Self {
+            body: i,
+            base: k,
+            shift,
+            leaves,
+            held: [false; 2],
+            blocked: false,
+        })
+    }
+
+    fn check_support(&mut self, broad: &BroadPhase, bodies: &[Body], p: Pair) {
+        let mut pose = bodies[p.a].pose;
+        pose.translation += self.shift;
+        let x = Shape::new(pose, &broad.local(p.a).surface().colliders()[p.ca]);
+        let y = Shape::new(
+            bodies[p.b].pose,
+            &broad.local(p.b).surface().colliders()[p.cb],
+        );
+        let end = separation(&x, &y);
+        if end.gap <= RIGID_CONTACT_M {
+            for (found, leaf) in self.held.iter_mut().zip(self.leaves) {
+                *found |= (p.ca, p.cb) == leaf;
+            }
+        }
+        // 纯平移时固定分离轴的间隙为线性函数，两端同时满足才允许校正。
+        self.blocked |= end.gap + self.shift.dot(end.normal).min(0.) < -PENETRATION_M;
+    }
+}
+
 impl Loads {
     pub(super) fn record(&mut self, contacts: &[Constraint], time: f64) {
         let start = self.0.len();
@@ -56,6 +137,71 @@ impl Loads {
 
     pub(super) fn fit(&self, broad: &BroadPhase, bodies: &mut [Body]) -> bool {
         self.fit_observed(broad, bodies, None)
+    }
+
+    pub(super) fn roll(
+        &self,
+        broad: &BroadPhase,
+        bodies: &mut [Body],
+        time: f64,
+        active_since: impl Fn(usize) -> Option<f64>,
+        mut sample: Option<&mut super::audit::Substep>,
+    ) -> bool {
+        let mut rolls: Vec<_> = self
+            .0
+            .chunk_by(|l, r| (l.pair.a, l.pair.b) == (r.pair.a, r.pair.b))
+            .filter(|patches| patches.len() >= 2)
+            .filter_map(|patches| Roll::from_pivots(patches, bodies, time, &active_since))
+            .collect();
+        if rolls.is_empty() {
+            return false;
+        }
+        // 两个单独可行的修正可能耗用同一间隙。先联查路径，再提交互不干涉的候选。
+        rolls.sort_unstable_by_key(|r| r.body);
+        rolls.dedup_by(|r, previous| {
+            let shared = r.body == previous.body;
+            previous.blocked |= shared;
+            shared
+        });
+        let indices: Vec<_> = rolls.iter().map(|r| r.body).collect();
+        let paths: Vec<_> = rolls
+            .iter()
+            .map(|r| Body {
+                linear: r.shift,
+                angular: DVec3::ZERO,
+                ..bodies[r.body].clone()
+            })
+            .collect();
+        let reach = rolls.iter().map(|r| r.shift.length()).fold(0., f64::max);
+        for p in broad.correction_pairs(bodies, &indices, &paths, reach) {
+            let r = &mut rolls[indices.binary_search(&p.a).unwrap()];
+            if p.b == r.base {
+                r.check_support(broad, bodies, p);
+            } else {
+                r.blocked = true;
+                if let Ok(other) = indices.binary_search(&p.b) {
+                    rolls[other].blocked = true;
+                }
+            }
+        }
+        let mut changed = false;
+        for r in rolls {
+            let accepted = !r.blocked && r.held == [true; 2];
+            if let Some(s) = &mut sample {
+                s.pose_trials.push(super::audit::PoseTrial {
+                    ids: vec![bodies[r.body].id, bodies[r.base].id],
+                    accepted,
+                });
+                if accepted && !changed {
+                    s.fit_from = super::audit::Motion::snapshot(bodies);
+                }
+            }
+            if accepted {
+                bodies[r.body].pose.translation += r.shift;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(super) fn fit_observed(

@@ -504,7 +504,15 @@ fn solve_contacts(
     actor: Option<(&mut Character, &mut [Landing])>,
     loads: &mut settling::Loads,
 ) {
-    solve_active(broad, bodies, time, report, actor, loads, &mut []);
+    solve_active(
+        broad,
+        bodies,
+        time,
+        report,
+        actor,
+        loads,
+        &mut events::Events::default(),
+    );
 }
 
 fn solve_active(
@@ -514,7 +522,7 @@ fn solve_active(
     report: &mut Report<'_>,
     mut actor: Option<(&mut Character, &mut [Landing])>,
     loads: &mut settling::Loads,
-    active: &mut [bool],
+    events: &mut events::Events,
 ) {
     let initial = actor.is_none() && time == 0.;
     let mut contacts = Vec::new();
@@ -524,18 +532,28 @@ fn solve_active(
         Report::Audit(log) => Some(log.substeps.last_mut().unwrap()),
         _ => None,
     };
-    let fitted = last
-        && match &mut sample {
-            Some(s) => {
-                s.fit_from = audit::Motion::snapshot(bodies);
-                loads.fit_observed(broad, bodies, Some(s))
-            }
-            None => loads.fit(broad, bodies),
-        };
+    let fitted = if last {
+        if let Some(s) = &mut sample {
+            s.fit_from = audit::Motion::snapshot(bodies);
+            loads.fit_observed(broad, bodies, Some(s))
+        } else {
+            loads.fit(broad, bodies)
+        }
+    } else {
+        !events.active.is_empty()
+            && loads.roll(
+                broad,
+                bodies,
+                time,
+                |i| events.active_since(i),
+                sample.as_deref_mut(),
+            )
+    };
     if fitted {
         broad.step_stats.contact_queries += 1;
         collect_contacts(broad, bodies, &mut contacts, false);
     }
+    let active = &mut events.active;
     events::connected(&mut contacts, bodies, active);
     if let Some(s) = &mut sample {
         s.before = audit::Motion::snapshot(bodies);
@@ -723,7 +741,7 @@ fn advance(
             &mut report,
             None,
             &mut loads,
-            &mut events.active,
+            &mut events,
         );
         if let Report::Audit(log) = &mut report {
             log.substeps.last_mut().unwrap().after = audit::Motion::snapshot(bodies);

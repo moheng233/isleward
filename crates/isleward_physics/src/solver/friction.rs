@@ -207,12 +207,20 @@ fn refine(points: &[Point], state: &[SolverBody]) -> Option<(f64, Vec<Impulse>)>
     let direction = eliminate(system)?;
     let mut next = Vec::with_capacity(points.len());
     let mut delta = Vec::with_capacity(points.len());
-    for step in [1., 0.5, 0.25, 0.125] {
+    let mut step = 1.;
+    for _ in 0..4 {
         next.clear();
         delta.clear();
         let mut change = 0_f64;
+        let mut boundary = step;
         for (i, p) in points.iter().enumerate() {
-            let trial = p.load + step * DVec3::from_slice(&direction[i * 3..]);
+            let dir = DVec3::from_slice(&direction[i * 3..]);
+            let trial = p.load + step * dir;
+            let pressure = p.load.dot(p.n);
+            let drop = -dir.dot(p.n);
+            if pressure > 0. && drop * boundary > pressure {
+                boundary = pressure / drop;
+            }
             let impulse = project(trial, p.n).0;
             let diff = impulse.vector(p.n) - p.load;
             change = change.max(diff.length() * p.response);
@@ -231,10 +239,15 @@ fn refine(points: &[Point], state: &[SolverBody]) -> Option<(f64, Vec<Impulse>)>
                 .0
                 .length_squared();
         }
-        if score >= merit || !score.is_finite() || change < SOLVER_DELTA_MPS {
-            continue;
+        if score < merit && change >= SOLVER_DELTA_MPS {
+            return Some((change, next));
         }
-        return Some((change, next));
+        // 近邻棱点可能交换远大于现有压力的冲量。先试首个卸载边界，否则按投影后的残差范数回溯。
+        step = if boundary < step {
+            boundary
+        } else {
+            step * (merit / score).sqrt().min(0.5)
+        };
     }
     None
 }

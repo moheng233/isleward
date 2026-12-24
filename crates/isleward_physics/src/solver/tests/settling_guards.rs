@@ -151,6 +151,160 @@ fn split_support_needs_a_sticking_pivot_on_the_last_loaded_leaf() {
 }
 
 #[test]
+fn rolling_axis_follows_only_two_live_sticking_supports() {
+    let dt = DT * 0.5;
+    for reverse in [false, true] {
+        for speed in [0., 30.] {
+            let u = speed * DVec3::X;
+            let mut deck = body(1, u * dt, 0., DVec3::ZERO);
+            deck.linear = u;
+            let pad = |x| Collider::cuboid(DVec3::new(x, -1., -0.25), DVec3::new(x + 0.25, 1., 0.));
+            deck.colliders = [pad(-0.625), pad(0.375)].into();
+            let tip = |x| DVec3::new(x, -0.5, -0.5);
+            let moving = |spin: f64, slip: DVec3| {
+                let mut b = body(2, DVec3::Z * 0.5, 100., -9.81 * DVec3::Z);
+                b.angular = spin * DVec3::X;
+                b.linear = u - b.angular.cross(tip(0.)) + slip;
+                b.pose = b.project(b.linear, dt);
+                b
+            };
+            let contact = |leaf, x| Constraint {
+                pair: Pair {
+                    a: 0,
+                    b: 1,
+                    ca: if reverse { 0 } else { leaf },
+                    cb: if reverse { leaf } else { 0 },
+                },
+                point: DVec3::new(x, -0.5, 0.),
+                normal: if reverse { -DVec3::Z } else { DVec3::Z },
+                j: 1.,
+                depth: 0.,
+                friction: DVec3::ZERO,
+                steady: false,
+            };
+            let i = usize::from(!reverse);
+            let run = |b: Body, second: f64, start: Option<f64>, blocker: bool, expected: bool| {
+                let mut loads = settling::Loads::default();
+                loads.record(&[contact(0, -0.5), contact(1, second)], 0.);
+                let mut bodies = vec![deck.clone(), b.clone()];
+                if reverse {
+                    bodies.reverse();
+                }
+                if blocker {
+                    let mut stop = body(3, u * dt, 0., DVec3::ZERO);
+                    stop.colliders = [Collider::cuboid(
+                        DVec3::new(-0.1, -0.51, 0.),
+                        DVec3::new(0.1, -0.49, 1e-6),
+                    )]
+                    .into();
+                    bodies.push(stop);
+                }
+                let mut broad = BroadPhase::default();
+                broad.sync(&bodies, 0.);
+                let mut audit = audit::Substep::default();
+                assert_eq!(
+                    loads.roll(&broad, &mut bodies, dt, |_| start, Some(&mut audit)),
+                    expected
+                );
+                let end = &bodies[i];
+                assert_eq!(bodies[1 - i].pose, deck.pose);
+                assert_eq!(
+                    (end.linear, end.angular, end.sleeping),
+                    (b.linear, b.angular, b.sleeping)
+                );
+                if !expected {
+                    assert_eq!(end.pose, b.pose);
+                    return;
+                }
+                assert_eq!(audit.fit_from[i].pose, b.pose);
+                for x in [-0.5, 0.5] {
+                    assert!(b.pose.point(tip(x)).z > RIGID_CONTACT_M);
+                    assert!(
+                        end.pose
+                            .point(tip(x))
+                            .distance(u * dt + DVec3::new(x, -0.5, 0.))
+                            < PENETRATION_M
+                    );
+                }
+            };
+            let live = moving(1., DVec3::ZERO);
+            run(live.clone(), 0.5, Some(0.), false, true);
+            run(live.clone(), 0.5, None, false, false);
+            run(live.clone(), 0.5, Some(dt * 0.5), false, false);
+            run(live.clone(), -0.5, Some(0.), false, false);
+            run(live, 0.5, Some(0.), true, false);
+            run(moving(1., 1e-8 * DVec3::Z), 0.5, Some(0.), false, false);
+            run(moving(1., 1e-8 * DVec3::X), 0.5, Some(0.), false, false);
+            run(moving(6., DVec3::ZERO), 0.5, Some(0.), false, false);
+        }
+    }
+}
+
+#[test]
+fn simultaneous_pivots_cannot_close_the_same_clearance_twice() {
+    let dt = DT * 0.5;
+    let shift = 0.5 * (1. - dt.cos() + dt.sin() - dt);
+    let pad = |x| Collider::cuboid(DVec3::new(x, -2., -0.25), DVec3::new(x + 0.25, 2., 0.));
+    let mut deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    deck.colliders = [pad(-0.625), pad(0.375)].into();
+    let check = |sign: f64, clearance: f64| {
+        let offset = dt.sin() + clearance;
+        let mut loads = settling::Loads::default();
+        let mut bodies = vec![deck.clone()];
+        for s in [sign, -sign] {
+            let i = bodies.len();
+            let mut b = body(
+                i as u64 + 1,
+                DVec3::new(0., s * (offset + 0.5), 0.5),
+                100.,
+                -9.81 * DVec3::Z,
+            );
+            b.angular = s * DVec3::X;
+            b.linear = -b.angular.cross(DVec3::new(0., -0.5 * s, -0.5));
+            b.pose = b.project(b.linear, dt);
+            let tip = b.pose.point(DVec3::new(0., -0.5 * s, 0.5));
+            assert!((tip.y * s - shift - clearance).abs() < PENETRATION_M);
+            bodies.push(b);
+            let contact = |ca, x| Constraint {
+                pair: Pair {
+                    a: 0,
+                    b: i,
+                    ca,
+                    cb: 0,
+                },
+                point: DVec3::new(x, s * offset, 0.),
+                normal: DVec3::Z,
+                j: 1.,
+                depth: 0.,
+                friction: DVec3::ZERO,
+                steady: false,
+            };
+            loads.record(&[contact(0, -0.5), contact(1, 0.5)], 0.);
+        }
+        let mut broad = BroadPhase::default();
+        broad.sync(&bodies, 0.);
+        let mut expected = bodies.clone();
+        for i in [1, 2] {
+            let mut one = bodies.clone();
+            assert!(loads.roll(&broad, &mut one, dt, |k| (i == k).then_some(0.), None));
+            if clearance > 0. {
+                expected[i].pose = one[i].pose;
+            }
+        }
+        assert_eq!(
+            loads.roll(&broad, &mut bodies, dt, |_| Some(0.), None),
+            clearance > 0.
+        );
+        assert_eq!(bodies[1].pose, expected[1].pose);
+        assert_eq!(bodies[2].pose, expected[2].pose);
+    };
+    for sign in [-1., 1.] {
+        check(sign, -shift / 4.);
+        check(sign, shift / 4.);
+    }
+}
+
+#[test]
 fn new_support_must_stay_clear_until_the_corner_lands() {
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
 

@@ -103,6 +103,54 @@ fn rocking_pivot_requires_zero_separation_speed_at_the_last_load() {
 }
 
 #[test]
+fn split_support_needs_a_sticking_pivot_on_the_last_loaded_leaf() {
+    let mut broad = BroadPhase::default();
+    broad.supports.begin(DT);
+    for right in [0, 1] {
+        let mut deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+        let pad = |x: f64| Collider::cuboid(DVec3::new(x, -1., -0.5), DVec3::new(x + 0.5, 1., 0.));
+        let mut pads = [pad(0.25), pad(-0.75)];
+        pads.swap(0, right);
+        deck.colliders = pads.into();
+        let contact = |ca, x| Constraint {
+            pair: Pair {
+                a: 0,
+                b: 1,
+                ca,
+                cb: 0,
+            },
+            point: DVec3::X * x,
+            normal: DVec3::Z,
+            depth: 0.,
+            j: 1.,
+            friction: DVec3::ZERO,
+            steady: false,
+        };
+        let mut loads = settling::Loads::default();
+        loads.record(&[contact(1 - right, -0.5)], 0.);
+        loads.record(&[contact(right, 0.5)], DT / 2.);
+        for lift in [0., 1e-8] {
+            let mut b = body(2, DVec3::Z * 0.5, 100., -9.81 * DVec3::Z);
+            b.angular = 0.05 * DVec3::Y;
+            b.linear = lift * DVec3::Z - b.angular.cross(0.5 * DVec3::X - b.center());
+            b.pose = b.project(b.linear, DT / 2.);
+            let before = b.pose;
+            assert!(b.pose.point(DVec3::new(0.5, 0., -0.5)).z > RIGID_CONTACT_M);
+            let mut bodies = [deck.clone(), b];
+            broad.sync(&bodies, 0.);
+            assert_eq!(loads.fit(&broad, &mut bodies), lift == 0.);
+            if lift != 0. {
+                assert_eq!(before, bodies[1].pose);
+            } else {
+                for x in [-0.5, 0.5] {
+                    assert!(bodies[1].pose.point(DVec3::new(x, 0., -0.5)).z.abs() <= PENETRATION_M);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn correction_cannot_cross_another_leaf_or_a_thin_third_body() {
     for separate in [false, true] {
         let (mut broad, mut bodies, loads) = leaning_stack();

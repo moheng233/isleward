@@ -99,7 +99,7 @@ fn norm(a: &Matrix) -> f64 {
         .fold(0., f64::max)
 }
 
-fn inverse(a: &Matrix) -> Result<Matrix> {
+pub(super) fn inverse(a: &Matrix) -> Result<Matrix> {
     let n = a.len();
     let mut m = a.clone();
     let mut inv = vec![vec![0.; n]; n];

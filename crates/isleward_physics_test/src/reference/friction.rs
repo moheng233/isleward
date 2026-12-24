@@ -1,0 +1,359 @@
+use super::{Checks, Frame, MU, Result, normal};
+use glam::{DMat3, DVec3};
+use isleward_physics::{
+    Body,
+    solver::audit::{Motion, Substep},
+};
+
+const POINT_MPS: f64 = 1e-8;
+const REF_MPS: f64 = 1e-11;
+
+#[derive(Clone, Copy)]
+struct Contact {
+    a: usize,
+    b: usize,
+    p: DVec3,
+    n: DVec3,
+}
+
+impl Contact {
+    fn relative(self, states: &[Motion]) -> DVec3 {
+        point_speed(states[self.b], self.p) - point_speed(states[self.a], self.p)
+    }
+}
+
+struct Inverse {
+    mass: f64,
+    inertia: DMat3,
+}
+
+struct Problem<'a> {
+    before: &'a [Motion],
+    inv: Vec<Inverse>,
+    rows: Vec<Contact>,
+}
+
+struct Solution {
+    impulses: Vec<DVec3>,
+    after: Vec<Motion>,
+    residual: f64,
+}
+
+impl<'a> Problem<'a> {
+    fn new(bodies: &[Body], before: &'a [Motion], rows: Vec<Contact>) -> Result<Self> {
+        if !(2..=16).contains(&before.len()) || !(1..=32).contains(&rows.len()) {
+            return Err("friction reference size");
+        }
+        let mut inv = Vec::new();
+        for (b, m) in bodies.iter().zip(before) {
+            assert_eq!(b.id, m.id);
+            let r = DMat3::from_quat(m.pose.rotation);
+            let (mass, inertia) = if b.prescribed {
+                (0., DMat3::ZERO)
+            } else {
+                (1. / b.mass.kg, r * b.mass.inertia.inverse() * r.transpose())
+            };
+            inv.push(Inverse { mass, inertia });
+        }
+        if rows.iter().any(|r| {
+            !r.n.is_normalized()
+                || !r.p.is_finite()
+                || r.a == r.b
+                || inv[r.a].mass + inv[r.b].mass <= 0.
+        }) {
+            return Err("invalid contact geometry");
+        }
+        Ok(Self { before, inv, rows })
+    }
+
+    fn response(&self, impulse: &[DVec3], free: bool) -> Vec<Motion> {
+        assert_eq!(impulse.len(), self.rows.len());
+        let mut states = self.before.to_vec();
+        if !free {
+            for m in &mut states {
+                m.linear = DVec3::ZERO;
+                m.angular = DVec3::ZERO;
+            }
+        }
+        for (row, &j) in self.rows.iter().zip(impulse) {
+            for (k, load) in [(row.a, -j), (row.b, j)] {
+                let m = &mut states[k];
+                m.linear += self.inv[k].mass * load;
+                m.angular += self.inv[k].inertia * (row.p - m.center).cross(load);
+            }
+        }
+        states
+    }
+
+    fn delassus(&self) -> Vec<Vec<f64>> {
+        let n = self.rows.len();
+        let mut matrix = vec![vec![0.; 3 * n]; 3 * n];
+        let mut unit = vec![DVec3::ZERO; n];
+        for col in 0..3 * n {
+            unit[col / 3][col % 3] = 1.;
+            let dv = self.response(&unit, false);
+            for (i, r) in self.rows.iter().enumerate() {
+                let v = r.relative(&dv);
+                for k in 0..3 {
+                    matrix[3 * i + k][col] = v[k];
+                }
+            }
+            unit[col / 3][col % 3] = 0.;
+        }
+        matrix
+    }
+
+    fn certify(&self, impulses: &[DVec3]) -> Option<Solution> {
+        let after = self.response(impulses, true);
+        let mut residual = 0_f64;
+        for (r, &load) in self.rows.iter().zip(impulses) {
+            let v = r.relative(&after);
+            let vn = v.dot(r.n);
+            let vt = tangent(v, r.n);
+            let j = load.dot(r.n);
+            let t = tangent(load, r.n);
+            if !v.is_finite() || !load.is_finite() || j < 0. || t.length() > MU * j + 1e-11 {
+                return None;
+            }
+            residual = residual.max(if j > 0. { vn.abs() } else { (-vn).max(0.) });
+            if vt.length() > REF_MPS && (t + MU * j * vt.normalize()).length() > 1e-10 {
+                return None;
+            }
+        }
+        (residual <= REF_MPS).then(|| Solution {
+            impulses: impulses.to_vec(),
+            after,
+            residual,
+        })
+    }
+
+    fn solve(&self, scale: f64) -> Result<Solution> {
+        let mut z = vec![DVec3::ZERO; self.rows.len()];
+        if let Some(exact) = self.certify(&z) {
+            return Ok(exact);
+        }
+        let mut a = self.delassus();
+        let rho = scale * a.iter().enumerate().map(|(i, row)| row[i]).sum::<f64>() / a.len() as f64;
+        for (i, row) in a.iter_mut().enumerate() {
+            row[i] += rho;
+        }
+        // ρ 仅分裂全局速度响应和局部接触律；验算使用未正则化的原始刚体方程。
+        let inv = normal::inverse(&a)?;
+        let mut dual = z.clone();
+        let mut rhs = vec![0.; inv.len()];
+        let free: Vec<_> = self.rows.iter().map(|r| r.relative(self.before)).collect();
+        let (blocks, rest) = inv.as_chunks::<3>();
+        assert!(rest.is_empty());
+        for _ in 0..4096 {
+            for (i, values) in rhs.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                values.copy_from_slice(&(rho * (z[i] - dual[i]) - free[i]).to_array());
+            }
+            for (i, block) in blocks.iter().enumerate() {
+                let x = DVec3::from_array(std::array::from_fn(|k| {
+                    block[k].iter().zip(&rhs).map(|(a, b)| a * b).sum()
+                }));
+                let trial = x + dual[i];
+                let n = self.rows[i].n;
+                let j = trial.dot(n).max(0.);
+                let t = tangent(trial, n);
+                let mag = t.length();
+                z[i] = j * n + if mag > MU * j { t * (MU * j / mag) } else { t };
+                dual[i] = trial - z[i];
+            }
+            if let Some(s) = self.certify(&z) {
+                return Ok(s);
+            }
+        }
+        Err("friction reference unresolved")
+    }
+
+    fn compare(&self, c: &mut Checks, step: &Substep) -> Result<()> {
+        let actual: Vec<_> = step
+            .rows
+            .iter()
+            .map(|r| r.net.normal * r.net.normal_impulse + r.net.friction_impulse)
+            .collect();
+        let rebuilt = self.response(&actual, true);
+        for (i, m) in rebuilt.iter().enumerate() {
+            let at = format_args!("t={}:id={}", step.time, m.id);
+            c.vector("rebuild-v[m/s]", at, step.solved[i].linear, m.linear, 1e-10);
+            c.vector(
+                "rebuild-w[rad/s]",
+                at,
+                step.solved[i].angular,
+                m.angular,
+                1e-10,
+            );
+        }
+        for (i, (r, j)) in self.rows.iter().zip(&actual).enumerate() {
+            let at = format_args!(
+                "rebuilt:t={}:{}:{}:row={i}",
+                step.time, rebuilt[r.a].id, rebuilt[r.b].id
+            );
+            let d = step.rows[i].net;
+            check_point(
+                c,
+                at,
+                r.relative(&rebuilt),
+                r.n,
+                d.normal_impulse,
+                *j - r.n * d.normal_impulse,
+            );
+        }
+        let a = self.solve(0.25)?;
+        let b = self.solve(0.5)?;
+        for s in [&a, &b] {
+            c.scalar("ref-normal[m/s]", step.time, s.residual, 0., REF_MPS);
+            c.require("ref-rows", step.time, s.impulses.len() == step.rows.len());
+        }
+        // 冗余载荷下可能存在不同的滑动响应。两组可行解分歧时只比较可行性，不能指定其中一条轨迹。
+        let multiple = a.after.iter().zip(&b.after).any(|(x, y)| {
+            x.linear.distance(y.linear) > 1e-8 || x.angular.distance(y.angular) > 1e-8
+        });
+        if multiple {
+            c.require(
+                "multiple-responses-certified",
+                step.time,
+                a.impulses != b.impulses,
+            );
+            return Ok(());
+        }
+        for (m, expected) in step.solved.iter().zip(&a.after) {
+            let at = format_args!("t={}:id={}", step.time, m.id);
+            c.vector("reference-v[m/s]", at, m.linear, expected.linear, 1e-6);
+            c.vector("reference-w[rad/s]", at, m.angular, expected.angular, 1e-6);
+        }
+        Ok(())
+    }
+}
+
+fn point_speed(m: Motion, p: DVec3) -> DVec3 {
+    m.linear + m.angular.cross(p - m.center)
+}
+
+fn tangent(v: DVec3, n: DVec3) -> DVec3 {
+    v - n * n.dot(v)
+}
+
+fn check_point(
+    c: &mut Checks,
+    at: impl std::fmt::Display + Copy,
+    v: DVec3,
+    n: DVec3,
+    j: f64,
+    t: DVec3,
+) {
+    let vn = v.dot(n);
+    let vt = tangent(v, n);
+    let radius = MU * j;
+    let budget = 1e-9 + 1e-10 * radius;
+    c.scalar("closure[m/s]", at, (-vn).max(0.), 0., POINT_MPS);
+    c.require("compressive", at, j >= 0. && j.is_finite());
+    c.scalar("disk[Ns]", at, (t.length() - radius).max(0.), 0., budget);
+    c.scalar("orthogonal[Ns]", at, n.dot(t), 0., budget);
+    if j == 0. {
+        return;
+    }
+    c.scalar("loaded-vn[m/s]", at, vn, 0., POINT_MPS);
+    if t.length() < radius - budget || t == DVec3::ZERO {
+        c.scalar("stick[m/s]", at, vt.length(), 0., POINT_MPS);
+    } else {
+        let backwards = -t.normalize();
+        let slip = backwards * backwards.dot(vt).max(0.);
+        c.vector("slip-ray[m/s]", at, vt, slip, POINT_MPS);
+    }
+}
+
+pub(crate) fn check(c: &mut Checks, f: &Frame) {
+    for step in &f.audit.substeps {
+        if step.rows.is_empty() {
+            continue;
+        }
+        let index = |id| step.before.iter().position(|m| m.id == id).unwrap();
+        let mut rows = Vec::new();
+        for (i, row) in step.rows.iter().enumerate() {
+            let d = row.net;
+            let contact = Contact {
+                a: index(d.first),
+                b: index(d.second),
+                p: d.point,
+                n: d.normal,
+            };
+            let v = contact.relative(&step.solved);
+            let at = format_args!("t={}:{}:{}:row={i}", step.time, d.first, d.second);
+            check_point(c, at, v, d.normal, d.normal_impulse, d.friction_impulse);
+            rows.push(contact);
+        }
+        if let Err(reason) =
+            Problem::new(&f.before, &step.before, rows).and_then(|p| p.compare(c, step))
+        {
+            c.undecided(format_args!("t={}: {reason}", step.time));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::cube;
+    const X: DVec3 = DVec3::X;
+    const Y: DVec3 = DVec3::Y;
+    const Z: DVec3 = DVec3::Z;
+    const O: DVec3 = DVec3::ZERO;
+
+    #[test]
+    fn calibrated_off_center_stick_slip_and_redundant_contact() {
+        let mut bodies = [cube(1, 0., -Z, O), cube(2, 6., O, O)];
+        bodies[0].prescribed = true;
+        let contact = Contact {
+            a: 0,
+            b: 1,
+            p: -0.5 * Z,
+            n: Z,
+        };
+        let axis = 0.6 * X + 0.8 * Y;
+        for (speed, shear) in [(0., 0.), (1., 2.4), (3., 3.9)] {
+            bodies[1].linear = speed * axis - Z;
+            let before = bodies.each_ref().map(|b| Motion {
+                id: b.id,
+                center: b.center(),
+                pose: b.pose,
+                linear: b.linear,
+                angular: O,
+                sleeping: false,
+            });
+            for count in [1, 2] {
+                let p = Problem::new(&bodies, &before, vec![contact; count]).unwrap();
+                for scale in [0.25, 0.5] {
+                    let s = p.solve(scale).unwrap();
+                    let j = 6. * Z - shear * axis;
+                    assert!(s.impulses.iter().sum::<DVec3>().distance(j) < 1e-9);
+                    assert!(s.after[1].angular.distance(contact.p.cross(j)) < 1e-10);
+                    assert!(s.after[1].linear.distance((speed - shear / 6.) * axis) < 1e-10);
+                }
+            }
+            assert!(Problem::new(&bodies, &before, vec![contact; 33]).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_closure_liftoff_and_wrong_friction_including_inside_cone() {
+        for (v, j, t) in [
+            (-Z, 0., O),
+            (Z, 1., O),
+            (X, 1., -0.2 * X),
+            (X, 1., MU * X),
+            (X, 1., MU * Y),
+            (O, 1., Y),
+        ] {
+            let mut c = Checks::default();
+            check_point(&mut c, 0, v, Z, j, t);
+            assert!(c.failed());
+        }
+        for (v, j, t) in [(Z, 0., O), (O, 1., -0.3 * X), (X, 1., -MU * X)] {
+            let mut c = Checks::default();
+            check_point(&mut c, 0, v, Z, j, t);
+            assert!(!c.failed());
+        }
+    }
+}

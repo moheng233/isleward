@@ -1,4 +1,5 @@
 use super::*;
+use crate::reference::friction;
 
 pub(super) fn register(out: &mut Vec<Case>) {
     let mut add = |params, check: Box<dyn Fn(&mut Checks)>| {
@@ -29,6 +30,12 @@ pub(super) fn register(out: &mut Vec<Case>) {
         }
     }
     for branch in [false, true] {
+        out.push(Case::new(
+            "PVS-FRICTION-001",
+            format!("branch={branch}"),
+            Tier::Quick,
+            move |c| reduced(c, branch),
+        ));
         for moving in [false, true] {
             out.push(Case::new(
                 "PVS-ISO-002",
@@ -63,6 +70,7 @@ fn crossing(c: &mut Checks, sign: f64) {
     let mut seen = [false; 2];
     for _ in 0..60 {
         let f = world.step(c, &mut bodies);
+        friction::check(c, &f);
         let drag = sign * (0.65 * G * DT).min(v.abs());
         let normal = 50. * G * DT;
         let tangent = 50. * drag;
@@ -140,7 +148,7 @@ fn slot(c: &mut Checks, closed: bool, clearance: f64) {
     }
 }
 
-fn lateral(c: &mut Checks, branch: bool, impact: bool, remote: Option<bool>) -> Frame {
+fn stack() -> Vec<Body> {
     let mut bodies = vec![fixed(cuboid(1, DVec3::new(3., 3., 0.25), 0., -0.25 * Z, O))];
     for (id, sign) in [(2, -1.), (3, 1.)] {
         bodies.push(weighted(cube(id, 100., sign * X + 0.5 * Z, O)));
@@ -155,28 +163,54 @@ fn lateral(c: &mut Checks, branch: bool, impact: bool, remote: Option<bool>) -> 
     for (id, sign) in [(5, -1.), (6, 1.)] {
         bodies.push(weighted(cube(id, 100., sign * X + 2. * Z, O)));
     }
+    bodies
+}
+
+fn striker(target: &Body, impact: bool) -> Body {
+    cuboid(
+        7,
+        DVec3::splat(0.25) + 0.25 * Y,
+        50.,
+        target.center() - Y,
+        if impact { 4. * Y } else { -4. * Y },
+    )
+}
+
+fn reduced(c: &mut Checks, branch: bool) {
+    let mut bodies = stack();
+    let target = if branch { 5 } else { 2 };
+    bodies.push(striker(&bodies[target - 1], true));
+    bodies.retain(|b| b.id != 3 && b.id != 6);
+    let f = World::default().step(c, &mut bodies);
+    for (a, b) in [(1, 2), (2, 4), (4, 5), (target as u64, 7)] {
+        c.require(
+            "loaded-path",
+            format_args!("{a}:{b}"),
+            pressure(&f, a, b) > 0.,
+        );
+    }
+    friction::check(c, &f);
+}
+
+fn lateral(c: &mut Checks, branch: bool, impact: bool, remote: Option<bool>) -> Frame {
+    let mut bodies = stack();
     let mut world = World::default();
     for _ in 0..2 {
         let f = world.step(c, &mut bodies);
+        friction::check(c, &f);
         for id in [2, 3] {
             c.scalar("preload[Ns]", id, pressure(&f, 1, id), 300. * G * DT, J_NS);
         }
     }
     let target = if branch { 5 } else { 2 };
-    let p = bodies[target - 1].center() - Y;
-    bodies.push(cuboid(
-        7,
-        DVec3::splat(0.25) + 0.25 * Y,
-        50.,
-        p,
-        if impact { 4. * Y } else { -4. * Y },
-    ));
+    bodies.push(striker(&bodies[target - 1], impact));
     if let Some(moving) = remote {
         let far = 100. * Y;
         bodies.push(cube(1001, 100., far, if moving { 3. * X } else { O }));
         bodies.push(cube(1002, 100., far + (1. + 1.5 * DT) * X, O));
     }
     let f = world.step(c, &mut bodies);
+    friction::check(c, &f);
     let j = pressure(&f, target as u64, 7);
     if !impact {
         c.require("no-hit", 7, j == 0.);

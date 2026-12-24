@@ -1,3 +1,4 @@
+pub(crate) mod friction;
 mod normal;
 
 use crate::{

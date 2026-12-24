@@ -29,6 +29,7 @@ impl Motion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptKind {
     Warm,
+    Transfer,
     Gravity,
     Normal,
     Stick,

@@ -6,6 +6,8 @@ use super::{
 };
 use glam::DQuat;
 
+mod transfer;
+
 fn root(parent: &mut [usize], mut i: usize) -> usize {
     while parent[i] != i {
         parent[i] = parent[parent[i]];
@@ -595,6 +597,23 @@ pub(super) fn seed(
             continue;
         }
         delta.resize(bodies.len(), Change::default());
+        if attempted(
+            AttemptKind::Transfer,
+            transfer::solve(&mut rows, bodies, state, &mut delta),
+        ) {
+            for (&i, row) in group.iter().zip(&rows) {
+                contacts[i].j = row.impulse;
+            }
+            commit(
+                group,
+                contacts,
+                bodies,
+                &mut delta,
+                initial.as_deref(),
+                chains,
+            );
+            continue;
+        }
         if contacts[group[0]].pair != contacts[*group.last().unwrap()].pair
             && (initial.is_some()
                 || rows.iter().all(|r| {

@@ -1,6 +1,7 @@
 use super::{
     Body, BroadPhase, CORRECTION_RESIDUAL_M, Constraint, DVec3, FRICTION, PENETRATION_M, Pair,
     SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, SolverBody, SupportCache,
+    audit::{Attempt, AttemptKind, Substep},
     support::Chains,
 };
 use glam::DQuat;
@@ -527,6 +528,7 @@ pub(super) fn seed(
     state: &[SolverBody],
     mut initial: Option<&mut BroadPhase>,
     chains: &mut Chains,
+    mut sample: Option<&mut Substep>,
 ) -> usize {
     let mut warm = 0;
     if contacts.is_empty()
@@ -537,6 +539,16 @@ pub(super) fn seed(
     let mut delta = Vec::new();
     let mut rows = Vec::new();
     for group in groups(contacts.iter().map(|c| c.pair), bodies) {
+        let mut attempted = |kind, accepted| {
+            if let Some(s) = &mut sample {
+                s.attempts.push(Attempt {
+                    kind,
+                    accepted,
+                    rows: group.clone(),
+                });
+            }
+            accepted
+        };
         if contacts[group[0]].steady
             && let Some(broad) = initial.as_deref_mut()
             && !broad.supports.is_empty()
@@ -547,13 +559,16 @@ pub(super) fn seed(
                 delta[p.a] = Change::default();
                 delta[p.b] = Change::default();
             }
-            if restore(
-                &group,
-                contacts,
-                bodies,
-                state,
-                &mut delta,
-                &mut broad.supports,
+            if attempted(
+                AttemptKind::Warm,
+                restore(
+                    &group,
+                    contacts,
+                    bodies,
+                    state,
+                    &mut delta,
+                    &mut broad.supports,
+                ),
             ) {
                 warm += group.len();
                 commit(group, contacts, bodies, &mut delta, Some(broad), chains);
@@ -585,7 +600,10 @@ pub(super) fn seed(
                 || rows.iter().all(|r| {
                     bodies[r.a].angular == DVec3::ZERO && bodies[r.b].angular == DVec3::ZERO
                 }))
-            && gravity_seed(&group, contacts, bodies, state, &mut delta, &rows)
+            && attempted(
+                AttemptKind::Gravity,
+                gravity_seed(&group, contacts, bodies, state, &mut delta, &rows),
+            )
         {
             commit(
                 group,
@@ -597,7 +615,10 @@ pub(super) fn seed(
             );
             continue;
         }
-        if !solve(&mut rows, state, &mut delta, SOLVER_DELTA_MPS) {
+        if !attempted(
+            AttemptKind::Normal,
+            solve(&mut rows, state, &mut delta, SOLVER_DELTA_MPS),
+        ) {
             continue;
         }
         let mut tangents = None;
@@ -605,7 +626,10 @@ pub(super) fn seed(
             for (row, &index) in rows.iter().zip(&group) {
                 contacts[index].j = row.impulse;
             }
-            if stick(&mut rows, bodies, state, &mut delta) {
+            if attempted(
+                AttemptKind::Stick,
+                stick(&mut rows, bodies, state, &mut delta),
+            ) {
                 tangents = Some(rows[group.len()..].as_chunks::<2>().0.iter());
             } else if rows.len() != group.len() {
                 rows.truncate(group.len());

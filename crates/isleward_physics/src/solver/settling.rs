@@ -50,6 +50,15 @@ impl Loads {
     }
 
     pub(super) fn fit(&self, broad: &BroadPhase, bodies: &mut [Body]) -> bool {
+        self.fit_observed(broad, bodies, None)
+    }
+
+    pub(super) fn fit_observed(
+        &self,
+        broad: &BroadPhase,
+        bodies: &mut [Body],
+        mut sample: Option<&mut super::audit::Substep>,
+    ) -> bool {
         if !self.0.iter().any(|load| load.rocking(broad, bodies)) {
             return false;
         }
@@ -71,7 +80,14 @@ impl Loads {
                 indices: &indices,
                 loads: &loads,
             };
-            if let Some(distance) = island.try_fit(bodies, prior_motion) {
+            let fit = island.try_fit(bodies, prior_motion);
+            if let Some(s) = &mut sample {
+                s.pose_trials.push(super::audit::PoseTrial {
+                    ids: indices.iter().map(|&i| bodies[i].id).collect(),
+                    accepted: fit.is_some(),
+                });
+            }
+            if let Some(distance) = fit {
                 prior_motion = prior_motion.max(distance);
             }
         }
@@ -251,6 +267,7 @@ impl Island<'_> {
             &state,
             None,
             &mut support::Chains::default(),
+            None,
         );
         for _ in 0..SOLVER_ITERATIONS {
             let mut delta = 0_f64;

@@ -11,6 +11,7 @@ use crate::{
 };
 use glam::{DMat3, DVec3};
 
+pub mod audit;
 mod block;
 mod contact;
 mod debug;
@@ -73,6 +74,7 @@ pub struct SolveDiagnostic {
 
 enum Report<'a> {
     Off,
+    Audit(&'a mut audit::StepAudit),
     Contacts(&'a mut Vec<ContactDiagnostic>),
     ContactDebug(&'a mut debug::Trace),
     Convergence(&'a mut Vec<SolveDiagnostic>),
@@ -291,6 +293,19 @@ struct Constraint {
 }
 
 impl Constraint {
+    fn diagnostic(&self, bodies: &[Body], time: f64) -> ContactDiagnostic {
+        ContactDiagnostic {
+            first: bodies[self.pair.a].id,
+            second: bodies[self.pair.b].id,
+            time,
+            point: self.point,
+            normal: self.normal,
+            penetration: self.depth,
+            normal_impulse: self.j,
+            friction_impulse: self.friction,
+        }
+    }
+
     fn internal(&self, bodies: &[Body], left: &LocalTree, right: &LocalTree) -> bool {
         let Pair { a, b, ca, cb } = self.pair;
         [(a, left, ca, self.normal), (b, right, cb, -self.normal)]
@@ -482,11 +497,29 @@ fn solve_contacts(
     let mut contacts = Vec::new();
     collect_contacts(broad, bodies, &mut contacts, initial);
     let last = time >= broad.supports.duration;
-    if last && loads.fit(broad, bodies) {
+    let mut sample = match report {
+        Report::Audit(log) => Some(log.substeps.last_mut().unwrap()),
+        _ => None,
+    };
+    let fitted = last
+        && match &mut sample {
+            Some(s) => {
+                s.fit_from = audit::Motion::snapshot(bodies);
+                loads.fit_observed(broad, bodies, Some(s))
+            }
+            None => loads.fit(broad, bodies),
+        };
+    if fitted {
         broad.step_stats.contact_queries += 1;
         collect_contacts(broad, bodies, &mut contacts, false);
     }
+    if let Some(s) = &mut sample {
+        s.before = audit::Motion::snapshot(bodies);
+    }
     if contacts.is_empty() && actor.is_none() {
+        if let Some(s) = sample {
+            s.solved.clone_from(&s.before);
+        }
         if initial {
             broad.supports.clear();
         }
@@ -500,7 +533,11 @@ fn solve_contacts(
         &state,
         initial.then_some(&mut *broad),
         &mut chains,
+        sample.as_deref_mut(),
     );
+    if let Some(s) = sample {
+        s.seeded(&contacts, bodies);
+    }
     for iteration in 1..=SOLVER_ITERATIONS {
         let mut max_delta_mps: f64 = 0.;
         if let Some((player, landings)) = &mut actor {
@@ -537,24 +574,20 @@ fn solve_contacts(
         }
         break;
     }
+    if let Report::Audit(log) = report {
+        log.substeps
+            .last_mut()
+            .unwrap()
+            .finish_solve(&contacts, bodies);
+    }
     if !last && actor.is_none() {
         loads.record(&contacts, time);
     }
     for c in &contacts {
-        let Pair { a, b, .. } = c.pair;
         if c.j > REPORT_IMPULSE_NS
             && let Report::Contacts(buffer) = report
         {
-            buffer.push(ContactDiagnostic {
-                first: bodies[a].id,
-                second: bodies[b].id,
-                time,
-                point: c.point,
-                normal: c.normal,
-                penetration: c.depth,
-                normal_impulse: c.j,
-                friction_impulse: c.friction,
-            });
+            buffer.push(c.diagnostic(bodies, time));
         }
         c.collect_rest(bodies, &mut state);
     }
@@ -626,27 +659,51 @@ fn advance(
     }
     broad.supports.begin(dt);
     for body in bodies.iter_mut() {
+        if let Report::Audit(log) = &mut report {
+            let j = if body.prescribed {
+                DVec3::ZERO
+            } else {
+                body.mass.kg * body.gravity * dt
+            };
+            log.external.push((body.id, j));
+        }
         body.sleeping = false;
         body.linear = body.linear_after_gravity(dt);
     }
     let mut loads = settling::Loads::default();
     let mut time = 0.;
     loop {
+        if let Report::Audit(log) = &mut report {
+            log.substeps.push(audit::Substep {
+                time,
+                ..Default::default()
+            });
+        }
         broad.step_stats.contact_queries += 1;
         solve_contacts(broad, bodies, time, &mut report, None, &mut loads);
+        if let Report::Audit(log) = &mut report {
+            log.substeps.last_mut().unwrap().after = audit::Motion::snapshot(bodies);
+        }
         if time >= dt {
             return Ok(());
         }
         let mut interval = dt - time;
         broad.step_stats.sweep_queries += 1;
         broad.for_each_contact_pair(bodies, interval, |pair, left, right| {
-            interval = safe_interval(
+            let safe = safe_interval(
                 &bodies[pair.a],
                 &left.colliders()[pair.ca],
                 &bodies[pair.b],
                 &right.colliders()[pair.cb],
                 interval,
             );
+            if safe < interval
+                && let Report::Audit(log) = &mut report
+            {
+                log.substeps.last_mut().unwrap().sweep_limit =
+                    Some([bodies[pair.a].id, bodies[pair.b].id]);
+            }
+            interval = safe;
         });
         if !interval.is_finite() || time + interval <= time {
             return Err("invalid continuous collision step".into());

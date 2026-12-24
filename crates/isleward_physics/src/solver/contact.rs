@@ -347,7 +347,29 @@ pub(super) struct ContactPoint {
 }
 
 // 有符号的面间距只供试算位姿，不能把未落下的角作为冲量约束。
-pub(super) fn face_gaps(a: &Shape<'_>, b: &Shape<'_>, n: DVec3) -> Vec<ContactPoint> {
+pub(super) fn face_gaps(a: &Shape<'_>, b: &Shape<'_>, n: DVec3, limit: f64) -> Vec<ContactPoint> {
+    if a.shape.hull.is_some() || b.shape.hull.is_some() {
+        // 坡顶可能只有一条棱，最近的面法线还可能指向凸体的背面。
+        let origin = a.pose.translation;
+        let u = n.any_orthonormal_vector();
+        let v = n.cross(u);
+        let left = a.feature(n, origin, limit, u, v);
+        let right = b.feature(-n, origin, limit, u, v);
+        let top = a.project(n, origin).1;
+        let bottom = b.project(n, origin).0;
+        return intersection(&left, &right)
+            .into_iter()
+            .map(|uv| {
+                let p = uv.x * u + uv.y * v;
+                let high = a.surface_height(origin, p, n, top);
+                let low = -b.surface_height(origin, p, -n, -bottom);
+                ContactPoint {
+                    point: origin + p + (high + low) * 0.5 * n,
+                    depth: high - low,
+                }
+            })
+            .collect();
+    }
     let na = a.nearest_axis(n);
     let nb = b.nearest_axis(n);
     if na.dot(nb) < 0.85 || na.dot(n) < 0.85 || nb.dot(n) < 0.85 {

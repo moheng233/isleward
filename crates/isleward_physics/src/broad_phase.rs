@@ -296,6 +296,27 @@ impl BroadPhase {
         }
     }
 
+    // 只扩展已承压两体的局部查询，不改变世界树的接触带。
+    pub(crate) fn support_pairs(
+        &self,
+        bodies: &[Body],
+        [a, b]: [usize; 2],
+        limit: f64,
+    ) -> Vec<Pair> {
+        let mut pairs = Vec::new();
+        let x = Sweep::neighbourhood(&bodies[a], limit);
+        let y = Sweep::new(&bodies[b], DVec3::ZERO, 0.);
+        Traversal {
+            trees: [self.local(a).surface(), self.local(b).surface()],
+            sweeps: [&x, &y],
+            bodies: (0, 1),
+            stats: &mut Stats::default(),
+            output: &mut pairs,
+        }
+        .run();
+        pairs
+    }
+
     // 此时世界树对应刻末。只扫校正路径，不把真实速度再积分一次。
     pub(crate) fn correction_pairs(
         &self,

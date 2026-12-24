@@ -87,6 +87,7 @@ pub(super) struct Sweep {
     delta: DVec3,
     spin: f64,
     dt: f64,
+    margin: f64,
 }
 
 impl Sweep {
@@ -108,6 +109,14 @@ impl Sweep {
                 body.angular.length()
             },
             dt,
+            margin: RIGID_CONTACT_M,
+        }
+    }
+
+    pub fn neighbourhood(body: &Body, margin: f64) -> Self {
+        Self {
+            margin,
+            ..Self::new(body, DVec3::ZERO, 0.)
         }
     }
 
@@ -129,7 +138,7 @@ impl Sweep {
         } else {
             self.spin * bounds.radius(self.center)
         };
-        let extent = self.axes * bounds.half() + DVec3::splat(RIGID_CONTACT_M + speed * self.dt);
+        let extent = self.axes * bounds.half() + DVec3::splat(self.margin + speed * self.dt);
         let end = center + self.delta;
         Aabb {
             min: center.min(end) - extent,

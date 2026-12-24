@@ -264,29 +264,35 @@ pub(super) enum Fit {
     Rejected,
 }
 
-pub(super) fn fit_pose(contacts: &[Constraint], bodies: &mut [Body], dt: f64) -> Fit {
+pub(super) fn fit_pose(
+    contacts: &[Constraint],
+    bodies: &mut [Body],
+    fall_time: Option<f64>,
+) -> Fit {
     let state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
     let mut delta = vec![Change::default(); bodies.len()];
-    let fall = |i: usize| {
-        if bodies[i].prescribed {
-            DVec3::ZERO
-        } else {
-            bodies[i].gravity * dt * dt
-        }
-    };
     let mut rows: Vec<_> = contacts
         .iter()
-        .map(|c| {
-            let load = (fall(c.pair.a) - fall(c.pair.b)).dot(c.normal);
-            Row::new(c, bodies, c.depth + load)
-        })
+        .map(|c| Row::new(c, bodies, c.depth))
         .collect();
-    // 只用假想下落筛选受压角点。不能强求不共面的所有棱端同时着地。
-    project_pose(&mut rows, &state, &mut delta, 16);
-    for (row, c) in rows.iter_mut().zip(contacts) {
-        row.target = c.depth;
+    if let Some(dt) = fall_time {
+        let fall = |i: usize| {
+            if bodies[i].prescribed {
+                DVec3::ZERO
+            } else {
+                bodies[i].gravity * dt * dt
+            }
+        };
+        // 只用假想下落筛选受压角点。不能强求不共面的所有棱端同时着地。
+        for r in &mut rows {
+            r.target += (fall(r.a) - fall(r.b)).dot(r.normal);
+        }
+        project_pose(&mut rows, &state, &mut delta, 16);
+        for (row, c) in rows.iter_mut().zip(contacts) {
+            row.target = c.depth;
+        }
+        rows.retain(|row| row.impulse > 0.);
     }
-    rows.retain(|row| row.impulse > 0.);
     if rows.is_empty() {
         return Fit::Rejected;
     }

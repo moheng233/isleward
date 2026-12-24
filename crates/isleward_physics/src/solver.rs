@@ -569,22 +569,18 @@ fn solve_active(
             for c in landings.iter_mut() {
                 max_delta_mps = max_delta_mps.max(c.solve(player, bodies));
             }
-        }
-        if actor.is_none() && friction::window(iteration) {
-            let islands = groups
-                .get_or_insert_with(|| block::groups(contacts.iter().map(|c| c.pair), bodies));
+            for c in &mut contacts {
+                max_delta_mps = max_delta_mps.max(c.solve(bodies, &state));
+            }
+        } else {
             max_delta_mps = friction::sweep(
-                islands,
+                &mut groups,
                 &mut contacts,
                 bodies,
                 &state,
                 iteration,
                 sample.as_deref_mut(),
             );
-        } else {
-            for c in &mut contacts {
-                max_delta_mps = max_delta_mps.max(c.solve(bodies, &state));
-            }
         }
         let stopped_by_delta = max_delta_mps < SOLVER_DELTA_MPS;
         if !stopped_by_delta && iteration != SOLVER_ITERATIONS {

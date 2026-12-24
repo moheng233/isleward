@@ -1,7 +1,8 @@
 use super::{
-    Body, BroadPhase, Constraint, DVec3, PENETRATION_M, Pair, REST_SLIP_MPS, RIGID_CONTACT_M,
-    SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, Shape, SolverBody, block, contact,
-    pair_contacts, safe_interval, separation, support,
+    Body, BroadPhase, Collider, Constraint, DVec3, PENETRATION_M, Pair, REST_SLIP_MPS,
+    RIGID_CONTACT_M, SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, Shape, SolverBody,
+    block, contact, friction, orbital_speed, pair_contacts, pose_at, safe_interval, separation,
+    support,
 };
 use crate::{CELL, DT};
 use glam::DQuat;
@@ -84,7 +85,7 @@ impl Loads {
                 indices: &indices,
                 loads: &loads,
             };
-            let fit = island.try_fit(bodies, prior_motion);
+            let fit = island.fit(bodies, prior_motion);
             if let Some(s) = &mut sample {
                 s.pose_trials.push(super::audit::PoseTrial {
                     ids: indices.iter().map(|&i| bodies[i].id).collect(),
@@ -103,6 +104,11 @@ struct Island<'a> {
     broad: &'a BroadPhase,
     indices: &'a [usize],
     loads: &'a [Load],
+}
+
+struct Patches {
+    pairs: Vec<Pair>,
+    pivot: Option<(Pair, DVec3, DVec3)>,
 }
 
 // 质心沿切线走、力臂随刚体转，静止支点在刻末也可能出现二阶开缝。
@@ -127,8 +133,30 @@ fn pivot_at_load(
     normal_speed.abs() <= REST_SLIP_MPS && gap.abs() <= RIGID_CONTACT_M
 }
 
+// 棱对棱时分离轴也随姿态转动。任意点对在插值轴上的间距不低于端点连线减 K·t·(1−t)/2。
+pub(super) fn closes_without_crossing(a: &Body, ca: &Collider, b: &Body, cb: &Collider) -> bool {
+    let start = separation(&Shape::new(a.pose, ca), &Shape::new(b.pose, cb));
+    let end = separation(
+        &Shape::new(pose_at(a, 1.), ca),
+        &Shape::new(pose_at(b, 1.), cb),
+    );
+    let delta = end.normal - start.normal;
+    let spin_a = orbital_speed(a, ca);
+    let spin_b = orbital_speed(b, cb);
+    let curvature =
+        |n: DVec3| n.cross(a.angular).length() * spin_a + n.cross(b.angular).length() * spin_b;
+    let bending = curvature(start.normal).max(curvature(end.normal)) * 0.5;
+    let turning = delta.dot(a.linear - b.linear).abs() + delta.length() * (spin_a + spin_b);
+    let tolerance = PENETRATION_M * (start.normal + end.normal).length() * 0.5;
+    tolerance > 0. && end.gap >= -tolerance && start.gap + tolerance >= bending + turning
+}
+
 impl Island<'_> {
-    fn try_fit(&self, bodies: &mut [Body], prior_motion: f64) -> Option<f64> {
+    fn loaded(&self, pair: Pair) -> bool {
+        self.loads.binary_search_by_key(&pair, |l| l.pair).is_ok()
+    }
+
+    fn fit(&self, bodies: &mut [Body], prior_motion: f64) -> Option<f64> {
         let dt = self.broad.supports.duration.min(DT);
         let base = self
             .indices
@@ -153,8 +181,62 @@ impl Island<'_> {
             }
             limit = limit.min(gravity_step * dt);
         }
+        let mut patches = Patches {
+            pairs: self.loads.iter().map(|l| l.pair).collect(),
+            pivot: None,
+        };
+        if let Some(distance) = self.try_fit(bodies, prior_motion, dt, limit, &patches) {
+            return Some(distance);
+        }
+
+        // 两点摇摆时，承载所需的第三点可能在尚未受力的邻片。只允许绕最后的真实粘着点闭合。
+        let &[a, b] = self.indices else { return None };
+        let last = self.loads.iter().map(|l| l.time).fold(0., f64::max);
+        let elapsed = self.broad.supports.duration - last;
+        let pivot = self.loads.iter().find(|l| {
+            let at = |i: usize| bodies[i].velocity_at(l.point + bodies[i].linear * elapsed);
+            l.time == last && at(a).distance(at(b)) <= REST_SLIP_MPS
+        })?;
+        patches.pivot = Some((pivot.pair, pivot.point + base * elapsed, pivot.normal));
+        let left = self.broad.local(a).surface().colliders();
+        let right = self.broad.local(b).surface().colliders();
+        let gravity = if bodies[a].prescribed {
+            -bodies[b].gravity
+        } else {
+            bodies[a].gravity
+        };
+        for p in self.broad.support_pairs(bodies, [a, b], limit) {
+            if self.loaded(p) {
+                continue;
+            }
+            let x = Shape::new(bodies[a].pose, &left[p.ca]);
+            let y = Shape::new(bodies[b].pose, &right[p.cb]);
+            let plane = separation(&x, &y);
+            if plane.gap <= limit && plane.normal.dot(gravity) > 0. {
+                patches.pairs.push(p);
+            }
+        }
+        if !patches
+            .pairs
+            .iter()
+            .any(|p| left[p.ca].hull.is_some() || right[p.cb].hull.is_some())
+        {
+            return None;
+        }
+        patches.pairs.sort_unstable();
+        self.try_fit(bodies, prior_motion, dt, limit, &patches)
+    }
+
+    fn try_fit(
+        &self,
+        bodies: &mut [Body],
+        prior_motion: f64,
+        dt: f64,
+        limit: f64,
+        patches: &Patches,
+    ) -> Option<f64> {
         let mut trial: Vec<_> = self.indices.iter().map(|&i| bodies[i].clone()).collect();
-        if !self.align(&mut trial, limit, dt) {
+        if !self.align(&mut trial, limit, dt, patches) {
             return None;
         }
         let mut paths = Vec::with_capacity(trial.len());
@@ -175,8 +257,8 @@ impl Island<'_> {
         }
         if rise > 0.
             || max_motion <= RIGID_CONTACT_M
-            || !self.balanced(&mut trial, dt)
-            || !self.clear(bodies, &paths, prior_motion.max(max_motion))
+            || !self.balanced(&mut trial, dt, &patches.pairs)
+            || !self.clear(bodies, &paths, prior_motion.max(max_motion), &patches.pairs)
         {
             return None;
         }
@@ -204,12 +286,12 @@ impl Island<'_> {
         })
     }
 
-    fn align(&self, trial: &mut [Body], limit: f64, dt: f64) -> bool {
+    fn align(&self, trial: &mut [Body], limit: f64, dt: f64, patches: &Patches) -> bool {
         let mut rows = Vec::new();
         let last = self.loads.iter().map(|l| l.time).fold(0., f64::max);
         for pass in 0..6 {
             rows.clear();
-            for &Load { pair, time, .. } in self.loads {
+            for &pair in &patches.pairs {
                 let Pair { a, b, ca, cb } = pair;
                 let left = self.broad.local(self.indices[a]).surface();
                 let right = self.broad.local(self.indices[b]).surface();
@@ -217,22 +299,25 @@ impl Island<'_> {
                 let y = Shape::new(trial[b].pose, &right.colliders()[cb]);
                 let plane = separation(&x, &y);
                 let normal = plane.normal;
-                let gaps = contact::face_gaps(&x, &y, normal);
+                let gaps = contact::face_gaps(&x, &y, normal, limit);
                 // 本刻早先的压力不能把已经离开且整面远离的物体拉回来。
                 if pass == 0
                     && plane.gap > RIGID_CONTACT_M
                     && gaps.iter().all(|c| {
                         let v = trial[b].velocity_at(c.point) - trial[a].velocity_at(c.point);
                         v.dot(normal) > REST_SLIP_MPS
-                            && !(self.loads.len() == 1
+                            && !(patches.pairs.len() == 1
                                 && pivot_at_load(
                                     &trial[a],
                                     &trial[b],
                                     normal,
                                     c,
-                                    self.broad.supports.duration - time,
+                                    self.broad.supports.duration - last,
                                 ))
                     })
+                    && !patches
+                        .pivot
+                        .is_some_and(|(_, _, axis)| axis.dot(normal) > 0.)
                     && !self.shared_pivot(trial, pair, normal, last)
                 {
                     return false;
@@ -255,7 +340,21 @@ impl Island<'_> {
                     return false;
                 }
             }
-            match block::fit_pose(&rows, trial, dt) {
+            if let Some((pair, point, n)) = patches.pivot {
+                let u = n.any_orthonormal_vector();
+                for normal in [u, n.cross(u)] {
+                    rows.push(Constraint {
+                        pair,
+                        point,
+                        normal,
+                        depth: 0.,
+                        j: 0.,
+                        friction: DVec3::ZERO,
+                        steady: false,
+                    });
+                }
+            }
+            match block::fit_pose(&rows, trial, patches.pivot.is_none().then_some(dt)) {
                 block::Fit::Aligned => return true,
                 block::Fit::Adjusted => (),
                 block::Fit::Rejected => return false,
@@ -264,9 +363,9 @@ impl Island<'_> {
         false
     }
 
-    fn balanced(&self, trial: &mut [Body], dt: f64) -> bool {
+    fn balanced(&self, trial: &mut [Body], dt: f64, pairs: &[Pair]) -> bool {
         let mut rows = Vec::new();
-        for &Load { pair: p, .. } in self.loads {
+        for &p in pairs {
             let left = self.broad.local(self.indices[p.a]).surface();
             let right = self.broad.local(self.indices[p.b]).surface();
             let start = rows.len();
@@ -292,11 +391,9 @@ impl Island<'_> {
             &mut support::Chains::default(),
             None,
         );
-        for _ in 0..SOLVER_ITERATIONS {
-            let mut delta = 0_f64;
-            for row in &mut rows {
-                delta = delta.max(row.solve(trial, &state));
-            }
+        let mut groups = None;
+        for iteration in 1..=SOLVER_ITERATIONS {
+            let delta = friction::sweep(&mut groups, &mut rows, trial, &state, iteration, None);
             if delta < SOLVER_DELTA_MPS {
                 break;
             }
@@ -308,12 +405,15 @@ impl Island<'_> {
         })
     }
 
-    fn clear(&self, bodies: &[Body], paths: &[Body], other_motion: f64) -> bool {
+    fn clear(&self, bodies: &[Body], paths: &[Body], other_motion: f64, pairs: &[Pair]) -> bool {
         for Pair { a, b, ca, cb } in
             self.broad
                 .correction_pairs(bodies, self.indices, paths, other_motion)
         {
             let i = self.indices.binary_search(&a).unwrap();
+            let x = &paths[i];
+            let left = &self.broad.local(a).surface().colliders()[ca];
+            let right = &self.broad.local(b).surface().colliders()[cb];
             let other;
             let y = if let Ok(j) = self.indices.binary_search(&b) {
                 let p = if i < j {
@@ -326,11 +426,13 @@ impl Island<'_> {
                         cb: ca,
                     }
                 };
-                if self
-                    .loads
-                    .binary_search_by_key(&p, |load| load.pair)
-                    .is_ok()
-                {
+                if self.loaded(p) {
+                    continue;
+                }
+                if pairs.binary_search(&p).is_ok() {
+                    if !closes_without_crossing(x, left, &paths[j], right) {
+                        return false;
+                    }
                     continue;
                 }
                 &paths[j]
@@ -342,9 +444,6 @@ impl Island<'_> {
                 };
                 &other
             };
-            let x = &paths[i];
-            let left = &self.broad.local(a).surface().colliders()[ca];
-            let right = &self.broad.local(b).surface().colliders()[cb];
             if separation(&Shape::new(x.pose, left), &Shape::new(y.pose, right)).gap
                 <= RIGID_CONTACT_M
                 || safe_interval(x, left, y, right, 1.) < 1.

@@ -151,6 +151,31 @@ fn split_support_needs_a_sticking_pivot_on_the_last_loaded_leaf() {
 }
 
 #[test]
+fn new_support_must_stay_clear_until_the_corner_lands() {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
+
+    let deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    let half: f64 = 0.001;
+    let z = 0.5 + FRAC_1_SQRT_2 * half.cos();
+    for (gap, clear) in [(1e-7, false), (1e-5, true)] {
+        let mut path = body(2, DVec3::Z * (z + gap), 100., DVec3::ZERO);
+        path.pose.rotation = DQuat::from_rotation_y(FRAC_PI_4 - half);
+        path.angular = DVec3::Y * (2. * half);
+        path.linear = -gap * DVec3::Z;
+        let corner = DVec3::new(0.5, 0., -0.5);
+        let height = |t| pose_at(&path, t).point(corner).z - 0.5;
+        assert!(height(0.) > RIGID_CONTACT_M && height(1.).abs() < PENETRATION_M);
+        assert_eq!(height(0.5) > 0., clear);
+        for (a, b) in [(&path, &deck), (&deck, &path)] {
+            assert_eq!(
+                settling::closes_without_crossing(a, &a.colliders[0], b, &b.colliders[0]),
+                clear
+            );
+        }
+    }
+}
+
+#[test]
 fn correction_cannot_cross_another_leaf_or_a_thin_third_body() {
     for separate in [false, true] {
         let (mut broad, mut bodies, loads) = leaning_stack();

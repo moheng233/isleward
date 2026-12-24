@@ -6,12 +6,12 @@ use super::{
 // 稠密消元只用于仍未收敛的小岛，预留普通扫掠复核切换后的受压集。
 const MAX_POINTS: usize = 32;
 
-pub(super) fn window(iteration: usize) -> bool {
+fn window(iteration: usize) -> bool {
     iteration > SOLVER_ITERATIONS / 2 && iteration <= SOLVER_ITERATIONS * 5 / 8
 }
 
 pub(super) fn sweep(
-    groups: &[Vec<usize>],
+    groups: &mut Option<Vec<Vec<usize>>>,
     contacts: &mut [Constraint],
     bodies: &mut [Body],
     state: &[SolverBody],
@@ -19,8 +19,16 @@ pub(super) fn sweep(
     mut sample: Option<&mut Substep>,
 ) -> f64 {
     let mut max_delta: f64 = 0.;
+    if !window(iteration) {
+        for c in contacts {
+            max_delta = max_delta.max(c.solve(bodies, state));
+        }
+        return max_delta;
+    }
+    let groups =
+        groups.get_or_insert_with(|| super::block::groups(contacts.iter().map(|c| c.pair), bodies));
     let mut points = Vec::new();
-    for group in groups {
+    for group in groups.iter() {
         points.clear();
         if group.len() <= MAX_POINTS {
             points.extend(

@@ -68,6 +68,7 @@ pub struct Substep {
     pub solved: Vec<Motion>,
     pub after: Vec<Motion>,
     pub sweep_limit: Option<[u64; 2]>,
+    pub sweep_pairs: Vec<[(u64, usize); 2]>,
 }
 
 impl Substep {

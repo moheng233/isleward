@@ -15,6 +15,7 @@ pub mod audit;
 mod block;
 mod contact;
 mod debug;
+mod events;
 mod settling;
 mod support;
 #[cfg(test)]
@@ -499,8 +500,20 @@ fn solve_contacts(
     bodies: &mut [Body],
     time: f64,
     report: &mut Report<'_>,
+    actor: Option<(&mut Character, &mut [Landing])>,
+    loads: &mut settling::Loads,
+) {
+    solve_active(broad, bodies, time, report, actor, loads, &mut []);
+}
+
+fn solve_active(
+    broad: &mut BroadPhase,
+    bodies: &mut [Body],
+    time: f64,
+    report: &mut Report<'_>,
     mut actor: Option<(&mut Character, &mut [Landing])>,
     loads: &mut settling::Loads,
+    active: &mut [bool],
 ) {
     let initial = actor.is_none() && time == 0.;
     let mut contacts = Vec::new();
@@ -522,6 +535,7 @@ fn solve_contacts(
         broad.step_stats.contact_queries += 1;
         collect_contacts(broad, bodies, &mut contacts, false);
     }
+    events::connected(&mut contacts, bodies, active);
     if let Some(s) = &mut sample {
         s.before = audit::Motion::snapshot(bodies);
     }
@@ -625,6 +639,7 @@ fn solve_contacts(
         block::correct_pose(&contacts, bodies, &state);
         broad.step_stats.contact_queries += 1;
         collect_contacts(broad, bodies, &mut contacts, false);
+        events::connected(&mut contacts, bodies, active);
     }
 }
 
@@ -680,6 +695,7 @@ fn advance(
         body.linear = body.linear_after_gravity(dt);
     }
     let mut loads = settling::Loads::default();
+    let mut events = events::Events::default();
     let mut time = 0.;
     loop {
         if let Report::Audit(log) = &mut report {
@@ -689,38 +705,23 @@ fn advance(
             });
         }
         broad.step_stats.contact_queries += 1;
-        solve_contacts(broad, bodies, time, &mut report, None, &mut loads);
+        solve_active(
+            broad,
+            bodies,
+            time,
+            &mut report,
+            None,
+            &mut loads,
+            &mut events.active,
+        );
         if let Report::Audit(log) = &mut report {
             log.substeps.last_mut().unwrap().after = audit::Motion::snapshot(bodies);
         }
         if time >= dt {
             return Ok(());
         }
-        let mut interval = dt - time;
         broad.step_stats.sweep_queries += 1;
-        broad.for_each_contact_pair(bodies, interval, |pair, left, right| {
-            let safe = safe_interval(
-                &bodies[pair.a],
-                &left.colliders()[pair.ca],
-                &bodies[pair.b],
-                &right.colliders()[pair.cb],
-                interval,
-            );
-            if safe < interval
-                && let Report::Audit(log) = &mut report
-            {
-                log.substeps.last_mut().unwrap().sweep_limit =
-                    Some([bodies[pair.a].id, bodies[pair.b].id]);
-            }
-            interval = safe;
-        });
-        if !interval.is_finite() || time + interval <= time {
-            return Err("invalid continuous collision step".into());
-        }
-        for b in bodies.iter_mut() {
-            integrate(b, interval);
-        }
-        time += interval;
+        time = events.advance(broad, bodies, time, dt, &mut report)?;
     }
 }
 

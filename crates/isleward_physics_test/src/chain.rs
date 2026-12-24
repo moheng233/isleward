@@ -1,5 +1,5 @@
 use crate::{Case, Checks, Tier, cube, once, world::Frame};
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use isleward_physics::{Body, DT};
 
 const X: DVec3 = DVec3::X;
@@ -296,6 +296,50 @@ fn chain_case(id: &'static str, chain: Chain, tier: Tier) -> Case {
     })
 }
 
+fn rotated(c: &mut Checks, chain: Chain) {
+    let rotation = DQuat::from_scaled_axis(DVec3::new(0.37, -0.91, 0.54));
+    let inverse = rotation.conjugate();
+    let offset = DVec3::new(-3.25, 47., -21.);
+    let boost = DVec3::new(13., -7., 30.);
+    let mut bodies = chain.bodies();
+    for b in &mut bodies {
+        let (p, v) = (b.pose.translation, b.linear);
+        b.pose.translation = offset + rotation * p;
+        b.pose.rotation = rotation * b.pose.rotation;
+        b.linear = boost + rotation * v;
+        c.vector(
+            "inverse-x[m]",
+            b.id,
+            inverse * (b.center() - offset),
+            p,
+            1e-12,
+        );
+        c.vector(
+            "inverse-v[m/s]",
+            b.id,
+            inverse * (b.linear - boost),
+            v,
+            1e-12,
+        );
+    }
+    let frame = once(c, bodies);
+    let mut local = observe(c, frame, chain, "none");
+    for b in &mut local.bodies {
+        b.pose.translation = inverse * (b.pose.translation - offset - DT * boost);
+        b.pose.rotation = inverse * b.pose.rotation;
+        b.linear = inverse * (b.linear - boost);
+        b.angular = inverse * b.angular;
+        c.scalar(
+            "turn[rad]",
+            b.id,
+            b.pose.rotation.to_scaled_axis().length(),
+            0.,
+            1e-6,
+        );
+    }
+    absolute(c, &local, chain);
+}
+
 pub(crate) fn register(out: &mut Vec<Case>) {
     out.push(Case::new("PVS-FREE-001", "n=1", Tier::Quick, |c| {
         let frame = once(c, standard(1).bodies());
@@ -371,6 +415,29 @@ pub(crate) fn register(out: &mut Vec<Case>) {
             Tier::Full,
             move |c| loaded(c, kind),
         ));
+    }
+    for n in [65, 66] {
+        for gap in [0., 1. / 64.] {
+            for ratio in [1., 100.] {
+                for order in ["asc", "desc", "even"] {
+                    let chain = Chain {
+                        n,
+                        gap,
+                        ratio,
+                        speed: 0.,
+                        order,
+                    };
+                    out.push(Case::new(
+                        "PVS-CHAIN-004",
+                        chain.params(),
+                        Tier::Full,
+                        move |c| {
+                            rotated(c, chain);
+                        },
+                    ));
+                }
+            }
+        }
     }
 }
 

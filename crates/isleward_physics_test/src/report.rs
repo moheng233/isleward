@@ -85,6 +85,7 @@ pub(crate) struct Checks {
     sweeps: usize,
     normal_blocks: [usize; 2],
     transfers: [usize; 2],
+    friction: [usize; 2],
     iterations: usize,
     max_residual: f64,
     penetration: f64,
@@ -122,6 +123,7 @@ impl Checks {
                 let counter = match attempt.kind {
                     AttemptKind::Normal => &mut self.normal_blocks,
                     AttemptKind::Transfer => &mut self.transfers,
+                    AttemptKind::Friction { .. } => &mut self.friction,
                     _ => continue,
                 };
                 counter[usize::from(attempt.accepted)] += 1;
@@ -352,7 +354,7 @@ pub(crate) fn run(
     .unwrap();
     writeln!(
         output,
-        "id\tparams\tstatus\tchecks\tcapped\tsolves\tsweeps\tblock_ok\tblock_rejected\twarm\tresidual_mps\tpenetration_m\tviolations\tfirst\ttransfer_ok\ttransfer_rejected\titerations\telapsed_us"
+        "id\tparams\tstatus\tchecks\tcapped\tsolves\tsweeps\tblock_ok\tblock_rejected\twarm\tresidual_mps\tpenetration_m\tviolations\tfirst\ttransfer_ok\ttransfer_rejected\titerations\telapsed_us\tfriction_ok\tfriction_rejected"
     )
     .unwrap();
     let mut counts = [0usize; 3];
@@ -440,7 +442,7 @@ pub(crate) fn run(
         }
         writeln!(
             output,
-            "{}\t{}\t{status}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{:e}\t{:?}\t{:?}\t{}\t{}\t{}\t{elapsed}",
+            "{}\t{}\t{status}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{:e}\t{:?}\t{:?}\t{}\t{}\t{}\t{elapsed}\t{}\t{}",
             case.id,
             case.params,
             c.count,
@@ -454,7 +456,7 @@ pub(crate) fn run(
             c.penetration,
             c.violations,
             c.first.or(c.undecided),
-            c.transfers[1], c.transfers[0], c.iterations
+            c.transfers[1], c.transfers[0], c.iterations, c.friction[1], c.friction[0]
         )
         .unwrap();
         output.flush().unwrap();

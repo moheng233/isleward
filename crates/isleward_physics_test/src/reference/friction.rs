@@ -128,6 +128,14 @@ impl<'a> Problem<'a> {
     }
 
     fn solve(&self, scale: f64) -> Result<Solution> {
+        self.split(scale, None).or_else(|_| {
+            self.single()
+                .or_else(|| self.alternative(scale, None))
+                .ok_or("friction reference unresolved")
+        })
+    }
+
+    fn split(&self, scale: f64, start: Option<usize>) -> Result<Solution> {
         let mut z = vec![DVec3::ZERO; self.rows.len()];
         if let Some(exact) = self.certify(&z) {
             return Ok(exact);
@@ -142,6 +150,10 @@ impl<'a> Problem<'a> {
         let mut dual = z.clone();
         let mut rhs = vec![0.; inv.len()];
         let free: Vec<_> = self.rows.iter().map(|r| r.relative(self.before)).collect();
+        if let Some(i) = start {
+            let n = self.rows[i].n;
+            z[i] = n * (-free[i].dot(n)).max(0.) / rho;
+        }
         let (blocks, rest) = inv.as_chunks::<3>();
         assert!(rest.is_empty());
         for _ in 0..4096 {
@@ -165,6 +177,126 @@ impl<'a> Problem<'a> {
             }
         }
         Err("friction reference unresolved")
+    }
+
+    // 单点受压时 v_t = -λ J_t，故 (W + λ P_t) J = -v_free。仍需通过其余所有行的互补检查。
+    fn single(&self) -> Option<Solution> {
+        let w = self.delassus();
+        let mut load = vec![DVec3::ZERO; self.rows.len()];
+        for (i, r) in self.rows.iter().enumerate() {
+            let block = block(&w, i, i);
+            let proj = DMat3::IDENTITY - axis(r.n);
+            let free = r.relative(self.before);
+            let mut lo = 0.;
+            let mut hi = f64::INFINITY;
+            let mut lambda = 0.;
+            for _ in 0..96 {
+                let j = -(block + lambda * proj).inverse() * free;
+                load[i] = j;
+                if let Some(s) = self.certify(&load) {
+                    return Some(s);
+                }
+                if tangent(j, r.n).length() <= MU * j.dot(r.n) {
+                    hi = lambda;
+                } else {
+                    lo = lambda;
+                }
+                if lo == hi {
+                    break;
+                }
+                lambda = if hi.is_finite() {
+                    lo.midpoint(hi)
+                } else {
+                    (2. * lo).max(block.x_axis.x)
+                };
+            }
+            load[i] = DVec3::ZERO;
+        }
+        None
+    }
+
+    fn alternative(&self, scale: f64, first: Option<&Solution>) -> Option<Solution> {
+        if self.rows.len() >= 2
+            && let Some(s) = self.pivot(first)
+        {
+            return Some(s);
+        }
+        (0..self.rows.len())
+            .filter_map(|i| self.split(scale, Some(i)).ok())
+            .find(|s| first.is_none_or(|a| distinct(&a.after, &s.after)))
+    }
+
+    fn pivot(&self, first: Option<&Solution>) -> Option<Solution> {
+        let w = self.delassus();
+        for (i, a) in self.rows.iter().enumerate() {
+            let inv = block(&w, i, i).inverse();
+            let anchor = -inv * a.relative(self.before);
+            for (k, b) in self.rows.iter().enumerate() {
+                if (a.a, a.b) != (b.a, b.b) {
+                    continue;
+                }
+                let Some(d) = (b.p - a.p).try_normalize() else {
+                    continue;
+                };
+                let transfer = inv * block(&w, i, k);
+                let v = b.relative(self.before) + block(&w, k, i) * anchor;
+                let reduced = block(&w, k, k) - block(&w, k, i) * transfer;
+                let test = |j: DVec3| {
+                    let mut loads = vec![DVec3::ZERO; self.rows.len()];
+                    loads[i] = anchor - transfer * j;
+                    loads[k] = j;
+                    self.certify(&loads)
+                        .filter(|s| first.is_none_or(|f| distinct(&s.after, &f.after)))
+                };
+                // 一点粘着时另一点只能沿 d×n 滑动。双粘着时沿 d 的内力不改变运动。
+                if let Some(u) = d.cross(b.n).try_normalize() {
+                    for dir in [b.n + MU * u, b.n - MU * u] {
+                        let response = (reduced * dir).dot(b.n);
+                        if response != 0.
+                            && let Some(s) = test(dir * (-v.dot(b.n) / response))
+                        {
+                            return Some(s);
+                        }
+                    }
+                }
+                let fixed =
+                    reduced + axis(d) * (reduced.x_axis.x + reduced.y_axis.y + reduced.z_axis.z);
+                if fixed.determinant() == 0. {
+                    continue;
+                }
+                let j = -fixed.inverse() * v;
+                if let Some(s) = test(j) {
+                    return Some(s);
+                }
+                // ||j+λd||² = (1+μ²)((j+λd)·n)²；交换支点枚举另一端的锥边界。
+                let m = 1. + MU * MU;
+                let (x, y) = (b.n.dot(d), b.n.dot(j));
+                let (q, h, c) = (
+                    1. - m * x * x,
+                    d.dot(j) - m * x * y,
+                    j.length_squared() - m * y * y,
+                );
+                let det = h * h - q * c;
+                if det < 0. {
+                    continue;
+                }
+                if q == 0. {
+                    if h != 0.
+                        && let Some(s) = test(j - c / (2. * h) * d)
+                    {
+                        return Some(s);
+                    }
+                    continue;
+                }
+                let root = det.sqrt();
+                for t in [(-h + root) / q, (-h - root) / q] {
+                    if let Some(s) = test(j + t * d) {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn compare(&self, c: &mut Checks, step: &Substep) -> Result<()> {
@@ -207,14 +339,22 @@ impl<'a> Problem<'a> {
             c.require("ref-rows", step.time, s.impulses.len() == step.rows.len());
         }
         // 冗余载荷下可能存在不同的滑动响应。两组可行解分歧时只比较可行性，不能指定其中一条轨迹。
-        let multiple = a.after.iter().zip(&b.after).any(|(x, y)| {
-            x.linear.distance(y.linear) > 1e-8 || x.angular.distance(y.angular) > 1e-8
-        });
-        if multiple {
+        let other = if distinct(&a.after, &b.after) {
+            Some(b)
+        } else if self.rows.len() > 1
+            && self.rows.iter().zip(&a.impulses).any(|(r, j)| {
+                j.dot(r.n) > 0. && tangent(r.relative(&a.after), r.n).length() > REF_MPS
+            })
+        {
+            self.alternative(0.25, Some(&a))
+        } else {
+            None
+        };
+        if let Some(other) = other {
             c.require(
                 "multiple-responses-certified",
                 step.time,
-                a.impulses != b.impulses,
+                a.impulses != other.impulses,
             );
             return Ok(());
         }
@@ -225,6 +365,21 @@ impl<'a> Problem<'a> {
         }
         Ok(())
     }
+}
+
+fn block(w: &[Vec<f64>], i: usize, k: usize) -> DMat3 {
+    let col = |s: usize| DVec3::from_array(std::array::from_fn(|r| w[3 * i + r][3 * k + s]));
+    DMat3::from_cols(col(0), col(1), col(2))
+}
+
+fn axis(n: DVec3) -> DMat3 {
+    DMat3::from_cols(n * n.x, n * n.y, n * n.z)
+}
+
+fn distinct(a: &[Motion], b: &[Motion]) -> bool {
+    a.iter()
+        .zip(b)
+        .any(|(x, y)| x.linear.distance(y.linear) > 1e-8 || x.angular.distance(y.angular) > 1e-8)
 }
 
 fn point_speed(m: Motion, p: DVec3) -> DVec3 {
@@ -324,16 +479,66 @@ mod tests {
             });
             for count in [1, 2] {
                 let p = Problem::new(&bodies, &before, vec![contact; count]).unwrap();
+                let j = 6. * Z - shear * axis;
+                assert!(
+                    p.single()
+                        .unwrap()
+                        .impulses
+                        .iter()
+                        .sum::<DVec3>()
+                        .distance(j)
+                        < 1e-9
+                );
                 for scale in [0.25, 0.5] {
                     let s = p.solve(scale).unwrap();
-                    let j = 6. * Z - shear * axis;
                     assert!(s.impulses.iter().sum::<DVec3>().distance(j) < 1e-9);
                     assert!(s.after[1].angular.distance(contact.p.cross(j)) < 1e-10);
                     assert!(s.after[1].linear.distance((speed - shear / 6.) * axis) < 1e-10);
                 }
             }
+            if speed == 0. {
+                let pair = [X, -X].map(|d| Contact {
+                    p: contact.p + 0.5 * d,
+                    ..contact
+                });
+                let p = Problem::new(&bodies, &before, pair.to_vec()).unwrap();
+                assert!(p.single().is_none());
+                let both = p.pivot(None).unwrap();
+                assert!(both.impulses.iter().all(|j| (j.z - 3.).abs() < 1e-10));
+                assert!(
+                    both.after[1].linear.length() < REF_MPS
+                        && both.after[1].angular.length() < REF_MPS
+                );
+            }
             assert!(Problem::new(&bodies, &before, vec![contact; 33]).is_err());
         }
+    }
+
+    #[test]
+    fn asymmetric_pressure_proves_nonunique_sliding_and_single_must_check_all_rows() {
+        let mut bodies = [cube(1, 0., -Z, O), cube(2, 6., O, 0.125 * X - Y - Z)];
+        bodies[0].prescribed = true;
+        bodies[1].angular = 0.5 * Z;
+        let before = bodies.each_ref().map(|b| Motion {
+            id: b.id,
+            center: b.center(),
+            pose: b.pose,
+            linear: b.linear,
+            angular: b.angular,
+            sleeping: false,
+        });
+        let rows = [X + Y, X - Y, Y - X, -X - Y].map(|d| Contact {
+            a: 0,
+            b: 1,
+            p: 0.5 * (d - Z),
+            n: Z,
+        });
+        let p = Problem::new(&bodies, &before, rows.to_vec()).unwrap();
+        let first = p.solve(0.25).unwrap();
+        let other = p.alternative(0.25, Some(&first)).unwrap();
+        assert!(p.certify(&other.impulses).is_some());
+        assert!(first.after[1].linear.distance(other.after[1].linear) > 1e-6);
+        assert!(p.single().is_none());
     }
 
     #[test]

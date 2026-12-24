@@ -1358,6 +1358,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "isleward_physics_test"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "isleward_physics",
+ "voxel",
+]
+
+[[package]]
 name = "isleward_render"
 version = "0.1.0"
 dependencies = [

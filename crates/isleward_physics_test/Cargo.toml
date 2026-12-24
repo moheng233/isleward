@@ -1,0 +1,9 @@
+[package]
+name = "isleward_physics_test"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+isleward_physics = { path = "../isleward_physics" }
+voxel = { path = "../voxel" }

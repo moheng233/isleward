@@ -246,6 +246,7 @@ fn drop_box(c: &mut Checks, yaw: i32, y: f64) {
     let mut hit = false;
     for _ in 0..DEADLINE {
         let f = world.step(c, &mut bodies);
+        crate::reference::friction::check(c, &f);
         hit |= f
             .contacts
             .iter()

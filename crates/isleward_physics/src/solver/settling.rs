@@ -14,6 +14,8 @@ fn radius(broad: &BroadPhase, i: usize, b: &Body) -> f64 {
 struct Load {
     pair: Pair,
     time: f64,
+    point: DVec3,
+    normal: DVec3,
 }
 
 impl Load {
@@ -34,10 +36,12 @@ impl Loads {
     pub(super) fn record(&mut self, contacts: &[Constraint], time: f64) {
         let start = self.0.len();
         for patch in contacts.chunk_by(|a, b| a.pair == b.pair) {
-            if patch.iter().any(|c| c.j > SUPPORT_IMPULSE_NS) {
+            if let Some(c) = patch.iter().find(|c| c.j > SUPPORT_IMPULSE_NS) {
                 self.0.push(Load {
-                    pair: patch[0].pair,
+                    pair: c.pair,
                     time,
+                    point: c.point,
+                    normal: c.normal,
                 });
             }
         }
@@ -183,11 +187,29 @@ impl Island<'_> {
         Some(max_motion)
     }
 
+    // 跨片换棱时，一片可整面抬起。仅用末次实际承压点和当时的质心验证两体仍绕同一支点转动。
+    fn shared_pivot(&self, trial: &[Body], pair: Pair, normal: DVec3, last: f64) -> bool {
+        let (a, b) = (pair.a, pair.b);
+        let mut support = self
+            .loads
+            .iter()
+            .filter(|l| (l.pair.a, l.pair.b) == (a, b) && l.normal.dot(normal) > 0.);
+        if !support.clone().any(|l| l.pair != pair) {
+            return false;
+        }
+        let elapsed = self.broad.supports.duration - last;
+        support.any(|l| {
+            let at = |body: &Body| body.velocity_at(l.point + body.linear * elapsed);
+            l.time == last && at(&trial[a]).distance(at(&trial[b])) <= REST_SLIP_MPS
+        })
+    }
+
     fn align(&self, trial: &mut [Body], limit: f64, dt: f64) -> bool {
         let mut rows = Vec::new();
+        let last = self.loads.iter().map(|l| l.time).fold(0., f64::max);
         for pass in 0..6 {
             rows.clear();
-            for &Load { pair, time } in self.loads {
+            for &Load { pair, time, .. } in self.loads {
                 let Pair { a, b, ca, cb } = pair;
                 let left = self.broad.local(self.indices[a]).surface();
                 let right = self.broad.local(self.indices[b]).surface();
@@ -211,6 +233,7 @@ impl Island<'_> {
                                     self.broad.supports.duration - time,
                                 ))
                     })
+                    && !self.shared_pivot(trial, pair, normal, last)
                 {
                     return false;
                 }

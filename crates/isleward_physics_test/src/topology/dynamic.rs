@@ -22,8 +22,20 @@ pub(super) fn register(out: &mut Vec<Case>) {
         for impact in [false, true] {
             add(
                 format!("branch={branch},impact={impact}"),
-                Box::new(move |c| lateral(c, branch, impact)),
+                Box::new(move |c| {
+                    lateral(c, branch, impact, None);
+                }),
             );
+        }
+    }
+    for branch in [false, true] {
+        for moving in [false, true] {
+            out.push(Case::new(
+                "PVS-ISO-002",
+                format!("branch={branch},moving={moving}"),
+                Tier::Full,
+                move |c| isolated_lateral(c, branch, moving),
+            ));
         }
     }
 }
@@ -128,7 +140,7 @@ fn slot(c: &mut Checks, closed: bool, clearance: f64) {
     }
 }
 
-fn lateral(c: &mut Checks, branch: bool, impact: bool) {
+fn lateral(c: &mut Checks, branch: bool, impact: bool, remote: Option<bool>) -> Frame {
     let mut bodies = vec![fixed(cuboid(1, DVec3::new(3., 3., 0.25), 0., -0.25 * Z, O))];
     for (id, sign) in [(2, -1.), (3, 1.)] {
         bodies.push(weighted(cube(id, 100., sign * X + 0.5 * Z, O)));
@@ -159,6 +171,11 @@ fn lateral(c: &mut Checks, branch: bool, impact: bool) {
         p,
         if impact { 4. * Y } else { -4. * Y },
     ));
+    if let Some(moving) = remote {
+        let far = 100. * Y;
+        bodies.push(cube(1001, 100., far, if moving { 3. * X } else { O }));
+        bodies.push(cube(1002, 100., far + (1. + 1.5 * DT) * X, O));
+    }
     let f = world.step(c, &mut bodies);
     let j = pressure(&f, target as u64, 7);
     if !impact {
@@ -166,7 +183,7 @@ fn lateral(c: &mut Checks, branch: bool, impact: bool) {
         for (b, old) in bodies[1..6].iter().zip(&f.before[1..6]) {
             translate(c, b, old.center(), O);
         }
-        return;
+        return f;
     }
     let struck = &bodies[target - 1];
     c.require(
@@ -191,7 +208,7 @@ fn lateral(c: &mut Checks, branch: bool, impact: bool) {
     c.require("transmitted", 4, shear.y > 0.);
     let mut momentum = O;
     let mut energy = 0.;
-    for b in &bodies[1..] {
+    for b in &bodies[1..7] {
         momentum += b.mass.kg * b.linear;
         let omega = b.pose.rotation.conjugate() * b.angular;
         energy += 0.5 * (b.mass.kg * b.linear.length_squared() + omega.dot(b.mass.inertia * omega));
@@ -208,4 +225,63 @@ fn lateral(c: &mut Checks, branch: bool, impact: bool) {
         energy,
         energy < 400. + 0.5 * 600. * (G * DT).powi(2),
     );
+    f
+}
+
+fn isolated_lateral(c: &mut Checks, branch: bool, moving: bool) {
+    let base = lateral(c, branch, true, None);
+    let actual = lateral(c, branch, true, Some(moving));
+    let mut first = None;
+    for row in &actual.contacts {
+        let (a, b) = pair(row);
+        c.require(
+            "disjoint",
+            format_args!("{a}:{b}"),
+            b <= 7 || (a, b) == (1001, 1002),
+        );
+        if a == 1001 {
+            first.get_or_insert(row.time);
+        }
+    }
+    if moving {
+        c.require(
+            "far-time",
+            1001,
+            first.is_some_and(|t| (t / DT - 0.5).abs() < 1e-6),
+        );
+        c.scalar("far-J[Ns]", 1001, pressure(&actual, 1001, 1002), 150., J_NS);
+    } else {
+        c.require("far-static", 1001, first.is_none());
+    }
+    for b in &base.after {
+        let id = b.id;
+        let a = actual.after.iter().find(|a| a.id == id).unwrap();
+        c.vector("iso-v[m/s]", id, a.linear, b.linear, 1e-6);
+        c.vector("iso-omega[rad/s]", id, a.angular, b.angular, 1e-6);
+        c.vector("iso-position[m]", id, a.center(), b.center(), 1e-5);
+        c.scalar(
+            "iso-turn[rad]",
+            id,
+            a.pose.rotation.angle_between(b.pose.rotation),
+            0.,
+            1e-6,
+        );
+        c.require("iso-sleep", id, a.sleeping == b.sleeping);
+        for other in id + 1..=7 {
+            let exchange = |f: &Frame| -> DVec3 {
+                f.contacts
+                    .iter()
+                    .filter(|r| pair(r) == (id, other))
+                    .map(|r| impulse(r, id))
+                    .sum()
+            };
+            c.vector(
+                "iso-J[Ns]",
+                format_args!("{id}:{other}"),
+                exchange(&actual),
+                exchange(&base),
+                J_NS,
+            );
+        }
+    }
 }

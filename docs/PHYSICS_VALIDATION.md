@@ -1,6 +1,6 @@
 # Isleward 物理正确性测试套件开发计划（PVS）
 
-**状态：PVS0–PVS4 核心验收已落地，PVS5–PVS8 有首批扩展，动态摩擦 P0 已复验。** 2026-12-24，原评估 `3edf1c6`，本次验证 `bb62341`。[执行命令](#execution)和[实测边界](#handoff)见末节。下文保留修复前的反例及原始预算；路线图不是全部已测清单。
+**状态：PVS0–PVS4 核心验收已落地，PVS5–PVS8 有首批扩展，已复验动态摩擦和[异形阶面承载](#stairs)。** 2026-12-24，原评估 `3edf1c6`，本次验证 `cc2d543`。[执行命令](#execution)和[实测边界](#handoff)见末节。下文保留修复前的反例及原始预算；路线图不是全部已测清单。
 
 目标是让自动测试先于玩家发现这几类错误：货箱没有穿墙却接收了错误的冲量；上层滚走后下层一直颤动；同一座桥只因支座顺序不同而无法休眠；远处空岛发生碰撞，本地机器却改变运动。判断依据是玩家搭建的**真实几何、接触时序、逐体响应和可写自由度**，不是某版引擎恰好输出的轨迹。
 
@@ -288,6 +288,9 @@ cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-IS
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-ISO-002 --param branch=true,moving=true
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-DYNAMIC-001 --param branch=true,impact=true
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-FRICTION-001
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-STAIR-001 --param yaw=0,y=23.25
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-STAIR-001 --tier stress --param yaw=12,y=28.25
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-STAIR-002
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GEN-001 --seed 12
 ```
 
@@ -347,6 +350,23 @@ cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GE
 参考使用审计中的子步碰前状态、接触点和法线，不复用生产求解或热启冲量；它验证给定接触集的响应，不证明几何完整性。对 2–16 体、1–32 点，逐列施单位冲量构造速度响应矩阵，以两种尺度从零分裂求解，并回代未正则化的线角冲量与库仑接触律。超域或未收敛记未判定。支座侧撞存在不同的可行速度，不能指定其中一组为唯一解；仍逐点验生产结果，并从净冲量独立重建逐体线速度和角速度。
 
 `6fce919`、`ac17b98` 区分跨片换棱与真实抬离，保留分段树干旧回归。`e5d6cc4` 在原 128 轮中的第 65–80 轮对仍有残差、至多 32 点的可写刚体组尝试[联立修正](../crates/isleward_physics/src/solver/friction.rs)；不改善则按原顺序冲量求解，角色着陆和更大组不走该修正。`bb62341` 增加 `friction_ok / friction_rejected` 统计。原 8 组触顶次数由 22 降为 0，五体两组由 2 降为 0，4 组隔离的本地速度与界面冲量差均为 0。
+
+<a id="stairs"></a>
+
+#### PVS5 · 异形阶面承载、换棱和撤撑
+
+`ae5a78d` 先用[工坊六级阶面](../src/scenes/yard.rs)和[练习箱](../examples/workshop/gravity.rs)的局部体素重建[无图形反例](../crates/isleward_physics_test/src/stairs.rs)，不从截图假定唯一落姿。`PVS-STAIR-001` 从格坐标 `(0.5, y, 9)` 静放 974.21875 kg 的箱体，8 个偏航角 × 12 个纵向位置。Full 20 组（含 Quick 1 组），Stress 另 76 组。第 600 刻必须落稳，此后 3,600 刻逐刻对照解析阶高、原始载荷、末态支点、合冲量与力矩。`PVS-STAIR-002` 对斜面、顶棱、外角、内角各跑两种体序；撤撑后须当刻脱离、无旧载荷，最终落回地面。
+
+| 同一批 96 组落姿 | 修复前 | `cc2d543` |
+|---|---:|---:|
+| 静稳验收通过 | 47/96 | 96/96 |
+| 稳态窗口内质心高度最大峰峰值 | 35.697 mm | 0 mm |
+| 最大质心漂移 / 姿态变化 | 79.735 mm / 0.12169 rad | 0 mm / 0 rad |
+| 落稳前受压点法向速度最大误差（`61ec6e5` 起独立判定） | 0.020626 m/s | 3.9041e−11 m/s |
+
+`769ed62` 用真实点棱求间隙，在已有粘着支点附近查询可闭合的邻片；只接受不增加势能、路径无干涉且能静力平衡的试算。`98f6799`、`61ec6e5` 增加前 600 刻逐接触子步的独立摩擦验收，补充单点反解、双点绕轴和冗余压力多解的全行复核，发现仍有 6 组冲击违规。`cc2d543` 在原四次回溯内试首个零压边界，并在中间事件校正双粘着支点转动引起的数值开缝。多体校正先联查轨迹；[滑移、抬离、阻挡与相向换棱](../crates/isleward_physics/src/solver/tests/settling_guards.rs)均有对照。未改变输入、取样窗口、预算或 128 轮上限。
+
+最终 96 组稳态支点集合位移和观测交接误差均为 0，几何间隙最大 6.875e−9 m，反力冲量误差最大 1.047e−10 N·s；8 组撤撑均通过。Stress 的 `yaw=24,y=26.25` 第 198 刻仍有一次求解触顶，法向和滑动射线误差分别为 3.9041e−11、1.0203e−10 m/s，均通过 1e−8 m/s 的独立判据。四档 Quick 88/88、Full 679/679、Stress 104/104、Soak 1/1，未判定、跳过和超时均为 0；物理 150/150、逻辑 103/103、验证包 14/14。
 
 **剩余边界：** 非主轴转动按恒世界角速度模型对照，另报相对无力矩对称陀螺的偏差。PVS5–PVS8 已接入表面、结构交接、独立参考、种子缩减和分档；无摩擦法向参考限 2–16 体、至多 15 行，超域不计通过。下一步扩展双体追滚与结构组合操作；不把已测规模外推到任意密集运动或并行调度。
 

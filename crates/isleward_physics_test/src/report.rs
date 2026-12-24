@@ -1,16 +1,18 @@
-use crate::world::Frame;
+use crate::{generated, world::Frame};
 use glam::DVec3;
-use isleward_physics::DT;
+use isleward_physics::{DT, solver::audit::AttemptKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
     fs::{self, File},
     io::{BufWriter, Write},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
+
+mod inventory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Tier {
@@ -28,6 +30,10 @@ pub(crate) struct Case {
 }
 
 impl Case {
+    fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        fs::write(path, format!("pvs-v1\t{}\t{}\n", self.id, self.params))
+    }
+
     pub fn new(
         id: &'static str,
         params: impl Into<String>,
@@ -42,9 +48,10 @@ impl Case {
         }
     }
 
-    fn execute(&self, trace: Option<File>) -> Checks {
+    pub(crate) fn execute(&self, trace: Option<(File, usize)>) -> Checks {
         let mut c = Checks {
-            trace: trace.map(BufWriter::new),
+            focus: trace.as_ref().map(|(_, tick)| *tick).unwrap_or(0),
+            trace: trace.map(|(file, _)| BufWriter::new(file)),
             ..Checks::default()
         };
         if let Err(e) = catch_unwind(AssertUnwindSafe(|| (self.check)(&mut c))) {
@@ -55,7 +62,7 @@ impl Case {
                 .unwrap_or("panic");
             c.fail(format!("tick={} {reason}", c.tick));
         }
-        if c.count == 0 {
+        if c.count == 0 && c.undecided.is_none() {
             c.fail("no checks executed".into());
         }
         c
@@ -67,20 +74,36 @@ pub(crate) struct Checks {
     pub tick: usize,
     count: usize,
     first: Option<String>,
+    pub first_rule: Option<&'static str>,
+    undecided: Option<String>,
     violations: BTreeSet<&'static str>,
     peaks: BTreeMap<&'static str, (f64, String)>,
     trace: Option<BufWriter<File>>,
+    focus: usize,
     solves: usize,
     capped: usize,
     sweeps: usize,
     normal_blocks: [usize; 2],
+    transfers: [usize; 2],
+    iterations: usize,
     max_residual: f64,
     penetration: f64,
     warm: usize,
 }
 
 impl Checks {
+    pub fn undecided(&mut self, reason: impl Display) {
+        if self.undecided.is_none() && self.first.is_none() && self.trace.is_none() {
+            self.focus = self.tick;
+        }
+        self.undecided
+            .get_or_insert_with(|| format!("tick={} {reason}", self.tick));
+    }
+
     fn fail(&mut self, message: String) {
+        if self.first.is_none() && self.trace.is_none() {
+            self.focus = self.tick;
+        }
         self.first.get_or_insert(message);
     }
 
@@ -89,20 +112,27 @@ impl Checks {
         self.capped += frame.solves.iter().filter(|s| !s.stopped_by_delta).count();
         self.sweeps += frame.stats.sweep_queries;
         for solve in &frame.solves {
+            assert!(solve.last_delta_mps.is_finite() && solve.max_normal_error_mps.is_finite());
+            self.iterations += solve.iterations;
             self.max_residual = self.max_residual.max(solve.max_normal_error_mps);
             self.warm += solve.warm_rows;
         }
         for sub in &frame.audit.substeps {
             for attempt in &sub.attempts {
-                if attempt.kind == isleward_physics::solver::audit::AttemptKind::Normal {
-                    self.normal_blocks[usize::from(attempt.accepted)] += 1;
-                }
+                let counter = match attempt.kind {
+                    AttemptKind::Normal => &mut self.normal_blocks,
+                    AttemptKind::Transfer => &mut self.transfers,
+                    _ => continue,
+                };
+                counter[usize::from(attempt.accepted)] += 1;
             }
             for row in &sub.rows {
                 self.penetration = self.penetration.max(row.net.penetration);
             }
         }
-        if let Some(trace) = &mut self.trace {
+        if let Some(trace) = &mut self.trace
+            && (self.tick <= 1 || self.tick.abs_diff(self.focus) <= 2)
+        {
             writeln!(trace, "tick={} {frame:?}", self.tick).unwrap();
         }
     }
@@ -164,6 +194,9 @@ impl Checks {
             detail()
         );
         if failed {
+            if self.first.is_none() {
+                self.first_rule = Some(name);
+            }
             self.fail(format!("{name} error={error:e} {location}"));
         }
         if peak {
@@ -173,7 +206,7 @@ impl Checks {
 
     #[cfg(test)]
     pub fn failed(&self) -> bool {
-        self.first.is_some()
+        self.first.is_some() || self.undecided.is_some()
     }
 }
 
@@ -183,6 +216,7 @@ struct Filter {
     params: Vec<String>,
     tier: Option<Tier>,
     replay: Option<String>,
+    seed: Option<u64>,
 }
 
 impl Filter {
@@ -205,7 +239,11 @@ impl Filter {
                     })
                 }
                 "--replay" if f.replay.is_none() => f.replay = Some(value),
-                "--seed" => f.params.push(format!("seed={value}")),
+                "--seed" if f.seed.is_none() => {
+                    let seed = value.parse().map_err(|_| "seed must be u64")?;
+                    f.seed = Some(seed);
+                    f.params.push(format!("seed={seed}"));
+                }
                 _ => return Err(format!("invalid option: {key}")),
             }
         }
@@ -231,11 +269,13 @@ impl Filter {
         if self.replay.is_some() {
             return self.params[0] == case.params;
         }
-        let tier = self.tier.unwrap_or(if self.id.is_some() {
-            Tier::Full
-        } else {
-            Tier::Quick
-        });
+        let tier = self
+            .tier
+            .unwrap_or(if self.id.is_some() || self.seed.is_some() {
+                Tier::Full
+            } else {
+                Tier::Quick
+            });
         let selected = case.tier == tier || (tier == Tier::Full && case.tier == Tier::Quick);
         selected
             && self
@@ -255,21 +295,26 @@ fn version(command: &str, args: &[&str]) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-pub(crate) fn run(args: impl Iterator<Item = String>, cases: Vec<Case>) -> Result<bool, String> {
+pub(crate) fn run(
+    args: impl Iterator<Item = String>,
+    mut cases: Vec<Case>,
+    start: impl FnOnce(&Path, Duration),
+) -> Result<bool, String> {
     let filter = Filter::parse(args)?;
+    generated::register(&mut cases);
+    inventory::validate(&cases)?;
+    if filter.replay.is_some() && filter.id.as_deref() == Some(generated::ID) {
+        cases = vec![generated::Sample::parse(&filter.params[0])?.case()];
+    } else if let Some(seed) = filter.seed {
+        cases.retain(|c| c.id != generated::ID);
+        cases.push(generated::Sample::new(seed).case());
+    }
     let selected: Vec<_> = cases
         .into_iter()
         .filter(|case| filter.matches(case))
         .collect();
     if selected.is_empty() {
         return Err("no matching PVS cases".into());
-    }
-    let keys = selected
-        .iter()
-        .map(|case| (case.id, &case.params))
-        .collect::<BTreeSet<_>>();
-    if keys.len() != selected.len() {
-        return Err("duplicate PVS case".into());
     }
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -280,18 +325,26 @@ pub(crate) fn run(args: impl Iterator<Item = String>, cases: Vec<Case>) -> Resul
         .join(format!("{nonce}-{}", std::process::id()));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dir = dir.canonicalize().map_err(|e| e.to_string())?;
-    println!("PVS {} expected={} ", dir.display(), selected.len());
+    let budget = inventory::publish(&dir, &selected).map_err(|e| e.to_string())?;
+    println!(
+        "PVS {} expected={} timeout_s={}",
+        dir.display(),
+        selected.len(),
+        budget.as_secs()
+    );
     let mut output = BufWriter::new(File::create(dir.join("results.tsv")).unwrap());
     let mut peaks = BufWriter::new(File::create(dir.join("metrics.tsv")).unwrap());
     writeln!(peaks, "id\tparams\tmetric\tfailed\tmax_error\tlocation").unwrap();
     let mut metadata = File::create(dir.join("run.txt")).unwrap();
+    start(&dir, budget);
     writeln!(
         metadata,
-        "pvs-v1 DT={DT:?} expected={} {}-{} debug_assertions={}\n{}\n{}\n{}",
+        "pvs-v1 DT={DT:?} expected={} {}-{} debug_assertions={} timeout_s={} trace=initial,first-error±2\n{}\n{}\n{}",
         selected.len(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         cfg!(debug_assertions),
+        budget.as_secs(),
         version("rustc", &["-Vv"]),
         version("git", &["rev-parse", "HEAD"]),
         version("git", &["status", "--porcelain"])
@@ -299,39 +352,79 @@ pub(crate) fn run(args: impl Iterator<Item = String>, cases: Vec<Case>) -> Resul
     .unwrap();
     writeln!(
         output,
-        "id\tparams\tstatus\tchecks\tcapped\tsolves\tsweeps\tblock_ok\tblock_rejected\twarm\tresidual_mps\tpenetration_m\tviolations\tfirst"
+        "id\tparams\tstatus\tchecks\tcapped\tsolves\tsweeps\tblock_ok\tblock_rejected\twarm\tresidual_mps\tpenetration_m\tviolations\tfirst\ttransfer_ok\ttransfer_rejected\titerations\telapsed_us"
     )
     .unwrap();
-    let mut failed = 0;
+    let mut counts = [0usize; 3];
+    let mut metric_count = 0;
     let mut by_case = BTreeMap::new();
     let mut totals = BTreeMap::new();
     for (i, case) in selected.iter().enumerate() {
+        let start = Instant::now();
         let c = case.execute(None);
-        let status = if let Some(first) = &c.first {
-            failed += 1;
+        let elapsed = start.elapsed().as_micros();
+        let mut status = "pass";
+        if let Some(first) = c.first.as_ref().or(c.undecided.as_ref()) {
             let input = dir.join(format!("{i}.pvs"));
-            fs::write(&input, format!("pvs-v1\t{}\t{}\n", case.id, case.params)).unwrap();
-            let rerun = case.execute(Some(File::create(dir.join(format!("{i}.trace"))).unwrap()));
+            case.save(&input).unwrap();
+            let rerun = case.execute(Some((
+                File::create(dir.join(format!("{i}.trace"))).unwrap(),
+                c.focus,
+            )));
             rerun.trace.unwrap().flush().unwrap();
             let reproduce = format!(
                 "cargo run --offline --locked --release -p isleward_physics_test -- --replay '{}'",
                 input.display()
             );
             writeln!(metadata, "{i}: {reproduce}").unwrap();
-            if failed <= 3 {
-                eprintln!("FAIL {} {} {first}\n{reproduce}", case.id, case.params);
-            }
-            if rerun.first == c.first {
+            status = if rerun.first != c.first || rerun.undecided != c.undecided {
+                "nonrepeatable"
+            } else if c.first.is_some() {
                 "fail"
             } else {
-                "nonrepeatable"
+                "undecided"
+            };
+            if status == "fail"
+                && case.id == generated::ID
+                && let Some(rule) = c.first_rule
+            {
+                let original = generated::Sample::parse(&case.params)?;
+                let (small, attempts) =
+                    original.reduce(|s| s.case().execute(None).first_rule == Some(rule));
+                if small != original {
+                    let minimal = small.case();
+                    let path = dir.join(format!("{i}.min.pvs"));
+                    minimal.save(&path).unwrap();
+                    let check = minimal.execute(Some((
+                        File::create(dir.join(format!("{i}.min.trace"))).unwrap(),
+                        c.focus,
+                    )));
+                    check.trace.unwrap().flush().unwrap();
+                    if check.first_rule != Some(rule) {
+                        status = "nonrepeatable";
+                    }
+                    writeln!(
+                        metadata,
+                        "{i}: reduced {rule} attempts={attempts} params={} replay={}",
+                        minimal.params,
+                        path.display()
+                    )
+                    .unwrap();
+                }
             }
-        } else {
-            "pass"
+            if counts[1] + counts[2] < 3 {
+                eprintln!("{status} {} {} {first}\n{reproduce}", case.id, case.params);
+            }
+        }
+        let index = match status {
+            "pass" => 0,
+            "undecided" => 2,
+            _ => 1,
         };
-        let counts = by_case.entry(case.id).or_insert([0, 0]);
-        counts[usize::from(c.first.is_some())] += 1;
+        counts[index] += 1;
+        by_case.entry(case.id).or_insert([0usize; 3])[index] += 1;
         for (key, (error, location)) in &c.peaks {
+            metric_count += 1;
             let violation = c.violations.contains(key);
             writeln!(
                 peaks,
@@ -347,7 +440,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>, cases: Vec<Case>) -> Resul
         }
         writeln!(
             output,
-            "{}\t{}\t{status}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{:e}\t{:?}\t{:?}",
+            "{}\t{}\t{status}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{:e}\t{:?}\t{:?}\t{}\t{}\t{}\t{elapsed}",
             case.id,
             case.params,
             c.count,
@@ -360,14 +453,15 @@ pub(crate) fn run(args: impl Iterator<Item = String>, cases: Vec<Case>) -> Resul
             c.max_residual,
             c.penetration,
             c.violations,
-            c.first
+            c.first.or(c.undecided),
+            c.transfers[1], c.transfers[0], c.iterations
         )
         .unwrap();
         output.flush().unwrap();
         peaks.flush().unwrap();
     }
-    for (id, [pass, fail]) in by_case {
-        println!("{id} passed={pass} failed={fail}");
+    for (id, [pass, fail, undecided]) in by_case {
+        println!("{id} passed={pass} failed={fail} undecided={undecided}");
     }
     for ((id, key), (count, max)) in totals {
         if count > 0
@@ -380,11 +474,14 @@ pub(crate) fn run(args: impl Iterator<Item = String>, cases: Vec<Case>) -> Resul
         }
     }
     let n = selected.len();
+    inventory::verify(&dir, &selected, metric_count)?;
+    let [passed, failed, undecided] = counts;
+    let ran = passed + failed + undecided;
     let summary = format!(
-        "expected={n} ran={n} passed={} failed={failed} undecided=0 skipped=0 timed_out=0",
-        n - failed
+        "expected={n} ran={ran} passed={passed} failed={failed} undecided={undecided} skipped={} timed_out=0",
+        n - ran
     );
     writeln!(metadata, "{summary}").unwrap();
     println!("{summary}");
-    Ok(failed == 0)
+    Ok(passed == n)
 }

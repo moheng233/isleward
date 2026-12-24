@@ -1,17 +1,24 @@
 mod ccd;
 mod chain;
 mod dynamics;
+mod generated;
 mod geometry;
 mod ledger;
 mod metamorphic;
+mod reference;
 mod report;
+mod scale;
+mod surfaces;
 mod topology;
 mod world;
 
 use report::{Case, Checks, Tier};
 use world::{cube, once};
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<bool, String> {
+pub fn run(
+    args: impl Iterator<Item = String>,
+    start: impl FnOnce(&std::path::Path, std::time::Duration),
+) -> Result<bool, String> {
     let mut cases = Vec::new();
     cases.push(Case::new("PVS-GEOMETRY-001", "", Tier::Quick, |c| {
         c.scalar("templates", "cube+3x24", geometry::check() as f64, 73., 0.);
@@ -22,10 +29,13 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<bool, String> {
     ledger::register(&mut cases);
     metamorphic::register(&mut cases);
     topology::register(&mut cases);
-    report::run(args, cases)
+    surfaces::register(&mut cases);
+    reference::register(&mut cases);
+    scale::register(&mut cases);
+    report::run(args, cases, start)
 }
 
 #[test]
 fn quick() {
-    assert!(run(std::iter::empty()).unwrap());
+    assert!(run(std::iter::empty(), |_, _| {}).unwrap());
 }

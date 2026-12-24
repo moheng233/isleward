@@ -719,7 +719,7 @@ fn commit(
             let b = &mut bodies[k];
             match &mut update {
                 Update::Common(v) => {
-                    if b.linear != *v {
+                    if !b.prescribed && b.linear != *v {
                         b.sleeping = false;
                         b.linear = *v;
                     }

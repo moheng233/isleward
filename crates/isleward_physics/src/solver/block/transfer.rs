@@ -1,5 +1,5 @@
 use super::{Body, Change, DVec3, Load, Row, SOLVER_DELTA_MPS, SolverBody};
-use crate::precision::{REST_MIN_ARM_M, TANGENT_MPS};
+use crate::precision::{AXIS_MIN_LENGTH_SQ, REST_MIN_ARM_M, TANGENT_MPS};
 use glam::{DMat2, DVec2};
 use std::collections::BTreeMap;
 
@@ -53,13 +53,16 @@ pub(super) fn solve(
     state: &[SolverBody],
     delta: &mut [Change],
 ) -> Option<DVec3> {
+    let drive = rows.iter().find(|r| r.target > SOLVER_DELTA_MPS)?;
+    let direction = drive.normal;
+    let axial = |r: &Row| r.normal.cross(direction).length_squared() <= AXIS_MIN_LENGTH_SQ;
     let base = rows
         .iter()
-        .find(|r| bodies[r.a].prescribed || bodies[r.b].prescribed);
+        .find(|r| axial(r) && (bodies[r.a].prescribed || bodies[r.b].prescribed));
     let (axis, origin) = match base {
         Some(r) if bodies[r.a].prescribed => (-r.normal, bodies[r.a].linear),
         Some(r) => (r.normal, bodies[r.b].linear),
-        None => (rows[0].normal, bodies[rows[0].a].linear),
+        None => (drive.normal, bodies[drive.a].linear),
     };
     let prescribed = base.is_some();
     let x = axis.any_orthonormal_vector();
@@ -70,14 +73,15 @@ pub(super) fn solve(
         for k in [r.a, r.b] {
             let b = &bodies[k];
             if b.angular != DVec3::ZERO
-                || (b.linear - origin).cross(axis).length_squared() > TANGENT_MPS.powi(2)
+                || (!b.prescribed
+                    && (b.linear - origin).cross(axis).length_squared() > TANGENT_MPS.powi(2))
             {
                 return None;
             }
         }
         delta[r.a] = Change::default();
         delta[r.b] = Change::default();
-        if r.normal.cross(axis).length_squared() > crate::precision::AXIS_MIN_LENGTH_SQ {
+        if !axial(r) {
             continue;
         }
         let (from, to, here) = if r.normal.dot(axis) > 0. {
@@ -164,9 +168,23 @@ pub(super) fn solve(
     };
     rows.iter()
         .all(|r| {
+            let relative = after(r.b, r.rb) - after(r.a, r.ra);
+            if !axial(r) && (bodies[r.a].prescribed || bodies[r.b].prescribed) {
+                // 未受压的侧壁只约束法向，不能强制货物与壁面同速。
+                let (k, arm, sign) = if bodies[r.a].prescribed {
+                    (r.b, r.rb, 1.)
+                } else {
+                    (r.a, r.ra, -1.)
+                };
+                let wall = if bodies[r.a].prescribed { r.a } else { r.b };
+                return valid(k, arm)
+                    && r.impulse == 0.
+                    && relative.dot(r.normal) >= 0.
+                    && sign * (common - bodies[wall].linear).dot(r.normal) >= 0.;
+            }
             valid(r.a, r.ra)
                 && valid(r.b, r.rb)
-                && after(r.a, r.ra).distance_squared(after(r.b, r.rb)) <= SOLVER_DELTA_MPS.powi(2)
+                && relative.length_squared() <= SOLVER_DELTA_MPS.powi(2)
         })
         .then_some(common)
 }

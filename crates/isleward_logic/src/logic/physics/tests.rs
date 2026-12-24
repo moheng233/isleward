@@ -2,6 +2,8 @@ use super::*;
 use crate::part::{PartId, PartType};
 use voxel::{Orientation, Shape};
 
+mod pvs5;
+
 const BASE: IVec3 = IVec3::ZERO;
 const STRUT: IVec3 = IVec3::Z;
 const REPLACEMENT: IVec3 = IVec3::new(0, 1, 1);

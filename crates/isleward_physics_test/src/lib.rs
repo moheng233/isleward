@@ -8,6 +8,7 @@ mod metamorphic;
 mod reference;
 mod report;
 mod scale;
+mod stairs;
 mod surfaces;
 mod topology;
 mod world;
@@ -30,6 +31,7 @@ pub fn run(
     metamorphic::register(&mut cases);
     topology::register(&mut cases);
     surfaces::register(&mut cases);
+    stairs::register(&mut cases);
     reference::register(&mut cases);
     scale::register(&mut cases);
     report::run(args, cases, start)

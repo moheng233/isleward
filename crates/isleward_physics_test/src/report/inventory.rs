@@ -34,6 +34,8 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-SCALE-001", [0, 0, 9, 0]),
     ("PVS-SOAK-001", [0, 0, 0, 1]),
     ("PVS-STACK-001", [4, 7, 13, 0]),
+    ("PVS-STAIR-001", [1, 19, 76, 0]),
+    ("PVS-STAIR-002", [0, 8, 0, 0]),
     ("PVS-STAR-001", [3, 2, 0, 0]),
     ("PVS-SURFACE-001", [0, 5, 0, 0]),
     ("PVS-SURFACE-002", [0, 2, 0, 0]),

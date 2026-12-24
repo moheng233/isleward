@@ -3,7 +3,7 @@ use glam::DVec3;
 use isleward_physics::{
     Body, Collider, DT, Mass, Pose,
     broad_phase::{BroadPhase, StepStats},
-    solver::{ContactDiagnostic, SolveDiagnostic, audit::StepAudit},
+    solver::{ContactDiagnostic, ContactSample, SolveDiagnostic, audit::StepAudit},
 };
 
 pub(crate) fn cuboid(id: u64, half: DVec3, kg: f64, position: DVec3, velocity: DVec3) -> Body {
@@ -45,6 +45,7 @@ pub(crate) struct Frame {
     pub solves: Vec<SolveDiagnostic>,
     pub stats: StepStats,
     pub audit: StepAudit,
+    pub final_contacts: Vec<ContactSample>,
     pub hud_truncated: bool,
 }
 
@@ -112,6 +113,7 @@ impl World {
             solves,
             stats: self.plain.step_stats(),
             audit,
+            final_contacts: debug.final_contacts,
             hud_truncated: debug.truncated,
         };
         c.record(&frame);

@@ -314,8 +314,14 @@ fn contains(poly: &[DVec2], p: DVec2) -> bool {
 }
 
 fn intersection(a: &[DVec2], b: &[DVec2]) -> Vec<DVec2> {
-    let mut points: Vec<_> = a.iter().copied().filter(|&p| contains(b, p)).collect();
-    points.extend(b.iter().copied().filter(|&p| contains(a, p)));
+    // 接受带允许棱贴近面边缘，但不能把面角并入棱，凭空增加承压宽度。
+    let mut points = Vec::new();
+    if a.len().min(3) <= b.len() {
+        points.extend(a.iter().copied().filter(|&p| contains(b, p)));
+    }
+    if b.len().min(3) <= a.len() {
+        points.extend(b.iter().copied().filter(|&p| contains(a, p)));
+    }
     for (p, q) in edges(a) {
         let d = q - p;
         for (r, s) in edges(b) {

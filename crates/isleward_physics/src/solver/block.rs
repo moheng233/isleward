@@ -51,6 +51,19 @@ struct Change {
     angular: DVec3,
 }
 
+#[derive(Default)]
+struct Load {
+    impulse: DVec3,
+    torque: DVec3,
+}
+
+impl Load {
+    fn add(&mut self, r: DVec3, j: DVec3) {
+        self.impulse += j;
+        self.torque += r.cross(j);
+    }
+}
+
 impl Change {
     fn add(&mut self, state: &SolverBody, arm: DVec3, impulse: DVec3) {
         self.linear += impulse * state.inv_mass;
@@ -101,10 +114,18 @@ fn project(rows: &mut [Row], state: &[SolverBody], delta: &mut [Change], value: 
         delta[r.a] = Change::default();
         delta[r.b] = Change::default();
     }
-    for r in rows.iter() {
-        let j = value(r) * r.normal;
-        delta[r.a].add(&state[r.a], r.ra, -j);
-        delta[r.b].add(&state[r.b], r.rb, j);
+    // 同对先合力矩再乘逆惯量，避免细长体的低惯量轴放大逐点相消误差。
+    for patch in rows.chunk_by(|x, y| (x.a, x.b) == (y.a, y.b)) {
+        let (mut left, mut right) = (Load::default(), Load::default());
+        for r in patch {
+            let j = value(r) * r.normal;
+            left.add(r.ra, -j);
+            right.add(r.rb, j);
+        }
+        for (i, load) in [(patch[0].a, left), (patch[0].b, right)] {
+            delta[i].linear += load.impulse * state[i].inv_mass;
+            delta[i].angular += state[i].inv_inertia * load.torque;
+        }
     }
     for r in rows {
         r.response = r.normal.dot(delta[r.b].at(r.rb) - delta[r.a].at(r.ra));
@@ -533,9 +554,7 @@ pub(super) fn seed(
     mut sample: Option<&mut Substep>,
 ) -> usize {
     let mut warm = 0;
-    if contacts.is_empty()
-        || (contacts[0].pair == contacts.last().unwrap().pair && !contacts[0].steady)
-    {
+    if contacts.is_empty() {
         return 0;
     }
     let mut delta = Vec::new();
@@ -573,7 +592,14 @@ pub(super) fn seed(
                 ),
             ) {
                 warm += group.len();
-                commit(group, contacts, bodies, &mut delta, Some(broad), chains);
+                commit(
+                    group,
+                    contacts,
+                    bodies,
+                    Update::Delta(&mut delta),
+                    Some(broad),
+                    chains,
+                );
                 continue;
             }
             for &i in &group {
@@ -581,10 +607,7 @@ pub(super) fn seed(
                 contacts[i].friction = DVec3::ZERO;
             }
         }
-        if group.len() == 1
-            || (contacts[group[0]].pair == contacts[*group.last().unwrap()].pair
-                && !group.iter().all(|&i| contacts[i].steady))
-        {
+        if group.len() == 1 {
             continue;
         }
         rows.clear();
@@ -597,10 +620,9 @@ pub(super) fn seed(
             continue;
         }
         delta.resize(bodies.len(), Change::default());
-        if attempted(
-            AttemptKind::Transfer,
-            transfer::solve(&mut rows, bodies, state, &mut delta),
-        ) {
+        let common = transfer::solve(&mut rows, bodies, state, &mut delta);
+        attempted(AttemptKind::Transfer, common.is_some());
+        if let Some(velocity) = common {
             for (&i, row) in group.iter().zip(&rows) {
                 contacts[i].j = row.impulse;
             }
@@ -608,7 +630,7 @@ pub(super) fn seed(
                 group,
                 contacts,
                 bodies,
-                &mut delta,
+                Update::Common(velocity),
                 initial.as_deref(),
                 chains,
             );
@@ -628,7 +650,7 @@ pub(super) fn seed(
                 group,
                 contacts,
                 bodies,
-                &mut delta,
+                Update::Delta(&mut delta),
                 initial.as_deref(),
                 chains,
             );
@@ -641,22 +663,20 @@ pub(super) fn seed(
             continue;
         }
         let mut tangents = None;
-        if contacts[group[0]].pair != contacts[*group.last().unwrap()].pair {
-            for (row, &index) in rows.iter().zip(&group) {
-                contacts[index].j = row.impulse;
+        for (row, &index) in rows.iter().zip(&group) {
+            contacts[index].j = row.impulse;
+        }
+        if attempted(
+            AttemptKind::Stick,
+            stick(&mut rows, bodies, state, &mut delta),
+        ) {
+            tangents = Some(rows[group.len()..].as_chunks::<2>().0.iter());
+        } else if rows.len() != group.len() {
+            rows.truncate(group.len());
+            for (row, &index) in rows.iter_mut().zip(&group) {
+                row.impulse = contacts[index].j;
             }
-            if attempted(
-                AttemptKind::Stick,
-                stick(&mut rows, bodies, state, &mut delta),
-            ) {
-                tangents = Some(rows[group.len()..].as_chunks::<2>().0.iter());
-            } else if rows.len() != group.len() {
-                rows.truncate(group.len());
-                for (row, &index) in rows.iter_mut().zip(&group) {
-                    row.impulse = contacts[index].j;
-                }
-                project(&mut rows, state, &mut delta, |r| r.impulse);
-            }
+            project(&mut rows, state, &mut delta, |r| r.impulse);
         }
         for (row, &index) in rows.iter().zip(&group) {
             contacts[index].j = row.impulse;
@@ -671,7 +691,7 @@ pub(super) fn seed(
             group,
             contacts,
             bodies,
-            &mut delta,
+            Update::Delta(&mut delta),
             initial.as_deref(),
             chains,
         );
@@ -679,11 +699,16 @@ pub(super) fn seed(
     warm
 }
 
+enum Update<'a> {
+    Common(DVec3),
+    Delta(&'a mut [Change]),
+}
+
 fn commit(
     group: Vec<usize>,
     contacts: &[Constraint],
     bodies: &mut [Body],
-    delta: &mut [Change],
+    mut update: Update<'_>,
     initial: Option<&BroadPhase>,
     chains: &mut Chains,
 ) {
@@ -691,12 +716,23 @@ fn commit(
     for &i in &group {
         let p = contacts[i].pair;
         for k in [p.a, p.b] {
-            let update = std::mem::take(&mut delta[k]);
-            if update.linear != DVec3::ZERO || update.angular != DVec3::ZERO {
-                bodies[k].sleeping = false;
+            let b = &mut bodies[k];
+            match &mut update {
+                Update::Common(v) => {
+                    if b.linear != *v {
+                        b.sleeping = false;
+                        b.linear = *v;
+                    }
+                }
+                Update::Delta(delta) => {
+                    let d = std::mem::take(&mut delta[k]);
+                    if d.linear != DVec3::ZERO || d.angular != DVec3::ZERO {
+                        b.sleeping = false;
+                        b.linear += d.linear;
+                        b.angular += d.angular;
+                    }
+                }
             }
-            bodies[k].linear += update.linear;
-            bodies[k].angular += update.angular;
         }
     }
     if let Some(base) = base {

@@ -1,4 +1,5 @@
-use super::{Body, Change, DVec3, Row, SOLVER_DELTA_MPS, SolverBody};
+use super::{Body, Change, DVec3, Load, Row, SOLVER_DELTA_MPS, SolverBody};
+use crate::precision::REST_MIN_ARM_M;
 use glam::{DMat2, DVec2};
 use std::collections::BTreeMap;
 
@@ -6,19 +7,6 @@ struct Port {
     row: usize,
     to: usize,
     here: DVec2,
-}
-
-#[derive(Default)]
-struct Load {
-    impulse: DVec3,
-    torque: DVec3,
-}
-
-impl Load {
-    fn add(&mut self, r: DVec3, j: DVec3) {
-        self.impulse += j;
-        self.torque += r.cross(j);
-    }
 }
 
 #[derive(Default)]
@@ -63,7 +51,7 @@ pub(super) fn solve(
     bodies: &[Body],
     state: &[SolverBody],
     delta: &mut [Change],
-) -> bool {
+) -> Option<DVec3> {
     let base = rows
         .iter()
         .find(|r| bodies[r.a].prescribed || bodies[r.b].prescribed);
@@ -78,8 +66,11 @@ pub(super) fn solve(
     let plane = |r: DVec3| DVec2::new(x.dot(r), y.dot(r));
     let mut nodes = BTreeMap::<usize, Node>::new();
     for (i, r) in rows.iter().enumerate() {
-        if bodies[r.a].angular != DVec3::ZERO || bodies[r.b].angular != DVec3::ZERO {
-            return false;
+        for k in [r.a, r.b] {
+            let b = &bodies[k];
+            if b.angular != DVec3::ZERO || (b.linear - origin).cross(axis) != DVec3::ZERO {
+                return None;
+            }
         }
         delta[r.a] = Change::default();
         delta[r.b] = Change::default();
@@ -92,7 +83,7 @@ pub(super) fn solve(
             (r.b, r.a, r.rb)
         };
         if bodies[from].prescribed {
-            return false;
+            return None;
         }
         nodes.entry(from).or_default().outlets.push(Port {
             row: i,
@@ -124,7 +115,7 @@ pub(super) fn solve(
         let total = node.incoming.impulse.dot(axis) + bodies[i].mass.kg * dv;
         let moment = plane(axis.cross(node.incoming.torque));
         if !node.outlets.is_empty() && !node.distribute(total, moment, rows) {
-            return false;
+            return None;
         }
         let incoming = std::mem::take(&mut node.incoming);
         let mut outgoing = Load::default();
@@ -149,9 +140,27 @@ pub(super) fn solve(
         delta[i].angular = state[i].inv_inertia * (incoming.torque - outgoing.torque);
     }
     if visited != nodes.len() {
-        return false;
+        return None;
     }
+    // 受压图的原变量是同一平移速度。分体累加舍入后的 Δv 会在余程制造二次闭合。
+    let common = if prescribed {
+        origin
+    } else {
+        origin + axis * (momentum / mass)
+    };
     let after = |i: usize, arm| bodies[i].linear + delta[i].at(arm);
+    let valid = |i: usize, arm: DVec3| {
+        let d = delta[i];
+        (d.linear != DVec3::ZERO || bodies[i].linear == common)
+            && (bodies[i].linear + d.linear).distance(common)
+                + d.angular.length() * arm.length().max(REST_MIN_ARM_M)
+                <= SOLVER_DELTA_MPS
+    };
     rows.iter()
-        .all(|r| after(r.a, r.ra).distance_squared(after(r.b, r.rb)) <= SOLVER_DELTA_MPS.powi(2))
+        .all(|r| {
+            valid(r.a, r.ra)
+                && valid(r.b, r.rb)
+                && after(r.a, r.ra).distance_squared(after(r.b, r.rb)) <= SOLVER_DELTA_MPS.powi(2)
+        })
+        .then_some(common)
 }

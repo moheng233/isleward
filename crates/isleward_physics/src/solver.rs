@@ -456,6 +456,7 @@ fn pair_contacts(
     if plane.gap > RIGID_CONTACT_M {
         return;
     }
+    let start = contacts.len();
     for contact::ContactPoint { point, depth } in manifold(&sa, &sb, &plane) {
         let c = Constraint {
             pair,
@@ -469,6 +470,14 @@ fn pair_contacts(
         if !c.internal(bodies, left, right) {
             contacts.push(c);
         }
+    }
+    // 同面冗余压力下，优先解滑速最大的点；不能让裁剪平面的世界坐标基决定摩擦分配。
+    if (a.angular - b.angular).dot(plane.normal).abs() > 0. {
+        let slip = |c: &Constraint| {
+            let v = b.velocity_at(c.point) - a.velocity_at(c.point);
+            v.reject_from_normalized(c.normal).length_squared()
+        };
+        contacts[start..].sort_by(|x, y| slip(y).total_cmp(&slip(x)));
     }
 }
 

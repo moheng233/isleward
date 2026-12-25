@@ -62,6 +62,7 @@ impl Roll {
         patches: &[Load],
         bodies: &[Body],
         time: f64,
+        tick_end: bool,
         active_since: &impl Fn(usize) -> Option<f64>,
     ) -> Option<Self> {
         let Pair { a, b, .. } = patches[0].pair;
@@ -98,7 +99,7 @@ impl Roll {
             .flat_map(|l| {
                 std::iter::once(l.point)
                     .chain(l.other)
-                    .map(|point| (l.pair, point))
+                    .map(move |point| (l, point))
             })
             .filter(|(_, point)| {
                 body.velocity_at(*point + body.linear * dt)
@@ -106,7 +107,14 @@ impl Roll {
                     <= REST_SLIP_MPS
             });
         let (first, point) = pivots.next()?;
-        let (second, _) = pivots.find(|(_, p)| p.distance(point) > RIGID_CONTACT_M)?;
+        let (second, end) = pivots.find(|(_, p)| p.distance(point) > RIGID_CONTACT_M)?;
+        // 刻末只有同一支面上的粘着棱能延续转轴。不同支面间的摇摆交给静力试算重新判定。
+        if tick_end
+            && (first.normal.dot(second.normal) < 1. - 8. * f64::EPSILON
+                || (end - point).dot(first.normal).abs() > RIGID_CONTACT_M)
+        {
+            return None;
+        }
         // 双粘着支点确定瞬时转轴。质心沿切线而非圆弧走到换棱事件会让旧支点虚假离地。
         let r = point + body.linear * dt - body.center();
         let shift =
@@ -118,7 +126,8 @@ impl Roll {
         {
             return None;
         }
-        let leaves = [first, second].map(|p| if i == a { (p.ca, p.cb) } else { (p.cb, p.ca) });
+        let leaves =
+            [first.pair, second.pair].map(|p| if i == a { (p.ca, p.cb) } else { (p.cb, p.ca) });
         Some(Self {
             body: i,
             base: k,
@@ -189,7 +198,15 @@ impl Loads {
             .0
             .chunk_by(|l, r| (l.pair.a, l.pair.b) == (r.pair.a, r.pair.b))
             .filter(|patches| patches.len() >= 2 || patches[0].other.is_some())
-            .filter_map(|patches| Roll::from_pivots(patches, bodies, time, &active_since))
+            .filter_map(|patches| {
+                Roll::from_pivots(
+                    patches,
+                    bodies,
+                    time,
+                    time >= broad.supports.duration,
+                    &active_since,
+                )
+            })
             .collect();
         if rolls.is_empty() {
             return false;

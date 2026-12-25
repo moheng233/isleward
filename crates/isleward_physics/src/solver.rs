@@ -101,8 +101,8 @@ fn orbital_speed(body: &Body, c: &Collider) -> f64 {
     body.angular.length() * Aabb::from(c).radius(body.mass.center)
 }
 
-// 已承载的整盒没有其他叶来报告下一条棱落地。边在当前分离轴上的投影过零即换棱。
-fn box_transition(
+// 同一凸片内另一条棱落地不会生成新叶对；边在当前分离轴上的投影过零时重查。
+fn edge_transition(
     b: &Body,
     c: &Collider,
     other: &Body,
@@ -111,7 +111,7 @@ fn box_transition(
     horizon: f64,
 ) -> f64 {
     let relative = b.angular - other.angular;
-    if c.hull.is_some() || relative == DVec3::ZERO {
+    if relative == DVec3::ZERO {
         return horizon;
     }
     let speed = relative.length();
@@ -119,9 +119,16 @@ fn box_transition(
     let rotation = DMat3::from_quat(b.pose.rotation);
     let side = c.max - c.min;
     let mut limit = horizon;
-    for i in 0..3 {
-        let edge = rotation.col(i);
-        if normal.dot(edge).abs() * side[i] <= MANIFOLD_MARGIN_M {
+    for i in 0..c.hull.as_ref().map_or(3, |h| h.edges.len()) {
+        let (edge, length) = if let Some(h) = &c.hull {
+            let (x, y) = h.edges[i];
+            let v = h.vertices[y] - h.vertices[x];
+            let length = v.length();
+            (rotation * (v / length), length)
+        } else {
+            (rotation.col(i), side[i])
+        };
+        if normal.dot(edge).abs() * length <= MANIFOLD_MARGIN_M {
             continue;
         }
         // 棱轴换向取混合积的零点：(a×b)·e = b·(e×a)，避免冻结或微分归一化的叉积。
@@ -188,11 +195,11 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
             let limit = horizon.min(feature * 0.125 / spin);
             let n = plane.normal;
             return match plane.source {
-                AxisSource::FirstFace => box_transition(b, cb, a, n, None, limit),
-                AxisSource::SecondFace => box_transition(a, ca, b, n, None, limit),
+                AxisSource::FirstFace => edge_transition(b, cb, a, n, None, limit),
+                AxisSource::SecondFace => edge_transition(a, ca, b, n, None, limit),
                 AxisSource::Edges(ea, eb) => {
-                    let limit = box_transition(a, ca, b, n, Some((ea, eb)), limit);
-                    box_transition(b, cb, a, n, Some((eb, ea)), limit)
+                    let limit = edge_transition(a, ca, b, n, Some((ea, eb)), limit);
+                    edge_transition(b, cb, a, n, Some((eb, ea)), limit)
                 }
             };
         }

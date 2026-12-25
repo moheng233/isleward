@@ -48,6 +48,11 @@ impl<'a> Shape<'a> {
 
     fn surface_height(&self, origin: DVec3, p: DVec3, n: DVec3, support: f64) -> f64 {
         let mut height = support;
+        let extent = self.shape.min.abs().max(self.shape.max.abs());
+        let scale = extent.max_element()
+            + (self.pose.translation - origin).abs().max_element()
+            + p.abs().max_element();
+        let roundoff = 16. * f64::EPSILON * scale;
         self.normals(|axis| {
             let cosine = axis.dot(n);
             if cosine * cosine < AXIS_MIN_LENGTH_SQ {
@@ -55,7 +60,11 @@ impl<'a> Shape<'a> {
             }
             let (lo, hi) = self.project(axis, origin);
             let limit = if cosine > 0. { hi } else { lo };
-            height = height.min((limit - p.dot(axis)) / cosine);
+            let offset = limit - p.dot(axis);
+            // 先在面法向上确认越界；近乎平行的侧面会把棱端的舍入误差放大成假间隙。
+            if (height * cosine - offset) * cosine.signum() > roundoff {
+                height = offset / cosine;
+            }
         });
         height
     }

@@ -595,10 +595,11 @@ fn library(c: &mut Canvas, b: &State, page: BuildItem) {
 }
 
 fn performance_panel(c: &mut Canvas, reading: Reading) {
-    let (rate, values) = match reading {
-        Reading::Sampling => ("采样中".into(), std::array::from_fn(|_| "—".into())),
+    let (rates, values) = match reading {
+        Reading::Sampling => (None, std::array::from_fn(|_| "—".into())),
         Reading::Live {
             fps,
+            ups,
             mean_ms,
             worst_ms,
             render_ms,
@@ -612,7 +613,7 @@ fn performance_panel(c: &mut Canvas, reading: Reading) {
                 format!("{:.2} MiB", kib / 1024.)
             };
             (
-                format!("{fps:.1} FPS"),
+                Some((fps, ups)),
                 [
                     format!("{mean_ms:.2} ms"),
                     format!("{worst_ms:.2} ms"),
@@ -624,16 +625,22 @@ fn performance_panel(c: &mut Canvas, reading: Reading) {
         }
     };
     c.rect([22., 68., 235., METER_HEIGHT], INK, 7.);
-    c.text(36., 90., 17., WHITE, "性能");
-    c.rect([79., 79., 31., 22.], TILE, 4.);
-    c.center(94.5, 90., 14., MUTED, "F3");
-    c.right(243., 90., 19., TEAL, &rate);
-    c.rect([36., 181., 207., 1.], HOVER, 0.);
+    c.text(36., 86., 17., WHITE, "性能");
+    c.rect([212., 75., 31., 22.], TILE, 4.);
+    c.center(227.5, 86., 14., MUTED, "F3");
+    if let Some((fps, ups)) = rates {
+        c.text(36., 109., 17., TEAL, &format!("{fps:.1} FPS"));
+        c.rect([139., 102., 1., 14.], HOVER, 0.);
+        c.right(243., 109., 17., TEAL, &format!("{ups:.1} UPS"));
+    } else {
+        c.center(139.5, 109., 17., MUTED, "采样中");
+    }
+    c.rect([36., 186., 207., 1.], HOVER, 0.);
     let rows = [
-        ("平均帧时", 118.),
-        ("最慢帧", 141.),
-        ("CPU 渲染", 164.),
-        ("场景三角形", 199.),
+        ("平均帧时", 132.),
+        ("最慢帧", 152.),
+        ("CPU 渲染", 172.),
+        ("场景三角形", 201.),
         ("几何缓冲", 221.),
     ];
     for ((label, y), value) in rows.into_iter().zip(values) {
@@ -1216,6 +1223,7 @@ mod tests {
         let mut camera = Camera::new(DVec3::ZERO);
         let live = Reading::Live {
             fps: 1234.5,
+            ups: 1234.5,
             mean_ms: 16.67,
             worst_ms: 1234.56,
             render_ms: 7.89,
@@ -1228,6 +1236,7 @@ mod tests {
             for reading in [Reading::Sampling, live] {
                 let hud = panel.update(state(view, false), Some(reading));
                 assert!(!hud.layers[1].is_empty());
+                let mut rates = [false; 2];
                 for item in &hud.layers[1] {
                     if !matches!(item.kind, Kind::Glyph(_)) {
                         continue;
@@ -1235,9 +1244,16 @@ mod tests {
                     let [left, top, width, height] = item.rect;
                     let right = left + width;
                     let bottom = top + height;
-                    assert!(left > 22. && right < 257. && (right < 120. || left > 120.));
+                    assert!(left > 22. && right < 257.);
                     assert!(top > 68. && bottom < 68. + METER_HEIGHT);
+                    if item.color == TEAL {
+                        assert!(right < 139. || left > 140.);
+                        rates[usize::from(left > 140.)] = true;
+                    } else if top > 120. {
+                        assert!(right < 120. || left > 120.);
+                    }
                 }
+                assert_eq!(rates, [reading == live; 2]);
                 let order = hud.layers[0]
                     .iter()
                     .find(|i| {

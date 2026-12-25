@@ -995,7 +995,7 @@ impl Workshop {
         let render = start.map(|t| t.elapsed());
         frame.present();
         if let (Some(meter), Some(render)) = (&mut self.meter, render) {
-            meter.presented(Instant::now(), render, || {
+            meter.presented(Instant::now(), self.states[0].tick, render, || {
                 self.renderer.as_ref().unwrap().stats()
             });
         }

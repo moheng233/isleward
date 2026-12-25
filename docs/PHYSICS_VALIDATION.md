@@ -1,6 +1,6 @@
 # Isleward 物理正确性测试套件开发计划（PVS）
 
-**状态：PVS0–PVS4 核心验收已落地，PVS5–PVS8 有首批扩展，已复验动态摩擦和[异形阶面承载](#stairs)。** 2026-12-24，原评估 `3edf1c6`，本次验证 `cc2d543`。[执行命令](#execution)和[实测边界](#handoff)见末节。下文保留修复前的反例及原始预算；路线图不是全部已测清单。
+**状态：PVS0–PVS4 核心验收已落地，PVS5–PVS8 有首批扩展，已复验动态摩擦、[异形阶面承载](#stairs)和[双侧异形组合与独立静力](#statics)。** 2026-12-25，原评估 `3edf1c6`，本次验证 `4794dc6`。[执行命令](#execution)和[实测边界](#handoff)见末节。下文保留修复前的反例及原始预算；路线图不是全部已测清单。
 
 目标是让自动测试先于玩家发现这几类错误：货箱没有穿墙却接收了错误的冲量；上层滚走后下层一直颤动；同一座桥只因支座顺序不同而无法休眠；远处空岛发生碰撞，本地机器却改变运动。判断依据是玩家搭建的**真实几何、接触时序、逐体响应和可写自由度**，不是某版引擎恰好输出的轨迹。
 
@@ -291,6 +291,9 @@ cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-FR
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-STAIR-001 --param yaw=0,y=23.25
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-STAIR-001 --tier stress --param yaw=12,y=28.25
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-STAIR-002
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-PAIR-001 --param lower=26,upper=50
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-TERRAIN-001 --param surface=bridge,reverse=true
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-TILT-001 --tier stress --param lower=InnerCorner,upper=Ramp,slope=-0.18,yaw=1.13,pitch=0.39,roll=-0.31,gap=0.25
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GEN-001 --seed 12
 ```
 
@@ -367,6 +370,26 @@ cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GE
 `769ed62` 用真实点棱求间隙，在已有粘着支点附近查询可闭合的邻片；只接受不增加势能、路径无干涉且能静力平衡的试算。`98f6799`、`61ec6e5` 增加前 600 刻逐接触子步的独立摩擦验收，补充单点反解、双点绕轴和冗余压力多解的全行复核，发现仍有 6 组冲击违规。`cc2d543` 在原四次回溯内试首个零压边界，并在中间事件校正双粘着支点转动引起的数值开缝。多体校正先联查轨迹；[滑移、抬离、阻挡与相向换棱](../crates/isleward_physics/src/solver/tests/settling_guards.rs)均有对照。未改变输入、取样窗口、预算或 128 轮上限。
 
 最终 96 组稳态支点集合位移和观测交接误差均为 0，几何间隙最大 6.875e−9 m，反力冲量误差最大 1.047e−10 N·s；8 组撤撑均通过。Stress 的 `yaw=24,y=26.25` 第 198 刻仍有一次求解触顶，法向和滑动射线误差分别为 3.9041e−11、1.0203e−10 m/s，均通过 1e−8 m/s 的独立判据。四档 Quick 88/88、Full 679/679、Stress 104/104、Soak 1/1，未判定、跳过和超时均为 0；物理 150/150、逻辑 103/103、验证包 14/14。
+
+<a id="statics"></a>
+
+#### P1.1 · 双侧异形组合与独立静力（PVS5 / PVS6）
+
+`f788f3b` 从凸片顶点[独立重建接触极点](../crates/isleward_physics_test/src/statics/geometry.rs)，不读生产流形或休眠结果。[静力判据](../crates/isleward_physics_test/src/statics/balance.rs)逐体核对重力、接触合力和力矩：满秩且存在严格锥内的压缩反力，证明当前姿态可承载；找到重力做正功、所有容许接触力均不能抵消的虚运动，证明不能静止。两种证据都回代原方程，归一化残差 ≤ 1e−11、余量 ≥ 1e−7。限 1–8 个可动体、128 个凸片、256 个支点。临界、证据不足、超域或未收敛报未判定并非零退出。静力可行不保证一定会落稳，长时行为另验。
+
+| 案例 | Full / 另跑 Stress | 输入和检查时段 |
+|---|---:|---|
+| `PVS-ORIENT-001` | 146 / 0 | 立方体及斜坡、外角、内角各 24 个合法朝向，共 73 种状态，分别作上体和下体。首刻 106 组可承载、40 组应倾倒 |
+| `PVS-PAIR-001` | 5,329 / 0 | [73² 有序组合](../crates/isleward_physics_test/src/statics/orient.rs)，覆盖点、棱、面九种配对。首刻 2,401 组可承载、2,928 组应倾倒；刻末最大残留穿透 1.17e−15 m |
+| `PVS-TERRAIN-001` | 14 / 0 | [七种地形](../crates/isleward_physics_test/src/statics/terrain.rs)各取正反体序和叶序。验证脊上偏载倾倒、滑坡与静摩擦；跨梁、凹槽、坡脚在稳态观察后撤撑，原缓存下当刻唤醒且无旧反力 |
+| `PVS-LAND-001` | 4 / 20 | 四种目标支撑 × 两种整体横滚 × 三个垂直间隙，验首次碰撞和目标落姿 |
+| `PVS-TILT-001` | 9 / 18 | 三种异形上体 × 三种异形拼板 × 三组坡度与偏航、俯仰、横滚、间隙。前 600 刻逐接触子步对照独立摩擦参考；实测落姿须能以整块刚体最远顶点位移 ≤ 1e−8 m 重建静力解 |
+
+`876f0c9` 冻结偏角释放：27 组中 20 组失败、7 组未判定。`14d3ad7` 固定[外角同叶换棱](../crates/isleward_physics/src/solver/tests/sliding.rs)的解析时刻 5 ms，原引擎直接走到 16.67 ms；`630e31a` 按真实凸包棱重查。`5297b16` 固定微倾拼板反例：只有两角进入接触带，拼缝却裁出 21 条约束。`4794dc6` 补查其他顶点到达支面的时间，在真实面逐角确认覆盖后才合并支点；落稳试算另验末次承压、势能、静力和[校正弧线净空](../crates/isleward_physics/src/solver/tests/settling_guards.rs)，不锁定滑动点。
+
+原 27 组输入与顺序不变，复验 27/27。最大法向速度残差由 1.1304e−3 降至 6.2417e−9 m/s，触顶由 7,747 次降至 2 次（上体内角、坡度 −0.18 rad、间隙 0.25 m，下方分别为斜坡和外角拼板），均满足原 1e−8 m/s 预算。51 组落体在第 600 刻均已入睡；连同 10 组稳定地形，[随后 3,600 刻](../crates/isleward_physics_test/src/statics/replay.rs)逐刻测得质心漂移、姿态变化、支点集合位移和 HUD 交接误差均为 0。
+
+新增 5,540 组全部通过。Quick 103/103、Full 6,181/6,181、Stress 142/142、Soak 1/1，无未判定、跳过或超时；除上述两次外，原阶面仍有一次合格触顶。物理 154/154、逻辑 103/103、验证包 24/24。
 
 **剩余边界：** 非主轴转动按恒世界角速度模型对照，另报相对无力矩对称陀螺的偏差。PVS5–PVS8 已接入表面、结构交接、独立参考、种子缩减和分档；无摩擦法向参考限 2–16 体、至多 15 行，超域不计通过。下一步扩展双体追滚与结构组合操作；不把已测规模外推到任意密集运动或并行调度。
 

@@ -123,6 +123,46 @@ fn tiled_hulls_keep_only_supported_corners_in_either_order() {
 }
 
 #[test]
+fn free_deck_keeps_the_witnesses_of_a_rolling_edge_not_the_tile_seams() {
+    use crate::{CELL, geometry::cell_colliders};
+    use voxel::{Face, ShapeKind};
+    let mut roller = body(2, CELL * DVec3::new(-0.5, 0.25, 0.), 1., -DVec3::Z);
+    roller.pose.rotation = DQuat::from_rotation_x(0.27);
+    roller.colliders = cell_colliders(IVec3::ZERO, tile(ShapeKind::Ramp, Face::NegZ)).into();
+    for complete in [true, false] {
+        let mut floor = body(1, DVec3::ZERO, 2., -DVec3::Z);
+        floor.colliders = (-1..=if complete { 0 } else { -1 })
+            .flat_map(|x| {
+                cell_colliders(
+                    IVec3::new(x, 0, -1),
+                    tile(ShapeKind::InnerCorner, Face::PosZ),
+                )
+            })
+            .collect();
+        for reverse in [false, true] {
+            let mut bodies = [floor.clone(), roller.clone()];
+            if reverse {
+                bodies.reverse();
+                for b in &mut bodies {
+                    Arc::make_mut(&mut b.colliders).reverse();
+                }
+            }
+            let mut rows = Vec::new();
+            collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+            let right = if complete { 0.5 } else { 0. };
+            for x in [-0.5, right] {
+                let p = CELL * DVec3::new(x, 0.25, 0.);
+                assert!(rows.iter().any(|r| r.point.distance(p) < EPS), "edge {p}");
+            }
+            assert!(rows.iter().all(|r| r.point.x <= right * CELL + EPS));
+            if complete {
+                assert_eq!(rows.len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
 fn tilted_hull_only_loads_the_edge_within_the_contact_band() {
     use crate::{CELL, geometry::cell_colliders};
     use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId};

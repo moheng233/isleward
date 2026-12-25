@@ -448,6 +448,22 @@ fn contains(poly: &[DVec2], p: DVec2) -> bool {
     }
 }
 
+fn nearest(poly: &[DVec2], p: DVec2) -> DVec2 {
+    if poly.len() == 1 {
+        return poly[0];
+    }
+    if poly.len() >= 3 && edges(poly).all(|(a, b)| (b - a).perp_dot(p - a) >= 0.) {
+        return p;
+    }
+    edges(poly)
+        .map(|(a, b)| {
+            let d = b - a;
+            a + d * ((p - a).dot(d) / d.length_squared()).clamp(0., 1.)
+        })
+        .min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
+        .unwrap()
+}
+
 fn intersection(a: &[DVec2], b: &[DVec2]) -> Vec<DVec2> {
     // 接受带允许棱贴近面边缘，但不能把面角并入棱，凭空增加承压宽度。
     let mut points = Vec::new();
@@ -568,6 +584,11 @@ pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<Conta
             }
         }
         patch.push(witness);
+    } else if plane.gap > 0. && face_a.len().min(face_b.len()) <= 2 {
+        // 接受带可让悬在面外的棱进入裁剪结果。作用点取双方见证点的中点，不能沿单侧法线外推力臂。
+        for p in &mut patch {
+            *p = (nearest(&face_a, *p) + nearest(&face_b, *p)) * 0.5;
+        }
     }
     patch
         .into_iter()

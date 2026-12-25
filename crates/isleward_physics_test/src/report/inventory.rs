@@ -26,9 +26,12 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-IMPACT-001", [29, 0, 0, 0]),
     ("PVS-ISO-001", [6, 34, 0, 0]),
     ("PVS-ISO-002", [0, 4, 0, 0]),
+    ("PVS-LAND-001", [0, 4, 20, 0]),
     ("PVS-LEDGER-001", [1, 1, 0, 0]),
     ("PVS-LOOP-001", [2, 2, 0, 0]),
     ("PVS-META-001", [0, 19, 0, 0]),
+    ("PVS-ORIENT-001", [8, 138, 0, 0]),
+    ("PVS-PAIR-001", [4, 5325, 0, 0]),
     ("PVS-REFERENCE-001", [0, 8, 0, 0]),
     ("PVS-ROTATION-001", [2, 0, 0, 0]),
     ("PVS-SCALE-001", [0, 0, 9, 0]),
@@ -41,6 +44,7 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-SURFACE-002", [0, 2, 0, 0]),
     ("PVS-SURFACE-003", [0, 4, 0, 0]),
     ("PVS-SURFACE-004", [0, 2, 0, 0]),
+    ("PVS-TERRAIN-001", [2, 12, 0, 0]),
     ("PVS-TREE-001", [2, 0, 0, 0]),
 ];
 

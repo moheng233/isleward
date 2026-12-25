@@ -1,0 +1,229 @@
+use super::*;
+use glam::DQuat;
+
+const DEADLINE: usize = 600;
+const WINDOW: usize = 3600;
+
+pub(super) fn register(out: &mut Vec<Case>) {
+    for f in terrain::fixtures() {
+        let name = f.name;
+        for reverse in [false, true] {
+            let mut bodies = f.bodies.clone();
+            if reverse {
+                bodies.reverse();
+                for b in &mut bodies {
+                    std::sync::Arc::make_mut(&mut b.colliders).reverse();
+                }
+            }
+            let tier = if !reverse && matches!(name, "ridge" | "slide") {
+                Tier::Quick
+            } else {
+                Tier::Full
+            };
+            let case = Fixture { bodies, ..f };
+            out.push(Case::new(
+                "PVS-TERRAIN-001",
+                format!("surface={name},reverse={reverse}"),
+                tier,
+                move |c| rest(c, &case),
+            ));
+        }
+        if f.expected != Verdict::Stable || f.bodies.iter().filter(|b| !b.prescribed).count() != 1 {
+            continue;
+        }
+        for roll in [0., 0.08] {
+            for gap in [1e-6, 1. / 64., 0.25] {
+                let tier = if roll == 0. && gap == 1. / 64. {
+                    Tier::Full
+                } else {
+                    Tier::Stress
+                };
+                let mut bodies = f.bodies.clone();
+                let q = DQuat::from_rotation_z(0.61) * DQuat::from_rotation_x(roll);
+                for b in &mut bodies {
+                    b.pose.rotation = q * b.pose.rotation;
+                    b.pose.translation = q * b.pose.translation;
+                }
+                out.push(Case::new(
+                    "PVS-LAND-001",
+                    format!("surface={name},roll={roll},gap={gap}"),
+                    tier,
+                    move |c| land(c, &bodies, gap),
+                ));
+            }
+        }
+    }
+}
+
+type Anchor = (u64, u64, DVec3);
+
+fn separation(a: &[Anchor], b: &[Anchor]) -> f64 {
+    a.iter()
+        .map(|&(i, j, p)| {
+            b.iter()
+                .filter(|&&(u, v, _)| (u, v) == (i, j))
+                .map(|&(_, _, q)| q.distance(p))
+                .fold(f64::INFINITY, f64::min)
+        })
+        .fold(0., f64::max)
+}
+
+fn compare(c: &mut Checks, name: &'static str, a: &[Anchor], b: &[Anchor], tolerance: f64) {
+    c.scalar(
+        name,
+        "contact-set",
+        separation(a, b).max(separation(b, a)),
+        0.,
+        tolerance,
+    );
+}
+
+#[test]
+fn support_switch_distinguishes_order_from_chatter_and_loss() {
+    let a = (1, 3, DVec3::ZERO);
+    let b = (2, 3, DVec3::X);
+    let check = |points: &[Anchor]| {
+        let mut c = Checks::default();
+        compare(&mut c, "support-switch[m]", &[a, b], points, 1e-5);
+        c.failed()
+    };
+    assert!(!check(&[b, a]));
+    assert!(check(&[a]));
+    assert!(check(&[a, (2, 3, b.2 + 2e-5 * DVec3::Y)]));
+    assert!(check(&[a, (4, 3, b.2)]));
+}
+
+fn observe(c: &mut Checks, world: &mut World, bodies: &mut [Body]) {
+    let start = bodies.to_vec();
+    let mut baseline = None;
+    for t in 0..WINDOW {
+        let f = world.step(c, bodies);
+        if t == 0 || t + 1 == WINDOW {
+            geometry::check_frame(c, &f);
+        }
+        equilibrium(c, &f, &start);
+        for b in bodies.iter().filter(|b| !b.prescribed) {
+            c.require("continuous-sleep", b.id, b.sleeping);
+        }
+        let points: Vec<_> = f
+            .contacts
+            .iter()
+            .filter(|r| r.normal_impulse > 1e-10)
+            .map(|r| (r.first, r.second, r.point))
+            .collect();
+        let shown: Vec<_> = f
+            .final_contacts
+            .iter()
+            .filter(|r| r.supporting)
+            .map(|r| (r.first, r.second, r.point))
+            .collect();
+        c.require(
+            "visible-loads",
+            "HUD",
+            !f.hud_truncated && !shown.is_empty(),
+        );
+        compare(c, "support-handoff[m]", &points, &shown, 1e-8);
+        let first = baseline.get_or_insert_with(|| points.clone());
+        compare(c, "support-switch[m]", &points, first, 1e-5);
+    }
+}
+
+fn rest(c: &mut Checks, f: &Fixture) {
+    if !confirm(c, &f.bodies, f.expected, None) {
+        return;
+    }
+    let mut bodies = f.bodies.clone();
+    let mut world = World::default();
+    let first = world.step(c, &mut bodies);
+    first_contact(c, &first);
+    if f.expected == Verdict::Unstable {
+        release(c, &first);
+        if f.name == "slide" {
+            let downhill = (DVec3::X - DVec3::Z).normalize();
+            let b = bodies.iter().find(|b| !b.prescribed).unwrap();
+            c.vector(
+                "slope-v[m/s]",
+                b.id,
+                b.linear,
+                downhill * (9.81 * DT * (1. - 0.65) / 2_f64.sqrt()),
+                1e-8,
+            );
+            c.vector("slope-w[rad/s]", b.id, b.angular, DVec3::ZERO, 1e-8);
+        } else {
+            let b = bodies.iter().find(|b| b.id == 3).unwrap();
+            c.require("ridge-tip", b.id, b.angular.y > 1e-8);
+        }
+        return;
+    }
+    equilibrium(c, &first, &f.bodies);
+    for _ in 1..4 {
+        let frame = world.step(c, &mut bodies);
+        equilibrium(c, &frame, &f.bodies);
+    }
+    observe(c, &mut world, &mut bodies);
+    c.require("window-complete", f.name, c.tick == WINDOW + 4);
+    let Some(id) = f.remove else { return };
+    bodies.retain(|b| b.id != id);
+    if !confirm(c, &bodies, Verdict::Unstable, None) {
+        return;
+    }
+    let released = world.step(c, &mut bodies);
+    geometry::check_frame(c, &released);
+    release(c, &released);
+    c.require(
+        "no-ghost-reaction",
+        id,
+        released
+            .contacts
+            .iter()
+            .all(|r| r.first != id && r.second != id),
+    );
+    c.require(
+        "cut-awake",
+        id,
+        bodies.iter().filter(|b| !b.prescribed).all(|b| !b.sleeping),
+    );
+}
+
+fn land(c: &mut Checks, target: &[Body], gap: f64) {
+    if !confirm(c, target, Verdict::Stable, None) {
+        return;
+    }
+    let mut world = World::default();
+    let mut bodies = target.to_vec();
+    let i = bodies.iter().position(|b| !b.prescribed).unwrap();
+    bodies[i].pose.translation.z += gap;
+    let mut initial = None;
+    for tick in 1..=DEADLINE {
+        let f = world.step(c, &mut bodies);
+        if initial.is_none()
+            && let Some(r) = f.contacts.iter().find(|r| r.normal_impulse > 1e-10)
+        {
+            let k = tick as f64;
+            geometry::check_frame(c, &f);
+            let distance = 9.81 * DT * k * (0.5 * (k - 1.) * DT + r.time);
+            c.scalar("first-fall[m]", r.time, distance, gap, 2e-8);
+            initial = Some(tick);
+        }
+    }
+    c.require("landed", bodies[i].id, initial.is_some());
+    c.require("rest-deadline", bodies[i].id, bodies[i].sleeping);
+    c.vector(
+        "target-center[m]",
+        bodies[i].id,
+        bodies[i].center(),
+        target[i].center(),
+        1e-5,
+    );
+    c.scalar(
+        "target-angle[rad]",
+        bodies[i].id,
+        (bodies[i].pose.rotation * target[i].pose.rotation.conjugate())
+            .to_scaled_axis()
+            .length(),
+        0.,
+        1e-5,
+    );
+    observe(c, &mut world, &mut bodies);
+    c.require("window-complete", bodies[i].id, c.tick == DEADLINE + WINDOW);
+}

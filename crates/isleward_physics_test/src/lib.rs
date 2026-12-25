@@ -9,6 +9,7 @@ mod reference;
 mod report;
 mod scale;
 mod stairs;
+mod statics;
 mod surfaces;
 mod topology;
 mod world;
@@ -32,6 +33,7 @@ pub fn run(
     topology::register(&mut cases);
     surfaces::register(&mut cases);
     stairs::register(&mut cases);
+    statics::register(&mut cases);
     reference::register(&mut cases);
     scale::register(&mut cases);
     report::run(args, cases, start)

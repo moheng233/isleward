@@ -183,6 +183,50 @@ fn split_support_needs_a_sticking_pivot_on_the_last_loaded_leaf() {
 }
 
 #[test]
+fn sticking_edge_follows_its_arc_through_tick_end_on_one_or_two_leaves() {
+    for split in [false, true] {
+        for u in [DVec3::ZERO, DVec3::new(1.5, -2., 0.75)] {
+            let mut deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+            let pad = |lo, hi| Collider::cuboid(DVec3::new(lo, -2., -0.25), DVec3::new(hi, 2., 0.));
+            deck.colliders = if split {
+                [pad(-1., 0.), pad(0., 1.)].into()
+            } else {
+                [pad(-1., 1.)].into()
+            };
+            deck.linear = u;
+            let mut top = body(2, DVec3::ZERO, 100., -9.81 * DVec3::Z);
+            top.pose.rotation = DQuat::from_rotation_x(0.27);
+            let edge = |x| DVec3::new(x, -0.5, -0.5);
+            let arm = top.pose.rotation * edge(0.);
+            top.pose.translation = -arm;
+            top.angular = DVec3::X;
+            top.linear = u - top.angular.cross(arm);
+            let mut bodies = [deck, top];
+            let audit = BroadPhase::default()
+                .step_with_audit(&mut bodies, DT)
+                .unwrap();
+            let first = &audit.substeps[0];
+            assert_eq!(audit.substeps.len(), 2);
+            for x in [-0.5, 0.5] {
+                let p = x * DVec3::X;
+                assert!(first.rows.iter().any(|r| {
+                    r.net.point.distance(p) < PENETRATION_M && r.net.normal_impulse > 0.
+                }));
+                let m = first.solved[1];
+                let slip = m.linear + m.angular.cross(p - m.center) - u;
+                assert!(slip.length() < REST_SLIP_MPS);
+                let drift = bodies[1].pose.point(edge(x)) - p - u * DT;
+                assert!(
+                    drift.length() < RIGID_CONTACT_M,
+                    "split={split} slip={slip} drift={drift}"
+                );
+            }
+            assert!(bodies[1].angular.x > 0. && !bodies[1].sleeping);
+        }
+    }
+}
+
+#[test]
 fn rolling_axis_follows_only_two_live_sticking_supports() {
     let dt = DT * 0.5;
     for reverse in [false, true] {

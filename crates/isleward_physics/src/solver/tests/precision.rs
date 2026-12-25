@@ -2,6 +2,70 @@ use super::*;
 use crate::{DT, Mass};
 
 #[test]
+fn rolling_edge_reaches_both_endpoints_before_the_inelastic_solve() {
+    let mut floor = body(1, -0.25 * DVec3::Z, 0., DVec3::ZERO);
+    let half = DVec3::new(32., 32., 0.25);
+    floor.colliders = [Collider::cuboid(-half, half)].into();
+    let mut drum = body(2, 0.471982023178638 * DVec3::Z, 1., DVec3::ZERO);
+    drum.pose.rotation = DQuat::from_xyzw(
+        -4.278391636936238e-9,
+        0.8691705497942722,
+        -3.5349749313559294e-9,
+        -0.4945124420783796,
+    );
+    drum.linear = DVec3::new(1.724727887676459, 1.907120510492785e-8, 0.10014467761587612);
+    drum.angular = DVec3::new(
+        -4.002021066870307e-8,
+        3.6669693695214307,
+        -3.4395211263201886e-9,
+    );
+    // 保留八棱柱截面及质心，不需要此前的支板和 87 刻载荷历史。
+    let mut vertices = Vec::new();
+    let mut normals = vec![DVec3::Y];
+    let mut edges = Vec::new();
+    let ring = [
+        (3, 7),
+        (-3, 7),
+        (-7, 3),
+        (-7, -3),
+        (-3, -7),
+        (3, -7),
+        (7, -3),
+        (7, 3),
+    ];
+    for (i, (x, z)) in ring.into_iter().enumerate() {
+        let (xx, zz) = ring[(i + 1) % 8];
+        normals.push(DVec3::new((zz - z) as f64, 0., (x - xx) as f64).normalize());
+        edges.push((2 * i, 2 * i + 1));
+        for y in [-4., 4.] {
+            edges.push((vertices.len(), (vertices.len() + 2) % 16));
+            vertices.push(DVec3::new(x as f64, y, z as f64) / 16.);
+        }
+    }
+    let half = DVec3::new(7., 4., 7.) / 16.;
+    let mut prism = Collider::cuboid(-half, half);
+    prism.hull = Some(Arc::new(crate::Hull {
+        vertices: vertices.into(),
+        normals: normals.into(),
+        edges: edges.into(),
+    }));
+    drum.colliders = [prism].into();
+    for horizon in [0.001, 0.003, DT] {
+        for (a, b) in [(&floor, &drum), (&drum, &floor)] {
+            let t = safe_interval(a, &a.colliders[0], b, &b.colliders[0], horizon);
+            let pose = pose_at(&drum, t);
+            for y in [-0.25, 0.25] {
+                let z = pose.point(DVec3::new(-0.4375, y, 0.1875)).z;
+                assert!(
+                    (0.0..=RIGID_CONTACT_M).contains(&z),
+                    "{horizon} {t} {y} {z}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn approaching_parallel_edges_share_the_midpoint_of_their_witnesses() {
     let cube = Collider::cuboid(DVec3::splat(-0.5), DVec3::splat(0.5));
     let angle: f64 = 0.27;

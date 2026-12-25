@@ -1,6 +1,38 @@
 use super::*;
 use crate::DT;
 
+#[test]
+fn sleeping_face_with_a_loaded_low_edge_settles_before_the_next_impact() {
+    for linear in [DVec3::ZERO, DVec3::new(1.5, -2., 0.75)] {
+        let mut floor = body(1, -0.5 * DVec3::Z, 0., DVec3::ZERO);
+        floor.colliders = [Collider::cuboid(-DVec3::splat(4.), DVec3::new(4., 4., 0.5))].into();
+        floor.linear = linear;
+        let mut load = body(2, DVec3::Z * (0.5 + 4.5e-9), 100., -DVec3::Z * 9.81);
+        load.linear = linear;
+        load.pose.rotation = DQuat::from_rotation_y(9e-9);
+        for lift in [0., 1.] {
+            let mut bodies = [floor.clone(), load.clone()];
+            bodies[1].linear.z += lift;
+            let mut broad = BroadPhase::default();
+            broad.step(&mut bodies, DT).unwrap();
+            let b = &bodies[1];
+            if lift == 0. {
+                assert!(b.sleeping);
+                assert_eq!(b.linear, linear);
+                assert_eq!(b.angular, DVec3::ZERO);
+                for x in [-0.5, 0.5] {
+                    let h = b.pose.point(DVec3::new(x, 0., -0.5)).z - linear.z * DT;
+                    assert!(h.abs() <= PENETRATION_M, "{h}");
+                }
+            } else {
+                assert!(!b.sleeping);
+                assert_eq!(b.pose.rotation, load.pose.rotation);
+                assert!(b.center().z - linear.z * DT > 0.51);
+            }
+        }
+    }
+}
+
 fn leaning_stack() -> (BroadPhase, Vec<Body>, settling::Loads) {
     let mut broad = BroadPhase::default();
     let mut bodies = vec![

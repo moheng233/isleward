@@ -8,7 +8,7 @@ use isleward_physics::{
 const POINT_MPS: f64 = 1e-8;
 const REF_MPS: f64 = 1e-11;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Contact {
     a: usize,
     b: usize,
@@ -104,12 +104,33 @@ impl<'a> Problem<'a> {
     }
 
     fn certify(&self, impulses: &[DVec3]) -> Option<Solution> {
+        self.certify_response(impulses, None)
+    }
+
+    fn certify_response(
+        &self,
+        impulses: &[DVec3],
+        parts: Option<(&[Motion], &[Motion])>,
+    ) -> Option<Solution> {
         let after = self.response(impulses, true);
         let mut residual = 0_f64;
         for (r, &load) in self.rows.iter().zip(impulses) {
             let v = r.relative(&after);
             let vn = v.dot(r.n);
-            let vt = tangent(v, r.n);
+            let mut vt = tangent(v, r.n);
+            if let Some((base, delta)) = parts {
+                let accurate = r.relative(base) + r.relative(delta);
+                if !accurate.is_finite() || v.distance(accurate) > REF_MPS {
+                    return None;
+                }
+                let speed = accurate.dot(r.n);
+                residual = residual.max(if load.dot(r.n) > 0. {
+                    speed.abs()
+                } else {
+                    (-speed).max(0.)
+                });
+                vt = tangent(accurate, r.n);
+            }
             let j = load.dot(r.n);
             let t = tangent(load, r.n);
             if !v.is_finite() || !load.is_finite() || j < 0. || t.length() > MU * j + 1e-11 {
@@ -176,7 +197,88 @@ impl<'a> Problem<'a> {
                 return Ok(s);
             }
         }
-        Err("friction reference unresolved")
+        self.refine_slip(&z).ok_or("friction reference unresolved")
+    }
+
+    // 微滑是两个大点速之差。联立精化 v + λ P_t J = 0 和 |P_t J| = μ Jn，
+    // 将增量单独传播到点速，再用全部原始行和完整刚体响应交叉验算。
+    fn refine_slip(&self, estimate: &[DVec3]) -> Option<Solution> {
+        let mut active: Vec<usize> = Vec::new();
+        let mut loads = vec![DVec3::ZERO; estimate.len()];
+        for (i, &load) in estimate.iter().enumerate() {
+            if load == DVec3::ZERO {
+                continue;
+            }
+            if let Some(&k) = active.iter().find(|&&k| self.rows[k] == self.rows[i]) {
+                loads[k] += load;
+            } else {
+                if active.len() == 2 {
+                    return None;
+                }
+                active.push(i);
+                loads[i] = load;
+            }
+        }
+        if active.is_empty() {
+            return None;
+        }
+        let w = self.delassus();
+        for _ in 0..8 {
+            let base = self.response(&loads, true);
+            let corrections = self.slip_step(&w, &active, &loads, &base)?;
+            for &k in &active {
+                loads[k] += corrections[k];
+            }
+            let delta = self.response(&corrections, false);
+            if let Some(solution) = self.certify_response(&loads, Some((&base, &delta))) {
+                return Some(solution);
+            }
+        }
+        None
+    }
+
+    fn slip_step(
+        &self,
+        w: &[Vec<f64>],
+        active: &[usize],
+        loads: &[DVec3],
+        base: &[Motion],
+    ) -> Option<Vec<DVec3>> {
+        let size = 4 * active.len();
+        let mut a = vec![vec![0.; size]; size];
+        let mut rhs = vec![0.; size];
+        for (i, &k) in active.iter().enumerate() {
+            let r = self.rows[k];
+            let t = tangent(loads[k], r.n);
+            let u = t.try_normalize()?;
+            let v = r.relative(base);
+            // 牛顿中间点可跨过零滑速，最终的反向射线仍由 certify_response 检查。
+            let lambda = -v.dot(u) / t.length();
+            let scale = block(w, k, k).x_axis.x;
+            for (l, &other) in active.iter().enumerate() {
+                let mut d = block(w, k, other);
+                if k == other {
+                    d += lambda * (DMat3::IDENTITY - axis(r.n));
+                }
+                for j in 0..3 {
+                    a[4 * i + j][4 * l..4 * l + 3].copy_from_slice(&d.row(j).to_array());
+                }
+            }
+            for j in 0..3 {
+                a[4 * i + j][4 * i + 3] = scale * u[j];
+                a[4 * i + 3][4 * i + j] = scale * (u[j] - MU * r.n[j]);
+                rhs[4 * i + j] = -(v[j] + lambda * t[j]);
+            }
+            rhs[4 * i + 3] = scale * (MU * loads[k].dot(r.n) - t.length());
+        }
+        let inv = normal::inverse(&a).ok()?;
+        let mut corrections = vec![DVec3::ZERO; loads.len()];
+        for (i, &k) in active.iter().enumerate() {
+            corrections[k] = DVec3::from_array(std::array::from_fn(|j| {
+                inv[4 * i + j].iter().zip(&rhs).map(|(x, y)| x * y).sum()
+            }));
+        }
+        Some(corrections)
     }
 
     // 单点受压时 v_t = -λ J_t，故 (W + λ P_t) J = -v_free。仍需通过其余所有行的互补检查。
@@ -190,25 +292,29 @@ impl<'a> Problem<'a> {
             let mut lo = 0.;
             let mut hi = f64::INFINITY;
             let mut lambda = 0.;
-            for _ in 0..96 {
-                let j = -(block + lambda * proj).inverse() * free;
-                load[i] = j;
-                if let Some(s) = self.certify(&load) {
-                    return Some(s);
-                }
-                if tangent(j, r.n).length() <= MU * j.dot(r.n) {
+            for iteration in 1..=96 {
+                let inverse = (block + lambda * proj).inverse();
+                let j = -inverse * free;
+                let gap = tangent(j, r.n).length() - MU * j.dot(r.n);
+                if gap <= 0. {
                     hi = lambda;
                 } else {
                     lo = lambda;
                 }
-                if lo == hi {
-                    break;
-                }
-                lambda = if hi.is_finite() {
+                let next = if hi.is_finite() {
                     lo.midpoint(hi)
                 } else {
                     (2. * lo).max(block.x_axis.x)
                 };
+                if next != lambda && gap != 0. && iteration < 96 {
+                    lambda = next;
+                    continue;
+                }
+                load[i] = j;
+                if let Some(s) = self.certify(&load).or_else(|| self.refine_slip(&load)) {
+                    return Some(s);
+                }
+                break;
             }
             load[i] = DVec3::ZERO;
         }

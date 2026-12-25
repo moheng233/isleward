@@ -232,10 +232,23 @@ fn on_support_plane<'a>(
     let pair = rows[0].pair;
     let a = &bodies[pair.a];
     let b = &bodies[pair.b];
-    if a.prescribed == b.prescribed {
-        return None;
-    }
-    let (i, j, sign) = if a.prescribed {
+    let free = !a.prescribed && !b.prescribed;
+    let first_is_base = if free {
+        // 可动拼板也会切碎对方的承压棱。只归并一片跨多片的冗余行，不改变双方自由度。
+        if rows.len() <= 2 || pair == rows.last()?.pair {
+            return None;
+        }
+        if rows.iter().all(|r| r.pair.cb == pair.cb) {
+            true
+        } else if rows.iter().all(|r| r.pair.ca == pair.ca) {
+            false
+        } else {
+            return None;
+        }
+    } else {
+        a.prescribed
+    };
+    let (i, j, sign) = if first_is_base {
         (pair.a, pair.b, 1.)
     } else {
         (pair.b, pair.a, -1.)
@@ -245,7 +258,7 @@ fn on_support_plane<'a>(
     let support = surface(i);
     let cargo = surface(j);
     let indices = |p: Pair| {
-        if a.prescribed {
+        if first_is_base {
             (p.ca, p.cb)
         } else {
             (p.cb, p.ca)
@@ -312,7 +325,7 @@ fn on_support_plane<'a>(
         }
     }
     let count = candidates.len();
-    if count == 0 || count > rows.len() || count != vertices.len() {
+    if count == 0 || count > rows.len() || count != vertices.len() || (free && count != 2) {
         return None;
     }
     for (dst, c) in rows.iter_mut().zip(candidates) {

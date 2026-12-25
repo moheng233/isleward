@@ -20,13 +20,27 @@ struct Load {
 }
 
 impl Load {
-    fn rocking(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
-        [self.pair.a, self.pair.b].into_iter().any(|i| {
-            let body = &bodies[i];
-            !body.prescribed
-                && body.angular != DVec3::ZERO
-                && body.angular.length() * radius(broad, i, body) > REST_SLIP_MPS
-        })
+    fn needs_fit(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
+        let p = self.pair;
+        [(p.a, p.ca, p.b), (p.b, p.cb, p.a)]
+            .into_iter()
+            .any(|(i, leaf, k)| {
+                let body = &bodies[i];
+                if body.prescribed {
+                    return false;
+                }
+                if body.angular != DVec3::ZERO {
+                    return body.angular.length() * radius(broad, i, body) > REST_SLIP_MPS;
+                }
+                if !body.sleeping || !bodies[k].prescribed || body.linear != bodies[k].linear {
+                    return false;
+                }
+                // 带内微倾也可能被判静止，下一次受击时带边裁剪会放大极小的姿态差。
+                let c = &broad.local(i).surface().colliders()[leaf];
+                let axis = Shape::new(body.pose, c).nearest_axis(self.normal);
+                let tilt = axis.cross(self.normal).length() * radius(broad, i, body);
+                tilt > PENETRATION_M && tilt <= RIGID_CONTACT_M
+            })
     }
 }
 
@@ -210,12 +224,12 @@ impl Loads {
         bodies: &mut [Body],
         mut sample: Option<&mut super::audit::Substep>,
     ) -> bool {
-        if !self.0.iter().any(|load| load.rocking(broad, bodies)) {
+        if !self.0.iter().any(|load| load.needs_fit(broad, bodies)) {
             return false;
         }
         let mut prior_motion = 0_f64;
         for group in block::groups(self.0.iter().map(|load| load.pair), bodies) {
-            if !group.iter().any(|&i| self.0[i].rocking(broad, bodies)) {
+            if !group.iter().any(|&i| self.0[i].needs_fit(broad, bodies)) {
                 continue;
             }
             let mut loads: Vec<_> = group.into_iter().map(|i| self.0[i]).collect();
@@ -493,12 +507,20 @@ impl Island<'_> {
         let mut paths = Vec::with_capacity(trial.len());
         let mut rise = 0.;
         let mut max_motion = 0_f64;
+        let sleeping = self
+            .indices
+            .iter()
+            .all(|&i| bodies[i].prescribed || bodies[i].sleeping);
         for (&i, t) in self.indices.iter().zip(&trial) {
             let b = &bodies[i];
             let mut path = b.clone();
             path.linear = t.center() - b.center();
             path.angular = (t.pose.rotation * b.pose.rotation.conjugate()).to_scaled_axis();
-            let motion = path.linear.length() + radius(self.broad, i, b) * path.angular.length();
+            let spin = radius(self.broad, i, b) * path.angular.length();
+            if sleeping && spin.max(path.linear.length()) > RIGID_CONTACT_M {
+                return None;
+            }
+            let motion = path.linear.length() + spin;
             if !motion.is_finite() || motion > limit {
                 return None;
             }
@@ -506,8 +528,13 @@ impl Island<'_> {
             rise -= b.mass.kg * path.linear.dot(b.gravity);
             paths.push(path);
         }
+        let resolution = if sleeping {
+            PENETRATION_M
+        } else {
+            RIGID_CONTACT_M
+        };
         if rise > 0.
-            || max_motion <= RIGID_CONTACT_M
+            || max_motion <= resolution
             || !self.balanced(&mut trial, dt, &patches.pairs)
             || !self.clear(bodies, &paths, prior_motion.max(max_motion), patches)
         {

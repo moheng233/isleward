@@ -1,5 +1,5 @@
 use super::{Checks, Frame, Site};
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use isleward_physics::{Body, Collider, Pose};
 
 const ROUND: f64 = 1e-10;
@@ -245,6 +245,70 @@ fn pieces(bodies: &[Body]) -> Result<Vec<Vec<Polytope>>, &'static str> {
         .collect()
 }
 
+fn vertices(body: &Body) -> Result<Vec<DVec3>, &'static str> {
+    let mut out = Vec::new();
+    for c in body.colliders.iter() {
+        out.extend(Polytope::new(body.pose, c)?.vertices);
+    }
+    if !(4..=32).contains(&out.len()) {
+        return Err("unsupported landing geometry");
+    }
+    Ok(out)
+}
+
+pub(super) fn lowest(body: &Body, normal: DVec3) -> Result<f64, &'static str> {
+    Ok(span(&vertices(body)?, normal).0)
+}
+
+// 仅重建整块刚体在解析平面上的邻近落姿，不能把每个近面顶点独立压平。
+pub(super) fn seated(body: &Body, normal: DVec3) -> Result<(Body, f64), &'static str> {
+    let points = vertices(body)?;
+    if span(&points, normal).0 < -ROUND {
+        return Err("landing interpenetration");
+    }
+    let near: Vec<_> = points
+        .iter()
+        .copied()
+        .filter(|p| p.dot(normal).abs() <= BAND)
+        .collect();
+    let mut best = None;
+    for (i, &a) in near.iter().enumerate() {
+        for (j, &b) in near[..i].iter().enumerate() {
+            for &c in &near[..j] {
+                let Some(mut axis) = direction((b - a).cross(c - a)) else {
+                    continue;
+                };
+                if axis.dot(normal) < 0. {
+                    axis = -axis;
+                }
+                let h = span(&points, axis).0;
+                if a.dot(axis) - h > ROUND {
+                    continue;
+                }
+                let v = axis.cross(normal);
+                let q = DQuat::from_xyzw(v.x, v.y, v.z, 1. + axis.dot(normal)).normalize();
+                let center = body.center();
+                let delta = (axis.dot(center) - h - normal.dot(center)) * normal;
+                let shift = points
+                    .iter()
+                    .map(|p| {
+                        let r = *p - center;
+                        (delta + q * r - r).length()
+                    })
+                    .fold(0., f64::max);
+                if shift <= BAND && best.as_ref().is_none_or(|&(_, d)| shift < d) {
+                    let mut result = body.clone();
+                    result.pose.rotation = q * body.pose.rotation;
+                    result.pose.translation =
+                        center + delta - result.pose.rotation * body.mass.center;
+                    best = Some((result, shift));
+                }
+            }
+        }
+    }
+    best.ok_or("no rigid supporting face within contact band")
+}
+
 pub(super) fn check_frame(c: &mut Checks, f: &Frame) {
     let Ok(before) = pieces(&f.before) else {
         c.undecided("invalid input geometry");
@@ -337,7 +401,22 @@ pub(super) fn contacts(bodies: &[Body]) -> Result<Vec<Site>, &'static str> {
 mod tests {
     use super::*;
     use crate::world::cube;
-    use glam::DQuat;
+
+    #[test]
+    fn seating_is_rigid_and_cannot_manufacture_a_face() {
+        let mut b = cube(2, 1., DVec3::Z * (0.5 + 3e-9), DVec3::ZERO);
+        b.pose.rotation = DQuat::from_rotation_x(4e-9);
+        let (exact, shift) = seated(&b, DVec3::Z).unwrap();
+        assert!((3e-9..=BAND).contains(&shift));
+        assert!(lowest(&exact, DVec3::Z).unwrap().abs() < 1e-14);
+        assert!(exact.pose.rotation.to_scaled_axis().length() < 1e-14);
+        b.pose.translation.z = 0.5 + 2.1e-8;
+        assert!(seated(&b, DVec3::Z).is_err());
+        b.pose.rotation = DQuat::from_rotation_x(4e-8);
+        assert!(seated(&b, DVec3::Z).is_err());
+        b.pose.translation.z = 0.5;
+        assert!(seated(&b, DVec3::Z).is_err());
+    }
 
     #[test]
     fn audit_rejects_phantom_pressure_and_uncorrected_overlap() {

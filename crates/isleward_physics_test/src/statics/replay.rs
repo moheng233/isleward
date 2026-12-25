@@ -1,10 +1,44 @@
 use super::*;
 use glam::DQuat;
+use isleward_physics::CELL;
+use voxel::ShapeKind::{InnerCorner, OuterCorner, Ramp};
 
 const DEADLINE: usize = 600;
 const WINDOW: usize = 3600;
 
 pub(super) fn register(out: &mut Vec<Case>) {
+    for lower in [Ramp, OuterCorner, InnerCorner] {
+        for upper in [Ramp, OuterCorner, InnerCorner] {
+            for (slope, yaw, pitch, roll, gap) in [
+                (0., 0.37, 0.12, -0.08, 1e-6),
+                (0.18, 0.61, -0.23, 0.17, 1. / 64.),
+                (-0.18, 1.13, 0.39, -0.31, 0.25),
+            ] {
+                let tier = if slope != 0.18 {
+                    Tier::Stress
+                } else if lower == InnerCorner && upper == OuterCorner {
+                    Tier::Quick
+                } else {
+                    Tier::Full
+                };
+                out.push(Case::new(
+                    "PVS-TILT-001",
+                    format!("lower={lower:?},upper={upper:?},slope={slope},yaw={yaw},pitch={pitch},roll={roll},gap={gap}"),
+                    tier,
+                    move |c| {
+                        let mut bodies = terrain::tiles(lower, upper);
+                        let q = DQuat::from_rotation_y(slope);
+                        bodies[0].pose.rotation = q;
+                        bodies[1].pose.rotation = q * DQuat::from_rotation_z(yaw)
+                            * DQuat::from_rotation_y(pitch) * DQuat::from_rotation_x(roll);
+                        bodies[1].pose.translation = q * DVec3::new(0.18, -0.27, 0.) * CELL
+                            - bodies[1].pose.rotation * bodies[1].mass.center;
+                        tilt(c, bodies, gap);
+                    },
+                ));
+            }
+        }
+    }
     for f in terrain::fixtures() {
         let name = f.name;
         for reverse in [false, true] {
@@ -226,4 +260,47 @@ fn land(c: &mut Checks, target: &[Body], gap: f64) {
     );
     observe(c, &mut world, &mut bodies);
     c.require("window-complete", bodies[i].id, c.tick == DEADLINE + WINDOW);
+}
+
+fn tilt(c: &mut Checks, mut bodies: [Body; 2], gap: f64) {
+    let normal = bodies[0].pose.rotation * DVec3::Z;
+    let bottom = geometry::lowest(&bodies[1], normal).unwrap();
+    bodies[1].pose.translation.z += gap - bottom / normal.z;
+    c.require(
+        "clear-drop",
+        2,
+        geometry::contacts(&bodies).is_ok_and(|s| s.is_empty()),
+    );
+    let mut hit = false;
+    let mut pivot = false;
+    let mut world = World::default();
+    for tick in 1..=DEADLINE {
+        let f = world.step(c, &mut bodies);
+        crate::reference::friction::check(c, &f);
+        if !hit && let Some(r) = f.contacts.iter().find(|r| r.normal_impulse > 1e-10) {
+            let k = tick as f64;
+            c.scalar(
+                "first-fall[m]",
+                r.time,
+                9.81 * DT * k * (0.5 * (k - 1.) * DT + r.time),
+                gap,
+                2e-8,
+            );
+            c.scalar("landing-plane[m]", r.time, r.point.dot(normal), 0., 1e-8);
+            hit = true;
+        }
+        pivot |= hit && bodies[1].angular.length() > 1e-8;
+    }
+    c.require("landed", 2, hit);
+    c.require("off-axis-rock", 2, pivot);
+    c.require("rest-deadline", 2, bodies[1].sleeping);
+    match geometry::seated(&bodies[1], normal) {
+        Ok((cargo, shift)) => {
+            c.scalar("seating-shift[m]", 2, shift, 0., 1e-8);
+            confirm(c, &[bodies[0].clone(), cargo], Verdict::Stable, None);
+        }
+        Err(reason) => c.undecided(reason),
+    }
+    observe(c, &mut world, &mut bodies);
+    c.require("window-complete", 2, c.tick == DEADLINE + WINDOW);
 }

@@ -45,6 +45,7 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-SURFACE-003", [0, 4, 0, 0]),
     ("PVS-SURFACE-004", [0, 2, 0, 0]),
     ("PVS-TERRAIN-001", [2, 12, 0, 0]),
+    ("PVS-TILT-001", [1, 8, 18, 0]),
     ("PVS-TREE-001", [2, 0, 0, 0]),
 ];
 

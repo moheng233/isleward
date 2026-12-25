@@ -76,6 +76,25 @@ fn strip(id: u64, x: i32, spin: Spin) -> Body {
     voxels(id, true, (0..6).map(|y| (IVec3::new(x, y, 0), state)))
 }
 
+pub(super) fn tiles(lower: ShapeKind, upper: ShapeKind) -> [Body; 2] {
+    let base = voxels(
+        1,
+        true,
+        (-3..3).flat_map(|x| {
+            (-3..3).map(move |y| {
+                let spin = Spin::ALL[(x + 2 * y + 12) as usize % 4];
+                (IVec3::new(x, y, -1), template(lower, Face::PosZ, spin))
+            })
+        }),
+    );
+    let cargo = voxels(
+        2,
+        false,
+        [(IVec3::ZERO, template(upper, Face::NegZ, Spin::Deg0))],
+    );
+    [base, cargo]
+}
+
 fn valley() -> Fixture {
     let h = 0.75;
     Fixture {

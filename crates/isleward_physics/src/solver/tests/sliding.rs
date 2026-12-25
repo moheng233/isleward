@@ -56,6 +56,150 @@ fn load(yaw: f64, pitch: f64, roll: f64) -> Body {
     load
 }
 
+fn tile(kind: voxel::ShapeKind, base: voxel::Face) -> Symbol {
+    use voxel::{MaterialId, Orientation, Spin, StateId};
+    Symbol::new(
+        StateId::for_orientation(
+            kind,
+            Orientation {
+                base,
+                spin: Spin::Deg0,
+            },
+        ),
+        MaterialId(1),
+    )
+}
+
+#[test]
+fn tiled_hulls_keep_only_supported_corners_in_either_order() {
+    use crate::{CELL, geometry::cell_colliders};
+    use voxel::{Face, ShapeKind};
+    let mut top = body(2, DVec3::ZERO, 1., DVec3::ZERO);
+    top.colliders = cell_colliders(IVec3::ZERO, tile(ShapeKind::InnerCorner, Face::NegZ)).into();
+    top.pose.rotation = DQuat::from_rotation_z(0.37);
+    top.pose.translation = top.pose.rotation * DVec3::new(-0.5, -0.5, 0.) * CELL;
+    let corners =
+        [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::X + DVec3::Y].map(|p| top.pose.point(p * CELL));
+    for missing in [false, true] {
+        let mut support = Vec::new();
+        for x in [-1, 0] {
+            for y in [-1, 0] {
+                if !missing || x != 0 || y != 0 {
+                    support.extend(cell_colliders(
+                        IVec3::new(x, y, -1),
+                        tile(ShapeKind::Ramp, Face::PosZ),
+                    ));
+                }
+            }
+        }
+        let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+        floor.colliders = support.into();
+        for reverse in [false, true] {
+            let mut bodies = [floor.clone(), top.clone()];
+            if reverse {
+                bodies.reverse();
+                for b in &mut bodies {
+                    Arc::make_mut(&mut b.colliders).reverse();
+                }
+            }
+            let mut rows = Vec::new();
+            collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+            if !missing {
+                assert_eq!(rows.len(), 4);
+            }
+            for p in corners {
+                let covered = !missing || p.x < 0. || p.y < 0.;
+                assert_eq!(
+                    rows.iter().any(|r| r.point.distance(p) < EPS),
+                    covered,
+                    "corner {p}"
+                );
+            }
+            if missing {
+                assert!(rows.iter().all(|r| r.point.x <= EPS || r.point.y <= EPS));
+            }
+        }
+    }
+}
+
+#[test]
+fn tilted_hull_only_loads_the_edge_within_the_contact_band() {
+    use crate::{CELL, geometry::cell_colliders};
+    use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId};
+    let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    let mut top = body(2, DVec3::new(0.072, -0.143, 1.5e-8), 1., DVec3::ZERO);
+    top.colliders = cell_colliders(IVec3::ZERO, tile(ShapeKind::Ramp, Face::NegZ)).into();
+    top.pose.rotation = DQuat::from_rotation_x(-6e-8) * DQuat::from_rotation_z(1.14);
+    for staggered in [false, true] {
+        let mut support = Vec::new();
+        for x in -1..=0 {
+            for y in -2..=0 {
+                let spin = if staggered {
+                    Spin::ALL[(x + 2 * y + 12) as usize % 4]
+                } else {
+                    Spin::Deg0
+                };
+                let state = StateId::for_orientation(
+                    ShapeKind::InnerCorner,
+                    Orientation {
+                        base: Face::PosZ,
+                        spin,
+                    },
+                );
+                support.extend(cell_colliders(
+                    IVec3::new(x, y, -1),
+                    Symbol::new(state, MaterialId(1)),
+                ));
+            }
+        }
+        floor.colliders = support.into();
+        if staggered {
+            // PVS-TILT-001 第 18 刻的入射状态；判据仅取决于四角在底板坐标系的高度。
+            floor.pose.rotation = DQuat::from_rotation_y(-0.18);
+            top.pose.translation = DVec3::new(
+                0.07058101602731068,
+                -0.1427462160759061,
+                0.01284360956139291,
+            );
+            top.pose.rotation = DQuat::from_xyzw(
+                -0.048621452038443896,
+                -0.07559171917355408,
+                0.5387786459830703,
+                0.8376391926281324,
+            );
+            top.linear = DVec3::new(
+                -0.028270431851709146,
+                -0.19557157065810124,
+                -0.021704220923796314,
+            );
+            top.angular = DVec3::new(
+                0.011454769259315925,
+                -0.3768210213916032,
+                1.2930219205823585,
+            );
+        }
+        let n = floor.pose.rotation * DVec3::Z;
+        let edge = [DVec3::X, DVec3::X + DVec3::Y].map(|p| top.pose.point(p * CELL));
+        for p in [DVec3::ZERO, DVec3::Y] {
+            assert!(top.pose.point(p * CELL).dot(n) > SKIN);
+        }
+        assert!(edge.iter().all(|p| (0. ..=SKIN).contains(&p.dot(n))));
+        for bodies in [[floor.clone(), top.clone()], [top.clone(), floor.clone()]] {
+            let mut rows = Vec::new();
+            collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+            assert_eq!(rows.len(), 2, "staggered={staggered}");
+            for p in edge {
+                let midpoint = p - 0.5 * p.dot(n) * n;
+                assert!(
+                    rows.iter()
+                        .any(|c| c.point.distance(midpoint) < EPS
+                            && c.normal.cross(n).length() < EPS)
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn rotating_hull_rechecks_the_opposite_edge_before_the_tick_ends() {
     use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId};

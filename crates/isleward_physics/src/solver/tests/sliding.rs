@@ -57,6 +57,49 @@ fn load(yaw: f64, pitch: f64, roll: f64) -> Body {
 }
 
 #[test]
+fn rotating_hull_rechecks_the_opposite_edge_before_the_tick_ends() {
+    use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId};
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    let shape = StateId::for_orientation(
+        ShapeKind::OuterCorner,
+        Orientation {
+            base: Face::NegZ,
+            spin: Spin::Deg0,
+        },
+    );
+    edit.set(IVec3::ZERO, Symbol::new(shape, MaterialId(1)))
+        .unwrap();
+    edit.publish();
+    let geometry = Geometry::compile(&model.snapshot(), None, |_| 1000.);
+    let floor = deck(80);
+    let mut top = body(2, DVec3::ZERO, 1., DVec3::ZERO);
+    top.colliders = geometry.colliders().into();
+    top.mass = geometry.mass();
+    let angle = 0.00025;
+    let speed = 0.05;
+    let crossing = angle / speed;
+    top.pose.rotation = DQuat::from_rotation_y(-angle);
+    top.angular = DVec3::Y * speed;
+    top.linear = top.angular.cross(top.center());
+    let next = |a: &Body, b: &Body| safe_interval(a, &a.colliders[0], b, &b.colliders[0], DT);
+    for mut bodies in [[floor.clone(), top.clone()], [top.clone(), floor.clone()]] {
+        let t = next(&bodies[0], &bodies[1]);
+        assert!((t - crossing).abs() < 1e-12, "{t} vs {crossing}");
+        let contacts = step_with_diagnostics(&mut bodies, DT).unwrap();
+        assert!(
+            contacts.iter().any(|c| (c.time - crossing).abs() < 1e-12
+                && c.point.x > 0.99 * crate::CELL
+                && c.normal_impulse > 0.),
+            "{contacts:?}"
+        );
+    }
+    top.angular = DVec3::Z * speed;
+    top.linear = DVec3::ZERO;
+    assert_eq!(next(&top, &floor), DT);
+}
+
+#[test]
 fn near_plane_spin_does_not_subdivide_tangential_motion() {
     let mut box_ = body(2, DVec3::Z * (0.5 + 1.1 * SKIN), 1., DVec3::ZERO);
     box_.linear = DVec3::Y * 16.;

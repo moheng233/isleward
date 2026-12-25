@@ -1,5 +1,5 @@
 use super::*;
-use crate::DT;
+use crate::{DT, Mass};
 
 #[test]
 fn sleeping_face_with_a_loaded_low_edge_settles_before_the_next_impact() {
@@ -222,6 +222,50 @@ fn sticking_edge_follows_its_arc_through_tick_end_on_one_or_two_leaves() {
                 );
             }
             assert!(bodies[1].angular.x > 0. && !bodies[1].sleeping);
+        }
+    }
+}
+
+#[test]
+fn a_supported_free_plate_bears_the_sticking_edge_without_reimpact() {
+    for u in [DVec3::ZERO, DVec3::new(1.5, -2., 0.75)] {
+        let mut floor = body(1, -0.75 * DVec3::Z, 0., DVec3::ZERO);
+        let mut plate = body(2, -0.125 * DVec3::Z, 500., -9.81 * DVec3::Z);
+        let mut top = body(3, DVec3::ZERO, 100., -9.81 * DVec3::Z);
+        for (b, h) in [(&mut floor, 0.5), (&mut plate, 0.125)] {
+            let extent = DVec3::new(2., 2., h);
+            b.colliders = [Collider::cuboid(-extent, extent)].into();
+            b.mass = Mass::cuboid(-extent, extent, b.mass.kg);
+            b.linear = u;
+        }
+        let tip = |x| DVec3::new(x, -0.5, -0.5);
+        top.pose.rotation = DQuat::from_rotation_x(0.27);
+        let arm = top.pose.rotation * tip(0.);
+        top.pose.translation = -arm;
+        top.angular = DVec3::X;
+        top.linear = u - top.angular.cross(arm);
+        let mut bodies = [floor, plate, top];
+        let s = BroadPhase::default()
+            .step_with_audit(&mut bodies, DT)
+            .unwrap();
+        let first = &s.substeps[0];
+        assert!(first.after[1].sleeping);
+        let support: f64 = first
+            .rows
+            .iter()
+            .filter(|r| r.net.first == 1)
+            .map(|r| r.net.normal_impulse)
+            .sum();
+        assert!(support > 500. * 9.81 * DT);
+        for x in [-0.5, 0.5] {
+            let p = x * DVec3::X;
+            assert!(first.rows.iter().any(|r| r.net.second == 3
+                && r.net.point.distance(p) < PENETRATION_M
+                && r.net.normal_impulse > 0.));
+            let m = first.after[2];
+            assert!((m.linear + m.angular.cross(p - m.center)).distance(u) < REST_SLIP_MPS);
+            let drift = bodies[2].pose.point(tip(x)) - p - u * DT;
+            assert!(drift.length() < RIGID_CONTACT_M, "drift={drift}");
         }
     }
 }

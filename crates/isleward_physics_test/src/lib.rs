@@ -12,6 +12,7 @@ mod stairs;
 mod statics;
 mod surfaces;
 mod topology;
+mod traverse;
 mod world;
 
 use report::{Case, Checks, Tier};
@@ -32,6 +33,7 @@ pub fn run(
     metamorphic::register(&mut cases);
     topology::register(&mut cases);
     surfaces::register(&mut cases);
+    traverse::register(&mut cases);
     stairs::register(&mut cases);
     statics::register(&mut cases);
     reference::register(&mut cases);

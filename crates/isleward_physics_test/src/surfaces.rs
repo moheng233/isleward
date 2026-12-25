@@ -18,7 +18,7 @@ const U: DVec3 = DVec3::new(1.5, -2., 0.75);
 const G: f64 = 9.81;
 const H: f64 = CELL / 2.;
 
-fn geometry(cells: impl IntoIterator<Item = (IVec3, Symbol)>) -> Geometry {
+pub(crate) fn geometry(cells: impl IntoIterator<Item = (IVec3, Symbol)>) -> Geometry {
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
     for (p, s) in cells {
@@ -40,7 +40,7 @@ fn panel(hole: bool) -> Vec<(IVec3, Symbol)> {
     cells
 }
 
-fn wedge() -> Body {
+pub(crate) fn wedge() -> Body {
     let mut cells = Vec::new();
     let slope = Symbol::from_geometry(Shape::RampUpXPos as u8, 1);
     for x in -4..4 {

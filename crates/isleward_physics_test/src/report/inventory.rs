@@ -16,6 +16,7 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-CHAIN-002", [4, 0, 6, 0]),
     ("PVS-CHAIN-003", [0, 4, 0, 0]),
     ("PVS-CHAIN-004", [0, 24, 0, 0]),
+    ("PVS-CHASE-001", [1, 11, 0, 0]),
     ("PVS-DECK-001", [4, 0, 0, 0]),
     ("PVS-DYNAMIC-001", [0, 10, 0, 0]),
     ("PVS-FREE-001", [1, 0, 0, 0]),
@@ -32,7 +33,11 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-META-001", [0, 19, 0, 0]),
     ("PVS-ORIENT-001", [8, 138, 0, 0]),
     ("PVS-PAIR-001", [4, 5325, 0, 0]),
+    ("PVS-RECOIL-001", [1, 11, 0, 0]),
     ("PVS-REFERENCE-001", [0, 8, 0, 0]),
+    ("PVS-ROLL-001", [1, 7, 0, 0]),
+    ("PVS-ROLLOFF-001", [0, 4, 0, 0]),
+    ("PVS-ROLLOFF-002", [0, 1, 0, 0]),
     ("PVS-ROTATION-001", [2, 0, 0, 0]),
     ("PVS-SCALE-001", [0, 0, 9, 0]),
     ("PVS-SOAK-001", [0, 0, 0, 1]),
@@ -46,6 +51,7 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-SURFACE-004", [0, 2, 0, 0]),
     ("PVS-TERRAIN-001", [2, 12, 0, 0]),
     ("PVS-TILT-001", [1, 8, 18, 0]),
+    ("PVS-TOE-001", [1, 7, 0, 0]),
     ("PVS-TREE-001", [2, 0, 0, 0]),
 ];
 

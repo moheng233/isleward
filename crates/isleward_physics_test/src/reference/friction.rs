@@ -419,26 +419,35 @@ fn check_point(
     }
 }
 
+fn contacts(c: &mut Checks, step: &Substep) -> Vec<Contact> {
+    let index = |id| step.before.iter().position(|m| m.id == id).unwrap();
+    let mut rows = Vec::with_capacity(step.rows.len());
+    for (i, row) in step.rows.iter().enumerate() {
+        let d = row.net;
+        let contact = Contact {
+            a: index(d.first),
+            b: index(d.second),
+            p: d.point,
+            n: d.normal,
+        };
+        let v = contact.relative(&step.solved);
+        let at = format_args!("t={}:{}:{}:row={i}", step.time, d.first, d.second);
+        check_point(c, at, v, d.normal, d.normal_impulse, d.friction_impulse);
+        rows.push(contact);
+    }
+    rows
+}
+
+pub(crate) fn check_law(c: &mut Checks, step: &Substep) {
+    contacts(c, step);
+}
+
 pub(crate) fn check(c: &mut Checks, f: &Frame) {
     for step in &f.audit.substeps {
         if step.rows.is_empty() {
             continue;
         }
-        let index = |id| step.before.iter().position(|m| m.id == id).unwrap();
-        let mut rows = Vec::new();
-        for (i, row) in step.rows.iter().enumerate() {
-            let d = row.net;
-            let contact = Contact {
-                a: index(d.first),
-                b: index(d.second),
-                p: d.point,
-                n: d.normal,
-            };
-            let v = contact.relative(&step.solved);
-            let at = format_args!("t={}:{}:{}:row={i}", step.time, d.first, d.second);
-            check_point(c, at, v, d.normal, d.normal_impulse, d.friction_impulse);
-            rows.push(contact);
-        }
+        let rows = contacts(c, step);
         if let Err(reason) =
             Problem::new(&f.before, &step.before, rows).and_then(|p| p.compare(c, step))
         {

@@ -4,7 +4,7 @@ use super::{
 };
 
 // 稠密消元只用于仍未收敛的小岛，预留普通扫掠复核切换后的受压集。
-const MAX_POINTS: usize = 32;
+const MAX_POINTS: usize = u32::BITS as usize;
 
 fn window(iteration: usize) -> bool {
     iteration > SOLVER_ITERATIONS / 2 && iteration <= SOLVER_ITERATIONS * 5 / 8
@@ -31,11 +31,29 @@ pub(super) fn sweep(
     for group in groups.iter() {
         points.clear();
         if group.len() <= MAX_POINTS {
-            points.extend(
-                group
-                    .iter()
-                    .map(|&i| Point::new(&contacts[i], bodies, state)),
-            );
+            // 同一刚体对的拼缝可能重复给出同一条摩擦锥。相同力臂上只有总冲量影响速度。
+            let mut used = 0_u32;
+            for (k, &i) in group.iter().enumerate() {
+                if used & (1 << k) != 0 {
+                    continue;
+                }
+                let c = &contacts[i];
+                let mut rows = 1_u32 << k;
+                let mut load = c.j * c.normal + c.friction;
+                for (l, &j) in group.iter().enumerate().skip(k + 1) {
+                    let other = &contacts[j];
+                    if c.pair.a == other.pair.a
+                        && c.pair.b == other.pair.b
+                        && c.point == other.point
+                        && c.normal == other.normal
+                    {
+                        rows |= 1 << l;
+                        load += other.j * other.normal + other.friction;
+                    }
+                }
+                used |= rows;
+                points.push(Point::new(c, bodies, state, load, rows));
+            }
         }
         let needs_refinement = points
             .iter()
@@ -54,8 +72,8 @@ pub(super) fn sweep(
             }
             continue;
         };
-        for ((&index, p), impulse) in group.iter().zip(&points).zip(impulses) {
-            p.commit(impulse, &mut contacts[index], bodies, state);
+        for (p, impulse) in points.iter().zip(impulses) {
+            p.commit(impulse, group, contacts, bodies, state);
         }
         max_delta = max_delta.max(delta);
     }
@@ -118,6 +136,7 @@ fn residual(j: DVec3, v: DVec3, n: DVec3, response: f64) -> (DVec3, DMat3) {
 }
 
 struct Point {
+    rows: u32,
     arms: [(usize, DVec3, f64); 2],
     n: DVec3,
     velocity: DVec3,
@@ -128,15 +147,15 @@ struct Point {
 }
 
 impl Point {
-    fn new(c: &Constraint, bodies: &[Body], state: &[SolverBody]) -> Self {
+    fn new(c: &Constraint, bodies: &[Body], state: &[SolverBody], load: DVec3, rows: u32) -> Self {
         let (a, b) = (c.pair.a, c.pair.b);
         let ra = c.point - bodies[a].center();
         let rb = c.point - bodies[b].center();
         let velocity = bodies[b].velocity_at(c.point) - bodies[a].velocity_at(c.point);
-        let load = c.j * c.normal + c.friction;
         let response = state[a].response(ra, c.normal) + state[b].response(rb, c.normal);
         let (rhs, derivative) = residual(load, velocity, c.normal, response);
         Self {
+            rows,
             arms: [(a, ra, -1.), (b, rb, 1.)],
             n: c.normal,
             velocity,
@@ -164,12 +183,19 @@ impl Point {
     fn commit(
         &self,
         impulse: Impulse,
-        row: &mut Constraint,
+        group: &[usize],
+        contacts: &mut [Constraint],
         bodies: &mut [Body],
         state: &[SolverBody],
     ) {
-        row.j = impulse.pressure;
-        row.friction = impulse.shear;
+        let count = f64::from(self.rows.count_ones());
+        let mut rows = self.rows;
+        while rows != 0 {
+            let row = &mut contacts[group[rows.trailing_zeros() as usize]];
+            row.j = impulse.pressure / count;
+            row.friction = impulse.shear / count;
+            rows &= rows - 1;
+        }
         let delta = impulse.vector(self.n) - self.load;
         for (k, r, sign) in self.arms {
             if !bodies[k].prescribed {

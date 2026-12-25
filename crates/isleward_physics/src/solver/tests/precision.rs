@@ -2,6 +2,29 @@ use super::*;
 use crate::{DT, Mass};
 
 #[test]
+fn spin_about_the_contact_normal_does_not_advance_the_impact() {
+    let gap = 0.0263625;
+    let speed = 3.1635;
+    let expected = (gap - CCD_RESERVE_M) / speed;
+    for rotation in [
+        DQuat::IDENTITY,
+        DQuat::from_scaled_axis(DVec3::new(0.3, -0.4, 0.7)),
+    ] {
+        let n = rotation * DVec3::Z;
+        let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+        let mut load = body(2, (1. + gap) * n, 10., DVec3::ZERO);
+        floor.pose.rotation = rotation;
+        load.pose.rotation = rotation;
+        load.linear = -speed * n;
+        load.angular = 0.5 * n;
+        for (a, b) in [(&floor, &load), (&load, &floor)] {
+            let t = safe_interval(a, &a.colliders[0], b, &b.colliders[0], DT);
+            assert!((t - expected).abs() <= 1e-13, "{t} != {expected}");
+        }
+    }
+}
+
+#[test]
 fn rotating_impact_clock_depends_only_on_relative_motion() {
     let gap = 1. / 128.;
     let arrival = |origin, speed, reverse| {

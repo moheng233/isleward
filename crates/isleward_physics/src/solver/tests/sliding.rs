@@ -163,6 +163,40 @@ fn free_deck_keeps_the_witnesses_of_a_rolling_edge_not_the_tile_seams() {
 }
 
 #[test]
+fn tilted_edge_keeps_its_local_depth_across_a_tiled_plane() {
+    use crate::{CELL, geometry::cell_colliders};
+    use voxel::{Face, ShapeKind};
+    let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    floor.colliders = (-1..=0)
+        .flat_map(|x| {
+            (-2..=0).flat_map(move |y| {
+                cell_colliders(IVec3::new(x, y, -1), tile(ShapeKind::Ramp, Face::PosZ))
+            })
+        })
+        .collect();
+    let mut top = body(2, DVec3::ZERO, 1., DVec3::ZERO);
+    top.colliders = cell_colliders(IVec3::ZERO, tile(ShapeKind::InnerCorner, Face::NegZ)).into();
+    top.pose.rotation = DQuat::from_rotation_z(1.)
+        * DQuat::from_rotation_x(-1.6e-4)
+        * DQuat::from_rotation_y(-4.5e-8);
+    top.pose.translation =
+        DVec3::new(-0.05, -0.102, -7e-10) - top.pose.rotation * (DVec3::Y * CELL);
+    let edge = [DVec3::Y, DVec3::Y + DVec3::X].map(|p| top.pose.point(p * CELL));
+    assert!(edge[0].z < -PENETRATION_M && (0. ..SKIN).contains(&edge[1].z));
+    for bodies in [[floor.clone(), top.clone()], [top, floor]] {
+        let mut rows = Vec::new();
+        collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+        assert_eq!(rows.len(), 2);
+        for p in edge {
+            let midpoint = p - 0.5 * p.z * DVec3::Z;
+            assert!(rows.iter().any(|r| r.point.distance(midpoint) < EPS
+                && r.normal.cross(DVec3::Z).length() < EPS
+                && (r.depth - (-p.z).max(0.)).abs() < 1e-14));
+        }
+    }
+}
+
+#[test]
 fn tilted_hull_only_loads_the_edge_within_the_contact_band() {
     use crate::{CELL, geometry::cell_colliders};
     use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId};

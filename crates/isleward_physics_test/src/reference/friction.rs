@@ -466,6 +466,40 @@ mod tests {
     const O: DVec3 = DVec3::ZERO;
 
     #[test]
+    fn two_sliding_contacts_recover_a_known_twist_even_with_a_repeated_row() {
+        let mut bodies = [cube(1, 0., -Z, O), cube(2, 6., O, O)];
+        bodies[0].prescribed = true;
+        let [a, b] = [-X, X].map(|dir| Contact {
+            a: 0,
+            b: 1,
+            p: 0.5 * (dir - Z),
+            n: Z,
+        });
+        let spin = 2e-4 * Z;
+        let v = 7e-8 * X + (1e-4 + 4e-8) * Y;
+        let [ja, jb] = [a, b].map(|row| 3. * Z - 1.95 * (v + spin.cross(row.p)).normalize());
+        bodies[1].linear = v - (ja + jb) / 6.;
+        bodies[1].angular = spin - a.p.cross(ja) - b.p.cross(jb);
+        let before = bodies.each_ref().map(|b| Motion {
+            id: b.id,
+            center: b.center(),
+            pose: b.pose,
+            linear: b.linear,
+            angular: b.angular,
+            sleeping: false,
+        });
+        for rows in [vec![a, b], vec![a, b, a], vec![b, a, a]] {
+            let problem = Problem::new(&bodies, &before, rows).unwrap();
+            for scale in [0.25, 0.5] {
+                let result = problem.solve(scale).unwrap();
+                assert!(result.after[1].linear.distance(v) < REF_MPS);
+                assert!(result.after[1].angular.distance(spin) < REF_MPS);
+                assert!(result.impulses.iter().sum::<DVec3>().distance(ja + jb) < 1e-10);
+            }
+        }
+    }
+
+    #[test]
     fn single_contact_resolves_oblique_slip_just_beyond_sticking() {
         let mut bodies = [cube(1, 0., -Z, O), cube(2, 6., O, O)];
         bodies[0].prescribed = true;

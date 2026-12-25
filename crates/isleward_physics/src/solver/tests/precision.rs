@@ -2,6 +2,124 @@ use super::*;
 use crate::{DT, Mass};
 
 #[test]
+fn coincident_ridge_rows_preserve_motion_and_resultant_impulse() {
+    let solve = |split: bool, reverse: bool| {
+        let mut load = body(
+            2,
+            DVec3::new(0.22305863361951522, 3.086904864382327, 0.5074352801814296),
+            974.21875,
+            DVec3::ZERO,
+        );
+        load.mass.inertia = DMat3::from_cols(
+            DVec3::new(
+                99.96126608808802,
+                1.7763568394002505e-14,
+                3.257116798494053e-14,
+            ),
+            DVec3::new(
+                1.7763568394002505e-14,
+                149.9545336215761,
+                0.25586309486516634,
+            ),
+            DVec3::new(
+                3.257116798494053e-14,
+                0.25586309486516634,
+                142.67437569567633,
+            ),
+        );
+        load.pose.rotation = DQuat::from_xyzw(
+            0.21535176640522857,
+            0.012141673827139553,
+            0.10389236070362315,
+            0.970918417710907,
+        );
+        load.linear = DVec3::new(
+            -0.008618024728184221,
+            0.10666886866851168,
+            -0.05243001110897746,
+        );
+        load.angular = DVec3::new(
+            -0.266868210589603,
+            -0.04779885785674102,
+            -0.06263982373237133,
+        );
+        let mut bodies = [body(1, DVec3::ZERO, 0., DVec3::ZERO), load];
+        let state = bodies.each_ref().map(SolverBody::of);
+        let ridge = (
+            DVec3::new(0.6524045247405219, 3.499999999075431, 0.25000000194640326),
+            DVec3::new(0., -0.4290670935010132, 0.903272621789564),
+        );
+        let floor = (
+            DVec3::new(
+                -0.21882500312608555,
+                2.8112945755479473,
+                1.250102119043639e-9,
+            ),
+            DVec3::Z,
+        );
+        let mut rows: Vec<_> = [ridge, floor, ridge]
+            .into_iter()
+            .take(2 + usize::from(split))
+            .enumerate()
+            .map(|(ca, (point, normal))| Constraint {
+                pair: Pair {
+                    a: 0,
+                    b: 1,
+                    ca,
+                    cb: 0,
+                },
+                point,
+                normal,
+                depth: 0.,
+                j: 0.,
+                friction: DVec3::ZERO,
+                steady: false,
+            })
+            .collect();
+        if reverse {
+            rows.reverse();
+        }
+        block::seed(
+            &mut rows,
+            &mut bodies,
+            &state,
+            None,
+            &mut support::Chains::default(),
+            None,
+        );
+        let mut groups = None;
+        for iteration in 1..=SOLVER_ITERATIONS {
+            if friction::sweep(&mut groups, &mut rows, &mut bodies, &state, iteration, None)
+                < SOLVER_DELTA_MPS
+            {
+                break;
+            }
+        }
+        let mut impulses = [DVec3::ZERO; 2];
+        for row in rows {
+            let v = bodies[1].velocity_at(row.point);
+            assert!(row.j >= 0. && row.friction.length() <= FRICTION * row.j + 1e-12);
+            assert!(
+                row.normal_error_mps(&bodies) < 1e-10,
+                "split={split} v={v:?}"
+            );
+            impulses[usize::from(row.normal == DVec3::Z)] += row.normal * row.j + row.friction;
+        }
+        (bodies[1].linear, bodies[1].angular, impulses)
+    };
+    let (v, w, j) = solve(false, false);
+    for reverse in [false, true] {
+        for split in [false, true] {
+            let (linear, angular, impulses) = solve(split, reverse);
+            assert!(v.distance(linear) < 1e-10 && w.distance(angular) < 1e-10);
+            for (expected, actual) in j.into_iter().zip(impulses) {
+                assert!(expected.distance(actual) < 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
 fn spin_about_the_contact_normal_does_not_advance_the_impact() {
     let gap = 0.0263625;
     let speed = 3.1635;

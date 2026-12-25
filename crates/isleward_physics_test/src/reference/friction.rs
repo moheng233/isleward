@@ -466,6 +466,39 @@ mod tests {
     const O: DVec3 = DVec3::ZERO;
 
     #[test]
+    fn single_contact_resolves_oblique_slip_just_beyond_sticking() {
+        let mut bodies = [cube(1, 0., -Z, O), cube(2, 6., O, O)];
+        bodies[0].prescribed = true;
+        let row = Contact {
+            a: 0,
+            b: 1,
+            p: -0.5 * Z,
+            n: Z,
+        };
+        for direction in [(3. * X + 4. * Y) / 5., (5. * X - 12. * Y) / 13.] {
+            for slip in [1.75e-7, 1e-8, 1e-9] {
+                // m=6, I=1, r=1/2：切向响应 5/12，饱和冲量 3.9，临界入射速度 1.625。
+                bodies[1].linear = (1.625 + slip) * direction - Z;
+                let before = bodies.each_ref().map(|b| Motion {
+                    id: b.id,
+                    center: b.center(),
+                    pose: b.pose,
+                    linear: b.linear,
+                    angular: O,
+                    sleeping: false,
+                });
+                let problem = Problem::new(&bodies, &before, vec![row]).unwrap();
+                let expected = 6. * Z - 3.9 * direction;
+                for scale in [0.25, 0.5] {
+                    let s = problem.solve(scale).unwrap();
+                    assert!(s.impulses[0].distance(expected) < 1e-10);
+                    assert!(row.relative(&s.after).distance(slip * direction) < REF_MPS);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn calibrated_off_center_stick_slip_and_redundant_contact() {
         let mut bodies = [cube(1, 0., -Z, O), cube(2, 6., O, O)];
         bodies[0].prescribed = true;

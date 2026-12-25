@@ -246,10 +246,15 @@ fn refine_arrival(
     horizon: f64,
 ) -> f64 {
     let d = plane.gap - CCD_RESERVE_M;
-    if d <= 0. || accel == 0. || time >= horizon {
+    if d <= 0. || time >= horizon {
         return time;
     }
-    let h = (2. * d / accel).sqrt().min(horizon - time);
+    // 绕法向自转时法向间隙仍按线性变化，不能把保守试探时刻当成交时。
+    let h = if accel == 0. {
+        horizon - time
+    } else {
+        (2. * d / accel).sqrt().min(horizon - time)
+    };
     let end = left.at(time + h).gap_on(&right.at(time + h), plane.normal);
     if end >= plane.gap {
         return time;

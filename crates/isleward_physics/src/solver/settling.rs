@@ -255,6 +255,7 @@ struct Island<'a> {
 struct Patches {
     pairs: Vec<Pair>,
     pivot: Option<(Pair, DVec3, DVec3)>,
+    plane: Option<DVec3>,
 }
 
 // 质心沿切线走、力臂随刚体转，静止支点在刻末也可能出现二阶开缝。
@@ -297,6 +298,25 @@ pub(super) fn closes_without_crossing(a: &Body, ca: &Collider, b: &Body, cb: &Co
     tolerance > 0. && end.gap >= -tolerance && start.gap + tolerance >= bending + turning
 }
 
+// 固定支面上 h'' = (n·ω)(r·ω) − h|ω|²。用最底点高度和一段转动弧长界定 h，
+// 不能把沿面延伸的尺寸直接当作法向力臂。端点连线与路径的最大偏差为 K·t(1−t)/2。
+pub(super) fn clears_plane(a: &Body, ca: &Collider, b: &Body, cb: &Collider, n: DVec3) -> bool {
+    let curvature = |body: &Body, leaf: &Collider, axis: DVec3| {
+        let w = body.angular;
+        if w == DVec3::ZERO {
+            return 0.;
+        }
+        let arc = orbital_speed(body, leaf);
+        let h = Shape::new(body.pose, leaf).project(axis, body.center()).0;
+        arc * w.dot(axis).abs() + w.length_squared() * (arc - h).max(0.)
+    };
+    let gap = |t| Shape::new(pose_at(a, t), ca).gap_on(&Shape::new(pose_at(b, t), cb), n);
+    let start = gap(0.);
+    let end = gap(1.);
+    start.min(end) >= -PENETRATION_M
+        && start.max(end) + PENETRATION_M >= 0.5 * (curvature(a, ca, -n) + curvature(b, cb, n))
+}
+
 impl Island<'_> {
     fn loaded(&self, pair: Pair) -> bool {
         self.loads.binary_search_by_key(&pair, |l| l.pair).is_ok()
@@ -330,22 +350,28 @@ impl Island<'_> {
         let mut patches = Patches {
             pairs: self.loads.iter().map(|l| l.pair).collect(),
             pivot: None,
+            plane: None,
         };
         if let Some(distance) = self.try_fit(bodies, prior_motion, dt, limit, &patches) {
             return Some(distance);
         }
 
-        // 两点摇摆时，承载所需的第三点可能在尚未受力的邻片。只允许绕最后的真实粘着点闭合。
         let &[a, b] = self.indices else { return None };
         let last = self.loads.iter().map(|l| l.time).fold(0., f64::max);
         let elapsed = self.broad.supports.duration - last;
+        let left = self.broad.local(a).surface().colliders();
+        let right = self.broad.local(b).surface().colliders();
+        if let Some(flat) = self.plane_support(bodies, last, limit)
+            && let Some(distance) = self.try_fit(bodies, prior_motion, dt, limit, &flat)
+        {
+            return Some(distance);
+        }
+        // 非共面的邻片只允许绕最后的真实粘着点闭合。
         let pivot = self.loads.iter().find(|l| {
             let at = |i: usize| bodies[i].velocity_at(l.point + bodies[i].linear * elapsed);
             l.time == last && at(a).distance(at(b)) <= REST_SLIP_MPS
         })?;
         patches.pivot = Some((pivot.pair, pivot.point + base * elapsed, pivot.normal));
-        let left = self.broad.local(a).surface().colliders();
-        let right = self.broad.local(b).surface().colliders();
         let gravity = if bodies[a].prescribed {
             -bodies[b].gravity
         } else {
@@ -373,6 +399,81 @@ impl Island<'_> {
         self.try_fit(bodies, prior_motion, dt, limit, &patches)
     }
 
+    // 滑动接触不固定切向坐标。只在末次承压时没有抬离、且下方确有同一支面时对齐。
+    fn plane_support(&self, bodies: &[Body], last: f64, limit: f64) -> Option<Patches> {
+        let &[a, b] = self.indices else { return None };
+        let elapsed = self.broad.supports.duration - last;
+        let l = self.loads.iter().find(|l| {
+            let at = |i: usize| bodies[i].velocity_at(l.point + bodies[i].linear * elapsed);
+            l.time == last && (at(b) - at(a)).dot(l.normal).abs() <= REST_SLIP_MPS
+        })?;
+        let n = l.normal;
+        let left = self.broad.local(a).surface().colliders();
+        let right = self.broad.local(b).surface().colliders();
+        let mut pairs = Vec::new();
+        let mut hull = false;
+        for load in self.loads {
+            if load.normal.dot(n) < 1. - 8. * f64::EPSILON {
+                return None;
+            }
+            let p = load.pair;
+            hull |= left[p.ca].hull.is_some() || right[p.cb].hull.is_some();
+            pairs.push(p);
+        }
+        if !hull {
+            return None;
+        }
+        for p in self.broad.support_pairs(bodies, [a, b], limit) {
+            if self.loaded(p) {
+                continue;
+            }
+            let x = Shape::new(bodies[a].pose, &left[p.ca]);
+            let y = Shape::new(bodies[b].pose, &right[p.cb]);
+            if separation(&x, &y).gap <= limit && !contact::face_gaps(&x, &y, n, limit).is_empty() {
+                pairs.push(p);
+            }
+        }
+        pairs.sort_unstable();
+        Some(Patches {
+            pairs,
+            pivot: None,
+            plane: Some(n),
+        })
+    }
+
+    fn align_plane(&self, trial: &mut [Body], pairs: &[Pair], normal: DVec3) -> bool {
+        let (i, k, n) = if trial[0].prescribed {
+            (0, 1, normal)
+        } else {
+            (1, 0, -normal)
+        };
+        let base = self.broad.local(self.indices[i]).surface().colliders();
+        let load = self.broad.local(self.indices[k]).surface().colliders();
+        let indices = |p: Pair| if i == 0 { (p.ca, p.cb) } else { (p.cb, p.ca) };
+        let (l, r) = indices(pairs[0]);
+        let axis = Shape::new(trial[k].pose, &load[r])
+            .nearest_axis(n)
+            .normalize();
+        let center = trial[k].center();
+        let body = &mut trial[k];
+        body.pose.rotation = (DQuat::from_rotation_arc(axis, n) * body.pose.rotation).normalize();
+        body.pose.translation = center - body.pose.rotation * body.mass.center;
+        let deck = Shape::new(trial[i].pose, &base[l]);
+        let gap = deck.gap_on(&Shape::new(trial[k].pose, &load[r]), n);
+        trial[k].pose.translation -= n * gap;
+        let origin = trial[i].pose.translation;
+        let height = deck.project(n, origin).1;
+        pairs.iter().all(|&p| {
+            let (l, r) = indices(p);
+            let x = Shape::new(trial[i].pose, &base[l]);
+            let y = Shape::new(trial[k].pose, &load[r]);
+            (x.project(n, origin).1 - height).abs() <= PENETRATION_M
+                && x.has_face(n)
+                && y.has_face(-n)
+                && x.gap_on(&y, n).abs() <= PENETRATION_M
+        })
+    }
+
     fn try_fit(
         &self,
         bodies: &mut [Body],
@@ -382,7 +483,11 @@ impl Island<'_> {
         patches: &Patches,
     ) -> Option<f64> {
         let mut trial: Vec<_> = self.indices.iter().map(|&i| bodies[i].clone()).collect();
-        if !self.align(&mut trial, limit, dt, patches) {
+        let ok = match patches.plane {
+            Some(n) => self.align_plane(&mut trial, &patches.pairs, n),
+            None => self.align(&mut trial, limit, dt, patches),
+        };
+        if !ok {
             return None;
         }
         let mut paths = Vec::with_capacity(trial.len());
@@ -404,7 +509,7 @@ impl Island<'_> {
         if rise > 0.
             || max_motion <= RIGID_CONTACT_M
             || !self.balanced(&mut trial, dt, &patches.pairs)
-            || !self.clear(bodies, &paths, prior_motion.max(max_motion), &patches.pairs)
+            || !self.clear(bodies, &paths, prior_motion.max(max_motion), patches)
         {
             return None;
         }
@@ -520,6 +625,12 @@ impl Island<'_> {
                 return false;
             }
         }
+        contact::merge_supports(
+            &mut rows,
+            trial,
+            |i| self.broad.local(self.indices[i]).surface().colliders(),
+            None,
+        );
         for b in &mut *trial {
             b.linear = if b.prescribed {
                 DVec3::ZERO
@@ -551,7 +662,7 @@ impl Island<'_> {
         })
     }
 
-    fn clear(&self, bodies: &[Body], paths: &[Body], other_motion: f64, pairs: &[Pair]) -> bool {
+    fn clear(&self, bodies: &[Body], paths: &[Body], other_motion: f64, patches: &Patches) -> bool {
         for Pair { a, b, ca, cb } in
             self.broad
                 .correction_pairs(bodies, self.indices, paths, other_motion)
@@ -572,11 +683,16 @@ impl Island<'_> {
                         cb: ca,
                     }
                 };
-                if self.loaded(p) {
-                    continue;
-                }
-                if pairs.binary_search(&p).is_ok() {
-                    if !closes_without_crossing(x, left, &paths[j], right) {
+                if patches.pairs.binary_search(&p).is_ok() {
+                    let ok = match patches.plane {
+                        Some(n) => {
+                            clears_plane(x, left, &paths[j], right, if i < j { n } else { -n })
+                        }
+                        None => {
+                            self.loaded(p) || closes_without_crossing(x, left, &paths[j], right)
+                        }
+                    };
+                    if !ok {
                         return false;
                     }
                     continue;

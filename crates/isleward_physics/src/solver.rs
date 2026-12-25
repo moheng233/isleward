@@ -173,6 +173,47 @@ fn edge_transition(
     limit
 }
 
+// 同一叶对内，原支点尚未换棱时，别的顶点也可能先进入规定面的接受带。
+fn vertex_transition(
+    floor: &Body,
+    base: &Shape<'_>,
+    load: &Body,
+    leaf: &Collider,
+    axis: DVec3,
+    mut limit: f64,
+) -> f64 {
+    let Some(hull) = &leaf.hull else { return limit };
+    let n = base.nearest_axis(axis).normalize();
+    let h = base.project(n, floor.pose.translation).1;
+    let spin = n.cross(load.angular).length() * load.angular.length();
+    for &x in &hull.vertices {
+        let p = load.pose.point(x);
+        let gap = (p - floor.pose.translation).dot(n) - h;
+        if gap <= RIGID_CONTACT_M {
+            continue;
+        }
+        let speed = (floor.linear - load.velocity_at(p)).dot(n);
+        let curve = spin * p.distance(load.center());
+        if (speed + 0.5 * curve * limit) * limit < gap {
+            continue;
+        }
+        let end = pose_at(load, limit).point(x) - floor.pose.translation - floor.linear * limit;
+        let bend = curve * limit * limit * 0.125;
+        if gap > bend && end.dot(n) - h > bend {
+            continue;
+        }
+        let d = gap - CCD_RESERVE_M;
+        let root = (speed * speed + 2. * curve * d).sqrt();
+        let t = if speed > 0. {
+            2. * d / (speed + root)
+        } else {
+            (root - speed) / curve
+        };
+        limit = limit.min(t);
+    }
+    limit
+}
+
 fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64) -> f64 {
     let spin_a = orbital_speed(a, ca);
     let spin_b = orbital_speed(b, cb);
@@ -194,13 +235,20 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
             let feature = (ca.max - ca.min).min(cb.max - cb.min).min_element();
             let limit = horizon.min(feature * 0.125 / spin);
             let n = plane.normal;
-            return match plane.source {
+            let limit = match plane.source {
                 AxisSource::FirstFace => edge_transition(b, cb, a, n, None, limit),
                 AxisSource::SecondFace => edge_transition(a, ca, b, n, None, limit),
                 AxisSource::Edges(ea, eb) => {
                     let limit = edge_transition(a, ca, b, n, Some((ea, eb)), limit);
                     edge_transition(b, cb, a, n, Some((eb, ea)), limit)
                 }
+            };
+            return if a.prescribed {
+                vertex_transition(a, &sa, b, cb, n, limit)
+            } else if b.prescribed {
+                vertex_transition(b, &sb, a, ca, -n, limit)
+            } else {
+                limit
             };
         }
         let closing = relative.dot(plane.normal) + spin;
@@ -501,6 +549,12 @@ fn collect_contacts(
     broad.for_each_contact_pair(bodies, 0., |pair, left, right| {
         pair_contacts(bodies, pair, left, right, initial_dt, contacts);
     });
+    contact::merge_supports(
+        contacts,
+        bodies,
+        |i| broad.local(i).surface().colliders(),
+        initial_dt,
+    );
 }
 
 fn solve_contacts(

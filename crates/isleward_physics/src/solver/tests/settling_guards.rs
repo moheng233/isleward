@@ -305,6 +305,28 @@ fn simultaneous_pivots_cannot_close_the_same_clearance_twice() {
 }
 
 #[test]
+fn support_plane_checks_the_arc_not_only_its_endpoints() {
+    let deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    let angle: f64 = 0.002;
+    for (gap, clear) in [(1e-7, false), (1.25e-6, true)] {
+        let z = 0.5 + 0.5 * (angle.cos() + angle.sin()) + gap;
+        let mut path = body(2, DVec3::Z * z, 100., DVec3::ZERO);
+        path.pose.rotation = DQuat::from_rotation_y(angle);
+        path.angular = -angle * DVec3::Y;
+        path.linear = (1. - z) * DVec3::Z;
+        let h = |t| pose_at(&path, t).point(DVec3::new(0.5, 0., -0.5)).z - 0.5;
+        assert!(h(0.) > 0. && h(1.).abs() < PENETRATION_M);
+        assert_eq!(h(0.5) > 0., clear);
+        for (a, b, n) in [(&deck, &path, DVec3::Z), (&path, &deck, -DVec3::Z)] {
+            assert_eq!(
+                settling::clears_plane(a, &a.colliders[0], b, &b.colliders[0], n),
+                clear
+            );
+        }
+    }
+}
+
+#[test]
 fn new_support_must_stay_clear_until_the_corner_lands() {
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
 

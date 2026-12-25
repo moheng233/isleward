@@ -1,9 +1,10 @@
-use super::{Collider, DVec3, Pose};
+use super::{Body, Collider, Constraint, DVec3, Pair, Pose, support};
 use crate::precision::{
     AXIS_CLOSING_MPS, AXIS_MIN_LENGTH_SQ, AXIS_TIE_DEPTH_M, EDGE_DET_MIN_M2, HULL_MERGE_M,
     MANIFOLD_MARGIN_M, PENETRATION_M, RIGID_CONTACT_M,
 };
 use glam::{DMat3, DVec2};
+use std::collections::BTreeMap;
 
 pub(super) struct Shape<'a> {
     pose: Pose,
@@ -20,7 +21,7 @@ impl<'a> Shape<'a> {
         }
     }
 
-    fn project(&self, axis: DVec3, origin: DVec3) -> (f64, f64) {
+    pub(super) fn project(&self, axis: DVec3, origin: DVec3) -> (f64, f64) {
         let local = self.axes.transpose() * axis;
         let offset = (self.pose.translation - origin).dot(axis);
         if let Some(h) = &self.shape.hull {
@@ -68,7 +69,7 @@ impl<'a> Shape<'a> {
         (self.axes.col(i) * q[i].signum(), span)
     }
 
-    fn nearest_axis(&self, n: DVec3) -> DVec3 {
+    pub(super) fn nearest_axis(&self, n: DVec3) -> DVec3 {
         let mut best = DVec3::ZERO;
         self.normals(|axis| {
             let cosine = axis.dot(n);
@@ -77,6 +78,13 @@ impl<'a> Shape<'a> {
             }
         });
         best
+    }
+
+    pub(super) fn has_face(&self, n: DVec3) -> bool {
+        let u = n.any_orthonormal_vector();
+        self.feature(n, self.pose.translation, HULL_MERGE_M, u, n.cross(u))
+            .len()
+            >= 3
     }
 
     fn clipped_face(&self, n: DVec3, origin: DVec3, limit: f64, u: DVec3, v: DVec3) -> Vec<DVec2> {
@@ -175,6 +183,133 @@ pub(super) struct Plane {
 
 pub(super) fn separation(a: &Shape<'_>, b: &Shape<'_>) -> Plane {
     separating_axis(a, b, DVec3::ZERO)
+}
+
+pub(super) fn merge_supports<'a>(
+    contacts: &mut Vec<Constraint>,
+    bodies: &[Body],
+    surface: impl Fn(usize) -> &'a [Collider],
+    initial: Option<f64>,
+) {
+    let mut count = 0;
+    let mut start = 0;
+    while start < contacts.len() {
+        let p = contacts[start].pair;
+        let end = start
+            + contacts[start..]
+                .iter()
+                .take_while(|c| (c.pair.a, c.pair.b) == (p.a, p.b))
+                .count();
+        let rows = &mut contacts[start..end];
+        let kept = on_support_plane(rows, bodies, &surface, initial).unwrap_or(rows.len());
+        if count != start {
+            for i in 0..kept {
+                contacts.swap(start + i, count + i);
+            }
+        }
+        count += kept;
+        start = end;
+    }
+    contacts.truncate(count);
+}
+
+// 拼缝把同一承压棱裁成多段。仅当每个支撑顶点都落在真实面内，才可去掉内部裁剪点。
+fn on_support_plane<'a>(
+    rows: &mut [Constraint],
+    bodies: &[Body],
+    surface: impl Fn(usize) -> &'a [Collider],
+    initial: Option<f64>,
+) -> Option<usize> {
+    let pair = rows[0].pair;
+    let a = &bodies[pair.a];
+    let b = &bodies[pair.b];
+    if a.prescribed == b.prescribed {
+        return None;
+    }
+    let (i, j, sign) = if a.prescribed {
+        (pair.a, pair.b, 1.)
+    } else {
+        (pair.b, pair.a, -1.)
+    };
+    let base = &bodies[i];
+    let load = &bodies[j];
+    let support = surface(i);
+    let cargo = surface(j);
+    let indices = |p: Pair| {
+        if a.prescribed {
+            (p.ca, p.cb)
+        } else {
+            (p.cb, p.ca)
+        }
+    };
+    let (l, r) = indices(pair);
+    cargo[r].hull.as_ref()?;
+    let plane = Shape::new(base.pose, &support[l]);
+    let n = plane.nearest_axis(sign * rows[0].normal).normalize();
+    let u = n.any_orthonormal_vector();
+    let v = n.cross(u);
+    let origin = base.pose.translation;
+    let top = plane.project(n, origin).1;
+    let mut vertices = BTreeMap::new();
+    let mut candidates = Vec::new();
+    for chunk in rows.chunk_by(|x, y| x.pair == y.pair) {
+        let p = chunk[0].pair;
+        let (l, r) = indices(p);
+        let f = Shape::new(base.pose, &support[l]);
+        if (f.project(n, origin).1 - top).abs() > HULL_MERGE_M
+            || chunk
+                .iter()
+                .any(|c| c.depth > PENETRATION_M || c.normal.dot(sign * n) <= 0.)
+        {
+            return None;
+        }
+        let polygon = f.feature(n, origin, HULL_MERGE_M, u, v);
+        if polygon.len() < 3 {
+            return None;
+        }
+        let hull = cargo[r].hull.as_ref()?;
+        // 裁剪见证点沿各自的分离轴取中点，并非真实高度。直接在公共面上验算每片。
+        let mut near = false;
+        for &x in &hull.vertices {
+            let pos = (load.pose.translation - origin) + load.pose.rotation * x;
+            let gap = pos.dot(n) - top;
+            if gap > RIGID_CONTACT_M {
+                continue;
+            }
+            if gap < -PENETRATION_M {
+                return None;
+            }
+            near = true;
+            let key = x.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
+            let covered = vertices.entry(key).or_insert(false);
+            let uv = DVec2::new(pos.dot(u), pos.dot(v));
+            if *covered || !contains(&polygon, uv) {
+                continue;
+            }
+            *covered = true;
+            let point = origin + pos - 0.5 * gap * n;
+            candidates.push(Constraint {
+                pair: p,
+                point,
+                normal: sign * n,
+                depth: (-gap).max(0.),
+                steady: initial.is_some_and(|dt| support::was_still(a, b, point, dt)),
+                j: 0.,
+                friction: DVec3::ZERO,
+            });
+        }
+        if !near {
+            return None;
+        }
+    }
+    let count = candidates.len();
+    if count == 0 || count > rows.len() || count != vertices.len() {
+        return None;
+    }
+    for (dst, c) in rows.iter_mut().zip(candidates) {
+        *dst = c;
+    }
+    Some(count)
 }
 
 pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {

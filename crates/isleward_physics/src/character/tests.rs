@@ -805,6 +805,104 @@ fn moving_platform_carries_character_and_jump_inherits_point_velocity() {
 }
 
 #[test]
+fn workshop_flight_exit_inherits_the_contact_point_velocity_only_on_the_deck() {
+    let gravity = DVec3::NEG_Z * 9.81;
+    for height in [0., 0.1] {
+        let feet = DVec3::new(1., 0., height);
+        let mut actor = Character::new(feet);
+        let mut deck = floor();
+        deck.linear = DVec3::new(2., -1., 0.);
+        deck.angular = DVec3::Z * 1.5;
+        let velocity = deck.velocity_at(feet);
+        actor.fly(WorkshopControl::default(), false).unwrap();
+        let mut bodies = [deck];
+        let mut broad = BroadPhase::default();
+        let result = actor
+            .workshop_walk(&mut broad, &mut bodies, Control::default(), false, gravity)
+            .unwrap();
+        assert_eq!(result, Walk::Other);
+        assert!(!actor.flying());
+        if height == 0. {
+            assert_eq!(actor.support.unwrap().body, 1);
+            assert!(actor.velocity.abs_diff_eq(velocity, 1e-9));
+            assert!(
+                actor
+                    .feet
+                    .truncate()
+                    .abs_diff_eq((feet + velocity * crate::DT).truncate(), 1e-9)
+            );
+        } else {
+            assert!(actor.support.is_none());
+            assert!(actor.velocity.abs_diff_eq(gravity * crate::DT, 1e-9));
+        }
+    }
+}
+
+#[test]
+fn unsupported_stride_does_not_qualify_when_cofalling_or_launched() {
+    let gravity = DVec3::NEG_Z * 9.81;
+    let mut actor = Character::new(DVec3::ZERO);
+    actor.support = Some(Support {
+        body: 1,
+        point: DVec3::ZERO,
+        normal: DVec3::Z,
+    });
+    actor.support_load = 80. * 9.81 * crate::DT;
+    let mut body = box_body(1, DVec3::splat(-2.), DVec3::new(2., 2., 0.), 500., false);
+    body.gravity = gravity;
+    let body = std::slice::from_mut(&mut body);
+    let mut broad = BroadPhase::default();
+    let forward = Control {
+        direction: DVec3::X,
+        ..Control::default()
+    };
+    let step = actor
+        .workshop_walk(&mut broad, body, forward, false, gravity)
+        .unwrap();
+    broad.step(body, crate::DT).unwrap();
+    actor.finish_indexed(&mut broad, body).unwrap();
+    assert!(matches!(step, Walk::Striding { .. }));
+    assert!(actor.support.is_none());
+    assert_eq!(actor.departed_edge(step, &broad, body), None);
+    actor.feet.x = 3.;
+    assert_eq!(actor.departed_edge(step, &broad, body), Some(1));
+    actor.velocity.z += 1.;
+    assert_eq!(actor.departed_edge(step, &broad, body), None);
+}
+
+#[test]
+fn workshop_late_jump_does_not_push_the_departed_rigid_body() {
+    let mut actor = Character::new(DVec3::new(3., 0., -0.02));
+    actor.velocity = DVec3::new(4., 1., -0.5);
+    actor.takeoff_velocity = DVec3::new(0., 1., 0.25);
+    let mut deck = box_body(1, DVec3::splat(-2.), DVec3::new(2., 2., 0.), 500., false);
+    deck.linear = actor.takeoff_velocity;
+    let gravity = DVec3::NEG_Z * 9.81;
+    let jump = Control {
+        jump: true,
+        ..Control::default()
+    };
+    let result = actor
+        .workshop_walk(
+            &mut BroadPhase::default(),
+            std::slice::from_mut(&mut deck),
+            jump,
+            true,
+            gravity,
+        )
+        .unwrap();
+    assert_eq!(result, Walk::Jumped);
+    assert!(actor.support.is_none());
+    assert_eq!(deck.linear, DVec3::new(0., 1., 0.25));
+    assert_eq!(deck.angular, DVec3::ZERO);
+    assert!(
+        actor
+            .velocity
+            .abs_diff_eq(DVec3::new(4., 1., 4.95) + gravity * crate::DT, 1e-9)
+    );
+}
+
+#[test]
 fn dynamic_platform_receives_reaction_and_can_support_character() {
     let mut c = Character::new(DVec3::new(0.0, 0.0, 0.2));
     let mut b = [box_body(

@@ -1,6 +1,6 @@
 use super::{
     Command, Control, Health, HealthCheck, LogicWorld, Outcome, SpatialId, SpatialSnapshot,
-    TractorInput, TransactionId,
+    TractorInput, TransactionId, WorkshopControl,
 };
 use isleward_physics::HZ;
 use std::{
@@ -36,24 +36,53 @@ pub struct Receipt {
 type Inbox = SyncSender<(Instant, Command)>;
 type Mailbox<S> = Arc<Mutex<Option<Publication<S>>>>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Movement {
+    input: WorkshopControl,
+    workshop: bool,
+    reset: bool,
+}
+
+impl From<Control> for Movement {
+    fn from(movement: Control) -> Self {
+        let input = WorkshopControl {
+            movement,
+            ..WorkshopControl::default()
+        };
+        Self {
+            input,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<WorkshopControl> for Movement {
+    fn from(input: WorkshopControl) -> Self {
+        Self {
+            input,
+            workshop: true,
+            reset: false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Controls {
     next: u64,
-    movement: VecDeque<(u64, Control)>,
+    movement: VecDeque<(u64, Movement)>,
     tractor: VecDeque<(u64, TractorInput)>,
 }
 
 impl Controls {
     fn release(&mut self, elapsed: Duration) -> Result<(), String> {
-        let tick = self.target_tick(elapsed);
         self.tool(elapsed, TractorInput::Release)?;
-        if let Some((at, intent)) = self.movement.back_mut()
-            && *at == tick
-        {
-            *intent = Control::default();
-            return Ok(());
-        }
-        self.record(elapsed, Control::default())
+        self.record(
+            elapsed,
+            Movement {
+                reset: true,
+                ..Movement::default()
+            },
+        )
     }
 
     fn target_tick(&self, elapsed: Duration) -> u64 {
@@ -61,16 +90,22 @@ impl Controls {
         self.next.max(floor + u64::from(elapsed > boundary(floor)))
     }
 
-    fn record(&mut self, elapsed: Duration, mut intent: Control) -> Result<(), String> {
+    fn record(&mut self, elapsed: Duration, intent: impl Into<Movement>) -> Result<(), String> {
+        let mut intent = intent.into();
         let tick = self.target_tick(elapsed);
         if let Some((last, previous)) = self.movement.back_mut() {
             if *last == tick {
-                intent.jump |= previous.jump;
+                if !intent.reset {
+                    intent.input.movement.jump |= previous.input.movement.jump;
+                    intent.reset = previous.reset;
+                }
                 *previous = intent;
                 return Ok(());
             }
-            if !intent.jump && previous.direction == intent.direction && previous.run == intent.run
-            {
+            let mut held = *previous;
+            held.input.movement.jump = false;
+            held.reset = false;
+            if intent == held {
                 return Ok(());
             }
         }
@@ -101,7 +136,7 @@ impl Controls {
         Ok(tick)
     }
 
-    fn consume(&mut self, tick: u64) -> Option<Control> {
+    fn consume(&mut self, tick: u64) -> Option<Movement> {
         self.movement
             .pop_front_if(|(at, _)| *at <= tick)
             .map(|(_, input)| input)
@@ -109,8 +144,15 @@ impl Controls {
 
     fn deliver(&mut self, tick: u64, world: &mut LogicWorld) {
         self.next = tick + 1;
-        if let Some(control) = self.consume(tick) {
-            world.control(control);
+        if let Some(sample) = self.consume(tick) {
+            if sample.reset {
+                world.release_workshop_control();
+            }
+            if sample.workshop {
+                world.workshop_control(sample.input);
+            } else {
+                world.control(sample.input.movement);
+            }
         }
         while let Some((_, input)) = self.tractor.pop_front_if(|(at, _)| *at <= tick) {
             world.tractor(input);
@@ -232,7 +274,15 @@ impl<S> Realtime<S> {
     }
 
     pub fn control(&self, input: Control) -> Result<(), String> {
-        if !input.direction.is_finite() {
+        self.movement(input.into())
+    }
+
+    pub fn workshop_control(&self, input: WorkshopControl) -> Result<(), String> {
+        self.movement(input.into())
+    }
+
+    fn movement(&self, input: Movement) -> Result<(), String> {
+        if !input.input.movement.direction.is_finite() {
             return Err("invalid movement direction".into());
         }
         self.controls
@@ -346,8 +396,11 @@ mod tests {
             .record(boundary(1) + Duration::from_nanos(1), Control::default())
             .unwrap();
         assert_eq!(pending.consume(0), None);
-        assert_eq!(pending.consume(1), Some(Control { jump: true, ..turn }));
-        assert_eq!(pending.consume(2), Some(Control::default()));
+        assert_eq!(
+            pending.consume(1),
+            Some(Control { jump: true, ..turn }.into())
+        );
+        assert_eq!(pending.consume(2), Some(Control::default().into()));
         assert_eq!(pending.consume(3), None);
     }
 
@@ -362,9 +415,66 @@ mod tests {
         pending.record(boundary(1), moving).unwrap();
         pending.record(boundary(2), moving).unwrap();
         pending.release(boundary(2)).unwrap();
-        assert_eq!(pending.consume(1), Some(moving));
-        assert_eq!(pending.consume(2), Some(Control::default()));
+        assert_eq!(pending.consume(1), Some(moving.into()));
+        assert_eq!(
+            pending.consume(2),
+            Some(Movement {
+                reset: true,
+                ..Movement::default()
+            })
+        );
         assert_eq!(pending.consume(3), None);
+    }
+
+    #[test]
+    fn workshop_taps_merge_once_per_tick_and_release_clears_double_tap_history() {
+        let tap = WorkshopControl {
+            movement: Control {
+                jump: true,
+                ..Control::default()
+            },
+            ..WorkshopControl::default()
+        };
+        let mut controls = Controls::default();
+        let mut world = LogicWorld::default();
+        world.spawn_player(glam::DVec3::ZERO).unwrap();
+        for _ in 0..4 {
+            controls.record(boundary(0), tap).unwrap();
+            controls
+                .record(boundary(0), WorkshopControl::default())
+                .unwrap();
+        }
+        assert_eq!(controls.movement.len(), 1);
+        controls.deliver(0, &mut world);
+        world.step([]).unwrap();
+        assert!(!world.player().unwrap().flying());
+        controls.release(boundary(1)).unwrap();
+        controls.record(boundary(1), tap).unwrap();
+        controls.deliver(1, &mut world);
+        world.step([]).unwrap();
+        assert!(!world.player().unwrap().flying());
+        controls.record(boundary(2), tap).unwrap();
+        controls
+            .record(
+                boundary(2),
+                WorkshopControl {
+                    jump_held: true,
+                    ..WorkshopControl::default()
+                },
+            )
+            .unwrap();
+        controls.deliver(2, &mut world);
+        world.step([]).unwrap();
+        let ascending = world.player().unwrap();
+        assert!(ascending.flying());
+        assert_eq!(ascending.velocity.z, 3.5);
+        controls.release(boundary(3)).unwrap();
+        controls.deliver(3, &mut world);
+        world.step([]).unwrap();
+        let stopped = world.player().unwrap();
+        assert!(stopped.flying());
+        assert_eq!(stopped.feet, ascending.feet);
+        assert_eq!(stopped.velocity, glam::DVec3::ZERO);
     }
 
     #[test]

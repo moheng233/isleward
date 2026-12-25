@@ -62,9 +62,16 @@ fn settle(h: &mut Workshop, id: SpatialId, action: Action, count: usize) -> Game
     Ok(())
 }
 
-fn drag(h: &mut Workshop, id: SpatialId, tool: Tool, r: Region, normal: IVec3) -> GameResult {
-    let placing = tool == Tool::Place;
-    h.brush.tool = tool;
+fn drag(h: &mut Workshop, id: SpatialId, action: Action, r: Region, normal: IVec3) -> GameResult {
+    let placing = action == Action::Place;
+    h.brush.tool = Tool::Build;
+    h.brush.item = BuildItem::Voxel;
+    h.brush.removing = !placing;
+    h.brush.plane = if normal.z == 0 {
+        Plane::Wall
+    } else {
+        Plane::Floor
+    };
     h.brush.material = usize::from(placing && r == TABLE);
     let offset = if placing { -normal } else { IVec3::ZERO };
     let (axis, _) = brush::mounting_face(normal).unwrap();
@@ -93,19 +100,11 @@ fn drag(h: &mut Workshop, id: SpatialId, tool: Tool, r: Region, normal: IVec3) -
     h.brush.wheel(r.size()[axis] - 1);
     h.begin_input(h.tick + brush::HOLD)?;
     aim(h, id, point(end));
+    h.update_drag();
     assert_eq!(h.brush.owner(), Some(id));
     assert_eq!(h.preview().area, Some(r));
     h.release()?;
-    settle(
-        h,
-        id,
-        if placing {
-            Action::Place
-        } else {
-            Action::Dismantle
-        },
-        r.volume() as usize,
-    )
+    settle(h, id, action, r.volume() as usize)
 }
 
 fn beam(x: i32) -> Region {
@@ -215,12 +214,13 @@ fn scenario(
     support(&h, island);
     capture(&mut h, "00-start", focus)?;
     for x in [TABLE.lo.x, TABLE.hi.x] {
-        drag(&mut h, island, Tool::Place, beam(x), IVec3::Z)?;
+        drag(&mut h, island, Action::Place, beam(x), IVec3::Z)?;
     }
     capture(&mut h, "01-beams", focus)?;
-    drag(&mut h, island, Tool::Place, TABLE, IVec3::Z)?;
+    drag(&mut h, island, Action::Place, TABLE, IVec3::Z)?;
     h.begin_input(h.tick + 1)?;
-    h.brush.tool = Tool::Part;
+    h.brush.tool = Tool::Build;
+    h.brush.item = BuildItem::Part;
     h.parts.choose(fittings::Kind::Cargo);
     aim(&mut h, island, CARGO.as_dvec3() + DVec3::new(0.5, 0.5, 0.));
     let command = h
@@ -233,11 +233,23 @@ fn scenario(
     settle(&mut h, island, Action::Place, 1)?;
     let cargo = h.deck().parts.occupant(CARGO).unwrap();
     capture(&mut h, "02-loaded", focus)?;
-    drag(&mut h, island, Tool::Remove, beam(TABLE.lo.x), IVec3::NEG_Y)?;
+    drag(
+        &mut h,
+        island,
+        Action::Dismantle,
+        beam(TABLE.lo.x),
+        IVec3::NEG_Y,
+    )?;
     assert_eq!(h.deck().family_size(), 1);
     assert!(h.deck().parts.get(cargo).is_some());
     capture(&mut h, "03-first-cut", focus)?;
-    drag(&mut h, island, Tool::Remove, beam(TABLE.hi.x), IVec3::NEG_Y)?;
+    drag(
+        &mut h,
+        island,
+        Action::Dismantle,
+        beam(TABLE.hi.x),
+        IVec3::NEG_Y,
+    )?;
     assert_eq!(h.deck().family_size(), 2);
     let platform = h
         .states
@@ -291,7 +303,7 @@ fn scenario(
         lo: IVec3::new(CUT, TABLE.lo.y, TABLE.lo.z),
         hi: IVec3::new(CUT, TABLE.hi.y, TABLE.hi.z),
     };
-    drag(&mut h, platform, Tool::Remove, cut, IVec3::Z)?;
+    drag(&mut h, platform, Action::Dismantle, cut, IVec3::Z)?;
     assert_eq!(h.deck().family_size(), 3);
     let strip = h
         .states

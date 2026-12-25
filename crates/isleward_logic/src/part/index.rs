@@ -245,11 +245,15 @@ impl Directory {
 }
 
 pub(crate) fn voxel_overlap(model: &ModelVersion, bounds: CellBox) -> bool {
-    voxel_rows(model, bounds, |_, _| true)
+    voxel_rows(model, Some(bounds), |_, _| true)
 }
 
-pub(crate) fn visit_voxels(model: &ModelVersion, bounds: CellBox, mut visit: impl FnMut(IVec3)) {
-    voxel_rows(model, bounds, |base, mut bits| {
+pub(crate) fn visit_voxels(
+    model: &ModelVersion,
+    bounds: impl Into<Option<CellBox>>,
+    mut visit: impl FnMut(IVec3),
+) {
+    voxel_rows(model, bounds.into(), |base, mut bits| {
         while bits != 0 {
             visit(base + IVec3::X * bits.trailing_zeros() as i32);
             bits &= bits - 1;
@@ -260,14 +264,18 @@ pub(crate) fn visit_voxels(model: &ModelVersion, bounds: CellBox, mut visit: imp
 
 fn voxel_rows(
     model: &ModelVersion,
-    bounds: CellBox,
+    bounds: Option<CellBox>,
     mut visit: impl FnMut(IVec3, u32) -> bool,
 ) -> bool {
     let Some(model_bounds) = model.aabb() else {
         return false;
     };
-    let min = bounds.min.max(model_bounds.min);
-    let max = (bounds.max - IVec3::ONE).min(model_bounds.max);
+    let mut min = model_bounds.min;
+    let mut max = model_bounds.max;
+    if let Some(b) = bounds {
+        min = min.max(b.min);
+        max = max.min(b.max - IVec3::ONE);
+    }
     if !min.cmple(max).all() {
         return false;
     }
@@ -293,7 +301,9 @@ fn voxel_rows(
             })
         })
     };
-    if blocks.count() > MAX_BUCKETS && blocks.count() > model.occupied_blocks() as usize {
+    if bounds.is_none()
+        || (blocks.count() > MAX_BUCKETS && blocks.count() > model.occupied_blocks() as usize)
+    {
         let mut found = false;
         model.for_each_block(|b, slot| found |= !found && blocks.contains(b) && overlaps(b, slot));
         return found;

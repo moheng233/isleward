@@ -243,7 +243,12 @@ impl Workshop {
         } else if key == KeyP && shift(ctx) {
             if self.inspector.settings {
                 self.close_inspector(ctx)?;
-            } else if self.held.is_some() || self.brush.dragging() || self.weld.is_some() {
+            } else if self.held.is_some()
+                || self.replica.is_some()
+                || self.brush.dragging()
+                || self.part_pressed()
+                || self.weld.is_some()
+            {
                 self.notice = Some((self.tick + 90, "请先结束当前操作"));
             } else {
                 self.inspector.resume = self.captured;

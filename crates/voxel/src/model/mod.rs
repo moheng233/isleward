@@ -426,6 +426,13 @@ impl VoxelModel {
         Arc::clone(&self.current)
     }
 
+    pub fn fork(&self) -> Self {
+        Self {
+            current: self.snapshot(),
+            log: VersionLog::new(self.log.capacity),
+        }
+    }
+
     /// 开始**模型级修改事务**：跨区块批量编辑 + 单次发布。
     pub fn begin_edit(&mut self) -> ModelEdit<'_> {
         // 先克隆当前版本（不可变借用结束于语句），再移交 `&mut self`。

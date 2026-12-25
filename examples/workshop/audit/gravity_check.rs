@@ -49,6 +49,20 @@ pub(super) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult 
             assert!(h.held.is_none());
             h.mouse_button_up_event(ctx, Right, 0., 0.)?;
             sight(h);
+            h.press_key(ctx, KeyF, false)?;
+            h.press_key(ctx, KeyF, true)?;
+            assert!(matches!(
+                h.gravity_sight(),
+                Sight::Copying {
+                    blocked: Some(_),
+                    ..
+                }
+            ));
+            h.mouse_button_down_event(ctx, Right, 0., 0.)?;
+            h.mouse_button_up_event(ctx, Right, 0., 0.)?;
+            assert!(h.held.is_none() && h.replica.is_some());
+            h.mouse_button_down_event(ctx, Left, 0., 0.)?;
+            assert!(h.replica.is_none() && load(h).grip.is_none());
             h.mouse_button_down_event(ctx, Right, 0., 0.)?;
             assert!(matches!(h.gravity_sight(), Sight::Pending));
             ctx.mouse.last_wheel_delta = Some(MouseScrollDelta::LineDelta(0., -1.));
@@ -58,7 +72,12 @@ pub(super) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult 
         1 => {
             let grip = load(h).grip.unwrap();
             let from = gravity::PRACTICE + grip.local_point;
-            assert!((from.distance(h.camera.position) - 0.25 - grip.distance).abs() < 1e-5);
+            let range = from.distance(h.camera.position);
+            assert!(
+                (range - 0.25 - grip.distance).abs() < 1e-5,
+                "eye={:?}, point={from:?}, range={range}, grip={grip:?}",
+                h.camera.position
+            );
             assert_eq!(h.brush.tool, Tool::Gravity);
             let forward = h.camera.forward();
             ctx.keyboard.pressed.insert(KeyR);
@@ -80,8 +99,13 @@ pub(super) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult 
         }
         71 => {
             assert!(load(h).grip.is_some());
+            h.press_key(ctx, KeyX, false)?;
+            assert!(matches!(h.gravity_sight(), Sight::Deleting { .. }));
+            h.mouse_button_down_event(ctx, Left, 0., 0.)?;
+            assert!(matches!(h.gravity_sight(), Sight::Holding { .. }));
+            h.press_key(ctx, KeyX, false)?;
             h.press_key(ctx, KeyB, false)?;
-            assert_eq!(h.brush.tool, Tool::Part);
+            assert_eq!(h.brush.tool, Tool::Build);
             assert!(h.held.is_none());
         }
         72 => {
@@ -127,12 +151,110 @@ pub(super) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult 
             h.press_key(ctx, KeyQ, false)?;
             assert_eq!(h.brush.tool, Tool::Hand);
             println!(
-                "workshop gravity check passed: fixed deck rejected, grab, reel, rotate, drop, B/F4/focus release, push, wheel and Q"
+                "workshop gravity check passed: fixed deck rejected, copy collision, cancel copy/delete, grab, reel, rotate, drop, B/F4/focus release, push, wheel and Q"
             );
             ctx.request_quit();
         }
         _ => (),
     }
+    Ok(())
+}
+
+pub(super) fn objects(
+    h: &mut Workshop,
+    draw: &mut impl FnMut(&mut Workshop, &str) -> GameResult,
+) -> GameResult {
+    let original = load(h);
+    let (source, pose, revision) = (original.id, original.pose, original.structure_revision);
+    let key = original.parts.iter().next().unwrap().key();
+    h.brush.tool = Tool::Gravity;
+    sight(h);
+    h.toggle_replica();
+    assert!(matches!(
+        h.gravity_sight(),
+        Sight::Copying {
+            blocked: Some(_),
+            ..
+        }
+    ));
+    h.start_grab()?;
+    assert_eq!(load(h).id, source);
+    draw(h, "copy-blocked")?;
+
+    h.rotate_held(60., 0.)?;
+    h.reel_held(2)?;
+    let mut copies = Vec::new();
+    for x in [-0.24, -1.15] {
+        h.camera
+            .look_at(h.camera.position + DVec3::new(x, 1., -0.07));
+        h.refresh_replica();
+        assert!(matches!(
+            h.gravity_sight(),
+            Sight::Copying { blocked: None, .. }
+        ));
+        draw(
+            h,
+            if copies.is_empty() {
+                "copy-preview"
+            } else {
+                "copy-repeat"
+            },
+        )?;
+        h.start_grab()?;
+        assert!(h.held.is_none() && h.replica.is_some());
+        let duplicate = h
+            .states
+            .iter()
+            .find(|s| s.free_mass.is_some() && s.id != source && !copies.contains(&s.id))
+            .expect("new entity from the same sample");
+        assert_eq!(duplicate.voxels.occupied_voxels(), 288);
+        assert_eq!(duplicate.parts.len(), 1);
+        assert!(duplicate.parts.get(key).is_none());
+        assert!((duplicate.pose.rotation.to_scaled_axis().z + 0.36).abs() < 1e-5);
+        copies.push(duplicate.id);
+        assert_eq!(part_count(h), 142 + copies.len());
+    }
+    h.launch_held()?;
+    assert!(h.replica.is_none() && h.held.is_none());
+    for id in copies {
+        let body = h.states.iter().find(|s| s.id == id).unwrap();
+        h.camera.look_at(body.pose.point(DVec3::Z * 0.375));
+        assert_eq!(h.hit().unwrap().0.id, id);
+        h.start_grab()?;
+        h.advance(h.tick + 1)?;
+        h.begin_delete();
+        h.advance(h.tick + 47)?;
+        h.advance_delete()?;
+        assert!(matches!(
+            h.gravity_sight(),
+            Sight::Deleting {
+                cells: 288,
+                parts: 1,
+                ..
+            }
+        ));
+        h.cancel_delete();
+        h.advance(h.tick + 1)?;
+        h.advance_delete()?;
+        assert!(matches!(h.gravity_sight(), Sight::Holding { .. }));
+        h.begin_delete();
+        h.advance(h.tick + 24)?;
+        if part_count(h) == 144 {
+            draw(h, "delete-half")?;
+        }
+        h.advance(h.tick + 24)?;
+        h.advance_delete()?;
+        h.drop_held()?;
+        assert!(h.states.iter().all(|s| s.id != id));
+    }
+    assert_eq!(part_count(h), 142);
+    assert_eq!(load(h).id, source);
+    assert_eq!(load(h).structure_revision, revision);
+    assert_eq!(load(h).pose, pose);
+    assert!(load(h).parts.get(key).is_some());
+    println!(
+        "workshop object replay passed: two independent copies, delete cancelled at 47 and accepted at 48 ticks, original unchanged"
+    );
     Ok(())
 }
 

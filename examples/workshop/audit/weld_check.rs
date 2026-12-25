@@ -46,7 +46,7 @@ pub(super) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult 
             sight(h, true, DECK, IVec3::Z);
             click(h, ctx, MouseButton::Right)?;
             assert!(h.weld.is_none());
-            // The window's walk and jump finish on the other side of the crate.
+            // Fly past the crate before selecting its far face.
             sight(h, false, IVec3::new(-2, 2, 3), IVec3::Y);
             click(h, ctx, MouseButton::Right)?;
             assert_eq!(h.weld.as_ref().unwrap().source.entity, load(h).id);
@@ -108,7 +108,8 @@ pub(super) fn replay(
     h.advance(h.tick + 20)?;
     h.follow_player();
     h.captured = true;
-    h.brush.tool = Tool::Part;
+    h.brush.tool = Tool::Build;
+    h.brush.item = BuildItem::Part;
     h.parts.choose(fittings::Kind::Cargo);
     let top = IVec3::new(-1, 0, 5);
     sight(h, false, top, IVec3::Z);
@@ -121,6 +122,7 @@ pub(super) fn replay(
     assert_eq!(load(h).parts.get(key).unwrap().support(), Some(top));
     assert_eq!(part_count(h), 142);
 
+    gravity_check::objects(h, &mut draw)?;
     h.brush.tool = Tool::Weld;
     sight(h, false, SOURCE, IVec3::NEG_Y);
     draw(h, "00-source")?;

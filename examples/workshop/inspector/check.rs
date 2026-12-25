@@ -178,7 +178,7 @@ pub(in crate::workshop) fn replay(
     draw(h, "08-all-layers")?;
     h.menu = true;
     h.captured = false;
-    h.brush.tool = crate::workshop::Tool::Place;
+    h.brush.tool = crate::workshop::Tool::Build;
     draw(h, "09-library")?;
     Ok(())
 }

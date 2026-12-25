@@ -4,11 +4,14 @@ use crate::part::{MeterBox, PartChange, ResolvedPlacement};
 use isleward_physics::{
     Body, CELL, Collider, DT, Mass,
     broad_phase::{BroadPhase, LocalTree},
+    character::Walk,
     geometry::{Geometry, cell_colliders},
     solver,
     topology::Topology,
 };
 
+mod movement;
+pub mod objects;
 mod scene;
 mod split;
 #[cfg(test)]
@@ -23,7 +26,8 @@ pub(super) struct Physics {
     pub(super) family_sizes: BTreeMap<SpatialId, usize>,
     pub(super) tractor: tractor::Tractor,
     broad: BroadPhase,
-    input: Control,
+    input: WorkshopControl,
+    workshop: Option<movement::Movement>,
     balanced: bool,
     pub(super) contact_debug: bool,
     pub(super) contact_frame: Option<Arc<super::debug::ContactFrame>>,
@@ -389,11 +393,6 @@ impl LogicWorld {
         self.physics.player
     }
 
-    pub fn control(&mut self, mut input: Control) {
-        input.jump |= self.physics.input.jump;
-        self.physics.input = input;
-    }
-
     fn field_at(&self, point: DVec3) -> Option<&Body> {
         self.physics.projection.field_at(point)
     }
@@ -421,16 +420,11 @@ impl LogicWorld {
             .collect();
         let mut actor = self.physics.player;
         let grip = self.physics.tractor.apply(self, &mut bodies);
-        if let Some(player) = actor.as_mut() {
-            let gravity = self.gravity(player.feet);
-            player.step_indexed(
-                &mut self.physics.broad,
-                &mut bodies,
-                self.physics.input,
-                gravity,
-                DT,
-            )?;
-        }
+        let walk = if let Some(player) = actor.as_mut() {
+            self.move_player(player, &mut bodies)?
+        } else {
+            Walk::Other
+        };
         let AdvanceResult {
             contacts: contact_step,
             skipped_motion,
@@ -438,8 +432,9 @@ impl LogicWorld {
         if skipped_motion.is_none() {
             self.physics.contact_source_tick = Some(self.next_tick);
         }
-        if let Some(player) = actor.as_mut() {
+        if let Some(player) = actor.as_mut().filter(|p| !p.flying()) {
             player.finish_indexed(&mut self.physics.broad, &mut bodies)?;
+            self.record_footing(player, walk, &bodies);
             if player
                 .support
                 .is_some_and(|s| bodies.iter().any(|b| !b.prescribed && b.id == s.body))
@@ -447,7 +442,7 @@ impl LogicWorld {
                 self.physics.balanced = false;
             }
         }
-        self.physics.input.jump = false;
+        self.physics.input.movement.jump = false;
         self.physics.tractor.finish(grip, actor);
         self.physics.player = actor;
         for body in bodies {

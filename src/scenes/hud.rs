@@ -102,10 +102,14 @@ impl<'a> Canvas<'a> {
 }
 
 pub fn title(c: &mut Canvas, accent: Color, active: usize, order_top: f32) {
+    mode_title(c, accent, active, order_top, "自由建造");
+}
+
+pub fn mode_title(c: &mut Canvas, accent: Color, active: usize, order_top: f32, mode: &str) {
     c.rect([22., 22., 235., 40.], INK, 7.);
     c.rect([35., 34., 5., 16.], accent, 2.);
     c.text(50., 42., 19., WHITE, "体素工坊");
-    c.text(158., 42., 16., TEAL, "自由建造");
+    c.text(158., 42., 16., TEAL, mode);
     if active > 0 {
         c.rect([22., order_top, 235., 32.], INK, 6.);
         c.text(
@@ -122,7 +126,7 @@ pub fn flight_hint(c: &mut Canvas) {
     let x = c.view.w / 2.;
     let y = c.view.h / 2.;
     c.rect([x - 219., y - 40., 438., 80.], INK, 10.);
-    c.center(x, y - 15., 20., TEAL, "单击左键进入飞行模式");
+    c.center(x, y - 15., 20., TEAL, "单击左键操控自由相机");
     c.center(
         x,
         y + 15.,
@@ -137,16 +141,17 @@ pub fn tool_strip(
     help: &str,
     selected: usize,
     count: usize,
-    placement: (Shape, u8),
+    placement: impl Into<Option<(Shape, u8)>>,
     accent: Color,
 ) {
-    const NAMES: [&str; 6] = ["空手", "放置", "拆除", "部件", "重力枪", "焊枪"];
+    const TOOLS: [(&str, &str); 4] = [("/", "空手"), ("B", "建造"), ("Q", "重力枪"), ("E", "焊枪")];
+    let placement = placement.into();
     let x = c.view.w / 2.;
     let bar = c.view.h - 78.;
     let width = count as f32 * 144. + 6.;
     c.banner(bar - 24., width, 15., MUTED, help);
     c.rect([x - width / 2., bar, width, 54.], INK, 10.);
-    for (i, title) in NAMES[..count].iter().enumerate() {
+    for (i, &(key, title)) in TOOLS[..count].iter().enumerate() {
         let left = x - width / 2. + 7. + i as f32 * 144.;
         let selected = i == selected;
         c.rect(
@@ -155,23 +160,15 @@ pub fn tool_strip(
             6.,
         );
         let tint = if selected { INK } else { MUTED };
-        if i == 1 {
-            c.material_icon(left + 18., bar + 8., 38., placement.0, placement.1);
+        if i == 1
+            && let Some((shape, slot)) = placement
+        {
+            c.material_icon(left + 6., bar + 8., 38., shape, slot);
+            c.center(left + 57., bar + 27., 17., tint, key);
+            c.center(left + 97., bar + 27., 18., tint, title);
         } else {
-            c.center(
-                left + 37.,
-                bar + 27.,
-                22.,
-                tint,
-                match i {
-                    0 => "/",
-                    3 => "B",
-                    4 => "Q",
-                    5 => "E",
-                    _ => "−",
-                },
-            );
+            c.center(left + 37., bar + 27., 22., tint, key);
+            c.center(left + 86., bar + 27., 18., tint, title);
         }
-        c.center(left + 86., bar + 27., 18., tint, title);
     }
 }

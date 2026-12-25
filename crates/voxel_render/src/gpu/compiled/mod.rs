@@ -20,6 +20,7 @@ use voxel::{VoxelModel, model::ModelVersion};
 use super::{GBuffer, material::Material, scene_shared::mesh::MeshCompiler};
 pub use build::StreamPlan;
 use build::{BuildContext, DrawPageKey, PendingPage, ResidentPage, Workspace};
+pub use draw::PreviewParent;
 use draw::{Draw, EntityDraw, FrameTransform};
 
 const GEOMETRY_BUDGET: u64 = 256 << 20;
@@ -638,6 +639,10 @@ impl GpuScene {
 
     pub fn parent_layout(&self) -> &wgpu::BindGroupLayout {
         self.draw.parent_layout()
+    }
+
+    pub fn preview_parent(&self) -> PreviewParent {
+        self.draw.preview_parent()
     }
 
     pub fn parent_binding(&self, id: LogicalEntityId) -> Option<&wgpu::BindGroup> {

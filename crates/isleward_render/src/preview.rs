@@ -1,7 +1,7 @@
 use crate::compositor::Item;
 use glam::{DMat4, DVec3, IVec3, Vec3};
 use isleward_logic::{
-    logic::{Pose, SpatialId},
+    logic::{Pose, SpatialId, SpatialSnapshot},
     part::{CellBox, PartInstance, ResolvedPlacement},
     placement::{Action, Animation, Change},
 };
@@ -68,6 +68,80 @@ pub struct VoxelPreview<'a> {
     pub selection: Option<Selection>,
 }
 
+struct ShellCell {
+    position: IVec3,
+    shape: u8,
+    neighbors: [u16; 3],
+    color: [f32; 3],
+}
+
+pub struct StructureGhost {
+    source: SpatialId,
+    shell: Vec<ShellCell>,
+    parts: Vec<PartInstance>,
+}
+
+impl StructureGhost {
+    pub fn new(source: &SpatialSnapshot, palette: &[[f32; 3]; 256]) -> Self {
+        let mut shell = Vec::new();
+        source.visit_occupied_voxels(|position, symbol| {
+            let at = |offset| {
+                position
+                    .checked_add(offset)
+                    .map_or(0, |p| source.voxels.symbol_at(p).shape())
+            };
+            let neighbors = IVec3::AXES.map(|axis| u16::from_le_bytes([at(-axis), at(axis)]));
+            let shape = symbol.shape();
+            // Keep interior neighbours in the shell's face masks, including every partial shape.
+            if shape == Shape::Full.as_u8() && neighbors == [0x0101; 3] {
+                return;
+            }
+            shell.push(ShellCell {
+                position,
+                shape,
+                neighbors,
+                color: palette[symbol.material() as usize],
+            });
+        });
+        Self {
+            source: source.id,
+            shell,
+            parts: source.parts.iter().cloned().collect(),
+        }
+    }
+
+    pub fn preview(&self, pose: Pose, intent: PartIntent) -> PartPreview<'_> {
+        let mut result =
+            PartPreview::frames(pose, &[], intent).with_instances(self.source, &self.parts);
+        result.shell = &self.shell;
+        result
+    }
+}
+
+pub(crate) struct ShellPage<'a> {
+    pose: Pose,
+    blocked: bool,
+    cells: &'a [ShellCell],
+}
+
+impl ShellPage<'_> {
+    pub(crate) fn encode(&self, eye: DVec3, projection: DMat4, data: &mut Vec<Item>) -> Range<u32> {
+        let local = LocalView::push(self.pose, eye, projection, data);
+        let first = data.len() as u32;
+        data.extend(self.cells.iter().map(|c| {
+            let color = if self.blocked {
+                [1., 0.018, 0.036]
+            } else {
+                c.color
+            };
+            let mut item = local.bounds(c.position, Vec3::ONE, color, c.shape, 2.);
+            item[3][..3].copy_from_slice(&c.neighbors.map(f32::from));
+            item
+        }));
+        first..data.len() as u32
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartIntent {
     Place,
@@ -87,6 +161,7 @@ pub struct PartPreview<'a> {
     pub intent: PartIntent,
     pub model: Option<PreviewModel<'a>>,
     pub(crate) instances: Option<(SpatialId, &'a [PartInstance])>,
+    shell: &'a [ShellCell],
     pub anchor: Option<IVec3>,
     pub occupied: &'a [IVec3],
     pub reserved: &'a [IVec3],
@@ -141,6 +216,7 @@ impl<'a> PartPreview<'a> {
             intent,
             model: None,
             instances: None,
+            shell: &[],
             anchor: None,
             occupied: &[],
             reserved: &[],
@@ -151,6 +227,14 @@ impl<'a> PartPreview<'a> {
     pub fn with_instances(mut self, parent: SpatialId, instances: &'a [PartInstance]) -> Self {
         self.instances = (!instances.is_empty()).then_some((parent, instances));
         self
+    }
+
+    pub(crate) fn shell_pages(&self, capacity: usize) -> impl Iterator<Item = ShellPage<'_>> {
+        self.shell.chunks(capacity - 1).map(|cells| ShellPage {
+            pose: self.pose,
+            blocked: self.intent == PartIntent::Blocked,
+            cells,
+        })
     }
 
     pub(crate) fn encode(
@@ -394,6 +478,70 @@ mod tests {
             1..28
         );
         assert_eq!(data[14][3][0], 1. + 256. * slope.as_u8() as f32);
+    }
+
+    #[test]
+    fn structure_shell_keeps_partial_neighbors_and_matches_cell_preview_across_pages() {
+        use isleward_logic::logic::LogicWorld;
+        use voxel::{Symbol, VoxelModel};
+
+        let slope = Shape::solids()
+            .into_iter()
+            .find(|s| *s != Shape::Full)
+            .unwrap();
+        let pose = Pose {
+            translation: DVec3::new(7., 4., -8.),
+            rotation: glam::DQuat::from_rotation_x(0.45),
+        };
+        let eye = DVec3::new(1., 0.2, -1.);
+        let mut palette = [[0.; 3]; 256];
+        palette[22] = [0.1, 0.6, 0.9];
+        palette[23] = [0.4, 0.6, 0.2];
+        for (adjacent, visible) in [(Shape::Full, 26), (slope, 27)] {
+            let mut model = VoxelModel::empty();
+            let mut edit = model.begin_edit();
+            edit.fill(-IVec3::ONE, IVec3::ONE, Symbol::cube(22))
+                .unwrap();
+            edit.set(IVec3::X, Symbol::from_geometry(adjacent.as_u8(), 23))
+                .unwrap();
+            edit.publish();
+            let mut world = LogicWorld::default();
+            let id = world.spawn(model, Pose::IDENTITY).unwrap();
+            let source = world.snapshot(id).unwrap();
+            let image = StructureGhost::new(&source, &palette);
+            assert_eq!(image.shell.len(), visible);
+            for intent in [PartIntent::Place, PartIntent::Blocked] {
+                let mut reference = VoxelPreview {
+                    pose,
+                    animations: vec![],
+                    ghosts: vec![],
+                    selection: None,
+                };
+                source.visit_occupied_voxels(|cell, symbol| {
+                    reference.ghosts.push(Ghost {
+                        cell,
+                        shape: symbol.state().geometry(),
+                        color: if intent == PartIntent::Blocked {
+                            [1., 0.018, 0.036]
+                        } else {
+                            palette[symbol.material() as usize]
+                        },
+                    });
+                });
+                let mut expected = Vec::new();
+                reference.encode(eye, DMat4::IDENTITY, &mut expected);
+                let mut actual = Vec::new();
+                for page in image.preview(pose, intent).shell_pages(5) {
+                    let mut data = Vec::new();
+                    let draw = page.encode(eye, DMat4::IDENTITY, &mut data);
+                    assert_eq!(draw, 1..data.len() as u32);
+                    assert!(data.len() <= 5);
+                    assert_eq!(data[0], expected[0]);
+                    actual.extend_from_slice(&data[1..]);
+                }
+                assert_eq!(actual, expected[1..]);
+            }
+        }
     }
 
     #[test]

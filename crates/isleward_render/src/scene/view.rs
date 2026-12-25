@@ -7,7 +7,8 @@ use crate::{
     parts::{GhostView, ScanView},
     preview::{PartPreview, PlacementGrid, VoxelPreview},
 };
-use bootstarp_render::{BootError, GameResult, profile::GpuTrack};
+use bootstarp_render::{BootError, GameResult, profile::GpuTrack, scene::RigidPose};
+use voxel_render::gpu::compiled::PreviewParent;
 
 #[derive(Default)]
 pub struct OverlayFrame<'a> {
@@ -21,6 +22,7 @@ pub struct RenderView {
     pub view: SceneView,
     overlay: Overlay,
     ghost: Option<GhostView>,
+    ghost_parent: Option<PreviewParent>,
     scans: ScanView,
     format: wgpu::TextureFormat,
     track: GpuTrack,
@@ -39,6 +41,7 @@ impl RenderView {
             view: SceneView::new_with_aa(device, format, w, h, aa),
             overlay: Overlay::new(device, format),
             ghost: None,
+            ghost_parent: None,
             scans: ScanView::default(),
             format,
             track: GpuTrack::default(),
@@ -94,15 +97,30 @@ impl RenderView {
         let projection = camera
             .view_projection()
             .ok_or_else(|| BootError::Generic("empty viewport".into()))?;
-        let ghosts = overlays
-            .part
-            .as_ref()
-            .map(|p| {
-                scene
-                    .assets
-                    .ghosts(p, |id| scene.preview_parent_binding(id))
+        let ghosts = if let Some(p) = &overlays.part {
+            // A replica shares the source's assets but not its published pose.
+            let mut detached = None;
+            if let Some((id, _)) = p.instances
+                && let Some(parent) = scene.active.get(&id)
+                && (parent.pose.translation() != p.pose.translation
+                    || parent.pose.rotation() != p.pose.rotation)
+            {
+                let pose = RigidPose::new(p.pose.translation, p.pose.rotation)
+                    .map_err(|_| BootError::Generic("invalid preview pose".into()))?;
+                let binding = self
+                    .ghost_parent
+                    .get_or_insert_with(|| scene.voxels.preview_parent())
+                    .update(queue, pose, camera.position, projection)
+                    .map_err(|e| BootError::Generic(e.to_string()))?;
+                detached = Some((id, binding));
+            }
+            scene.assets.ghosts(p, |id| match detached {
+                Some((target, binding)) if target == id => Some(binding),
+                _ => scene.preview_parent_binding(id),
             })
-            .unwrap_or_default();
+        } else {
+            Default::default()
+        };
         {
             bootstarp_render::profile_zone!("RenderView.PrepareOverlay");
             self.scans

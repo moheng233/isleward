@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(super) struct Feedback {
-    submitted: VecDeque<bool>,
+    submitted: VecDeque<Option<&'static str>>,
     pending: Vec<TransactionId>,
 }
 
@@ -22,20 +22,25 @@ impl Feedback {
         command: impl Into<Command>,
     ) -> GameResult<bool> {
         let command = command.into();
-        let weld = matches!(command, Command::Weld(_));
+        let message = match command {
+            Command::Weld(_) => Some("正在焊接"),
+            Command::Object(crate::logic::ObjectCommand::Copy { .. }) => Some("已放置副本"),
+            Command::Object(crate::logic::ObjectCommand::Delete { .. }) => Some("已删除整个结构"),
+            _ => None,
+        };
         let queued = live.submit(command).map_err(BootError::Generic)?;
         if queued {
-            self.submitted.push_back(weld);
+            self.submitted.push_back(message);
         }
         Ok(queued)
     }
 
-    pub fn receive(&mut self, id: Option<TransactionId>) -> bool {
-        let weld = self.submitted.pop_front().expect("receipt without command");
-        if weld {
+    pub fn receive(&mut self, id: Option<TransactionId>) -> Option<&'static str> {
+        let message = self.submitted.pop_front().expect("receipt without command");
+        if message.is_some() {
             self.pending.extend(id);
         }
-        weld
+        message
     }
 
     pub fn settle(&mut self, outcomes: &[Outcome]) -> Option<&'static str> {

@@ -7,6 +7,7 @@ use isleward_render::{
     PartIntent, PartPreview, PreviewModel,
     preview::{Ghost, PlacementGrid, Selection, VoxelPreview},
 };
+use voxel::model::I3Ops;
 
 pub(super) struct Guidance {
     pub frames: Vec<CellBox>,
@@ -73,6 +74,43 @@ impl Guidance {
         Some(preview)
     }
 
+    fn dismantle(state: &SpatialSnapshot, region: Region) -> Self {
+        let mut result = Self::default();
+        if state.parts.is_empty() {
+            return result;
+        }
+        let bounds = CellBox {
+            min: region.lo,
+            max: region.hi + IVec3::ONE,
+        };
+        let blocks = Region {
+            lo: (region.lo - IVec3::ONE).block(),
+            hi: (region.hi + IVec3::ONE).block(),
+        };
+        let mut affected = std::collections::BTreeSet::new();
+        for block in blocks.cells() {
+            for part in state.parts.in_block(block) {
+                if let Some(cell) = part.support()
+                    && bounds.contains(cell)
+                    && !state.reserved(cell)
+                    && !state.removing(part.key())
+                    && affected.insert(part.key())
+                {
+                    result.unsupported.push(cell);
+                    result.frames.push(part.extent());
+                }
+            }
+        }
+        if !affected.is_empty() {
+            result.intent = PartIntent::Blocked;
+            result.label = Some(format!(
+                "涉及 {} 件部件的支撑，请先拆除部件",
+                affected.len()
+            ));
+        }
+        result
+    }
+
     fn brush(state: &SpatialSnapshot, region: Region, symbol: Symbol) -> Self {
         let mut result = Self::default();
         let bounds = CellBox {
@@ -116,26 +154,28 @@ impl Guidance {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Focus {
-    Part(fittings::PartTool, HitTarget),
+    Part(fittings::PartTool, HitTarget, bool),
     Inspect(PartKey),
     Brush(Region, Symbol),
+    Dismantle(Region),
 }
 
 impl Focus {
     pub fn query(self, state: &SpatialSnapshot, catalog: Option<&fittings::Catalog>) -> Guidance {
         match self {
             Self::Brush(area, symbol) => Guidance::brush(state, area, symbol),
+            Self::Dismantle(area) => Guidance::dismantle(state, area),
             Self::Inspect(key) => {
                 let mut info = Guidance::default();
                 if let Some(part) = state.parts.get(key) {
                     info.frames.push(part.extent());
-                    info.label = Some("请瞄准体素表面".into());
+                    info.label = Some("左键吸取部件    F 切换拆除".into());
                 }
                 info
             }
-            Self::Part(tool, target) => match catalog
+            Self::Part(tool, target, removing) => match catalog
                 .ok_or("部件库不可用")
-                .and_then(|c| tool.aim(c, state, target))
+                .and_then(|c| tool.aim(c, state, target, removing))
             {
                 Ok(aim) => aim.guidance,
                 Err(message) => Guidance {
@@ -194,7 +234,7 @@ pub(super) fn preview<'a>(
     let Some(area) = preview.area else {
         return (voxels, 0);
     };
-    let place = brush.tool == Tool::Place;
+    let place = brush.placing_voxels();
     let too_large = area.volume() > brush::MAX_CELLS;
     let color = if too_large {
         [1., 0.03, 0.02]

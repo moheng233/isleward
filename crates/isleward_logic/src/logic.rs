@@ -13,7 +13,7 @@ pub use isleward_ecs::Scope as WorldId;
 use isleward_ecs::{DueIndex, IdSource};
 pub use isleward_physics::{
     Pose,
-    character::{Character, Control, Support},
+    character::{Character, Control, Support, WorkshopControl},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,6 +28,7 @@ pub mod realtime;
 mod state;
 pub mod weld;
 
+pub use physics::objects::{ObjectCommand, ObjectCopy};
 pub use physics::tractor::{Grip, TractorInput};
 use physics::{Physics, Rigid};
 use state::{CheckQueue, PartState};
@@ -139,6 +140,7 @@ pub struct StructureCommand {
 pub enum Command {
     Brush(EditCommand),
     Structure(StructureCommand),
+    Object(ObjectCommand),
     Weld(weld::WeldCommand),
     Cancel(TransactionId),
 }
@@ -272,6 +274,12 @@ impl SpatialSnapshot {
         self.reservations.active()
     }
 
+    pub fn visit_occupied_voxels(&self, mut visit: impl FnMut(IVec3, Symbol)) {
+        visit_voxels(&self.voxels, None, |cell| {
+            visit(cell, self.voxels.symbol_at(cell))
+        });
+    }
+
     pub fn reserved(&self, cell: IVec3) -> bool {
         self.reservations.reserved(cell)
     }
@@ -354,6 +362,12 @@ impl Default for LogicWorld {
     }
 }
 
+fn valid_pose(pose: Pose) -> bool {
+    pose.translation.is_finite()
+        && pose.rotation.is_finite()
+        && (pose.rotation.length_squared() - 1.).abs() <= 1e-12
+}
+
 impl LogicWorld {
     pub fn set_contact_debug(&mut self, enabled: bool) {
         self.physics.contact_debug = enabled;
@@ -381,38 +395,48 @@ impl LogicWorld {
     }
 
     pub fn spawn(&mut self, voxels: VoxelModel, pose: Pose) -> Result<SpatialId, String> {
-        if !pose.translation.is_finite()
-            || !pose.rotation.is_finite()
-            || (pose.rotation.length_squared() - 1.).abs() > 1e-12
-        {
+        if !valid_pose(pose) {
             return Err("invalid spatial pose".into());
         }
-        // IDs are never recycled, including after a despawn at the same position.
-        self.last_id = self.last_id.checked_add(1).ok_or("spatial id overflow")?;
-        let id = SpatialId {
-            scope: self.ids.scope(),
-            local: self.last_id,
+        let id = self.next_spatial_id()?;
+        let config = Configuration {
+            voxels,
+            ..Configuration::default()
         };
+        self.publish_new(id, config, pose, None);
+        Ok(id)
+    }
+
+    fn next_spatial_id(&self) -> Result<SpatialId, String> {
+        Ok(SpatialId {
+            scope: self.ids.scope(),
+            local: self.last_id.checked_add(1).ok_or("spatial id overflow")?,
+        })
+    }
+
+    fn publish_new(
+        &mut self,
+        id: SpatialId,
+        config: Configuration,
+        pose: Pose,
+        rigid: Option<Rigid>,
+    ) {
+        self.last_id = id.local;
         self.entities.insert(
             id,
             SpatialEntity {
                 family: id,
-                config: Configuration {
-                    voxels,
-                    parts: PartModel::default(),
-                    revision: 0,
-                },
+                config,
                 simulation: Simulation {
                     pose,
                     parts: PartState::default(),
-                    rigid: None,
+                    rigid,
                 },
                 agenda: Agenda::default(),
                 edit_at: None,
             },
         );
         self.physics.publish(id, self.entities.get(&id));
-        Ok(id)
     }
 
     pub fn despawn(&mut self, id: SpatialId) -> bool {
@@ -426,6 +450,7 @@ impl LogicWorld {
         }
         entity.schedule(&mut self.editing, id, None);
         entity.simulation.parts.detach_all(id, &mut self.checks);
+        self.physics.tractor.forget(id);
         self.physics.publish(id, None);
         true
     }
@@ -473,6 +498,7 @@ impl LogicWorld {
         let target = match &command {
             Command::Brush(c) => c.target,
             Command::Structure(c) => c.target,
+            Command::Object(c) => return self.accept_object(*c),
             Command::Weld(c) => return self.accept_weld(*c),
             Command::Cancel(id) => self
                 .entities
@@ -504,7 +530,7 @@ impl LogicWorld {
         let cancelling = matches!(&command, Command::Cancel(_));
         let mut release = None;
         let count = match command {
-            Command::Weld(_) => unreachable!(),
+            Command::Weld(_) | Command::Object(_) => unreachable!(),
             Command::Brush(c) => agenda.request(
                 &entity.config,
                 self.next_tick,
@@ -579,11 +605,17 @@ impl LogicWorld {
         let tick = self.next_tick;
         let next = tick.checked_add(1).ok_or("simulation tick overflow")?;
         let mut outcomes = Vec::new();
+        let mut committed = 0;
         let accepted = commands
             .into_iter()
-            .map(|command| self.accept(command, &mut outcomes))
+            .map(|command| {
+                let accepted = self.accept(command, &mut outcomes)?;
+                if accepted.transaction.is_none() {
+                    committed += accepted.count;
+                }
+                Ok(accepted)
+            })
             .collect();
-        let mut committed = 0;
         let mut visited_structures = 0;
         let mut physical = Vec::new();
         while let Some((at, id)) = self.editing.pop_due(tick) {

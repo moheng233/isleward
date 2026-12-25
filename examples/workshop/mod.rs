@@ -1,6 +1,7 @@
 use crate::{
     logic::{
-        Control, EditCommand, LogicWorld, Pose, SpatialId, SpatialSnapshot, StructureCommand,
+        Command, Control, EditCommand, LogicWorld, Pose, SpatialId, SpatialSnapshot,
+        StructureCommand, WorkshopControl,
         pick::{self, Hit, HitTarget},
         realtime::Realtime,
     },
@@ -16,7 +17,7 @@ use bootstarp_render::{
         window::CursorGrabMode,
     },
 };
-use brush::{Brush, Form, Plane, Preview, Region, Tool};
+use brush::{Brush, BuildItem, Form, Plane, Preview, Region, Tool};
 use glam::{DVec3, IVec3};
 use isleward::scenes::{MATERIALS, scene_materials, yard};
 use isleward_render::{
@@ -33,6 +34,7 @@ use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId, Symbol};
 use voxel::{Shape, VoxelModel};
 mod audit;
 mod brush;
+mod build;
 mod capture;
 mod fittings;
 mod forest;
@@ -234,12 +236,16 @@ struct Workshop {
     trees: Option<tree::Oaks>,
     catalog: Option<fittings::Catalog>,
     parts: fittings::PartTool,
+    part_press: Option<build::PartPress>,
+    library: BuildItem,
     guides: Option<overlay::Cache>,
     driver: Driver,
     deck_id: SpatialId,
     states: Vec<SpatialSnapshot>,
     brush: Brush,
     held: Option<gravity::Handle>,
+    replica: Option<gravity::Replica>,
+    framing: gravity::Framing,
     weld: Option<weld::Selection>,
     weld_feedback: weld::Feedback,
     camera: Camera,
@@ -329,12 +335,16 @@ impl Workshop {
             trees,
             catalog,
             parts: fittings::PartTool::default(),
+            part_press: None,
+            library: BuildItem::Voxel,
             guides: None,
             driver,
             deck_id: id,
             states,
             brush,
             held: None,
+            replica: None,
+            framing: gravity::Framing::default(),
             weld: None,
             weld_feedback: weld::Feedback::default(),
             camera,
@@ -357,7 +367,7 @@ impl Workshop {
         host
     }
     fn home(&mut self) {
-        self.brush.cancel();
+        self.cancel_build();
         if let Some(config) = self.trees.as_ref().and_then(|trees| trees.close_up) {
             tree::Oaks::frame(config, &mut self.camera);
             return;
@@ -365,6 +375,18 @@ impl Workshop {
         self.camera.position = DVec3::new(0.3, -3.75, 1.62);
         self.camera.look_at(DVec3::new(0.03, 0.3, 0.));
     }
+    fn equip(&mut self, tool: Tool) -> GameResult {
+        self.drop_held()?;
+        self.replica = None;
+        self.weld = None;
+        self.cancel_build();
+        self.brush.tool = tool;
+        self.brush.removing = false;
+        self.notice = None;
+        self.scroll = PixelScroll::default();
+        Ok(())
+    }
+
     fn press_key(&mut self, ctx: &Context, key: KeyCode, repeat: bool) -> GameResult {
         if repeat {
             return Ok(());
@@ -372,10 +394,11 @@ impl Workshop {
         if !self.menu && self.inspector_key(ctx, key)? {
             return Ok(());
         }
-        if self.brush.tool == Tool::Place
+        if self.brush.placing_voxels()
+            && matches!(key, KeyCode::KeyR | KeyCode::KeyX | KeyCode::KeyG)
             && self.brush.orientation_key(
                 key,
-                self.captured || self.menu,
+                self.captured || (self.menu && self.library == BuildItem::Voxel),
                 &self.camera,
                 &self.states[self.target_index()],
             )
@@ -389,45 +412,43 @@ impl Workshop {
                 self.grab(ctx, false)?;
             }
             KeyCode::Space if self.captured && !self.debug_camera => self.jump_pending = true,
-            KeyCode::Tab
-                if self.captured && matches!(self.brush.tool, Tool::Place | Tool::Part) =>
-            {
+            KeyCode::Tab if self.captured && self.brush.tool == Tool::Build => {
                 self.grab(ctx, false)?;
+                self.library = self.brush.item;
                 self.menu = true;
             }
-            KeyCode::KeyB if self.captured && self.catalog.is_some() => {
-                self.drop_held()?;
-                self.weld = None;
-                self.brush.cancel();
-                self.brush.tool = Tool::Part;
-                self.parts.removing = false;
-                self.notice = None;
-            }
+            KeyCode::KeyB if self.captured => self.equip(Tool::Build)?,
             KeyCode::KeyQ | KeyCode::KeyE if self.captured && self.brush.physical_tools => {
-                self.drop_held()?;
-                self.weld = None;
-                self.brush.cancel();
                 let tool = if key == KeyCode::KeyQ {
                     Tool::Gravity
                 } else {
                     Tool::Weld
                 };
-                self.brush.tool = if self.brush.tool == tool {
+                self.equip(if self.brush.tool == tool {
                     Tool::Hand
                 } else {
                     tool
-                };
+                })?;
+            }
+            KeyCode::KeyF if self.captured && self.brush.tool == Tool::Build => {
+                self.part_press = None;
+                self.brush.toggle_removal();
                 self.notice = None;
                 self.scroll = PixelScroll::default();
             }
+            KeyCode::KeyF if self.captured && self.brush.tool == Tool::Gravity => {
+                self.toggle_replica();
+            }
+            KeyCode::KeyX if self.captured && self.brush.tool == Tool::Gravity => {
+                self.begin_delete();
+            }
             KeyCode::KeyR if self.brush.tool == Tool::Gravity => {}
             KeyCode::KeyR if self.brush.tool == Tool::Weld => self.turn_weld(),
-            KeyCode::KeyX if self.captured && self.brush.tool == Tool::Part => {
-                self.parts.removing = !self.parts.removing;
-                self.notice = None;
-            }
-            KeyCode::KeyR if self.captured && self.brush.tool == Tool::Part => {
-                if !self.parts.removing {
+            KeyCode::KeyR if self.captured && self.brush.tool == Tool::Build => {
+                if !self.brush.removing
+                    && self.brush.item == BuildItem::Part
+                    && !self.part_pressed()
+                {
                     self.parts.spin = Orientation {
                         spin: self.parts.spin,
                         ..Orientation::default()
@@ -437,13 +458,13 @@ impl Workshop {
                 }
             }
             KeyCode::KeyV
-                if self.captured && matches!(self.brush.tool, Tool::Place | Tool::Remove) =>
+                if self.captured && self.brush.editing_voxels() && !self.part_pressed() =>
             {
                 self.brush.cycle_plane()
             }
             KeyCode::F3 => self.meter = self.meter.is_none().then(performance::Meter::default),
             KeyCode::F4 => {
-                self.brush.cancel();
+                self.cancel_build();
                 self.release_control()?;
                 self.debug_camera = !self.debug_camera;
                 self.notice = Some((
@@ -468,7 +489,7 @@ impl Workshop {
             KeyCode::KeyH
                 if self.trees.as_ref().is_some_and(|o| o.close_up.is_none()) && !self.menu =>
             {
-                self.brush.cancel();
+                self.cancel_build();
                 self.release_control()?;
                 self.debug_camera = true;
                 forest::visit(&mut self.camera);
@@ -476,7 +497,8 @@ impl Workshop {
             KeyCode::KeyT
                 if self.captured
                     && !self.brush.dragging()
-                    && matches!(self.brush.tool, Tool::Hand | Tool::Place | Tool::Remove) =>
+                    && !self.part_pressed()
+                    && matches!(self.brush.tool, Tool::Hand | Tool::Build) =>
             {
                 self.edit_oak()?
             }
@@ -520,31 +542,8 @@ impl Workshop {
     fn part_aim(&self) -> Result<fittings::Aim, &'static str> {
         let catalog = self.catalog.as_ref().ok_or("部件库不可用")?;
         let (state, hit) = self.hit().ok_or("超出操作范围")?;
-        self.parts.aim(catalog, state, hit.target)
-    }
-
-    fn sample_part(&mut self) {
-        let part = pick::pick_scene(
-            &self.states,
-            self.camera.position,
-            self.camera.forward(),
-            16.,
-        )
-        .and_then(|(s, hit)| match hit.target {
-            HitTarget::Part(key) => s.parts.get(key),
-            HitTarget::Voxel { .. } => None,
-        });
-        let sampled = part
-            .zip(self.catalog.as_ref())
-            .is_some_and(|(p, c)| self.parts.sample(c, p));
-        self.notice = Some((
-            self.tick + 50,
-            if sampled {
-                "已吸取部件"
-            } else {
-                "请瞄准部件"
-            },
-        ));
+        self.parts
+            .aim(catalog, state, hit.target, self.brush.removing)
     }
 
     fn edit_oak(&mut self) -> GameResult {
@@ -582,6 +581,21 @@ impl Workshop {
         }
         Ok(())
     }
+    fn submit_object(&mut self, command: Command) -> GameResult {
+        match &mut self.driver {
+            Driver::Live(live) => {
+                if !self.weld_feedback.send(live, command)? {
+                    self.notice = Some((self.tick + 65, "编辑队列已满，请重试"));
+                }
+            }
+            Driver::Replay(world) => {
+                let tick = self.tick.max(world.next_tick());
+                self.replay_tick(tick, Some(command))?;
+            }
+        }
+        Ok(())
+    }
+
     fn reset_meter(&mut self) {
         if let Some(meter) = &mut self.meter {
             *meter = performance::Meter::default();
@@ -590,16 +604,20 @@ impl Workshop {
     fn release_control(&mut self) -> GameResult {
         self.jump_pending = false;
         self.held = None;
+        self.replica = None;
         self.weld = None;
         match &mut self.driver {
             Driver::Live(live) => live.release_control().map_err(BootError::Generic)?,
-            Driver::Replay(world) => world.tractor(crate::logic::TractorInput::Release),
+            Driver::Replay(world) => {
+                world.release_workshop_control();
+                world.tractor(crate::logic::TractorInput::Release);
+            }
         }
         Ok(())
     }
 
     fn grab(&mut self, ctx: &Context, lock: bool) -> GameResult {
-        self.brush.cancel();
+        self.cancel_build();
         self.scroll = PixelScroll::default();
         if !lock {
             self.release_control()?;
@@ -624,18 +642,27 @@ impl Workshop {
         self.camera.look_at(target);
     }
 
-    fn player_control(&self, ctx: &Context) -> Control {
+    fn player_control(&self, ctx: &Context) -> WorkshopControl {
         if self.debug_camera || !self.captured {
-            return Control::default();
+            return WorkshopControl::default();
         }
         let velocity = flight_velocity(self.camera.yaw, |key| ctx.keyboard.is_key_down(key));
         let direction = DVec3::new(velocity.x, velocity.y, 0.).normalize_or_zero();
-        Control {
-            direction,
-            run: ctx.keyboard.is_key_down(KeyCode::ShiftLeft)
-                || ctx.keyboard.is_key_down(KeyCode::ShiftRight),
-            jump: self.jump_pending,
+        WorkshopControl {
+            movement: Control {
+                direction,
+                run: ctx.keyboard.is_key_down(KeyCode::ShiftLeft)
+                    || ctx.keyboard.is_key_down(KeyCode::ShiftRight),
+                jump: self.jump_pending,
+            },
+            jump_held: ctx.keyboard.is_key_down(KeyCode::Space),
+            descend: ctx.keyboard.is_key_down(KeyCode::ControlLeft)
+                || ctx.keyboard.is_key_down(KeyCode::ControlRight),
         }
+    }
+
+    fn flying(&self) -> bool {
+        !self.debug_camera && self.deck().player.is_some_and(|player| player.flying())
     }
 
     fn follow_player(&mut self) {
@@ -673,6 +700,12 @@ impl Workshop {
     fn install(&mut self, states: Vec<SpatialSnapshot>) {
         self.tick = states[0].tick;
         self.brush.physical_tools = states[0].player.is_some();
+        if let Some(player) = states[0].player
+            && player.flight_blocked()
+            && !self.deck().player.is_some_and(|p| p.flight_blocked())
+        {
+            self.notice = Some((self.tick + 90, "空间不足，请移至空旷处再退出飞行"));
+        }
         if let Some(weld) = &self.weld
             && !weld.valid_in(&states)
         {
@@ -771,6 +804,7 @@ impl Workshop {
 
     fn release(&mut self) -> GameResult {
         bootstarp_render::profile_zone!("Workshop.EditRequest");
+        self.update_drag();
         let index = self.target_index();
         let Some(command) = self
             .brush
@@ -825,6 +859,7 @@ impl Workshop {
     ) -> GameResult<wgpu::SubmissionIndex> {
         bootstarp_render::profile_zone!("Workshop.Render");
         self.prepare(d, q)?;
+        self.refresh_replica();
         let weld = (self.captured && self.brush.tool == Tool::Weld).then(|| self.weld_aim());
         let scene = self.renderer.as_ref().unwrap();
         bootstarp_render::profile_plot!(
@@ -842,16 +877,26 @@ impl Workshop {
             let preview = self.preview_at(index);
             let target = &self.states[index];
             let hit = hit.filter(|_| self.captured);
+            let aiming_part = self.part_target(hit.map(|hit| hit.target));
             let sample = hit
-                .filter(|_| matches!(self.brush.tool, Tool::Hand | Tool::Place | Tool::Remove))
+                .filter(|_| self.brush.tool == Tool::Hand || self.brush.editing_voxels())
                 .and_then(|hit| brush::Sample::from_hit(target, hit.target));
             use overlay::Focus;
-            let focus = match (self.brush.tool, preview.area, hit.map(|h| h.target)) {
-                (Tool::Part, _, Some(hit)) => Some(Focus::Part(self.parts, hit)),
-                (Tool::Place, Some(area), _) if area.volume() <= brush::MAX_CELLS => {
+            let focus = match (preview.area, hit.map(|h| h.target)) {
+                (_, Some(hit)) if aiming_part => {
+                    Some(Focus::Part(self.parts, hit, self.brush.removing))
+                }
+                (Some(area), _) if self.brush.removing && area.volume() <= brush::MAX_CELLS => {
+                    Some(Focus::Dismantle(area))
+                }
+                (Some(area), _)
+                    if self.brush.placing_voxels() && area.volume() <= brush::MAX_CELLS =>
+                {
                     Some(Focus::Brush(area, preview.symbol))
                 }
-                (Tool::Place, None, Some(HitTarget::Part(key))) => Some(Focus::Inspect(key)),
+                (None, Some(HitTarget::Part(key))) if self.brush.placing_voxels() => {
+                    Some(Focus::Inspect(key))
+                }
                 _ => None,
             };
             overlay::Cache::update(&mut self.guides, target, focus, self.catalog.as_ref());
@@ -865,6 +910,19 @@ impl Workshop {
                 guidance.and_then(|g| g.preview(target))
             };
             let mut previews = vec![selected];
+            let hovered = hit
+                .filter(|_| self.brush.tool == Tool::Gravity && !self.debug_camera)
+                .map(|_| target);
+            let part = self
+                .framing
+                .present(
+                    self.replica.as_ref(),
+                    self.held.as_ref(),
+                    &self.states,
+                    hovered,
+                    &mut previews,
+                )
+                .or(part);
             for (other, s) in self.states.iter().enumerate() {
                 if other != index && s.active().len() != 0 {
                     previews.push(
@@ -884,15 +942,13 @@ impl Workshop {
                 }
             }
             let label = guidance.and_then(|g| g.label.as_deref());
-            let hint = match (self.brush.tool, hit, label) {
-                (Tool::Part, Some(hit), Some(label)) => {
-                    Some(format!("{label}    {:.2} m", hit.distance))
-                }
-                (Tool::Part, None, _) if self.captured => Some("超出操作范围".into()),
+            let hint = match (aiming_part, hit, label) {
+                (true, Some(hit), Some(label)) => Some(format!("{label}    {:.2} m", hit.distance)),
+                (true, None, _) if self.captured => Some("超出操作范围".into()),
                 _ => label.map(str::to_owned),
             };
             let hint = weld.map(|aim| aim.message().into()).or(hint);
-            let state = panel::State::new(self, preview, editable, hint, sample);
+            let state = panel::State::new(self, preview, editable, hint, sample, aiming_part);
             (previews, grid, part, state)
         };
         let reading = self.meter.as_ref().map(|m| m.reading);
@@ -976,13 +1032,13 @@ impl EventHandler for Workshop {
         {
             self.install(publication.snapshot);
             for receipt in publication.receipts {
-                let weld = self.weld_feedback.receive(receipt.transaction);
-                match receipt.accepted {
-                    Ok(_) if weld => {
-                        self.notice = Some((receipt.tick + Action::Place.duration(), "正在焊接"))
+                let feedback = self.weld_feedback.receive(receipt.transaction);
+                match (receipt.accepted, feedback) {
+                    (Ok(_), Some(message)) => {
+                        self.notice = Some((receipt.tick + Action::Place.duration(), message))
                     }
-                    Ok(n) => self.accepted(n),
-                    Err(reason) => {
+                    (Ok(n), None) => self.accepted(n),
+                    (Err(reason), _) => {
                         eprintln!("workshop edit rejected: {reason}");
                         self.notice = Some((self.tick + 90, "操作冲突，请检查选区"));
                     }
@@ -994,7 +1050,7 @@ impl EventHandler for Workshop {
         }
         let control = self.player_control(ctx);
         if let Driver::Live(live) = &self.driver {
-            live.control(control).map_err(BootError::Generic)?;
+            live.workshop_control(control).map_err(BootError::Generic)?;
         }
         self.jump_pending = false;
         self.follow_player();
@@ -1002,6 +1058,9 @@ impl EventHandler for Workshop {
             let velocity = flight_velocity(self.camera.yaw, |key| ctx.keyboard.is_key_down(key));
             self.camera.position += velocity * ctx.time.delta.as_secs_f64().min(0.1);
         }
+        self.validate_part_press();
+        self.update_drag();
+        self.update_gravity(ctx)?;
         Ok(())
     }
     fn draw(&mut self, ctx: &mut Context) -> GameResult {
@@ -1034,6 +1093,9 @@ impl EventHandler for Workshop {
         Ok(())
     }
     fn key_up_event(&mut self, ctx: &mut Context, input: KeyEvent) -> GameResult {
+        if input.physical_key == PhysicalKey::Code(KeyCode::KeyX) {
+            self.cancel_delete();
+        }
         if self.menu && input.physical_key == PhysicalKey::Code(KeyCode::Tab) {
             self.menu = false;
             self.grab(ctx, true)?;
@@ -1059,8 +1121,8 @@ impl EventHandler for Workshop {
             }
         } else if self.captured && button == MouseButton::Middle {
             self.pin_target(ctx);
-        } else if button == MouseButton::Left && self.brush.dragging() {
-            self.brush.cancel();
+        } else if button == MouseButton::Left && (self.brush.dragging() || self.part_pressed()) {
+            self.cancel_build();
             self.notice = Some((self.tick + 45, "已取消选区"));
         } else if button == MouseButton::Left && !self.captured {
             self.grab(ctx, true)?;
@@ -1076,27 +1138,11 @@ impl EventHandler for Workshop {
                 MouseButton::Left => self.launch_held()?,
                 _ => (),
             }
-        } else if button == MouseButton::Left && self.brush.tool == Tool::Part {
-            self.sample_part();
-        } else if button == MouseButton::Left && self.brush.tool == Tool::Place {
-            let sample = self
-                .hit()
-                .and_then(|(s, hit)| brush::Sample::from_hit(s, hit.target));
-            let message = if let Some(sample) = sample {
-                self.brush.sample(sample);
-                "已吸取材质和形状"
-            } else {
-                "请瞄准建造库中的体素"
-            };
-            self.notice = Some((self.tick + 50, message));
-        } else if self.captured && button == MouseButton::Right {
-            self.scroll = PixelScroll::default();
-            self.notice = None;
-            if self.brush.tool == Tool::Part {
-                let request = self.part_aim().and_then(|aim| aim.command);
-                self.submit_part(request)?;
-            } else {
-                self.press();
+        } else if self.captured && self.brush.tool == Tool::Build {
+            match button {
+                MouseButton::Left => self.sample_build(),
+                MouseButton::Right => self.begin_build(),
+                _ => (),
             }
         }
         Ok(())
@@ -1111,6 +1157,8 @@ impl EventHandler for Workshop {
         if self.captured && button == MouseButton::Right {
             if self.brush.tool == Tool::Gravity {
                 self.drop_held()?;
+            } else if self.part_pressed() {
+                self.finish_part()?;
             } else if self.brush.dragging() {
                 self.release()?;
             }
@@ -1119,11 +1167,14 @@ impl EventHandler for Workshop {
     }
     fn raw_mouse_motion_event(&mut self, ctx: &mut Context, dx: f64, dy: f64) -> GameResult {
         if self.captured && dx.is_finite() && dy.is_finite() {
-            if self.held.is_some() && ctx.keyboard.is_key_down(KeyCode::KeyR) {
+            if (self.held.is_some() || self.replica.is_some())
+                && ctx.keyboard.is_key_down(KeyCode::KeyR)
+            {
                 return self.rotate_held(dx, dy);
             }
             self.camera.yaw -= dx * 0.002;
             self.camera.pitch = (self.camera.pitch - dy * 0.002).clamp(-1.56, 1.56);
+            self.validate_part_press();
             self.aim_held()?;
         }
         Ok(())
@@ -1140,10 +1191,11 @@ impl EventHandler for Workshop {
         Ok(())
     }
     fn mouse_wheel_event(&mut self, ctx: &mut Context, _: f32, y: f32) -> GameResult {
-        if !self.captured || !y.is_finite() || y == 0. {
+        if !self.captured || self.part_pressed() || !y.is_finite() || y == 0. {
             return Ok(());
         }
-        let editing = self.brush.dragging() || self.held.is_some();
+        let manipulating = self.held.is_some() || self.replica.is_some();
+        let editing = self.brush.dragging() || manipulating;
         let pressed = ctx.mouse.is_button_down(MouseButton::Right);
         let steps = match ctx.mouse.last_wheel_delta {
             Some(MouseScrollDelta::PixelDelta(p)) => {
@@ -1152,10 +1204,11 @@ impl EventHandler for Workshop {
             }
             _ => (y.signum() * y.abs().round().max(1.)) as i32,
         };
-        if steps != 0 && self.held.is_some() {
+        if steps != 0 && manipulating {
             return self.reel_held(steps);
         }
         if steps != 0 && (editing || !pressed) {
+            self.update_drag();
             self.notice = None;
             self.weld = None;
             self.brush

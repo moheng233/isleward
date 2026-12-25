@@ -28,11 +28,11 @@ if sha256(source).hexdigest() != "a3041811a78c361b1de50f953c805e0244951c21c5bd41
 font = TTFont(BytesIO(source), recalcTimestamp=False)
 codepoints = set(range(32, 127))
 for path in (
-    "examples/workshop/mod.rs", "examples/workshop/panel.rs", "examples/workshop/forest.rs",
+    "examples/workshop/mod.rs", "examples/workshop/build.rs", "examples/workshop/panel.rs", "examples/workshop/forest.rs",
     "examples/workshop/fittings.rs", "examples/workshop/overlay.rs", "examples/workshop/gravity.rs",
     "examples/workshop/weld.rs", "src/scenes/mod.rs", "src/scenes/hud.rs",
     "examples/workshop/inspector.rs", "examples/workshop/inspector/display.rs",
-    "examples/workshop/inspector/draw.rs",
+    "examples/workshop/inspector/draw.rs", "crates/isleward_logic/src/logic/physics/objects.rs",
 ):
     text = (root / path).read_text(encoding="utf-8")
     codepoints.update(ord(c) for c in text if not c.isascii())

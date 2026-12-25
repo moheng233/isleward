@@ -65,7 +65,6 @@ impl Catalog {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct PartTool {
     pub selected: Kind,
-    pub removing: bool,
     pub spin: Spin,
     sampled: Option<TreeConfig>,
 }
@@ -98,6 +97,7 @@ impl PartTool {
         catalog: &Catalog,
         state: &SpatialSnapshot,
         hit: HitTarget,
+        removing: bool,
     ) -> Result<Aim, &'static str> {
         let mut cmd = StructureCommand {
             target: state.id,
@@ -119,16 +119,16 @@ impl PartTool {
                 let blocked = if state.removing(key) {
                     Some("正在拆除")
                 } else {
-                    (!self.removing).then_some("左键吸取    X 切换拆除")
+                    (!removing).then_some("左键吸取    F 切换拆除")
                 };
                 guidance.frames.push(part.extent());
-                if self.removing {
+                if removing {
                     guidance.intent = PartIntent::Remove;
                 }
                 (name, blocked)
             }
             HitTarget::Voxel { cell, normal } => {
-                if self.removing {
+                if removing {
                     return Err("请瞄准要拆除的部件");
                 }
                 let (_, base) = brush::mounting_face(normal).ok_or("请瞄准体素表面")?;
@@ -208,8 +208,8 @@ impl PartTool {
                 (self.selected.name(), blocked)
             }
         };
-        let hint = blocked.unwrap_or(if self.removing {
-            "右键拆除"
+        let hint = blocked.unwrap_or(if removing {
+            "右键单击拆除整件"
         } else {
             "右键放置"
         });

@@ -250,15 +250,13 @@ impl Overlay {
         });
         let capacity = (binding_limit(d) as usize / size_of::<Item>()).min(1 << 24);
         let mut next = 1;
-        for preview in overlays.previews {
-            let start = self.data.len();
-            let range = preview.encode(camera.position, projection, &mut self.data);
+        let mut upload = |data: &mut Vec<Item>, start, range: Range<u32>| -> GameResult {
             if range.is_empty() {
-                self.data.truncate(start);
-            } else if self.data.len() <= capacity / 2 {
+                data.truncate(start);
+            } else if data.len() <= capacity / 2 {
                 self.world_draws.push((0, range));
             } else {
-                world_pages(&self.data, start, range, capacity, |page, draw| {
+                world_pages(data, start, range, capacity, |page, draw| {
                     if next == self.instances.len() {
                         self.instances.push(Storage::new(
                             d,
@@ -270,7 +268,20 @@ impl Overlay {
                     self.world_draws.push((next, draw));
                     next += 1;
                 })?;
-                self.data.truncate(start);
+                data.truncate(start);
+            }
+            Ok(())
+        };
+        for preview in overlays.previews {
+            let start = self.data.len();
+            let range = preview.encode(camera.position, projection, &mut self.data);
+            upload(&mut self.data, start, range)?;
+        }
+        if let Some(part) = &overlays.part {
+            for page in part.shell_pages(capacity) {
+                let start = self.data.len();
+                let range = page.encode(camera.position, projection, &mut self.data);
+                upload(&mut self.data, start, range)?;
             }
         }
         self.instances.truncate(next);

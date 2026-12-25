@@ -349,6 +349,19 @@ pub(crate) struct PartModel {
 }
 
 impl PartModel {
+    pub(crate) fn duplicate(&self, ids: &mut isleward_ecs::IdSource) -> Result<Self, String> {
+        let mut version = PartVersion::default();
+        for part in self.current.iter() {
+            version.directory.insert(&PartInstance {
+                key: PartKey(ids.issue().ok_or("part id overflow")?),
+                resolved: part.resolved.clone(),
+            })?;
+        }
+        Ok(Self {
+            current: Arc::new(version),
+        })
+    }
+
     pub fn prepare(&self, changes: Vec<PartChange>) -> Result<Arc<PartVersion>, String> {
         let mut directory = self.current.directory.clone();
         for change in &changes {

@@ -140,6 +140,55 @@ impl Projection {
         })
     }
 
+    pub(super) fn grip_visible(&self, eye: DVec3, target: SpatialId, point: DVec3) -> bool {
+        let ray = point - eye;
+        let length = ray.length();
+        if !(1e-6..=Grip::REACH).contains(&length) {
+            return false;
+        }
+        let direction = ray / length;
+        let reach = length - 1e-6;
+        let Some(intersects) = pick::segment(eye, direction, reach) else {
+            return false;
+        };
+        !self.tree.query(PICK, &intersects, |id| {
+            let object = &self.objects[&id];
+            if id == target || !intersects(object.pick.unwrap().world(object.pose)) {
+                return false;
+            }
+            let Some((voxels, parts)) = object.voxels.upgrade().zip(object.parts.upgrade()) else {
+                return true;
+            };
+            let (origin, local) = object.pose.local_ray(eye, direction);
+            pick::pick_local(&voxels, &parts, origin, local, reach).is_some()
+        })
+    }
+
+    pub(super) fn copy_blocked(&self, source: SpatialId, pose: Pose, player: &Character) -> bool {
+        let moved = &self.bodies[&source];
+        let shapes = &moved.body.colliders;
+        if moved.local.any(player.bounds_in(pose), |i| {
+            player.overlaps(pose, &shapes[i])
+        }) {
+            return true;
+        }
+        let Some(bounds) = moved.local.bounds() else {
+            return true;
+        };
+        self.tree.any(bounds.world(pose), COLLISION, |id| {
+            let other = &self.bodies[&id];
+            let relative = Pose {
+                translation: pose.local(other.body.pose.translation),
+                rotation: pose.rotation.conjugate() * other.body.pose.rotation,
+            };
+            other.local.bounds().is_some_and(|b| {
+                moved
+                    .local
+                    .any(b.world(relative), |i| other.intersects(pose, &shapes[i]))
+            })
+        })
+    }
+
     pub(super) fn overlaps_player(&self, player: &Character) -> bool {
         self.tree
             .any(player.bounds_in(Pose::IDENTITY), COLLISION, |id| {

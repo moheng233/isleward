@@ -244,7 +244,9 @@ impl Replay<'_> {
         let (id, action, count) = match &command {
             Command::Brush(c) => (c.target, c.action, c.cells.len()),
             Command::Structure(c) => (c.target, c.action, c.install.len()),
-            Command::Weld(_) | Command::Cancel(_) => unreachable!(),
+            Command::Object(_) | Command::Weld(_) | Command::Cancel(_) => {
+                return Err(format!("{name} 回放编辑步骤仅支持体素笔刷和部件安装"));
+            }
         };
         let revision = self.world.snapshot(id).unwrap().structure_revision;
         let due = self.world.next_tick() + action.duration();

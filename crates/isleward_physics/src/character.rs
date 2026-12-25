@@ -9,9 +9,11 @@ mod collision;
 mod sweep;
 #[cfg(test)]
 mod tests;
+mod workshop;
 
 use collision::{Contact, contact};
 use sweep::{Sweep, capsule};
+pub use workshop::{Walk, WorkshopControl};
 
 pub const RADIUS: f64 = 0.3;
 pub const HEIGHT: f64 = 1.8;
@@ -43,6 +45,14 @@ pub struct Control {
     pub direction: DVec3,
     pub run: bool,
     pub jump: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Drive {
+    control: Control,
+    jump_speed: f64,
+    air_force_fraction: f64,
+    late_jump: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +101,7 @@ pub struct Character {
     support_load: f64,
     stride: Stride,
     takeoff_velocity: DVec3,
+    flight: Option<workshop::Flight>,
 }
 
 impl Character {
@@ -104,6 +115,7 @@ impl Character {
             support_load: 0.0,
             stride: Stride::Idle,
             takeoff_velocity: DVec3::ZERO,
+            flight: None,
         }
     }
 
@@ -137,6 +149,25 @@ impl Character {
         gravity: DVec3,
         dt: f64,
     ) -> Result<(), String> {
+        let drive = Drive {
+            control,
+            jump_speed: JUMP_SPEED,
+            air_force_fraction: 0.1,
+            late_jump: false,
+        };
+        self.move_indexed(broad, bodies, drive, gravity, dt)
+            .map(|_| ())
+    }
+
+    fn move_indexed(
+        &mut self,
+        broad: &mut BroadPhase,
+        bodies: &mut [Body],
+        drive: Drive,
+        gravity: DVec3,
+        dt: f64,
+    ) -> Result<Walk, String> {
+        let control = drive.control;
         self.validate()?;
         if !dt.is_finite() || dt < 0.0 || !gravity.is_finite() || !control.direction.is_finite() {
             return Err("invalid character step input".into());
@@ -148,16 +179,20 @@ impl Character {
             return Err("upright character requires gravity along -Z or zero".into());
         }
         if dt == 0.0 {
-            return Ok(());
+            return Ok(Walk::Other);
         }
         broad.predict(bodies, dt);
+        if self.flight.take().is_some() {
+            self.velocity = self.landing_velocity(broad, bodies);
+            self.takeoff_velocity = self.velocity;
+        }
         self.validate_support(broad, bodies);
         let base = self.support;
         let grounded = self.support.is_some() && self.support_load > SUPPORT_IMPULSE_NS;
         let mut direction = DVec3::new(control.direction.x, control.direction.y, 0.0);
         direction = direction.clamp_length_max(1.0);
-        self.drive(bodies, direction, control.run, grounded, dt);
-        if control.jump && grounded {
+        self.drive(bodies, direction, drive, grounded, dt);
+        let result = if control.jump && grounded {
             let support = self.support.unwrap();
             let index = bodies
                 .iter()
@@ -165,12 +200,29 @@ impl Character {
                 .unwrap();
             let point = bodies[index].pose.point(support.point);
             let relative = (self.velocity - bodies[index].velocity_at(point)).z;
-            let impulse = (JUMP_SPEED - relative).max(0.0)
+            let impulse = (drive.jump_speed - relative).max(0.0)
                 / effective_inverse_mass(&bodies[index], point, DVec3::Z, self.mass);
             self.apply_impulse(&mut bodies[index], point, DVec3::Z * impulse);
             self.support = None;
             self.support_load = 0.0;
-        }
+            Walk::Jumped
+        } else if control.jump && drive.late_jump && self.support.is_none() {
+            // 离开边缘后只补偿玩家跳速，不能再给原平台施加反冲。
+            self.velocity.z = self
+                .velocity
+                .z
+                .max(self.takeoff_velocity.z + drive.jump_speed);
+            Walk::Jumped
+        } else if grounded
+            && (self.velocity - self.takeoff_velocity).dot(direction) > STEP_APPROACH_MPS
+        {
+            Walk::Striding {
+                body: self.support.unwrap().body,
+                free_velocity: self.velocity + gravity * dt,
+            }
+        } else {
+            Walk::Other
+        };
         self.stride = if direction.length_squared() <= DIRECTION_LENGTH_SQ {
             Stride::Idle
         } else if grounded && !control.jump {
@@ -218,7 +270,7 @@ impl Character {
         }
         self.support = loaded;
         self.support_load = load;
-        Ok(())
+        Ok(result)
     }
 
     pub fn finish(&mut self, bodies: &mut [Body]) -> Result<(), String> {
@@ -327,8 +379,19 @@ impl Character {
         self.stride = Stride::Idle;
     }
 
-    fn drive(&mut self, bodies: &mut [Body], direction: DVec3, run: bool, grounded: bool, dt: f64) {
-        let speed = if run { RUN_SPEED } else { WALK_SPEED };
+    fn drive(
+        &mut self,
+        bodies: &mut [Body],
+        direction: DVec3,
+        drive: Drive,
+        grounded: bool,
+        dt: f64,
+    ) {
+        let speed = if drive.control.run {
+            RUN_SPEED
+        } else {
+            WALK_SPEED
+        };
         if grounded {
             let support = self.support.unwrap();
             let index = bodies
@@ -356,8 +419,8 @@ impl Character {
         } else if direction.length_squared() > DIRECTION_LENGTH_SQ {
             let horizontal = (self.velocity - self.takeoff_velocity).with_z(0.);
             let desired = direction * speed;
-            let change =
-                (desired - horizontal).clamp_length_max(self.max_force / self.mass * dt * 0.1);
+            let change = (desired - horizontal)
+                .clamp_length_max(self.max_force / self.mass * dt * drive.air_force_fraction);
             self.velocity += change;
         }
     }

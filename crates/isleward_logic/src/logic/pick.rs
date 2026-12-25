@@ -46,7 +46,11 @@ pub fn pick_scene(
     )
 }
 
-fn segment(origin: DVec3, direction: DVec3, reach: f64) -> Option<impl Fn(Aabb) -> bool> {
+pub(super) fn segment(
+    origin: DVec3,
+    direction: DVec3,
+    reach: f64,
+) -> Option<impl Fn(Aabb) -> bool> {
     if !origin.is_finite() || !(reach > 0. && reach <= MAX_REACH_METERS) {
         return None;
     }
@@ -120,29 +124,38 @@ impl SpatialSnapshot {
     }
 
     pub fn pick_local(&self, origin: DVec3, direction: DVec3, reach: f64) -> Option<Hit> {
-        nearest(
-            &self.voxels,
-            &self.parts,
-            origin,
-            direction.try_normalize()?,
-            reach,
-            InitialCell::Include,
-        )
+        pick_local(&self.voxels, &self.parts, origin, direction, reach)
     }
 }
 
 impl SpatialEntity {
     pub(super) fn pick(&self, eye: DVec3, direction: DVec3, reach: f64) -> Option<Hit> {
         let (origin, dir) = self.simulation.pose.local_ray(eye, direction);
-        nearest(
+        pick_local(
             &self.config.voxels.snapshot(),
             &self.config.parts.current,
             origin,
-            dir.try_normalize()?,
+            dir,
             reach,
-            InitialCell::Include,
         )
     }
+}
+
+pub(super) fn pick_local(
+    voxels: &ModelVersion,
+    parts: &PartVersion,
+    origin: DVec3,
+    direction: DVec3,
+    reach: f64,
+) -> Option<Hit> {
+    nearest(
+        voxels,
+        parts,
+        origin,
+        direction.try_normalize()?,
+        reach,
+        InitialCell::Include,
+    )
 }
 
 fn nearest(

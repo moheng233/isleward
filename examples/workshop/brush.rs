@@ -9,11 +9,16 @@ pub(super) const MAX_CELLS: i32 = 32768;
 pub(super) enum Tool {
     #[default]
     Hand,
-    Place,
-    Remove,
-    Part,
+    Build,
     Gravity,
     Weld,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub(super) enum BuildItem {
+    #[default]
+    Voxel,
+    Part,
 }
 
 pub(super) fn mounting_face(normal: IVec3) -> Option<(usize, Face)> {
@@ -113,42 +118,88 @@ impl Region {
 
 #[derive(Clone, Copy)]
 struct Contact {
+    cell: IVec3,
     anchor: IVec3,
     base: Face,
+    auto: usize,
+    wall: usize,
     axis: usize,
-    step: i32,
-    plane: f64,
+    step: IVec3,
+    hit: DVec3,
     bias: DVec3,
 }
 
+fn sheet_axis(state: &SpatialSnapshot, cell: IVec3) -> Option<usize> {
+    let occupied = |p| !state.voxels.symbol_at(p).is_air();
+    match IVec3::AXES.map(|axis| occupied(cell + axis) || occupied(cell - axis)) {
+        [false, true, true] => Some(0),
+        [true, false, true] => Some(1),
+        [true, true, false] => Some(2),
+        _ => None,
+    }
+}
+
 impl Contact {
+    fn initial_axis(self, mode: Plane) -> usize {
+        match mode {
+            Plane::Auto => self.auto,
+            Plane::Wall => self.wall,
+            Plane::Floor => 2,
+        }
+    }
+
+    fn aim_axis(self, mode: Plane, delta: IVec3) -> usize {
+        if mode == Plane::Floor {
+            return 2;
+        }
+        let [x, y, z] = delta.to_array().map(|n| n != 0);
+        match (x, y, z) {
+            (false, true, true) => 0,
+            (true, false, true) => 1,
+            (true, true, false) if mode == Plane::Auto => 2,
+            // A line constrains the plane only when it cannot lie on the current one.
+            (false, false, true) if self.axis == 2 => self.wall,
+            (true, false, false) if self.axis == 0 && mode == Plane::Wall => 1,
+            (false, true, false) if self.axis == 1 && mode == Plane::Wall => 0,
+            (true, false, false) if self.axis == 0 => 2,
+            (false, true, false) if self.axis == 1 => 2,
+            // A hit on a distant background deck must not rotate a wall.
+            _ => self.axis,
+        }
+    }
+
+    fn cursor(self, cam: &Camera, pose: Pose, delta: Option<IVec3>) -> Option<IVec3> {
+        let axis = self.axis;
+        // On a thin edge the ray can be parallel to the selected plane. Follow
+        // the actual voxel displacement instead of extrapolating across it.
+        if let Some(offset) = delta.filter(|d| d[axis] == 0) {
+            return self.anchor.checked_add(offset);
+        }
+        let (origin, dir) = pose.local_ray(cam.position, cam.forward());
+        let origin = origin * 8.;
+        let distance = self.hit[axis] - origin[axis];
+        if dir[axis].abs() <= 1e-12 {
+            return (distance.abs() <= 1e-8).then_some(self.anchor);
+        }
+        let t = distance / dir[axis];
+        if !(0.0..=REACH * 2.).contains(&t) || t == 0. {
+            return None;
+        }
+        let mut end = (origin + dir * t + self.bias).floor().as_ivec3();
+        end[axis] = self.anchor[axis];
+        Some(end)
+    }
+
     fn selection(
         self,
         cam: &Camera,
         pose: Pose,
-        extend: bool,
+        delta: Option<IVec3>,
         layers: i32,
     ) -> Option<(Region, IVec3)> {
-        let mut end = self.anchor;
-        let axis = self.axis;
-        if extend {
-            let (origin, dir) = pose.local_ray(cam.position, cam.forward());
-            let origin = origin * 8.;
-            let distance = self.plane - origin[axis];
-            // A ray lying in a slope's logical grid plane has no unique endpoint.
-            if dir[axis].abs() > 1e-12 {
-                let t = distance / dir[axis];
-                if !(0.0..=REACH * 2.).contains(&t) {
-                    return None;
-                }
-                end = (origin + dir * t + self.bias).floor().as_ivec3();
-            } else if distance.abs() > 1e-8 {
-                return None;
-            }
-        }
-        end[axis] = self.anchor[axis];
-        let cursor = end;
-        end[axis] += self.step * (layers - 1);
+        let cursor = self.cursor(cam, pose, delta)?;
+        let end =
+            cursor.checked_add(IVec3::AXES[self.axis] * self.step[self.axis] * (layers - 1))?;
         if (end - self.anchor).abs().max_element() >= 128 {
             return None;
         }
@@ -165,6 +216,36 @@ struct Drag {
     contact: Contact,
     start: u64,
     layers: i32,
+    delta: Option<IVec3>,
+    locked: bool,
+}
+
+impl Drag {
+    fn extending(&self, tick: u64) -> bool {
+        tick.saturating_sub(self.start) >= HOLD
+    }
+
+    fn aim(&mut self, mode: Plane, cam: &Camera, pose: Pose) {
+        if self.locked || mode == Plane::Floor {
+            return;
+        }
+        let c = &mut self.contact;
+        if let Some(delta) = self.delta {
+            c.axis = c.aim_axis(mode, delta);
+        } else if mode == Plane::Auto && c.cursor(cam, pose, None).is_none() {
+            // Looking past the horizon of a floor can start a wall in empty space.
+            let axis = if c.axis == 2 { c.wall } else { 2 };
+            let other = Contact { axis, ..*c };
+            if let Some(end) = other.cursor(cam, pose, None)
+                && end[c.axis] != c.anchor[c.axis]
+            {
+                c.axis = axis;
+            }
+        }
+        if let Some((area, _)) = c.selection(cam, pose, self.delta, self.layers) {
+            self.locked = area.size().cmpgt(IVec3::ONE).bitmask().count_ones() == 2;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -180,6 +261,8 @@ pub(super) struct Preview {
 pub(super) struct Brush {
     pub tool: Tool,
     pub physical_tools: bool,
+    pub item: BuildItem,
+    pub removing: bool,
     pub plane: Plane,
     pub material: usize,
     pub form: Form,
@@ -189,7 +272,25 @@ pub(super) struct Brush {
 }
 
 impl Brush {
+    pub fn placing_voxels(&self) -> bool {
+        self.tool == Tool::Build && !self.removing && self.item == BuildItem::Voxel
+    }
+
+    pub fn editing_voxels(&self) -> bool {
+        self.tool == Tool::Build && (self.removing || self.item == BuildItem::Voxel)
+    }
+
+    pub fn toggle_removal(&mut self) {
+        if self.tool == Tool::Build {
+            self.cancel();
+            self.removing = !self.removing;
+        }
+    }
+
     pub fn sample(&mut self, sample: Sample) {
+        self.cancel();
+        self.item = BuildItem::Voxel;
+        self.removing = false;
         self.material = sample.material;
         self.form = sample.form;
         let pose = sample.symbol.state().orientation();
@@ -211,17 +312,17 @@ impl Brush {
         cam: &Camera,
         state: &SpatialSnapshot,
     ) -> bool {
-        if self.tool != Tool::Place || !enabled {
+        if !self.placing_voxels() || !enabled {
             return false;
         }
         match key {
             KeyCode::KeyR if self.form != Form::Cube => self.spin = self.pose(None).rotate().spin,
-            KeyCode::KeyF if self.form != Form::Cube => {
+            KeyCode::KeyX if self.form != Form::Cube => {
                 let pose = self.pose(self.contact(cam, state));
                 self.fixed_base = Some(pose.cycle_base().base);
             }
             KeyCode::KeyG => self.fixed_base = None,
-            KeyCode::KeyR | KeyCode::KeyF => {}
+            KeyCode::KeyR | KeyCode::KeyX => {}
             _ => return false,
         }
         true
@@ -236,72 +337,83 @@ impl Brush {
         self.drag.as_ref().map(|d| d.owner)
     }
     pub fn cycle_plane(&mut self) {
-        self.cancel();
         self.plane = match self.plane {
             Plane::Auto => Plane::Wall,
             Plane::Wall => Plane::Floor,
             Plane::Floor => Plane::Auto,
         };
+        if let Some(d) = &mut self.drag {
+            if self.plane == Plane::Wall && d.contact.axis != 2 {
+                return;
+            }
+            d.contact.axis = d.contact.initial_axis(self.plane);
+            if let Some(delta) = d.delta {
+                d.contact.axis = d.contact.aim_axis(self.plane, delta);
+            }
+            d.locked = d.layers > 1;
+        }
     }
     pub fn wheel(&mut self, step: i32) {
-        if let Some(d) = &mut self.drag {
-            d.layers = d.layers.saturating_add(step).clamp(1, 64);
+        if step == 0 {
             return;
         }
-        let tools = [
-            Tool::Hand,
-            Tool::Place,
-            Tool::Remove,
-            Tool::Part,
-            Tool::Gravity,
-            Tool::Weld,
-        ];
+        if let Some(d) = &mut self.drag {
+            d.layers = d.layers.saturating_add(step).clamp(1, 64);
+            d.locked = true;
+            return;
+        }
+        let tools = [Tool::Hand, Tool::Build, Tool::Gravity, Tool::Weld];
         let count = if self.physical_tools {
             tools.len()
         } else {
             Tool::Gravity as usize
         };
-        self.tool = tools[(self.tool as i32 + step).rem_euclid(count as i32) as usize];
+        let next = tools[(self.tool as usize + step.rem_euclid(count as i32) as usize) % count];
+        if self.tool != next {
+            self.tool = next;
+            self.removing = false;
+        }
     }
     fn contact(&self, cam: &Camera, state: &SpatialSnapshot) -> Option<Contact> {
+        if !self.editing_voxels() {
+            return None;
+        }
         if let Some(drag) = &self.drag {
             return (drag.owner == state.id).then_some(drag.contact);
-        }
-        if !matches!(self.tool, Tool::Place | Tool::Remove) {
-            return None;
         }
         let (origin, dir) = state.pose.local_ray(cam.position, cam.forward());
         let (cell, normal, hit) = pick(state, origin * 8., dir)?;
         let (face_axis, base) = mounting_face(normal)?;
-        let axis = match self.plane {
-            Plane::Floor => 2,
-            Plane::Wall if face_axis == 2 => usize::from(dir.y.abs() > dir.x.abs()),
-            _ => face_axis,
-        };
-        let outward = if axis == face_axis {
-            normal[axis]
-        } else if dir[axis] > 0. {
-            -1
+        let auto = sheet_axis(state, cell).unwrap_or(face_axis);
+        let wall = if face_axis != 2 {
+            face_axis
+        } else if auto != 2 {
+            auto
         } else {
-            1
+            usize::from(dir.y.abs() > dir.x.abs())
         };
-        let (anchor, step) = if self.tool == Tool::Place {
-            (cell + normal, outward)
-        } else {
+        let mut outward = IVec3::from_array(dir.to_array().map(|v| if v > 0. { -1 } else { 1 }));
+        outward[face_axis] = normal[face_axis];
+        let (anchor, step) = if self.removing {
             (cell, -outward)
+        } else {
+            (cell.checked_add(normal)?, outward)
         };
-        // Use the actual point of contact, not the centre of the adjacent cell.
-        // This keeps the selection stable at grazing angles and negative coordinates.
-        Some(Contact {
+        let mut contact = Contact {
+            cell,
             anchor,
             base,
-            axis,
+            auto,
+            wall,
+            axis: auto,
             step,
-            plane: hit[axis],
+            hit,
             // Exact boundary hits must quantise to the pressed cell on both
             // sides of a face. Do not shift the grid during the rest of a drag.
             bias: (anchor.as_dvec3() + DVec3::splat(0.5) - hit) * 1e-7,
-        })
+        };
+        contact.axis = contact.initial_axis(self.plane);
+        Some(contact)
     }
     pub fn press(&mut self, cam: &Camera, state: &SpatialSnapshot, tick: u64) {
         self.drag = self.contact(cam, state).map(|contact| Drag {
@@ -309,19 +421,39 @@ impl Brush {
             contact,
             start: tick,
             layers: 1,
+            delta: None,
+            locked: false,
         });
+    }
+    pub fn update_drag(
+        &mut self,
+        cam: &Camera,
+        state: &SpatialSnapshot,
+        hit: Option<Hit>,
+        tick: u64,
+    ) {
+        let Some(d) = &mut self.drag else { return };
+        if d.owner != state.id || !d.extending(tick) {
+            return;
+        }
+        d.delta = match hit.map(|h| h.target) {
+            Some(HitTarget::Voxel { cell, .. }) => cell.checked_sub(d.contact.cell),
+            _ => None,
+        };
+        d.aim(self.plane, cam, state.pose);
     }
     pub fn preview(&self, cam: &Camera, state: &SpatialSnapshot, tick: u64) -> Preview {
         let contact = self.contact(cam, state);
         let pose = self.pose(contact);
-        let (extend, layers) = self
-            .drag
-            .as_ref()
-            .map_or((false, 1), |d| (tick >= d.start + HOLD, d.layers));
-        let selection = contact.and_then(|c| c.selection(cam, state.pose, extend, layers));
-        let grid = match (self.tool, contact, selection) {
-            (Tool::Place, Some(c), Some((_, cell))) => {
-                let normal = IVec3::AXES[c.axis] * c.step;
+        let (delta, layers) = match &self.drag {
+            None => (Some(IVec3::ZERO), 1),
+            Some(d) if !d.extending(tick) => (Some(IVec3::ZERO), d.layers),
+            Some(d) => (d.delta, d.layers),
+        };
+        let selection = contact.and_then(|c| c.selection(cam, state.pose, delta, layers));
+        let grid = match (self.placing_voxels(), contact, selection) {
+            (true, Some(c), Some((_, cell))) => {
+                let normal = IVec3::AXES[c.axis] * c.step[c.axis];
                 mounting_face(normal).map(|(_, face)| PlacementGrid {
                     pose: state.pose,
                     cell,
@@ -351,10 +483,10 @@ impl Brush {
         let preview = self.preview(cam, state, tick);
         self.cancel();
         let r = preview.area.filter(|r| r.volume() <= MAX_CELLS)?;
-        let action = match self.tool {
-            Tool::Hand | Tool::Part | Tool::Gravity | Tool::Weld => return None,
-            Tool::Place => Action::Place,
-            Tool::Remove => Action::Dismantle,
+        let action = if self.removing {
+            Action::Dismantle
+        } else {
+            Action::Place
         };
         Some(EditCommand {
             target: state.id,
@@ -431,6 +563,278 @@ mod tests {
         }
     }
 
+    fn aimed(eye: DVec3, target: DVec3) -> Camera {
+        let mut camera = Camera::new(DVec3::ZERO);
+        camera.position = eye / 8.;
+        camera.look_at(target / 8.);
+        camera
+    }
+
+    fn point_at(brush: &mut Brush, state: &SpatialSnapshot, camera: &Camera) -> Preview {
+        let hit = state.pick(camera.position, camera.forward(), 16.);
+        brush.update_drag(camera, state, hit, HOLD);
+        brush.preview(camera, state, HOLD)
+    }
+
+    #[test]
+    fn build_item_survives_removal_and_tool_changes() {
+        let mut b = Brush::default();
+        b.wheel(-1);
+        assert!(b.placing_voxels());
+        b.item = BuildItem::Part;
+        assert!(!b.editing_voxels());
+        b.toggle_removal();
+        assert!(b.editing_voxels() && !b.placing_voxels());
+        b.toggle_removal();
+        assert_eq!(b.item, BuildItem::Part);
+        assert!(!b.editing_voxels());
+
+        b.physical_tools = true;
+        b.toggle_removal();
+        for tool in [Tool::Gravity, Tool::Weld, Tool::Hand, Tool::Build] {
+            b.wheel(1);
+            assert_eq!(b.tool, tool);
+            assert_eq!(b.item, BuildItem::Part);
+            assert!(!b.removing);
+        }
+        b.toggle_removal();
+        let symbol = Symbol::new(
+            Form::Ramp.state(Orientation::default()),
+            MaterialId(MATERIALS[1].0.slot),
+        );
+        b.sample(Sample::from_symbol(symbol).unwrap());
+        assert!(b.placing_voxels());
+        assert_eq!((b.material, b.form), (1, Form::Ramp));
+    }
+
+    #[test]
+    fn thin_deck_edge_and_wall_top_keep_their_plane_without_changing_mounting_face() {
+        for (max, eye, target, normal, delta, axis) in [
+            (
+                IVec3::new(4, 4, 0),
+                DVec3::new(0.5, -8., 0.5),
+                DVec3::new(0.5, 0., 0.5),
+                IVec3::NEG_Y,
+                IVec3::X * 3,
+                2,
+            ),
+            (
+                IVec3::new(4, 0, 4),
+                DVec3::new(0.5, 0.5, 12.),
+                DVec3::new(0.5, 0.5, 5.),
+                IVec3::Z,
+                IVec3::X * 3,
+                1,
+            ),
+        ] {
+            let mut model = VoxelModel::empty();
+            let mut edit = model.begin_edit();
+            edit.fill(IVec3::ZERO, max, Symbol::cube(23)).unwrap();
+            edit.publish();
+            let state = Fixture::new(model).state;
+            let start = aimed(eye, target);
+            let end = aimed(eye, target + delta.as_dvec3());
+            let cell = (target - normal.as_dvec3() * 0.5).floor().as_ivec3();
+            for removing in [false, true] {
+                let mut b = Brush {
+                    tool: Tool::Build,
+                    form: Form::Ramp,
+                    removing,
+                    ..Brush::default()
+                };
+                let anchor = if removing { cell } else { cell + normal };
+                let hover = b.preview(&start, &state, 0);
+                assert_eq!(hover.axis, Some(axis));
+                assert_eq!(hover.pose.base, mounting_face(normal).unwrap().1);
+                assert_eq!(hover.area.unwrap().lo, anchor);
+                b.press(&start, &state, 0);
+                let preview = point_at(&mut b, &state, &end);
+                assert_eq!(preview.pose, hover.pose);
+                assert_eq!(preview.axis, hover.axis);
+                let expected = Region {
+                    lo: anchor,
+                    hi: anchor + delta,
+                };
+                assert_eq!(preview.area, Some(expected));
+                let command = b.release(&end, &state, HOLD).unwrap();
+                assert_eq!(command.cells, expected.cells().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn line_can_become_a_wall_but_rectangle_or_wheel_locks_the_axis() {
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        for cell in [
+            IVec3::ZERO,
+            IVec3::new(3, 0, 0),
+            IVec3::new(3, 0, 3),
+            IVec3::new(1, 3, 0),
+        ] {
+            edit.set(cell, Symbol::cube(23)).unwrap();
+        }
+        edit.publish();
+        let state = Fixture::new(model).state;
+        let eye = DVec3::new(0.5, -8., 6.);
+        let start = aimed(eye, DVec3::new(0.5, 0.5, 1.));
+        let row = aimed(eye, DVec3::new(3.5, 0.5, 1.));
+        let wall = aimed(eye, DVec3::new(3.5, 0., 3.5));
+        let floor = aimed(eye, DVec3::new(1.5, 3.5, 1.));
+        for removing in [false, true] {
+            let mut b = Brush {
+                tool: Tool::Build,
+                removing,
+                ..Brush::default()
+            };
+            b.press(&start, &state, 0);
+            let early = state.pick(floor.position, floor.forward(), 16.).unwrap();
+            b.update_drag(&floor, &state, Some(early), HOLD - 1);
+            assert_eq!(
+                b.preview(&floor, &state, HOLD - 1).area.unwrap().volume(),
+                1
+            );
+            let line = point_at(&mut b, &state, &row);
+            assert_eq!(line.axis, Some(2));
+            assert_eq!(line.area.unwrap().size(), IVec3::new(4, 1, 1));
+            let rectangle = point_at(&mut b, &state, &wall);
+            assert_eq!(rectangle.axis, Some(1));
+            assert_eq!(rectangle.area.unwrap().size(), IVec3::new(4, 1, 4));
+            assert_eq!(point_at(&mut b, &state, &floor).axis, Some(1));
+            b.cancel();
+
+            b.press(&start, &state, 0);
+            let before_wheel = state.pick(wall.position, wall.forward(), 16.).unwrap();
+            b.update_drag(&wall, &state, Some(before_wheel), HOLD - 1);
+            b.wheel(2);
+            let extended = point_at(&mut b, &state, &row);
+            assert_eq!(extended.axis, Some(2));
+            assert_eq!(extended.area.unwrap().size(), IVec3::new(4, 1, 3));
+            b.cancel();
+
+            b.press(&start, &state, 0);
+            point_at(&mut b, &state, &row);
+            b.wheel(2);
+            let extended = point_at(&mut b, &state, &floor);
+            assert_eq!(extended.axis, Some(2));
+            assert_eq!(extended.area.unwrap().size(), IVec3::new(2, 4, 3));
+            assert_eq!(point_at(&mut b, &state, &wall).axis, Some(2));
+            b.cycle_plane();
+            let switched = point_at(&mut b, &state, &wall);
+            assert_eq!(switched.axis, Some(1));
+            assert_eq!(switched.area.unwrap().size(), IVec3::new(4, 3, 4));
+            assert_eq!(switched.pose, line.pose);
+            b.cycle_plane();
+            let horizontal = point_at(&mut b, &state, &floor);
+            assert_eq!(horizontal.axis, Some(2));
+            assert_eq!(horizontal.area.unwrap().size(), IVec3::new(2, 4, 3));
+            let command = b.release(&floor, &state, HOLD).unwrap();
+            assert_eq!(
+                command.cells,
+                horizontal.area.unwrap().cells().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_wall_ignores_a_distant_deck_behind_the_drag() {
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        edit.fill(IVec3::new(-7, 1, 0), IVec3::new(5, 8, 0), Symbol::cube(23))
+            .unwrap();
+        edit.fill(
+            IVec3::new(8, 59, -1),
+            IVec3::new(12, 64, -1),
+            Symbol::cube(23),
+        )
+        .unwrap();
+        edit.publish();
+        let state = Fixture::new(model).state;
+        let eye = DVec3::new(2.4, -30., 12.96);
+        let start = aimed(eye, DVec3::new(-6.5, 8.5, 1.));
+        let wall = aimed(eye, DVec3::new(5.5, 8.5, 7.5));
+        let mut b = Brush {
+            tool: Tool::Build,
+            plane: Plane::Wall,
+            ..Brush::default()
+        };
+        b.press(&start, &state, 0);
+        let background = state.pick(wall.position, wall.forward(), 16.).unwrap();
+        assert_eq!(
+            background.target,
+            HitTarget::Voxel {
+                cell: IVec3::new(9, 61, -1),
+                normal: IVec3::Z
+            }
+        );
+        let visible = point_at(&mut b, &state, &wall);
+        let expected = Region {
+            lo: IVec3::new(-7, 8, 1),
+            hi: IVec3::new(5, 8, 7),
+        };
+        assert_eq!(visible.axis, Some(1));
+        assert_eq!(visible.area, Some(expected));
+        assert_eq!(
+            b.release(&wall, &state, HOLD).unwrap().cells,
+            expected.cells().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn fixing_an_inferred_wall_in_air_keeps_the_visible_projection() {
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        for cell in [IVec3::ZERO, IVec3::new(0, 3, 3)] {
+            edit.set(cell, Symbol::cube(23)).unwrap();
+        }
+        edit.publish();
+        let state = Fixture::new(model).state;
+        let eye = DVec3::new(2.5, -8., 6.);
+        let start = aimed(eye, DVec3::new(0.5, 0.5, 1.));
+        let wall = aimed(eye, DVec3::new(0.5, 3., 3.5));
+        let air = aimed(eye, DVec3::new(0.5, 5.5, 8.5));
+        let mut b = Brush {
+            tool: Tool::Build,
+            ..Brush::default()
+        };
+        b.press(&start, &state, 0);
+        assert_eq!(point_at(&mut b, &state, &wall).axis, Some(0));
+        let before = point_at(&mut b, &state, &air);
+        assert_eq!(before.area.unwrap().size(), IVec3::new(1, 6, 8));
+        b.cycle_plane();
+        let after = point_at(&mut b, &state, &air);
+        assert_eq!(b.plane, Plane::Wall);
+        assert_eq!(after.axis, before.axis);
+        assert_eq!(after.area, before.area);
+        assert_eq!(after.grid, before.grid);
+    }
+
+    #[test]
+    fn dragging_into_air_can_raise_a_wall_but_never_overrides_fixed_floor() {
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        edit.set(IVec3::ZERO, Symbol::cube(23)).unwrap();
+        edit.publish();
+        let state = Fixture::new(model).state;
+        let eye = DVec3::new(0.5, -8., 6.);
+        let start = aimed(eye, DVec3::new(0.5, 0.5, 1.));
+        let sky = aimed(eye, DVec3::new(3.5, 0.5, 7.5));
+        let mut b = Brush {
+            tool: Tool::Build,
+            ..Brush::default()
+        };
+        b.press(&start, &state, 0);
+        let wall = point_at(&mut b, &state, &sky);
+        assert_eq!(wall.axis, Some(1));
+        assert_eq!(wall.area.unwrap().size(), IVec3::new(4, 1, 7));
+        b.cycle_plane();
+        b.cycle_plane();
+        let floor = point_at(&mut b, &state, &sky);
+        assert_eq!(floor.axis, Some(2));
+        assert_eq!(floor.area, None);
+        assert!(b.release(&sky, &state, HOLD).is_none());
+    }
+
     #[test]
     fn dragging_across_another_island_keeps_the_pressed_parent() {
         let mut world = LogicWorld::default();
@@ -454,12 +858,13 @@ mod tests {
         camera.position = DVec3::new(0.0625, -2., 0.0625);
         camera.look_at(camera.position + DVec3::Y);
         let mut placement = Brush {
-            tool: Tool::Place,
+            tool: Tool::Build,
             ..Brush::default()
         };
         placement.press(&camera, &states[0], 0);
         let mut brush = Brush {
-            tool: Tool::Remove,
+            tool: Tool::Build,
+            removing: true,
             ..Brush::default()
         };
         brush.press(&camera, &states[0], 0);
@@ -468,6 +873,8 @@ mod tests {
             crate::logic::pick::pick_scene(&states, camera.position, camera.forward(), 16.)
                 .unwrap();
         assert_eq!(under_cursor.id, states[1].id);
+        placement.update_drag(&camera, &states[0], None, HOLD);
+        brush.update_drag(&camera, &states[0], None, HOLD);
         assert!(
             placement
                 .preview(&camera, under_cursor, HOLD)
@@ -546,7 +953,9 @@ mod tests {
         let state = world.snapshot(target).unwrap();
         let mut camera = Camera::new(pose.translation);
         let mut brush = Brush {
-            tool: Tool::Remove,
+            tool: Tool::Build,
+            item: BuildItem::Part,
+            removing: true,
             ..Brush::default()
         };
         for x in [0.0625, 0.1875] {
@@ -572,13 +981,14 @@ mod tests {
         let mut reached = std::collections::BTreeSet::new();
         for form in Form::ALL {
             let mut brush = Brush {
-                tool: Tool::Place,
+                tool: Tool::Build,
                 form,
                 ..Brush::default()
             };
             let first = preview(&brush).symbol;
+            assert!(!brush.orientation_key(KeyCode::KeyF, true, &camera, &snapshot));
             if form == Form::Cube {
-                for key in [KeyCode::KeyR, KeyCode::KeyF] {
+                for key in [KeyCode::KeyR, KeyCode::KeyX] {
                     assert!(brush.orientation_key(key, true, &camera, &snapshot));
                     assert_eq!(preview(&brush).pose, Orientation::default());
                     assert_eq!(preview(&brush).symbol, first);
@@ -601,23 +1011,26 @@ mod tests {
                     assert_eq!(preview(&brush).pose.base, pose.base);
                 }
                 assert_eq!(preview(&brush).pose, pose);
-                assert!(brush.orientation_key(KeyCode::KeyF, true, &camera, &snapshot));
+                assert!(brush.orientation_key(KeyCode::KeyX, true, &camera, &snapshot));
                 assert_eq!(preview(&brush).pose.spin, pose.spin);
             }
             assert_eq!(preview(&brush).symbol, first);
         }
         assert!(reached.into_iter().eq(1..voxel::STATE_COUNT as u8));
-        for (tool, enabled) in [
-            (Tool::Hand, true),
-            (Tool::Remove, true),
-            (Tool::Place, false),
+        for (tool, item, removing, enabled) in [
+            (Tool::Hand, BuildItem::Voxel, false, true),
+            (Tool::Build, BuildItem::Part, false, true),
+            (Tool::Build, BuildItem::Voxel, true, true),
+            (Tool::Build, BuildItem::Voxel, false, false),
         ] {
             let mut brush = Brush {
                 tool,
+                item,
+                removing,
                 form: Form::Ramp,
                 ..Brush::default()
             };
-            for key in [KeyCode::KeyR, KeyCode::KeyF, KeyCode::KeyG] {
+            for key in [KeyCode::KeyR, KeyCode::KeyX, KeyCode::KeyG] {
                 assert!(!brush.orientation_key(key, enabled, &camera, &snapshot));
             }
             assert_eq!(preview(&brush).pose, Orientation::default());
@@ -684,7 +1097,7 @@ mod tests {
             camera.position = origin / 8.;
             camera.look_at(hit.2 / 8.);
             let mut brush = Brush {
-                tool: Tool::Place,
+                tool: Tool::Build,
                 form: Form::Inner,
                 ..Brush::default()
             };
@@ -723,7 +1136,7 @@ mod tests {
             across[(axis + 2) % 3] = -3;
             let opposite = cell + across - normal * 3;
             let hit = cell.as_dvec3() + (IVec3::ONE + normal).as_dvec3() * 0.5;
-            for tool in [Tool::Place, Tool::Remove] {
+            for removing in [false, true] {
                 let mut model = VoxelModel::empty();
                 let mut edit = model.begin_edit();
                 edit.fill(cell.min(opposite), cell.max(opposite), Symbol::cube(23))
@@ -734,12 +1147,13 @@ mod tests {
                 camera.position = (hit + normal.as_dvec3() * 12.) / 8.;
                 camera.look_at(hit / 8.);
                 let mut brush = Brush {
-                    tool,
+                    tool: Tool::Build,
+                    removing,
                     form: Form::Ramp,
                     spin: Spin::Deg90,
                     ..Brush::default()
                 };
-                let (start, step) = if tool == Tool::Place {
+                let (start, step) = if !removing {
                     (cell + normal, normal)
                 } else {
                     (cell, -normal)
@@ -747,7 +1161,7 @@ mod tests {
                 let hover = brush.preview(&camera, &fixture.state, 0);
                 assert_eq!(hover.axis, Some(axis));
                 let grid = |cell| {
-                    (tool == Tool::Place).then_some(PlacementGrid {
+                    (!removing).then_some(PlacementGrid {
                         pose: fixture.state.pose,
                         cell,
                         face: base,
@@ -784,12 +1198,13 @@ mod tests {
                     }
                 );
                 assert_eq!(preview.symbol, hover.symbol);
-                assert_eq!(brush.tool, tool);
+                assert_eq!(brush.tool, Tool::Build);
+                assert_eq!(brush.removing, removing);
                 assert_eq!(fixture.release(&mut brush, &camera, HOLD).unwrap(), 36);
                 assert_eq!(fixture.advance(HOLD + 30).unwrap(), 36);
                 for p in area.cells() {
                     let actual = fixture.state.voxels.symbol_at(p);
-                    if tool == Tool::Place {
+                    if !removing {
                         assert_eq!(actual, hover.symbol);
                     } else {
                         assert!(actual.is_air());
@@ -811,7 +1226,7 @@ mod tests {
         camera.position = DVec3::new(0.5, -5., 4.) / 8.;
         let mut b = Brush {
             form: Form::Ramp,
-            tool: Tool::Place,
+            tool: Tool::Build,
             ..Brush::default()
         };
         camera.look_at(DVec3::new(0.5, 0.5, 1.) / 8.);
@@ -826,7 +1241,7 @@ mod tests {
                 spin: Spin::Deg90
             }
         );
-        assert!(b.orientation_key(KeyCode::KeyF, true, &camera, &fixture.state));
+        assert!(b.orientation_key(KeyCode::KeyX, true, &camera, &fixture.state));
         assert_eq!(b.fixed_base, Some(side.pose.cycle_base().base));
         b.press(&camera, &fixture.state, 1);
         camera.look_at(DVec3::new(0.5, 0.5, 1.) / 8.);
@@ -875,7 +1290,8 @@ mod tests {
         camera.position = DVec3::new(0.5, -8., 0.5) / 8.;
         let aim = |x, y, z| DVec3::new(x, y, z) / 8.;
         let mut brush = Brush {
-            tool: Tool::Remove,
+            tool: Tool::Build,
+            removing: true,
             ..Brush::default()
         };
         for (target, oversized) in [(aim(0.5, -9., 0.5), false), (aim(32.5, 0., 15.5), true)] {
@@ -923,7 +1339,7 @@ mod tests {
         camera.look_at(DVec3::new(0.5, 0.5, 0.) / 8.);
         let mut brush = Brush {
             form: Form::Outer,
-            tool: Tool::Place,
+            tool: Tool::Build,
             ..Brush::default()
         };
         brush.press(&camera, &fixture.state, 0);
@@ -931,7 +1347,7 @@ mod tests {
         let before = brush.preview(&camera, &fixture.state, HOLD);
         assert!(brush.orientation_key(KeyCode::KeyR, true, &camera, &fixture.state));
         assert_eq!(brush.spin, Spin::Deg90);
-        assert!(brush.orientation_key(KeyCode::KeyF, true, &camera, &fixture.state));
+        assert!(brush.orientation_key(KeyCode::KeyX, true, &camera, &fixture.state));
         assert!(brush.dragging());
         let after = brush.preview(&camera, &fixture.state, HOLD);
         assert_eq!(after.pose.spin, Spin::Deg90);
@@ -983,8 +1399,9 @@ mod tests {
         b.press(&cam, &a.state, 1);
         let rect = b.preview(&cam, &a.state, 15).area.unwrap();
         assert_eq!((rect.lo, rect.hi), (cell - IVec3::Y, cell - IVec3::Y));
-        b.cancel();
-        b.wheel(1);
+        b.toggle_removal();
+        assert!(!b.dragging());
+        assert!(b.release(&cam, &a.state, 15).is_none());
         b.press(&cam, &a.state, 16);
         assert_eq!(a.release(&mut b, &cam, 17).unwrap(), 1);
         assert_eq!(a.advance(46).unwrap(), 0);
@@ -992,9 +1409,9 @@ mod tests {
         assert_eq!(a.advance(47).unwrap(), 1);
         assert!(a.state.voxels.symbol_at(cell).is_air());
         b.wheel(1);
-        assert_eq!(b.tool, Tool::Part);
-        b.wheel(1);
         assert_eq!(b.tool, Tool::Hand);
+        b.wheel(1);
+        assert!(b.placing_voxels());
     }
 
     #[test]
@@ -1027,8 +1444,25 @@ mod tests {
         assert_eq!(a.advance(42).unwrap(), 0);
         assert_eq!(a.advance(43).unwrap(), 12);
         b.cycle_plane();
+        let hit = a
+            .state
+            .pick(camera.position, camera.forward(), 16.)
+            .unwrap();
+        assert_eq!(
+            hit.target,
+            HitTarget::Voxel {
+                cell: IVec3::new(3, 0, 0),
+                normal: IVec3::Z
+            }
+        );
         b.press(&camera, &a.state, 44);
+        assert_eq!(
+            b.preview(&camera, &a.state, 44).area.unwrap().lo,
+            IVec3::new(3, 0, 1)
+        );
         camera.look_at(aim(6.5, 2.5, 5.));
+        let hit = a.state.pick(camera.position, camera.forward(), 16.);
+        b.update_drag(&camera, &a.state, hit, 60);
         let preview = b.preview(&camera, &a.state, 60);
         let wall = preview.area.unwrap().size();
         assert!(wall.z > 1 && wall.y == 1);
@@ -1040,8 +1474,21 @@ mod tests {
             wall + IVec3::Y * 3
         );
         b.cycle_plane();
-        assert!(!b.dragging());
+        assert!(b.dragging());
+        assert_eq!(b.owner(), Some(a.state.id));
         camera.look_at(aim(-3.5, 2.5, 0.));
+        let hit = a.state.pick(camera.position, camera.forward(), 16.);
+        b.update_drag(&camera, &a.state, hit, 61);
+        let floor = b.preview(&camera, &a.state, 61);
+        assert_eq!(floor.axis, Some(2));
+        assert_eq!(
+            floor.area,
+            Some(Region {
+                lo: IVec3::new(-4, 0, 1),
+                hi: IVec3::new(3, 0, 4)
+            })
+        );
+        b.cancel();
         b.press(&camera, &a.state, 61);
         b.wheel(4);
         assert_eq!(b.preview(&camera, &a.state, 75).area.unwrap().size().z, 5);

@@ -58,7 +58,7 @@ fn brush_preview(
     let state = &host.states[host.target_index()];
     let info = preview
         .area
-        .filter(|r| host.brush.tool == Tool::Place && r.volume() <= brush::MAX_CELLS)
+        .filter(|r| host.brush.placing_voxels() && r.volume() <= brush::MAX_CELLS)
         .map(|r| overlay::Focus::Brush(r, preview.symbol).query(state, host.catalog.as_ref()));
     overlay::preview(state, host.tick, &host.brush, preview, info.as_ref())
 }
@@ -104,9 +104,10 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
         1 => {
             h.captured = true;
             h.mouse_wheel_event(ctx, 0., 1.)?;
-            assert_eq!(h.brush.tool, Tool::Place);
+            assert!(h.brush.placing_voxels());
             h.captured = false;
             h.menu = true;
+            h.library = BuildItem::Voxel;
             panel::check_clicks(h, ctx)?;
         }
         2 => {
@@ -129,6 +130,15 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
             assert!(h.captured && !h.brush.dragging());
             assert_eq!(h.deck().active().count(), 0);
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert!(h.brush.dragging());
+            h.press_key(ctx, KeyCode::KeyF, false)?;
+            h.press_key(ctx, KeyCode::KeyF, true)?;
+            assert!(h.brush.removing && !h.brush.dragging());
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert_eq!(h.deck().active().count(), 0);
+            h.press_key(ctx, KeyCode::KeyF, false)?;
+            assert!(h.brush.placing_voxels());
             h.home();
             h.camera.look_at(DVec3::new(0.0625, 0.3125, 0.));
             h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
@@ -150,11 +160,11 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
                 if is_side(expected) {
                     break;
                 }
-                h.press_key(ctx, KeyCode::KeyF, false)?;
+                h.press_key(ctx, KeyCode::KeyX, false)?;
                 expected = expected.cycle_base();
             }
             h.press_key(ctx, KeyCode::KeyR, true)?;
-            h.press_key(ctx, KeyCode::KeyF, true)?;
+            h.press_key(ctx, KeyCode::KeyX, true)?;
             assert!(h.brush.dragging());
             let preview = h.preview();
             assert!(is_side(preview.pose));
@@ -182,16 +192,8 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
                 h.preview().symbol
             );
             check_revision(h, 2);
-            h.mouse_wheel_event(ctx, 0., 1.)?;
-            assert_eq!(
-                h.brush.tool,
-                Tool::Remove,
-                "captured={} dragging={} right={} wheel={:?}",
-                h.captured,
-                h.brush.dragging(),
-                ctx.mouse.is_button_down(MouseButton::Right),
-                ctx.mouse.last_wheel_delta,
-            );
+            h.press_key(ctx, KeyCode::KeyF, false)?;
+            assert!(h.brush.tool == Tool::Build && h.brush.removing);
             let [x, _, z] = h
                 .preview()
                 .pose
@@ -248,9 +250,10 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
                 forest::edit(&h.trees.as_ref().unwrap().kind, &h.camera, woodland(h)).unwrap();
             assert_eq!(command.install.len(), 1);
             h.press_key(ctx, KeyCode::KeyB, false)?;
-            assert_eq!(h.brush.tool, Tool::Part);
+            assert_eq!(h.brush.tool, Tool::Build);
             h.captured = false;
             h.menu = true;
+            h.library = BuildItem::Part;
             panel::check_clicks(h, ctx)?;
         }
         141 => {
@@ -268,6 +271,8 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             assert_eq!(grid.cell, cmd.install[0].target);
             assert_eq!(grid.face, cmd.install[0].orientation.base);
             h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert!(h.part_pressed() && !h.brush.dragging());
+            assert_eq!(woodland(h).active().len(), 0);
             h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
             assert_eq!(woodland(h).active().len(), 1);
             assert!(h.part_aim().unwrap().command.is_err());
@@ -277,23 +282,54 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             assert_eq!(woodland(h).parts.version(), 4);
             assert_eq!(part_count(h), 142);
             h.parts.choose(fittings::Kind::Beacon);
+            h.brush.item = BuildItem::Voxel;
             h.mouse_button_down_event(ctx, MouseButton::Left, 0., 0.)?;
+            assert_eq!(h.brush.item, BuildItem::Part);
             assert_eq!(h.parts.selected, fittings::Kind::Cargo);
             assert_eq!(h.parts.spin, Spin::Deg90);
             assert!(h.part_aim().unwrap().command.is_err());
-            h.press_key(ctx, KeyCode::KeyX, false)?;
+            h.press_key(ctx, KeyCode::KeyF, false)?;
             let removal = h.part_aim().unwrap();
             assert!(removal.guidance.grid(woodland(h).pose).is_none());
             let cmd = removal.command.unwrap();
             assert_eq!(cmd.target, woodland(h).id);
             assert_eq!(cmd.remove.len(), 1);
+            let part = woodland(h).parts.get(cmd.remove[0]).unwrap();
+            let support = part.support().unwrap();
+            let warning = overlay::Focus::Dismantle(Region {
+                lo: support,
+                hi: support,
+            })
+            .query(woodland(h), h.catalog.as_ref());
+            assert_eq!(warning.unsupported, [support]);
+            assert_eq!(warning.frames, [part.extent()]);
             h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert!(h.part_pressed() && !h.brush.dragging());
+            h.raw_mouse_motion_event(ctx, 50., 0.)?;
+            h.raw_mouse_motion_event(ctx, -50., 0.)?;
+            assert!(!h.part_pressed() && !h.brush.dragging());
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert_eq!(woodland(h).active().len(), 0);
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            h.mouse_button_down_event(ctx, MouseButton::Left, 0., 0.)?;
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert!(h.brush.removing && woodland(h).active().len() == 0);
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert!(h.part_aim().unwrap().command.is_ok());
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
             assert!(h.part_aim().unwrap().command.is_err());
         }
         209 => {
             check_revision(h, 3);
             assert_eq!(woodland(h).parts.version(), 5);
             assert!(h.part_aim().is_err());
+            h.mouse_button_down_event(ctx, MouseButton::Right, 0., 0.)?;
+            assert!(h.brush.dragging() && !h.part_pressed());
+            h.mouse_button_down_event(ctx, MouseButton::Left, 0., 0.)?;
+            h.mouse_button_up_event(ctx, MouseButton::Right, 0., 0.)?;
+            h.press_key(ctx, KeyCode::KeyF, false)?;
+            assert_eq!(h.brush.item, BuildItem::Part);
+            assert_eq!(h.parts.spin, Spin::Deg90);
             for s in &h.states {
                 if s.id == h.deck_id {
                     assert_eq!(s.structure_revision, 2);
@@ -309,7 +345,7 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             let trees = h.renderer.as_ref().unwrap().part_stats();
             assert_eq!(trees.instances, 141);
             println!(
-                "workshop window check passed: {}x{}, {} oaks, 8 entities, H/T planted and removed, B/R/X sampled, installed and removed, {} choices, 73 solid states, auto face/wheel/cancel, reoriented/placed/removed, revision 3, F3 meter: {:?}",
+                "workshop window check passed: {}x{}, {} oaks, 8 entities, H/T planted and removed, B/R/F sampled, installed and removed, {} choices, 73 solid states, auto face/wheel/cancel, reoriented/placed/removed, revision 3, F3 meter: {:?}",
                 h.camera.width,
                 h.camera.height,
                 trees.instances,
@@ -340,18 +376,18 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             h.captured = true;
             h.press_key(ctx, KeyCode::Space, false)?;
             let input = h.player_control(ctx);
-            assert!(input.jump);
+            assert!(input.movement.jump);
             h.jump_pending = false;
             let Driver::Replay(world) = &mut h.driver else {
                 unreachable!()
             };
-            world.control(input);
+            world.workshop_control(input);
         }
         222 => {
             assert!(h.camera.position.z > 1.8);
             assert!(h.deck().player.unwrap().support.is_none());
             h.press_key(ctx, KeyCode::F4, false)?;
-            assert_eq!(h.player_control(ctx), Control::default());
+            assert_eq!(h.player_control(ctx), WorkshopControl::default());
         }
         225 => {
             assert_ne!(h.camera.position, h.deck().player.unwrap().eye());
@@ -365,7 +401,37 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             };
             gravity::practice_crate(world).map_err(BootError::Generic)?;
         }
-        250..=261 => inspector::check::window(h, ctx, n - 250)?,
+        227..=261 => {
+            let press = matches!(n, 227 | 229 | 258 | 260);
+            if press || n == 230 {
+                ctx.keyboard.pressed.insert(KeyCode::Space);
+                h.press_key(ctx, KeyCode::Space, !press)?;
+            }
+            // Leave room for a full inward reel step after landing beyond the crate.
+            if (230..258).contains(&n) {
+                h.camera.look_at(h.camera.position + DVec3::Y);
+                ctx.keyboard
+                    .pressed
+                    .extend([KeyCode::KeyW, KeyCode::ShiftLeft]);
+            }
+            let input = h.player_control(ctx);
+            assert_eq!(input.movement.jump, press);
+            h.jump_pending = false;
+            assert_eq!(h.flying(), (230..=260).contains(&n));
+            assert_eq!(h.camera.position, h.deck().player.unwrap().eye());
+            if n == 261 {
+                assert!(h.camera.position.y > gravity::PRACTICE.y + 0.8);
+                assert!(h.deck().player.unwrap().velocity.z < 0.);
+                println!(
+                    "workshop flight check passed: double tap, held ascent, travel, exit at player position"
+                );
+            }
+            let Driver::Replay(world) = &mut h.driver else {
+                unreachable!()
+            };
+            world.workshop_control(input);
+        }
+        265..=276 => inspector::check::window(h, ctx, n - 265)?,
         309 => inspector::check::window(h, ctx, 12)?,
         310..=343 => weld_check::window(h, ctx, n - 310)?,
         344 => inspector::check::window(h, ctx, 13)?,
@@ -544,7 +610,10 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     draw(&mut h, "library")?;
     h.menu = false;
     h.captured = true;
-    let aim = |h: &mut Workshop, x: f64, y: f64, z: f64| h.camera.look_at(DVec3::new(x, y, z) / 8.);
+    let aim = |h: &mut Workshop, x: f64, y: f64, z: f64| {
+        h.camera.look_at(DVec3::new(x, y, z) / 8.);
+        h.update_drag();
+    };
     let press = |h: &mut Workshop| h.press();
     aim(&mut h, -8.5, 1.5, 0.);
     draw(&mut h, "point")?;
@@ -589,7 +658,13 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     h.begin_input(75)?;
     aim(&mut h, 5.5, 8.5, 7.5);
     let area = h.preview().area.unwrap();
-    assert_eq!(area.size(), IVec3::new(13, 1, 7));
+    assert_eq!(
+        area.size(),
+        IVec3::new(13, 1, 7),
+        "{:?} {:?}",
+        area,
+        h.hit().map(|(_, hit)| hit.target)
+    );
     draw(&mut h, "wall-default")?;
     assert!(
         h.brush
@@ -602,7 +677,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         }
         assert!(
             h.brush
-                .orientation_key(KeyCode::KeyF, true, &h.camera, &h.states[0])
+                .orientation_key(KeyCode::KeyX, true, &h.camera, &h.states[0])
         );
     }
     let oriented = h.preview();
@@ -647,14 +722,14 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     let cell = IVec3::new(0, 3, 4);
     assert_eq!(h.deck().voxels.symbol_at(cell), h.preview().symbol);
     h.brush.form = Form::Ramp;
-    for (tool, tick, name, y) in [
-        (Tool::Place, 171, "side-place", -2),
-        (Tool::Remove, 184, "side-remove", 1),
+    for (removing, tick, name, y) in [
+        (false, 171, "side-place", -2),
+        (true, 184, "side-remove", 1),
     ] {
-        if tool == Tool::Remove {
-            h.brush.wheel(1);
+        if removing {
+            h.brush.toggle_removal();
         }
-        assert_eq!(h.brush.tool, tool);
+        assert_eq!(h.brush.removing, removing);
         aim(&mut h, -4.5, 1., 2.5);
         press(&mut h);
         h.brush.wheel(2);
@@ -722,7 +797,9 @@ fn capture_parts(
     };
     forest::overlook(&mut h.camera);
     forest::visit(&mut h.camera);
-    h.brush.tool = Tool::Part;
+    h.brush.tool = Tool::Build;
+    h.brush.item = BuildItem::Part;
+    h.library = BuildItem::Part;
     h.parts.choose(fittings::Kind::Beacon);
     h.menu = true;
     capture(h, "part-library")?;
@@ -784,7 +861,7 @@ fn capture_parts(
         (1..=2).contains(&d.x) && d.y.abs() <= 2 && (0..=1).contains(&d.z)
     }));
     capture(h, "part-conflict")?;
-    h.brush.tool = Tool::Place;
+    h.brush.item = BuildItem::Voxel;
     let across = center + DVec3::new(0.8, -2.6, 1.65);
     h.set_view(across, offset(-5., -1.));
     h.press();
@@ -813,14 +890,14 @@ fn capture_parts(
         assert_eq!(voxels.ghosts.iter().any(|g| g.cell == cell), !blocked);
     }
     h.brush.cancel();
-    h.brush.tool = Tool::Part;
     h.set_view(eye, center);
     assert_eq!(woodland(h).active().len(), 0);
     h.parts.choose(fittings::Kind::Oak);
-    h.sample_part();
+    h.sample_build();
+    assert_eq!(h.brush.item, BuildItem::Part);
     assert_eq!(h.parts.selected, fittings::Kind::Beacon);
     h.notice = None;
-    h.parts.removing = true;
+    h.brush.toggle_removal();
     h.begin_input(h.tick + 1)?;
     capture(h, "part-remove")?;
     let remove = h.part_aim().unwrap().command.unwrap();
@@ -836,6 +913,7 @@ fn capture_parts(
     assert_eq!(h.renderer.as_ref().unwrap().part_stats().instances, count);
     assert!(matches!(h.hit().unwrap().1.target, HitTarget::Voxel { .. }));
     h.begin_input(h.tick + 1)?;
+    h.brush.toggle_removal();
     h.parts.choose(fittings::Kind::Cargo);
     h.set_view(close, center);
     let cargo = h.part_aim().unwrap().command.unwrap();
@@ -853,8 +931,8 @@ fn capture_parts(
     h.set_view(center + DVec3::new(-1.1, -1.6, 0.98), body);
     capture(h, "cargo-oblique")?;
     h.begin_input(h.tick + 1)?;
-    h.brush.tool = Tool::Part;
-    h.parts.removing = true;
+    h.brush.tool = Tool::Build;
+    h.brush.toggle_removal();
     let remove = h.part_aim().unwrap().command.unwrap();
     h.submit_part(Ok(remove))?;
     let start = h.tick;
@@ -863,13 +941,14 @@ fn capture_parts(
     h.advance(start + Action::Dismantle.duration())?;
     assert_eq!(part_count(h), count);
     h.begin_input(h.tick + 1)?;
-    h.brush.tool = Tool::Place;
+    h.brush.toggle_removal();
+    h.brush.item = BuildItem::Voxel;
     h.set_view(close, offset(-2., 1.));
     h.press();
     h.brush.wheel(2);
     h.release()?;
     h.advance(h.tick + Action::Place.duration())?;
-    h.brush.tool = Tool::Part;
+    h.brush.item = BuildItem::Part;
     h.parts.choose(fittings::Kind::Cargo);
     h.set_view(close, center);
     let blocked = h.part_aim().unwrap();

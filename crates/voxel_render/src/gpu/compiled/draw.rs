@@ -103,6 +103,26 @@ impl FrameTransform {
     }
 }
 
+pub struct PreviewParent {
+    uniform: wgpu::Buffer,
+    binding: wgpu::BindGroup,
+}
+
+impl PreviewParent {
+    pub fn update(
+        &self,
+        queue: &wgpu::Queue,
+        pose: RigidPose,
+        camera: DVec3,
+        projection: DMat4,
+    ) -> Result<&wgpu::BindGroup, super::CompiledSceneError> {
+        let frame = FrameTransform::new(pose, camera, projection)
+            .map_err(|e| super::CompiledSceneError::new(e.to_string()))?;
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&frame));
+        Ok(&self.binding)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct EntityDraw {
     slot: usize,
@@ -617,6 +637,25 @@ impl Draw {
 
     pub(super) fn parent_layout(&self) -> &wgpu::BindGroupLayout {
         &self.entity_layout
+    }
+
+    pub(super) fn preview_parent(&self) -> PreviewParent {
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Preview camera rebase"),
+            size: ENTITY_UNIFORM_BYTES,
+            usage: U::UNIFORM | U::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let binding = bind_group(
+            &self.device,
+            "Preview parent",
+            &self.entity_layout,
+            [
+                uniform.as_entire_buffer_binding(),
+                self.template_lut.as_entire_buffer_binding(),
+            ],
+        );
+        PreviewParent { uniform, binding }
     }
 
     pub(super) fn parent_binding(&self, entity: &EntityDraw) -> &wgpu::BindGroup {

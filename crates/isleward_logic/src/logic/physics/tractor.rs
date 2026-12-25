@@ -90,16 +90,22 @@ impl Lock {
         })
     }
 
-    fn visible(self, world: &LogicWorld, eye: DVec3, body: &Body) -> bool {
-        let ray = body.pose.point(self.grip.local_point) - eye;
-        let length = ray.length();
-        if !(0.0..=Grip::REACH).contains(&length) || length < 1e-6 {
-            return false;
+    fn aim(&mut self, direction: DVec3, distance: f64, turn: DQuat) -> Option<()> {
+        if !turn.is_normalized() || !distance.is_finite() {
+            return None;
         }
-        let direction = ray / length;
-        world
-            .pick_except(eye, direction, length - 1e-6, Some(self.target))
-            .is_none()
+        self.direction = direction.try_normalize()?;
+        self.turn = turn.normalize();
+        self.grip.distance = distance.clamp(Grip::MIN_DISTANCE, Grip::MAX_DISTANCE);
+        Some(())
+    }
+
+    fn visible(self, world: &LogicWorld, eye: DVec3, body: &Body) -> bool {
+        world.physics.projection.grip_visible(
+            eye,
+            self.target,
+            body.pose.point(self.grip.local_point),
+        )
     }
 
     fn resolve<'a>(
@@ -130,6 +136,39 @@ impl Tractor {
         (lock.target == id && lock.revision == revision).then_some(lock.grip)
     }
 
+    pub(in crate::logic) fn forget(&mut self, target: SpatialId) {
+        if self.active.is_some_and(|lock| lock.target == target) {
+            self.active = None;
+        }
+    }
+
+    pub(super) fn holds(&self, world: &LogicWorld, target: SpatialId, revision: u64) -> bool {
+        let Some(mut lock) = self.active else {
+            return false;
+        };
+        if lock.target != target || lock.revision != revision {
+            return false;
+        }
+        // 同刻控制输入先入队，模拟在结构命令之后才消费；松手、发射或重抓均使旧锁无效。
+        for &input in &self.inputs {
+            let TractorInput::Aim {
+                direction,
+                distance,
+                turn,
+            } = input
+            else {
+                return false;
+            };
+            if lock.aim(direction, distance, turn).is_none() {
+                return false;
+            }
+        }
+        world
+            .player()
+            .zip(world.physics.projection.body(target))
+            .is_some_and(|(player, body)| lock.visible(world, player.eye(), body))
+    }
+
     pub(super) fn apply(&self, world: &LogicWorld, bodies: &mut [Body]) -> Option<Lock> {
         let player = world.player()?;
         let eye = player.eye();
@@ -151,12 +190,7 @@ impl Tractor {
                     let Some(lock) = active.as_mut() else {
                         continue;
                     };
-                    if !turn.is_normalized() || !distance.is_finite() {
-                        return None;
-                    }
-                    lock.turn = turn.normalize();
-                    lock.direction = direction.try_normalize()?;
-                    lock.grip.distance = distance.clamp(Grip::MIN_DISTANCE, Grip::MAX_DISTANCE);
+                    lock.aim(direction, distance, turn)?;
                 }
                 TractorInput::Release => active = None,
                 TractorInput::Launch { direction } => {

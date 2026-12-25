@@ -1523,6 +1523,38 @@ fn grouped_preview_draws_multiple_meshes_and_cursor_with_blocked_tint() {
     assert!(draw(&many, None, PartIntent::Place) == group_only);
     assert!(draw(&[], None, PartIntent::Blocked) == clear);
     assert_eq!(f.scene.part_stats().instances, 0);
+
+    f.current(&f.world.snapshot(f.id).unwrap());
+    let original = read(&f, OverlayFrame::default());
+    assert!(original[0] != clear);
+    let mut reference = PartPreview::frames(Pose::IDENTITY, &[], PartIntent::Place);
+    reference.model = Some(PreviewModel {
+        parent: f.id,
+        placement: &cursor,
+    });
+    let mut overlay = |part| {
+        read(
+            &f,
+            OverlayFrame {
+                part: Some(part),
+                ..Default::default()
+            },
+        )
+    };
+    let expected = overlay(reference);
+    assert!(expected[0] != original[0] && expected[1] == original[1]);
+    // Rotate a square around its centre so its pixels must match the independent cursor model.
+    let centre = |vertex: IVec3| (vertex.as_dvec3() + DVec3::new(0.5, 0., 0.5)) * 0.125;
+    let rotation = DQuat::from_xyzw(0., 1., 0., 0.);
+    let pose = Pose {
+        translation: centre(cursor.origin_vertex()) - rotation * centre(panel.origin_vertex()),
+        rotation,
+    };
+    let replica = PartPreview::frames(pose, &[], PartIntent::Place)
+        .with_instances(f.id, std::slice::from_ref(panel));
+    assert!(overlay(replica) == expected);
+    assert!(read(&f, OverlayFrame::default()) == original);
+    assert_eq!(f.scene.part_stats().instances, parts.len());
 }
 
 #[test]

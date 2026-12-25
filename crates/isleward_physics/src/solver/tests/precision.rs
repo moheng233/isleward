@@ -2,6 +2,40 @@ use super::*;
 use crate::{DT, Mass};
 
 #[test]
+fn rotating_impact_clock_depends_only_on_relative_motion() {
+    let gap = 1. / 128.;
+    let arrival = |origin, speed, reverse| {
+        let mut floor = body(1, DVec3::Z * origin, 0., DVec3::ZERO);
+        let mut load = body(2, DVec3::Z * (origin + 1. + gap), 10., DVec3::ZERO);
+        floor.linear = DVec3::Z * speed;
+        load.linear = DVec3::Z * (speed - 0.25);
+        load.angular = DVec3::Y;
+        let (a, b) = if reverse {
+            (&load, &floor)
+        } else {
+            (&floor, &load)
+        };
+        let t = safe_interval(a, &a.colliders[0], b, &b.colliders[0], DT);
+        let height = gap - 0.25 * t + 0.5 * (1. - t.cos() - t.sin());
+        assert!((0.0..=RIGID_CONTACT_M).contains(&height), "{height}");
+        t
+    };
+    for reverse in [false, true] {
+        let expected = arrival(0., 0., reverse);
+        // 平移量、间隙和航速都可精确表示，计时不应损失世界坐标的低位。
+        for origin in [0., 524288., -524288.] {
+            for speed in [-32., 0., 32.] {
+                let t = arrival(origin, speed, reverse);
+                assert!(
+                    (t - expected).abs() <= 1e-13,
+                    "{origin} {speed} {reverse}: {t} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn rolling_edge_reaches_both_endpoints_before_the_inelastic_solve() {
     let mut floor = body(1, -0.25 * DVec3::Z, 0., DVec3::ZERO);
     let half = DVec3::new(32., 32., 0.25);

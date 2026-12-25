@@ -200,6 +200,10 @@ pub struct GpuScene {
 }
 
 impl GpuScene {
+    pub fn material_bind_group(&self) -> &wgpu::BindGroup {
+        &self.draw.materials.bind
+    }
+
     pub fn new(device: &wgpu::Device) -> Result<Self, CompiledSceneError> {
         Self::create(device, None)
     }

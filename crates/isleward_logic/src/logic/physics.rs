@@ -1,4 +1,5 @@
 use super::*;
+use crate::material::density;
 use crate::part::{MeterBox, PartChange, ResolvedPlacement};
 use isleward_physics::{
     Body, CELL, Collider, DT, Mass,
@@ -41,16 +42,6 @@ pub(super) struct Rigid {
     geometry: Geometry,
     local: LocalTree,
     topology: Topology,
-}
-
-fn density(material: voxel::MaterialId) -> f64 {
-    match material.0 {
-        20 => 1_400.,
-        21 => 7_850.,
-        22 => 750.,
-        23 => 2_700.,
-        _ => 1_000.,
-    }
 }
 
 fn part_shape(b: MeterBox) -> Collider {

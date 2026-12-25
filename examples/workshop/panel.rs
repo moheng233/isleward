@@ -4,6 +4,7 @@ use gravity::Sight;
 use isleward::scenes::hud::{
     self, Canvas, Color, HAND_HELP, INK, MUTED, TEAL, TILE, Viewport, WHITE,
 };
+use isleward_logic::material::{density, mass_kg};
 use isleward_render::hud::{Hud, Item, Text};
 use performance::Reading;
 
@@ -77,6 +78,7 @@ pub(super) struct State {
     dragging: bool,
     fixed_base: bool,
     material: usize,
+    sample: Option<brush::Sample>,
     form: Form,
     orientation: Orientation,
     menu: bool,
@@ -94,7 +96,13 @@ pub(super) struct State {
     message: Option<String>,
 }
 impl State {
-    pub fn new(h: &Workshop, preview: Preview, editable: usize, hint: Option<String>) -> Self {
+    pub fn new(
+        h: &Workshop,
+        preview: Preview,
+        editable: usize,
+        hint: Option<String>,
+        sample: Option<brush::Sample>,
+    ) -> Self {
         let view = Viewport::new(&h.camera);
         let b = &h.brush;
         let sight = (b.tool == Tool::Gravity && h.captured).then(|| h.gravity_sight());
@@ -112,6 +120,10 @@ impl State {
                         "{} × {} × {}    {direction} {} 层    {action} {editable} 格",
                         s.x, s.y, s.z, s[axis]
                     );
+                    if b.tool == Tool::Place && editable > 0 {
+                        let added = mass_kg(preview.symbol) * editable as f64;
+                        label.push_str(&format!("    +{added:.2} kg"));
+                    }
                     if let Some(note) = hint {
                         label.push_str("    ");
                         label.push_str(&note);
@@ -138,6 +150,7 @@ impl State {
             dragging: b.dragging(),
             fixed_base: b.fixed_base.is_some(),
             material: b.material,
+            sample,
             form: b.form,
             orientation: preview.pose,
             menu: h.menu,
@@ -245,13 +258,13 @@ fn choices(tool: Tool) -> impl Iterator<Item = (Choice, [f32; 4])> {
     let mat = (0..MATERIALS.len()).map(move |i| {
         (
             Choice::Material(i),
-            [30. + i as f32 * stride, 103., stride - 8., 56.],
+            [30. + i as f32 * stride, 94., stride - 8., 121.],
         )
     });
     let shapes = Form::ALL.into_iter().enumerate().map(|(i, form)| {
         (
             Choice::Shape(form),
-            [30. + i as f32 * 184., 224., 168., 148.],
+            [30. + i as f32 * 184., 256., 168., 130.],
         )
     });
     let parts = fittings::Kind::ALL
@@ -434,12 +447,25 @@ fn library(c: &mut Canvas, b: &State) {
         );
         return;
     }
-    c.text(x + 30., y + 82., 17., TEAL, "01   材质");
-    c.text(x + 194., y + 82., 17., WHITE, MATERIALS[mat].1);
-    c.text(x + 30., y + 195., 17., TEAL, "02   形状");
-    c.text(x + 194., y + 195., 17., WHITE, form_name(form));
+    let state = form.state(b.orientation);
+    let (material, name) = MATERIALS[mat];
+    c.text(x + 30., y + 73., 17., TEAL, "01   材质");
+    c.text(x + 141., y + 73., 17., WHITE, name);
+    c.right(
+        x + 750.,
+        y + 73.,
+        16.,
+        MUTED,
+        &format!(
+            "密度 {:.0} kg/m³    ·    单格质量（{}）",
+            density(MaterialId(material.slot)),
+            form_name(form)
+        ),
+    );
+    c.text(x + 30., y + 236., 17., TEAL, "02   形状");
+    c.text(x + 141., y + 236., 17., WHITE, form_name(form));
     if form != Form::Cube {
-        c.right(x + 750., y + 195., 17., TEAL, &pose_name(b.orientation));
+        c.right(x + 750., y + 236., 16., TEAL, &pose_name(b.orientation));
     }
     for (choice, [u, v, w, a]) in choices(b.tool) {
         let l = x + u;
@@ -460,22 +486,37 @@ fn library(c: &mut Canvas, b: &State) {
         match choice {
             Choice::Part(_) => unreachable!(),
             Choice::Material(i) => {
-                let material = MATERIALS[i].0;
-                let [r, g, b] = material.color;
-                c.rect([l + 5., t + 5., w - 10., a - 10.], [r, g, b, 1.], 4.);
-            }
-            Choice::Shape(form) => {
                 let center = l + w / 2.;
-                c.icon(
-                    center - 54.,
-                    t + 6.,
-                    108.,
-                    form.state(b.orientation).geometry(),
-                    MATERIALS[mat].0.color,
+                let (material, name) = MATERIALS[i];
+                let mass = mass_kg(Symbol::new(state, MaterialId(material.slot)));
+                c.material_icon(
+                    center - 37.,
+                    t + 2.,
+                    74.,
+                    StateId::CUBE.geometry(),
+                    material.slot,
                 );
                 c.center(
                     center,
-                    t + 124.,
+                    t + 84.,
+                    17.,
+                    if selected { TEAL } else { WHITE },
+                    name,
+                );
+                c.center(center, t + 105., 15., MUTED, &format!("{mass:.2} kg"));
+            }
+            Choice::Shape(form) => {
+                let center = l + w / 2.;
+                c.material_icon(
+                    center - 48.,
+                    t + 3.,
+                    96.,
+                    form.state(b.orientation).geometry(),
+                    MATERIALS[mat].0.slot,
+                );
+                c.center(
+                    center,
+                    t + 111.,
                     17.,
                     if selected { TEAL } else { WHITE },
                     form_name(form),
@@ -483,11 +524,11 @@ fn library(c: &mut Canvas, b: &State) {
             }
         }
     }
-    c.rect([x + 30., y + 394., 720., 1.], HOVER, 0.);
-    c.text(x + 30., y + 423., 16., MUTED, "单击左键选择");
+    c.rect([x + 30., y + 402., 720., 1.], HOVER, 0.);
+    c.text(x + 30., y + 425., 16., MUTED, "单击左键选择");
     c.right(
         x + 750.,
-        y + 423.,
+        y + 425.,
         16.,
         WHITE,
         "R 绕底面旋转    F 切换并固定底面    G 自动贴面",
@@ -670,7 +711,7 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
         Tool::Hand => HAND_HELP,
         Tool::Place if b.dragging => "滚轮增减层数    松开右键放置    左键取消",
         Tool::Remove if b.dragging => "滚轮增减层数    松开右键拆除    左键取消",
-        Tool::Place => "右键放置    按住拖动框选、滚轮调厚度    Tab 建造库",
+        Tool::Place => "右键放置    按住拖动框选、滚轮调厚度    左键吸取    Tab 建造库",
         Tool::Remove => "右键拆除    按住拖动框选、滚轮调深度    R 复位",
         Tool::Part if b.removing => "右键拆除部件    X 切换放置    左键吸取    Tab 部件库",
         Tool::Part => "右键放置    R 旋转    左键吸取    X 切换拆除    Tab 部件库",
@@ -696,10 +737,23 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
         },
         (
             b.form.state(b.orientation).geometry(),
-            MATERIALS[b.material].0.color,
+            MATERIALS[b.material].0.slot,
         ),
         accent,
     );
+    if let Some(sample) = b.sample {
+        let y = match b.tool {
+            Tool::Place if b.form != Form::Cube => 177.,
+            Tool::Place => 129.,
+            Tool::Remove => 68.,
+            _ => 22.,
+        };
+        let name = MATERIALS[sample.material].1;
+        let mass = mass_kg(sample.symbol);
+        c.rect([w - 224., y, 202., 40.], INK, 7.);
+        c.text(w - 209., y + 20., 15., MUTED, &format!("目标  {name}"));
+        c.right(w - 37., y + 20., 15., WHITE, &format!("{mass:.2} kg"));
+    }
     if b.tool == Tool::Weld {
         let left = w - 272.;
         c.rect([left, 22., 250., 82.], INK, 7.);
@@ -759,7 +813,13 @@ fn toolbar(c: &mut Canvas, b: &State, show_meter: bool) {
                 INK,
                 7.,
             );
-            c.text(w - 209., 84., 16., MUTED, MATERIALS[b.material].1);
+            let (material, name) = MATERIALS[b.material];
+            let mass = mass_kg(Symbol::new(
+                b.form.state(b.orientation),
+                MaterialId(material.slot),
+            ));
+            c.text(w - 209., 84., 16., MUTED, name);
+            c.right(w - 37., 84., 16., MUTED, &format!("{mass:.2} kg"));
             c.text(w - 209., 106., 16., WHITE, form_name(b.form));
             if oriented {
                 let base = if b.fixed_base {
@@ -840,7 +900,19 @@ mod tests {
         for (w, h) in [(1120, 720), (1280, 800), (2560, 1440), (720, 1080)] {
             camera.resize(w, h);
             let view = Viewport::new(&camera);
-            assert_eq!(choices(Tool::Place).count(), 17);
+            assert_eq!(choices(Tool::Place).count(), 10);
+            assert_eq!(
+                choices(Tool::Place)
+                    .filter(|(choice, _)| matches!(choice, Choice::Material(_)))
+                    .count(),
+                6
+            );
+            assert_eq!(
+                choices(Tool::Place)
+                    .filter(|(choice, _)| matches!(choice, Choice::Shape(_)))
+                    .count(),
+                4
+            );
             assert_eq!(choices(Tool::Part).count(), 3);
             for (choice, [u, v, width, height]) in choices(Tool::Place).chain(choices(Tool::Part)) {
                 let tool = if matches!(choice, Choice::Part(_)) {
@@ -855,6 +927,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn material_cards_and_shape_cards_have_disjoint_hit_targets() {
+        let view = Viewport {
+            w: 1280.,
+            h: 800.,
+            scale: 1.,
+        };
+        let targets: Vec<_> = choices(Tool::Place).collect();
+        for (i, (choice, rect)) in targets.iter().enumerate() {
+            let [x, y, w, h] = *rect;
+            assert_eq!(
+                hover(
+                    view,
+                    [
+                        view.w / 2. + x + w / 2. - 390.,
+                        view.h / 2. + y + h / 2. - 226.
+                    ],
+                    Tool::Place
+                ),
+                Some(*choice)
+            );
+            for &(other, [ox, oy, ow, oh]) in targets.iter().skip(i + 1) {
+                let overlap_x = x < ox + ow && ox < x + w;
+                let overlap_y = y < oy + oh && oy < y + h;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "overlapping hit targets: {choice:?} and {other:?}"
+                );
+            }
+        }
+    }
+
     fn state(view: Viewport, menu: bool) -> State {
         State {
             view,
@@ -863,6 +967,7 @@ mod tests {
             dragging: true,
             fixed_base: true,
             material: 2,
+            sample: None,
             form: Form::Inner,
             orientation: Orientation {
                 base: Face::PosY,

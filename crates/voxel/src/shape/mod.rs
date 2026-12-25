@@ -211,6 +211,18 @@ pub struct ShapeInfo {
 
 pub static SHAPES: LazyLock<[ShapeInfo; MAX_SHAPES]> = LazyLock::new(build_shapes);
 
+impl ShapeKind {
+    pub const fn volume_fraction(self) -> f64 {
+        match self {
+            Self::Air => 0.,
+            Self::Cube => 1.,
+            Self::Ramp => 0.5,
+            Self::OuterCorner => 1. / 3.,
+            Self::InnerCorner => 2. / 3.,
+        }
+    }
+}
+
 fn rotation(frame: Orientation) -> Mat3 {
     let [x, y, z] = frame.axes().map(|v| Vec3::from_array(v.map(f32::from)));
     Mat3::from_cols(x, y, z)
@@ -219,12 +231,12 @@ fn rotation(frame: Orientation) -> Mat3 {
 fn build_shapes() -> [ShapeInfo; MAX_SHAPES] {
     std::array::from_fn(|id| {
         let shape = Shape::from_u8(id as u8).unwrap_or(Shape::Air);
-        let (volume, centroid) = match geometry_kind(shape) {
-            ShapeKind::Air => (0.0, Vec3::ZERO),
-            ShapeKind::Cube => (1.0, Vec3::ZERO),
-            ShapeKind::Ramp => (0.5, Vec3::new(-1.0, 0.0, -1.0) / 6.0),
-            ShapeKind::OuterCorner => (1.0 / 3.0, Vec3::new(-1.0, -1.0, -2.0) / 8.0),
-            ShapeKind::InnerCorner => (2.0 / 3.0, Vec3::new(-1.0, -1.0, -2.0) / 16.0),
+        let kind = geometry_kind(shape);
+        let centroid = match kind {
+            ShapeKind::Air | ShapeKind::Cube => Vec3::ZERO,
+            ShapeKind::Ramp => Vec3::new(-1.0, 0.0, -1.0) / 6.0,
+            ShapeKind::OuterCorner => Vec3::new(-1.0, -1.0, -2.0) / 8.0,
+            ShapeKind::InnerCorner => Vec3::new(-1.0, -1.0, -2.0) / 16.0,
         };
         let faces = template::AXIS_MASKS[id]
             .iter()
@@ -234,7 +246,7 @@ fn build_shapes() -> [ShapeInfo; MAX_SHAPES] {
             });
         ShapeInfo {
             faces,
-            volume,
+            volume: kind.volume_fraction() as f32,
             centroid: rotation(geometry_frame(shape)) * centroid,
         }
     })

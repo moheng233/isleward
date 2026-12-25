@@ -174,18 +174,22 @@ impl Resolve {
 @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
     let coordinate = vec2i(pixel.xy);
     let sample = textureLoad(albedo, coordinate, 0);
-    let normal = textureLoad(normals, coordinate, 0).xyz;
+    let surface = textureLoad(normals, coordinate, 0);
+    let normal = surface.xyz;
     if dot(normal, normal) < 0.1 {
         if any(sample.rgb != vec3f(0.0)) {
             return vec4f(sample.rgb, 1.0);
         }
         let height = pixel.y / f32(textureDimensions(albedo).y);
-        return vec4f(mix(vec3f(0.22, 0.48, 0.67), vec3f(0.75, 0.86, 0.87), height), 1.0);
+        return vec4f(mix(vec3f(0.14, 0.50, 0.81), vec3f(0.83, 0.94, 0.96), height), 1.0);
     }
     let n = normalize(normal);
-    let ambient = 0.42 * visibility(coordinate, n);
-    let light = ambient + 0.58 * max(dot(n, normalize(vec3f(-0.4, -0.6, 1.0))), 0.0);
-    return vec4f(sample.rgb * light, 1.0);
+    // Off-axis sky fill separates adjacent faces even on the unlit side.
+    let ambient = vec3f(0.36, 0.40, 0.46) + dot(n, vec3f(0.04, -0.04, 0.105));
+    let sun = max(dot(n, normalize(vec3f(-0.32, -0.65, 1.0))), 0.0);
+    let sky = visibility(coordinate, n);
+    let light = ambient * sky * sky + vec3f(0.65, 0.61, 0.53) * sun;
+    return vec4f(mix(sample.rgb, vec3f(1.0), surface.w) * light, 1.0);
 }
 "#;
         Self::fullscreen(

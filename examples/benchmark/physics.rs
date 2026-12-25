@@ -5,7 +5,7 @@ use super::Options;
 use glam::DVec3;
 use isleward::{
     part::{PartId, PartType},
-    scenes::{MATERIALS, fittings},
+    scenes::{fittings, scene_materials},
 };
 use isleward_bench::{Harness, Result, Workload};
 use isleward_render::{
@@ -34,7 +34,7 @@ struct Counters {
 
 pub(super) fn run(harness: &Harness, options: &Options) -> Result<()> {
     let gpu = &harness.gpu;
-    let materials = MATERIALS.map(|(m, _)| m);
+    let materials = scene_materials();
     let mesh = fittings::cargo();
     let kind = PartType::native(PartId::Cargo);
     for round in 1..=options.rounds {

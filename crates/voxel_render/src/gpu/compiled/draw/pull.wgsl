@@ -36,22 +36,11 @@ fn finish(base: vec3i, offset: vec3i, local_normal: vec3f, word: u32) -> VsOut {
     let relative = camera_relative(base + offset);
     let clip = entity.relative_voxel_to_clip * vec4f(relative, 1.0);
     // Wrap the shared origin, never the corners: a primitive may cross a tile boundary.
-    let point = vec3f((base & vec3i(255)) + offset);
-    let n = normalize(local_normal);
-    let nv = dot(-relative, n);
-    let tangent = -relative - n * nv;
-    var uv = point.xy;
-    var eye = tangent.xy;
-    if n.z == 0.0 {
-        if n.x != 0.0 {
-            uv = point.yz;
-            eye = tangent.yz;
-        } else {
-            uv = point.zx;
-            eye = tangent.zx;
-        }
-    }
-    return VsOut(clip, normal, mat, uv, vec3f(eye, nv));
+    let half_span = vec3i(i32(MATERIAL_WRAP / 2u));
+    let origin = ((base & vec3i(i32(MATERIAL_WRAP) - 1)) ^ half_span) - half_span;
+    let point = vec3f(origin + offset);
+    let uv = surface_uv(point, local_normal);
+    return VsOut(clip, normal, mat, uv, entity.local_to_world_normal * -relative);
 }
 
 fn degenerate() -> VsOut {

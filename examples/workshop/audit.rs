@@ -2,6 +2,7 @@
 use super::*;
 use bootstarp_render::{GraphicsOptions, OffscreenDevice};
 use capture::{CaptureTarget, FORMAT, FrameReadbacks, HEIGHT, WIDTH};
+mod cabin;
 mod gravity_check;
 mod weld_check;
 
@@ -883,6 +884,8 @@ fn material_replay(
     h: &mut Workshop,
     mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
 ) -> GameResult {
+    use isleward_logic::material::{GRASS, OAK, ROCK, SOIL, STEEL_PANEL, TIMBER_PANEL};
+
     h.brush.wheel(1);
     h.menu = true;
     draw(h, "library")?;
@@ -901,7 +904,85 @@ fn material_replay(
         h.set_view(edge + DVec3::from_array(eye), edge + DVec3::from_array(at));
         draw(h, name)?;
     }
-    Ok(())
+    let top = IVec3::new(22, 164, 1);
+    for (radius, depth, before, after) in [(8, 1, GRASS, SOIL), (4, 5, SOIL, ROCK)] {
+        let center = if before == GRASS { top } else { top - IVec3::Z };
+        let cut = Region {
+            lo: center - IVec3::new(radius, radius, depth - 1),
+            hi: center + IVec3::new(radius - 1, radius - 1, 0),
+        };
+        let symbol = Symbol::cube(before);
+        assert!(
+            cut.cells()
+                .all(|cell| h.deck().voxels.symbol_at(cell) == symbol)
+        );
+        let removed = h.request(h.tick + 1, Action::Dismantle, symbol, cut.cells())?;
+        assert_eq!(removed, cut.volume() as usize);
+        h.advance(h.tick + Action::Dismantle.duration())?;
+        assert!(
+            cut.cells()
+                .all(|cell| h.deck().voxels.symbol_at(cell).is_air())
+        );
+        assert_eq!(
+            h.deck().voxels.symbol_at(center - depth * IVec3::Z),
+            Symbol::cube(after)
+        );
+    }
+    let center = top.as_dvec3() / 8.;
+    h.set_view(
+        center + DVec3::new(1.25, -1.85, 2.55),
+        center - 0.12 * DVec3::Z,
+    );
+    draw(h, "excavation")?;
+
+    let panels = [(-18, OAK), (0, TIMBER_PANEL), (18, STEEL_PANEL)].map(|(x, slot)| {
+        let area = Region {
+            lo: IVec3::new(x - 8, 0, 0),
+            hi: IVec3::new(x + 7, 7, 15),
+        };
+        (area, Symbol::cube(slot))
+    });
+    for (panel, symbol) in panels {
+        let added = h.request(h.tick + 1, Action::Place, symbol, panel.cells())?;
+        assert_eq!(added, panel.volume() as usize);
+    }
+    h.advance(h.tick + Action::Place.duration())?;
+    for (panel, symbol) in panels {
+        assert!(
+            panel
+                .cells()
+                .all(|cell| h.deck().voxels.symbol_at(cell) == symbol)
+        );
+    }
+    h.set_view(DVec3::new(1.35, -4.8, 3.1), DVec3::new(0., 0.4, 0.95));
+    draw(h, "construction")?;
+    let base = cabin::build(h)?;
+    for (name, eye, target) in [
+        ("cabin", [4.6, -6.4, 3.5], [0., -0.25, 2.1]),
+        ("eaves", [-3.4, -3.6, 1.7], [-1.15, -1.3, 1.8]),
+    ] {
+        h.set_view(
+            base + DVec3::from_array(eye),
+            base + DVec3::from_array(target),
+        );
+        draw(h, name)?;
+    }
+    // Four full texture periods across the signed origin, on one uninterrupted plane.
+    for (bottom, top, slot) in [(0, 31, ROCK), (32, 47, SOIL), (48, 63, GRASS)] {
+        let band = Region {
+            lo: IVec3::new(-64, -64, bottom),
+            hi: IVec3::new(63, -64, top),
+        };
+        let symbol = Symbol::cube(slot);
+        let added = h.request(h.tick + 1, Action::Place, symbol, band.cells())?;
+        assert_eq!(added, band.volume() as usize);
+    }
+    h.advance(h.tick + Action::Place.duration())?;
+    let face = DVec3::new(0., -8., 4.);
+    h.set_view(face - 8. * DVec3::Y, face);
+    draw(h, "periods")?;
+    h.set_view(face + DVec3::new(-7.75, -1.2, -0.6), face);
+    draw(h, "periods-grazing")
 }
 
 fn occlusion_replay(

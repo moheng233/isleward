@@ -57,6 +57,40 @@ impl Form {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Sample {
+    pub material: usize,
+    pub form: Form,
+    pub symbol: Symbol,
+}
+
+impl Sample {
+    pub fn from_hit(state: &SpatialSnapshot, target: HitTarget) -> Option<Self> {
+        let HitTarget::Voxel { cell, .. } = target else {
+            return None;
+        };
+        Self::from_symbol(state.voxels.symbol_at(cell))
+    }
+
+    fn from_symbol(symbol: Symbol) -> Option<Self> {
+        let material = MATERIALS
+            .iter()
+            .position(|(m, _)| m.slot == symbol.material())?;
+        let form = match symbol.state().kind() {
+            ShapeKind::Air => return None,
+            ShapeKind::Cube => Form::Cube,
+            ShapeKind::Ramp => Form::Ramp,
+            ShapeKind::OuterCorner => Form::Outer,
+            ShapeKind::InnerCorner => Form::Inner,
+        };
+        Some(Self {
+            material,
+            form,
+            symbol,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Region {
     pub lo: IVec3,
@@ -155,6 +189,14 @@ pub(super) struct Brush {
 }
 
 impl Brush {
+    pub fn sample(&mut self, sample: Sample) {
+        self.material = sample.material;
+        self.form = sample.form;
+        let pose = sample.symbol.state().orientation();
+        self.fixed_base = pose.map(|p| p.base);
+        self.spin = pose.unwrap_or_default().spin;
+    }
+
     fn pose(&self, contact: Option<Contact>) -> Orientation {
         let base = self.fixed_base.or_else(|| contact.map(|c| c.base));
         Orientation {
@@ -330,6 +372,28 @@ fn pick(state: &SpatialSnapshot, origin: DVec3, dir: DVec3) -> Option<(IVec3, IV
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_preserves_material_shape_and_pose_but_excludes_scenery_paint() {
+        let mut brush = Brush::default();
+        for (m, _) in MATERIALS {
+            for base in Face::ALL {
+                for spin in Spin::ALL {
+                    for form in Form::ALL {
+                        let symbol =
+                            Symbol::new(form.state(Orientation { base, spin }), MaterialId(m.slot));
+                        brush.sample(Sample::from_symbol(symbol).unwrap());
+                        assert_eq!(MATERIALS[brush.material].0.slot, symbol.material());
+                        assert_eq!(brush.form.state(brush.pose(None)), symbol.state());
+                        assert_eq!(brush.fixed_base.is_some(), form != Form::Cube);
+                    }
+                }
+            }
+        }
+        for symbol in [Symbol::AIR, Symbol::cube(21), Symbol::cube(31)] {
+            assert!(Sample::from_symbol(symbol).is_none());
+        }
+    }
 
     struct Fixture {
         world: LogicWorld,

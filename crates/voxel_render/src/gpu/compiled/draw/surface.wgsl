@@ -15,20 +15,24 @@ fn surface_input(v: VsOut) -> SurfaceInput {
     return SurfaceInput(v.uv, dpdx(v.uv), dpdy(v.uv), normalize(v.eye));
 }
 
-fn fill(v: VsOut, color: vec3f) -> GBufferOut {
+fn fill(v: VsOut, color: vec3f, sheen: f32) -> GBufferOut {
     let base = vec4f(color, f32(v.material) / 255.0);
     let checked = select(base, vec4f(1.0, 0.25, 0.0, 1.0), v.material == 256u);
-    return GBufferOut(checked, vec4f(v.normal, 0.0));
+    return GBufferOut(checked, vec4f(v.normal, sheen));
 }
 
 @fragment
 fn fs_simple(v: VsOut) -> GBufferOut {
-    return fill(v, eval_simple(surface_input(v), materials[min(v.material, 255u)]));
+    let s = surface_input(v);
+    let m = materials[min(v.material, 255u)];
+    return fill(v, eval_simple(s, m), surface_sheen(s, m, v.normal));
 }
 
 @fragment
 fn fs_extended(v: VsOut) -> GBufferOut {
-    return fill(v, eval_extended(surface_input(v), materials[min(v.material, 255u)]));
+    let s = surface_input(v);
+    let m = materials[min(v.material, 255u)];
+    return fill(v, eval_extended(s, m), surface_sheen(s, m, v.normal));
 }
 
 fn wire_out(color: vec4f) -> GBufferOut {

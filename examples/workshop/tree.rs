@@ -180,7 +180,10 @@ fn each_island_has_supported_pickable_oaks_in_one_transaction() {
     let mut seeds = HashSet::new();
     for (island, state) in yard::ISLANDS.iter().zip(grass) {
         assert_eq!(state.pose, pose_at(island.surface));
-        assert_eq!(state.voxels.symbol_at(IVec3::ZERO), Symbol::cube(20));
+        assert_eq!(
+            state.voxels.symbol_at(IVec3::ZERO),
+            Symbol::cube(isleward_logic::material::GRASS)
+        );
         assert_eq!(deck.voxels.symbol_at(island.surface), Symbol::AIR);
         assert_eq!(state.parts.version(), 1);
         assert_eq!(state.structure_revision, 1);
@@ -197,7 +200,10 @@ fn each_island_has_supported_pickable_oaks_in_one_transaction() {
             for x in trunk.min.x..trunk.max.x {
                 for y in trunk.min.y..trunk.max.y {
                     let soil = IVec3::new(x, y, root.z - 1);
-                    assert_eq!(state.voxels.symbol_at(soil), Symbol::cube(20));
+                    assert_eq!(
+                        state.voxels.symbol_at(soil),
+                        Symbol::cube(isleward_logic::material::GRASS)
+                    );
                 }
             }
             let eye = ((island.surface + root).as_dvec3() + DVec3::new(0.5, -7.5, 2.)) / 8.;

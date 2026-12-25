@@ -175,6 +175,7 @@ impl RenderView {
                 &mut encoder,
                 output,
                 self.view.gbuffer(),
+                scene.voxels.material_bind_group(),
                 composite,
                 &mut gpu,
             );

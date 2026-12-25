@@ -119,9 +119,10 @@ struct Hud { @builtin(position) pos:vec4f,@location(0) uv:vec2f,@location(1) tin
     return Hud(vec4f(item.a.xy+uv*item.a.zw,0.,1.),uv,item.b,item.c);
 }
 @fragment fn hud_fs(in:Hud)->@location(0) vec4f {
+    let pixel=vec2f(dpdx(in.uv.x),dpdy(in.uv.y));
     if in.style.x<0. {
-        let pixel=vec2u(in.uv*in.style.yz);
-        let index=pixel.y*u32(in.style.y)+pixel.x;
+        let texel=vec2u(in.uv*in.style.yz);
+        let index=texel.y*u32(in.style.y)+texel.x;
         let coverage=unpack4x8unorm(glyph_masks[u32(in.style.w)+index/4u])[index%4u];
         return vec4f(in.tint.rgb,in.tint.a*coverage);
     }
@@ -132,6 +133,20 @@ struct Hud { @builtin(position) pos:vec4f,@location(0) uv:vec2f,@location(1) tin
         let p=vec3f(0.5)+eye*2.+1.8*(right*(in.uv.x-0.5)+up*(0.5-in.uv.y));
         let h=shape_hit(p,-eye,u32(round(in.style.x)));
         if h.t>=h.far {discard;}
+        if in.style.w>0. {
+            let m=materials[u32(in.style.w)-1u];
+            // Project the pixel footprint onto the hit plane, not across silhouette edges.
+            let slope=h.n/dot(eye,h.n);
+            let dx=right-eye*dot(right,slope);
+            let dy=up-eye*dot(up,slope);
+            // A 1.5 m swatch keeps board widths comparable across tile periods.
+            let size=12.;
+            let s=SurfaceInput(surface_uv(p-eye*h.t,h.n)*size,
+                surface_uv(dx,h.n)*(1.8*size*pixel.x),surface_uv(dy,h.n)*(-1.8*size*pixel.y),eye);
+            let key=max(0.,dot(h.n,normalize(vec3f(0.,-0.48,1.))));
+            let light=0.49+0.65*(key+m.sheen);
+            return vec4f(mix(eval_extended(s,m),vec3f(1.),surface_sheen(s,m,h.n))*light,1.);
+        }
         let light=0.36+0.64*max(0.,dot(h.n,normalize(vec3f(0.08,-0.34,1.0))));
         return vec4f(in.tint.rgb*light,1.);
     }

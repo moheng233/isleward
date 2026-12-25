@@ -1,5 +1,5 @@
 use super::*;
-use crate::gpu::material::{Material, Surface, Tile};
+use crate::gpu::material::{Material, Surface, Tile, TileMapping, rgb_png};
 
 const EXTENDED: Material = Material {
     slot: 217,
@@ -12,6 +12,8 @@ const TILED: Material = Material {
     surface: Surface::Tiled {
         tile: Tile::Checker,
         period_voxels: 16,
+        mapping: TileMapping::Repeat,
+        sheen: 0.,
     },
 };
 
@@ -67,22 +69,24 @@ fn extended_surface_has_texture_on_all_six_faces_without_changing_depth_or_norma
             }
         }
         assert!(greens.len() > 4, "{forward:?}: {greens:?}");
+        // The probe encodes V in red. The camera shows the center cell at 32 px.
+        let v = |x: usize, y: usize| a[0][(y * 256 + x) * 4];
+        assert_eq!(v(120, 120), v(136, 120), "{forward:?}");
+        assert!(v(120, 120) > v(120, 136), "{forward:?}");
         assert_eq!(scene.stats().extended_records, 6);
     }
 }
 
-#[test]
-fn tiled_phase_survives_signed_page_edges_and_camera_rebasing() {
-    let ctx = HeadlessContext::create().unwrap();
-    let mut scene = GpuScene::with_materials(&ctx.device, &ctx.queue, &[TILED]).unwrap();
+fn plane(ctx: &HeadlessContext, material: Material) -> impl FnMut(I3) -> Vec<u8> + '_ {
+    let mut scene = GpuScene::with_materials(&ctx.device, &ctx.queue, &[material]).unwrap();
     let target = GBuffer::new(&ctx.device, 256, 256);
-    let mut capture = |at: I3| {
+    move |at: I3| {
         let mut model = VoxelModel::empty();
         let mut edit = model.begin_edit();
         edit.fill(
             at - I3::new(4, 4, 1),
             at + I3::new(3, 3, -1),
-            Symbol::cube(TILED.slot),
+            Symbol::cube(material.slot),
         )
         .unwrap();
         edit.publish();
@@ -103,12 +107,105 @@ fn tiled_phase_survives_signed_page_edges_and_camera_rebasing() {
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         scene.draw(&mut enc, &target);
         ctx.submit([enc.finish()]);
-        let pixels = texture(&ctx, &target, 0);
-        assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] == TILED.slot));
+        let pixels = texture(ctx, &target, 0);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == material.slot)
+        );
         pixels
-    };
+    }
+}
+
+#[test]
+fn tiled_phase_survives_signed_page_edges_and_camera_rebasing() {
+    let ctx = HeadlessContext::create().unwrap();
+    let mut capture = plane(&ctx, TILED);
     let origin = capture(I3::ZERO);
     assert!(origin == capture(I3::new(1 << 26, -(1 << 26), 256)));
+    assert!(origin == capture(I3::X * 16));
+}
+
+fn max_red_step(pixels: &[u8]) -> [u8; 2] {
+    let mut step = [0, 0];
+    for y in 1..256 {
+        for x in 1..256 {
+            let i = 4 * (y * 256 + x);
+            step[0] = step[0].max(pixels[i].abs_diff(pixels[i - 4]));
+            step[1] = step[1].max(pixels[i].abs_diff(pixels[i - 4 * 256]));
+        }
+    }
+    step
+}
+
+#[test]
+fn patches_are_continuous_at_wrap_and_do_not_repeat_at_the_tile_or_page_period() {
+    let ctx = HeadlessContext::create().unwrap();
+    for mapping in [TileMapping::MirrorPatchesU, TileMapping::QuarterTurnPatches] {
+        let mut capture = plane(
+            &ctx,
+            Material {
+                slot: 37,
+                surface: Surface::Tiled {
+                    tile: Tile::Checker,
+                    period_voxels: 16,
+                    mapping,
+                    sheen: 0.,
+                },
+                ..TILED
+            },
+        );
+        let origin = capture(I3::ZERO);
+        assert!(origin != capture(16 * I3::X));
+        assert!(origin != capture(256 * I3::Y));
+        assert!(origin == capture(I3::new(1 << 26, -(1 << 26), 256)));
+        for at in [I3::ZERO, I3::new(-2048, 2048, 0), I3::new(4, -4, 0)] {
+            // A filtered two-texel checker varies slowly even across a triangle diagonal.
+            let steps = max_red_step(&capture(at));
+            assert!(
+                steps.into_iter().all(|d| d <= 4),
+                "{mapping:?} {at}: {steps:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_quarter_turn_patches_rotate_bands_and_constant_channels_stay_flat() {
+    static BANDS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let png = BANDS.get_or_init(|| {
+        let pixels: Vec<_> = (0..512 * 512)
+            .flat_map(|i| [if i / 512 / 16 % 2 == 0 { 80 } else { 212 }, 128, 32])
+            .collect();
+        rgb_png(512, 512, &pixels)
+    });
+    let ctx = HeadlessContext::create().unwrap();
+    for mapping in [TileMapping::MirrorPatchesU, TileMapping::QuarterTurnPatches] {
+        let mut capture = plane(
+            &ctx,
+            Material {
+                slot: 59,
+                color: [1.; 3],
+                surface: Surface::Tiled {
+                    tile: Tile::SrgbPng(png),
+                    period_voxels: 4,
+                    mapping,
+                    sheen: 0.,
+                },
+            },
+        );
+        let pixels = capture(I3::ZERO);
+        assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[1] == 55));
+        let [du, dv] = max_red_step(&pixels);
+        assert!(dv > 60, "{mapping:?}: {du} {dv}");
+        assert_eq!(
+            du > 60,
+            mapping == TileMapping::QuarterTurnPatches,
+            "{mapping:?}: {du} {dv}"
+        );
+    }
 }
 
 #[test]

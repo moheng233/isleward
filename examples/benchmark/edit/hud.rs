@@ -37,7 +37,7 @@ impl Overlay {
                 HAND_HELP,
                 0,
                 3,
-                (StateId::CUBE.geometry(), MATERIALS[0].0.color),
+                (StateId::CUBE.geometry(), MATERIALS[0].0.slot),
                 TEAL,
             );
             self.previous = Some((view, active));

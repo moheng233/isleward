@@ -2,6 +2,7 @@ use super::yard::{Block, Island};
 use glam::IVec3;
 use isleward_logic::{
     logic::{LogicWorld, Outcome, StructureCommand},
+    material::{GRASS, ROCK, SOIL},
     part::{CellBox, PartConfig, PartDefinition, PartType, Placement, TreeConfig},
 };
 use std::collections::HashMap;
@@ -9,7 +10,6 @@ use voxel::{ModelVersion, Orientation, Symbol};
 
 pub const CENTER: IVec3 = IVec3::new(0, 552, 0);
 const PITCH: i32 = 34;
-const GRASS: u8 = 20;
 const SEED: u32 = 0x1652_f7a9;
 
 fn mix(mut v: u32) -> u32 {
@@ -54,9 +54,9 @@ pub(super) fn terrain(block: &mut Block<'_>) {
                 continue;
             };
             for (lo, hi, material) in [
-                (bottom, top - 7, 23),
-                (top - 6, top - 2, 22),
-                (top - 1, top, GRASS),
+                (bottom, top - 6, ROCK),
+                (top - 5, top - 1, SOIL),
+                (top, top, GRASS),
             ] {
                 block([x - 6, y - 6, lo], [x + 5, y + 5, hi], material);
             }
@@ -65,7 +65,7 @@ pub(super) fn terrain(block: &mut Block<'_>) {
                 let left = (center - 6).max(x - 6);
                 let right = (center + 6).min(x + 5);
                 if left <= right {
-                    block([left, row, top - 1], [right, row, top], 22);
+                    block([left, row, top], [right, row, top], SOIL);
                 }
             }
         }

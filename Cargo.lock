@@ -3609,6 +3609,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "naga",
+ "png",
  "render_view",
  "voxel",
  "wgpu",

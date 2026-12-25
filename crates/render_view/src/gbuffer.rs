@@ -5,7 +5,7 @@
 //! | 附件 | 格式 | 内容 |
 //! |---|---|---|
 //! | A | [`GBUFFER_FORMAT_A`]（`Rgba8Unorm`） | albedo.rgb + material.a |
-//! | B | [`GBUFFER_FORMAT_B`]（`Rgba16Float`） | 世界法线.xyz + 占位 |
+//! | B | [`GBUFFER_FORMAT_B`]（`Rgba16Float`） | 世界法线.xyz + 掠射反光权重.w |
 //! | 深度 | [`GBUFFER_FORMAT_DEPTH`]（`Depth32Float`） | 反向深度（`CompareFunction::Greater`） |
 //!
 //! 附件 usage：
@@ -14,7 +14,7 @@
 
 /// GBuffer 附件 A 格式：albedo.rgb + material.a。
 pub const GBUFFER_FORMAT_A: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// GBuffer 附件 B 格式：世界法线.xyz + 占位。
+/// GBuffer 附件 B 格式：世界法线.xyz + 掠射反光权重.w。
 pub const GBUFFER_FORMAT_B: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// GBuffer 深度附件格式（反向深度，`CompareFunction::Greater`）。
 pub const GBUFFER_FORMAT_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;

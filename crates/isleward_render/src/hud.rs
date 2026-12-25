@@ -21,6 +21,7 @@ pub struct Item {
 pub enum Kind {
     Rect { radius: f32 },
     Icon(Shape),
+    MaterialIcon { shape: Shape, slot: u8 },
     Glyph(Glyph),
 }
 
@@ -59,6 +60,9 @@ impl Hud<'_> {
                 let style = match item.kind {
                     Kind::Rect { radius } => [0., w, h, radius],
                     Kind::Icon(shape) => [shape.as_u8() as f32, w, h, 0.],
+                    Kind::MaterialIcon { shape, slot } => {
+                        [shape.as_u8() as f32, w, h, f32::from(slot) + 1.]
+                    }
                     Kind::Glyph(glyph) => {
                         if self
                             .text

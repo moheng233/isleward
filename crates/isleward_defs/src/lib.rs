@@ -1,6 +1,8 @@
 use glam::IVec3;
 use isleward_flora::TreeConfig;
 
+pub mod material;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum PartId {

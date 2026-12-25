@@ -18,7 +18,7 @@ use bootstarp_render::{
 };
 use brush::{Brush, Form, Plane, Preview, Region, Tool};
 use glam::{DVec3, IVec3};
-use isleward::scenes::{MATERIALS, yard};
+use isleward::scenes::{MATERIALS, scene_materials, yard};
 use isleward_render::{
     AntiAliasing, Camera, OverlayFrame, Publication, RenderScene, RenderView, SceneStats,
     ViewTiming,
@@ -500,12 +500,21 @@ impl Workshop {
         )
     }
 
-    fn target_index(&self) -> usize {
-        self.brush
-            .owner()
-            .or_else(|| self.hit().map(|(s, _)| s.id))
+    fn selection_target(&self) -> (usize, Option<Hit>) {
+        let (id, hit) = match self.brush.owner() {
+            Some(owner) => (Some(owner), None),
+            None => self
+                .hit()
+                .map_or((None, None), |(s, hit)| (Some(s.id), Some(hit))),
+        };
+        let index = id
             .and_then(|id| self.states.binary_search_by_key(&id, |s| s.id).ok())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        (index, hit)
+    }
+
+    fn target_index(&self) -> usize {
+        self.selection_target().0
     }
 
     fn part_aim(&self) -> Result<fittings::Aim, &'static str> {
@@ -787,7 +796,7 @@ impl Workshop {
     fn prepare(&mut self, d: &wgpu::Device, q: &wgpu::Queue) -> GameResult {
         bootstarp_render::profile_zone!("Workshop.Prepare");
         if self.renderer.is_none() {
-            let materials = MATERIALS.map(|(material, _)| material);
+            let materials = scene_materials();
             let mut scene = RenderScene::with_materials(d, q, &materials).map_err(gpu_error)?;
             if let Some(catalog) = &self.catalog {
                 catalog.meshes(&mut scene).map_err(gpu_error)?;
@@ -829,17 +838,13 @@ impl Workshop {
         bootstarp_render::profile_plot!("Scene geometry bytes", scene.stats().geometry_bytes);
         let (previews, grid, part, state) = {
             bootstarp_render::profile_zone!("Workshop.SelectionHUD");
-            let index = self.target_index();
+            let (index, hit) = self.selection_target();
             let preview = self.preview_at(index);
             let target = &self.states[index];
-            let hit = (self.captured
-                && (self.brush.tool == Tool::Part
-                    || (self.brush.tool == Tool::Place
-                        && preview.area.is_none()
-                        && !self.brush.dragging())))
-            .then(|| self.hit())
-            .flatten()
-            .map(|(_, hit)| hit);
+            let hit = hit.filter(|_| self.captured);
+            let sample = hit
+                .filter(|_| matches!(self.brush.tool, Tool::Hand | Tool::Place | Tool::Remove))
+                .and_then(|hit| brush::Sample::from_hit(target, hit.target));
             use overlay::Focus;
             let focus = match (self.brush.tool, preview.area, hit.map(|h| h.target)) {
                 (Tool::Part, _, Some(hit)) => Some(Focus::Part(self.parts, hit)),
@@ -887,7 +892,7 @@ impl Workshop {
                 _ => label.map(str::to_owned),
             };
             let hint = weld.map(|aim| aim.message().into()).or(hint);
-            let state = panel::State::new(self, preview, editable, hint);
+            let state = panel::State::new(self, preview, editable, hint, sample);
             (previews, grid, part, state)
         };
         let reading = self.meter.as_ref().map(|m| m.reading);
@@ -1073,6 +1078,17 @@ impl EventHandler for Workshop {
             }
         } else if button == MouseButton::Left && self.brush.tool == Tool::Part {
             self.sample_part();
+        } else if button == MouseButton::Left && self.brush.tool == Tool::Place {
+            let sample = self
+                .hit()
+                .and_then(|(s, hit)| brush::Sample::from_hit(s, hit.target));
+            let message = if let Some(sample) = sample {
+                self.brush.sample(sample);
+                "已吸取材质和形状"
+            } else {
+                "请瞄准建造库中的体素"
+            };
+            self.notice = Some((self.tick + 50, message));
         } else if self.captured && button == MouseButton::Right {
             self.scroll = PixelScroll::default();
             self.notice = None;

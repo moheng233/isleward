@@ -6,7 +6,7 @@ use glam::{DVec3, IVec3};
 use isleward::{
     logic::{EditCommand, LogicWorld, Pose, SpatialSnapshot},
     placement::Action,
-    scenes::{MATERIALS, yard},
+    scenes::{scene_materials, yard},
 };
 use isleward_bench::{Harness, Result, Workload};
 use isleward_render::{
@@ -49,7 +49,7 @@ pub(super) fn run(harness: &Harness, options: &Options) -> Result<()> {
     let mut camera = Camera::new(HOME);
     camera.resize(options.width, options.height);
     aim(&mut camera, 0);
-    let materials = MATERIALS.map(|(material, _)| material);
+    let materials = scene_materials();
     let mut replay = Replay {
         world,
         state,

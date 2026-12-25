@@ -1,10 +1,11 @@
-mod textures;
-
 use std::fmt::Write;
 
 use bytemuck::{Pod, Zeroable};
 use voxel::Slot;
 use wgpu::{ShaderStages, util::DeviceExt};
+
+mod textures;
+use textures::Tiles;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Material {
@@ -29,6 +30,8 @@ pub enum Surface {
     Tiled {
         tile: Tile,
         period_voxels: u32,
+        mapping: TileMapping,
+        sheen: f32,
     },
     #[cfg(test)]
     Probe,
@@ -37,6 +40,14 @@ pub enum Surface {
 #[derive(Clone, Copy, Debug)]
 pub enum Tile {
     Checker,
+    SrgbPng(&'static [u8]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileMapping {
+    Repeat,
+    MirrorPatchesU,
+    QuarterTurnPatches,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,18 +76,35 @@ const TILED: Program = Program {
     function: "eval_tiled",
     source: "",
 };
-#[cfg(test)]
-const PROBE: Program = Program {
+const MIRRORED: Program = Program {
     id: 2,
     bucket: Bucket::Extended,
+    function: "eval_mirrored",
+    source: "",
+};
+const ROTATED: Program = Program {
+    id: 3,
+    bucket: Bucket::Extended,
+    function: "eval_rotated",
+    source: "",
+};
+#[cfg(test)]
+const PROBE: Program = Program {
+    id: 4,
+    bucket: Bucket::Extended,
     function: "eval_probe",
-    source: "fn eval_probe(s: SurfaceInput, m: Material) -> vec3f { return eval_tiled(s, m).bgr; }\n",
+    // A checker alone is symmetric under swapping the projection axes.
+    source: "fn eval_probe(s: SurfaceInput, m: Material) -> vec3f {
+        return vec3f(2.0 * m.color.b * fract(s.uv.y), eval_tiled(s, m).gr);
+    }\n",
 };
 
-pub(super) fn append_shader(source: &mut String) {
+pub fn append_shader(source: &mut String) {
     let programs = [
         SOLID,
         TILED,
+        MIRRORED,
+        ROTATED,
         #[cfg(test)]
         PROBE,
     ];
@@ -103,25 +131,30 @@ pub(super) fn append_shader(source: &mut String) {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuMaterial {
-    color: [f32; 4],
+    color: [f32; 3],
+    tint: u32,
     model: u32,
     layer: u32,
     scale: f32,
-    height: f32,
+    sheen: f32,
 }
 
 impl Material {
-    fn encode(self) -> Result<(GpuMaterial, Bucket), String> {
-        let [r, g, b] = self.color;
+    fn encode(self, tiles: &mut Tiles) -> Result<(GpuMaterial, Bucket), String> {
         if !self.color.iter().all(|x| (0.0..=1.0).contains(x)) {
             return Err(format!("invalid linear color for slot {}", self.slot));
         }
-        let (program, layer, scale, height) = match self.surface {
-            Surface::Solid => (SOLID, 0, 0., 0.),
+        let (program, layer, scale, tint, sheen) = match self.surface {
+            Surface::Solid => (SOLID, 0, 0., false, 0.),
             Surface::Tiled {
                 tile,
                 period_voxels,
+                mapping,
+                sheen,
             } => {
+                if !(0.0..=1.0).contains(&sheen) {
+                    return Err(format!("invalid surface sheen for slot {}", self.slot));
+                }
                 // The periodic integer origin used by vertex pulling must preserve tile phase.
                 if !period_voxels.is_power_of_two() || period_voxels > 256 {
                     return Err(format!(
@@ -129,21 +162,30 @@ impl Material {
                         self.slot
                     ));
                 }
-                let layer = match tile {
-                    Tile::Checker => 0,
+                let program = match mapping {
+                    TileMapping::Repeat => TILED,
+                    TileMapping::MirrorPatchesU => MIRRORED,
+                    TileMapping::QuarterTurnPatches => ROTATED,
                 };
-                (TILED, layer, 1. / period_voxels as f32, 0.)
+                (
+                    program,
+                    tiles.insert(self.slot, tile),
+                    1. / period_voxels as f32,
+                    matches!(tile, Tile::Checker),
+                    sheen,
+                )
             }
             #[cfg(test)]
-            Surface::Probe => (PROBE, 0, 0.5, 0.),
+            Surface::Probe => (PROBE, tiles.insert(self.slot, Tile::Checker), 0.5, true, 0.),
         };
         Ok((
             GpuMaterial {
-                color: [r, g, b, self.slot as f32 / 255.],
+                color: self.color,
+                tint: u32::from(tint),
                 model: program.id,
                 layer,
                 scale,
-                height,
+                sheen,
             },
             program.bucket,
         ))
@@ -181,32 +223,34 @@ impl Complexity {
     }
 }
 
-fn encode(materials: &[Material]) -> Result<(Table, Complexity), String> {
+fn encode(materials: &[Material]) -> Result<(Table, Complexity, Tiles), String> {
     let mut table = std::array::from_fn(|i| {
         // Unregistered slots retain the raw-material diagnostic colors.
         let [r, g, b, _] = (i as u32).wrapping_mul(2654435761).to_le_bytes();
         GpuMaterial {
-            color: [r, g, b, i as u8].map(|v| v as f32 / 255.),
+            color: [r, g, b].map(|v| v as f32 / 255.),
+            tint: 0,
             model: SOLID.id,
             layer: 0,
             scale: 0.,
-            height: 0.,
+            sheen: 0.,
         }
     });
     let mut complexity = Complexity::default();
     let mut used = [false; 256];
+    let mut tiles = Tiles::default();
     for &material in materials {
         let i = usize::from(material.slot);
         if std::mem::replace(&mut used[i], true) {
             return Err(format!("duplicate material slot {i}"));
         }
-        let (row, bucket) = material.encode()?;
+        let (row, bucket) = material.encode(&mut tiles)?;
         table[i] = row;
         if bucket == Bucket::Extended {
             complexity.0[i / 64] |= 1 << (i % 64);
         }
     }
-    Ok((table, complexity))
+    Ok((table, complexity, tiles))
 }
 
 #[test]
@@ -218,10 +262,20 @@ fn invalid_descriptors_never_reach_gpu() {
         Surface::Tiled {
             tile: Tile::Checker,
             period_voxels: 3,
+            mapping: TileMapping::Repeat,
+            sheen: 0.,
         },
         Surface::Tiled {
             tile: Tile::Checker,
             period_voxels: 512,
+            mapping: TileMapping::MirrorPatchesU,
+            sheen: 0.,
+        },
+        Surface::Tiled {
+            tile: Tile::Checker,
+            period_voxels: 16,
+            mapping: TileMapping::QuarterTurnPatches,
+            sheen: f32::NAN,
         },
     ] {
         assert!(encode(&[Material { surface, ..base }]).is_err());
@@ -239,18 +293,14 @@ impl Library {
         device: &wgpu::Device,
         content: Option<(&wgpu::Queue, &[Material])>,
     ) -> Result<Self, String> {
-        let (table, complexity) = encode(content.map_or(&[], |(_, materials)| materials))?;
+        let (mut table, complexity, tiles) =
+            encode(content.map_or(&[], |(_, materials)| materials))?;
+        let texture = tiles.upload(device, content.map(|(queue, _)| queue), &mut table)?;
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Voxel material table"),
             contents: bytemuck::bytes_of(&table),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let texture = tiles(
-            device,
-            content
-                .filter(|_| table.iter().any(|row| row.model != SOLID.id))
-                .map(|(q, _)| q),
-        );
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -263,37 +313,7 @@ impl Library {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: ShaderStages::FRAGMENT,
-            ty,
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Voxel material layout"),
-            entries: &[
-                entry(
-                    0,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<Table>() as u64),
-                    },
-                ),
-                entry(
-                    1,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                ),
-                entry(
-                    2,
-                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                ),
-            ],
-        });
+        let layout = layout(device);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Voxel materials"),
             layout: &layout,
@@ -320,66 +340,49 @@ impl Library {
     }
 }
 
-fn tiles(device: &wgpu::Device, upload: Option<&wgpu::Queue>) -> wgpu::Texture {
-    let (size, layers) = if upload.is_some() {
-        (textures::SIZE, textures::LAYERS)
-    } else {
-        (1, 1)
+pub fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty,
+        count: None,
     };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Voxel linear material tiles"),
-        size: wgpu::Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: layers,
-        },
-        mip_level_count: size.ilog2() + 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
-        view_formats: &[],
-    });
-    let Some(queue) = upload else {
-        return texture;
-    };
-    let mut data = textures::generate();
-    for level in 0..texture.mip_level_count() {
-        let width = size >> level;
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                mip_level: level,
-                ..texture.as_image_copy()
-            },
-            &data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(width),
-            },
-            wgpu::Extent3d {
-                width,
-                height: width,
-                depth_or_array_layers: layers,
-            },
-        );
-        if width > 1 {
-            downsample(&mut data, width as usize);
-        }
-    }
-    texture
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Voxel material layout"),
+        entries: &[
+            entry(
+                0,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<Table>() as u64),
+                },
+            ),
+            entry(
+                1,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+            ),
+            entry(
+                2,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            ),
+        ],
+    })
 }
 
-fn downsample(data: &mut Vec<u8>, size: usize) {
-    let row = size * 4;
-    for dst in 0..data.len() / 4 {
-        let src = dst / (row / 2) * row * 2 + dst % (row / 2) / 4 * 8 + dst % 4;
-        let sum = [0, 4, row, row + 4]
-            .map(|off| u16::from(data[src + off]))
-            .into_iter()
-            .sum::<u16>();
-        data[dst] = ((sum + 2) / 4) as u8;
+#[cfg(test)]
+pub(super) fn rgb_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut output, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(pixels).unwrap();
     }
-    data.truncate(data.len() / 4);
+    output
 }

@@ -66,6 +66,14 @@ impl<'a> Canvas<'a> {
         });
     }
 
+    pub fn material_icon(&mut self, x: f32, y: f32, size: f32, shape: Shape, slot: u8) {
+        self.items.push(Item {
+            rect: [x, y, size, size],
+            color: [1.; 4],
+            kind: Kind::MaterialIcon { shape, slot },
+        });
+    }
+
     fn line(&mut self, left: f32, center_y: f32, color: Color, line: Line) {
         line.append(self.items, left, center_y, color);
     }
@@ -129,7 +137,7 @@ pub fn tool_strip(
     help: &str,
     selected: usize,
     count: usize,
-    placement: (Shape, [f32; 3]),
+    placement: (Shape, u8),
     accent: Color,
 ) {
     const NAMES: [&str; 6] = ["空手", "放置", "拆除", "部件", "重力枪", "焊枪"];
@@ -148,7 +156,7 @@ pub fn tool_strip(
         );
         let tint = if selected { INK } else { MUTED };
         if i == 1 {
-            c.icon(left + 18., bar + 8., 38., placement.0, placement.1);
+            c.material_icon(left + 18., bar + 8., 38., placement.0, placement.1);
         } else {
             c.center(
                 left + 37.,

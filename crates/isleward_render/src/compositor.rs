@@ -7,6 +7,7 @@ use glam::DMat4;
 use render_view::GBuffer;
 use std::{fmt::Write, ops::Range, sync::OnceLock};
 use voxel::{SHAPE_COUNT, Shape, ShapeKind, geometry_frame, geometry_kind};
+use voxel_render::gpu::material;
 
 pub(crate) type Item = [[f32; 4]; 4];
 
@@ -27,6 +28,7 @@ fn shader_source() -> &'static str {
             }
         }
         source.push_str(");\n");
+        material::append_shader(&mut source);
         source.push_str(include_str!("overlay.wgsl"));
         source.push_str(include_str!("grid.wgsl"));
         source.push_str(include_str!("guides.wgsl"));
@@ -165,8 +167,9 @@ impl Overlay {
                 count: None,
             }],
         });
+        let material_layout = material::layout(d);
         let pipeline = |vs, fs, depth, cull_mode| {
-            let groups = [Some(&layout), Some(&layout)];
+            let groups = [Some(&layout), Some(&layout), Some(&material_layout)];
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label,
                 bind_group_layouts: if vs == "hud_vs" {
@@ -300,6 +303,7 @@ impl Overlay {
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         g: &GBuffer,
+        materials: &wgpu::BindGroup,
         ghost: Option<&GhostView>,
         gpu: &mut GpuBatch,
     ) {
@@ -366,6 +370,7 @@ impl Overlay {
         if end > self.split {
             pass.set_pipeline(&self.hud);
             pass.set_bind_group(1, &self.masks.bind, &[]);
+            pass.set_bind_group(2, materials, &[]);
             pass.draw(0..6, self.split..end);
         }
     }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::logic::{Grip, TractorInput};
 use glam::DQuat;
+use isleward_logic::material::{OAK, STEEL_PANEL, TIMBER_PANEL};
 
 pub(super) const PRACTICE: DVec3 = DVec3::new(1.875, -0.5, 0.);
 
@@ -10,13 +11,10 @@ pub(super) fn practice_crate(world: &mut LogicWorld) -> Result<SpatialId, String
     for z in 0..6 {
         for y in -3..3 {
             for x in -4..4 {
-                let trim = x == -4 || x == 3 || z == 0 || z == 5;
                 let slot = match (x, y, z) {
-                    (-1 | 0, -3, 3) => 30,
-                    (-1 | 0, -3, 2 | 4) => 23,
-                    (-3 | 2, _, _) => 27,
-                    _ if trim => 23,
-                    _ => 31,
+                    (-1 | 0, -3, 3 | 4) | (-4 | 3, -3 | 2, 0 | 5) => STEEL_PANEL,
+                    (-4 | 3, -3 | 2, _) | (_, -3 | 2, 0 | 5) | (-4 | 3, _, 0 | 5) => OAK,
+                    _ => TIMBER_PANEL,
                 };
                 edit.set(IVec3::new(x, y, z), Symbol::cube(slot))
                     .map_err(|e| format!("practice crate: {e:?}"))?;
@@ -32,6 +30,19 @@ pub(super) fn practice_crate(world: &mut LogicWorld) -> Result<SpatialId, String
         },
         DVec3::ZERO,
     )
+}
+
+#[test]
+fn practice_crate_is_a_full_size_lightweight_assembly() {
+    let mut world = LogicWorld::default();
+    let id = practice_crate(&mut world).unwrap();
+    let body = world.snapshot(id).unwrap();
+    assert_eq!(body.voxels.occupied_voxels(), 288);
+    // 12 steel fittings, 56 edge cells and 220 timber-panel cells.
+    assert_eq!(
+        body.free_mass,
+        Some((12. * 1_200. + 56. * 750. + 220. * 200.) / 512.)
+    );
 }
 
 pub(super) struct Handle {

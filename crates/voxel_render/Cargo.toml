@@ -10,6 +10,7 @@ glam.workspace = true
 render_view = { path = "../render_view" }
 voxel = { path = "../voxel" }
 wgpu.workspace = true
+png = "0.18.1"
 bytemuck = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

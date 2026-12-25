@@ -1,5 +1,6 @@
 use super::forest;
 use glam::IVec3;
+use isleward_logic::material::{GRASS, OAK, ROCK, SOIL, STEEL_PANEL, TIMBER_PANEL};
 use voxel::{MaterialId, Spin, Symbol, VoxelModel};
 
 pub struct Island {
@@ -75,23 +76,14 @@ impl Island {
 
     fn terrain(&self, origin: IVec3, block: &mut Block<'_>) {
         let [x, y, z] = origin.to_array();
-        for j in 0..6 {
-            let w = self.radius - j * 5;
-            let m = match j {
-                0 => 20,
-                1 => 22,
-                _ => 23,
-            };
-            block(
-                [x - w, y - w / 2, z - 6 * j - 5],
-                [x + w, y + w / 2, z - 6 * j],
-                m,
-            );
-            block(
-                [x - w / 2, y - w, z - 6 * j - 5],
-                [x + w / 2, y + w, z - 6 * j],
-                m,
-            );
+        let mut layer = |w: i32, lo, hi, material| {
+            block([x - w, y - w / 2, lo], [x + w, y + w / 2, hi], material);
+            block([x - w / 2, y - w, lo], [x + w / 2, y + w, hi], material);
+        };
+        layer(self.radius, z, z, GRASS);
+        layer(self.radius, z - 5, z - 1, SOIL);
+        for j in 1..6 {
+            layer(self.radius - j * 5, z - 6 * j - 5, z - 6 * j, ROCK);
         }
     }
 }
@@ -113,7 +105,7 @@ fn build(with_deck: bool, paint: impl FnOnce(&mut Block<'_>)) -> VoxelModel {
     paint(&mut block);
     if with_deck {
         let slope = voxel::Ramp::builder().spin(Spin::Deg270).build();
-        let step = Symbol::new(slope.id(), MaterialId(27));
+        let step = Symbol::new(slope.id(), MaterialId(TIMBER_PANEL));
         for x in -13..13 {
             for j in 0..6 {
                 edit.set(IVec3::new(x, 25 + j * 2, j), step).unwrap();
@@ -125,24 +117,18 @@ fn build(with_deck: bool, paint: impl FnOnce(&mut Block<'_>)) -> VoxelModel {
 }
 
 fn deck_blocks(block: &mut Block<'_>) {
-    // Stepped hull, ceramic deck, brass guides at one metre intervals.
+    // Stepped hull, continuous steel work surface and brass metre marks.
     for i in 0..6 {
         block(
             [-72 + i * 6, -64 + i * 5, -7 - i * 3],
             [71 - i * 6, 71 - i * 5, -5 - i * 3],
-            if i == 1 { 31 } else { 23 },
+            if i == 1 { 31 } else { STEEL_PANEL },
         );
     }
-    block([-72, -64, -4], [71, 71, -1], 21);
-    block([-53, -48, -1], [52, 47, -1], 23);
-    block([-48, -44, -1], [47, 43, -1], 27);
-    for i in -6..6 {
-        for j in -5..5 {
-            if (i + j) & 1 == 0 {
-                block([i * 8, j * 8, -1], [i * 8 + 7, j * 8 + 7, -1], 32);
-            }
-        }
-    }
+    block([-72, -64, -4], [71, 71, -1], STEEL_PANEL);
+    block([-72, -64, -1], [71, 71, -1], TIMBER_PANEL);
+    block([-53, -48, -1], [52, 47, -1], OAK);
+    block([-48, -44, -1], [47, 43, -1], STEEL_PANEL);
     for side in [-1, 1] {
         let x = side * 51;
         for i in -5..6 {
@@ -150,30 +136,34 @@ fn deck_blocks(block: &mut Block<'_>) {
         }
         for i in -3..4 {
             let y = 16 * i;
-            block([side * 69 - 1, y, 0], [side * 69 + 1, y + 1, 7], 23);
+            block(
+                [side * 69 - 1, y, 0],
+                [side * 69 + 1, y + 1, 7],
+                STEEL_PANEL,
+            );
         }
         block([side * 69, -48, 7], [side * 69, 49, 8], 31);
         // Crane feet and telescoping masts.
         let x = side * 44;
-        block([x - 6, 39, 0], [x + 6, 53, 3], 23);
+        block([x - 6, 39, 0], [x + 6, 53, 3], STEEL_PANEL);
         block([x - 4, 41, 4], [x + 4, 51, 8], 31);
         block([x - 3, 43, 9], [x + 3, 49, 39], 27);
         block([x - 1, 42, 10], [x + 1, 42, 37], 25);
-        block([x - 4, 42, 36], [x + 4, 50, 40], 23);
+        block([x - 4, 42, 36], [x + 4, 50, 40], STEEL_PANEL);
         block([x - 2, 42, 41], [x + 2, 49, 42], 30);
     }
     block([-51, 43, 34], [51, 49, 37], 31);
-    block([-44, 42, 34], [44, 42, 34], 23);
+    block([-44, 42, 34], [44, 42, 34], STEEL_PANEL);
     for x in (-40..=40).step_by(8) {
         block([x, 42, 35], [x + 3, 42, 36], 26);
     }
     block([18, 40, 32], [28, 51, 39], 25);
     block([20, 39, 34], [26, 39, 35], 30);
     for x in [20, 26] {
-        block([x, 45, 21], [x, 45, 31], 23);
+        block([x, 45, 21], [x, 45, 31], STEEL_PANEL);
     }
     block([18, 43, 19], [28, 48, 21], 26);
-    block([22, 45, 16], [23, 46, 18], 23);
+    block([22, 45, 16], [23, 46, 18], STEEL_PANEL);
     // Component racks; leave a clear, level canvas directly under the reticle.
     for (x, y, h, m) in [
         (-35, 16, 9, 31),
@@ -183,21 +173,38 @@ fn deck_blocks(block: &mut Block<'_>) {
         (42, 18, 10, 26),
         (31, 25, 12, 25),
     ] {
-        block([x - 4, y - 4, 0], [x + 4, y + 4, h], 23);
+        block([x - 4, y - 4, 0], [x + 4, y + 4, h], STEEL_PANEL);
         block([x - 3, y - 4, 1], [x + 3, y + 4, h - 1], m);
         block([x - 4, y - 3, 1], [x + 4, y + 3, h - 1], m);
-        block([x - 3, y - 3, h], [x + 3, y + 3, h], 27);
+        block([x - 3, y - 3, h], [x + 3, y + 3, h], TIMBER_PANEL);
         block([x - 1, y - 4, h - 3], [x + 1, y - 4, h - 2], 27);
     }
     for j in 0..6 {
-        block(
-            [-13, 26 + j * 2, 0],
-            [12, 27 + j * 2, j],
-            if j % 2 == 0 { 21 } else { 23 },
-        );
+        block([-13, 26 + j * 2, 0], [12, 27 + j * 2, j], TIMBER_PANEL);
     }
-    block([-13, 38, 0], [12, 48, 5], 21);
+    block([-13, 38, 0], [12, 48, 5], STEEL_PANEL);
     for x in -12..12 {
         block([x, 38, 6], [x, 47, 6], if x < 0 { 30 } else { 31 });
     }
+}
+
+#[test]
+fn island_strata_preserve_the_stepped_silhouette() {
+    let island = &ISLANDS[1];
+    let model = island.model().snapshot();
+    for depth in 0..36 {
+        let radius = island.radius - 5 * (depth / 6);
+        let slot = match depth {
+            0 => GRASS,
+            1..=5 => SOIL,
+            _ => ROCK,
+        };
+        for direction in [IVec3::X, IVec3::Y, -IVec3::X, -IVec3::Y] {
+            let edge = radius * direction - IVec3::Z * depth;
+            assert_eq!(model.symbol_at(edge), Symbol::cube(slot));
+            assert_eq!(model.symbol_at(edge + direction), Symbol::AIR);
+        }
+    }
+    assert_eq!(model.symbol_at(IVec3::Z), Symbol::AIR);
+    assert_eq!(model.symbol_at(-IVec3::Z * 36), Symbol::AIR);
 }

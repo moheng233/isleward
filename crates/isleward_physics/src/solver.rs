@@ -214,11 +214,45 @@ fn vertex_transition(
     limit
 }
 
+// 二分试探点不是撞击时刻。沿固定轴安全逼近原预留量，避免同一条棱因余程不同拆成两次撞击。
+fn refine_arrival(
+    (a, ca): (&Body, &Collider),
+    (b, cb): (&Body, &Collider),
+    plane: &contact::Plane,
+    accel: f64,
+    time: f64,
+    horizon: f64,
+) -> f64 {
+    let d = plane.gap - CCD_RESERVE_M;
+    if d <= 0. || accel == 0. || time >= horizon {
+        return time;
+    }
+    let h = (2. * d / accel).sqrt().min(horizon - time);
+    let ahead = |t| (Shape::new(pose_at(a, t), ca), Shape::new(pose_at(b, t), cb));
+    let (x, y) = ahead(time + h);
+    let end = x.gap_on(&y, plane.normal);
+    if end >= plane.gap {
+        return time;
+    }
+    // 每对顶点在 [0,h] 的间距都不低于端点连线减去 A·s(h−s)/2。
+    let speed = (plane.gap - end) / h + 0.5 * accel * h;
+    let refined = (time + (d / speed).min(h)).min(horizon);
+    let (x, y) = ahead(refined);
+    if separation(&x, &y).gap <= RIGID_CONTACT_M {
+        refined
+    } else {
+        time
+    }
+}
+
 fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64) -> f64 {
     let spin_a = orbital_speed(a, ca);
     let spin_b = orbital_speed(b, cb);
     let spin = spin_a + spin_b;
     let relative = a.linear - b.linear;
+    let curvature = |axis: DVec3| {
+        axis.cross(a.angular).length() * spin_a + axis.cross(b.angular).length() * spin_b
+    };
     let mut time = 0.;
     for _ in 0..64 {
         let sa = Shape::new(pose_at(a, time), ca);
@@ -226,7 +260,14 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
         let plane = separation(&sa, &sb);
         if plane.gap <= RIGID_CONTACT_M {
             if time > 0. {
-                return time;
+                return refine_arrival(
+                    (a, ca),
+                    (b, cb),
+                    &plane,
+                    curvature(plane.normal),
+                    time,
+                    horizon,
+                );
             }
             if spin <= CCD_ORBITAL_MPS {
                 return horizon;
@@ -261,9 +302,6 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
         }
         if spin > 0. {
             let n = plane.normal;
-            let curvature = |axis: DVec3| {
-                axis.cross(a.angular).length() * spin_a + axis.cross(b.angular).length() * spin_b
-            };
             let accel = curvature(n);
             // 固定轴上任意两点的间距偏离端点连线至多 M·h²/8；两端可由不同顶点支撑。
             let mut h = horizon - time;

@@ -173,31 +173,53 @@ fn edge_transition(
     limit
 }
 
+struct Sweep<'a> {
+    body: &'a Body,
+    leaf: &'a Collider,
+    start: DVec3,
+    linear: DVec3,
+}
+
+impl<'a> Sweep<'a> {
+    fn at(&self, t: f64) -> Shape<'a> {
+        Shape::new(
+            self.body.project_from(self.start, self.linear, t),
+            self.leaf,
+        )
+    }
+}
+
 // 同一叶对内，原支点尚未换棱时，别的顶点也可能先进入规定面的接受带。
 fn vertex_transition(
-    floor: &Body,
+    floor: &Sweep<'_>,
     base: &Shape<'_>,
-    load: &Body,
-    leaf: &Collider,
+    load: &Sweep<'_>,
     axis: DVec3,
     mut limit: f64,
 ) -> f64 {
-    let Some(hull) = &leaf.hull else { return limit };
+    let Some(hull) = &load.leaf.hull else {
+        return limit;
+    };
     let n = base.nearest_axis(axis).normalize();
-    let h = base.project(n, floor.pose.translation).1;
-    let spin = n.cross(load.angular).length() * load.angular.length();
+    let h = base.project(n, floor.start).1;
+    let body = load.body;
+    let spin = n.cross(body.angular).length() * body.angular.length();
+    let relative = load.linear - floor.linear;
     for &x in &hull.vertices {
-        let p = load.pose.point(x);
-        let gap = (p - floor.pose.translation).dot(n) - h;
+        let p = load.start - floor.start + body.pose.rotation * x;
+        let gap = p.dot(n) - h;
         if gap <= RIGID_CONTACT_M {
             continue;
         }
-        let speed = (floor.linear - load.velocity_at(p)).dot(n);
-        let curve = spin * p.distance(load.center());
+        let arm = body.pose.rotation * (x - body.mass.center);
+        let speed = -(relative + body.angular.cross(arm)).dot(n);
+        let curve = spin * arm.length();
         if (speed + 0.5 * curve * limit) * limit < gap {
             continue;
         }
-        let end = pose_at(load, limit).point(x) - floor.pose.translation - floor.linear * limit;
+        let end = body
+            .project_from(load.start - floor.start, relative, limit)
+            .point(x);
         let bend = curve * limit * limit * 0.125;
         if gap > bend && end.dot(n) - h > bend {
             continue;
@@ -216,8 +238,8 @@ fn vertex_transition(
 
 // 二分试探点不是撞击时刻。沿固定轴安全逼近原预留量，避免同一条棱因余程不同拆成两次撞击。
 fn refine_arrival(
-    (a, ca): (&Body, &Collider),
-    (b, cb): (&Body, &Collider),
+    left: &Sweep<'_>,
+    right: &Sweep<'_>,
     plane: &contact::Plane,
     accel: f64,
     time: f64,
@@ -228,17 +250,14 @@ fn refine_arrival(
         return time;
     }
     let h = (2. * d / accel).sqrt().min(horizon - time);
-    let ahead = |t| (Shape::new(pose_at(a, t), ca), Shape::new(pose_at(b, t), cb));
-    let (x, y) = ahead(time + h);
-    let end = x.gap_on(&y, plane.normal);
+    let end = left.at(time + h).gap_on(&right.at(time + h), plane.normal);
     if end >= plane.gap {
         return time;
     }
     // 每对顶点在 [0,h] 的间距都不低于端点连线减去 A·s(h−s)/2。
     let speed = (plane.gap - end) / h + 0.5 * accel * h;
     let refined = (time + (d / speed).min(h)).min(horizon);
-    let (x, y) = ahead(refined);
-    if separation(&x, &y).gap <= RIGID_CONTACT_M {
+    if separation(&left.at(refined), &right.at(refined)).gap <= RIGID_CONTACT_M {
         refined
     } else {
         time
@@ -246,23 +265,36 @@ fn refine_arrival(
 }
 
 fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64) -> f64 {
+    // 先消去共同位移和航速，再预测间隙；先推两个世界坐标再相减会把舍入误差带进碰撞时钟。
+    let left = Sweep {
+        body: a,
+        leaf: ca,
+        start: DVec3::ZERO,
+        linear: DVec3::ZERO,
+    };
+    let right = Sweep {
+        body: b,
+        leaf: cb,
+        start: b.pose.translation - a.pose.translation,
+        linear: b.linear - a.linear,
+    };
     let spin_a = orbital_speed(a, ca);
     let spin_b = orbital_speed(b, cb);
     let spin = spin_a + spin_b;
-    let relative = a.linear - b.linear;
+    let relative = -right.linear;
     let curvature = |axis: DVec3| {
         axis.cross(a.angular).length() * spin_a + axis.cross(b.angular).length() * spin_b
     };
     let mut time = 0.;
     for _ in 0..64 {
-        let sa = Shape::new(pose_at(a, time), ca);
-        let sb = Shape::new(pose_at(b, time), cb);
+        let sa = left.at(time);
+        let sb = right.at(time);
         let plane = separation(&sa, &sb);
         if plane.gap <= RIGID_CONTACT_M {
             if time > 0. {
                 return refine_arrival(
-                    (a, ca),
-                    (b, cb),
+                    &left,
+                    &right,
                     &plane,
                     curvature(plane.normal),
                     time,
@@ -285,9 +317,9 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
                 }
             };
             return if a.prescribed {
-                vertex_transition(a, &sa, b, cb, n, limit)
+                vertex_transition(&left, &sa, &right, n, limit)
             } else if b.prescribed {
-                vertex_transition(b, &sb, a, ca, -n, limit)
+                vertex_transition(&right, &sb, &left, -n, limit)
             } else {
                 limit
             };
@@ -308,8 +340,8 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
             while h > advance {
                 let threshold = CCD_RESERVE_M + accel * h * h * 0.125;
                 if plane.gap > threshold {
-                    let end_a = Shape::new(pose_at(a, time + h), ca);
-                    let end_b = Shape::new(pose_at(b, time + h), cb);
+                    let end_a = left.at(time + h);
+                    let end_b = right.at(time + h);
                     if end_a.gap_on(&end_b, n) > threshold {
                         advance = h;
                         break;

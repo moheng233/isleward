@@ -111,15 +111,20 @@ impl Body {
     }
 
     fn project(&self, linear: DVec3, t: f64) -> Pose {
+        self.project_from(self.pose.translation, linear, t)
+    }
+
+    fn project_from(&self, start: DVec3, linear: DVec3, t: f64) -> Pose {
         if self.angular == DVec3::ZERO {
             return Pose {
-                translation: self.pose.translation + linear * t,
+                translation: start + linear * t,
                 ..self.pose
             };
         }
+        let center = start + self.pose.rotation * self.mass.center;
         let rotation = (DQuat::from_scaled_axis(self.angular * t) * self.pose.rotation).normalize();
         Pose {
-            translation: self.center() + linear * t - rotation * self.mass.center,
+            translation: center + linear * t - rotation * self.mass.center,
             rotation,
         }
     }

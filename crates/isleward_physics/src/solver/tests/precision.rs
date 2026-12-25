@@ -2,6 +2,81 @@ use super::*;
 use crate::{DT, Mass};
 
 #[test]
+fn approaching_parallel_edges_share_the_midpoint_of_their_witnesses() {
+    let cube = Collider::cuboid(DVec3::splat(-0.5), DVec3::splat(0.5));
+    let angle: f64 = 0.27;
+    let (sin, cos) = angle.sin_cos();
+    for gap in [0., 8e-9] {
+        let side = |sign: f64| {
+            Shape::new(
+                Pose {
+                    translation: -sign * 0.5 * (cos + sin + gap) * DVec3::X,
+                    rotation: DQuat::from_rotation_y(sign * angle),
+                },
+                &cube,
+            )
+        };
+        let (left, right) = (side(1.), side(-1.));
+        for (a, b) in [(&left, &right), (&right, &left)] {
+            let plane = contact::contact_plane(a, b, DVec3::ZERO);
+            let points = manifold(a, b, &plane);
+            assert_eq!(points.len(), 2, "{points:?}");
+            for y in [-0.5, 0.5] {
+                let expected = DVec3::new(0., y, 0.5 * (cos - sin));
+                assert!(
+                    points.iter().any(|p| p.point.abs_diff_eq(expected, 1e-12)),
+                    "{points:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nearly_vertical_side_does_not_clip_the_deeper_support_endpoint() {
+    let base = Collider::cuboid(DVec3::new(-32., -32., -0.5), DVec3::new(32., 32., 0.));
+    let load = Collider::cuboid(DVec3::new(-0.75, -0.5, 0.), DVec3::new(0.75, 0.5, 0.625));
+    let rotation = DQuat::from_xyzw(
+        1.7086598323412775e-10,
+        -3.969938608212307e-6,
+        4.792682602168208e-9,
+        0.9999999999921199,
+    );
+    let offset = DVec3::new(-2.73766418708e-5, 3.724e-11, 5.9547309364e-6);
+    for t in [DVec3::ZERO, DVec3::new(1.05, -1.4, 0.525)] {
+        let a = Shape::new(
+            Pose {
+                translation: t,
+                ..Pose::IDENTITY
+            },
+            &base,
+        );
+        let pose = Pose {
+            rotation,
+            translation: t + offset,
+        };
+        let b = Shape::new(pose, &load);
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let plane = contact::contact_plane(a, b, DVec3::ZERO);
+            let points = manifold(a, b, &plane);
+            assert_eq!(points.len(), 2, "{points:?}");
+            for y in [-0.5, 0.5] {
+                let p = pose.point(DVec3::new(-0.75, y, 0.));
+                let depth = t.z - p.z;
+                assert!(depth > 0. && depth < 4e-10);
+                assert!(
+                    points
+                        .iter()
+                        .any(|x| x.point.abs_diff_eq(p + depth * 0.5 * DVec3::Z, 1e-12)
+                            && (x.depth - depth).abs() < 1e-12),
+                    "{points:?} {p:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn broad_candidate_does_not_load_a_real_gap() {
     let mut bodies = [
         body(1, DVec3::ZERO, 0., DVec3::ZERO),

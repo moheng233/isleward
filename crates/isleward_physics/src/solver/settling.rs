@@ -16,6 +16,7 @@ struct Load {
     pair: Pair,
     time: f64,
     point: DVec3,
+    other: Option<DVec3>,
     normal: DVec3,
 }
 
@@ -64,28 +65,50 @@ impl Roll {
         active_since: &impl Fn(usize) -> Option<f64>,
     ) -> Option<Self> {
         let Pair { a, b, .. } = patches[0].pair;
-        let (i, k) = if bodies[a].prescribed { (b, a) } else { (a, b) };
+        let supported = |i: usize| bodies[i].prescribed || bodies[i].sleeping;
+        let (i, k) = match (supported(a), supported(b)) {
+            (true, false) => (b, a),
+            (false, true) => (a, b),
+            _ => return None,
+        };
         let start = active_since(i)?;
         let dt = time - start;
         let body = &bodies[i];
         let base = &bodies[k];
-        if !base.prescribed || body.prescribed || body.angular == DVec3::ZERO || dt <= 0. || dt > DT
-        {
+        if body.angular == DVec3::ZERO || dt <= 0. || dt > DT {
+            return None;
+        }
+        if !base.prescribed && (base.angular != DVec3::ZERO || active_since(k)? > start) {
             return None;
         }
         let force = if i == b { -body.gravity } else { body.gravity };
-        let mut pivots = patches.iter().filter(|l| {
-            l.time == start
-                && l.normal.dot(force) > 0.
-                && body
-                    .velocity_at(l.point + body.linear * dt)
+        // 单一支面不能持住重力时，瞬时零滑速不保证余程内持续承载。
+        let n = patches.iter().find(|l| l.time == start)?.normal;
+        if force.cross(n).length() > super::FRICTION * force.dot(n)
+            && patches
+                .iter()
+                .filter(|l| l.time == start)
+                .all(|l| l.normal.dot(n) >= 1. - 8. * f64::EPSILON)
+        {
+            return None;
+        }
+        let mut pivots = patches
+            .iter()
+            .filter(|l| l.time == start && l.normal.dot(force) > 0.)
+            .flat_map(|l| {
+                std::iter::once(l.point)
+                    .chain(l.other)
+                    .map(|point| (l.pair, point))
+            })
+            .filter(|(_, point)| {
+                body.velocity_at(*point + body.linear * dt)
                     .distance(base.linear)
                     <= REST_SLIP_MPS
-        });
-        let first = pivots.next()?;
-        let second = pivots.find(|p| p.point.distance(first.point) > RIGID_CONTACT_M)?;
+            });
+        let (first, point) = pivots.next()?;
+        let (second, _) = pivots.find(|(_, p)| p.distance(point) > RIGID_CONTACT_M)?;
         // 双粘着支点确定瞬时转轴。质心沿切线而非圆弧走到换棱事件会让旧支点虚假离地。
-        let r = first.point + body.linear * dt - body.center();
+        let r = point + body.linear * dt - body.center();
         let shift =
             r - DQuat::from_scaled_axis(body.angular * dt) * r + (base.linear - body.linear) * dt;
         let distance = shift.length();
@@ -95,10 +118,7 @@ impl Roll {
         {
             return None;
         }
-        let leaves = [first, second].map(|load| {
-            let p = load.pair;
-            if i == a { (p.ca, p.cb) } else { (p.cb, p.ca) }
-        });
+        let leaves = [first, second].map(|p| if i == a { (p.ca, p.cb) } else { (p.cb, p.ca) });
         Some(Self {
             body: i,
             base: k,
@@ -132,11 +152,15 @@ impl Loads {
     pub(super) fn record(&mut self, contacts: &[Constraint], time: f64) {
         let start = self.0.len();
         for patch in contacts.chunk_by(|a, b| a.pair == b.pair) {
-            if let Some(c) = patch.iter().find(|c| c.j > SUPPORT_IMPULSE_NS) {
+            let mut loaded = patch.iter().filter(|c| c.j > SUPPORT_IMPULSE_NS);
+            if let Some(c) = loaded.next() {
                 self.0.push(Load {
                     pair: c.pair,
                     time,
                     point: c.point,
+                    other: loaded
+                        .find(|r| r.point.distance(c.point) > RIGID_CONTACT_M)
+                        .map(|r| r.point),
                     normal: c.normal,
                 });
             }
@@ -164,7 +188,7 @@ impl Loads {
         let mut rolls: Vec<_> = self
             .0
             .chunk_by(|l, r| (l.pair.a, l.pair.b) == (r.pair.a, r.pair.b))
-            .filter(|patches| patches.len() >= 2)
+            .filter(|patches| patches.len() >= 2 || patches[0].other.is_some())
             .filter_map(|patches| Roll::from_pivots(patches, bodies, time, &active_since))
             .collect();
         if rolls.is_empty() {

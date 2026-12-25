@@ -631,23 +631,27 @@ fn solve_active(
         Report::Audit(log) => Some(log.substeps.last_mut().unwrap()),
         _ => None,
     };
-    let fitted = if last {
-        if let Some(s) = &mut sample {
-            s.fit_from = audit::Motion::snapshot(bodies);
+    let mut fitted = (last || !events.active.is_empty())
+        && loads.roll(
+            broad,
+            bodies,
+            time,
+            |i| events.active_since(i, last),
+            sample.as_deref_mut(),
+        );
+    if last {
+        if fitted {
+            broad.sync(bodies, 0.);
+        }
+        fitted |= if let Some(s) = &mut sample {
+            if !fitted {
+                s.fit_from = audit::Motion::snapshot(bodies);
+            }
             loads.fit_observed(broad, bodies, Some(s))
         } else {
             loads.fit(broad, bodies)
-        }
-    } else {
-        !events.active.is_empty()
-            && loads.roll(
-                broad,
-                bodies,
-                time,
-                |i| events.active_since(i),
-                sample.as_deref_mut(),
-            )
-    };
+        };
+    }
     if fitted {
         broad.step_stats.contact_queries += 1;
         collect_contacts(broad, bodies, &mut contacts, false);

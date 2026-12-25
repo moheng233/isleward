@@ -279,9 +279,7 @@ fn on_support_plane<'a>(
         let (l, r) = indices(p);
         let f = Shape::new(base.pose, &support[l]);
         if (f.project(n, origin).1 - top).abs() > HULL_MERGE_M
-            || chunk
-                .iter()
-                .any(|c| c.depth > PENETRATION_M || c.normal.dot(sign * n) <= 0.)
+            || chunk.iter().any(|c| c.normal.dot(sign * n) <= 0.)
         {
             return None;
         }
@@ -297,9 +295,6 @@ fn on_support_plane<'a>(
             let gap = pos.dot(n) - top;
             if gap > RIGID_CONTACT_M {
                 continue;
-            }
-            if gap < -PENETRATION_M {
-                return None;
             }
             near = true;
             let key = x.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
@@ -326,6 +321,11 @@ fn on_support_plane<'a>(
     }
     let count = candidates.len();
     if count == 0 || count > rows.len() || count != vertices.len() || (free && count != 2) {
+        return None;
+    }
+    // 内部裁剪点可以消去，真实的纠位深度不能因换用公共支面而消失或增大。
+    let deepest = |patch: &[Constraint]| patch.iter().map(|c| c.depth).fold(0., f64::max);
+    if (deepest(rows) - deepest(&candidates)).abs() > PENETRATION_M {
         return None;
     }
     for (dst, c) in rows.iter_mut().zip(candidates) {

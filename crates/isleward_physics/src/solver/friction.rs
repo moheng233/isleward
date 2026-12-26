@@ -462,7 +462,7 @@ fn refine(
 }
 
 // 共面接触的压力分摊有零空间。全选主元，只修正可独立确定的方向。
-fn eliminate(a: &mut [Vec<f64>]) -> Option<Vec<f64>> {
+pub(super) fn eliminate(a: &mut [Vec<f64>]) -> Option<Vec<f64>> {
     let n = a.len();
     let mut order: Vec<_> = (0..n).collect();
     let peak = |row: &[f64]| row.iter().map(|x| x.abs()).fold(0., f64::max);

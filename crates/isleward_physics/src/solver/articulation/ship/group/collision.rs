@@ -8,7 +8,7 @@ use crate::{
         ContactDiagnostic, FRICTION, LocalTree, PENETRATION_M, RIGID_CONTACT_M,
         articulation::Limit,
         contact::{self, Shape},
-        pair_contacts,
+        friction, pair_contacts,
     },
 };
 
@@ -396,6 +396,52 @@ fn face_solution(rows: &mut [Row], rates: &mut [f64]) -> Option<()> {
     None
 }
 
+// 粘着时接触点速度同时归零。取冲量 Jx 消去冗余自应力，按 Jᵀ(J M⁻¹ Jᵀ)J 解广义坐标，
+// 再回到所有原始接触点复核；不能以合力矩可行替代逐点摩擦锥。
+fn stick(rows: &mut [Row], before: &[f64], rates: &mut [f64]) -> Option<()> {
+    let n = before.len();
+    if n > 96 || rows.iter().any(|r| matches!(r.source, Source::Bound(_))) {
+        return None;
+    }
+    let mut gram = vec![vec![0.; n]; n];
+    let mut response = gram.clone();
+    let mut rhs = vec![0.; n];
+    for r in rows.iter() {
+        let v = r.velocity(before);
+        for (i, &a) in r.jac.iter().enumerate() {
+            if a == DVec3::ZERO {
+                continue;
+            }
+            rhs[i] -= a.dot(v);
+            for j in 0..n {
+                gram[i][j] += a.dot(r.jac[j]);
+                response[i][j] += a.dot(r.response[j]);
+            }
+        }
+    }
+    let mut matrix = vec![vec![0.; n + 1]; n];
+    for (i, line) in matrix.iter_mut().enumerate() {
+        for j in 0..n {
+            line[j] = dynamics::dot(&gram[i], &response[j]);
+        }
+        line[n] = rhs[i];
+    }
+    let x = friction::eliminate(&mut matrix)?;
+    rates.copy_from_slice(before);
+    for r in rows.iter_mut() {
+        let impulse: DVec3 = r.jac.iter().zip(&x).map(|(a, &k)| *a * k).sum();
+        r.pressure = r.normal.dot(impulse);
+        r.shear = impulse.reject_from_normalized(r.normal);
+        if r.pressure < 0. || r.shear.length() > FRICTION * r.pressure {
+            return None;
+        }
+        for (w, &d) in rates.iter_mut().zip(&r.response) {
+            *w += d.dot(impulse);
+        }
+    }
+    rows.iter().all(|r| r.feasible(rates)).then_some(())
+}
+
 pub(super) fn resolve(units: &mut [Unit<'_>], time: f64, out: &mut GroupStep) -> Result<(), Error> {
     let mut layout = Layout::new(units)?;
     let mut rows = layout.constraints(units)?;
@@ -403,8 +449,10 @@ pub(super) fn resolve(units: &mut [Unit<'_>], time: f64, out: &mut GroupStep) ->
     if rows.iter().all(|r| r.feasible(&layout.rates)) {
         return Ok(());
     }
-    if face_solution(&mut rows, &mut layout.rates).is_none() {
-        System::iterate(&mut rows, &mut layout.rates)?;
+    if face_solution(&mut rows, &mut layout.rates).is_none()
+        && System::iterate(&mut rows, &mut layout.rates).is_err()
+    {
+        stick(&mut rows, &before, &mut layout.rates).ok_or(Error::UnsafeStep)?;
     }
     let mut direct = vec![false; units.len()];
     let mut loss = 0.;

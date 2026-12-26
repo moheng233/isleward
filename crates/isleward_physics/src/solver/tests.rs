@@ -454,6 +454,42 @@ fn off_center_impact_rotates_body() {
 }
 
 #[test]
+fn independent_stack_keeps_its_rest_certificate_during_a_remote_slide() {
+    let mut floor = body(1, -DVec3::Z, 0., DVec3::ZERO);
+    let h = DVec3::new(20., 3., 0.5);
+    floor.colliders = Arc::from([Collider::cuboid(-h, h)]);
+    let gravity = -9.81 * DVec3::Z;
+    let mut control = vec![
+        floor,
+        body(2, DVec3::ZERO, 100., gravity),
+        body(3, DVec3::Z, 100., gravity),
+    ];
+    let mut mixed = control.clone();
+    for z in 0..10 {
+        let mut b = body(4 + z, DVec3::new(10., 0., z as f64), 100., gravity);
+        if z == 0 {
+            b.linear = DVec3::X;
+        }
+        mixed.push(b);
+    }
+    let mut alone = BroadPhase::default();
+    let mut together = BroadPhase::default();
+    let single = alone
+        .step_with_diagnostics(&mut control, crate::DT)
+        .unwrap();
+    let all = together
+        .step_with_diagnostics(&mut mixed, crate::DT)
+        .unwrap();
+    assert!(mixed[3].linear.x < 1. && mixed[4].linear.x > 0.);
+    assert!(control[1..].iter().all(|b| b.sleeping));
+    assert!(all.iter().filter(|c| c.second <= 3).eq(&single));
+    for (a, b) in control[1..].iter().zip(&mixed[1..]) {
+        assert_eq!(a.sleeping, b.sleeping, "id={}", a.id);
+        assert_eq!((a.pose, a.linear, a.angular), (b.pose, b.linear, b.angular));
+    }
+}
+
+#[test]
 fn sleeping_body_wakes_when_support_is_removed() {
     let support = body(1, DVec3::new(0.0, -1.0, 0.0), 0.0, DVec3::ZERO);
     let mut box_body = body(2, DVec3::ZERO, 1.0, DVec3::new(0.0, -9.8, 0.0));

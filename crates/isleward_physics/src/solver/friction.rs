@@ -282,15 +282,15 @@ fn refine(points: &[Point], state: &[SolverBody]) -> Option<(f64, Vec<Impulse>)>
 fn eliminate(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
     let n = a.len();
     let mut order: Vec<_> = (0..n).collect();
+    let peak = |row: &[f64]| row.iter().map(|x| x.abs()).fold(0., f64::max);
+    let mut peaks: Vec<_> = a.iter().map(|row| peak(&row[..n])).collect();
     let mut rank = 0;
     let mut threshold = 0.;
     for k in 0..n {
-        let (mut i, mut j, mut max) = (k, k, 0.);
-        for (r, row) in a.iter().enumerate().skip(k) {
-            for (s, &v) in row[..n].iter().enumerate().skip(k) {
-                if v.abs() > max {
-                    (i, j, max) = (r, s, v.abs());
-                }
+        let (mut i, mut max) = (k, 0.);
+        for (r, &v) in peaks.iter().enumerate().skip(k) {
+            if v > max {
+                (i, max) = (r, v);
             }
         }
         if k == 0 {
@@ -299,18 +299,25 @@ fn eliminate(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
         if max <= threshold {
             break;
         }
+        // 换列可能改变并列主元的先后，只缓存行峰值，仍按当前列序选首项。
+        let j = k + a[i][k..n].iter().position(|v| v.abs() == max)?;
         a.swap(i, k);
+        peaks.swap(i, k);
         order.swap(j, k);
         for row in &mut a {
             row.swap(j, k);
         }
         let (top, bottom) = a.split_at_mut(k + 1);
         let pivot = &top[k];
-        for row in bottom {
+        for (row, maximum) in bottom.iter_mut().zip(&mut peaks[k + 1..]) {
+            if row[k] == 0. {
+                continue;
+            }
             let f = row[k] / pivot[k];
             for (v, &p) in row[k + 1..].iter_mut().zip(&pivot[k + 1..]) {
                 *v -= f * p;
             }
+            *maximum = peak(&row[k + 1..n]);
         }
         rank += 1;
     }
@@ -342,6 +349,17 @@ mod tests {
                 assert!(difference.distance(derivative * axis) < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn tied_peak_in_unchanged_row_follows_current_column_order() {
+        let x = eliminate(vec![
+            vec![1., -1., 0., 2.],
+            vec![0., 0., 4., 12.],
+            vec![2., -2., 0., 4.],
+        ])
+        .unwrap();
+        assert_eq!(x, [0., -2., 3.]);
     }
 
     #[test]

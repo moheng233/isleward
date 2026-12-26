@@ -78,26 +78,29 @@ fn workshop(powered: bool) -> (LogicWorld, SpatialId, RotorState) {
     (w, source, state)
 }
 
-fn drop_copy(powered: bool, offset: DVec3) {
-    let (mut w, source, axis) = workshop(powered);
+fn copy(w: &mut LogicWorld, source: SpatialId, pose: Pose) -> SpatialId {
     let eye = w.player().unwrap().eye();
     let sample = ObjectCopy::pick(&w.snapshots(), PRACTICE + 3. * CELL * DVec3::Z - eye).unwrap();
     assert_eq!(sample.target(), source);
-    let pose = Pose {
-        translation: TOP + offset + DVec3::Z,
-        ..Pose::IDENTITY
-    };
     sample.preview(&w.snapshot(source).unwrap(), pose).unwrap();
     let report = w
         .step_commands([ObjectCommand::Copy { sample, pose }.into()])
         .unwrap();
     report.accepted[0].as_ref().unwrap();
-    let id = w
-        .snapshots()
+    w.snapshots()
         .into_iter()
         .find(|s| s.id != source && s.free_mass == Some(KG))
         .unwrap()
-        .id;
+        .id
+}
+
+fn drop_copy(powered: bool, offset: DVec3) {
+    let (mut w, source, axis) = workshop(powered);
+    let pose = Pose {
+        translation: TOP + offset + DVec3::Z,
+        ..Pose::IDENTITY
+    };
+    let id = copy(&mut w, source, pose);
     check_fall(w, axis, id, pose.translation.z, DVec3::ZERO);
 }
 
@@ -200,6 +203,137 @@ fn workshop_copy_drops_on_an_unpowered_rotor() {
 #[test]
 fn workshop_copy_drops_off_center_on_a_running_rotor() {
     drop_copy(true, CELL * DVec3::X)
+}
+
+fn planar_inertia() -> (f64, f64) {
+    let mut moment = 0.;
+    let mut center = DVec3::ZERO;
+    for x in -4_i32..4 {
+        for y in -3_i32..3 {
+            let rim = (x == -4 || x == 3, y == -3 || y == 2);
+            let density_sum = match rim {
+                (true, true) => 2. * 1200. + 4. * 750.,
+                (false, false) => 6. * 200.,
+                _ if y == -3 && (-1..=0).contains(&x) => 2. * (750. + 1200. + 200.),
+                _ => 2. * 750. + 4. * 200.,
+            };
+            let kg = density_sum * CELL.powi(3);
+            let r = DVec3::new(f64::from(x) + 0.5, f64::from(y) + 0.5, 0.) * CELL;
+            center += kg * r;
+            moment += kg * (r.length_squared() + CELL.powi(2) / 6.);
+        }
+    }
+    let radius_sq = (center / KG).length_squared();
+    (moment - KG * radius_sq, radius_sq)
+}
+
+#[test]
+fn loose_crate_follows_the_disk_through_reverse_brake_and_power_off() {
+    use std::f64::consts::TAU;
+
+    let (mut w, source, axis) = workshop(false);
+    let pose = Pose {
+        translation: TOP + DVec3::Z,
+        rotation: DQuat::from_rotation_z(0.37),
+    };
+    let id = copy(&mut w, source, pose);
+    w.advance_before(w.next_tick() + 60).unwrap();
+    let disk = 1200. * (128. / 3. - 4. * 17. / 6.) * CELL.powi(5);
+    let (cargo, mut radius_sq) = planar_inertia();
+    let mut momentum = 0.;
+    let mut omega = 0.;
+    let mut energy = w
+        .snapshot(axis.head)
+        .unwrap()
+        .rotor_head()
+        .unwrap()
+        .energy_j;
+    for (powered, rpm) in [(true, 15), (true, -15), (true, 0), (false, 15)] {
+        let input = RotorCommand {
+            base: axis.base,
+            key: axis.key,
+            powered,
+            target_rpm: rpm,
+        };
+        for tick in 0..=120 {
+            if tick == 0 {
+                w.step_commands([Command::Rotor(input)]).unwrap().accepted[0]
+                    .as_ref()
+                    .unwrap();
+            } else {
+                w.step([])
+                    .unwrap_or_else(|e| panic!("{e} {powered} {rpm} {tick}"));
+            }
+            // 先给空盘施矩，再与散箱粘着。质心沿本刻起点的切线推进，绕轴角动量守恒。
+            if powered {
+                let demand = disk * (f64::from(rpm) * TAU / 60. - omega);
+                momentum += demand.clamp(-360. * DT, 360. * DT);
+            }
+            omega = momentum / (disk + cargo + KG * radius_sq);
+            radius_sq *= 1. + (omega * DT).powi(2);
+            let s = w.snapshot(id).unwrap();
+            let a = w.snapshot(axis.head).unwrap().rotor_head().unwrap();
+            assert_eq!((a.powered, a.target_rpm), (powered, rpm));
+            assert_eq!(s.free_mass, Some(KG));
+            assert!(!a.has_direct_mounts && s.grip.is_none());
+            assert!((s.pose.translation.z - TOP.z).abs() <= 1e-5);
+            assert!(a.load_n >= axis.load_n + KG * G - 1e-6);
+            let expected = omega * 60. / TAU;
+            assert!(
+                (a.rpm - expected).abs() < 1e-8,
+                "{rpm} {tick} {a:?} expected={expected}"
+            );
+            assert!((s.angular - omega * DVec3::Z).length() < 1e-8);
+            if powered {
+                assert!((0. ..=1800.).contains(&a.power_w) && a.power_w > 0.);
+                assert!((a.energy_j - energy - a.power_w * DT).abs() < 1e-8);
+            } else {
+                assert_eq!((a.power_w, a.energy_j), (0., energy));
+            }
+            energy = a.energy_j;
+        }
+    }
+}
+
+#[test]
+fn thrown_crate_can_tip_off_the_disk_and_reach_the_deck() {
+    for powered in [false, true] {
+        let (mut w, source, axis) = workshop(powered);
+        let pose = Pose {
+            translation: TOP + DVec3::Z - DVec3::X * 0.42,
+            rotation: DQuat::from_rotation_z(0.31) * DQuat::from_rotation_y(0.16),
+        };
+        let id = copy(&mut w, source, pose);
+        let mut disk_hit = None;
+        let mut deck_hit = None;
+        for tick in 2..=240 {
+            w.step([])
+                .unwrap_or_else(|e| panic!("{e} {powered} {tick}"));
+            let s = w.snapshot(id).unwrap();
+            assert_eq!(s.free_mass, Some(KG));
+            assert!(s.linear.is_finite() && s.angular.is_finite());
+            for x in [-4., 4.] {
+                for y in [-3., 3.] {
+                    for z in [0., 6.] {
+                        assert!(s.pose.point(DVec3::new(x, y, z) * CELL).z >= -1e-5);
+                    }
+                }
+            }
+            for c in &s.debug_contacts().unwrap().events {
+                if c.normal_impulse <= 0. || (c.first != id && c.second != id) {
+                    continue;
+                }
+                let other = if c.first == id { c.second } else { c.first };
+                if other == axis.head {
+                    disk_hit.get_or_insert(tick);
+                }
+                if other == axis.base && c.point.z.abs() <= 1e-5 {
+                    deck_hit.get_or_insert(tick);
+                }
+            }
+        }
+        assert!(disk_hit.unwrap() < deck_hit.unwrap());
+    }
 }
 
 #[test]

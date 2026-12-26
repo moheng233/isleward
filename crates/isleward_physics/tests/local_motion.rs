@@ -510,6 +510,42 @@ fn local_time_only_visits_the_impacted_lanes() {
 }
 
 #[test]
+fn small_batches_of_simple_impacts_avoid_worker_dispatch() {
+    use bootstarp_tasks::{TaskLimits, TaskScheduler};
+    let pool = TaskScheduler::new(TaskLimits {
+        workers: 4,
+        ..TaskLimits::default()
+    })
+    .unwrap();
+    for count in [16, 128] {
+        let mut floor = block(0, -0.5 * DVec3::Z, DVec3::new(512., 4., 1.), 1.);
+        floor.prescribed = true;
+        floor.gravity = DVec3::ZERO;
+        let mut bodies = vec![floor];
+        for i in 0..count {
+            let center = DVec3::new(3. * (i as f64 - count as f64 / 2.), 0., 0.525);
+            let mut b = block(1 + i as u64, center, DVec3::ONE, 1.);
+            b.linear.z = -3.;
+            bodies.push(b);
+        }
+        let mut reference = bodies.clone();
+        let audit = BroadPhase::default()
+            .step_with_audit(&mut reference, DT)
+            .unwrap();
+        let mut live = BroadPhase::default();
+        live.set_executor(Some(pool.executor()));
+        live.step(&mut bodies, DT).unwrap();
+        same_motion(&bodies, &reference);
+        for b in &bodies[1..] {
+            assert!((impulse(&audit, 0, b.id) - (3. + G * DT)).abs() < 1e-8);
+        }
+        let stats = live.island_stats();
+        assert_eq!((stats.groups, stats.retries), (count, 0));
+        assert_eq!(stats.tasks > 0, count == 128, "{stats:?}");
+    }
+}
+
+#[test]
 fn parallel_islands_commit_in_order_or_retry_from_the_shared_boundary() {
     use bootstarp_tasks::{TaskLimits, TaskScheduler};
     let mut initial = volley(18, 1.15);

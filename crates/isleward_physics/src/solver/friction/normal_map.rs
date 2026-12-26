@@ -6,6 +6,8 @@ use super::{
 pub(super) struct Path {
     y: Vec<DVec3>,
     epsilon: f64,
+    restart: Option<f64>,
+    stalled: usize,
 }
 
 impl Path {
@@ -18,7 +20,12 @@ impl Path {
                 .zip(coupling.iter())
                 .map(|(p, row)| apply(row, &previous) - p.velocity)
                 .collect();
-            return Self { y, epsilon: 0. };
+            return Self {
+                y,
+                epsilon: 0.,
+                restart: None,
+                stalled: 0,
+            };
         }
         let y = points
             .iter()
@@ -26,7 +33,9 @@ impl Path {
             .collect();
         Self {
             y,
-            epsilon: (peak * scale.max(peak)).sqrt(),
+            epsilon: peak,
+            restart: Some(scale.max(peak)),
+            stalled: 0,
         }
     }
 
@@ -74,6 +83,16 @@ impl Path {
         coupling: &Coupling,
         system: &mut [Vec<f64>],
     ) -> Option<(f64, Vec<Impulse>)> {
+        if self.stalled >= super::continuation::STALLED_STEPS
+            && let Some(scale) = self.restart.take()
+        {
+            // 局部微滑仍停滞时，按整组压力的速度尺度跨越旧活动集。
+            for (y, p) in self.y.iter_mut().zip(points) {
+                *y = p.response * p.load - p.velocity;
+            }
+            self.epsilon = scale;
+        }
+        self.stalled += 1;
         let mut diff = vec![DVec3::ZERO; points.len()];
         let error = self.assemble(points, coupling, system, &mut diff);
         let step = eliminate(system)?;
@@ -91,8 +110,9 @@ impl Path {
                 let v = p.velocity + apply(row, &diff);
                 merit += (p.response * (p.load + diff[i]) - v - trial[i]).length_squared();
             }
-            if merit < error && merit.sqrt() <= self.epsilon {
-                self.epsilon *= 0.25;
+            if merit.sqrt() <= self.epsilon {
+                self.stalled = 0;
+                self.epsilon *= 0.0625;
                 if self.epsilon < SOLVER_DELTA_MPS {
                     self.epsilon = 0.;
                 }
@@ -148,6 +168,8 @@ mod tests {
             let path = Path {
                 y: vec![DVec3::Z, DVec3::NEG_Z, DVec3::ONE, 2. * DVec3::ONE],
                 epsilon,
+                restart: None,
+                stalled: 0,
             };
             path.assemble(&points, &coupling, &mut system, &mut [DVec3::ZERO; 4]);
             for (i, p) in points.iter().enumerate() {

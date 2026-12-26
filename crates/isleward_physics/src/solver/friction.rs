@@ -32,11 +32,11 @@ fn method(group: &[usize], contacts: &[Constraint], bodies: &[Body], iteration: 
             let p = contacts[i].pair;
             !bodies[p.a].prescribed && !bodies[p.b].prescribed
         });
-    if coupled && iteration > SOLVER_ITERATIONS * 3 / 8 {
+    // 规定基座不会被反推，但悬伸时分布在不同凸片上的压力和滑移仍共享同一载荷。
+    if (coupled && iteration > SOLVER_ITERATIONS * 3 / 8) || iteration > SOLVER_ITERATIONS * 5 / 8 {
         return Method::Continuation;
     }
-    let face_window = iteration > SOLVER_ITERATIONS / 2 && iteration <= SOLVER_ITERATIONS * 5 / 8;
-    if group.len() <= DIRECT_LIMIT && (coupled || face_window) {
+    if group.len() <= DIRECT_LIMIT && (coupled || iteration > SOLVER_ITERATIONS / 2) {
         return Method::Direct;
     }
     Method::Sweep

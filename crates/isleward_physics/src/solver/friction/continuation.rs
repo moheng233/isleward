@@ -3,7 +3,7 @@ use super::{
     linearize, outer, project, score,
 };
 
-const STALLED_STEPS: usize = 8;
+pub(super) const STALLED_STEPS: usize = 8;
 const MAX_BACKTRACKS: usize = 22;
 
 #[derive(Clone, Copy)]
@@ -197,23 +197,29 @@ impl Path {
                 if self.released != 0 {
                     self.response = 1.;
                     self.epsilon = 0.;
+                    return;
                 }
+                // 没有可释放的点时，原样重启只会重复第一条路径。
+                self.start = Start::Residual;
+                self.switch_to_normal_map(points, coupling);
             }
-            Start::Release => {
-                // 速度残差远小于既有载荷响应时，重建活动集会丢掉已求得的微小压力差。
-                let scale = points
-                    .iter()
-                    .map(|p| p.load.length() * p.response)
-                    .fold(0., f64::max);
-                if self.epsilon > scale * f64::EPSILON.sqrt() {
-                    self.map = Some(super::normal_map::Path::new(
-                        points,
-                        coupling,
-                        self.epsilon,
-                        scale,
-                    ));
-                }
-            }
+            Start::Release => self.switch_to_normal_map(points, coupling),
+        }
+    }
+
+    fn switch_to_normal_map(&mut self, points: &[Point], coupling: &Coupling) {
+        // 速度残差远小于既有载荷响应时，重建活动集会丢掉已求得的微小压力差。
+        let scale = points
+            .iter()
+            .map(|p| p.load.length() * p.response)
+            .fold(0., f64::max);
+        if self.epsilon > scale * f64::EPSILON.sqrt() {
+            self.map = Some(super::normal_map::Path::new(
+                points,
+                coupling,
+                self.epsilon,
+                scale,
+            ));
         }
     }
 
@@ -276,10 +282,11 @@ impl Path {
                 self.sticking |= 1 << i;
             }
         }
-        if self.sticking == 0 {
+        if self.sticking == 0 && self.response < 1. {
             // 保持平滑法向互补积 epsilon² / (4R)，仅变换线性化尺度。
-            self.response *= 2.;
-            self.epsilon *= std::f64::consts::SQRT_2;
+            let ratio = (1. / self.response).min(2.);
+            self.response *= ratio;
+            self.epsilon *= ratio.sqrt();
         }
     }
 

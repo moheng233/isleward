@@ -1,6 +1,6 @@
 # Isleward 物理正确性测试套件开发计划（PVS）
 
-**2026-12-26 更新**　PVS0–PVS4 核心验收和 PVS5–PVS8 的首批扩展已落地。在[异形阶面承载](#stairs)、[独立静力](#statics)和[复杂表面多体运动](#traverse)基础上，新增 [P1.3 结构交接](#transactions)、[P2 拓扑缩减与动态负载](#random-topology)、[BP3 逐刻对照](#bp3-parity)和[跨台阶长件与高堆加箱](#bearing)。原评估为 `3edf1c6`，本轮物理实现为 `dfe0717`。下文保留修复前的反例和预算，覆盖范围以[执行命令](#execution)与[实测记录](#handoff)为准。
+**2026-12-26 更新**　PVS0–PVS4 核心验收和 PVS5–PVS8 的首批扩展已落地。在[异形阶面承载](#stairs)、[独立静力](#statics)和[复杂表面多体运动](#traverse)基础上，新增 [P1.3 结构交接](#transactions)、[P2 拓扑缩减与动态负载](#random-topology)、[BP3 逐刻对照](#bp3-parity)、[跨台阶长件与高堆加箱](#bearing)及 [P5 前多体与部件扩测](#pre-p5)。原评估为 `3edf1c6`。下文保留修复前的反例和预算，覆盖范围以[执行命令](#execution)与[实测记录](#handoff)为准。
 
 目标是让自动测试先于玩家发现这几类错误：货箱没有穿墙却接收了错误的冲量；上层滚走后下层一直颤动；同一座桥只因支座顺序不同而无法休眠；远处空岛发生碰撞，本地机器却改变运动。判断依据是玩家搭建的**真实几何、接触时序、逐体响应和可写自由度**，不是某版引擎恰好输出的轨迹。
 
@@ -498,6 +498,35 @@ Apple M4、离线 Release，普通 `BroadPhase::step` 单次对照（`2330f3c` �
 | 12 | 2.60 → 0 | 13,895 → 1,228 | 317 → 19 | 103.65 → 173.95 |
 
 高堆的持续颤动消失，但 12 层撞击峰值上升。单独跟踪该例第 31 刻有 487 次接触查询、298 次扫掠查询；后续应量化缩短撞击尾延迟的收益，不能跳过改速后的重查。
+
+<a id="pre-p5"></a>
+
+#### P5 前多体、体素与部件扩测
+
+从 `9958820` 开始。表中场景数包含速度、排列和姿态变换，不把同一组的普通、审计、冷启动或 BP2 回放重复计数。专项集成测试不计入 PVS 档位。
+
+| 常驻测试 | 检查与反例 |
+|---|---|
+| [角色与工具](../crates/isleward_logic/tests/control_sweep.rs) | 78 组移动甲板、拆柱、跳离、平地与真外沿、偏心牵引、遮挡和抛射。`134ae30` 修前 15 组失败：无侧向输入的平地落下曾产生 1.115 m/s 侧速。`0d22bca` 在同体相邻凸片检查最近点是否外露；内部拼缝侧速归零，真实外沿仍会使人滑落。 |
+| [部件](../crates/isleward_logic/tests/part_loads.rs)与[多支点](../crates/isleward_physics/tests/bearing_sweep.rs) | 162 组货物、信标凹处、树干与仅可拾取树冠、切开承压立柱，52 组四足到三足再失稳、跨缝托盘落箱、同 ID 同边界等叶数换版。核对载荷和部件随切下的结构移动、失撑分支唤醒、相邻分支继续静止。 |
+| [异速箱列](../crates/isleward_physics/tests/impact_sweep.rs) | 按间隙与速度独立求交、合并受压集。1,024 组异速与 512 组留出各取九个参考系和排列组合，另测两端夹击、中段分离、再撞、远端干扰、斜置与偏心。`4ae9473` 中 39 箱漏掉 6/1024 s 的再撞，速度偏差 1.922 m/s。`9396936` 分段传力，`9288b28` → `389811f` 消除斜置长链中点的力矩舍入集中。 |
+| [旋转扫掠](../crates/isleward_physics/tests/orbit_sweep.rs)与[异速落船](../crates/isleward_physics/tests/deck_arrival.rs) | 配重偏心杆 240 条轨道含 60 条近擦；四箱自由船 8 组同到、32 组真错时，另验规定甲板不耦合。`eb70dc5` 修前同到的慢箱因 CCD 预留距离先受力，船多收 0.680272 N·s。`6e395ec` 仅在有共同安全区间且共享可写端点时协调直线到达，保留真实 1 µs 先后差。 |
+| [异形落姿](../crates/isleward_physics_test/src/statics/variation.rs)与[偏载加箱](../crates/isleward_physics_test/src/traverse/bearing.rs) | 留出种子 168 暴露微倾支点遗漏，162、206 暴露倒坡内缝横向或向下反冲。`179aafe`、`18ab1bd` 分别校核实际面交集及邻片出边封闭性，保留孔、缺角和外露底面。`PVS-RELOAD-002` 固定 7 组不同侧和高度扰动；`d1c83ae`、`4400c82` 在原 128 轮内切换摩擦方程变量，最终仍以原始非平滑约束复核。 |
+
+**子步穿透不能被纠位抹掉。** `cc71596` 对相邻审计时刻，在滚轴校正或贴面前、解算前分别以[独立凸片分离轴](../crates/isleward_physics_test/src/statics/geometry.rs)或[阶面解析净空](../crates/isleward_physics_test/src/stairs.rs)测量。七层负向偏载 `dh=1e-6` 第 18 刻曾穿入 6.476639 mm；异形第 90 号和阶面最深分别为 1.404、1.478 mm。`1dd997a` 对已经接触的凸片限制整段相对弦差，重查新侧进入，排除始终在有限面外的盒角。`665217e` 在圆弧校正后沿已确证的粘着轴复核。子步短程上限 10 µm，首次接触接受带 10 nm、CCD 预留 2.5 nm、原刻末穿透和动力学预算不变。
+
+```sh
+cargo test --offline --locked --release -p isleward_physics --test impact_sweep --test orbit_sweep --test deck_arrival --test bearing_sweep -- --test-threads=1 --nocapture
+cargo test --offline --locked --release -p isleward_logic --test control_sweep --test part_loads -- --test-threads=1 --nocapture
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GEN-002 --seed 206
+cargo run --offline --locked --release -p isleward_physics_test -- --tier full --case PVS-RELOAD-002
+```
+
+另用临时驱动复测部件 8,688 组（墙地顶 4,080、相对姿态 3,456、树 1,152）、微倾梁 4,800、斜置链 1,344、多轴分盒与偏心 360、同时落船 864、偏载高堆 42。斜置链原 269 组超差，落船原 216 组超差；在 `4400c82` 全部通过，最大速度偏差分别为 8.89×10⁻¹⁶ 和 1.17×10⁻¹³ m/s。临时排列与常驻用例有重合，不声称为额外独立样本，也不依赖临时驱动做日常验收。
+
+**准入复验 `4400c82`（Apple M4，离线 Release）。** Quick 110、Full 6,264（含 Quick）、Stress 168、Soak 2；物理 232、逻辑 143、验证包 28 项通过。Full / Stress 分别有 20 / 3 次求解触顶，相关案例最大法向残差 2.069×10⁻¹⁰ m/s。上述七层反例最大推进穿透降到 8.422 µm；四档所有独立测深记录最大推进穿透 9.902 µm、最大刻末穿透 9.717×10⁻¹¹ m。无未判定、跳过或超时。
+
+单独复跑 `PVS-GEN-001` 种子 32–351、`PVS-GEN-002` 种子 0–255 和 11 份原始及缩减回放，全部通过。两组种子分别测得最大速度误差 1.777×10⁻¹⁵ m/s、最大受压法向残差 5.331×10⁻¹⁴ m/s。`crate_drop --live` 同向及交错投放各 25 箱后各追加 3 箱，均受理且无遗留输入；并行跑验收时同向尾段仍有 27/180 刻超过 16.67 ms。此处验证功能，不作为独占性能对照。
 
 **剩余边界**　非主轴转动按恒世界角速度模型对照，另报相对无力矩对称陀螺的偏差。无摩擦法向参考限 2–16 体、至多 15 行，超域不计通过。万体分组结果仅适用于分组冲击，尚未验证万体同时发生密集非静态接触或并行调度。
 

@@ -224,7 +224,7 @@ pub(super) fn merge_supports<'a>(
     contacts.truncate(count);
 }
 
-// 拼缝把同一承压棱裁成多段。仅当每个支撑顶点都落在真实面内，才可去掉内部裁剪点。
+// 拼缝把同一承压棱裁成多段。先验证完整顶点覆盖，有限支面还需保留裁剪形成的真实端点。
 fn on_support_plane<'a>(
     rows: &mut [Constraint],
     bodies: &[Body],
@@ -279,6 +279,18 @@ fn on_support_plane<'a>(
     let v = n.cross(u);
     let origin = base.pose.translation;
     let top = plane.project(n, origin).1;
+    let constraint = |pair, pos: DVec3, gap: f64| {
+        let point = origin + pos - 0.5 * gap * n;
+        Constraint {
+            pair,
+            point,
+            normal: sign * n,
+            depth: (-gap).max(0.),
+            steady: initial.is_some_and(|dt| support::was_still(a, b, point, dt)),
+            j: 0.,
+            friction: DVec3::ZERO,
+        }
+    };
     let mut coverage = BTreeMap::new();
     let mut candidates = Vec::new();
     for chunk in rows.chunk_by(|x, y| x.pair == y.pair) {
@@ -310,23 +322,62 @@ fn on_support_plane<'a>(
                 return;
             }
             *covered = true;
-            let point = origin + pos - 0.5 * gap * n;
-            candidates.push(Constraint {
-                pair: p,
-                point,
-                normal: sign * n,
-                depth: (-gap).max(0.),
-                steady: initial.is_some_and(|dt| support::was_still(a, b, point, dt)),
-                j: 0.,
-                friction: DVec3::ZERO,
-            });
+            candidates.push(constraint(p, pos, gap));
         });
         if !near {
             return None;
         }
     }
+    if candidates.len() != coverage.len() {
+        if free {
+            return None;
+        }
+        // 悬伸时按实际交片取极点，只保留有来源的见证点，不能把凸包内部当作实面。
+        let mut clipped = Vec::new();
+        for chunk in rows.chunk_by(|x, y| x.pair == y.pair) {
+            let pair = chunk[0].pair;
+            let (l, r) = indices(pair);
+            let face = Shape::new(load.pose, &cargo[r]);
+            let axis = face.nearest_axis(-n);
+            let span = (cargo[r].max - cargo[r].min).length();
+            if (axis + n).length() * span > RIGID_CONTACT_M
+                || chunk
+                    .iter()
+                    .any(|row| (row.normal - sign * n).length() * span > RIGID_CONTACT_M)
+            {
+                return None;
+            }
+            let foot = face.feature(axis, origin, HULL_MERGE_M, u, v);
+            if foot.len() < 3 {
+                return None;
+            }
+            let tile = Shape::new(base.pose, &support[l]).feature(n, origin, HULL_MERGE_M, u, v);
+            let patch = intersection(&tile, &foot);
+            if patch.is_empty() {
+                return None;
+            }
+            let bottom = face.project(n, origin).0;
+            for uv in patch {
+                let offset = u * uv.x + v * uv.y;
+                let low = -face.surface_height(origin, offset, -n, -bottom);
+                let gap = low - top;
+                if !(-PENETRATION_M..=RIGID_CONTACT_M).contains(&gap) {
+                    return None;
+                }
+                clipped.push((uv, constraint(pair, offset + low * n, gap)));
+            }
+        }
+        let mut outer = convex_hull(clipped.iter().map(|(uv, _)| *uv).collect());
+        candidates.clear();
+        for (uv, row) in clipped {
+            if let Some(i) = outer.iter().position(|&p| p == uv) {
+                outer.swap_remove(i);
+                candidates.push(row);
+            }
+        }
+    }
     let count = candidates.len();
-    if count == 0 || count > rows.len() || count != coverage.len() || (free && count != 2) {
+    if count == 0 || count > rows.len() || (free && count != 2) {
         return None;
     }
     // 内部裁剪点可以消去，真实的纠位深度不能因换用公共支面而消失或增大。

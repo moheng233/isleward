@@ -164,6 +164,10 @@ fn mixed_box_and_hull_share_only_covered_vertices_on_a_tiled_plane() {
                         rows.iter()
                             .all(|r| r.point.x >= -EPS || r.point.y >= CELL - EPS)
                     );
+                    for (x, y) in [(0., 0.25), (-0.5, 1.)] {
+                        let p = CELL * DVec3::new(x, y, 0.);
+                        assert!(rows.iter().any(|r| r.point.distance(p) < EPS), "{p:?}");
+                    }
                 } else {
                     assert_eq!(rows.len(), count, "{wing:?} reverse={reverse}");
                     for (i, row) in rows.iter().enumerate() {

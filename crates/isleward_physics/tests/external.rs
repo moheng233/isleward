@@ -314,6 +314,33 @@ fn a_mixed_step_replays_from_the_same_boundary_when_the_first_crate_reaches_a_se
 }
 
 #[test]
+fn spinning_cargo_in_the_gap_between_blades_keeps_its_ordinary_free_flight() {
+    let mut ships = [rotor(hub(1, O, true), Z, blades(), 0., 1.5)];
+    let mut b = body(3, 0.8 * X, DVec3::new(0.18, 0.12, 0.1), 12., false);
+    b.linear = 0.25 * Y;
+    b.angular = X + 2. * Y + 3. * Z;
+    b.gravity = -9.81 * Z;
+    let mut cargo = [b.clone()];
+    begin(&mut ships);
+    let (step, _) = advance_mixed(
+        &mut ships,
+        &[(2, OFF)],
+        &mut cargo,
+        &mut BroadPhase::default(),
+        false,
+    )
+    .unwrap();
+    assert!(step.contacts.is_empty());
+    let root = step.roots.iter().find(|r| r.id == b.id).unwrap();
+    vector(root.direct.linear, O);
+    vector(root.direct.angular, O);
+    vector(cargo[0].angular, b.angular);
+    vector(cargo[0].pose.rotation.to_scaled_axis(), b.angular * DT);
+    vector(cargo[0].linear, b.linear + DT * b.gravity);
+    vector(cargo[0].center(), b.center() + DT * cargo[0].linear);
+}
+
+#[test]
 fn centered_loose_cargo_spins_up_by_friction_and_never_becomes_welded() {
     for speed in [0., 0.01, 3., -3.] {
         let plate = Collider::cuboid(-X - Y + 0.4 * Z, X + Y + 0.5 * Z);

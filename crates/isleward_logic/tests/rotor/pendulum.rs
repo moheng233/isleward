@@ -199,3 +199,24 @@ fn alternating_motors_release_and_pick_up_the_arm_across_nearby_grid_sizes() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn short_forearms_can_drop_onto_the_deck_and_restart_under_load() {
+    let controls = [
+        [None, None],
+        [Some(15), Some(15)],
+        [Some(15), None],
+        [Some(-15), Some(15)],
+        [None, None],
+        [Some(-15), Some(-15)],
+    ];
+    let mut failures = Vec::new();
+    for height in [4, 5, 6, 7] {
+        for lengths in [[8, 5], [8, 6], [9, 6], [10, 6]] {
+            if let Err(e) = replay(height, lengths, &controls, 90) {
+                failures.push(e);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

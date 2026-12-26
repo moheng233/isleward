@@ -3,7 +3,9 @@ use isleward_physics::{
     Body, Collider, DT, Mass, Pose,
     broad_phase::BroadPhase,
     solver::{
-        articulation::{Articulation, GroupStep, Joint, Ship, Stamp, advance_group, advance_mixed},
+        articulation::{
+            Articulation, Command, GroupStep, Joint, Ship, Stamp, advance_group, advance_mixed,
+        },
         revolute::{Drive, Link, Motor, Mount, State},
     },
 };
@@ -143,7 +145,7 @@ fn an_almost_straight_double_arm_couples_coulomb_slip_and_deck_pressure() {
                 Collider::cuboid(edge - 0.125 * Y, edge + pad),
             ),
         ];
-        let rig = Articulation::new(1, joints).unwrap();
+        let mut rig = Articulation::new(1, joints).unwrap();
         let initial = [
             (
                 2,
@@ -160,6 +162,12 @@ fn an_almost_straight_double_arm_couples_coulomb_slip_and_deck_pressure() {
                 },
             ),
         ];
+        let commands = initial.map(|(id, state)| Command {
+            id,
+            state,
+            drive: OFF,
+        });
+        let local = rig.step(&base, &commands, O);
         let mut ships = [Ship::mounted(base, rig, stamp(1), &initial).unwrap()];
         begin(&mut ships);
         let result = advance_group(&mut ships, &[(2, OFF), (3, OFF)]).unwrap();
@@ -178,6 +186,18 @@ fn an_almost_straight_double_arm_couples_coulomb_slip_and_deck_pressure() {
         near(result.impact_j, 8. - 0.5 * (inertia + 4.) * omega.powi(2));
         let tip = result.axes[1].member.pose.point(edge);
         assert!(tip.z > floor.z);
+
+        let local = local.unwrap_or_else(|e| panic!("isolated arm b={b}: {e:?}"));
+        let mut applied = O;
+        for c in local.contacts {
+            assert_eq!((c.first, c.second), (1, 3));
+            near(c.time, 0.);
+            applied += c.normal * c.normal_impulse + c.friction_impulse;
+        }
+        vector(applied, pressure * (Z + ratio * X));
+        near(local.axes[0].state.speed, omega);
+        near(local.axes[1].state.speed, -2. * omega);
+        near(local.impact_j, 8. - 0.5 * (inertia + 4.) * omega.powi(2));
     }
 }
 

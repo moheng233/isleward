@@ -179,7 +179,7 @@ fn vertices(shape: &Collider, mut visit: impl FnMut(DVec3)) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum AxisSource {
     FirstFace,
     SecondFace,
@@ -518,7 +518,48 @@ fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
     best
 }
 
-fn axes(a: &Shape<'_>, b: &Shape<'_>, mut visit: impl FnMut(f64, f64, DVec3, AxisSource)) {
+fn axes(a: &Shape<'_>, b: &Shape<'_>, visit: impl FnMut(f64, f64, DVec3, AxisSource)) {
+    generic_axes(a, b, visit);
+}
+
+#[test]
+fn offset_box_axes_match_generic_projections_in_order() {
+    use glam::DQuat;
+    let a = Collider::cuboid(DVec3::new(-0.5, 0., -1.25), DVec3::new(1., 2., 0.25));
+    let b = Collider::cuboid(DVec3::new(8., -5., 3.), DVec3::new(8.125, -4., 3.0625));
+    for i in 0..256 {
+        let angle = match i {
+            0 => 0.,
+            1..=15 => 10_f64.powi(-i),
+            _ => i as f64 * 0.073,
+        };
+        let pose = Pose {
+            translation: DVec3::new(1e7, -7.25, -1e6),
+            rotation: DQuat::from_rotation_y(angle * 0.5),
+        };
+        let left = Shape::new(pose, &a);
+        let right = Shape::new(
+            Pose {
+                translation: pose.translation + DVec3::new(-8., 4.5, -3.),
+                rotation: DQuat::from_scaled_axis(DVec3::new(-0.7, 1., 2.5) * angle),
+            },
+            &b,
+        );
+        for (x, y) in [(&left, &right), (&right, &left)] {
+            let mut expected = Vec::new();
+            generic_axes(x, y, |f, r, n, s| {
+                expected.push((f.to_bits(), r.to_bits(), n, s))
+            });
+            let mut actual = Vec::new();
+            axes(x, y, |f, r, n, s| {
+                actual.push((f.to_bits(), r.to_bits(), n, s))
+            });
+            assert_eq!(actual, expected, "angle={angle}");
+        }
+    }
+}
+
+fn generic_axes(a: &Shape<'_>, b: &Shape<'_>, mut visit: impl FnMut(f64, f64, DVec3, AxisSource)) {
     let origin = a.pose.translation;
     let mut test = |axis: DVec3, source| {
         let len = axis.length_squared();

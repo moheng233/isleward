@@ -487,6 +487,34 @@ fn a_new_voxel_can_stop_the_fitting_without_blocking_the_underlying_arm() {
 }
 
 #[test]
+fn axial_tangency_does_not_hide_a_thin_overlapping_stop() {
+    for sign in [-1., 1.] {
+        let mut base = island(DQuat::from_rotation_x(0.3), 30. * Y);
+        let start = State {
+            angle: -sign * PI / 12.,
+            speed: sign * 5. * TAU,
+        };
+        let mut joint = Revolute::new(mount(), arm(), MOTOR).unwrap();
+        let coast = drive(start.speed, 0.);
+        for dz in [0., 2.5e-8, -2.5e-8, 0.] {
+            base.colliders = [wall(sign * (0.15 + dz))].into();
+            let step = joint.step(&base, start, O, coast).unwrap();
+            if dz < 0. {
+                let Some(Stop::Contact(rows)) = step.stop else {
+                    panic!("missing side contact")
+                };
+                let angle = -(0.05 / 1.4_f64.hypot(0.01)).asin() - 0.01_f64.atan2(1.4);
+                near(step.state.angle, sign * angle, 1e-8);
+                assert!(rows.iter().all(|r| r.normal_impulse > 0.));
+            } else {
+                assert!(step.stop.is_none(), "sign={sign} dz={dz} {:?}", step.stop);
+                near(step.state.angle, -start.angle, 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
 fn spinning_tangent_to_a_voxel_ramp_has_no_normal_approach() {
     let mut base = island(DQuat::IDENTITY, 5. * Y);
     base.colliders = cell_colliders(

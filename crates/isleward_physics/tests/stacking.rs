@@ -116,6 +116,44 @@ fn verify(mut bodies: [Body; 3]) -> f64 {
 }
 
 #[test]
+fn small_interface_slips_must_not_accumulate_up_a_supported_column() {
+    let mut bodies = vec![cuboid(
+        1,
+        DVec3::new(16., 16., 0.5),
+        0.,
+        DVec3::NEG_Z * 0.25,
+    )];
+    for i in 1..=10 {
+        let mut b = cuboid(
+            i + 1,
+            DVec3::new(1., 0.75, 0.75),
+            196.09375,
+            DVec3::Z * (0.75 * (i as f64 - 0.5)),
+        );
+        b.pose.rotation = DQuat::from_rotation_y(2e-12);
+        b.linear.x = i as f64 * 1.5e-14;
+        bodies.push(b);
+    }
+    let mut world = BroadPhase::default();
+    for _ in 0..4 {
+        world.step(&mut bodies, DT).unwrap();
+    }
+    for b in &bodies[1..] {
+        assert!(
+            b.sleeping && b.linear == DVec3::ZERO && b.angular == DVec3::ZERO,
+            "{} {:?} {:?}",
+            b.id,
+            b.linear,
+            b.angular
+        );
+    }
+    world.step(&mut bodies[1..], DT).unwrap();
+    for b in &bodies[1..] {
+        assert!(!b.sleeping && b.linear == b.gravity * DT);
+    }
+}
+
+#[test]
 fn offset_and_rotated_boxes_stop_exchanging_corner_impacts() {
     let drift = verify(stack(
         DVec3::ONE,

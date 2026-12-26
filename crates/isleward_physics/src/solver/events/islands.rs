@@ -15,6 +15,16 @@ struct Island {
 }
 
 impl Island {
+    fn single_box_pair(&self) -> bool {
+        self.bodies.len() == 2
+            && self.events.pending.len() == 1
+            && self.bodies.iter().all(|b| {
+                b.angular == glam::DVec3::ZERO
+                    && b.colliders.len() == 1
+                    && b.colliders[0].hull.is_none()
+            })
+    }
+
     fn prepare(&self, world: &BroadPhase, end: f64) -> Option<BroadPhase> {
         // 与 Roll::from_pivots 的路径上界一致，试算的纠位也不得越过组间隔离带。
         let roll = self
@@ -71,11 +81,13 @@ impl Island {
 }
 
 fn run_islands(world: &mut BroadPhase, mut islands: Vec<Island>, dt: f64) -> Option<Vec<Island>> {
-    let Some(executor) = world
-        .executor
-        .as_ref()
-        .filter(|e| islands.len() > 1 && e.limits().workers > 1)
-    else {
+    let Some(executor) = world.executor.as_ref().filter(|e| {
+        let workers = e.limits().workers;
+        // 少量双盒平移事件的计算比唤醒工作线程更短，仍按同一组序和时间窗推进。
+        workers > 1
+            && islands.len() > 1
+            && (islands.len().div_ceil(workers) > 8 || !islands.iter().all(Island::single_box_pair))
+    }) else {
         for island in &mut islands {
             let local = island.prepare(world, dt)?;
             if !island.run(local, dt, None) {

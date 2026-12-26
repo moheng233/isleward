@@ -1,0 +1,291 @@
+use glam::{DQuat, DVec3};
+use isleward_physics::{
+    Body, Collider, DT, Mass, Pose,
+    solver::{
+        articulation::{Articulation, Command, Joint, Step},
+        revolute::{Drive, Error, Link, Motor, Mount, State},
+    },
+};
+use std::f64::consts::PI;
+
+const X: DVec3 = DVec3::X;
+const Y: DVec3 = DVec3::Y;
+const Z: DVec3 = DVec3::Z;
+const O: DVec3 = DVec3::ZERO;
+const MOTOR: Motor = Motor {
+    max_torque: 120.,
+    loss_w_per_nm2: 0.001,
+};
+
+fn near(a: f64, b: f64) {
+    assert!((a - b).abs() <= 1e-10, "{a} != {b}");
+}
+
+fn vector(a: DVec3, b: DVec3) {
+    assert!((a - b).length() <= 1e-9, "{a:?} != {b:?}");
+}
+
+fn base(q: DQuat, linear: DVec3, walls: Vec<Collider>) -> Body {
+    Body {
+        id: 1,
+        pose: Pose {
+            translation: 13. * X - 21. * Y,
+            rotation: q,
+        },
+        prescribed: true,
+        sleeping: false,
+        linear,
+        angular: O,
+        gravity: O,
+        mass: Mass::default(),
+        colliders: walls.into(),
+    }
+}
+
+fn joint(id: u64, pivot: DVec3, axis: DVec3, center: DVec3, half: DVec3, kg: f64) -> Joint {
+    Joint {
+        mount: Mount {
+            base_id: id - 1,
+            pivot,
+            axis,
+            limits: None,
+        },
+        motor: MOTOR,
+        link: Link {
+            id,
+            rest: Pose {
+                translation: center,
+                ..Pose::IDENTITY
+            },
+            mass: Mass::cuboid(-half, half, kg),
+            colliders: vec![Collider::cuboid(-half, half)].into(),
+        },
+    }
+}
+
+fn command(id: u64, angle: f64, speed: f64, target_speed: f64, available_j: f64) -> Command {
+    Command {
+        id,
+        state: State { angle, speed },
+        drive: Drive {
+            target_speed,
+            available_j,
+        },
+    }
+}
+
+fn coax(count: u64) -> Vec<Joint> {
+    (2..2 + count)
+        .map(|i| joint(i, O, Z, 2. * Z, DVec3::splat(0.5), 6.))
+        .collect()
+}
+
+fn barrel() -> Vec<Joint> {
+    vec![
+        joint(2, O, Z, -3. * Z, DVec3::splat(0.5), 6.),
+        joint(3, 3. * Z, Y, 3. * Z + X, X + 0.125 * (Y + Z), 12.),
+    ]
+}
+
+fn replay(step: &Step, target: f64, budget: f64) -> Vec<Command> {
+    step.axes
+        .iter()
+        .map(|a| command(a.member.id, a.state.angle, a.state.speed, target, budget))
+        .collect()
+}
+
+#[test]
+fn internal_motor_counter_rotates_the_stage_without_pushing_the_root() {
+    let island = base(DQuat::IDENTITY, O, vec![]);
+    for depth in [2, 3, 10] {
+        let mut chain = coax(depth);
+        chain.reverse();
+        let mut rig = Articulation::new(1, chain).unwrap();
+        let mut input: Vec<_> = (2..depth + 2)
+            .map(|id| command(id, 0., 0., 20., if id == depth + 1 { 10. } else { 0. }))
+            .collect();
+        input.reverse();
+        let out = rig.step(&island, &input, O).unwrap();
+        assert_eq!(out.axes.len(), depth as usize);
+        vector(out.on_root.angular, O);
+        vector(out.on_root.linear, O);
+        for (i, a) in out.axes.iter().enumerate() {
+            let end = depth as usize - i;
+            let speed = match end {
+                1 => 4.,
+                2 => -2.,
+                _ => 0.,
+            };
+            near(a.state.speed, speed);
+            near(a.state.angle, speed * DT);
+            vector(
+                a.member.angular,
+                match end {
+                    1 => 2. * Z,
+                    2 => -2. * Z,
+                    _ => O,
+                },
+            );
+            vector(a.bearing.angular, if end == 1 { -2. * Z } else { O });
+            near(a.consumed_j, if end == 1 { 4.24 } else { 0. });
+        }
+    }
+}
+
+#[test]
+fn holding_the_pitch_load_uses_power_and_transmits_weight_through_yaw() {
+    let mut rig = Articulation::new(1, barrel()).unwrap();
+    let q = DQuat::from_rotation_x(0.4);
+    let island = base(q, 30. * X, vec![]);
+    let input = [command(2, 0., 0., 0., 10.), command(3, 0., 0., 0., 10.)];
+    let g = q * (-9.81 * Z);
+    let step = rig.step(&island, &input, g).unwrap();
+    let [yaw, pitch] = step.axes.as_slice() else {
+        panic!()
+    };
+    let j = 12. * 9.81 * DT;
+    near(pitch.motor_impulse, -j);
+    near(pitch.consumed_j, 0.001 * j * j / DT);
+    near(yaw.consumed_j, 0.);
+    near(pitch.state.speed, 0.);
+    vector(pitch.bearing.linear, 12. * DT * g);
+    vector(yaw.bearing.linear, 18. * DT * g);
+    vector(yaw.bearing.angular, q * (j * Y));
+    vector(step.on_root.angular, q * (j * Y));
+    vector(pitch.member.center(), island.pose.point(X) + 30. * DT * X);
+    let loose = rig.step(&island, &replay(&step, 0., 0.), g).unwrap();
+    near(loose.axes[1].state.speed, j / 16.0625);
+    near(loose.axes[1].consumed_j, 0.);
+}
+
+fn walls(side: f64) -> Vec<Collider> {
+    vec![
+        Collider::cuboid(
+            DVec3::new(0.55, side, -0.1),
+            DVec3::new(0.85, side + 0.05, 0.1),
+        ),
+        Collider::cuboid(
+            DVec3::new(0.55, -0.1, -side - 0.05),
+            DVec3::new(0.85, 0.1, -side),
+        ),
+    ]
+}
+
+fn balanced() -> Vec<Joint> {
+    let mut links = barrel();
+    links[1] = joint(3, 3. * Z, Y, 3. * Z, DVec3::ONE, 6.);
+    links
+}
+
+#[test]
+fn yaw_and_pitch_hit_the_bridge_together_then_stall_without_replaying_the_impact() {
+    let w = 10. * PI;
+    for (q, u) in [
+        (DQuat::IDENTITY, O),
+        (DQuat::from_scaled_axis(0.6 * X - 0.3 * Z), 30. * Y - X),
+    ] {
+        let mut rig = Articulation::new(1, balanced()).unwrap();
+        let root = base(q, u, walls(1.));
+        let fired = [2, 3].map(|id| command(id, -w * DT / 2., w, w, 0.));
+        let result = rig.step(&root, &fired, O).unwrap();
+        let mut total = O;
+        for c in &result.contacts {
+            assert_eq!((c.first, c.second), (1, 3));
+            near(c.time, DT / 2.);
+            assert!(c.normal_impulse > 0.);
+            let p = root.pose.local(c.point - u * c.time);
+            total += p.cross(q.conjugate() * (c.normal * c.normal_impulse + c.friction_impulse));
+        }
+        near(total.z, -5. * w);
+        near(total.y, -4. * w);
+        near(result.impact_j, 4.5 * w * w);
+        vector(result.on_root.angular, q * (w * (5. * Z + 4. * Y)));
+        vector(result.on_root.linear, O);
+        for a in &result.axes {
+            near(a.state.angle, 0.);
+            near(a.state.speed, 0.);
+            assert!(a.bearing.linear.length() > 1.);
+        }
+        let held = rig.step(&root, &replay(&result, w, 1.), O).unwrap();
+        vector(held.on_root.angular, O);
+        vector(held.on_root.linear, O);
+        near(held.impact_j, 0.);
+        assert!(!held.contacts.is_empty());
+        for a in &held.axes {
+            near(a.motor_impulse, 2.);
+            near(a.consumed_j, 0.24);
+            near(a.state.speed, 0.);
+            near(a.bearing.angular.dot(q * Y), -2.);
+            near(a.bearing.angular.dot(q * Z), -2.);
+        }
+        let free = rig
+            .step(&base(q, u, vec![]), &replay(&held, w, 1.), O)
+            .unwrap();
+        near(free.axes[0].state.speed, 0.4);
+        near(free.axes[1].state.speed, 0.5);
+    }
+}
+
+#[test]
+fn first_limit_releases_the_other_axis_to_complete_the_remainder() {
+    let mut joints = balanced();
+    joints[0].mount.limits = Some([-1., 0.]);
+    joints[1].mount.limits = Some([-1., 0.]);
+    let mut rig = Articulation::new(1, joints).unwrap();
+    let free = [
+        command(2, -DT / 2., 2., 0., 0.),
+        command(3, -3. * DT, 4., 0., 0.),
+    ];
+    let step = rig
+        .step(&base(DQuat::IDENTITY, O, vec![]), &free, O)
+        .unwrap();
+    assert_eq!(step.limits.len(), 2);
+    near(step.limits[0].time, DT / 4.);
+    near(step.limits[1].time, 3. * DT / 4.);
+    near(step.limits[0].impulse, -10.);
+    near(step.limits[1].impulse, -16.);
+    near(step.impact_j, 42.);
+    for a in &step.axes {
+        near(a.state.angle, 0.);
+        near(a.state.speed, 0.);
+    }
+}
+
+#[test]
+fn a_barrel_against_both_faces_loads_both_bearings_without_root_thrust() {
+    let mut rig = Articulation::new(1, barrel()).unwrap();
+    let input = [2, 3].map(|id| command(id, 0., 0., 2., 1.));
+    let step = rig
+        .step(&base(DQuat::IDENTITY, O, walls(0.125)), &input, O)
+        .unwrap();
+    assert!(step.contacts.iter().all(|c| c.time == 0.));
+    assert!(step.contacts.iter().any(|c| c.normal == -Y));
+    assert!(step.contacts.iter().any(|c| c.normal == Z));
+    for a in &step.axes {
+        near(a.state.speed, 0.);
+        near(a.consumed_j, 0.24);
+        near(a.bearing.angular.dot(Y), -2.);
+        near(a.bearing.angular.dot(Z), -2.);
+    }
+    vector(step.on_root.angular, O);
+    vector(step.on_root.linear, O);
+}
+
+#[test]
+fn missing_parents_cycles_duplicate_ids_and_stale_controls_are_not_a_partial_assembly() {
+    let mut cycle = barrel();
+    cycle[0].mount.base_id = 3;
+    assert!(matches!(Articulation::new(1, cycle), Err(Error::Mount)));
+    let mut orphan = barrel();
+    orphan.remove(0);
+    assert!(Articulation::new(1, orphan).is_err());
+    let mut duplicate = barrel();
+    duplicate[1].link.id = 2;
+    assert!(Articulation::new(1, duplicate).is_err());
+    let mut rig = Articulation::new(1, barrel()).unwrap();
+    let wrong = [command(2, 0., 0., 0., 0.); 2];
+    assert!(matches!(
+        rig.step(&base(DQuat::IDENTITY, O, vec![]), &wrong, O),
+        Err(Error::Input)
+    ));
+}

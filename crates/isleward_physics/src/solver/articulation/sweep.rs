@@ -55,6 +55,45 @@ impl Path<'_> {
             .min(PENETRATION_M * 0.25)
     }
 
+    // 从根到末端逐一替换各轴转角。单轴对投影的全行程影响不超过轴外半径的两倍乘夹角正弦。
+    fn axially_clear(&self, p: Pair, pose: Pose) -> bool {
+        let left = Shape::new(Pose::IDENTITY, &self.left[p.ca]);
+        let right = Shape::new(pose, &self.right[p.cb]);
+        let mut n = self.turns[0].axis;
+        let slack = left.gap_on(&right, n).max(left.gap_on(&right, -n)) + self.roundoff(p);
+        if slack < 0. {
+            return false;
+        }
+        let mut bound = 0.;
+        let mut sines = 0.;
+        for (i, t) in self.turns.iter().enumerate() {
+            sines += n.cross(t.axis).length();
+            let arm = if let Some(next) = self.turns.get(i + 1) {
+                (next.origin - t.local).length()
+            } else {
+                Aabb::from(&self.right[p.cb]).radius(t.local)
+            };
+            bound += 2. * sines * arm;
+            n = t.rest.conjugate() * (DQuat::from_axis_angle(t.axis, -t.start) * n);
+        }
+        bound <= slack
+    }
+
+    // 先证实会穿面，再回到零间隙。把舍入带边缘直接当成碰点会放大近切冲量。
+    fn crossing(&self, p: Pair, mut lo: f64, mut hi: f64) -> f64 {
+        loop {
+            let mid = 0.5 * (lo + hi);
+            if mid == lo || mid == hi {
+                return lo;
+            }
+            if self.plane(p, mid).gap > 0. {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+
     // 链上每段平移都由此前的旋转乘积携带。乘积求两次导数后以累计角行程的平方界定弦差。
     fn curvature(&self, bounds: Aabb, normal: Option<DVec3>) -> f64 {
         let mut speed = 0.;
@@ -88,6 +127,7 @@ impl Path<'_> {
         let bounds = Aabb::from(right);
         let tol = self.roundoff(p);
         let mut work = vec![(0., until)];
+        let mut separated = 0.;
         let mut visits = 0;
         while let Some((lo, hi)) = work.pop() {
             visits += 1;
@@ -98,6 +138,9 @@ impl Path<'_> {
             let b = Shape::new(self.pose(hi), right);
             let pa = contact::separation(&left, &a);
             let pb = contact::separation(&left, &b);
+            if pa.gap > 0. {
+                separated = lo;
+            }
             // 同一固定轴两端间隙的线性插值，减 A t(Δt−t)/2，给出区间内所有点的下界。
             let safe = |axis| {
                 let x = left.gap_on(&a, axis) + tol;
@@ -113,7 +156,7 @@ impl Path<'_> {
             let mid = 0.5 * (lo + hi);
             if mid == lo || mid == hi {
                 if pb.gap < -tol || pa.gap < -tol {
-                    return Ok(lo);
+                    return Ok(self.crossing(p, separated, hi));
                 }
                 return Err(Error::UnsafeStep);
             }
@@ -122,7 +165,7 @@ impl Path<'_> {
                 && pa.gap >= -tol
                 && (hi - lo) * self.curvature(bounds, None).sqrt() <= tol
             {
-                return Ok(lo);
+                return Ok(self.crossing(p, separated, hi));
             }
             work.push((mid, hi));
             work.push((lo, mid));
@@ -210,7 +253,10 @@ impl Articulation {
                 for (cb, leaf) in path.right.iter().enumerate() {
                     left.ordered(swept(Aabb::from(leaf)), 0, &mut indices);
                     while let Some(ca) = indices.pop() {
-                        visitor(&path, Pair { a, b, ca, cb })?;
+                        let pair = Pair { a, b, ca, cb };
+                        if !path.axially_clear(pair, first) {
+                            visitor(&path, pair)?;
+                        }
                     }
                 }
             }

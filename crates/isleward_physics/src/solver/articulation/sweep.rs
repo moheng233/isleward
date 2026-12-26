@@ -1,5 +1,6 @@
 use super::{
-    Articulation, DQuat, DT, DVec3, Error, LocalTree, Motion, Pose, System, impact::Events,
+    Articulation, DQuat, DT, DVec3, Error, LocalTree, Motion, Pose, System,
+    impact::{Events, Row},
 };
 use crate::{
     Collider,
@@ -286,18 +287,24 @@ impl Articulation {
 }
 
 impl System<'_> {
-    pub(super) fn advance(&self, motion: &mut Motion, events: &mut Events) -> Result<(), Error> {
+    pub(super) fn advance(
+        &self,
+        motion: &mut Motion,
+        events: &mut Events,
+        mut anchors: Vec<Row>,
+    ) -> Result<(), Error> {
         let mut time = 0.;
         let mut dt = DT;
+        let rotating = self.carrier.as_ref().is_some_and(|c| c.spin != DVec3::ZERO);
         // 每次改速都从确认边界重算构型、扫掠和关节响应。无法证明余程安全就拒绝整个试算。
         for _ in 0..1024 {
-            if time >= DT || motion.rates.iter().all(|w| *w == 0.) {
+            if time >= DT || (!rotating && motion.rates.iter().all(|w| *w == 0.)) {
                 return Ok(());
             }
             if time + dt <= time {
                 return Err(Error::UnsafeStep);
             }
-            let Some(mut next) = self.drift(motion, dt) else {
+            let Some((mut next, supporting)) = self.drift(motion, dt, &anchors) else {
                 dt *= 0.5;
                 continue;
             };
@@ -311,8 +318,9 @@ impl System<'_> {
                     *q = q.clamp(lo, hi);
                 }
             }
+            self.record(&motion.angles, &supporting, time, events)?;
             time += dt;
-            self.resolve(&next.angles, &mut next.rates, time, events)?;
+            anchors = self.resolve(&next.angles, &mut next.rates, time, events)?;
             *motion = next;
             dt = DT - time;
         }

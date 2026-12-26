@@ -1,6 +1,6 @@
 use super::{
     Articulation, Command, DMat3, DT, DVec3, Error, Frame, Motion, SOLVER_DELTA_MPS,
-    SOLVER_ITERATIONS, System, positive_work,
+    SOLVER_ITERATIONS, System, impact::Row, positive_work,
 };
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
@@ -326,7 +326,12 @@ impl System<'_> {
     }
 
     // p₁−p₀ = h ∇(v₀ᵀ M v₁/2)，角位移取首末速度的均值。逐轴割线之和恰好抵消惯量变化。
-    pub(super) fn drift(&self, start: &Motion, dt: f64) -> Option<Motion> {
+    pub(super) fn drift(
+        &self,
+        start: &Motion,
+        dt: f64,
+        anchors: &[Row],
+    ) -> Option<(Motion, Vec<Row>)> {
         let start_frame = self.rig.frame(&start.angles);
         let phase = |frame: &Frame, w: &[f64]| {
             if let Some(c) = &self.carrier {
@@ -355,7 +360,8 @@ impl System<'_> {
                 .enumerate()
                 .map(|(i, (p, g))| p + (bias[i] - next_bias[i]) + dt * g)
                 .collect();
-            let corrected = solve(&cholesky(next.clone()).ok()?, rhs);
+            let mut corrected = solve(&cholesky(next.clone()).ok()?, rhs);
+            let supporting = Self::support(anchors, &next, &mut corrected).ok()?;
             if corrected
                 .iter()
                 .zip(&rates)
@@ -365,7 +371,7 @@ impl System<'_> {
                 if (energy(&next, &rates) + next_carried - e).abs()
                     <= 128. * f64::EPSILON * (1. + e)
                 {
-                    return Some(Motion { angles, rates });
+                    return Some((Motion { angles, rates }, supporting));
                 }
             }
             rates = corrected;

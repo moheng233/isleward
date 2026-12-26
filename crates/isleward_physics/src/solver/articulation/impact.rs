@@ -29,12 +29,13 @@ impl Events {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Source {
     Face(Constraint),
     Bound(usize),
 }
 
-struct Row {
+pub(super) struct Row {
     source: Source,
     jac: Vec<DVec3>,
     response: Vec<DVec3>,
@@ -217,37 +218,62 @@ impl System<'_> {
         rates: &mut [f64],
         time: f64,
         events: &mut Events,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Row>, Error> {
         let frame = self.rig.frame(angles);
         let bodies = self.rig.bodies(&frame, rates);
         let mass = self.mass(&frame);
         let inv = dynamics::inverse(mass.clone())?;
         let mut rows = self.rig.rows(angles, &frame, &bodies, &inv)?;
-        let feasible = |rows: &[Row], rates: &[f64]| rows.iter().all(|r| r.feasible(rates));
-        if feasible(&rows, rates) {
-            return Ok(());
+        events.impact_j += Self::project(&mut rows, &mass, rates)?;
+        self.record(angles, &rows, time, events)?;
+        rows.retain(|r| r.velocity(rates).length() <= SOLVER_DELTA_MPS);
+        Ok(rows)
+    }
+
+    // 只有段初点速为零的接触才可能在该段持载且不做功。用末态惯量重算响应，不能继承前一撞的冲量。
+    pub(super) fn support(
+        anchors: &[Row],
+        mass: &dynamics::Matrix,
+        rates: &mut [f64],
+    ) -> Result<Vec<Row>, Error> {
+        if anchors.is_empty() {
+            return Ok(Vec::new());
         }
-        let initial = dynamics::energy(&mass, rates);
+        let inv = dynamics::inverse(mass.clone())?;
+        let mut rows = anchors
+            .iter()
+            .map(|r| Row::new(r.source, r.jac.clone(), r.normal, &inv).ok_or(Error::UnsafeStep))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::project(&mut rows, mass, rates)?;
+        Ok(rows)
+    }
+
+    fn project(rows: &mut [Row], mass: &dynamics::Matrix, rates: &mut [f64]) -> Result<f64, Error> {
+        let feasible = |rows: &[Row], rates: &[f64]| rows.iter().all(|r| r.feasible(rates));
+        if feasible(rows, rates) {
+            return Ok(0.);
+        }
+        let initial = dynamics::energy(mass, rates);
         let before = rates.to_vec();
         for _ in 0..SOLVER_ITERATIONS {
-            for r in &mut rows {
+            for r in rows.iter_mut() {
                 r.normal_step(rates);
             }
-            for r in &mut rows {
+            for r in rows.iter_mut() {
                 r.shear_step(rates);
             }
-            if !feasible(&rows, rates) {
+            if !feasible(rows, rates) {
                 continue;
             }
             // 触限轴必须精确落在边界的切空间，否则一个向外的舍入尾数会令下一安全时段为零。
-            for row in &rows {
+            for row in rows.iter() {
                 if let Source::Bound(i) = row.source
                     && row.pressure > 0.
                 {
                     rates[i] = 0.;
                 }
             }
-            if feasible(&rows, rates) {
+            if feasible(rows, rates) {
                 break;
             }
         }
@@ -262,23 +288,42 @@ impl System<'_> {
                 *w = 0.;
             }
         }
-        if feasible(&rows, &rest) {
+        if feasible(rows, &rest) {
             rates.copy_from_slice(&rest);
         }
-        let loss = initial - dynamics::energy(&mass, rates);
-        if !feasible(&rows, rates) || !loss.is_finite() || loss < -64. * f64::EPSILON * initial {
+        let loss = initial - dynamics::energy(mass, rates);
+        if !feasible(rows, rates) || !loss.is_finite() || loss < -64. * f64::EPSILON * initial {
             return Err(Error::UnsafeStep);
         }
-        events.impact_j += loss.max(0.);
-        let root = self.origin(&frame, time);
-        for row in rows.into_iter().filter(|r| r.pressure > 0.) {
+        Ok(loss.max(0.))
+    }
+
+    pub(super) fn record(
+        &self,
+        angles: &[f64],
+        rows: &[Row],
+        time: f64,
+        events: &mut Events,
+    ) -> Result<(), Error> {
+        if !rows.iter().any(|r| r.pressure > 0.) {
+            return Ok(());
+        }
+        let id = |slot: usize| {
+            if slot == 0 {
+                self.rig.root
+            } else {
+                self.rig.nodes[slot - 1].joint.link.id
+            }
+        };
+        let root = self.origin(&self.rig.frame(angles), time);
+        for row in rows.iter().filter(|r| r.pressure > 0.) {
             let j = row.normal * row.pressure + row.shear;
             if !j.is_finite() {
                 return Err(Error::UnsafeStep);
             }
             match row.source {
                 Source::Bound(i) => events.limits.push(Limit {
-                    id: bodies[i + 1].id,
+                    id: id(i + 1),
                     time,
                     impulse: j.x,
                 }),
@@ -293,8 +338,8 @@ impl System<'_> {
                     events.loads[b] = events.loads[b].plus(load);
                     events.loads[a] = events.loads[a].plus(load.opposite());
                     events.contacts.push(ContactDiagnostic {
-                        first: bodies[a].id,
-                        second: bodies[b].id,
+                        first: id(a),
+                        second: id(b),
                         time,
                         point,
                         normal: root.rotation * c.normal,

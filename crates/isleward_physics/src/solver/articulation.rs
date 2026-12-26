@@ -308,7 +308,7 @@ impl System<'_> {
             rates: drive.rates.clone(),
         };
         let mut events = impact::Events::new(rig.nodes.len());
-        self.resolve(&motion.angles, &mut motion.rates, 0., &mut events)?;
+        let mut anchors = self.resolve(&motion.angles, &mut motion.rates, 0., &mut events)?;
         for i in 0..speeds.len() {
             held[i] = speeds[i] == 0. && motion.rates[i] == 0. && drive.rates[i] != 0.;
         }
@@ -316,18 +316,19 @@ impl System<'_> {
             let mut candidate = self.drive(commands, &start, &speeds, g, &held)?;
             let mut trial = candidate.rates.clone();
             let mut stalled = impact::Events::new(rig.nodes.len());
-            self.resolve(&motion.angles, &mut trial, 0., &mut stalled)?;
+            let supports = self.resolve(&motion.angles, &mut trial, 0., &mut stalled)?;
             if held.iter().zip(&trial).all(|(&h, &w)| !h || w == 0.)
                 && let Some(loss) =
                     self.stalled_cost(&start, commands, &speeds, &mut candidate, &trial)
             {
                 drive = candidate;
                 motion.rates = trial;
+                anchors = supports;
                 stalled.impact_j = loss;
                 events = stalled;
             }
         }
-        self.advance(&mut motion, &mut events)?;
+        self.advance(&mut motion, &mut events, anchors)?;
         let end = rig.frame(&motion.angles);
         let end_motion = self.members(&end, &motion.rates, true);
         let root = self.origin(&end, DT);

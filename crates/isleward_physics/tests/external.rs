@@ -104,6 +104,83 @@ fn begin(ships: &mut [Ship]) {
     }
 }
 
+#[test]
+fn an_almost_straight_double_arm_couples_coulomb_slip_and_deck_pressure() {
+    let dx: f64 = 0.75;
+    let a: f64 = 0.375;
+    for b in [0.35, 0.4, 0.374, 0.376] {
+        let mut base = hub(1, O, true);
+        let floor = -(a + b) * Z;
+        base.colliders = vec![Collider::cuboid(floor - 3. * X - Y - Z, floor + X + Y)].into();
+        let joint = |id, offset, shape| Joint {
+            mount: Mount {
+                base_id: id - 1,
+                pivot: offset,
+                axis: -Y,
+                limits: None,
+            },
+            motor: Motor {
+                max_torque: 120.,
+                loss_w_per_nm2: 0.001,
+            },
+            link: Link {
+                id,
+                rest: Pose {
+                    translation: offset,
+                    ..Pose::IDENTITY
+                },
+                colliders: vec![shape].into(),
+                mass: Mass::cuboid(-DVec3::ONE, DVec3::ONE, 6.),
+            },
+        };
+        let edge = -dx * X - b * Z;
+        let pad = DVec3::splat(0.125);
+        let joints = vec![
+            joint(2, O, Collider::cuboid(-pad, pad)),
+            joint(
+                3,
+                -dx * X - a * Z,
+                Collider::cuboid(edge - 0.125 * Y, edge + pad),
+            ),
+        ];
+        let rig = Articulation::new(1, joints).unwrap();
+        let initial = [
+            (
+                2,
+                State {
+                    angle: 0.,
+                    speed: 0.,
+                },
+            ),
+            (
+                3,
+                State {
+                    angle: 0.,
+                    speed: 2.,
+                },
+            ),
+        ];
+        let mut ships = [Ship::mounted(base, rig, stamp(1), &initial).unwrap()];
+        begin(&mut ships);
+        let result = advance_group(&mut ships, &[(2, OFF), (3, OFF)]).unwrap();
+
+        // 两质心各在本轴上，绝对转角下的惯量为对角阵。末端不穿地要求碰后两段绝对角速互为相反数。
+        let inertia = 4. + 6. * (dx * dx + a * a);
+        let ratio = 0.65 * (a - b).signum();
+        let first = (-dx + ratio * a) / inertia;
+        let second = (-dx + ratio * b) / 4.;
+        let pressure = -2. / (first + second);
+        let omega = first * pressure;
+        assert!(pressure > 0. && (a - b) * omega * ratio < 0.);
+        impulse(&result, 1, 3, 0., pressure * (Z + ratio * X));
+        near(result.axes[0].state.speed, omega);
+        near(result.axes[1].state.speed, -2. * omega);
+        near(result.impact_j, 8. - 0.5 * (inertia + 4.) * omega.powi(2));
+        let tip = result.axes[1].member.pose.point(edge);
+        assert!(tip.z > floor.z);
+    }
+}
+
 fn impulse(step: &GroupStep, a: u64, b: u64, time: f64, expected: DVec3) {
     let mut j = O;
     let mut count = 0;

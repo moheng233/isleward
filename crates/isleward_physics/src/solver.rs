@@ -199,32 +199,40 @@ fn vertex_transition(
     axis: DVec3,
     mut limit: f64,
 ) -> f64 {
-    let Some(hull) = &load.leaf.hull else {
-        return limit;
-    };
     let n = base.nearest_axis(axis).normalize();
     let h = base.project(n, floor.start).1;
     let body = load.body;
     let spin = n.cross(body.angular).length() * body.angular.length();
     let relative = load.linear - floor.linear;
-    for &x in &hull.vertices {
+    contact::vertices(load.leaf, |x| {
         let p = load.start - floor.start + body.pose.rotation * x;
         let gap = p.dot(n) - h;
         if gap <= RIGID_CONTACT_M {
-            continue;
+            return;
         }
         let arm = body.pose.rotation * (x - body.mass.center);
         let speed = -(relative + body.angular.cross(arm)).dot(n);
         let curve = spin * arm.length();
         if (speed + 0.5 * curve * limit) * limit < gap {
-            continue;
+            return;
         }
         let end = body
             .project_from(load.start - floor.start, relative, limit)
             .point(x);
         let bend = curve * limit * limit * 0.125;
         if gap > bend && end.dot(n) - h > bend {
-            continue;
+            return;
+        }
+        // 顶点穿过支面的无限延长线不等于碰到这片有限几何。只在整段弦包络都在盒外时排除。
+        let local = floor.body.pose.rotation.conjugate();
+        let from = local * p;
+        let to = local * end;
+        let margin =
+            RIGID_CONTACT_M + body.angular.length_squared() * arm.length() * limit * limit * 0.125;
+        if from.min(to).cmpgt(floor.leaf.max + margin).any()
+            || from.max(to).cmplt(floor.leaf.min - margin).any()
+        {
+            return;
         }
         let d = gap - CCD_RESERVE_M;
         let root = (speed * speed + 2. * curve * d).sqrt();
@@ -234,7 +242,7 @@ fn vertex_transition(
             (root - speed) / curve
         };
         limit = limit.min(t);
-    }
+    });
     limit
 }
 
@@ -268,6 +276,59 @@ fn refine_arrival(
         refined
     } else {
         time
+    }
+}
+
+// 有限支面相交的边界会移动，原来受压的点已经解开，不代表新进入支面的棱也已经解开。
+fn patch_transition(
+    left: &Sweep<'_>,
+    right: &Sweep<'_>,
+    start: contact::Plane,
+    mut end: f64,
+    spin: f64,
+    curvature: impl Fn(DVec3) -> f64,
+) -> f64 {
+    let n = start.normal;
+    let accel = curvature(n);
+    let budget = crate::precision::CONTACT_ARC_M;
+    // 同角速度时，随体轴上的局部投影不变，只需界定两质心之差在转轴上的投影。
+    let w = left.body.angular;
+    if w == right.body.angular {
+        let d = right.body.center() - left.body.center();
+        let v = right.linear - left.linear;
+        let rate = w.cross(n);
+        let slope = v.dot(n) + d.dot(rate);
+        let bend =
+            rate.length() * (2. * v.length() + w.length() * d.length().max((d + v * end).length()));
+        if start.gap.min(start.gap + end * (slope - 0.5 * end * bend)) >= -budget {
+            return end;
+        }
+    }
+    loop {
+        let a = left.at(end);
+        let b = right.at(end);
+        // 各对顶点在插值轴上的间距不低于 (1-u)g₀+u g₁-K u(1-u)。
+        // 全窗非负等价于 K ≤ (√g₀+√g₁)²，轴长下界用于换算距离。
+        let clears = |gap: f64, margin: f64, k: f64| {
+            let x = start.gap + margin;
+            let y = gap + margin;
+            x >= 0. && y >= 0. && k <= (x.sqrt() + y.sqrt()).powi(2)
+        };
+        if clears(a.gap_on(&b, n), budget, 0.5 * accel * end * end) {
+            return end;
+        }
+        let last = separation(&a, &b);
+        let delta = last.normal - n;
+        let arc = 0.5 * accel.max(curvature(last.normal)) * end;
+        let rate = delta.dot(right.linear).abs() + delta.length() * spin;
+        let margin = 0.5 * (n + last.normal).length() * budget;
+        if margin > 0. && clears(last.gap, margin, (arc + rate) * end) {
+            return end;
+        }
+        end *= 0.5;
+        if end == 0. {
+            return end;
+        }
     }
 }
 
@@ -328,13 +389,14 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
                     edge_transition(b, cb, a, n, Some((eb, ea)), limit)
                 }
             };
-            return if a.prescribed {
+            let limit = if a.prescribed {
                 vertex_transition(&left, &left.at(0.), &right, n, limit)
             } else if b.prescribed {
                 vertex_transition(&right, &right.at(0.), &left, -n, limit)
             } else {
                 limit
             };
+            return patch_transition(&left, &right, plane, limit, spin, curvature);
         }
         let closing = relative.dot(plane.normal) + spin;
         if closing <= 0. {

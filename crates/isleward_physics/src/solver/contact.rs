@@ -164,7 +164,7 @@ impl<'a> Shape<'a> {
     }
 }
 
-fn vertices(shape: &Collider, mut visit: impl FnMut(DVec3)) {
+pub(super) fn vertices(shape: &Collider, mut visit: impl FnMut(DVec3)) {
     if let Some(hull) = &shape.hull {
         hull.vertices.iter().copied().for_each(visit);
         return;

@@ -11,6 +11,8 @@ pub(crate) const SEAM_NORMAL_COMPONENT: f64 = 1e-10;
 pub(crate) const RIGID_CONTACT_M: f64 = 1e-8;
 pub(crate) const CCD_RESERVE_M: f64 = 2.5e-9;
 pub(crate) const CCD_ORBITAL_MPS: f64 = 1e-10;
+// 已受约束的同一接触片沿切线推进时，曲率引入的短程位置误差上界，不用于接受新接触。
+pub(crate) const CONTACT_ARC_M: f64 = 1e-5 - RIGID_CONTACT_M;
 const _: () = assert!(CCD_RESERVE_M > 0. && CCD_RESERVE_M < RIGID_CONTACT_M);
 
 pub(crate) const PENETRATION_M: f64 = 1e-10;

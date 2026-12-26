@@ -68,6 +68,33 @@ fn sleeping_beam_fit_is_limited_by_distance_to_the_turn_axis() {
 }
 
 #[test]
+fn face_alignment_does_not_depend_on_which_body_supplies_the_normal() {
+    let h = 0.0625;
+    for sign in [-1., 1.] {
+        let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+        floor.colliders = [Collider::cuboid(
+            DVec3::new(-h, -6., -0.125),
+            DVec3::new(h, 6., 0.),
+        )]
+        .into();
+        let half = DVec3::new(h, 0.125, h);
+        let mut beam = body(2, (h + 4.5e-9) * DVec3::Z, 100., -9.81 * DVec3::Z);
+        beam.mass = Mass::cuboid(-half, half, 100.);
+        beam.colliders = [Collider::cuboid(-half, half)].into();
+        beam.pose.rotation = DQuat::from_rotation_y(sign * 1e-8);
+        for mut bodies in [[floor.clone(), beam.clone()], [beam, floor]] {
+            BroadPhase::default().step(&mut bodies, DT).unwrap();
+            let b = bodies.iter().find(|b| b.id == 2).unwrap();
+            assert!(b.sleeping);
+            for x in [-h, h] {
+                let z = b.pose.point(DVec3::new(x, 0., -h)).z;
+                assert!(z.abs() <= PENETRATION_M, "{z}");
+            }
+        }
+    }
+}
+
+#[test]
 fn equal_width_tilted_beam_retains_the_four_overlap_corners() {
     let h = 0.0625;
     let floor = Collider::cuboid(DVec3::new(-h, -4., -4.), DVec3::new(h, 4., 0.));

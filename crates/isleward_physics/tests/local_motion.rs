@@ -114,6 +114,25 @@ fn impulse(log: &StepAudit, a: u64, b: u64) -> f64 {
 }
 
 #[test]
+fn resting_rows_require_a_fixed_point_and_rejoin_the_active_set_before_impact() {
+    let mut bodies = stacks(&[-4., -2., 2., 4.]);
+    let mut replay = Replay::settled(&mut bodies);
+    let log = replay.step(&mut bodies);
+    assert_eq!(replay.live.island_stats().restored_rows, 32);
+    assert_eq!(log.substeps[0].rows.len(), 32);
+    let mut striker = block(81, DVec3::new(-4., 0., 3.), DVec3::ONE, 1.);
+    striker.linear = -80. * DVec3::Z;
+    bodies.push(striker);
+    let hit = replay.step(&mut bodies);
+    assert!(contacts(&hit, 2, 81).any(|j| j.time > 0.));
+    assert!(impulse(&hit, 0, 1) > 70.);
+    assert_eq!(replay.live.island_stats().restored_rows, 32);
+    bodies[8].gravity *= 1.5;
+    replay.step(&mut bodies);
+    assert_eq!(replay.live.island_stats().restored_rows, 16);
+}
+
+#[test]
 fn remote_impact_and_translating_stacks_match_separate_ticks() {
     for velocity in [DVec3::ZERO, DVec3::new(3.75, -1.875, 0.)] {
         let mut factory = stacks(&[-4., -2., 2., 4.]);

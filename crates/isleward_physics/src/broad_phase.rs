@@ -40,6 +40,7 @@ pub struct IslandStats {
     pub local_body_steps: usize,
     pub retries: usize,
     pub tasks: usize,
+    pub restored_rows: usize,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]

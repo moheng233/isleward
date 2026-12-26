@@ -104,7 +104,15 @@ pub(crate) fn register(out: &mut Vec<Case>) {
             "PVS-RELOAD-001",
             format!("layers={n},mode={mode}"),
             if n > 8 { Tier::Stress } else { Tier::Full },
-            move |c| tower(c, n, mode),
+            move |c| tower(c, n, mode, 1., 0.),
+        ));
+    }
+    for (n, side, dh) in [(7, -1., 1e-6), (8, 1., 2.5e-9), (8, -1., -1e-6)] {
+        out.push(Case::new(
+            "PVS-RELOAD-002",
+            format!("layers={n},side={side},dh={dh:e}"),
+            Tier::Full,
+            move |c| tower(c, n, "tilt", side, dh),
         ));
     }
 }
@@ -169,7 +177,7 @@ fn beam(c: &mut Checks, height: f64, yaw: f64, roll: f64, ledge: bool) {
     stable(c, &mut world, &mut bodies);
 }
 
-fn tower(c: &mut Checks, n: usize, mode: &str) {
+fn tower(c: &mut Checks, n: usize, mode: &str, side: f64, dh: f64) {
     let mut world = World::default();
     let mut bodies = vec![terrain(0.)];
     let model = cargo(false);
@@ -191,11 +199,11 @@ fn tower(c: &mut Checks, n: usize, mode: &str) {
     let offset = if mode == "aligned" {
         O
     } else {
-        0.19 * X + 0.12 * Y
+        side * (0.19 * X + 0.12 * Y)
     };
     place(
         &mut top,
-        (n as f64 * 0.75 + 0.25) * Z + offset,
+        (n as f64 * 0.75 + 0.25 + dh) * Z + offset,
         if mode == "aligned" { 0. } else { 0.37 },
         if mode == "tilt" { 0.035 } else { 0. },
         0.,

@@ -39,6 +39,7 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-RECOIL-001", [1, 11, 0, 0]),
     ("PVS-REFERENCE-001", [0, 8, 0, 0]),
     ("PVS-RELOAD-001", [0, 6, 4, 0]),
+    ("PVS-RELOAD-002", [0, 3, 0, 0]),
     ("PVS-ROLL-001", [1, 7, 0, 0]),
     ("PVS-ROLLOFF-001", [0, 4, 0, 0]),
     ("PVS-ROLLOFF-002", [0, 1, 0, 0]),

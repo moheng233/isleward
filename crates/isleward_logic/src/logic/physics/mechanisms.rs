@@ -251,10 +251,11 @@ impl Bench {
                     Cargo::Steel => STEEL_PANEL,
                 };
                 let voxels = model(IVec3::new(6, 6, 5), |_, _, _| Some(material));
-                Some(self.world.spawn_rigid(
+                Some(self.world.spawn_rigid_replacing(
                     voxels,
                     at(PIVOT + DVec3::new(-0.375, -0.375, 0.75)),
                     DVec3::ZERO,
+                    self.cargo,
                 )?)
             }
         };

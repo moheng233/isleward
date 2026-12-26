@@ -298,6 +298,16 @@ impl LogicWorld {
         pose: Pose,
         velocity: DVec3,
     ) -> Result<SpatialId, String> {
+        self.spawn_rigid_replacing(model, pose, velocity, None)
+    }
+
+    fn spawn_rigid_replacing(
+        &mut self,
+        model: VoxelModel,
+        pose: Pose,
+        velocity: DVec3,
+        outgoing: Option<SpatialId>,
+    ) -> Result<SpatialId, String> {
         if !velocity.is_finite() {
             return Err("invalid rigid velocity".into());
         }
@@ -315,13 +325,11 @@ impl LogicWorld {
         )
         .and_then(|rigid| {
             if rigid.body.colliders.iter().any(|shape| {
-                obstructed(
-                    id,
-                    pose,
-                    self.physics.player,
-                    &self.physics.projection,
-                    shape,
-                )
+                self.physics.player.is_some_and(|c| c.overlaps(pose, shape))
+                    || self
+                        .physics
+                        .projection
+                        .intersects(pose, shape, outgoing.as_slice())
             }) {
                 return Err("rigid spawn is obstructed".into());
             }

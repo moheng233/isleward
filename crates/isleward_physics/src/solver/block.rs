@@ -2,7 +2,7 @@ use super::{
     Body, BroadPhase, CORRECTION_RESIDUAL_M, Constraint, DVec3, FRICTION, PENETRATION_M, Pair,
     SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, SolverBody, SupportCache,
     audit::{Attempt, AttemptKind, Substep},
-    support::Chains,
+    support::{Chains, still_relative_to},
 };
 use glam::DQuat;
 
@@ -703,7 +703,96 @@ pub(super) fn seed(
             chains,
         );
     }
+    if let Some(broad) = initial {
+        for group in &islands {
+            if group.len() < 2 || !contacts[group[0]].steady {
+                continue;
+            }
+            let indices = || {
+                group.iter().flat_map(|&i| {
+                    let p = contacts[i].pair;
+                    [p.a, p.b]
+                })
+            };
+            let Some(base) = indices().find(|&k| bodies[k].prescribed) else {
+                continue;
+            };
+            let still = |budget| {
+                indices()
+                    .all(|k| still_relative_to(&bodies[k], broad, k, bodies[base].linear, budget))
+            };
+            if still(SOLVER_DELTA_MPS) || !still(super::REST_SLIP_MPS) {
+                continue;
+            }
+            delta.resize(bodies.len(), Change::default());
+            let accepted = refine_support(group, contacts, bodies, state, &mut rows, &mut delta);
+            if accepted {
+                commit(
+                    group,
+                    contacts,
+                    bodies,
+                    Update::Delta(&mut delta),
+                    None,
+                    chains,
+                );
+            }
+            if let Some(s) = &mut sample {
+                s.attempts.push(Attempt {
+                    kind: AttemptKind::Stick,
+                    accepted,
+                    rows: group.clone(),
+                });
+            }
+        }
+    }
     (warm, islands)
+}
+
+// 逐点切向速度可能都小于舍入预算，但沿承载链累计后整组仍在运动。
+fn refine_support(
+    group: &[usize],
+    contacts: &mut [Constraint],
+    bodies: &[Body],
+    state: &[SolverBody],
+    rows: &mut Vec<Row>,
+    delta: &mut [Change],
+) -> bool {
+    rows.clear();
+    for &i in group {
+        let c = &contacts[i];
+        if !c.steady || c.j <= SUPPORT_IMPULSE_NS {
+            return false;
+        }
+        let dv = bodies[c.pair.a].velocity_at(c.point) - bodies[c.pair.b].velocity_at(c.point);
+        rows.extend([DVec3::X, DVec3::Y, DVec3::Z].map(|normal| Row {
+            normal,
+            ..Row::new(c, bodies, dv.dot(normal))
+        }));
+    }
+    if !bilateral(rows, state, delta, SOLVER_DELTA_MPS / group.len() as f64) {
+        return false;
+    }
+    let impulses = rows
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|r| DVec3::new(r[0].impulse, r[1].impulse, r[2].impulse));
+    for (&i, j) in group.iter().zip(impulses.clone()) {
+        let c = &contacts[i];
+        let n = j.dot(c.normal);
+        if c.j + n <= SUPPORT_IMPULSE_NS
+            || (c.friction + j - n * c.normal).length() > FRICTION * (c.j + n)
+        {
+            return false;
+        }
+    }
+    for (&i, j) in group.iter().zip(impulses) {
+        let c = &mut contacts[i];
+        let n = j.dot(c.normal);
+        c.j += n;
+        c.friction += j - n * c.normal;
+    }
+    true
 }
 
 enum Update<'a> {

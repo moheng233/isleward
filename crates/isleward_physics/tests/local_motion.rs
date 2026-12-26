@@ -267,3 +267,64 @@ fn releasing_the_deck_couples_both_sleeping_stacks_through_one_ship_mass() {
         }
     }
 }
+
+fn volley(count: usize, spacing: f64) -> Vec<Body> {
+    let mut bodies = stacks(&[-4., -2., 2., 4.]);
+    for lane in 0..count {
+        let gap = 0.05 + 0.04 * (lane % 3) as f64;
+        for (i, x) in [-1. - gap, 0., spacing].into_iter().enumerate() {
+            let start = DVec3::new(x, 8. * (lane + 1) as f64, 0.);
+            let mut b = block(bodies.len() as u64, start, DVec3::ONE, 1.);
+            b.gravity = DVec3::ZERO;
+            if i == 0 {
+                b.mass = Mass::cuboid(-0.5 * DVec3::ONE, 0.5 * DVec3::ONE, 4.);
+                b.linear.x = 80.;
+            }
+            bodies.push(b);
+        }
+    }
+    bodies
+}
+
+#[test]
+fn independent_impacts_match_the_common_clock_including_simultaneous_limits() {
+    for reversed in [false, true] {
+        let mut bodies = volley(12, 1.15);
+        if reversed {
+            bodies.reverse();
+        }
+        let mut audited = bodies.clone();
+        let mut live = BroadPhase::default();
+        let mut common = BroadPhase::default();
+        for tick in 0..4 {
+            live.step(&mut bodies, DT).unwrap();
+            let log = common.step_with_audit(&mut audited, DT).unwrap();
+            same_motion(&bodies, &audited);
+            assert_eq!(live.step_stats().sweep_queries + 1, log.substeps.len());
+            if tick == 0 {
+                for lane in 0..12 {
+                    let first = 9 + 3 * lane;
+                    let hit = contacts(&log, first, first + 1).next().unwrap();
+                    let next = contacts(&log, first + 1, first + 2).next().unwrap();
+                    assert!(0. < hit.time && hit.time < next.time && next.time < DT);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn impact_exiting_the_original_sweep_joins_a_previously_unreachable_third_body() {
+    let mut bodies = volley(2, 1.75);
+    let mut live = BroadPhase::default();
+    assert!(live.pairs(&bodies, DT).iter().all(|p| p.b != 11));
+    let mut control = bodies.clone();
+    let log = BroadPhase::default()
+        .step_with_audit(&mut control, DT)
+        .unwrap();
+    live.step(&mut bodies, DT).unwrap();
+    same_motion(&bodies, &control);
+    let second = contacts(&log, 10, 11).next().unwrap();
+    assert!(0. < second.time && second.time < DT);
+    assert!((bodies[11].linear.x - 320. / 6.).abs() < 1e-8);
+}

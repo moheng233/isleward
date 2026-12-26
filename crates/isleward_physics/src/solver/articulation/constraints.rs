@@ -412,6 +412,20 @@ pub(super) fn solve(rows: &mut [Row], rates: &mut [f64], before: &[f64]) -> Resu
         iterate(rows, rates);
     }
     if settle(rows, rates, before) {
+        // 短力臂会将合格的点速残差放大为持续的轴速。仅用粘着点的剩余速度重算冲量，保留自由方向。
+        if rows.iter().any(|r| {
+            r.shear.length() < REST_FRICTION_LIMIT * r.pressure
+                && r.velocity(rates).dot(r.normal) < 0.
+        }) {
+            let mut trial = rows.to_vec();
+            let mut candidate = rates.to_vec();
+            if stick(&mut trial, rates, &mut candidate, true).is_some()
+                && settle(&trial, &mut candidate, before)
+            {
+                rows.swap_with_slice(&mut trial);
+                rates.copy_from_slice(&candidate);
+            }
+        }
         return Ok(());
     }
     let mut trial = rows.to_vec();

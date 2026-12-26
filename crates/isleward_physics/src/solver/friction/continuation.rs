@@ -1,6 +1,6 @@
 use super::{
-    DMat3, DVec3, FRICTION, Impulse, Point, Rows, SOLVER_DELTA_MPS, apply, eliminate, linearize,
-    outer, project, score,
+    Coupling, DMat3, DVec3, FRICTION, Impulse, Point, Rows, SOLVER_DELTA_MPS, apply, eliminate,
+    linearize, outer, project, score,
 };
 
 const STALLED_STEPS: usize = 8;
@@ -201,16 +201,12 @@ impl Path {
     fn assemble(
         &self,
         points: &[Point],
-        coupling: &[DMat3],
+        coupling: &Coupling,
         system: &mut [Vec<f64>],
         diff: &[DVec3],
     ) -> f64 {
         let mut error = 0.;
-        for (i, (p, row)) in points
-            .iter()
-            .zip(coupling.chunks_exact(points.len()))
-            .enumerate()
-        {
+        for (i, (p, row)) in points.iter().zip(coupling.iter()).enumerate() {
             let v = p.velocity + apply(row, diff);
             let r = p.response * self.response;
             let y = self.load[i] * r - v;
@@ -228,13 +224,9 @@ impl Path {
         error
     }
 
-    fn trial_error(&self, points: &[Point], coupling: &[DMat3], diff: &[DVec3]) -> f64 {
+    fn trial_error(&self, points: &[Point], coupling: &Coupling, diff: &[DVec3]) -> f64 {
         let mut error = 0.;
-        for (i, (p, row)) in points
-            .iter()
-            .zip(coupling.chunks_exact(points.len()))
-            .enumerate()
-        {
+        for (i, (p, row)) in points.iter().zip(coupling.iter()).enumerate() {
             let trial = (p.load + diff[i]) * (p.response * self.response);
             let v = p.velocity + apply(row, diff);
             let f = if self.released & (1 << i) != 0 {
@@ -250,15 +242,11 @@ impl Path {
     fn predict_stick(
         &mut self,
         points: &[Point],
-        coupling: &[DMat3],
+        coupling: &Coupling,
         step: &[DVec3],
         diff: &[DVec3],
     ) {
-        for (i, (p, row)) in points
-            .iter()
-            .zip(coupling.chunks_exact(points.len()))
-            .enumerate()
-        {
+        for (i, (p, row)) in points.iter().zip(coupling.iter()).enumerate() {
             let v = p.velocity + apply(row, diff);
             let t = v - p.n * v.dot(p.n);
             if t.dot(t + apply(row, step)) < 0.
@@ -279,7 +267,7 @@ impl Path {
     pub(super) fn next(
         &mut self,
         points: &[Point],
-        coupling: &[DMat3],
+        coupling: &Coupling,
         system: &mut [Vec<f64>],
     ) -> Option<(f64, Vec<Impulse>)> {
         if self.steps >= STALLED_STEPS {
@@ -334,11 +322,7 @@ impl Path {
         }
         // 试算不改刚体。所有原始行（包括预测脱离的点）投影后，必须改善未平滑的残差。
         let mut next = Vec::with_capacity(points.len());
-        for (i, (p, row)) in points
-            .iter()
-            .zip(coupling.chunks_exact(points.len()))
-            .enumerate()
-        {
+        for (i, (p, row)) in points.iter().zip(coupling.iter()).enumerate() {
             let v = p.velocity + apply(row, &diff);
             next.push(project(self.load[i] - v / p.response, p.n).0);
         }

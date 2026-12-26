@@ -45,7 +45,7 @@ fn method(group: &[usize], contacts: &[Constraint], bodies: &[Body], iteration: 
 pub(super) struct Iterations {
     pub groups: Vec<Vec<usize>>,
     points: Vec<Point>,
-    coupling: Vec<DMat3>,
+    coupling: Coupling,
     first: Option<usize>,
     system: Vec<Vec<f64>>,
     paths: BTreeMap<usize, continuation::Path>,
@@ -117,7 +117,7 @@ pub(super) fn sweep(
             }
             // 单次定姿求解中只删整组，组首行唯一，力臂与世界逆惯量不随冲量改变。
             *first = Some(group[0]);
-            coupling.clear();
+            coupling.rows.clear();
         } else if mode != Method::Sweep {
             for p in points.iter_mut() {
                 p.refresh(group, contacts, responses, bodies);
@@ -129,11 +129,8 @@ pub(super) fn sweep(
                 .any(|p| p.rhs.length_squared() > SOLVER_DELTA_MPS.powi(2));
         let correction = needs_refinement
             .then(|| {
-                if coupling.is_empty() {
-                    coupling.reserve(points.len() * points.len());
-                    for p in points.iter() {
-                        coupling.extend(points.iter().map(|q| p.coupling(q, state)));
-                    }
+                if coupling.rows.is_empty() {
+                    coupling.build(points, state);
                 }
                 prepare(system, 3 * points.len());
                 if mode == Method::Continuation {
@@ -320,6 +317,44 @@ impl Point {
     }
 }
 
+#[derive(Default)]
+struct Coupling {
+    rows: Vec<(usize, usize)>,
+    blocks: Vec<DMat3>,
+}
+
+#[derive(Clone, Copy)]
+struct Band<'a> {
+    first: usize,
+    blocks: &'a [DMat3],
+}
+
+impl Coupling {
+    // 未共享刚体的两行没有直接响应。只裁掉两侧的结构零，保留行内求和顺序及消元填充。
+    fn build(&mut self, points: &[Point], state: &[SolverBody]) {
+        self.rows.clear();
+        self.blocks.clear();
+        for p in points {
+            let [a, b] = p.arms;
+            let shares = |q: &Point| q.arms.iter().any(|r| r.0 == a.0 || r.0 == b.0);
+            let first = points.iter().position(shares).unwrap();
+            let last = points.iter().rposition(shares).unwrap();
+            self.blocks
+                .extend(points[first..=last].iter().map(|q| p.coupling(q, state)));
+            self.rows.push((first, self.blocks.len()));
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Band<'_>> {
+        let mut start = 0;
+        self.rows.iter().map(move |&(first, end)| {
+            let blocks = &self.blocks[start..end];
+            start = end;
+            Band { first, blocks }
+        })
+    }
+}
+
 fn prepare(system: &mut Vec<Vec<f64>>, size: usize) {
     if system.len() != size {
         system.resize_with(size, Vec::new);
@@ -332,14 +367,18 @@ fn prepare(system: &mut Vec<Vec<f64>>, size: usize) {
 fn linearize(
     system: &mut [Vec<f64>],
     i: usize,
-    row: &[DMat3],
+    row: Band<'_>,
     d: DMat3,
     response: f64,
     rhs: DVec3,
 ) {
     let size = system.len();
     let rows = &mut system[3 * i..3 * i + 3];
-    for (j, &w) in row.iter().enumerate() {
+    for r in rows.iter_mut() {
+        r[..3 * row.first].fill(0.);
+        r[3 * (row.first + row.blocks.len())..size].fill(0.);
+    }
+    for (j, &w) in (row.first..).zip(row.blocks) {
         let mut block = d * w;
         if i == j {
             block += (DMat3::IDENTITY - d) * response;
@@ -353,17 +392,17 @@ fn linearize(
     }
 }
 
-fn apply(row: &[DMat3], delta: &[DVec3]) -> DVec3 {
-    row.iter().zip(delta).map(|(&w, &dj)| w * dj).sum()
+fn apply(row: Band<'_>, delta: &[DVec3]) -> DVec3 {
+    row.blocks
+        .iter()
+        .zip(&delta[row.first..])
+        .map(|(&w, &dj)| w * dj)
+        .sum()
 }
 
-fn score(points: &[Point], coupling: &[DMat3], next: &[Impulse], delta: &[DVec3]) -> f64 {
+fn score(points: &[Point], coupling: &Coupling, next: &[Impulse], delta: &[DVec3]) -> f64 {
     let mut sum = 0.;
-    for ((p, w), impulse) in points
-        .iter()
-        .zip(coupling.chunks_exact(points.len()))
-        .zip(next)
-    {
+    for ((p, w), impulse) in points.iter().zip(coupling.iter()).zip(next) {
         let v = p.velocity + apply(w, delta);
         sum += residual(impulse.vector(p.n), v, p.n, p.response)
             .0
@@ -374,18 +413,14 @@ fn score(points: &[Point], coupling: &[DMat3], next: &[Impulse], delta: &[DVec3]
 
 fn refine(
     points: &[Point],
-    coupling: &[DMat3],
+    coupling: &Coupling,
     system: &mut [Vec<f64>],
 ) -> Option<(f64, Vec<Impulse>)> {
     let merit = points.iter().map(|p| p.rhs.length_squared()).sum::<f64>();
     if !merit.is_finite() {
         return None;
     }
-    for (i, (p, row)) in points
-        .iter()
-        .zip(coupling.chunks_exact(points.len()))
-        .enumerate()
-    {
+    for (i, (p, row)) in points.iter().zip(coupling.iter()).enumerate() {
         linearize(system, i, row, p.derivative, p.response, p.rhs);
     }
     let direction = eliminate(system)?;
@@ -482,6 +517,50 @@ fn eliminate(a: &mut [Vec<f64>]) -> Option<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_groups_rebuild_the_same_response_and_jacobian_as_dense_rows() {
+        let state = [0., 1., 0.5, 2., 0.25].map(|inv_mass| SolverBody {
+            inv_mass,
+            inv_inertia: DMat3::IDENTITY * inv_mass,
+            rest: super::super::Rest::Unloaded,
+        });
+        let mut coupling = Coupling::default();
+        let mut system = vec![vec![f64::NAN; 13]; 12];
+        let delta = [DVec3::X, DVec3::Y, DVec3::Z, DVec3::ONE];
+        for order in [[1, 2, 3, 4], [3, 1, 4, 2]] {
+            let points = order.map(|i| Point {
+                rows: 1 << i,
+                arms: [(i - 1, DVec3::X, -1.), (i, DVec3::Y, 1.)],
+                n: DVec3::Z,
+                velocity: DVec3::ZERO,
+                load: DVec3::Z,
+                response: i as f64,
+                rhs: delta[i - 1],
+                derivative: project(DVec3::new(2., 1., 1.), DVec3::Z).1,
+            });
+            coupling.build(&points, &state);
+            assert_eq!(coupling.rows.len(), points.len());
+            assert!(coupling.blocks.len() < points.len().pow(2));
+            for (i, row) in coupling.iter().enumerate() {
+                let p = &points[i];
+                let dense = points.each_ref().map(|q| p.coupling(q, &state));
+                let dv: DVec3 = dense.iter().zip(delta).map(|(&w, d)| w * d).sum();
+                assert_eq!(apply(row, &delta), dv);
+                linearize(&mut system, i, row, p.derivative, p.response, p.rhs);
+                for (k, r) in system[3 * i..3 * i + 3].iter().enumerate() {
+                    assert_eq!(r[12], p.rhs[k]);
+                    for (j, w) in dense.iter().enumerate() {
+                        let mut expected = p.derivative * *w;
+                        if j == i {
+                            expected += (DMat3::IDENTITY - p.derivative) * p.response;
+                        }
+                        assert_eq!(r[3 * j..3 * j + 3], expected.row(k).to_array());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn oversized_groups_and_final_sweeps_never_enter_the_dense_solver() {

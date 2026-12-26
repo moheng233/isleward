@@ -2,6 +2,7 @@ use super::*;
 use crate::part::{PartId, PartType};
 use voxel::{Orientation, Shape};
 
+mod compound;
 mod loaded;
 mod pvs5;
 

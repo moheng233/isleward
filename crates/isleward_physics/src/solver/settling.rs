@@ -38,9 +38,15 @@ struct Load {
     point: DVec3,
     other: Option<DVec3>,
     normal: DVec3,
+    rolled: bool,
 }
 
 impl Load {
+    fn slip(&self, a: &Body, b: &Body, elapsed: f64) -> DVec3 {
+        let at = |body: &Body| body.velocity_at(self.point + body.linear * elapsed);
+        at(b) - at(a)
+    }
+
     fn needs_fit(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
         let p = self.pair;
         [(p.a, p.ca, p.b, p.cb), (p.b, p.cb, p.a, p.ca)]
@@ -73,6 +79,7 @@ pub(super) struct Loads(Vec<Load>);
 struct Roll {
     body: usize,
     base: usize,
+    anchor: (Pair, DVec3),
     shift: DVec3,
     leaves: [(usize, usize); 2],
     across: bool,
@@ -150,6 +157,7 @@ impl Roll {
         Some(Self {
             body: i,
             base: k,
+            anchor: (first.pair, point),
             shift,
             leaves,
             across,
@@ -231,6 +239,7 @@ impl Loads {
                         .find(|r| r.point.distance(c.point) > RIGID_CONTACT_M)
                         .map(|r| r.point),
                     normal: c.normal,
+                    rolled: false,
                 });
             }
         }
@@ -244,7 +253,7 @@ impl Loads {
     }
 
     pub(super) fn roll(
-        &self,
+        &mut self,
         broad: &BroadPhase,
         bodies: &mut [Body],
         time: f64,
@@ -309,6 +318,13 @@ impl Loads {
                 }
             }
             if accepted {
+                // 质心移到圆弧上后不能再按直线回推力臂。只保留本次确证的末刻粘着轴点。
+                if time >= broad.supports.duration {
+                    let (pair, point) = r.anchor;
+                    let k = self.0.binary_search_by_key(&pair, |l| l.pair).unwrap();
+                    self.0[k].point = point;
+                    self.0[k].rolled = true;
+                }
                 bodies[r.body].pose.translation += r.shift;
                 changed = true;
             }
@@ -480,8 +496,8 @@ impl Island<'_> {
         }
         // 非共面的邻片只允许绕最后的真实粘着点闭合。
         let pivot = self.loads.iter().find(|l| {
-            let at = |i: usize| bodies[i].velocity_at(l.point + bodies[i].linear * elapsed);
-            l.time == last && at(a).distance(at(b)) <= REST_SLIP_MPS
+            l.time == last
+                && (l.rolled || l.slip(&bodies[a], &bodies[b], elapsed).length() <= REST_SLIP_MPS)
         })?;
         patches.pivot = Some((pivot.pair, pivot.point + base * elapsed, pivot.normal));
         let gravity = if bodies[a].prescribed {
@@ -516,8 +532,9 @@ impl Island<'_> {
         let &[a, b] = self.indices else { return None };
         let elapsed = self.broad.supports.duration - last;
         let l = self.loads.iter().find(|l| {
-            let at = |i: usize| bodies[i].velocity_at(l.point + bodies[i].linear * elapsed);
-            l.time == last && (at(b) - at(a)).dot(l.normal).abs() <= REST_SLIP_MPS
+            l.time == last
+                && (l.rolled
+                    || l.slip(&bodies[a], &bodies[b], elapsed).dot(l.normal).abs() <= REST_SLIP_MPS)
         })?;
         let n = l.normal;
         let left = self.broad.local(a).surface().colliders();
@@ -661,8 +678,8 @@ impl Island<'_> {
         }
         let elapsed = self.broad.supports.duration - last;
         support.any(|l| {
-            let at = |body: &Body| body.velocity_at(l.point + body.linear * elapsed);
-            l.time == last && at(&trial[a]).distance(at(&trial[b])) <= REST_SLIP_MPS
+            l.time == last
+                && (l.rolled || l.slip(&trial[a], &trial[b], elapsed).length() <= REST_SLIP_MPS)
         })
     }
 

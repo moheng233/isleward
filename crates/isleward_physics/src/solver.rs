@@ -11,6 +11,7 @@ use crate::{
 };
 use glam::{DMat3, DVec3};
 
+pub mod articulation;
 pub mod audit;
 mod block;
 mod contact;

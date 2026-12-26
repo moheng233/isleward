@@ -1,0 +1,305 @@
+use super::{
+    Articulation, ContactDiagnostic, DVec3, Error, Frame, Limit, Load, SOLVER_DELTA_MPS,
+    SOLVER_ITERATIONS, dynamics,
+};
+use crate::{
+    Body, Mass, Pose,
+    solver::{Constraint, FRICTION, PENETRATION_M, contact, pair_contacts},
+};
+
+pub(super) struct Events {
+    pub loads: Vec<Load>,
+    pub contacts: Vec<ContactDiagnostic>,
+    pub limits: Vec<Limit>,
+    pub impact_j: f64,
+}
+
+impl Events {
+    pub fn new(n: usize) -> Self {
+        Self {
+            loads: vec![Load::ZERO; n + 1],
+            contacts: Vec::new(),
+            limits: Vec::new(),
+            impact_j: 0.,
+        }
+    }
+
+    pub fn has_stop(&self) -> bool {
+        !self.contacts.is_empty() || !self.limits.is_empty()
+    }
+}
+
+enum Source {
+    Face(Constraint),
+    Bound(usize),
+}
+
+struct Row {
+    source: Source,
+    jac: Vec<DVec3>,
+    response: Vec<DVec3>,
+    normal: DVec3,
+    inverse_mass: f64,
+    tangent: f64,
+    pressure: f64,
+    shear: DVec3,
+}
+
+impl Row {
+    fn new(source: Source, jac: Vec<DVec3>, normal: DVec3, inv: &dynamics::Matrix) -> Option<Self> {
+        let response: Vec<_> = inv
+            .iter()
+            .map(|row| row.iter().zip(&jac).map(|(&x, &j)| x * j).sum::<DVec3>())
+            .collect();
+        let inverse_mass: f64 = jac
+            .iter()
+            .zip(&response)
+            .map(|(x, y)| x.dot(normal) * y.dot(normal))
+            .sum();
+        if inverse_mass <= 0. {
+            return None;
+        }
+        let tangent = jac
+            .iter()
+            .zip(&response)
+            .map(|(x, y)| x.cross(normal).dot(y.cross(normal)))
+            .sum();
+        Some(Self {
+            source,
+            jac,
+            response,
+            normal,
+            inverse_mass,
+            tangent,
+            pressure: 0.,
+            shear: DVec3::ZERO,
+        })
+    }
+
+    fn velocity(&self, w: &[f64]) -> DVec3 {
+        self.jac.iter().zip(w).map(|(j, &rate)| *j * rate).sum()
+    }
+
+    fn apply(&self, w: &mut [f64], j: DVec3) {
+        for (r, x) in self.response.iter().zip(w) {
+            *x += r.dot(j);
+        }
+    }
+
+    fn normal_step(&mut self, w: &mut [f64]) {
+        let next = (self.pressure - self.normal.dot(self.velocity(w)) / self.inverse_mass).max(0.);
+        self.apply(w, (next - self.pressure) * self.normal);
+        self.pressure = next;
+    }
+
+    fn shear_step(&mut self, w: &mut [f64]) {
+        if self.tangent <= 0. {
+            return;
+        }
+        let slip = self.velocity(w).reject_from_normalized(self.normal);
+        let next = (self.shear - slip / self.tangent).clamp_length_max(FRICTION * self.pressure);
+        self.apply(w, next - self.shear);
+        self.shear = next;
+    }
+
+    fn feasible(&self, w: &[f64]) -> bool {
+        let v = self.velocity(w);
+        let normal = v.dot(self.normal);
+        if (matches!(self.source, Source::Bound(_)) && normal < 0. && self.pressure == 0.)
+            || normal < -SOLVER_DELTA_MPS
+            || (self.pressure > 0. && normal.abs() > SOLVER_DELTA_MPS)
+        {
+            return false;
+        }
+        if self.pressure == 0. {
+            return self.shear == DVec3::ZERO;
+        }
+        let slip = v.reject_from_normalized(self.normal);
+        slip.length() <= SOLVER_DELTA_MPS
+            || (self.shear + FRICTION * self.pressure * slip.normalize()).length() * self.tangent
+                <= SOLVER_DELTA_MPS
+    }
+}
+
+impl Articulation {
+    fn bodies(&self, f: &Frame, w: &[f64]) -> Vec<Body> {
+        let mut bodies = vec![Body {
+            id: self.root,
+            pose: Pose::IDENTITY,
+            mass: Mass::default(),
+            colliders: self.base_tree.colliders().clone(),
+            gravity: DVec3::ZERO,
+            prescribed: true,
+            sleeping: false,
+            linear: DVec3::ZERO,
+            angular: DVec3::ZERO,
+        }];
+        for (i, node) in self.nodes.iter().enumerate() {
+            let link = &node.joint.link;
+            let pose = f.poses[i + 1];
+            let (linear, angular) = f.velocity(&node.path, pose.point(link.mass.center), w);
+            bodies.push(Body {
+                id: link.id,
+                pose,
+                mass: link.mass,
+                colliders: link.colliders.clone(),
+                gravity: DVec3::ZERO,
+                prescribed: false,
+                sleeping: false,
+                linear,
+                angular,
+            });
+        }
+        bodies
+    }
+
+    fn rows(
+        &self,
+        angles: &[f64],
+        frame: &Frame,
+        bodies: &[Body],
+        inv: &dynamics::Matrix,
+    ) -> Result<Vec<Row>, Error> {
+        let mut contacts = Vec::new();
+        self.visit_pairs(angles, angles, |path, p| {
+            let left = self.tree(p.a);
+            let right = self.tree(p.b);
+            let plane = path.plane(p, 0.);
+            if plane.gap < -PENETRATION_M {
+                return Err(Error::Interference);
+            }
+            if plane.gap <= path.roundoff(p) {
+                pair_contacts(bodies, p, left, right, None, &mut contacts);
+            }
+            Ok(())
+        })?;
+        contact::merge_supports(&mut contacts, bodies, |i| self.tree(i), None);
+        let mut rows = Vec::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Some([lo, hi]) = node.joint.mount.limits {
+                let sign = if angles[i] <= lo {
+                    1.
+                } else if angles[i] >= hi {
+                    -1.
+                } else {
+                    continue;
+                };
+                let mut jac = vec![DVec3::ZERO; angles.len()];
+                jac[i] = DVec3::X;
+                rows.push(
+                    Row::new(Source::Bound(i), jac, sign * DVec3::X, inv)
+                        .ok_or(Error::UnsafeStep)?,
+                );
+            }
+        }
+        for c in contacts {
+            let mut jac = vec![DVec3::ZERO; angles.len()];
+            for (slot, sign) in [(c.pair.a, -1.), (c.pair.b, 1.)] {
+                if slot == 0 {
+                    continue;
+                }
+                for &i in &self.nodes[slot - 1].path {
+                    jac[i] += sign * frame.axes[i].cross(c.point - frame.pivots[i]);
+                }
+            }
+            if let Some(row) = Row::new(Source::Face(c), jac, c.normal, inv) {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    pub(super) fn resolve(
+        &self,
+        angles: &[f64],
+        rates: &mut [f64],
+        time: f64,
+        events: &mut Events,
+    ) -> Result<(), Error> {
+        let frame = self.frame(angles);
+        let bodies = self.bodies(&frame, rates);
+        let mass = self.mass(&frame);
+        let inv = dynamics::inverse(mass.clone())?;
+        let mut rows = self.rows(angles, &frame, &bodies, &inv)?;
+        let feasible = |rows: &[Row], rates: &[f64]| rows.iter().all(|r| r.feasible(rates));
+        if feasible(&rows, rates) {
+            return Ok(());
+        }
+        let initial = dynamics::energy(&mass, rates);
+        let before = rates.to_vec();
+        for _ in 0..SOLVER_ITERATIONS {
+            for r in &mut rows {
+                r.normal_step(rates);
+            }
+            for r in &mut rows {
+                r.shear_step(rates);
+            }
+            if !feasible(&rows, rates) {
+                continue;
+            }
+            // 触限轴必须精确落在边界的切空间，否则一个向外的舍入尾数会令下一安全时段为零。
+            for row in &rows {
+                if let Source::Bound(i) = row.source
+                    && row.pressure > 0.
+                {
+                    rates[i] = 0.;
+                }
+            }
+            if feasible(&rows, rates) {
+                break;
+            }
+        }
+        let mut rest = rates.to_vec();
+        for (i, w) in rest.iter_mut().enumerate() {
+            if w.abs() <= SOLVER_DELTA_MPS
+                && w.abs() < before[i].abs()
+                && rows
+                    .iter()
+                    .any(|r| r.pressure > 0. && r.jac[i] != DVec3::ZERO)
+            {
+                *w = 0.;
+            }
+        }
+        if feasible(&rows, &rest) {
+            rates.copy_from_slice(&rest);
+        }
+        let loss = initial - dynamics::energy(&mass, rates);
+        if !feasible(&rows, rates) || !loss.is_finite() || loss < -64. * f64::EPSILON * initial {
+            return Err(Error::UnsafeStep);
+        }
+        events.impact_j += loss.max(0.);
+        for row in rows.into_iter().filter(|r| r.pressure > 0.) {
+            let j = row.normal * row.pressure + row.shear;
+            if !j.is_finite() {
+                return Err(Error::UnsafeStep);
+            }
+            match row.source {
+                Source::Bound(i) => events.limits.push(Limit {
+                    id: bodies[i + 1].id,
+                    time,
+                    impulse: j.x,
+                }),
+                Source::Face(c) => {
+                    let (a, b) = (c.pair.a, c.pair.b);
+                    let load = Load {
+                        linear: j,
+                        angular: c.point.cross(j),
+                    };
+                    events.loads[b] = events.loads[b].plus(load);
+                    events.loads[a] = events.loads[a].plus(load.opposite());
+                    events.contacts.push(ContactDiagnostic {
+                        first: bodies[a].id,
+                        second: bodies[b].id,
+                        time,
+                        point: c.point,
+                        normal: c.normal,
+                        penetration: c.depth,
+                        normal_impulse: row.pressure,
+                        friction_impulse: row.shear,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}

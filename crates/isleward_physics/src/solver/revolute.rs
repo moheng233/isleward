@@ -52,7 +52,7 @@ pub struct Load {
 }
 
 impl Load {
-    fn is_finite(self) -> bool {
+    pub(super) fn is_finite(self) -> bool {
         self.linear.is_finite() && self.angular.is_finite()
     }
 }
@@ -104,7 +104,7 @@ struct DriveStep {
 }
 
 // 反转时先消耗原转动动能，再由电源支付反向加速，不能用制动热抵扣。
-fn positive_work(start: f64, end: f64) -> f64 {
+pub(super) fn positive_work(start: f64, end: f64) -> f64 {
     let high = start.max(end);
     let low = start.min(end);
     if high <= 0. {
@@ -163,6 +163,19 @@ fn plane_entry(
 
 impl Revolute {
     pub fn new(mount: Mount, link: Link, motor: Motor) -> Result<Self, Error> {
+        let (local_pivot, inertia) = Self::validate(mount, &link, motor)?;
+        Ok(Self {
+            mount,
+            link,
+            motor,
+            local_pivot,
+            inertia,
+            broad: BroadPhase::default(),
+            contacts: Vec::new(),
+        })
+    }
+
+    pub(super) fn validate(mount: Mount, link: &Link, motor: Motor) -> Result<(DVec3, f64), Error> {
         if !mount.axis.is_normalized()
             || !mount.pivot.is_finite()
             || mount
@@ -202,15 +215,7 @@ impl Revolute {
         {
             return Err(Error::Link);
         }
-        Ok(Self {
-            mount,
-            link,
-            motor,
-            local_pivot,
-            inertia,
-            broad: BroadPhase::default(),
-            contacts: Vec::new(),
-        })
+        Ok((local_pivot, inertia))
     }
 
     pub fn inertia(&self) -> f64 {

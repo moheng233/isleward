@@ -1,0 +1,271 @@
+use super::{Articulation, DQuat, DT, DVec3, Error, LocalTree, Motion, Pose, impact::Events};
+use crate::{
+    Collider,
+    broad_phase::{Aabb, Pair},
+    solver::{
+        PENETRATION_M, RIGID_CONTACT_M,
+        contact::{self, Plane, Shape},
+    },
+};
+
+struct Turn {
+    origin: DVec3,
+    local: DVec3,
+    rest: DQuat,
+    axis: DVec3,
+    start: f64,
+    delta: f64,
+}
+
+pub(super) struct Path<'a> {
+    turns: Vec<Turn>,
+    left: &'a [Collider],
+    right: &'a [Collider],
+}
+
+impl Path<'_> {
+    fn pose(&self, t: f64) -> Pose {
+        let mut pose = Pose::IDENTITY;
+        for turn in &self.turns {
+            let q = DQuat::from_axis_angle(turn.axis, turn.start + t * turn.delta);
+            let rotation = (pose.rotation * q * turn.rest).normalize();
+            pose = Pose {
+                translation: pose.point(turn.origin) - rotation * turn.local,
+                rotation,
+            };
+        }
+        pose
+    }
+
+    pub(super) fn plane(&self, p: Pair, t: f64) -> Plane {
+        contact::separation(
+            &Shape::new(Pose::IDENTITY, &self.left[p.ca]),
+            &Shape::new(self.pose(t), &self.right[p.cb]),
+        )
+    }
+
+    pub(super) fn roundoff(&self, p: Pair) -> f64 {
+        let reach = self
+            .turns
+            .iter()
+            .map(|t| t.local.length() + t.origin.length())
+            .sum::<f64>();
+        let radius = |c: &Collider| Aabb::from(c).radius(DVec3::ZERO);
+        (32. * f64::EPSILON * (reach + radius(&self.left[p.ca]) + radius(&self.right[p.cb])))
+            .min(PENETRATION_M * 0.25)
+    }
+
+    // 链上每段平移都由此前的旋转乘积携带。乘积求两次导数后以累计角行程的平方界定弦差。
+    fn curvature(&self, bounds: Aabb, normal: Option<DVec3>) -> f64 {
+        let mut speed = 0.;
+        let mut result = 0.;
+        let mut n = normal;
+        for (i, turn) in self.turns.iter().enumerate() {
+            if let Some(axis) = n {
+                if turn.delta == 0. || axis.cross(turn.axis) == DVec3::ZERO {
+                    n = Some(
+                        turn.rest.conjugate()
+                            * (DQuat::from_axis_angle(turn.axis, -turn.start) * axis),
+                    );
+                    continue;
+                }
+                n = None;
+            }
+            speed += turn.delta.abs();
+            let length = if let Some(next) = self.turns.get(i + 1) {
+                (next.origin - turn.local).length()
+            } else {
+                bounds.radius(turn.local)
+            };
+            result += speed * speed * length;
+        }
+        result
+    }
+
+    fn first(&self, p: Pair, until: f64) -> Result<f64, Error> {
+        let left = Shape::new(Pose::IDENTITY, &self.left[p.ca]);
+        let right = &self.right[p.cb];
+        let bounds = Aabb::from(right);
+        let tol = self.roundoff(p);
+        let mut work = vec![(0., until)];
+        let mut visits = 0;
+        while let Some((lo, hi)) = work.pop() {
+            visits += 1;
+            if visits > 16384 {
+                return Err(Error::UnsafeStep);
+            }
+            let a = Shape::new(self.pose(lo), right);
+            let b = Shape::new(self.pose(hi), right);
+            let pa = contact::separation(&left, &a);
+            let pb = contact::separation(&left, &b);
+            // 同一固定轴两端间隙的线性插值，减 A t(Δt−t)/2，给出区间内所有点的下界。
+            let safe = |axis| {
+                let x = left.gap_on(&a, axis) + tol;
+                let y = left.gap_on(&b, axis) + tol;
+                x >= 0.
+                    && y >= 0.
+                    && (x.sqrt() + y.sqrt()).powi(2)
+                        >= 0.5 * self.curvature(bounds, Some(axis)) * (hi - lo).powi(2)
+            };
+            if safe(pa.normal) || safe(pb.normal) {
+                continue;
+            }
+            let mid = 0.5 * (lo + hi);
+            if mid == lo || mid == hi {
+                if pb.gap < -tol || pa.gap < -tol {
+                    return Ok(lo);
+                }
+                return Err(Error::UnsafeStep);
+            }
+            if pb.gap < -tol
+                && pa.gap <= tol
+                && pa.gap >= -tol
+                && (hi - lo) * self.curvature(bounds, None).sqrt() <= tol
+            {
+                return Ok(lo);
+            }
+            work.push((mid, hi));
+            work.push((lo, mid));
+        }
+        Ok(until)
+    }
+}
+
+impl Articulation {
+    pub(super) fn tree(&self, slot: usize) -> &LocalTree {
+        if slot == 0 {
+            self.base_tree.surface()
+        } else {
+            self.nodes[slot - 1].tree.surface()
+        }
+    }
+
+    fn relative(&self, a: usize, b: usize, start: &[f64], end: &[f64]) -> Path<'_> {
+        let left = if a == 0 {
+            &[][..]
+        } else {
+            self.nodes[a - 1].path.as_slice()
+        };
+        let right = &self.nodes[b - 1].path;
+        let shared = left.iter().zip(right).take_while(|(x, y)| x == y).count();
+        let mut turns = Vec::new();
+        for &i in left[shared..].iter().rev() {
+            let node = &self.nodes[i];
+            let m = node.joint.mount;
+            let rest = node.joint.link.rest.rotation.conjugate();
+            turns.push(Turn {
+                origin: node.pivot,
+                local: m.pivot,
+                rest,
+                axis: rest * m.axis,
+                start: -start[i],
+                delta: start[i] - end[i],
+            });
+        }
+        for &i in &right[shared..] {
+            let node = &self.nodes[i];
+            let m = node.joint.mount;
+            turns.push(Turn {
+                origin: m.pivot,
+                local: node.pivot,
+                rest: node.joint.link.rest.rotation,
+                axis: m.axis,
+                start: start[i],
+                delta: end[i] - start[i],
+            });
+        }
+        Path {
+            turns,
+            left: self.tree(a).colliders(),
+            right: self.tree(b).colliders(),
+        }
+    }
+
+    pub(super) fn visit_pairs(
+        &self,
+        start: &[f64],
+        end: &[f64],
+        mut visitor: impl FnMut(&Path<'_>, Pair) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut indices = Vec::new();
+        for b in 1..=self.nodes.len() {
+            for a in 0..b {
+                let left = self.tree(a);
+                let Some(bound) = left.bounds() else { continue };
+                let path = self.relative(a, b, start, end);
+                let first = path.pose(0.);
+                let last = path.pose(1.);
+                let swept = |box_: Aabb| {
+                    box_.world(first)
+                        .union(box_.world(last))
+                        .expanded(RIGID_CONTACT_M + path.curvature(box_, None) / 8.)
+                };
+                let total = swept(self.tree(b).bounds().ok_or(Error::Link)?);
+                if !total.min.is_finite() || !total.max.is_finite() {
+                    return Err(Error::UnsafeStep);
+                }
+                if !total.intersects(bound) {
+                    continue;
+                }
+                for (cb, leaf) in path.right.iter().enumerate() {
+                    left.ordered(swept(Aabb::from(leaf)), 0, &mut indices);
+                    while let Some(ca) = indices.pop() {
+                        visitor(&path, Pair { a, b, ca, cb })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn interval(&self, start: &Motion, end: &Motion) -> Result<f64, Error> {
+        let mut fraction: f64 = 1.;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Some([lo, hi]) = node.joint.mount.limits {
+                let angle = end.angles[i];
+                if angle < lo || angle > hi {
+                    fraction = fraction
+                        .min((angle.clamp(lo, hi) - start.angles[i]) / (angle - start.angles[i]));
+                }
+            }
+        }
+        self.visit_pairs(&start.angles, &end.angles, |path, p| {
+            fraction = path.first(p, fraction)?;
+            Ok(())
+        })?;
+        Ok(fraction)
+    }
+
+    pub(super) fn advance(&self, motion: &mut Motion, events: &mut Events) -> Result<(), Error> {
+        let mut time = 0.;
+        let mut dt = DT;
+        // 每次改速都从确认边界重算构型、扫掠和关节响应。无法证明余程安全就拒绝整个试算。
+        for _ in 0..1024 {
+            if time >= DT || motion.rates.iter().all(|w| *w == 0.) {
+                return Ok(());
+            }
+            if time + dt <= time {
+                return Err(Error::UnsafeStep);
+            }
+            let Some(mut next) = self.drift(motion, dt) else {
+                dt *= 0.5;
+                continue;
+            };
+            let fraction = self.interval(motion, &next)?;
+            if fraction < 1. && dt * fraction < dt {
+                dt *= fraction;
+                continue;
+            }
+            for (node, q) in self.nodes.iter().zip(&mut next.angles) {
+                if let Some([lo, hi]) = node.joint.mount.limits {
+                    *q = q.clamp(lo, hi);
+                }
+            }
+            time += dt;
+            self.resolve(&next.angles, &mut next.rates, time, events)?;
+            *motion = next;
+            dt = DT - time;
+        }
+        Err(Error::UnsafeStep)
+    }
+}

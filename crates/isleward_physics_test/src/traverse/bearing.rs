@@ -113,6 +113,8 @@ pub(crate) fn register(out: &mut Vec<Case>) {
         (8, -1., -1e-6),
         (7, -1., 0.),
         (8, 1., -1e-6),
+        (7, -1., -1e-6),
+        (8, -1., 1e-6),
     ] {
         out.push(Case::new(
             "PVS-RELOAD-002",

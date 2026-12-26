@@ -55,9 +55,18 @@ fn measure(name: &str, samples: usize) -> Result<(), String> {
             if expected != 0 {
                 assert_eq!(reference, pairs, "{name} tick {tick}");
             }
+            #[cfg(feature = "bench-narrow")]
+            let narrow = (name != "dense").then(|| {
+                let start = Instant::now();
+                let limit = isleward_physics::solver::audit::sweep_limit(bodies, pairs, DT);
+                (start.elapsed().as_nanos(), limit)
+            });
+            #[cfg(not(feature = "bench-narrow"))]
+            let narrow: Option<(u128, f64)> = None;
             (
                 (updated - start).as_nanos(),
                 (finished - updated).as_nanos(),
+                narrow,
             )
         };
         let (bp2, bp3);
@@ -88,6 +97,13 @@ fn measure(name: &str, samples: usize) -> Result<(), String> {
             ..
         } = indexed.stats();
         assert_eq!(candidates, scene.expected);
+        let (update_ns, query_ns, narrow) = bp2;
+        let (bp3_update_ns, bp3_query_ns, timed_narrow) = bp3;
+        assert_eq!(
+            narrow.map(|(_, t)| t),
+            timed_narrow.map(|(_, t)| t),
+            "{name} tick {tick}"
+        );
         let step = measure_step(&scene, &mut diagnostics)?;
         let plain = compare_steps(&scene, &mut spatial_step, &mut timed_step, tick)?;
         if (1..=WARMUP).contains(&tick) {
@@ -95,10 +111,14 @@ fn measure(name: &str, samples: usize) -> Result<(), String> {
         }
         let sample = tick.saturating_sub(WARMUP);
         let roots = indexed.root_pairs().len();
-        let (update_ns, query_ns) = bp2;
         let bp2_ns = update_ns + query_ns;
-        let (bp3_update_ns, bp3_query_ns) = bp3;
         let bp3_ns = bp3_update_ns + bp3_query_ns;
+        let narrow_fields = match (narrow, timed_narrow) {
+            (Some((a, limit)), Some((b, _))) => {
+                format!("\"bp2_narrow_ns\":{a},\"bp3_narrow_ns\":{b},\"sweep_limit_s\":{limit},")
+            }
+            _ => String::new(),
+        };
         let bp3_roots = timed.root_pairs().len();
         let Stats {
             candidates: bp3_candidates,
@@ -123,7 +143,7 @@ fn measure(name: &str, samples: usize) -> Result<(), String> {
             \"bp3_query_ns\":{bp3_query_ns},\"bp3_ns\":{bp3_ns},\"bp3_roots\":{bp3_roots},\
             \"bp3_local_node_tests\":{bp3_local_node_tests},\"bp3_leaf_tests\":{bp3_leaf_tests},\
             \"bp3_candidates\":{bp3_candidates},\"pruned_roots\":{pruned_roots},\
-            \"pruned_nodes\":{pruned_nodes},\"pruned_leaves\":{pruned_leaves},{step},{plain}}}"
+            \"pruned_nodes\":{pruned_nodes},\"pruned_leaves\":{pruned_leaves},{narrow_fields}{step},{plain}}}"
         );
     }
     Ok(())

@@ -1,5 +1,16 @@
 use super::{Body, BroadPhase, Constraint, ContactDiagnostic, DVec3, Pose, Report, advance};
 
+#[cfg(feature = "bench-narrow")]
+pub fn sweep_limit(bodies: &[Body], pairs: &[super::Pair], horizon: f64) -> f64 {
+    pairs.iter().fold(horizon, |limit, p| {
+        let (a, b) = (&bodies[p.a], &bodies[p.b]);
+        // 每一对都扫完整时窗，不能用先前对的到期时刻截短后续工作。
+        let safe = super::safe_interval(a, &a.colliders[p.ca], b, &b.colliders[p.cb], horizon);
+        assert!(safe.is_finite() && safe > 0.);
+        limit.min(safe)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Motion {
     pub id: u64,

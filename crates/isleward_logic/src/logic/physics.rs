@@ -10,6 +10,7 @@ use isleward_physics::{
     topology::Topology,
 };
 
+pub mod mechanisms;
 mod movement;
 pub mod objects;
 mod scene;
@@ -410,6 +411,29 @@ impl LogicWorld {
             .map_or(DVec3::ZERO, |_| DVec3::NEG_Z * 9.81)
     }
 
+    fn publish_motion(&mut self, body: Body) {
+        let id = SpatialId {
+            scope: self.ids.scope(),
+            local: body.id,
+        };
+        let old = self.physics.projection.body(id).unwrap();
+        if old.pose != body.pose
+            || old.linear != body.linear
+            || old.angular != body.angular
+            || old.gravity != body.gravity
+            || old.sleeping != body.sleeping
+        {
+            Arc::make_mut(&mut self.physics.projection).moved(id, &body);
+        }
+        let sim = &mut self
+            .entities
+            .get_mut(&id)
+            .expect("live rigid body")
+            .simulation;
+        sim.pose = body.pose;
+        sim.rigid.as_mut().unwrap().body = body;
+    }
+
     pub(super) fn simulate(&mut self) -> Result<(), String> {
         if !self.physics.active() {
             return Ok(());
@@ -454,26 +478,7 @@ impl LogicWorld {
         self.physics.tractor.finish(grip, actor);
         self.physics.player = actor;
         for body in bodies {
-            let id = SpatialId {
-                scope: self.ids.scope(),
-                local: body.id,
-            };
-            let old = self.physics.projection.body(id).unwrap();
-            if old.pose != body.pose
-                || old.linear != body.linear
-                || old.angular != body.angular
-                || old.gravity != body.gravity
-                || old.sleeping != body.sleeping
-            {
-                Arc::make_mut(&mut self.physics.projection).moved(id, &body);
-            }
-            let sim = &mut self
-                .entities
-                .get_mut(&id)
-                .expect("live rigid body")
-                .simulation;
-            sim.pose = body.pose;
-            sim.rigid.as_mut().unwrap().body = body;
+            self.publish_motion(body);
         }
         if self.physics.contact_debug {
             if let Some((step, cached)) = contact_step {

@@ -28,6 +28,7 @@ pub mod realtime;
 mod state;
 pub mod weld;
 
+pub use physics::mechanisms;
 pub use physics::objects::{ObjectCommand, ObjectCopy};
 pub use physics::tractor::{Grip, TractorInput};
 use physics::{Physics, Rigid};

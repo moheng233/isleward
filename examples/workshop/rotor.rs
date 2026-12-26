@@ -339,6 +339,50 @@ mod tests {
     }
 
     #[test]
+    fn direct_mounts_block_removal_on_both_ends_until_the_top_part_is_removed() {
+        let (mut world, first) = mounted();
+        let catalog = Catalog::native();
+        let tool = PartTool::default().for_kind(Kind::Rotor);
+        let initial = world.snapshots();
+        let (disc, hit) = from_above(&initial, IVec3::new(1, 1, 0));
+        commit(
+            &mut world,
+            tool.aim(&catalog, disc, hit.target, false)
+                .unwrap()
+                .command
+                .unwrap(),
+        );
+        let mounted = world.snapshots();
+        let bottom = &mounted[0];
+        let top = mounted.iter().find(|s| s.id == first.head).unwrap();
+        let second = top.parts.iter().next().unwrap().key();
+        for target in [(bottom, HitTarget::Part(first.key)), {
+            let (owner, hit) = as_part(&mounted, (top, hit)).unwrap();
+            (owner, hit.target)
+        }] {
+            let aim = tool.aim(&catalog, target.0, target.1, true).unwrap();
+            assert!(aim.command.is_err());
+            assert!(
+                aim.guidance
+                    .label
+                    .unwrap()
+                    .contains("请先拆除直接安装在转盘上的部件")
+            );
+        }
+        let remove = tool
+            .aim(&catalog, top, HitTarget::Part(second), true)
+            .unwrap();
+        commit(&mut world, remove.command.unwrap());
+        let state = world.snapshot(first.base).unwrap();
+        let remove = tool
+            .aim(&catalog, &state, HitTarget::Part(first.key), true)
+            .unwrap();
+        commit(&mut world, remove.command.unwrap());
+        assert_eq!(world.snapshots().len(), 1);
+        assert!(world.snapshot(first.base).unwrap().parts.is_empty());
+    }
+
+    #[test]
     fn only_original_disc_cells_belong_to_the_rotor() {
         let mut owned = Vec::new();
         for x in -1..=4 {

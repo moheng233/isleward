@@ -358,6 +358,34 @@ fn a_second_motor_uses_its_parents_rotating_frame_and_an_independent_key() {
 }
 
 #[test]
+fn removing_an_installation_face_cannot_orphan_a_second_motor() {
+    let (mut world, parent) = mounted();
+    commit(
+        &mut world,
+        install(parent.head, IVec3::new(1, 1, 0), Orientation::default()),
+    );
+    let child = rotor(&world, parent.head);
+    let before = world.snapshots();
+    rejected(&mut world, dismantle(parent));
+    let after = world.snapshots();
+    assert_eq!(after.len(), 3);
+    for (a, b) in before.iter().zip(&after) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.structure_revision, b.structure_revision);
+        assert_eq!(a.voxels.occupied_voxels(), b.voxels.occupied_voxels());
+        assert!(b.active().next().is_none());
+    }
+    for r in [parent, child] {
+        let current = rotor(&world, r.base);
+        assert_eq!((current.key, current.head), (r.key, r.head));
+        assert!(!world.snapshot(r.base).unwrap().removing(r.key));
+    }
+    commit(&mut world, dismantle(child));
+    commit(&mut world, dismantle(parent));
+    assert_eq!(world.snapshots().len(), 1);
+}
+
+#[test]
 fn detaching_an_eccentric_voxel_preserves_its_grid_and_inherits_the_point_velocity() {
     let (mut world, r) = mounted();
     let cell = IVec3::new(2, 1, 1);

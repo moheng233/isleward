@@ -53,6 +53,7 @@ struct Roll {
     base: usize,
     shift: DVec3,
     leaves: [(usize, usize); 2],
+    across: bool,
     held: [bool; 2],
     blocked: bool,
 }
@@ -108,13 +109,9 @@ impl Roll {
             });
         let (first, point) = pivots.next()?;
         let (second, end) = pivots.find(|(_, p)| p.distance(point) > RIGID_CONTACT_M)?;
-        // 刻末只有同一支面上的粘着棱能延续转轴。不同支面间的摇摆交给静力试算重新判定。
-        if tick_end
+        let across = tick_end
             && (first.normal.dot(second.normal) < 1. - 8. * f64::EPSILON
-                || (end - point).dot(first.normal).abs() > RIGID_CONTACT_M)
-        {
-            return None;
-        }
+                || (end - point).dot(first.normal).abs() > RIGID_CONTACT_M);
         // 双粘着支点确定瞬时转轴。质心沿切线而非圆弧走到换棱事件会让旧支点虚假离地。
         let r = point + body.linear * dt - body.center();
         let shift =
@@ -133,6 +130,7 @@ impl Roll {
             base: k,
             shift,
             leaves,
+            across,
             held: [false; 2],
             blocked: false,
         })
@@ -148,6 +146,8 @@ impl Roll {
         );
         let end = separation(&x, &y);
         if end.gap <= RIGID_CONTACT_M {
+            // 跨面转轴必须由这两片独立承载。第三片进入接触带时重新判定支撑。
+            self.blocked |= self.across && !self.leaves.contains(&(p.ca, p.cb));
             for (found, leaf) in self.held.iter_mut().zip(self.leaves) {
                 *found |= (p.ca, p.cb) == leaf;
             }

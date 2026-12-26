@@ -301,3 +301,88 @@ fn missing_parents_cycles_duplicate_ids_and_stale_controls_are_not_a_partial_ass
         Err(Error::Input)
     ));
 }
+
+#[test]
+fn one_limit_charges_only_copper_while_the_other_axis_does_work() {
+    let mut joints = balanced();
+    joints[0].mount.limits = Some([-1., 0.]);
+    let mut rig = Articulation::new(1, joints).unwrap();
+    for (budget, impulse) in [(0.06, 1.), (0.24, 2.), (1., 2.)] {
+        let input = [command(2, 0., 0., 3., budget), command(3, 0., 0., 3., 1.)];
+        let result = rig
+            .step(&base(DQuat::IDENTITY, O, vec![]), &input, O)
+            .unwrap();
+        let blocked = &result.axes[0];
+        let free = &result.axes[1];
+        near(blocked.state.speed, 0.);
+        near(blocked.motor_impulse, impulse);
+        near(blocked.consumed_j, impulse * impulse * 0.06);
+        assert!(blocked.consumed_j <= budget);
+        near(result.impact_j, 0.);
+        assert_eq!(result.limits.len(), 1);
+        near(result.limits[0].impulse, -impulse);
+        near(free.state.speed, 0.5);
+        near(free.consumed_j, 0.74);
+        vector(result.on_root.angular, -2. * Y);
+    }
+}
+
+#[test]
+fn opposing_arms_exchange_one_impact_without_propelling_their_parent() {
+    let mut left = joint(2, -Y, Z, X - Y, X + 0.125 * (Y + Z), 12.);
+    let mut right = joint(3, Y, Z, X + Y, X + 0.125 * (Y + Z), 12.);
+    right.mount.base_id = 1;
+    let speed = 40.;
+    let first = (1. / 2f64.hypot(0.125)).asin() - (0.125_f64 / 2.).atan();
+    let start = first - speed * DT * 0.5;
+    let input = [
+        command(2, start, speed, 0., 0.),
+        command(3, -start, -speed, 0., 0.),
+    ];
+    left.motor.max_torque = 0.;
+    let mut rig = Articulation::new(1, vec![right, left]).unwrap();
+    let out = rig
+        .step(&base(DQuat::IDENTITY, O, vec![]), &input, O)
+        .unwrap();
+    assert!(!out.contacts.is_empty());
+    for c in &out.contacts {
+        assert_eq!((c.first, c.second), (2, 3));
+        near(c.time, DT / 2.);
+        near(c.point.y, -21.);
+    }
+    let [a, b] = out.axes.as_slice() else {
+        panic!()
+    };
+    near(a.state.angle, first);
+    near(b.state.angle, -first);
+    near(a.state.speed, 0.);
+    near(b.state.speed, 0.);
+    near(out.impact_j, 16.0625 * speed * speed);
+    vector(out.on_root.angular, O);
+    vector(out.on_root.linear, -24. * speed * start.sin() * X);
+    vector(a.bearing.linear + b.bearing.linear, out.on_root.linear);
+}
+
+#[test]
+fn a_coasting_barrel_conserves_yaw_momentum_as_pitch_changes_the_inertia() {
+    let mut rig = Articulation::new(1, barrel()).unwrap();
+    let mut input = vec![command(2, 0., 2., 0., 0.), command(3, 0., 3., 0., 0.)];
+    let island = base(DQuat::IDENTITY, O, vec![]);
+    let mut range: f64 = 0.;
+    for _ in 0..600 {
+        let out = rig.step(&island, &input, O).unwrap();
+        let yaw = out.axes[0].state;
+        let pitch = out.axes[1].state;
+        let iz = 1. + 16.0625 * pitch.angle.cos().powi(2) + 0.125 * pitch.angle.sin().powi(2);
+        near(yaw.speed * iz, 2. * 17.0625);
+        near(
+            0.5 * (yaw.speed.powi(2) * iz + pitch.speed.powi(2) * 16.0625),
+            2. * 17.0625 + 4.5 * 16.0625,
+        );
+        near(out.on_root.angular.z, 0.);
+        assert!(out.contacts.is_empty());
+        range = range.max(yaw.speed);
+        input = replay(&out, 0., 0.);
+    }
+    assert!(range > 4.);
+}

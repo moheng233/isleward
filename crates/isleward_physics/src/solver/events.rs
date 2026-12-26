@@ -1,4 +1,6 @@
-use super::{Body, BroadPhase, LocalTree, Pair, Pose, Report, integrate, safe_interval};
+use super::{
+    Body, BroadPhase, LocalTree, Pair, Pose, Report, Shape, integrate, safe_interval, separation,
+};
 use glam::DVec3;
 
 mod islands;
@@ -8,9 +10,82 @@ pub(super) struct Events {
     pub active: Vec<bool>,
     pending: Vec<(Pair, f64)>,
     origins: Vec<(Pose, f64)>,
+    arrivals: Vec<(usize, f64, usize)>,
+}
+
+// 只有相对平移时，当前分离轴在后续任意时刻的间隙才是这条直线。
+fn separated_until(broad: &BroadPhase, bodies: &[Body], p: Pair, start: f64, ready: f64) -> f64 {
+    let (a, b) = (&bodies[p.a], &bodies[p.b]);
+    // 扫掠叶号属于合并后的表面，不能反查原始体素盒。
+    let ca = &broad.local(p.a).surface().colliders()[p.ca];
+    let cb = &broad.local(p.b).surface().colliders()[p.cb];
+    let v = b.linear - a.linear;
+    let offset = b.pose.translation - a.pose.translation;
+    let left = Shape::new(
+        Pose {
+            translation: DVec3::ZERO,
+            ..a.pose
+        },
+        ca,
+    );
+    let right = Shape::new(
+        Pose {
+            translation: offset + v * (ready - start),
+            ..b.pose
+        },
+        cb,
+    );
+    let plane = separation(&left, &right);
+    let speed = -v.dot(plane.normal);
+    let scale = offset.abs()
+        + v.abs() * (ready - start)
+        + ca.min.abs().max(ca.max.abs())
+        + cb.min.abs().max(cb.max.abs());
+    let margin = 32. * f64::EPSILON * scale.element_sum();
+    if speed > 0. && plane.gap > margin {
+        ready + (plane.gap - margin) / speed
+    } else {
+        ready
+    }
 }
 
 impl Events {
+    // 固定距离预留会令异速来件分批给同一刚体施力。只延后到另一份已有的安全期限，
+    // 且不得跨过任何真实相交。按端点查找，不跨只读基座、不改变叶对顺序。
+    fn align_arrivals(&mut self, broad: &BroadPhase, bodies: &[Body], start: f64, retained: usize) {
+        if self.pending.len() < 2 {
+            return;
+        }
+        self.arrivals.clear();
+        for (i, &(p, t)) in self.pending.iter().enumerate() {
+            if bodies[p.a].angular != DVec3::ZERO || bodies[p.b].angular != DVec3::ZERO {
+                continue;
+            }
+            for k in [p.a, p.b] {
+                if !bodies[k].prescribed {
+                    self.arrivals.push((k, t, i));
+                }
+            }
+        }
+        self.arrivals
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        for group in self.arrivals.chunk_by(|a, b| a.0 == b.0) {
+            if group.len() == 1 || group.iter().all(|a| a.2 < retained) {
+                continue;
+            }
+            let last = group.last().unwrap().1;
+            for &(_, t, i) in group {
+                if t == last {
+                    break;
+                }
+                let (pair, deadline) = &mut self.pending[i];
+                let until = separated_until(broad, bodies, *pair, start, t);
+                let end = group.partition_point(|a| a.1 <= until);
+                *deadline = deadline.max(group[end - 1].1);
+            }
+        }
+    }
+
     pub(super) fn active_since(&self, i: usize, last: bool) -> Option<f64> {
         (last || self.active[i]).then(|| self.origins.get(i).map_or(0., |origin| origin.1))
     }
@@ -62,6 +137,9 @@ impl Events {
                 false
             });
             self.pending[retained..].sort_unstable_by_key(|&(pair, _)| pair);
+        }
+        if retained < self.pending.len() {
+            self.align_arrivals(broad, bodies, time, retained);
         }
         let next = self.pending.iter().map(|&(_, t)| t).fold(end, f64::min);
         if !valid || next <= time {

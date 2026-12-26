@@ -630,6 +630,30 @@ fn tilted_train_does_not_concentrate_moment_at_the_middle() {
     }
 }
 
+#[test]
+fn eccentric_contact_keeps_its_real_moment() {
+    let q = DQuat::from_scaled_axis(DVec3::new(0.37, -0.91, 0.54));
+    let train = Train::new(&[100., 100.], &[3., 0.], &[8]);
+    for reverse in [false, true] {
+        let mut bodies = train.bodies(DVec3::ZERO);
+        bodies[0].pose.translation.y += 0.9375;
+        for b in &mut bodies {
+            b.pose.rotation = q;
+            b.pose.translation = q * b.pose.translation;
+            b.linear = q * b.linear;
+        }
+        if reverse {
+            bodies.reverse();
+        }
+        let momentum = |b: &Body| 100. * (b.center().cross(b.linear) + b.angular / 6.);
+        let before: DVec3 = bodies.iter().map(momentum).sum();
+        BroadPhase::default().step(&mut bodies, DT).unwrap();
+        let after: DVec3 = bodies.iter().map(momentum).sum();
+        assert!(bodies.iter().all(|b| b.angular.dot(q * DVec3::Z) < -0.1));
+        assert!(before.distance(after) <= 1e-8);
+    }
+}
+
 fn random_sweep(seed: u64, count: usize, name: &str) {
     let mut state = seed;
     let mut draw = |n: u64| {

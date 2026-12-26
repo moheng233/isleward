@@ -138,6 +138,7 @@ fn partition(
             nodes.get_mut(&i).unwrap().chain_load = Some((pressure, moment));
             moment += pressure * plane(bodies[i].center() - bodies[j].center());
         }
+        let left = moment;
         pressure = 0.;
         moment = DVec2::ZERO;
         nodes.get_mut(&order[end - 1]).unwrap().chain_load = Some((pressure, moment));
@@ -145,6 +146,17 @@ fn partition(
             pressure -= change(j);
             moment += pressure * plane(bodies[j].center() - bodies[i].center());
             nodes.get_mut(&i).unwrap().chain_load = Some((pressure, moment));
+        }
+        // 斜置时相邻质心差的投影有舍入。使两端递推的一阶矩按段内质量连续衔接，
+        // 不把整段差额留给中心一体；真实偏载仍须通过各体和接触点的速度复核。
+        if moment != left {
+            let mismatch = (moment - left) / s.mass;
+            let mut mass = 0.;
+            for (k, &i) in members[..members.len() - 1].iter().enumerate() {
+                mass += bodies[i].mass.kg;
+                let weight = if k < pivot { mass } else { mass - s.mass };
+                nodes.get_mut(&i).unwrap().chain_load.as_mut().unwrap().1 += weight * mismatch;
+            }
         }
         end = s.start;
     }

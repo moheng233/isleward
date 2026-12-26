@@ -50,7 +50,7 @@ fn part_selection_wraps_through_the_rotor_in_both_directions() {
 impl Workshop {
     pub(super) fn close_browser(&mut self) -> GameResult {
         self.library = None;
-        self.refresh_library()
+        self.refresh_overlay()
     }
 
     pub(in crate::workshop) fn library_key(

@@ -20,6 +20,7 @@ pub(super) use check::{check_browser, check_clicks};
 mod hud;
 mod library;
 mod marks;
+mod motor;
 pub(super) mod style;
 #[cfg(test)]
 mod tests;
@@ -86,6 +87,7 @@ pub(super) enum Message {
     Hover(Choice),
     Choose(Choice),
     Inspect(inspector::Action),
+    Rotor(rotor::MenuAction),
     OpenInspector,
     ToggleMeter,
     Equip(Tool),
@@ -117,6 +119,9 @@ impl Program for Panel {
             return space().into();
         };
         let art = &self.art;
+        if let Some(menu) = s.rotor_menu {
+            return motor::view(menu, art, self.size.width);
+        }
         if let Some(page) = s.library {
             return library::view(s, art, page, self.focus, self.size.width);
         }
@@ -206,6 +211,7 @@ impl InputLayer for Workshop {
         {
             ui.program.commands.clear();
             ui.program.focus = None;
+            self.rotor_menu = None;
             if matches!(self.library, Some(Library::Quick(_))) {
                 self.library = None;
             }
@@ -216,7 +222,7 @@ impl InputLayer for Workshop {
         if status == InputStatus::Captured && matches!(event, WindowEvent::CursorMoved { .. }) {
             ui.program.focus = focus;
         }
-        if (self.library.is_some() || self.inspector.settings)
+        if (self.library.is_some() || self.inspector.settings || self.rotor_menu.is_some())
             && matches!(
                 event,
                 WindowEvent::MouseInput { .. }
@@ -241,7 +247,7 @@ impl Workshop {
 
     pub(super) fn browse(&mut self) -> GameResult {
         self.library = Some(Library::Browser(self.brush.item));
-        self.refresh_library()
+        self.refresh_overlay()
     }
 
     fn begin_placement(&mut self) -> GameResult {
@@ -252,7 +258,7 @@ impl Workshop {
         self.activate_tool(Tool::Build)
     }
 
-    pub(super) fn refresh_library(&mut self) -> GameResult {
+    pub(super) fn refresh_overlay(&mut self) -> GameResult {
         let state = State::new(self, self.preview(), 0, None, None, false);
         if let Some(ui) = &mut self.panel {
             ui.set_mode(InputMode::Overlay);
@@ -274,6 +280,12 @@ impl Workshop {
         for action in std::mem::take(&mut ui.program.commands) {
             if self.captured {
                 break;
+            }
+            if self.rotor_menu.is_some() {
+                if let Message::Rotor(action) = action {
+                    self.rotor_action(action)?;
+                }
+                continue;
             }
             match (self.library, self.inspector.settings, action) {
                 (Some(menu), _, Message::Choose(choice)) => self.select(menu, choice)?,
@@ -334,6 +346,8 @@ fn plane_name(mode: Plane, axis: Option<usize>) -> &'static str {
 
 #[derive(PartialEq)]
 pub(super) struct State {
+    rotor_menu: Option<rotor::Settings>,
+    pub(super) rotor_target: Option<crate::logic::RotorState>,
     tool: Tool,
     equipped: BuildItem,
     plane: &'static str,
@@ -426,6 +440,8 @@ impl State {
                 })
         };
         Self {
+            rotor_menu: h.rotor_menu,
+            rotor_target: None,
             tool: b.tool,
             equipped: b.item,
             plane: plane_name(b.plane, preview.axis),
@@ -522,6 +538,6 @@ impl Workshop {
                 ui.program.focus = Some(choice);
             }
         }
-        self.refresh_library()
+        self.refresh_overlay()
     }
 }

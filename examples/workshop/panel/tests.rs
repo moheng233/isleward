@@ -85,6 +85,8 @@ fn part_library_keeps_existing_slots_and_adds_the_rotor_once() {
 
 fn state(menu: bool) -> State {
     State {
+        rotor_menu: None,
+        rotor_target: None,
         equipped: BuildItem::Voxel,
         tool: Tool::Build,
         plane: plane_name(Plane::Auto, Some(1)),

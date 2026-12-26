@@ -1,5 +1,6 @@
 use super::{
-    Command, Driver, GameResult, Hit, HitTarget, KeyCode, SpatialSnapshot, Tool, Workshop,
+    Command, Driver, GameResult, Hit, HitTarget, KeyCode, SpatialId, SpatialSnapshot, Tool,
+    Workshop,
 };
 use crate::logic::{RotorCommand, RotorState, mechanisms::MAX_RPM};
 
@@ -35,48 +36,99 @@ pub(super) fn as_part<'a>(
     ))
 }
 
-pub(super) enum Action {
-    Power,
-    Reverse,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum EditSetting {
+    Power(bool),
+    Reverse(bool),
     Adjust(i16),
-    Zero,
+    Speed(i16),
 }
 
-impl Action {
-    pub(super) fn key(key: KeyCode, repeat: bool) -> Option<Self> {
-        match key {
-            KeyCode::KeyM if !repeat => Some(Self::Power),
-            KeyCode::KeyN if !repeat => Some(Self::Reverse),
-            KeyCode::ArrowLeft => Some(Self::Adjust(-1)),
-            KeyCode::ArrowRight => Some(Self::Adjust(1)),
-            KeyCode::Digit0 if !repeat => Some(Self::Zero),
-            _ => None,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum MenuAction {
+    Edit(EditSetting),
+    Apply,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Settings {
+    pub live: RotorState,
+    initial: RotorCommand,
+    pub powered: bool,
+    pub reverse: bool,
+    pub speed: i16,
+    pub queue_full: bool,
+}
+
+impl Settings {
+    fn open(live: RotorState, pending: Option<(SpatialId, RotorCommand)>) -> Self {
+        let initial = pending
+            .filter(|(head, c)| *head == live.head && c.base == live.base && c.key == live.key)
+            .map(|(_, c)| c)
+            .unwrap_or(RotorCommand {
+                base: live.base,
+                key: live.key,
+                powered: live.powered,
+                target_rpm: live.target_rpm,
+            });
+        Self {
+            live,
+            initial,
+            powered: initial.powered,
+            reverse: initial.target_rpm < 0,
+            speed: initial.target_rpm.abs(),
+            queue_full: false,
         }
     }
 
-    fn apply(self, (powered, target): (bool, i16)) -> (bool, i16) {
-        match self {
-            Self::Power => (!powered, target),
-            Self::Reverse => (powered, -target),
-            Self::Adjust(delta) => (powered, (target + delta).clamp(-MAX_RPM, MAX_RPM)),
-            Self::Zero => (powered, 0),
+    fn edit(&mut self, edit: EditSetting) {
+        self.queue_full = false;
+        match edit {
+            EditSetting::Power(on) => self.powered = on,
+            EditSetting::Reverse(reverse) => self.reverse = reverse,
+            EditSetting::Adjust(delta) => self.speed = (self.speed + delta).clamp(0, MAX_RPM),
+            EditSetting::Speed(speed) => self.speed = speed.clamp(0, MAX_RPM),
         }
     }
 
-    fn command(self, rotor: RotorState, pending: Option<RotorState>) -> Option<RotorCommand> {
-        // 同一逻辑刻的后续按键须叠加在已入队目标上，读数始终取自权威快照。
-        let previous = pending
-            .filter(|p| p.head == rotor.head && p.base == rotor.base && p.key == rotor.key)
-            .unwrap_or(rotor);
-        let current = (previous.powered, previous.target_rpm);
-        let (powered, target_rpm) = self.apply(current);
-        ((powered, target_rpm) != current).then_some(RotorCommand {
-            base: rotor.base,
-            key: rotor.key,
-            powered,
-            target_rpm,
-        })
+    pub(super) fn target(self) -> i16 {
+        if self.reverse {
+            -self.speed
+        } else {
+            self.speed
+        }
     }
+
+    pub(super) fn command(self) -> Option<RotorCommand> {
+        let command = RotorCommand {
+            powered: self.powered,
+            target_rpm: self.target(),
+            ..self.initial
+        };
+        (command != self.initial).then_some(command)
+    }
+
+    fn refresh(&mut self, states: &[SpatialSnapshot]) -> bool {
+        let Some(live) = published(states, self.live.head, self.initial) else {
+            return false;
+        };
+        self.live = live;
+        true
+    }
+}
+
+fn published(
+    states: &[SpatialSnapshot],
+    head: SpatialId,
+    command: RotorCommand,
+) -> Option<RotorState> {
+    let i = states.binary_search_by_key(&command.base, |s| s.id).ok()?;
+    states[i].rotor(command.key).filter(|r| r.head == head)
+}
+
+fn opens_settings(key: KeyCode, repeat: bool) -> bool {
+    !repeat && key == KeyCode::KeyE
 }
 
 fn can_control(tool: Tool, captured: bool, busy: bool) -> bool {
@@ -103,67 +155,66 @@ impl Workshop {
         )
     }
 
-    pub(super) fn control_rotor(&mut self, action: Action) -> GameResult {
-        let Some(rotor) = self.hit().and_then(|(state, hit)| aimed(state, hit.target)) else {
-            return Ok(());
-        };
-        let Some(command) = action.command(rotor, self.pending_rotor) else {
-            return Ok(());
-        };
-        if self.submit_object(Command::Rotor(command))? && matches!(self.driver, Driver::Live(_)) {
-            self.pending_rotor = Some(RotorState {
-                powered: command.powered,
-                target_rpm: command.target_rpm,
-                ..rotor
-            });
+    pub(super) fn rotor_key(&mut self, key: KeyCode, repeat: bool) -> GameResult<bool> {
+        if self.rotor_menu.is_some() {
+            if key == KeyCode::Escape && !repeat {
+                self.rotor_action(MenuAction::Cancel)?;
+            }
+            return Ok(true);
         }
-        Ok(())
+        if !opens_settings(key, repeat) || !self.rotor_enabled() {
+            return Ok(false);
+        }
+        let Some(target) = self.hit().and_then(|(s, h)| aimed(s, h.target)) else {
+            return Ok(false);
+        };
+        self.grab(false)?;
+        self.rotor_menu = Some(Settings::open(target, self.pending_rotor));
+        self.refresh_overlay()?;
+        Ok(true)
     }
 
-    pub(super) fn reconcile_rotor(&mut self, states: &[SpatialSnapshot]) {
-        let Some(pending) = self.pending_rotor else {
-            return;
+    pub(super) fn rotor_action(&mut self, action: MenuAction) -> GameResult {
+        let Some(menu) = &mut self.rotor_menu else {
+            return Ok(());
         };
-        let published = states
-            .binary_search_by_key(&pending.base, |s| s.id)
-            .ok()
-            .and_then(|i| states[i].rotor(pending.key));
-        if published.is_none_or(|r| {
-            r.head != pending.head
-                || (r.powered == pending.powered && r.target_rpm == pending.target_rpm)
-        }) {
+        match action {
+            MenuAction::Edit(edit) => {
+                menu.edit(edit);
+                return self.refresh_overlay();
+            }
+            MenuAction::Apply => {
+                if let Some(command) = menu.command() {
+                    let head = menu.live.head;
+                    if !self.submit_object(Command::Rotor(command))? {
+                        if let Some(menu) = &mut self.rotor_menu {
+                            menu.queue_full = true;
+                        }
+                        return Ok(());
+                    }
+                    if matches!(self.driver, Driver::Live(_)) {
+                        self.pending_rotor = Some((head, command));
+                    }
+                }
+            }
+            MenuAction::Cancel => (),
+        }
+        self.rotor_menu = None;
+        self.grab(true)
+    }
+
+    pub(super) fn reconcile_rotor(&mut self, states: &[SpatialSnapshot]) -> GameResult {
+        if let Some((head, c)) = self.pending_rotor
+            && published(states, head, c)
+                .is_none_or(|r| r.powered == c.powered && r.target_rpm == c.target_rpm)
+        {
             self.pending_rotor = None;
         }
-    }
-
-    pub(super) fn rotor_hint(
-        &self,
-        state: &SpatialSnapshot,
-        hit: Option<Hit>,
-        hint: Option<String>,
-    ) -> Option<String> {
-        if !self.rotor_enabled() {
-            return hint;
+        if self.rotor_menu.as_mut().is_some_and(|m| !m.refresh(states)) {
+            self.rotor_action(MenuAction::Cancel)?;
+            self.notice = Some((self.tick + 90, "旋转轴已拆除或移位，设置已取消"));
         }
-        let Some(r) = hit.and_then(|h| aimed(state, h.target)) else {
-            return hint;
-        };
-        let power = if r.powered { "通电" } else { "断电" };
-        let mut text = format!(
-            "旋转轴  {power}    实际 {:.1} rpm    目标 {} rpm    功率 {:.0} W    轴载 {:.0} N\nM 开关    N 反向    ← → 调速    0 归零",
-            r.rpm, r.target_rpm, r.power_w, r.load_n,
-        );
-        if let Some(note) = hint {
-            text.push('\n');
-            text.push_str(&note);
-        } else if state.id == r.head {
-            text.push_str(if self.brush.tool == Tool::Build {
-                "    右键在盘面搭建"
-            } else {
-                "    B 在盘面搭建"
-            });
-        }
-        Some(text)
+        Ok(())
     }
 }
 
@@ -227,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn seat_and_disk_issue_commands_for_the_same_rotor_before_the_next_snapshot() {
+    fn seat_and_disk_edit_one_rotor_without_publishing_until_apply() {
         let (mut world, rotor) = mounted();
         let states = world.snapshots();
         let (seat, hit) =
@@ -238,19 +289,60 @@ mod tests {
         let fixed = aimed(seat, hit.target).unwrap();
         let moving = aimed(disk, top.target).unwrap();
         assert_eq!(fixed, moving);
+        let mut menu = Settings::open(fixed, None);
+        assert_eq!(menu, Settings::open(moving, None));
+        assert!(menu.command().is_none());
+        menu.edit(EditSetting::Power(true));
+        menu.edit(EditSetting::Adjust(1));
+        menu.edit(EditSetting::Reverse(true));
+        assert_eq!(
+            world.snapshot(rotor.head).unwrap().rotor_head(),
+            Some(rotor)
+        );
+        let c = menu.command().unwrap();
+        assert_eq!((c.base, c.key), (rotor.base, rotor.key));
+        assert_eq!((c.powered, c.target_rpm), (true, -16));
+        let queued = Settings::open(moving, Some((moving.head, c)));
+        assert!(queued.command().is_none());
+        assert_eq!(queued.target(), -16);
+        assert_eq!(queued.live, fixed);
+        assert_eq!(
+            Settings::open(moving, Some((moving.base, c))),
+            Settings::open(moving, None)
+        );
+        let report = world.step_commands([Command::Rotor(c)]).unwrap();
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.accepted[0].as_ref().unwrap().count, 1);
+        let running = world.snapshot(rotor.head).unwrap().rotor_head().unwrap();
+        assert_eq!((running.powered, running.target_rpm), (true, -16));
+        assert!(running.rpm < 0. && running.power_w > 0. && running.load_n > 0.);
+        assert_eq!(aimed(disk, top.target), Some(rotor));
+        menu.edit(EditSetting::Speed(24));
+        assert!(menu.refresh(&world.snapshots()));
+        assert_eq!(menu.live, running);
+        assert_eq!(menu.target(), -24);
+    }
+
+    #[test]
+    fn reopen_before_publication_composes_three_applications_in_order() {
+        let (mut world, axis) = mounted();
+        let states = world.snapshots();
+        let seat = world.snapshot(axis.base).unwrap().rotor(axis.key).unwrap();
+        let (disk, hit) = from_above(&states, IVec3::new(1, 1, 0));
+        let top = aimed(disk, hit.target).unwrap();
         let mut pending = None;
         let mut commands = Vec::new();
-        for (target, key) in [(fixed, KeyM), (moving, ArrowRight), (fixed, KeyN)] {
-            let c = Action::key(key, false)
-                .unwrap()
-                .command(target, pending)
-                .unwrap();
-            assert_eq!((c.base, c.key), (rotor.base, rotor.key));
-            pending = Some(RotorState {
-                powered: c.powered,
-                target_rpm: c.target_rpm,
-                ..target
-            });
+        for (target, edit) in [
+            (seat, EditSetting::Power(true)),
+            (top, EditSetting::Adjust(1)),
+            (seat, EditSetting::Reverse(true)),
+        ] {
+            let mut menu = Settings::open(target, pending);
+            assert_eq!(menu.live, axis);
+            menu.edit(edit);
+            let c = menu.command().unwrap();
+            assert_eq!((c.base, c.key), (axis.base, axis.key));
+            pending = Some((target.head, c));
             commands.push(Command::Rotor(c));
         }
         let report = world.step_commands(commands).unwrap();
@@ -261,10 +353,9 @@ mod tests {
                 .iter()
                 .all(|r| r.as_ref().is_ok_and(|a| a.count == 1))
         );
-        let running = world.snapshot(rotor.head).unwrap().rotor_head().unwrap();
-        assert_eq!((running.powered, running.target_rpm), (true, -16));
-        assert!(running.rpm < 0. && running.power_w > 0. && running.load_n > 0.);
-        assert_eq!(aimed(disk, top.target), Some(rotor));
+        let actual = world.snapshot(axis.head).unwrap().rotor_head().unwrap();
+        assert_eq!((actual.powered, actual.target_rpm), (true, -16));
+        assert!(actual.rpm < 0. && actual.power_w > 0. && actual.load_n > 0.);
     }
 
     #[test]
@@ -321,7 +412,11 @@ mod tests {
             (Edit::Dismantle, rotor.base)
         );
         assert_eq!(remove.remove, [rotor.key]);
+        let mut menu = Settings::open(rotor, None);
+        menu.edit(EditSetting::Power(true));
+        assert!(menu.refresh(&states));
         commit(&mut world, remove);
+        assert!(!menu.refresh(&world.snapshots()));
         assert!(
             world
                 .snapshot(rotor.base)
@@ -403,16 +498,14 @@ mod tests {
     #[test]
     fn tool_switching_and_construction_keys_stay_available() {
         for key in [
-            KeyQ, KeyE, KeyB, KeyF, KeyR, KeyX, KeyG, KeyV, Tab, Space, Escape,
+            KeyQ, KeyB, KeyF, KeyR, KeyX, KeyG, KeyV, Tab, Space, Escape, KeyM, KeyN, Digit0,
+            ArrowLeft, ArrowRight,
         ] {
-            assert!(Action::key(key, false).is_none(), "{key:?}");
+            assert!(!opens_settings(key, false), "{key:?}");
+            assert!(!opens_settings(key, true), "{key:?}");
         }
-        for key in [KeyM, KeyN, Digit0] {
-            assert!(Action::key(key, true).is_none());
-        }
-        for key in [ArrowLeft, ArrowRight] {
-            assert!(Action::key(key, true).is_some());
-        }
+        assert!(opens_settings(KeyE, false));
+        assert!(!opens_settings(KeyE, true));
         assert!(can_control(Tool::Hand, true, false));
         assert!(can_control(Tool::Build, true, false));
         assert!(!can_control(Tool::Gravity, true, false));
@@ -423,25 +516,34 @@ mod tests {
 
     #[test]
     fn power_and_speed_controls_are_independent_and_bounded() {
-        let mut drive = (false, 15);
-        for (key, expected) in [
-            (ArrowRight, (false, 16)),
-            (KeyM, (true, 16)),
-            (KeyN, (true, -16)),
-            (ArrowLeft, (true, -17)),
-            (KeyM, (false, -17)),
-            (KeyN, (false, 17)),
-            (Digit0, (false, 0)),
-            (KeyM, (true, 0)),
+        use EditSetting::{Adjust, Power, Reverse, Speed};
+        let (_, rotor) = mounted();
+        let mut menu = Settings::open(rotor, None);
+        for (edit, expected) in [
+            (Adjust(1), (false, 16)),
+            (Power(true), (true, 16)),
+            (Reverse(true), (true, -16)),
+            (Adjust(1), (true, -17)),
+            (Power(false), (false, -17)),
+            (Reverse(false), (false, 17)),
+            (Speed(0), (false, 0)),
+            (Power(true), (true, 0)),
+            (Reverse(true), (true, 0)),
+            (Adjust(1), (true, -1)),
         ] {
-            drive = Action::key(key, false).unwrap().apply(drive);
-            assert_eq!(drive, expected);
+            menu.edit(edit);
+            assert_eq!((menu.powered, menu.target()), expected);
         }
-        for (key, expected) in [(ArrowLeft, -30), (ArrowRight, 30)] {
+        for (reverse, expected) in [(true, -30), (false, 30)] {
+            menu.edit(Reverse(reverse));
             for _ in 0..100 {
-                drive = Action::key(key, true).unwrap().apply(drive);
+                menu.edit(Adjust(1));
             }
-            assert_eq!(drive, (true, expected));
+            assert_eq!((menu.powered, menu.target()), (true, expected));
+            for _ in 0..100 {
+                menu.edit(Adjust(-1));
+            }
+            assert_eq!((menu.powered, menu.target()), (true, 0));
         }
     }
 }

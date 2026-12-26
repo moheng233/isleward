@@ -63,6 +63,10 @@ impl Art {
         catalog: Option<&Catalog>,
         tool: PartTool,
     ) -> Result<(), String> {
+        if state.rotor_menu.is_some() {
+            let catalog = catalog.ok_or("旋转轴模型未加载")?;
+            return self.load_part(scene, catalog, PartTool::default().for_kind(Kind::Rotor));
+        }
         let page = state.library.map(Library::page);
         if page.unwrap_or(state.equipped) == BuildItem::Part
             && let Some(catalog) = catalog

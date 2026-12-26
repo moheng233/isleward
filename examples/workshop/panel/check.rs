@@ -42,7 +42,7 @@ impl Workshop {
         );
     }
 
-    fn click_control(&mut self, id: String) {
+    pub(in crate::workshop) fn click_control(&mut self, id: String) {
         self.point_control(id);
         for state in [ElementState::Pressed, ElementState::Released] {
             self.control_button(MouseButton::Left, state);
@@ -84,6 +84,14 @@ impl Workshop {
         ctx: &Context,
         controls: &[(String, Message)],
     ) {
+        self.check_controls_at(ctx.gfx.window.scale_factor(), controls);
+    }
+
+    pub(in crate::workshop) fn check_controls_at(
+        &mut self,
+        restore_dpi: f64,
+        controls: &[(String, Message)],
+    ) {
         for (w, h, dpi) in [
             (800, 600, 1.),
             (1024, 768, 1.),
@@ -106,7 +114,7 @@ impl Workshop {
             }
         }
         let ui = self.panel.as_mut().unwrap();
-        resize(ui, &self.camera, ctx.gfx.window.scale_factor());
+        resize(ui, &self.camera, restore_dpi);
         ui.program.size = ui.viewport().unwrap().logical_size();
         ui.program.focus = None;
     }
@@ -198,13 +206,13 @@ pub(in crate::workshop) fn check_clicks(h: &mut Workshop, ctx: &mut Context) -> 
     let mut reached = std::collections::BTreeSet::new();
     let page = h.library.unwrap().page();
     let has_parts = h.catalog.is_some();
-    h.refresh_library()?;
+    h.refresh_overlay()?;
     let controls: Vec<_> = choices(page, has_parts)
         .map(|c| (c.id(), Message::Choose(c)))
         .collect();
     h.check_controls(ctx, &controls);
     let select = |h: &mut Workshop, choice: Choice| -> GameResult {
-        h.refresh_library()?;
+        h.refresh_overlay()?;
         h.click_ui(choice.id())?;
         if !matches!(choice, Choice::Tab(_)) {
             assert_eq!(h.panel.as_ref().unwrap().program.focus, Some(choice));

@@ -1,11 +1,136 @@
 use super::*;
 use crate::logic::RotorState;
+use bootstarp_render::{
+    InputRouter, InputStatus, KeyboardContext, MouseContext,
+    winit::{
+        dpi::PhysicalPosition,
+        event::{DeviceId, ElementState, TouchPhase, WindowEvent},
+    },
+};
+use rotor::{EditSetting::*, MenuAction};
+
+fn check_menu(h: &mut Workshop) {
+    use MenuAction::Edit;
+    let controls = [
+        ("on", Edit(Power(true))),
+        ("off", Edit(Power(false))),
+        ("forward", Edit(Reverse(false))),
+        ("reverse", Edit(Reverse(true))),
+        ("minus", Edit(Adjust(-1))),
+        ("plus", Edit(Adjust(1))),
+        ("speed", Edit(Speed(15))),
+        ("apply", MenuAction::Apply),
+        ("cancel", MenuAction::Cancel),
+    ];
+    h.check_controls_at(
+        1.,
+        &controls.map(|(id, action)| (format!("rotor/{id}"), panel::Message::Rotor(action))),
+    );
+}
 
 fn head(h: &Workshop) -> (&SpatialSnapshot, RotorState) {
     h.states
         .iter()
         .find_map(|s| Some((s, s.rotor_head()?)))
         .expect("installed rotor")
+}
+
+fn check_modal_input(h: &mut Workshop) -> GameResult {
+    use KeyCode::*;
+    let mut input = InputRouter::default();
+    let mut keys = KeyboardContext::default();
+    let mut mouse = MouseContext::default();
+    let device_id = DeviceId::dummy();
+    let outside = WindowEvent::CursorMoved {
+        device_id,
+        position: PhysicalPosition::new(2., 2.),
+    };
+    input.route(Some(h), &outside, &mut keys, &mut mouse);
+    assert!(input.accepts_raw_motion());
+    keys.pressed.extend([KeyW, ShiftLeft, Space]);
+    h.jump_pending = true;
+    assert!(h.rotor_key(KeyE, false)?);
+    input.route(Some(h), &outside, &mut keys, &mut mouse);
+    assert!(!h.captured && !h.jump_pending && !input.accepts_raw_motion());
+    assert!(keys.pressed.is_empty());
+    let draft = h.rotor_menu.unwrap();
+    for key in [KeyE, KeyB, KeyQ, KeyF, KeyR, KeyW, Space, Tab, KeyP, F4] {
+        assert!(h.rotor_key(key, false)?);
+        assert!(h.rotor_key(key, true)?);
+    }
+    for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+        for state in [ElementState::Pressed, ElementState::Released] {
+            let event = WindowEvent::MouseInput {
+                device_id,
+                state,
+                button,
+            };
+            assert_eq!(
+                input.route(Some(h), &event, &mut keys, &mut mouse),
+                InputStatus::Captured
+            );
+        }
+    }
+    let wheel = WindowEvent::MouseWheel {
+        device_id,
+        delta: MouseScrollDelta::LineDelta(0., 1.),
+        phase: TouchPhase::Moved,
+    };
+    assert_eq!(
+        input.route(Some(h), &wheel, &mut keys, &mut mouse),
+        InputStatus::Captured
+    );
+    h.apply_ui()?;
+    assert!(mouse.just_pressed.is_empty() && mouse.wheel == (0., 0.));
+    assert!(h.library.is_none() && !h.inspector.settings && !h.jump_pending);
+    assert_eq!(h.rotor_menu, Some(draft));
+    keys.pressed.extend([KeyD, Space]);
+    assert!(h.rotor_key(Escape, false)?);
+    input.route(Some(h), &outside, &mut keys, &mut mouse);
+    assert!(input.accepts_raw_motion() && keys.pressed.is_empty());
+    assert!(h.captured && h.rotor_menu.is_none());
+    Ok(())
+}
+
+fn check_dismantle(h: &mut Workshop, eye: DVec3, mount: DVec3) -> GameResult {
+    h.brush.tool = Tool::Build;
+    h.brush.removing = true;
+    let (_, axis) = head(h);
+    let (target, hit) = h.hit().unwrap();
+    assert_eq!(target.id, axis.head);
+    assert!(matches!(hit.target, HitTarget::Part(_)));
+    assert!(!h.rotor_key(KeyCode::KeyE, false)?);
+    for id in [axis.head, axis.base] {
+        if id == axis.base {
+            h.set_view(eye, mount);
+            let start = h.tick;
+            assert!(h.rotor_key(KeyCode::KeyE, false)?);
+            h.click_ui("rotor/plus".into())?;
+            h.click_ui("rotor/reverse".into())?;
+            assert_eq!(h.tick, start);
+            h.click_ui("rotor/apply".into())?;
+            assert_eq!(h.tick, start + 1);
+            let (_, result) = head(h);
+            assert_eq!((result.powered, result.target_rpm), (false, -16));
+            assert!((result.rpm - axis.rpm).abs() < 1e-8);
+        }
+        h.begin_input(h.tick + 1)?;
+        let remove = h.part_aim().unwrap().command.unwrap();
+        assert_eq!((remove.target, remove.action), (id, Action::Dismantle));
+        h.submit_part(Ok(remove))?;
+        if id == axis.base {
+            assert!(h.rotor_key(KeyCode::KeyE, false)?);
+            assert_eq!(h.rotor_menu.unwrap().live.head, axis.head);
+            h.click_ui("rotor/on".into())?;
+            h.click_control("rotor/apply".into());
+        }
+        h.advance(h.tick + Action::Dismantle.duration())?;
+    }
+    assert!(h.captured && h.rotor_menu.is_none());
+    assert!(h.deck().rotor(axis.key).is_none());
+    h.apply_ui()?;
+    assert!(h.pending_rotor.is_none());
+    Ok(())
 }
 
 pub(super) fn replay(
@@ -37,8 +162,68 @@ pub(super) fn replay(
     h.brush.tool = Tool::Hand;
     h.set_view(view, center);
     assert_eq!(h.hit().unwrap().0.id, axis.head);
-    h.control_rotor(rotor::Action::Power)?;
+    for key in [
+        KeyCode::KeyM,
+        KeyCode::KeyN,
+        KeyCode::Digit0,
+        KeyCode::ArrowLeft,
+        KeyCode::ArrowRight,
+    ] {
+        assert!(!h.rotor_key(key, false)?);
+    }
+    check_modal_input(h)?;
+    assert_eq!(h.brush.tool, Tool::Hand);
+    assert!(h.rotor_key(KeyCode::KeyE, false)?);
+    assert!(!h.captured && !h.jump_pending);
+    draw(h, "")?;
+    h.click_ui("rotor/plus".into())?;
+    h.click_ui("rotor/reverse".into())?;
+    assert_eq!(h.rotor_menu.unwrap().target(), -16);
+    draw(h, "")?;
+    check_menu(h);
+    assert!(h.rotor_key(KeyCode::Tab, false)?);
+    assert!(h.rotor_key(KeyCode::Escape, false)?);
+    assert!(h.captured && h.rotor_menu.is_none());
+    assert_eq!(head(h).1, axis);
+    assert!(h.rotor_key(KeyCode::KeyE, false)?);
+    draw(h, "")?;
+    h.click_ui("rotor/on".into())?;
+    h.click_ui("rotor/cancel".into())?;
+    assert!(h.captured && h.rotor_menu.is_none());
+    assert_eq!(head(h).1, axis);
+    h.brush.tool = Tool::Build;
+    check_modal_input(h)?;
+    assert_eq!(h.brush.tool, Tool::Build);
+    assert!(h.rotor_key(KeyCode::KeyE, false)?);
+    draw(h, "")?;
+    h.click_ui("rotor/on".into())?;
+    h.click_control("rotor/apply".into());
+    h.window_event(&WindowEvent::Focused(false));
+    h.window_event(&WindowEvent::Focused(true));
+    h.apply_ui()?;
+    assert!(!h.captured && h.rotor_menu.is_none());
+    assert_eq!(h.brush.tool, Tool::Build);
+    assert_eq!(head(h).1, axis);
+    h.grab(true)?;
+    h.brush.tool = Tool::Hand;
+    assert!(h.rotor_key(KeyCode::KeyE, false)?);
+    draw(h, "")?;
+    h.click_ui("rotor/on".into())?;
+    draw(h, "rotor-settings")?;
+    assert_eq!(head(h).1, axis);
+    h.click_ui("rotor/apply".into())?;
+    assert!(h.captured && h.rotor_menu.is_none());
+    assert!(h.rotor_key(KeyCode::KeyE, false)?);
+    let initial = h.rotor_menu.unwrap().live;
+    draw(h, "")?;
+    h.click_ui("rotor/minus".into())?;
+    h.click_ui("rotor/reverse".into())?;
     h.advance(h.tick + 24)?;
+    let menu = h.rotor_menu.unwrap();
+    assert_eq!(menu.live, head(h).1);
+    assert!(menu.live.angle > initial.angle);
+    assert_eq!((menu.live.target_rpm, menu.target()), (15, -14));
+    assert!(h.rotor_key(KeyCode::Escape, false)?);
     draw(h, "rotor-running")?;
     let (disc, running) = head(h);
     assert!((running.rpm - 15.).abs() <= 1e-8 && running.angle.sin().abs() > 0.5);
@@ -58,7 +243,11 @@ pub(super) fn replay(
     let low = seat + DVec3::new(1.08, -1.54, 0.47);
     h.set_view(low, seat - DVec3::Y * 0.25 + DVec3::Z * 0.0625);
     assert_eq!(h.hit().unwrap().1.target, HitTarget::Part(axis.key));
-    h.control_rotor(rotor::Action::Power)?;
+    assert!(h.rotor_key(KeyCode::KeyE, false)?);
+    draw(h, "rotor-telemetry")?;
+    h.click_ui("rotor/off".into())?;
+    h.click_ui("rotor/apply".into())?;
+    assert!(h.captured && h.rotor_menu.is_none());
     h.advance(h.tick + 12)?;
     let (_, off) = head(h);
     assert!(!off.powered && off.power_w == 0.);
@@ -71,5 +260,5 @@ pub(super) fn replay(
     );
     draw(h, "rotor-payload")?;
     println!("shaft empty={running:?} loaded={loaded:?} coast={off:?}");
-    Ok(())
+    check_dismantle(h, low, seat - DVec3::Y * 0.25 + DVec3::Z * 0.0625)
 }

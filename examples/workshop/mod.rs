@@ -279,7 +279,8 @@ struct Workshop {
     catalog: Option<fittings::Catalog>,
     parts: fittings::PartTool,
     part_press: Option<build::PartPress>,
-    pending_rotor: Option<crate::logic::RotorState>,
+    pending_rotor: Option<(SpatialId, crate::logic::RotorCommand)>,
+    rotor_menu: Option<rotor::Settings>,
     library: Option<panel::Library>,
     guides: Option<overlay::Cache>,
     driver: Driver,
@@ -387,6 +388,7 @@ impl Workshop {
             parts: fittings::PartTool::default(),
             part_press: None,
             pending_rotor: None,
+            rotor_menu: None,
             library: None,
             guides: None,
             driver,
@@ -441,9 +443,10 @@ impl Workshop {
     }
 
     fn press_key(&mut self, ctx: &Context, key: KeyCode, repeat: bool) -> GameResult {
-        let rotor_action = rotor::Action::key(key, repeat);
+        if self.rotor_key(key, repeat)? {
+            return Ok(());
+        }
         if repeat
-            && rotor_action.is_none()
             && !(self.library.is_some()
                 && matches!(
                     key,
@@ -462,11 +465,6 @@ impl Workshop {
             && self.library_key(library, key)?
         {
             return Ok(());
-        }
-        if let Some(action) = rotor_action
-            && self.rotor_enabled()
-        {
-            return self.control_rotor(action);
         }
         if self.brush.placing_voxels()
             && matches!(key, KeyCode::KeyR | KeyCode::KeyX | KeyCode::KeyG)
@@ -489,7 +487,7 @@ impl Workshop {
             KeyCode::Tab if self.captured && self.brush.tool == Tool::Build => {
                 self.grab(false)?;
                 self.library = Some(panel::Library::Quick(self.brush.item));
-                self.refresh_library()?;
+                self.refresh_overlay()?;
             }
             KeyCode::Tab if !self.captured && self.library.is_none() => self.browse()?,
             KeyCode::KeyB if self.library.is_none() => self.activate_tool(Tool::Build)?,
@@ -771,9 +769,9 @@ impl Workshop {
         self.replay_tick(tick, None).map(|_| ())
     }
 
-    fn install(&mut self, states: Vec<SpatialSnapshot>) {
+    fn install(&mut self, states: Vec<SpatialSnapshot>) -> GameResult {
         self.tick = states[0].tick;
-        self.reconcile_rotor(&states);
+        self.reconcile_rotor(&states)?;
         self.brush.physical_tools = states[0].player.is_some();
         if let Some(player) = states[0].player
             && player.flight_blocked()
@@ -803,6 +801,7 @@ impl Workshop {
         }
         self.inspector.reconcile(&self.states, &states);
         self.states = states;
+        Ok(())
     }
 
     // Selection previews may be drawn at S before the button is released at S.
@@ -812,7 +811,7 @@ impl Workshop {
         };
         let message = self.weld_feedback.advance(world, tick)?;
         let states = world.snapshots();
-        self.install(states);
+        self.install(states)?;
         self.tick = tick;
         if let Some(text) = message {
             self.notice = Some((tick + 80, text));
@@ -836,7 +835,7 @@ impl Workshop {
         let weld = matches!(command, Some(crate::logic::Command::Weld(_)));
         let mut report = world.step_commands(command).map_err(BootError::Generic)?;
         let states = world.snapshots();
-        self.install(states);
+        self.install(states)?;
         if let Some(text) = self.weld_feedback.settle(&report.outcomes).or(skipped) {
             self.notice = Some((tick + 80, text));
         }
@@ -1032,9 +1031,11 @@ impl Workshop {
                 (true, None, _) if self.captured => Some("超出操作范围".into()),
                 _ => label.map(str::to_owned),
             };
-            let hint = self.rotor_hint(target, hit, hint);
             let hint = weld.map(|aim| aim.message().into()).or(hint);
-            let state = panel::State::new(self, preview, editable, hint, sample, aiming_part);
+            let mut state = panel::State::new(self, preview, editable, hint, sample, aiming_part);
+            if self.rotor_enabled() {
+                state.rotor_target = hit.and_then(|h| rotor::aimed(target, h.target));
+            }
             (previews, grid, part, state)
         };
         let reading = self.meter.as_ref().map(|m| m.reading);
@@ -1146,7 +1147,7 @@ impl EventHandler for Workshop {
         if let Driver::Live(live) = &mut self.driver
             && let Some(publication) = live.poll().map_err(BootError::Generic)?
         {
-            self.install(publication.snapshot);
+            self.install(publication.snapshot)?;
             for receipt in publication.receipts {
                 let feedback = self.weld_feedback.receive(receipt.transaction);
                 match (receipt.accepted, feedback) {
@@ -1202,6 +1203,7 @@ impl EventHandler for Workshop {
             self.jump_pending = false;
             self.library = None;
             self.inspector.settings = false;
+            self.rotor_menu = None;
             self.grab(false)?;
         }
         Ok(())
@@ -1233,7 +1235,7 @@ impl EventHandler for Workshop {
         _: f32,
         _: f32,
     ) -> GameResult {
-        if self.inspector.settings || self.library.is_some() {
+        if self.inspector.settings || self.library.is_some() || self.rotor_menu.is_some() {
             return Ok(());
         }
         if self.captured && button == MouseButton::Middle {

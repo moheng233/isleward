@@ -230,7 +230,12 @@ fn gear<'a>(s: &State, art: &'a art::Art) -> View<'a> {
         (Tool::Hand, Icon::Hand, "空手", None),
         (Tool::Build, Icon::Cube, "建造", Some("B")),
         (Tool::Gravity, Icon::Magnet, "引力", Some("Q")),
-        (Tool::Weld, Icon::Weld, "焊接", Some("E")),
+        (
+            Tool::Weld,
+            Icon::Weld,
+            "焊接",
+            s.rotor_target.is_none().then_some("E"),
+        ),
     ] {
         if !s.physical_tools && matches!(tool, Tool::Gravity | Tool::Weld) {
             continue;
@@ -585,6 +590,9 @@ pub(super) fn view<'a>(
                 .padding([9, 16])
                 .style(surface),
         );
+    }
+    if let Some(axis) = s.rotor_target {
+        bottom = bottom.push(super::motor::prompt(axis));
     }
     if s.captured {
         bottom = bottom.push(help(s));

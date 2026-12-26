@@ -175,3 +175,59 @@ fn invalid_controls_do_not_charge_publish_or_advance() {
     assert_eq!(bench.snapshots().len(), 2);
     assert_eq!(bench.step(bench.input()).unwrap().tick, before.tick + 1);
 }
+
+#[test]
+fn swaps_under_power_and_repeated_detach_keep_each_published_tick_consistent() {
+    let mut bench = Bench::new().unwrap();
+    let mut input = bench.input();
+    let mut last = bench.step(input).unwrap();
+    let base = bench.snapshots();
+    let mut previous = None;
+    for (speed, cargo, kg) in [
+        (30, Cargo::Timber, 70.3125),
+        (-30, Cargo::Steel, 421.875),
+        (7, Cargo::Timber, 70.3125),
+        (-13, Cargo::Steel, 421.875),
+    ] {
+        input.rpm = speed;
+        input.cargo = Some(cargo);
+        input.coupling = Coupling::Motor;
+        input.powered = true;
+        let mut current = None;
+        for i in 0..720 {
+            let m = bench.step(input).unwrap();
+            assert_eq!(m.tick, last.tick + 1);
+            assert!((0.0..=1800.).contains(&m.power_w));
+            near(m.energy_j - last.energy_j, m.power_w / 60.);
+            near(m.payload_kg, kg);
+            assert!(m.torque_nm.abs() <= 360. + 1e-10);
+            let states = bench.snapshots();
+            assert_eq!(states.len(), 3);
+            assert_eq!((states[0].id, states[1].id), (base[0].id, base[1].id));
+            assert!(states.iter().all(|s| s.tick == m.tick));
+            assert_ne!(Some(states[2].id), previous);
+            assert_eq!(states[2].id, *current.get_or_insert(states[2].id));
+            if i >= 660 {
+                near(m.rpm, f64::from(speed));
+                near(m.load_n, (676.171875 + kg) * 9.81);
+                near(states[2].angular.z, f64::from(speed) * TAU / 60.);
+                near(states[2].linear.length(), 0.);
+                near(states[2].pose.translation.z, 1.);
+            }
+            last = m;
+        }
+        previous = current;
+        input.coupling = Coupling::Free;
+        input.powered = false;
+        for _ in 0..240 {
+            let m = bench.step(input).unwrap();
+            near(m.load_n, 0.);
+            near(m.energy_j, last.energy_j);
+            last = m;
+        }
+        near(last.rpm, 0.);
+        input.coupling = Coupling::Bearing;
+        last = bench.step(input).unwrap();
+        near(last.load_n, (676.171875 + kg) * 9.81);
+    }
+}

@@ -2,12 +2,17 @@ use glam::{DQuat, DVec3, IVec3};
 use isleward::{
     logic::{
         Control, LogicWorld, ObjectCommand, ObjectCopy, Pose, StructureCommand, WorkshopControl,
+        realtime::Realtime,
     },
     part::{PartId, PartType},
     placement::Action,
     scenes::{forest, yard},
 };
-use std::time::Instant;
+use std::{
+    collections::VecDeque,
+    thread,
+    time::{Duration, Instant},
+};
 
 const PERIOD: usize = 15;
 const LAST: usize = 24 * PERIOD;
@@ -38,6 +43,91 @@ fn summary(stage: &str, times: &[f64]) {
         p(100),
         n as f64 * 1000. / total
     );
+}
+
+fn live(world: LogicWorld, sample: ObjectCopy, origin: DVec3, aligned: bool) -> Result<(), String> {
+    let first = world.next_tick();
+    let mut host = Realtime::start_scene(world);
+    let start = Instant::now();
+    let mut movement = VecDeque::<(DVec3, u64, Instant)>::new();
+    let mut requests = VecDeque::<(u64, Instant)>::new();
+    let mut actions = [
+        (60, -DVec3::X),
+        (72, DVec3::ZERO),
+        (90, DVec3::X),
+        (102, DVec3::ZERO),
+        (120, -DVec3::X),
+        (132, DVec3::ZERO),
+    ]
+    .into_iter()
+    .peekable();
+    let mut copies = 25;
+    let mut accepted = 0;
+    loop {
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err("实时落箱超时".into());
+        }
+        let Some(update) = host.poll()? else {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        let state = &update.snapshot[0];
+        let tick = state.tick - first;
+        let player = state.player.unwrap();
+        if let Some(&(v, at, sent)) = movement.front()
+            && player.velocity == v
+        {
+            println!(
+                "live movement={v:?} ticks={} ms={:.2}",
+                tick - at,
+                sent.elapsed().as_secs_f64() * 1000.
+            );
+            movement.pop_front();
+        }
+        for receipt in update.receipts {
+            assert_eq!(receipt.accepted?, 1);
+            let (at, sent) = requests.pop_front().unwrap();
+            println!(
+                "live copy={} ticks={} ms={:.2}",
+                26 + accepted,
+                receipt.tick - first - at,
+                sent.elapsed().as_secs_f64() * 1000.
+            );
+            accepted += 1;
+        }
+        assert_eq!(update.snapshot.len(), 27 + accepted);
+        if let Some((_, direction)) = actions.next_if(|(at, _)| tick >= *at) {
+            let sent = Instant::now();
+            host.workshop_control(WorkshopControl {
+                movement: Control {
+                    direction,
+                    ..Control::default()
+                },
+                ..WorkshopControl::default()
+            })?;
+            movement.push_back((3.5 * direction, tick, sent));
+            if direction != DVec3::ZERO {
+                assert!(host.submit(command(sample, copies, origin, aligned))?);
+                requests.push_back((tick, sent));
+                copies += 1;
+            }
+        }
+        if tick >= 180 {
+            println!(
+                "live ticks={tick} ups={:.2} accepted={accepted} pending_inputs={}",
+                tick as f64 / start.elapsed().as_secs_f64(),
+                movement.len()
+            );
+            if accepted != 3
+                || !movement.is_empty()
+                || !player.flying()
+                || player.velocity != DVec3::ZERO
+            {
+                return Err("实时移动、松键或复制未完成".into());
+            }
+            return Ok(());
+        }
+    }
 }
 
 fn main() -> Result<(), String> {
@@ -141,5 +231,8 @@ fn main() -> Result<(), String> {
     summary("move", &times[LAST - 6..LAST + 6]);
     summary("tail", &times[LAST..]);
     summary("all", &times);
+    if std::env::args().any(|a| a == "--live") {
+        live(world, sample, origin, aligned)?;
+    }
     Ok(())
 }

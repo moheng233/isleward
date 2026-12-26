@@ -15,8 +15,8 @@ mod topology;
 mod traverse;
 mod world;
 
-use report::{Case, Checks, Tier};
 pub use report::replay::{Replay, ReplayFrame, replay};
+use report::{Case, Checks, Tier};
 use world::{cube, once};
 
 pub fn run(

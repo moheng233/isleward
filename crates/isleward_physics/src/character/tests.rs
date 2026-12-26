@@ -116,6 +116,69 @@ fn correction_requeries_unvisited_shapes_and_bodies_in_original_order() {
 }
 
 #[test]
+fn capsule_sees_the_union_normal_at_box_and_hull_seams_but_not_real_lips() {
+    let x = DVec3::X;
+    let y = DVec3::Y;
+    let z = DVec3::Z;
+    for slope in [false, true] {
+        let (mut base, point, n) = if slope {
+            (slope_45(), -1.5 * x + 0.5 * z, (z - x).normalize())
+        } else {
+            (box_body(1, -x - y - z, x + y, 0., true), DVec3::ZERO, z)
+        };
+        let half = |side: f64| {
+            let mut c = base.colliders[0].clone();
+            c.min.y += side;
+            c.max.y += side;
+            if let Some(h) = &mut c.hull {
+                for p in &mut Arc::make_mut(h).vertices {
+                    p.y += side;
+                }
+            }
+            c
+        };
+        let tiles = [half(-1.), half(1.)];
+        for offset in [-0.0625, 0.0625] {
+            let start = point + (RADIUS - 0.015) * n + offset * y - RADIUS * z;
+            for open in [true, false] {
+                for reverse in [false, true] {
+                    let mut pieces = if open {
+                        vec![tiles[usize::from(offset < 0.)].clone()]
+                    } else {
+                        tiles.to_vec()
+                    };
+                    if reverse {
+                        pieces.reverse();
+                    }
+                    base.colliders = pieces.into();
+                    let mut actor = Character::new(start);
+                    actor.velocity = -4. * n;
+                    let bodies = std::slice::from_mut(&mut base);
+                    let mut tree = BroadPhase::default();
+                    tree.sync(bodies, 0.);
+                    let mut sweep = Sweep::new(&mut tree, 0.);
+                    actor.resolve(&mut sweep, bodies, 0.);
+                    let expected = if open {
+                        start + RADIUS * z - point
+                    } else {
+                        (RADIUS - 0.015) * n
+                    };
+                    let normal = expected.normalize();
+                    let velocity = -4. * n + 4. * n.dot(normal) * normal;
+                    let feet = start + normal * (RADIUS + SKIN - expected.length());
+                    assert!(
+                        actor.velocity.distance(velocity) < 1e-10,
+                        "{slope} {offset} {open} {reverse}: {:?} vs {velocity:?}",
+                        actor.velocity
+                    );
+                    assert!(actor.feet.distance(feet) < 1e-10);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_distant_high_speed_body_still_controls_the_original_substep_limit() {
     let mut body = floor();
     body.pose.translation = DVec3::Y * 1000.;

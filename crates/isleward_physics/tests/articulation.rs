@@ -80,6 +80,30 @@ fn coax(count: u64) -> Vec<Joint> {
         .collect()
 }
 
+#[test]
+fn an_idle_hinge_under_a_turning_stage_transmits_load_at_its_stop() {
+    let island = base(DQuat::IDENTITY, O, vec![]);
+    let mut joints = coax(1);
+    let mut arm = joint(3, 2. * X, Z, 2. * X + Y, DVec3::splat(0.5), 6.);
+    arm.mount.limits = Some([0., 1.]);
+    joints.push(arm);
+    let mut rig = Articulation::new(1, joints).unwrap();
+    let mut input = vec![command(2, 0., 1., 0., 0.), command(3, 0., 0., 0., 0.)];
+    for tick in 1..=60 {
+        let out = rig.step(&island, &input, O).unwrap();
+        near(out.axes[0].state.angle, tick as f64 * DT);
+        near(out.axes[0].state.speed, 1.);
+        near(out.axes[1].state.angle, 0.);
+        near(out.axes[1].state.speed, 0.);
+        assert_eq!(out.limits.len(), 1);
+        assert_eq!(out.limits[0].id, 3);
+        near(out.limits[0].impulse, 12. * DT);
+        near(out.impact_j, 0.);
+        near(out.on_root.angular.z, 0.);
+        input = replay(&out, 0., 0.);
+    }
+}
+
 fn barrel() -> Vec<Joint> {
     vec![
         joint(2, O, Z, -3. * Z, DVec3::splat(0.5), 6.),

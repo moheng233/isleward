@@ -666,6 +666,36 @@ fn spinning_arm(limits: Option<[f64; 2]>, side: f64) -> Ship {
 }
 
 #[test]
+fn a_radial_bulkhead_supports_the_turning_load_without_a_new_hit() {
+    let mut b = hull();
+    b.angular = Z;
+    b.colliders = vec![Collider::cuboid(
+        DVec3::new(2.5, 0.8, -0.1),
+        DVec3::new(2.6, 1.2, 0.1),
+    )]
+    .into();
+    let mut arm = rotor(2, 1, 2. * X + Y);
+    arm.mount.pivot = 2. * X;
+    let mut s = ship(b, vec![arm]);
+    s.begin(stamp(0)).unwrap();
+    let out = s.advance(&[(2, OFF)]).unwrap();
+    assert!(!out.contacts.is_empty());
+    let mut torque = 0.;
+    for c in &out.contacts {
+        near(c.time, 0.);
+        vec_near(c.normal, -X);
+        torque += (c.point - 2. * X)
+            .cross(c.normal * c.normal_impulse + c.friction_impulse)
+            .z;
+    }
+    near(torque, 6. * DT);
+    near(out.axes[0].state.speed, 0.);
+    near(out.impact_j, 0.);
+    s.begin(stamp(1)).unwrap();
+    vec_near(s.hull().angular, Z);
+}
+
+#[test]
 fn centrifugal_load_starts_an_idle_joint_even_at_zero_relative_speed() {
     for side in [-1., 1.] {
         let mut s = spinning_arm(None, side);

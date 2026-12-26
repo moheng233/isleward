@@ -85,13 +85,13 @@ impl Path<'_> {
     }
 
     // 先证实会穿面，再回到零间隙。把舍入带边缘直接当成碰点会放大近切冲量。
-    fn crossing(&self, p: Pair, mut lo: f64, mut hi: f64) -> f64 {
+    fn crossing(&self, p: Pair, mut lo: f64, mut hi: f64, floor: f64) -> f64 {
         loop {
             let mid = 0.5 * (lo + hi);
             if mid == lo || mid == hi {
                 return lo;
             }
-            if self.plane(p, mid).gap > 0. {
+            if self.plane(p, mid).gap > floor {
                 lo = mid;
             } else {
                 hi = mid;
@@ -130,7 +130,12 @@ impl Path<'_> {
         let left = Shape::new(Pose::IDENTITY, &self.left[p.ca]);
         let right = &self.right[p.cb];
         let bounds = Aabb::from(right);
-        let tol = self.roundoff(p);
+        let roundoff = self.roundoff(p);
+        // 段初接触已通过穿入检查。仅在尚未分离时以原深度为界，避免把零时刻本身报成再撞。
+        let mut floor = self.plane(p, 0.).gap.min(0.);
+        if floor < -PENETRATION_M {
+            return Err(Error::Interference);
+        }
         let mut work = vec![(0., until)];
         let mut separated = 0.;
         let mut witness = None;
@@ -146,10 +151,12 @@ impl Path<'_> {
             let pb = contact::separation(&left, &b);
             if pa.gap > 0. {
                 separated = lo;
-                if pa.gap > tol {
+                floor = 0.;
+                if pa.gap > roundoff {
                     witness.get_or_insert(lo);
                 }
             }
+            let tol = (roundoff - floor).min(PENETRATION_M);
             // 同一固定轴两端间隙的线性插值，减 A t(Δt−t)/2，给出区间内所有点的下界。
             let safe = |axis| {
                 let x = left.gap_on(&a, axis) + tol;
@@ -171,7 +178,7 @@ impl Path<'_> {
             if close || (exhausted && pb.gap.min(pa.gap) < -tol) {
                 return Ok(Some(Crossing {
                     pair: p,
-                    fraction: self.crossing(p, separated, hi),
+                    fraction: self.crossing(p, separated, hi, floor),
                     witness,
                 }));
             }

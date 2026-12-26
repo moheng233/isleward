@@ -19,6 +19,10 @@ const _: () = {
     }
 };
 
+pub(crate) fn summary_word(slot: u8) -> u32 {
+    VALID | (u32::from(slot) << MATERIAL_SHIFT)
+}
+
 #[cfg(test)]
 pub const fn geometry(word: u32) -> u32 {
     word & GEOMETRY_MASK

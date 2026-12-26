@@ -281,11 +281,24 @@ pub(super) fn append(
     config: TreeConfig,
     pieces: &mut Vec<PieceTransform>,
 ) -> Result<(DVec3, DVec3), String> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = -min;
+    append_bounded(config, pieces, |lo, hi| {
+        min = min.min(lo);
+        max = max.max(hi);
+    })?;
+    let margin = DVec3::splat(0.001);
+    Ok((min.as_dvec3() - margin, max.as_dvec3() + margin))
+}
+
+pub(super) fn append_bounded(
+    config: TreeConfig,
+    pieces: &mut Vec<PieceTransform>,
+    mut bounds: impl FnMut(Vec3, Vec3),
+) -> Result<(), String> {
     let shape = config.shape()?;
     let bark = linear(config.bark);
     let foliage = linear(config.foliage);
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = -min;
     let mut add = |origin: Vec3, basis: Mat3, tint: Vec3, stem: bool| {
         let z = if stem {
             basis.z_axis * 0.5
@@ -294,8 +307,7 @@ pub(super) fn append(
         };
         let center = if stem { origin + z } else { origin };
         let extent = (basis.x_axis * basis.x_axis + basis.y_axis * basis.y_axis).sqrt() + z.abs();
-        min = min.min(center - extent);
-        max = max.max(center + extent);
+        bounds(center - extent, center + extent);
         pieces.push(PieceTransform {
             origin: origin.to_array(),
             axes: basis.to_cols_array_2d(),
@@ -328,8 +340,7 @@ pub(super) fn append(
             false,
         );
     }
-    let margin = DVec3::splat(0.001);
-    Ok((min.as_dvec3() - margin, max.as_dvec3() + margin))
+    Ok(())
 }
 
 #[cfg(test)]

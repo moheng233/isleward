@@ -17,6 +17,10 @@ use winit::event::{
 };
 use winit::keyboard::ModifiersState;
 
+#[cfg(feature = "scenes")]
+#[path = "iced_overlay/models.rs"]
+mod models;
+
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 320;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;

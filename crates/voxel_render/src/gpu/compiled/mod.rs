@@ -21,6 +21,7 @@ use super::{GBuffer, material::Material, scene_shared::mesh::MeshCompiler};
 pub use build::StreamPlan;
 use build::{BuildContext, DrawPageKey, PendingPage, ResidentPage, Workspace};
 pub use draw::PreviewParent;
+pub(crate) use draw::model;
 use draw::{Draw, EntityDraw, FrameTransform};
 
 const GEOMETRY_BUDGET: u64 = 256 << 20;

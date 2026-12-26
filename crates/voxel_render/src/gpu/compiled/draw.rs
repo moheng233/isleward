@@ -21,6 +21,7 @@ use crate::{
 mod frustum;
 #[cfg(test)]
 mod frustum_tests;
+pub(crate) mod model;
 mod packet;
 pub(super) use packet::pack;
 #[cfg(test)]
@@ -35,6 +36,8 @@ const TRANSFORM_BANK_BYTES: u64 = 64 << 10;
 const TEMPLATE_LUT_WORDS: usize = TEMPLATE_SHAPES * TRIANGLES_PER_CELL;
 const COMPACT_WGSL: &str = include_str!("draw/compact.wgsl");
 const PULL_WGSL: &str = include_str!("draw/pull.wgsl");
+const TEMPLATE_VERTEX: &str = "vs_template";
+const TEMPLATE_VERTICES: u32 = 3;
 
 #[derive(Debug)]
 pub(super) struct DrawError(String);
@@ -794,6 +797,10 @@ fn pull_shader_source() -> String {
     source
 }
 
+fn template_index(shape: usize, triangle: usize) -> usize {
+    shape + TEMPLATE_SHAPES * triangle
+}
+
 /// Only the fixed canonical shape library (4 KiB), never per-scene vertices or indices.
 fn template_lut() -> Result<[u32; TEMPLATE_LUT_WORDS], DrawError> {
     let mut lut = [0; TEMPLATE_LUT_WORDS];
@@ -827,37 +834,37 @@ fn template_lut() -> Result<[u32; TEMPLATE_LUT_WORDS], DrawError> {
                 }
                 word |= ((n as i32 + 1) as u32) << (9 + axis * 2);
             }
-            lut[shape + TEMPLATE_SHAPES * tri_index] = word;
+            lut[template_index(shape, tri_index)] = word;
         }
     }
     Ok(lut)
 }
 
-fn pipelines(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RasterMode {
+    Fill,
+    PolygonLine,
+    LineList,
+}
+
+fn pipeline_factory<const N: usize>(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    bucket: Option<Bucket>,
-) -> Pipelines {
-    let wire = bucket.is_none();
-    let fill = match bucket {
-        Some(Bucket::Simple) => "fs_simple",
-        Some(Bucket::Extended) => "fs_extended",
-        None => "",
-    };
-    let native_line = wire
-        && device
-            .features()
-            .contains(wgpu::Features::POLYGON_MODE_LINE);
-    let fallback_line = wire && !native_line;
-    let targets = COLOR_FORMATS.map(|format| {
+    formats: [wgpu::TextureFormat; N],
+    mode: RasterMode,
+) -> impl Fn(&str, &str, &str) -> wgpu::RenderPipeline {
+    let wire = mode != RasterMode::Fill;
+    let native_line = mode == RasterMode::PolygonLine;
+    let fallback_line = mode == RasterMode::LineList;
+    let targets = formats.map(|format| {
         Some(wgpu::ColorTargetState {
             format,
             blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         })
     });
-    let make = |label, vertex, fragment| {
+    move |label, vertex, fragment| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(layout),
@@ -903,7 +910,33 @@ fn pipelines(
             multiview_mask: None,
             cache: None,
         })
+    }
+}
+
+fn pipelines(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    bucket: Option<Bucket>,
+) -> Pipelines {
+    let wire = bucket.is_none();
+    let fill = match bucket {
+        Some(Bucket::Simple) => "fs_simple",
+        Some(Bucket::Extended) => "fs_extended",
+        None => "",
     };
+    let mode = if !wire {
+        RasterMode::Fill
+    } else if device
+        .features()
+        .contains(wgpu::Features::POLYGON_MODE_LINE)
+    {
+        RasterMode::PolygonLine
+    } else {
+        RasterMode::LineList
+    };
+    let fallback_line = mode == RasterMode::LineList;
+    let make = pipeline_factory(device, layout, shader, COLOR_FORMATS, mode);
     Pipelines {
         quad: make(
             if wire {
@@ -927,12 +960,12 @@ fn pipelines(
             if fallback_line {
                 "vs_template_edges"
             } else {
-                "vs_template"
+                TEMPLATE_VERTEX
             },
             if wire { "fs_template_wire" } else { fill },
         ),
         quad_vertices: if fallback_line { 12 } else { 6 },
-        template_vertices: if fallback_line { 6 } else { 3 },
+        template_vertices: if fallback_line { 6 } else { TEMPLATE_VERTICES },
     }
 }
 

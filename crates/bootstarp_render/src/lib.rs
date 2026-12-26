@@ -43,6 +43,7 @@ pub mod error;
 pub mod event;
 pub mod graphics;
 pub mod input;
+pub mod model;
 pub mod profile;
 pub mod scene;
 pub mod time;

@@ -34,7 +34,7 @@ impl PreviewPipeline {
         if let Some((_, layout)) = &palette {
             layouts.push(Some(layout));
         }
-        let pipeline = create_pipeline(device, &layouts, encoding, target);
+        let pipeline = create_pipeline(device, &layouts, encoding, &target);
         Some(Self { pipeline, palette })
     }
 

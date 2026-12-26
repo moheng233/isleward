@@ -1,6 +1,8 @@
 use glam::{DVec3, IVec3};
-use isleward_logic::part::{PartChange, PartInstance, PartKey, PartType, PartVersion};
-use part_render::{Instance, Instances, Mesh, PartPipeline, PieceEncoding, PieceVertex, Vertex};
+use isleward_logic::part::{PartChange, PartInstance, PartKey, PartType, PartVersion, TreeConfig};
+use part_render::{
+    Instance, Instances, Mesh, PartPipeline, PieceEncoding, PieceTransform, PieceVertex, Vertex,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -94,6 +96,26 @@ enum Layout {
 }
 
 impl Layout {
+    fn upload(
+        &self,
+        device: &wgpu::Device,
+        pipeline: &PartPipeline,
+        data: &[Instance],
+        pieces: &[PieceTransform],
+    ) -> Result<Instances, String> {
+        match self {
+            Self::Rigid { .. } => Instances::new(device, data),
+            Self::Tree(encoding) => Instances::segmented_with_encoding(
+                device,
+                pipeline,
+                data,
+                tree::PIECES as u32,
+                pieces,
+                *encoding,
+            ),
+        }
+    }
+
     fn encoding(&self) -> Option<PieceEncoding> {
         match self {
             Self::Rigid { .. } => None,
@@ -214,6 +236,55 @@ impl Assets {
             .then_some(index)
     }
 
+    pub(super) fn model(
+        &self,
+        device: &wgpu::Device,
+        pipeline: &PartPipeline,
+        kind: &PartType,
+        orientation: voxel::Orientation,
+        tree: Option<TreeConfig>,
+    ) -> Result<(Mesh, Instances, Vec<DVec3>), String> {
+        let index = self
+            .mesh_index(kind)
+            .ok_or_else(|| format!("unregistered part model: {}", kind.name()))?;
+        let asset = &self.meshes[index];
+        let config = tree.or_else(|| kind.definition().default_tree_config());
+        let mut pieces = Vec::new();
+        let mut bounds = Vec::new();
+        match (&asset.layout, config) {
+            (Layout::Rigid { min, max }, None) => bounds.push((*min, *max)),
+            (Layout::Tree(_), Some(config)) => {
+                tree::append_bounded(config, &mut pieces, |lo, hi| {
+                    bounds.push((lo.as_dvec3(), hi.as_dvec3()));
+                })?
+            }
+            _ => {
+                return Err(format!(
+                    "incompatible part model configuration: {}",
+                    kind.name()
+                ));
+            }
+        }
+        let data = instance(IVec3::ZERO, orientation);
+        let instances = asset.layout.upload(device, pipeline, &[data], &pieces)?;
+        let error = instances.max_position_quantization_error(1.);
+        let axes = glam::DMat3::from_cols_array_2d(&data.axes.map(|v| v.map(f64::from)));
+        let mut points = Vec::with_capacity(bounds.len() * 8);
+        for (min, max) in bounds {
+            for i in 0..8 {
+                let corner = std::array::from_fn(|axis| {
+                    if i & (1 << axis) == 0 {
+                        min[axis] - error
+                    } else {
+                        max[axis] + error
+                    }
+                });
+                points.push(axes * DVec3::from_array(corner));
+            }
+        }
+        Ok((asset.levels[0].mesh.clone(), instances, points))
+    }
+
     fn page(&self, part: &PartInstance) -> Result<PageId, StageError> {
         let kind = part.kind();
         let index = self.mesh_index(kind).ok_or_else(|| {
@@ -278,17 +349,7 @@ impl Page {
                 part.attachment().orientation(),
             ));
         }
-        let instances = match asset.layout {
-            Layout::Rigid { .. } => Instances::new(device, &data)?,
-            Layout::Tree(encoding) => Instances::segmented_with_encoding(
-                device,
-                pipeline,
-                &data,
-                tree::PIECES as u32,
-                &pieces,
-                encoding,
-            )?,
-        };
+        let instances = asset.layout.upload(device, pipeline, &data, &pieces)?;
         // Unit piece bounds and signed-axis attachments preserve this per-axis error bound.
         let padding = DVec3::splat(instances.max_position_quantization_error(1.));
         Ok(Self {

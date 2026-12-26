@@ -194,6 +194,7 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a.into_iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
+#[derive(Clone)]
 pub struct Mesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -308,7 +309,7 @@ impl Instances {
         Self::segmented_with_layout(device, instances, piece_count, pieces, encoding, || {
             &pipeline
                 .segmented(encoding)
-                .get_or_init(|| SegmentedPipeline::new(device, &pipeline.parent_layout, encoding))
+                .get_or_init(|| SegmentedPipeline::new(device, pipeline, encoding))
                 .layout
         })
     }
@@ -484,15 +485,34 @@ fn upload_instances(
 pub struct PartPipeline {
     pipeline: wgpu::RenderPipeline,
     parent_layout: wgpu::BindGroupLayout,
+    target: Target,
     segmented_full: OnceLock<SegmentedPipeline>,
     segmented_compact: OnceLock<SegmentedPipeline>,
 }
 
 impl PartPipeline {
     pub fn new(device: &wgpu::Device, parent_layout: &wgpu::BindGroupLayout) -> Self {
+        Self::with_target(device, parent_layout, Target::Geometry)
+    }
+
+    pub fn for_model(
+        device: &wgpu::Device,
+        parent_layout: &wgpu::BindGroupLayout,
+        lighting: &str,
+    ) -> Self {
+        let shader = format!("{lighting}\n{}", include_str!("part_model.wgsl"));
+        Self::with_target(device, parent_layout, Target::Model(shader))
+    }
+
+    fn with_target(
+        device: &wgpu::Device,
+        parent_layout: &wgpu::BindGroupLayout,
+        target: Target,
+    ) -> Self {
         Self {
-            pipeline: create_pipeline(device, &[Some(parent_layout)], None, Target::Geometry),
+            pipeline: create_pipeline(device, &[Some(parent_layout)], None, &target),
             parent_layout: parent_layout.clone(),
+            target,
             segmented_full: OnceLock::new(),
             segmented_compact: OnceLock::new(),
         }
@@ -561,17 +581,13 @@ struct SegmentedPipeline {
 }
 
 impl SegmentedPipeline {
-    fn new(
-        device: &wgpu::Device,
-        parent_layout: &wgpu::BindGroupLayout,
-        encoding: PieceEncoding,
-    ) -> Self {
+    fn new(device: &wgpu::Device, base: &PartPipeline, encoding: PieceEncoding) -> Self {
         let layout = palette_layout(device, encoding);
         let pipeline = create_pipeline(
             device,
-            &[Some(parent_layout), Some(&layout)],
+            &[Some(&base.parent_layout), Some(&layout)],
             Some(encoding),
-            Target::Geometry,
+            &base.target,
         );
         Self { layout, pipeline }
     }
@@ -593,9 +609,9 @@ fn palette_layout(device: &wgpu::Device, encoding: PieceEncoding) -> wgpu::BindG
     })
 }
 
-#[derive(Clone, Copy)]
 enum Target {
     Geometry,
+    Model(String),
     Preview,
     Scan,
 }
@@ -604,7 +620,7 @@ fn create_pipeline(
     device: &wgpu::Device,
     bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
     encoding: Option<PieceEncoding>,
-    target: Target,
+    target: &Target,
 ) -> wgpu::RenderPipeline {
     let segmented_shader = encoding.map(|encoding| match encoding {
         PieceEncoding::Full => include_str!("part_segmented.wgsl"),
@@ -628,6 +644,7 @@ fn create_pipeline(
                 segmented_shader.unwrap_or_default(),
                 match target {
                     Target::Geometry => "",
+                    Target::Model(shader) => shader.as_str(),
                     Target::Preview => include_str!("part_preview.wgsl"),
                     Target::Scan => include_str!("part_scan.wgsl"),
                 },
@@ -657,6 +674,7 @@ fn create_pipeline(
     let preview_targets = [color_target(PreviewPipeline::COLOR_FORMAT)];
     let (vertex, fragment, targets): (_, _, &[_]) = match target {
         Target::Geometry => ("vs_part", "fs_part", &pipeline_targets),
+        Target::Model(_) => ("vs_part", "fs_model_part", &preview_targets),
         Target::Preview => ("vs_part", "fs_preview_part", &preview_targets),
         Target::Scan => ("vs_scan", "fs_scan", &preview_targets),
     };

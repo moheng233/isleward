@@ -23,15 +23,18 @@ impl<Message> shader::Program<Message> for Preview {
     }
 }
 
-struct Pipeline {
+pub(super) struct Blitter {
     render: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    bindings: HashMap<wgpu::TextureView, (wgpu::BindGroup, bool)>,
 }
 
-impl shader::Pipeline for Pipeline {
-    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+impl Blitter {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        blend: wgpu::BlendState,
+    ) -> Self {
         let module = device.create_shader_module(wgpu::include_wgsl!("texture.wgsl"));
         let render = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("bootstarp_ui.texture"),
@@ -51,7 +54,7 @@ impl shader::Pipeline for Pipeline {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -67,6 +70,42 @@ impl shader::Pipeline for Pipeline {
             layout: render.get_bind_group_layout(0),
             render,
             sampler,
+        }
+    }
+
+    pub(super) fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bootstarp_ui.texture"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, group: &wgpu::BindGroup) {
+        pass.set_pipeline(&self.render);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+struct Pipeline {
+    blitter: Blitter,
+    bindings: HashMap<wgpu::TextureView, (wgpu::BindGroup, bool)>,
+}
+
+impl shader::Pipeline for Pipeline {
+    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        Self {
+            blitter: Blitter::new(device, format, wgpu::BlendState::ALPHA_BLENDING),
             bindings: HashMap::new(),
         }
     }
@@ -87,30 +126,15 @@ impl shader::Primitive for Preview {
         _: &Rectangle,
         _: &shader::Viewport,
     ) {
-        let (_, used) = pipeline.bindings.entry(self.0.clone()).or_insert_with(|| {
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bootstarp_ui.texture"),
-                layout: &pipeline.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.0),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
-                    },
-                ],
-            });
-            (group, false)
-        });
+        let (_, used) = pipeline
+            .bindings
+            .entry(self.0.clone())
+            .or_insert_with(|| (pipeline.blitter.bind(device, &self.0), false));
         *used = true;
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        pass.set_pipeline(&pipeline.render);
-        pass.set_bind_group(0, &pipeline.bindings[&self.0].0, &[]);
-        pass.draw(0..3, 0..1);
+        pipeline.blitter.draw(pass, &pipeline.bindings[&self.0].0);
         true
     }
 }

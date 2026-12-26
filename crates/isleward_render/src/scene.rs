@@ -13,13 +13,14 @@ use render_view::{GBuffer, GeometryPass};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
 use voxel::ModelVersion;
 use voxel_render::gpu::compiled::{GpuScene, SceneEntity, StreamPlan};
 
+mod model;
 mod view;
 pub use view::{OverlayFrame, RenderView};
 
@@ -97,6 +98,8 @@ pub struct RenderScene {
     queue: wgpu::Queue,
     voxels: GpuScene,
     pipeline: Option<PartPipeline>,
+    voxel_models: OnceLock<voxel_render::VoxelModelPipeline>,
+    part_models: OnceLock<Arc<PartPipeline>>,
     assets: Assets,
     scans: Scans,
     active: BTreeMap<SpatialId, Resident>,
@@ -135,6 +138,8 @@ impl RenderScene {
             queue: queue.clone(),
             voxels,
             pipeline: None,
+            voxel_models: OnceLock::new(),
+            part_models: OnceLock::new(),
             assets: Assets::new(size),
             scans: Scans::default(),
             active: BTreeMap::new(),

@@ -63,7 +63,13 @@ fn linear_dispatch_keeps_primitive_and_corner_order() {
 
 #[test]
 fn compiled_draw_wgsl_validates() {
-    for source in [COMPACT_WGSL, &pull_shader_source()] {
+    let lighting =
+        "fn shade_model(normal: vec3f, albedo: vec3f) -> vec4f { return vec4f(albedo, 1.0); }";
+    for source in [
+        COMPACT_WGSL,
+        &pull_shader_source(),
+        &model::shader_source(lighting),
+    ] {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
             panic!("{}", e.emit_to_string(source));
         });

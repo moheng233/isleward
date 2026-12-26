@@ -12,7 +12,7 @@ fn window(iteration: usize) -> bool {
 }
 
 pub(super) fn sweep(
-    groups: &mut Option<Vec<Vec<usize>>>,
+    groups: &mut Vec<Vec<usize>>,
     contacts: &mut [Constraint],
     responses: &[ContactResponse],
     bodies: &mut [Body],
@@ -21,18 +21,17 @@ pub(super) fn sweep(
     mut sample: Option<&mut Substep>,
 ) -> f64 {
     let mut max_delta: f64 = 0.;
-    if !window(iteration) {
+    if !window(iteration) && groups.len() == 1 && groups[0].len() == contacts.len() {
         for (c, row) in contacts.iter_mut().zip(responses) {
             max_delta = max_delta.max(c.solve(bodies, state, row));
         }
         return max_delta;
     }
-    let groups =
-        groups.get_or_insert_with(|| super::block::groups(contacts.iter().map(|c| c.pair), bodies));
     let mut points = Vec::new();
-    for group in groups.iter() {
+    // 每组只共享只读基座，保留组内行序和与单独运行时相同的退出点。
+    groups.retain(|group| {
         points.clear();
-        if group.len() <= MAX_POINTS {
+        if window(iteration) && group.len() <= MAX_POINTS {
             // 同一刚体对的拼缝可能重复给出同一条摩擦锥。相同力臂上只有总冲量影响速度。
             let mut used = 0_u32;
             for (k, &i) in group.iter().enumerate() {
@@ -68,17 +67,21 @@ pub(super) fn sweep(
                 accepted: correction.is_some(),
             });
         }
-        let Some((delta, impulses)) = correction else {
-            for &i in group {
-                max_delta = max_delta.max(contacts[i].solve(bodies, state, &responses[i]));
+        let delta = if let Some((delta, impulses)) = correction {
+            for (p, impulse) in points.iter().zip(impulses) {
+                p.commit(impulse, group, contacts, bodies, state);
             }
-            continue;
+            delta
+        } else {
+            let mut delta = 0_f64;
+            for &i in group {
+                delta = delta.max(contacts[i].solve(bodies, state, &responses[i]));
+            }
+            delta
         };
-        for (p, impulse) in points.iter().zip(impulses) {
-            p.commit(impulse, group, contacts, bodies, state);
-        }
         max_delta = max_delta.max(delta);
-    }
+        delta >= SOLVER_DELTA_MPS
+    });
     max_delta
 }
 

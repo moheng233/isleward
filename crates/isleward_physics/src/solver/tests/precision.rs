@@ -79,7 +79,7 @@ fn coincident_ridge_rows_preserve_motion_and_resultant_impulse() {
         if reverse {
             rows.reverse();
         }
-        block::seed(
+        let (_, mut groups) = block::seed(
             &mut rows,
             &mut bodies,
             &state,
@@ -91,7 +91,6 @@ fn coincident_ridge_rows_preserve_motion_and_resultant_impulse() {
             .iter()
             .map(|c| ContactResponse::new(c, &bodies, &state))
             .collect();
-        let mut groups = None;
         for iteration in 1..=SOLVER_ITERATIONS {
             if friction::sweep(
                 &mut groups,

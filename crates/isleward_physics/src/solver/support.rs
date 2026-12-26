@@ -71,6 +71,14 @@ impl Chains {
         self.0.push((base, group));
     }
 
+    pub(super) fn discard_unconverged(&mut self, remaining: &[Vec<usize>]) {
+        self.0.retain(|(_, group)| {
+            remaining
+                .binary_search_by_key(&group[0], |rows| rows[0])
+                .is_err()
+        });
+    }
+
     pub(super) fn certify(
         self,
         contacts: &[Constraint],

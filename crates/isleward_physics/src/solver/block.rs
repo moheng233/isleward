@@ -558,14 +558,15 @@ pub(super) fn seed(
     mut initial: Option<&mut BroadPhase>,
     chains: &mut Chains,
     mut sample: Option<&mut Substep>,
-) -> usize {
+) -> (usize, Vec<Vec<usize>>) {
     let mut warm = 0;
     if contacts.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     let mut delta = Vec::new();
     let mut rows = Vec::new();
-    for group in groups(contacts.iter().map(|c| c.pair), bodies) {
+    let islands = groups(contacts.iter().map(|c| c.pair), bodies);
+    for group in &islands {
         let mut attempted = |kind, accepted| {
             if let Some(s) = &mut sample {
                 s.attempts.push(Attempt {
@@ -581,7 +582,7 @@ pub(super) fn seed(
             && !broad.supports.is_empty()
         {
             delta.resize(bodies.len(), Change::default());
-            for &i in &group {
+            for &i in group {
                 let p = contacts[i].pair;
                 delta[p.a] = Change::default();
                 delta[p.b] = Change::default();
@@ -589,7 +590,7 @@ pub(super) fn seed(
             if attempted(
                 AttemptKind::Warm,
                 restore(
-                    &group,
+                    group,
                     contacts,
                     bodies,
                     state,
@@ -608,7 +609,7 @@ pub(super) fn seed(
                 );
                 continue;
             }
-            for &i in &group {
+            for &i in group {
                 contacts[i].j = 0.;
                 contacts[i].friction = DVec3::ZERO;
             }
@@ -649,7 +650,7 @@ pub(super) fn seed(
                 }))
             && attempted(
                 AttemptKind::Gravity,
-                gravity_seed(&group, contacts, bodies, state, &mut delta, &rows),
+                gravity_seed(group, contacts, bodies, state, &mut delta, &rows),
             )
         {
             commit(
@@ -669,7 +670,7 @@ pub(super) fn seed(
             continue;
         }
         let mut tangents = None;
-        for (row, &index) in rows.iter().zip(&group) {
+        for (row, &index) in rows.iter().zip(group) {
             contacts[index].j = row.impulse;
         }
         if attempted(
@@ -679,12 +680,12 @@ pub(super) fn seed(
             tangents = Some(rows[group.len()..].as_chunks::<2>().0.iter());
         } else if rows.len() != group.len() {
             rows.truncate(group.len());
-            for (row, &index) in rows.iter_mut().zip(&group) {
+            for (row, &index) in rows.iter_mut().zip(group) {
                 row.impulse = contacts[index].j;
             }
             project(&mut rows, state, &mut delta, |r| r.impulse);
         }
-        for (row, &index) in rows.iter().zip(&group) {
+        for (row, &index) in rows.iter().zip(group) {
             contacts[index].j = row.impulse;
             if row.active
                 && let Some(t) = &mut tangents
@@ -702,7 +703,7 @@ pub(super) fn seed(
             chains,
         );
     }
-    warm
+    (warm, islands)
 }
 
 enum Update<'a> {
@@ -711,15 +712,15 @@ enum Update<'a> {
 }
 
 fn commit(
-    group: Vec<usize>,
+    group: &[usize],
     contacts: &[Constraint],
     bodies: &mut [Body],
     mut update: Update<'_>,
     initial: Option<&BroadPhase>,
     chains: &mut Chains,
 ) {
-    let base = initial.and_then(|broad| Chains::base(&group, contacts, bodies, broad));
-    for &i in &group {
+    let base = initial.and_then(|broad| Chains::base(group, contacts, bodies, broad));
+    for &i in group {
         let p = contacts[i].pair;
         for k in [p.a, p.b] {
             let b = &mut bodies[k];
@@ -742,6 +743,6 @@ fn commit(
         }
     }
     if let Some(base) = base {
-        chains.push(base, group);
+        chains.push(base, group.to_vec());
     }
 }

@@ -8,6 +8,7 @@ use bootstarp_tasks::{Cancellation, TaskClass};
 struct Island {
     indices: Vec<usize>,
     bodies: Vec<Body>,
+    margin: f64,
     events: Events,
     loads: Loads,
     times: Vec<f64>,
@@ -33,10 +34,10 @@ impl Island {
             .filter(|b| !b.prescribed)
             .map(|b| 0.5 * b.gravity.length() * end * end)
             .fold(0., f64::max);
-        if roll >= CELL {
+        if roll >= self.margin {
             return None;
         }
-        let mut local = world.restricted(&self.indices, CELL - roll);
+        let mut local = world.restricted(&self.indices, self.margin - roll);
         local.supports.begin(end);
         Some(local)
     }
@@ -123,6 +124,39 @@ fn run_islands(world: &mut BroadPhase, mut islands: Vec<Island>, dt: f64) -> Opt
     Some(solved)
 }
 
+fn reserve_space(
+    broad: &BroadPhase,
+    bodies: &[Body],
+    owner: &[usize],
+    indices: &mut Vec<usize>,
+    travel: f64,
+) -> f64 {
+    if travel <= CELL || !travel.is_finite() {
+        return CELL;
+    }
+    // 相对行程只决定尝试的范围。两组若扩大到不同余量，较大一侧的双倍净空覆盖两者之和。
+    let group = owner[indices[0]];
+    let count = indices.len();
+    for k in 0..count {
+        let i = indices[k];
+        if bodies[i].prescribed {
+            continue;
+        }
+        let occupied = broad.any(broad.sweep_bounds(i).expanded(2. * travel), |j| {
+            if bodies[j].prescribed {
+                indices.push(j);
+                return false;
+            }
+            owner[j] != group
+        });
+        if occupied {
+            indices.truncate(count);
+            return CELL;
+        }
+    }
+    travel
+}
+
 impl Events {
     pub(in crate::solver) fn try_local(
         &mut self,
@@ -159,6 +193,11 @@ impl Events {
                     false
                 });
             }
+            let travel = (bodies[p.a].linear - bodies[p.b].linear)
+                .abs()
+                .max_element()
+                * dt;
+            let margin = reserve_space(broad, bodies, &owner, &mut indices, travel);
             indices.sort_unstable();
             indices.dedup();
             if indices.len() * 4 >= bodies.len() * 3 {
@@ -166,6 +205,7 @@ impl Events {
             }
             islands.push(Island {
                 bodies: indices.iter().map(|&i| bodies[i].clone()).collect(),
+                margin,
                 events: Events {
                     origins: indices.iter().map(|&i| self.origins[i]).collect(),
                     ..Events::default()

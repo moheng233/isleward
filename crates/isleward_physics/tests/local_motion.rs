@@ -506,7 +506,10 @@ fn isolated_fast_impacts_include_distant_prescribed_stops_without_a_global_retry
             }
         }
         let stats = replay.live.island_stats();
-        assert_eq!(replay.live.step_stats().sweep_queries + 1, log.substeps.len());
+        assert_eq!(
+            replay.live.step_stats().sweep_queries + 1,
+            log.substeps.len()
+        );
         assert_eq!((stats.groups, stats.retries), (2, 0));
     }
 }

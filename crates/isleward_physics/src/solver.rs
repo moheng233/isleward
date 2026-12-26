@@ -291,6 +291,7 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
         axis.cross(a.angular).length() * spin_a + axis.cross(b.angular).length() * spin_b
     };
     let mut time = 0.;
+    let mut hit = f64::INFINITY;
     for _ in 0..64 {
         let sa = left.at(time);
         let sb = right.at(time);
@@ -342,6 +343,10 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
             let accel = curvature(n);
             // 固定轴上任意两点的间距偏离端点连线至多 M·h²/8；两端可由不同顶点支撑。
             let mut h = horizon - time;
+            // 同一段改速前的扫掠中，覆盖已证实相交时刻的窗都不安全。保留原二分序列。
+            while h > advance && time + h >= hit {
+                h *= 0.5;
+            }
             while h > advance {
                 let threshold = CCD_RESERVE_M + accel * h * h * 0.125;
                 if plane.gap > threshold {
@@ -353,6 +358,9 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
                     }
                     // 棱边擦过时，分离轴本身也在转动。线性插值两端法线，二阶界须再计 2n'·v。
                     let end = separation(&end_a, &end_b);
+                    if end.gap < 0. {
+                        hit = time + h;
+                    }
                     let delta = end.normal - n;
                     let bending = accel.max(curvature(end.normal)) * h * h * 0.125;
                     let turning = (delta.dot(relative).abs() + delta.length() * spin) * h * 0.25;

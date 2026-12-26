@@ -205,6 +205,22 @@ impl<'a> Layout<'a> {
                             + Aabb::from(item).radius(DVec3::ZERO)
                             + Aabb::from(leaf).radius(DVec3::ZERO);
                         if gap <= (64. * f64::EPSILON * (1. + scale)).min(PENETRATION_M) {
+                            let (owner, sa) = self.owners[a];
+                            let (other, sb) = self.owners[b];
+                            // 同根轴向贴合与扫掠使用同一分离证明，避免把舍入级力臂当作可传力的法向自由度。
+                            if owner == other
+                                && units[owner].rig().axially_clear(
+                                    Pair {
+                                        a: sa,
+                                        b: sb,
+                                        ca,
+                                        cb,
+                                    },
+                                    &units[owner].motion.angles,
+                                )
+                            {
+                                continue;
+                            }
                             pair_contacts(
                                 &self.bodies,
                                 Pair { a, b, ca, cb },

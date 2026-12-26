@@ -178,6 +178,11 @@ impl Path<'_> {
 }
 
 impl Articulation {
+    pub(super) fn axially_clear(&self, pair: Pair, angles: &[f64]) -> bool {
+        let path = self.relative(pair.a, pair.b, angles, angles);
+        path.axially_clear(pair, path.pose(0.))
+    }
+
     pub(super) fn tree(&self, slot: usize) -> &LocalTree {
         if slot == 0 {
             self.base_tree.surface()

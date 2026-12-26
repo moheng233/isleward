@@ -384,7 +384,7 @@ fn on_support_plane<'a>(
             let key = x.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
             let covered = coverage.entry(key).or_insert(false);
             let uv = DVec2::new(pos.dot(u), pos.dot(v));
-            if *covered || !contains(&polygon, uv) {
+            if *covered || !contains(&polygon, uv, MANIFOLD_MARGIN_M) {
                 return;
             }
             *covered = true;
@@ -673,17 +673,16 @@ fn edges(poly: &[DVec2]) -> impl Iterator<Item = (DVec2, DVec2)> + '_ {
     (0..count).map(|i| (poly[i], poly[(i + 1) % poly.len()]))
 }
 
-fn contains(poly: &[DVec2], p: DVec2) -> bool {
+fn contains(poly: &[DVec2], p: DVec2, tolerance: f64) -> bool {
     match poly {
         [] => false,
-        [a] => a.abs_diff_eq(p, MANIFOLD_MARGIN_M),
+        [a] => a.abs_diff_eq(p, tolerance),
         [a, b] => {
             let d = *b - *a;
-            d.perp_dot(p - *a).abs() <= MANIFOLD_MARGIN_M * d.length()
-                && (p - *a).dot(p - *b) <= MANIFOLD_MARGIN_M * d.length()
+            d.perp_dot(p - *a).abs() <= tolerance * d.length()
+                && (p - *a).dot(p - *b) <= tolerance * d.length()
         }
-        _ => edges(poly)
-            .all(|(a, b)| (b - a).perp_dot(p - a) >= -MANIFOLD_MARGIN_M * (b - a).length()),
+        _ => edges(poly).all(|(a, b)| (b - a).perp_dot(p - a) >= -tolerance * (b - a).length()),
     }
 }
 
@@ -704,13 +703,20 @@ fn nearest(poly: &[DVec2], p: DVec2) -> DVec2 {
 }
 
 fn intersection(a: &[DVec2], b: &[DVec2]) -> Vec<DVec2> {
+    // 两个面有真实交集时，法向接受带不能沿切向扩大支面。仅相邻而不相交时保留擦边见证。
+    let faces = a.len().min(b.len()) >= 3;
+    let tolerance = if faces {
+        HULL_MERGE_M
+    } else {
+        MANIFOLD_MARGIN_M
+    };
     // 接受带允许棱贴近面边缘，但不能把面角并入棱，凭空增加承压宽度。
     let mut points = Vec::new();
     if a.len().min(3) <= b.len() {
-        points.extend(a.iter().copied().filter(|&p| contains(b, p)));
+        points.extend(a.iter().copied().filter(|&p| contains(b, p, tolerance)));
     }
     if b.len().min(3) <= a.len() {
-        points.extend(b.iter().copied().filter(|&p| contains(a, p)));
+        points.extend(b.iter().copied().filter(|&p| contains(a, p, tolerance)));
     }
     for (p, q) in edges(a) {
         let d = q - p;
@@ -726,6 +732,18 @@ fn intersection(a: &[DVec2], b: &[DVec2]) -> Vec<DVec2> {
                 points.push(p + t * d);
             }
         }
+    }
+    if faces && points.is_empty() {
+        points.extend(
+            a.iter()
+                .copied()
+                .filter(|&p| contains(b, p, MANIFOLD_MARGIN_M)),
+        );
+        points.extend(
+            b.iter()
+                .copied()
+                .filter(|&p| contains(a, p, MANIFOLD_MARGIN_M)),
+        );
     }
     convex_hull(points)
 }

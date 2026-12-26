@@ -11,6 +11,26 @@ fn radius(broad: &BroadPhase, i: usize, b: &Body) -> f64 {
     broad.local(i).bounds().unwrap().radius(b.mass.center)
 }
 
+fn turn_bound(broad: &BroadPhase, i: usize, b: &Body, turn: DVec3) -> f64 {
+    let bounds = broad.local(i).bounds().unwrap();
+    let bound = turn.length() * bounds.radius(b.mass.center);
+    if bound <= RIGID_CONTACT_M {
+        return bound;
+    }
+    // 沿转轴延伸的尺寸不贡献弧长。叉积长度是凸函数，局部包围盒八角即可给出上界。
+    let axis = b.pose.rotation.conjugate() * turn;
+    let mut max_sq = 0_f64;
+    for x in [bounds.min.x, bounds.max.x] {
+        for y in [bounds.min.y, bounds.max.y] {
+            for z in [bounds.min.z, bounds.max.z] {
+                let arm = DVec3::new(x, y, z) - b.mass.center;
+                max_sq = max_sq.max(axis.cross(arm).length_squared());
+            }
+        }
+    }
+    max_sq.sqrt()
+}
+
 #[derive(Clone, Copy)]
 struct Load {
     pair: Pair,
@@ -23,9 +43,9 @@ struct Load {
 impl Load {
     fn needs_fit(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
         let p = self.pair;
-        [(p.a, p.ca, p.b), (p.b, p.cb, p.a)]
+        [(p.a, p.ca, p.b, p.cb), (p.b, p.cb, p.a, p.ca)]
             .into_iter()
-            .any(|(i, leaf, k)| {
+            .any(|(i, leaf, k, base_leaf)| {
                 let body = &bodies[i];
                 if body.prescribed {
                     return false;
@@ -36,10 +56,12 @@ impl Load {
                 if !body.sleeping || !bodies[k].prescribed || body.linear != bodies[k].linear {
                     return false;
                 }
-                // 带内微倾也可能被判静止，下一次受击时带边裁剪会放大极小的姿态差。
+                // 等深时分离轴可能来自载荷本身。必须比较两侧的面，不能用接触法线代替支座面。
                 let c = &broad.local(i).surface().colliders()[leaf];
                 let axis = Shape::new(body.pose, c).nearest_axis(self.normal);
-                let tilt = axis.cross(self.normal).length() * radius(broad, i, body);
+                let base = &broad.local(k).surface().colliders()[base_leaf];
+                let support = Shape::new(bodies[k].pose, base).nearest_axis(self.normal);
+                let tilt = turn_bound(broad, i, body, axis.cross(support));
                 tilt > PENETRATION_M && tilt <= RIGID_CONTACT_M
             })
     }
@@ -592,7 +614,11 @@ impl Island<'_> {
             let mut path = b.clone();
             path.linear = t.center() - b.center();
             path.angular = (t.pose.rotation * b.pose.rotation.conjugate()).to_scaled_axis();
-            let spin = radius(self.broad, i, b) * path.angular.length();
+            let spin = if sleeping {
+                turn_bound(self.broad, i, b, path.angular)
+            } else {
+                radius(self.broad, i, b) * path.angular.length()
+            };
             if sleeping && spin.max(path.linear.length()) > RIGID_CONTACT_M {
                 return None;
             }

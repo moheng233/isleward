@@ -322,6 +322,41 @@ struct Face {
 }
 
 impl Face {
+    // 当轴系限制了滑动方向，摩擦也会改变闭合速度；沿预测滑向一次解出锥边界上的压力。
+    fn sliding(
+        &self,
+        rows: &mut [Row],
+        rates: &mut [f64],
+        normal_jac: &[f64],
+        closing: f64,
+    ) -> bool {
+        let mut response = vec![0.; rates.len()];
+        for &i in &self.points {
+            let r = &mut rows[i];
+            let Some(direction) = r.shear.try_normalize() else {
+                return false;
+            };
+            r.shear = direction * FRICTION;
+            r.apply(&mut response, self.normal + r.shear);
+        }
+        let pressure = closing / dynamics::dot(normal_jac, &response);
+        if !pressure.is_finite() || pressure <= 0. {
+            return false;
+        }
+        let mut candidate = rates.to_vec();
+        for &i in &self.points {
+            let r = &mut rows[i];
+            r.pressure = pressure;
+            r.shear *= pressure;
+            r.apply(&mut candidate, self.normal * pressure + r.shear);
+        }
+        if !rows.iter().all(|r| r.feasible(&candidate)) {
+            return false;
+        }
+        rates.copy_from_slice(&candidate);
+        true
+    }
+
     // 沿各点相反滑向同时施力，按共同滑移模态的有效质量限制到粘着，逐点裁到库仑锥。
     fn friction(&self, rows: &mut [Row], rates: &mut [f64]) {
         let mut jac = vec![0.; rates.len()];
@@ -413,6 +448,7 @@ fn face_solution(rows: &mut [Row], rates: &mut [f64]) -> Option<()> {
         .iter()
         .map(|x| response.iter().map(|y| dynamics::dot(x, y)).collect())
         .collect();
+    let closing = rhs.first().copied()?;
     let j = dynamics::solve(&dynamics::cholesky(a).ok()?, rhs);
     if j.iter().any(|&v| v < 0. || !v.is_finite()) {
         return None;
@@ -431,6 +467,11 @@ fn face_solution(rows: &mut [Row], rates: &mut [f64]) -> Option<()> {
     }
     if rows.iter().all(|r| r.feasible(&candidate)) {
         rates.copy_from_slice(&candidate);
+        return Some(());
+    }
+    if let [face] = sets.as_slice()
+        && face.sliding(rows, rates, &jac[0], closing)
+    {
         return Some(());
     }
     for r in rows {

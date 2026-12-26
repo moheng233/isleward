@@ -1,0 +1,269 @@
+use glam::DVec3;
+use isleward_physics::{
+    Body, Collider, DT, Mass, Pose,
+    broad_phase::BroadPhase,
+    solver::{ContactDiagnostic, audit::StepAudit},
+};
+use std::sync::Arc;
+
+const G: f64 = 9.81;
+
+fn block(id: u64, center: DVec3, size: DVec3, kg: f64) -> Body {
+    let h = size * 0.5;
+    Body {
+        id,
+        pose: Pose {
+            translation: center,
+            ..Pose::IDENTITY
+        },
+        linear: DVec3::ZERO,
+        angular: DVec3::ZERO,
+        mass: Mass::cuboid(-h, h, kg),
+        colliders: Arc::from([Collider::cuboid(-h, h)]),
+        prescribed: false,
+        sleeping: false,
+        gravity: -G * DVec3::Z,
+    }
+}
+
+fn planks(left_end: f64) -> Arc<[Collider]> {
+    [(-6., left_end), (0., 6.)]
+        .map(|(a, b)| Collider::cuboid(DVec3::new(a, -1., -0.5), DVec3::new(b, 1., 0.5)))
+        .into()
+}
+
+fn stacks(xs: &[f64]) -> Vec<Body> {
+    let mut deck = block(0, -0.5 * DVec3::Z, DVec3::new(12., 2., 1.), 4.);
+    deck.prescribed = true;
+    deck.gravity = DVec3::ZERO;
+    deck.colliders = planks(0.);
+    let mut bodies = vec![deck];
+    for &x in xs {
+        for z in [0.5, 1.5] {
+            bodies.push(block(
+                bodies.len() as u64,
+                DVec3::new(x, 0., z),
+                DVec3::ONE,
+                1.,
+            ));
+        }
+    }
+    bodies
+}
+
+fn same_motion(actual: &[Body], expected: &[Body]) {
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(expected) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.pose, b.pose, "id={}", a.id);
+        assert_eq!(a.linear, b.linear, "id={}", a.id);
+        assert_eq!(a.angular, b.angular, "id={}", a.id);
+        assert_eq!(a.sleeping, b.sleeping, "id={}", a.id);
+    }
+}
+
+fn cold_start(bodies: &[Body]) -> Vec<Body> {
+    let mut cold = bodies.to_vec();
+    for b in &mut cold {
+        b.sleeping = false;
+    }
+    cold
+}
+
+#[derive(Default)]
+struct Replay {
+    live: BroadPhase,
+    audited: BroadPhase,
+}
+
+impl Replay {
+    fn settled(bodies: &mut [Body]) -> Self {
+        let mut replay = Self::default();
+        for _ in 0..4 {
+            replay.step(bodies);
+        }
+        assert!(bodies[1..].iter().all(|b| b.sleeping));
+        replay
+    }
+
+    fn step(&mut self, bodies: &mut [Body]) -> StepAudit {
+        let mut cold = cold_start(bodies);
+        let mut traced = bodies.to_vec();
+        BroadPhase::default().step(&mut cold, DT).unwrap();
+        let log = self.audited.step_with_audit(&mut traced, DT).unwrap();
+        self.live.step(bodies, DT).unwrap();
+        same_motion(bodies, &cold);
+        same_motion(bodies, &traced);
+        log
+    }
+}
+
+fn contacts(log: &StepAudit, a: u64, b: u64) -> impl Iterator<Item = ContactDiagnostic> {
+    log.substeps
+        .iter()
+        .flat_map(|s| &s.rows)
+        .map(|r| r.net)
+        .filter(move |c| {
+            ((c.first, c.second) == (a, b) || (c.first, c.second) == (b, a))
+                && c.normal_impulse > 0.
+        })
+}
+
+fn impulse(log: &StepAudit, a: u64, b: u64) -> f64 {
+    contacts(log, a, b).map(|c| c.normal_impulse).sum()
+}
+
+#[test]
+fn remote_impact_and_translating_stacks_match_separate_ticks() {
+    for velocity in [DVec3::ZERO, DVec3::new(3.75, -1.875, 0.)] {
+        let mut factory = stacks(&[-4., -2., 2., 4.]);
+        let origins: Vec<_> = factory.iter().map(Body::center).collect();
+        for b in &mut factory {
+            b.linear = velocity;
+        }
+        let mut remote = [64, 70].map(|id| block(id, id as f64 * DVec3::X, DVec3::ONE, 1.));
+        for b in &mut remote {
+            b.gravity = DVec3::ZERO;
+        }
+        remote[0].linear.x = 80.;
+        let mut mixed = factory.clone();
+        mixed.extend_from_slice(&remote);
+        let mut all = BroadPhase::default();
+        let mut local = BroadPhase::default();
+        let mut far = BroadPhase::default();
+        for tick in 1..=12 {
+            all.step(&mut mixed, DT).unwrap();
+            local.step(&mut factory, DT).unwrap();
+            far.step(&mut remote, DT).unwrap();
+            let (cargo, pair) = mixed.split_at(factory.len());
+            same_motion(cargo, &factory);
+            same_motion(pair, &remote);
+            for (b, &origin) in cargo.iter().zip(&origins) {
+                assert_eq!(b.center(), origin + velocity * (tick as f64 * DT));
+                assert_eq!(b.linear, velocity);
+                assert!(b.prescribed || b.sleeping);
+            }
+            let target = if tick < 4 { 0. } else { 40. };
+            assert!((pair[1].linear.x - target).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn changed_support_or_external_impulse_wakes_the_affected_cargo_immediately() {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Cut,
+        Shift,
+        Descend,
+        Launch,
+    }
+    use Change::*;
+    for change in [Cut, Shift, Descend, Launch] {
+        let mut bodies = stacks(&[-2., 2.]);
+        let mut replay = Replay::settled(&mut bodies);
+        match change {
+            Cut => bodies[0].colliders = planks(-4.),
+            Shift => bodies[0].pose.translation.x += 5.,
+            Descend => bodies[0].linear.z = -2.,
+            Launch => bodies[2].linear.z += 2.,
+        }
+        for tick in 1..=4 {
+            replay.step(&mut bodies);
+            for b in bodies.iter().filter(|b| !b.prescribed) {
+                let awake = match change {
+                    Cut | Shift => b.id <= 2,
+                    Descend => true,
+                    Launch => b.id == 2,
+                };
+                assert_eq!(b.sleeping, !awake, "{change:?} id={}", b.id);
+                let initial = if matches!(change, Launch) && b.id == 2 {
+                    2.
+                } else {
+                    0.
+                };
+                let vz = if awake {
+                    initial - G * DT * tick as f64
+                } else {
+                    0.
+                };
+                assert!((b.linear.z - vz).abs() < 1e-12, "{change:?} id={}", b.id);
+            }
+            bodies.rotate_right(2);
+        }
+    }
+}
+
+#[test]
+fn inserted_projectile_reaches_two_sleeping_targets_in_one_tick() {
+    let mut bodies = stacks(&[-1., 0.25, 4.]);
+    bodies.retain(|b| !matches!(b.id, 2 | 4));
+    let mut replay = Replay::settled(&mut bodies);
+    let mut projectile = block(7, DVec3::new(-2.25, 0., 0.5), DVec3::ONE, 1.);
+    projectile.gravity = DVec3::ZERO;
+    projectile.linear.x = 80.;
+    bodies.insert(0, projectile);
+    let log = replay.step(&mut bodies);
+    for (a, b, time, j) in [(7, 1, 0.25 / 80., 160. / 3.), (1, 3, 0.75 / 80., 80. / 3.)] {
+        let hit = contacts(&log, a, b).next().unwrap();
+        assert!((hit.time - time).abs() < 1e-9, "{hit:?}");
+        assert!((impulse(&log, a, b) - j).abs() < 1e-9);
+    }
+    assert_eq!(impulse(&log, 7, 3), 0.);
+    for b in &bodies {
+        match b.id {
+            7 | 1 | 3 => assert!(!b.sleeping && (b.linear.x - 80. / 3.).abs() < 1e-10),
+            5 | 6 => assert!(b.sleeping && b.linear == DVec3::ZERO),
+            _ => (),
+        }
+    }
+}
+
+#[test]
+fn a_bridge_joins_sleeping_stacks_and_unloads_both_when_removed() {
+    let mut bodies = stacks(&[-2., 2., 5.]);
+    let mut replay = Replay::settled(&mut bodies);
+    bodies.push(block(7, 2.25 * DVec3::Z, DVec3::new(5., 1., 0.5), 2.));
+    for tick in 0..4 {
+        if tick == 2 {
+            bodies.pop();
+        }
+        let log = replay.step(&mut bodies);
+        let weight = G * DT;
+        let mut total = 0.;
+        for bottom in [1, 3, 5] {
+            let carried = impulse(&log, bottom + 1, 7);
+            assert_eq!(carried > 0., tick < 2 && bottom != 5);
+            assert!((impulse(&log, 0, bottom) - 2. * weight - carried).abs() < 1e-10);
+            total += carried;
+        }
+        let expected = if tick < 2 { 2. * weight } else { 0. };
+        assert!((total - expected).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn releasing_the_deck_couples_both_sleeping_stacks_through_one_ship_mass() {
+    let mut bodies = stacks(&[-2., 2.]);
+    let mut broad = Replay::settled(&mut bodies).live;
+    bodies[0].prescribed = false;
+    let mut released = cold_start(&bodies);
+    let mut independent = BroadPhase::default();
+    for tick in 1..=4 {
+        independent.step(&mut released, DT).unwrap();
+        broad.step(&mut bodies, DT).unwrap();
+        same_motion(&bodies, &released);
+        // 只有四只 1 kg 箱子受重力，另有 4 kg 船体共享同一竖直速度。
+        let expected = -0.5 * G * DT * tick as f64 * DVec3::Z;
+        for b in &bodies {
+            assert!(!b.sleeping);
+            assert!(
+                b.linear.distance(expected) < 1e-10,
+                "id={} v={}",
+                b.id,
+                b.linear
+            );
+            assert!(b.angular.length() < 1e-10);
+        }
+    }
+}

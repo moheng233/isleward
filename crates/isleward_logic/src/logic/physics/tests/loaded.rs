@@ -239,7 +239,7 @@ fn dividing_a_loaded_beam_keeps_two_supports_until_one_is_retired() {
                     let index = [remove, keep].iter().position(|&x| x == id).unwrap();
                     let local =
                         (c.point - center).x * f64::from(if index == 0 { side } else { -side });
-                    assert!(local >= 0.5 * CELL - 1e-10 && local <= 2.5 * CELL + 1e-10);
+                    assert!((0.5 * CELL - 1e-10..=2.5 * CELL + 1e-10).contains(&local));
                     let impulse = sign * (c.normal_impulse * c.normal + c.friction_impulse);
                     j[index] += impulse;
                     moment += (c.point - center).cross(impulse);

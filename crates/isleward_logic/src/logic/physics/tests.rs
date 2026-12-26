@@ -4,6 +4,7 @@ use voxel::{Orientation, Shape};
 
 mod compound;
 mod loaded;
+mod moving_weld;
 mod pvs5;
 
 const BASE: IVec3 = IVec3::ZERO;

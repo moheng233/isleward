@@ -14,6 +14,9 @@ const HUB: DVec3 = DVec3::new(2., 2., 0.);
 const SUPPORT: IVec3 = IVec3::new(-1, 7, 3);
 const VELOCITY: DVec3 = DVec3::new(0.75, -0.25, 0.);
 
+#[path = "rotor/pendulum.rs"]
+mod pendulum;
+
 fn near(actual: f64, expected: f64) {
     assert!((actual - expected).abs() <= 1e-8, "{actual} != {expected}");
 }

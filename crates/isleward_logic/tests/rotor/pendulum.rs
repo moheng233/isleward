@@ -1,0 +1,140 @@
+use super::*;
+use isleward_logic::material::STEEL_PANEL;
+use voxel::{Face, Spin};
+
+const ELBOW: IVec3 = IVec3::new(-6, 1, 1);
+
+fn beam(target: SpatialId, start: i32) -> StructureCommand {
+    let mut order = build(
+        target,
+        (start..3).flat_map(|x| (1..3).map(move |y| IVec3::new(x, y, 1))),
+    );
+    for v in &mut order.voxels {
+        v.after = Symbol::cube(STEEL_PANEL);
+    }
+    order
+}
+
+fn assemble(height: i32) -> (LogicWorld, [RotorState; 2]) {
+    let mut world = LogicWorld::default();
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    let steel = Symbol::cube(STEEL_PANEL);
+    for x in -16..16 {
+        for y in -8..1 {
+            edit.set(IVec3::new(x, y, -1), steel).unwrap();
+        }
+    }
+    for x in -2..2 {
+        for z in 0..height + 2 {
+            edit.set(IVec3::new(x, 0, z), steel).unwrap();
+        }
+    }
+    edit.publish();
+    let support = IVec3::new(-1, 0, height - 1);
+    let base = world.spawn(model, Pose::IDENTITY).unwrap();
+    world.enable_island(base, support, DVec3::ZERO).unwrap();
+    let side = Orientation {
+        base: Face::PosY,
+        spin: Spin::Deg270,
+    };
+    commit(&mut world, install(base, support, side));
+    let shoulder = rotor(&world, base);
+    run(&mut world, shoulder, 0, 1);
+    commit(&mut world, beam(shoulder.head, ELBOW.x));
+    commit(
+        &mut world,
+        install(shoulder.head, ELBOW, Orientation::default()),
+    );
+    let elbow = rotor(&world, shoulder.head);
+    commit(&mut world, beam(elbow.head, -4));
+    world.set_contact_debug(true);
+    (world, [shoulder, elbow])
+}
+
+fn replay(height: i32, targets: [Option<i16>; 2], ticks: u64) -> Result<(), String> {
+    let (mut world, axes) = assemble(height);
+    let start = world.next_tick();
+    let mut touched = false;
+    for i in 0..ticks {
+        let commands = axes
+            .into_iter()
+            .zip(targets)
+            .filter(|_| i == 0)
+            .map(|(a, t)| drive(a, t.is_some(), t.unwrap_or(15)));
+        let previous = axes.map(|r| rotor(&world, r.base));
+        let report = world.step_commands(commands).map_err(|e| {
+            format!(
+                "{height} {targets:?}, tick {} (+{i}) {e}, q,w={:?}",
+                start + i,
+                previous.map(|r| (r.angle, r.rpm))
+            )
+        })?;
+        assert!(report.accepted.iter().all(Result::is_ok));
+        let [a, b] = axes.map(|r| world.snapshot(r.head).unwrap());
+        let [s, e] = [&a, &b].map(|x| x.rotor_head().unwrap());
+        vector(
+            a.pose.point(HUB * CELL),
+            DVec3::new(0., -1., height as f64) * CELL,
+        );
+        vector(
+            b.pose.point(HUB * CELL),
+            a.pose.point(DVec3::new(-5., 2., 3.) * CELL),
+        );
+        vector(a.angular, -DVec3::Y * (s.rpm * TAU / 60.));
+        vector(b.angular, -DVec3::Y * ((s.rpm + e.rpm) * TAU / 60.));
+        for (idx, (r, head)) in [(s, &a), (e, &b)].into_iter().enumerate() {
+            assert_eq!(
+                (r.key, r.head, head.tick),
+                (axes[idx].key, axes[idx].head, start + i)
+            );
+            assert!(r.angle.is_finite() && r.load_n.is_finite() && r.load_n >= 0.);
+            assert!(r.power_w >= 0. && r.power_w <= 1800. + 1e-8);
+            near(r.energy_j, previous[idx].energy_j + r.power_w * DT);
+            if targets[idx].is_none() {
+                near(r.power_w, 0.);
+            }
+            for x in [if idx == 0 { -6. } else { -4. }, 3.] {
+                for y in [1., 3.] {
+                    let p = head.pose.point(DVec3::new(x, y, 1.) * CELL);
+                    assert!(p.z >= -1e-10, "{height} {targets:?} {i} {p:?}");
+                }
+            }
+        }
+        let contacts = a.debug_contacts().unwrap();
+        assert!(!contacts.truncated);
+        for hit in &contacts.events {
+            assert!(hit.penetration <= 1e-10 && (0.0..=DT).contains(&hit.time));
+            if hit.first == axes[0].base || hit.second == axes[0].base {
+                assert!((hit.point.z).abs() <= 1e-8);
+                touched |= hit.normal_impulse > 0.;
+            }
+        }
+    }
+    if height >= 20 {
+        assert!(!touched);
+    } else {
+        assert!(touched);
+    }
+    Ok(())
+}
+
+#[test]
+fn two_horizontal_rotors_carry_offset_steel_arms_above_and_against_the_deck() {
+    let mut failures = Vec::new();
+    for height in [6, 8, 20] {
+        for targets in [
+            [None, None],
+            [Some(15), None],
+            [None, Some(-15)],
+            [Some(15), Some(15)],
+            [Some(30), Some(-30)],
+            [Some(0), Some(0)],
+        ] {
+            if let Err(e) = replay(height, targets, 180) {
+                failures.push(e);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

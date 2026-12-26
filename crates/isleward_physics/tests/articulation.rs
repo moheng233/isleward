@@ -570,6 +570,44 @@ fn a_touching_boom_leaves_the_bridge_before_its_opposite_edge_closes() {
 }
 
 #[test]
+fn a_departing_edge_does_not_move_the_next_impact_by_its_initial_overlap() {
+    let mut rig = boom();
+    let delta = 4e-5_f64;
+    let offset = 1e-9_f64;
+    let x = 2. * delta.cos() + 0.05 * delta.sin();
+    let wall = Collider::cuboid(x * X - 0.25 * (Y + Z), x * X + 0.25);
+    let root = base(DQuat::IDENTITY, O, vec![wall]);
+    for sign in [-1., 1.] {
+        let start = -sign * (delta + offset);
+        let run = |rig: &mut Articulation, angle: f64, speed: f64| {
+            rig.step(
+                &root,
+                &[command(2, 0., 0., 0., 0.), command(3, angle, speed, 0., 0.)],
+                O,
+            )
+        };
+        assert!(matches!(
+            run(&mut rig, -sign * (delta + 4. * offset), sign * 0.01),
+            Err(Error::Interference)
+        ));
+        let speed = sign * 0.001;
+        let departing = run(&mut rig, start, speed).unwrap();
+        assert!(departing.contacts.is_empty());
+        near(departing.axes[1].state.angle, start + speed * DT);
+        near(departing.axes[1].state.speed, speed);
+        let speed = sign * 0.01;
+        let hit = run(&mut rig, start, speed).unwrap();
+        assert!(!hit.contacts.is_empty());
+        for row in &hit.contacts {
+            near(row.time, (2. * delta + offset) / speed.abs());
+        }
+        near(hit.axes[1].state.angle, sign * delta);
+        near(hit.axes[1].state.speed, 0.);
+        near(hit.impact_j, 0.5 * 4.0025 * speed.powi(2));
+    }
+}
+
+#[test]
 fn distal_boom_must_cross_the_radial_extremum_to_generate_an_impulse() {
     let mut rig = boom();
     let r = 2f64.hypot(0.05);

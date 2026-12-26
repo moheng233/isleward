@@ -177,6 +177,30 @@ fn reversal_and_braking_pay_for_the_whole_assembly_without_self_excitation() {
 }
 
 #[test]
+fn only_a_nonzero_residual_creates_a_receipt_even_below_the_contact_reporting_floor() {
+    let mut s = ship(hull(), vec![rotor(2, 1, 2. * Z)]);
+    s.begin(stamp(0)).unwrap();
+    let idle = s.advance(&[(2, OFF)]).unwrap();
+    assert_eq!(idle.on_root.linear, O);
+    assert_eq!(idle.on_root.angular, O);
+    assert!(s.pending().is_none());
+    assert!(s.begin(stamp(1)).unwrap().is_none());
+    assert!(s.begin(stamp(1)).is_err());
+
+    let drive = Drive {
+        target_speed: 1e-12,
+        ..RUN
+    };
+    let step = s.advance(&[(2, drive)]).unwrap();
+    let expected = -drive.target_speed / (1. + 1. / 4.);
+    assert!((step.on_root.angular.z - expected).abs() <= 1e-25);
+    assert_eq!(s.pending().unwrap().impulse.angular, step.on_root.angular);
+    let received = s.begin(stamp(2)).unwrap().unwrap();
+    assert_eq!(received.issued, stamp(1));
+    assert!((s.hull().angular.z - expected / 4.).abs() <= 1e-25);
+}
+
+#[test]
 fn counter_rotors_share_one_hull_and_cancel_without_erasing_each_motor() {
     let mut s = ship(hull(), vec![rotor(3, 1, -2. * Z), rotor(2, 1, 2. * Z)]);
     s.begin(stamp(0)).unwrap();
@@ -199,7 +223,8 @@ fn counter_rotors_share_one_hull_and_cancel_without_erasing_each_motor() {
     }
     vec_near(out.on_root.linear, O);
     vec_near(out.on_root.angular, O);
-    s.begin(stamp(1)).unwrap();
+    assert!(s.pending().is_none(), "{:?}", s.pending());
+    assert!(s.begin(stamp(1)).unwrap().is_none());
     vec_near(s.hull().linear, O);
     vec_near(s.hull().angular, O);
 }

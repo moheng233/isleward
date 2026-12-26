@@ -1,5 +1,7 @@
 use super::{CellBox, MeterBox, PartDefinition, PartId};
-use isleward_defs::{PARTS, Shape};
+use glam::{DVec3, IVec3};
+use isleward_defs::{PARTS, ROTOR_WIDTH, Shape};
+use isleward_physics::CELL;
 use std::sync::LazyLock;
 
 #[derive(Debug)]
@@ -25,6 +27,10 @@ impl PartType {
 
     pub fn same_definition(&self, other: &Self) -> bool {
         std::ptr::eq(self.0, other.0)
+    }
+
+    pub fn is_rotor(self) -> bool {
+        self.index() == PartId::Rotor as usize && self.same_definition(&Self::native(PartId::Rotor))
     }
 
     pub fn name(self) -> &'static str {
@@ -107,6 +113,23 @@ impl PartDefinitions {
 fn geometry(shape: Shape) -> Result<PartDefinition, String> {
     match shape {
         Shape::Tree(config) => PartDefinition::tree(config),
+        Shape::Rotor => {
+            let size = IVec3::new(ROTOR_WIDTH, ROTOR_WIDTH, 2);
+            let grip = (ROTOR_WIDTH / 2 - 1) * (IVec3::X + IVec3::Y);
+            PartDefinition::new(
+                size,
+                grip,
+                vec![CellBox {
+                    min: IVec3::ZERO,
+                    max: size,
+                }],
+                vec![MeterBox {
+                    min: DVec3::ZERO,
+                    max: (size - IVec3::Z).as_dvec3() * CELL,
+                }],
+                None,
+            )
+        }
         Shape::SolidCells { size, grip, boxes } => {
             let cells = boxes
                 .iter()

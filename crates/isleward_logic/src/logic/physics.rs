@@ -68,12 +68,16 @@ impl Rigid {
         );
         let mut mass = geometry.mass();
         for part in config.parts.current.iter() {
-            let extent = part.extent();
-            mass = mass.combined(Mass::cuboid(
-                extent.min.as_dvec3() * CELL,
-                extent.max.as_dvec3() * CELL,
-                part.kind().mass_kg(),
-            ));
+            let bounds = if part.kind().is_rotor() {
+                part.collision().next().expect("fixed rotor housing")
+            } else {
+                let extent = part.extent();
+                MeterBox {
+                    min: extent.min.as_dvec3() * CELL,
+                    max: extent.max.as_dvec3() * CELL,
+                }
+            };
+            mass = mass.combined(Mass::cuboid(bounds.min, bounds.max, part.kind().mass_kg()));
         }
         if !(mass.kg > 0.
             && mass.kg.is_finite()

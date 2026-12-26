@@ -9,6 +9,7 @@ pub enum PartId {
     Oak,
     Cargo,
     Beacon,
+    Rotor,
 }
 
 impl PartId {
@@ -29,6 +30,7 @@ pub struct PartSpec {
 #[derive(Clone, Copy)]
 pub enum Shape {
     Tree(TreeConfig),
+    Rotor,
     SolidCells {
         size: IVec3,
         grip: IVec3,
@@ -36,7 +38,8 @@ pub enum Shape {
     },
 }
 
-pub const PARTS: [PartSpec; 3] = checked_table([
+pub const ROTOR_WIDTH: i32 = 4;
+pub const PARTS: [PartSpec; 4] = checked_table([
     PartSpec {
         id: PartId::Oak,
         name: "isleward:part/OakTree",
@@ -78,6 +81,13 @@ pub const PARTS: [PartSpec; 3] = checked_table([
             ],
         },
     },
+    PartSpec {
+        id: PartId::Rotor,
+        name: "workshop:part/rotor",
+        initial_health: None,
+        mass_kg: 24.,
+        shape: Shape::Rotor,
+    },
 ]);
 
 const fn inside(min: IVec3, max: IVec3, size: IVec3) -> bool {
@@ -114,6 +124,7 @@ const fn checked_table<const N: usize>(specs: [PartSpec; N]) -> [PartSpec; N] {
         }
         match spec.shape {
             Shape::Tree(config) => assert!(config.validate().is_ok()),
+            Shape::Rotor => assert!(matches!(spec.id, PartId::Rotor)),
             Shape::SolidCells { size, grip, boxes } => {
                 assert!(inside(grip, size, size) && !boxes.is_empty());
                 let mut j = 0;

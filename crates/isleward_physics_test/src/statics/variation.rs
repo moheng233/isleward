@@ -184,8 +184,18 @@ impl Sample {
         let mut landed = false;
         let mut rocking = false;
         let mut slept = false;
+        let rim = (1 << 20) - 1;
+        let extent = if self.keep & rim == rim { 3. } else { 2. } * CELL;
         for tick in 1..=replay::DEADLINE {
             let f = traverse::step(c, &mut world, &mut bodies);
+            // 顶面按格完整铺满，边缘之外的悬伸点和底面的真实折角不在此判据内。
+            for r in &f.contacts {
+                let p = r.point;
+                if p.x.abs().max(p.y.abs()) < extent - 1e-8 && p.z.abs() <= 1e-8 {
+                    let n = if r.first == 1 { r.normal } else { -r.normal };
+                    c.vector("interior-deck-normal", r.time, n, Z, 1e-10);
+                }
+            }
             if !landed && let Some(r) = f.contacts.iter().find(|r| r.normal_impulse > 1e-10) {
                 let k = tick as f64;
                 c.scalar(
@@ -326,7 +336,11 @@ fn offset(rng: &mut Sequence) -> f64 {
 }
 
 pub(super) fn register(out: &mut Vec<Case>) {
-    out.extend((0..32).chain([168]).map(|seed| Sample::new(seed).case()));
+    out.extend(
+        (0..32)
+            .chain([168, 206])
+            .map(|seed| Sample::new(seed).case()),
+    );
     out.push(overhang());
 }
 

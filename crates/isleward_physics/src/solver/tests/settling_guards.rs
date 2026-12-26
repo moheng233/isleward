@@ -2,6 +2,53 @@ use super::*;
 use crate::{DT, Mass};
 
 #[test]
+fn tiled_wedges_preserve_underside_outer_wall_and_opening() {
+    use crate::{CELL, geometry::cell_colliders};
+    use glam::IVec3;
+    use voxel::{Shape, Symbol};
+    let tile = Symbol::from_geometry(Shape::RampDownXPos as u8, 1);
+    let h = CELL / 16.;
+    let d = DVec3::splat(h);
+    let slope = (DVec3::X - DVec3::Z).normalize();
+    for (right, target, normal) in [
+        (0, DVec3::new(-0.5, 0.5, -0.5), slope),
+        (0, DVec3::new(-1., 0.5, -0.5), -DVec3::X),
+        (1, DVec3::new(0.5, 0.5, 0.), DVec3::Z),
+    ] {
+        let mut deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+        deck.colliders = [-1, right]
+            .into_iter()
+            .flat_map(|x| cell_colliders(IVec3::new(x, 0, -1), tile))
+            .collect();
+        let start = CELL * target + (h + DT * 0.25) * normal;
+        let mut load = body(2, start, 1., DVec3::ZERO);
+        load.mass = Mass::cuboid(-d, d, 1.);
+        load.colliders = [Collider::cuboid(-d, d)].into();
+        load.pose.rotation = DQuat::from_rotation_arc(DVec3::Z, normal);
+        load.linear = -normal;
+        let mut bodies = [deck, load];
+        let mut broad = BroadPhase::default();
+        if right == 1 {
+            for _ in 0..10 {
+                assert!(
+                    broad
+                        .step_with_diagnostics(&mut bodies, DT)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert!(bodies[1].center().z + h < -CELL);
+            continue;
+        }
+        let rows = broad.step_with_diagnostics(&mut bodies, DT).unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| (r.normal - normal).length() < EPS));
+        assert!((rows[0].time - DT * 0.25).abs() < DT * 1e-6);
+        assert!(bodies[1].linear.length() < 1e-8);
+    }
+}
+
+#[test]
 fn sleeping_face_with_a_loaded_low_edge_settles_before_the_next_impact() {
     for linear in [DVec3::ZERO, DVec3::new(1.5, -2., 0.75)] {
         let mut floor = body(1, -0.5 * DVec3::Z, 0., DVec3::ZERO);

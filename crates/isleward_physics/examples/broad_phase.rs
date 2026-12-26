@@ -52,8 +52,10 @@ fn measure(name: &str, samples: usize) -> Result<(), String> {
             let pairs = black_box(tree.query_pairs());
             let finished = Instant::now();
             assert_eq!(pairs.len(), expected, "{name} tick {tick}");
-            if expected != 0 {
+            if expected == scene.expected {
                 assert_eq!(reference, pairs, "{name} tick {tick}");
+            } else {
+                assert_eq!(expected, 0, "{name} needs a partial time-window oracle");
             }
             #[cfg(feature = "bench-narrow")]
             let narrow = (name != "dense").then(|| {

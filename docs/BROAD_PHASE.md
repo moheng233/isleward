@@ -2,7 +2,7 @@
 
 舰队一起加速时，舱内货箱之间的相对运动并没有改变。编辑一座炮塔，也不应重编整艘船的碰撞几何。目标是让**结构成本跟随局部修改、世界索引成本跟随独立运动、精查成本跟随实际接近的区域**，同时保留玩家能利用的碰撞、支撑、拆合和操纵行为。
 
-**2026-12-26 更新**　默认宽相已接入 BP3 共同时间窗。`5c457cc` 是最初扁平枚举的参考基线，[项目状态](../STATUS.md#bp-roadmap)保留 BP1–BP2 的历史数据。[BP3 实测](#bp3-results)比较同一引擎内的空间筛选和时间筛选。BP4 与 P5、P7 协调，BP5 按实测择项试验。
+**2026-12-26 更新**　默认宽相已接入 BP3 共同时间窗。`5c457cc` 是最初扁平枚举的参考基线，[项目状态](../STATUS.md#bp-roadmap)保留 BP1–BP2 的历史数据。[BP3 实测](#bp3-results)比较同一引擎内的空间筛选和时间筛选。[BP4 实测](#bp4-results)覆盖独立承载、局部推进、共享执行器和整场共移，机构与通用并行调度仍按 P5、P7 验收。
 
 <a id="layers"></a>
 
@@ -189,5 +189,83 @@ cargo run --offline --locked --release -p isleward_physics --features bench-narr
 | `remote` | 265.71/349.71/455.58/493.46 | 19.04/19.54/22.17/34.96 | 10.79/11.12/11.62/13.17 | 0.33/0.38/0.38/0.38 | 0.33/0.38/0.42/0.46 |
 
 </details>
+
+<a id="bp4-results"></a>
+
+## 9. BP4 局部推进与 BP5 实测选项
+
+### 9.1 复用和提交条件
+
+- [独立收敛](../crates/isleward_physics/src/solver/friction.rs)只沿可写接触传递，组内保留原行序。远端侧滑触顶曾使同一规定地板上的另一摞货箱失去休眠认证，`9b2744a` 固定此反例，`1a2306e` 只撤销未收敛组的认证。共用自由船的接触仍联立，角色着陆也保留联合迭代。
+- [局部休眠](../crates/isleward_physics/src/solver/equilibrium.rs)仍查全部候选。刻长、身份、碰撞形状、质量矩、场、运动、候选或支撑变化时重算。静止时可复用几何，只有两次完整解给出相同的受压行、锚点和净冲量才复用反力。共移时重建裁剪并核对力臂。刻末另验零驱动、位姿、候选及上次末态无穿透，恰在刻末抵达的撞击仍当刻传力。
+- [局部连续碰撞](../crates/isleward_physics/src/solver/events/islands.rs)从刻首联立解和共同扫掠开始。每组预留一格改轨空间，扣除滚动纠位上界。高速改轨可按相对行程扩大试算范围，先验双倍净空并纳入沿途规定障碍。实际每段扫掠和纠位都须受限。越界时丢弃试算，在共同边界上重查，不能漏掉原先不可达的第二次撞击。刻末仍全场汇合。
+- [实时宿主](../crates/isleward_logic/src/logic/realtime.rs)复用 `LogicWorld::set_task_executor` 注入的执行器，未注入时持有默认任务池。直接调用 `BroadPhase::step` 默认串行。普通路径按批次提交、按提交顺序归并，拒绝、取消或关闭时走共同时间线。小批单盒平移事件就地执行。诊断和审计保留共同时间线，供[逐体和逐子步对照](../crates/isleward_physics/tests/local_motion.rs)。
+- [整场共移](../crates/isleward_physics/src/solver/events.rs)只在刻首求解后所有刚体线速相同、角速为零时平移世界树松界，刻末按实际位姿检查紧界。双盒同轴投影保留原浮点累加次序。摩擦修正只在同一次定姿求解内复用响应矩阵和消元缓冲。连续矩阵配四路峰值的试验使转向落箱 p95 从 8.08 增至 9.23 ms，已撤回。
+
+### 9.2 复跑与计时
+
+```sh
+cargo test --offline --locked --release -p isleward_physics --test local_motion -- --test-threads=1
+cargo run --offline --locked --release -p isleward_physics --example working_set -- all 5 0
+cargo run --offline --locked --release -p isleward_physics --example working_set -- all 5 4
+cargo run --offline --locked --release --example crate_drop -- --aligned --live
+cargo run --offline --locked --release --example crate_drop -- --live
+cargo run --offline --locked --release --example crate_drop -- --aligned --live-drop
+cargo run --offline --locked --release --example crate_drop -- --live-drop
+```
+
+Apple M4，Rust 1.102.0-nightly `a27f10be2`，Release，60 Hz。场景固定，无随机种子。最近秩分位数取三轮中位，最大值取三轮最大，单位为 ms。耗时受机器负载影响，确定性回归检查状态、事件和工作量。
+
+[规模基准](../crates/isleward_physics/examples/working_set.rs)只计普通物理刻。每轮独立建场 5 次，每次预热 4 刻、采样 24 刻，共 120 个样本。`all` 可换场景名，末参数为工作线程数。`input` 和 `trace` 分别校验采样前状态和逐刻状态。`sweep_queries` 计共同时间线上去重的边界，局部成本另看 `local_body_steps`、`tasks` 和 `retries`。`last_` 只汇总每刻最后一次宽相查询。未测索引独占内存和并行关键路径。
+
+[工坊回放](../examples/crate_drop.rs)包含控制、复制、逻辑和快照发布。林地预热 60 刻后，每 15 刻复制 196.09375 kg 练习箱，540 刻共 25 次，最后一次与连续飞行 12 刻重合。`tail` 从最后一次复制起计 180 刻。`--states` 在计时外输出逐体状态。`--live` 在 540 刻结束后启动实时宿主，再测 180 刻内三次复制、三次移动及三次松键。
+
+`--live-drop` 从首箱开始走实时宿主，在 540 刻内投放原有 25 箱，并在尾段第 60、90、120 刻边移动边继续复制，分别在 12 刻后松键。每轮共 28 次复制和 8 次移动或松键。`max_schedule_lag` 记录计划到实际提交相差的刻数。每次操作单列从提交到生效的刻数和收到回执或观察到目标速度的墙钟延迟。检查全部复制均获授权、发布实体数正确、最终已松键且无未处理输入。所有回放均无窗口和绘制。
+
+### 9.3 分项实测
+
+轮换测量原版 `ba0e113`、独立收敛版 `1a2306e` 和集成版 `c29e460`。独立收敛改变了部分接触的迭代退出点，同向和转向分别从第 115、133 刻出现浮点差异。集成版相对 `1a2306e` 两组共 20,160 条逐体状态逐字节一致，因此另列同轨对照。前三个版本的投放阶段都是串行逻辑刻，实时宿主另测。
+
+| 工坊尾段 | 原版 p95 | 独立收敛 p95 | 优化后 p50 / p95 / p99 / 最大 | 超过 16.67 ms 的刻数，原版 → 优化后 |
+|---|---:|---:|---:|---:|
+| 同向 | 18.636 | 8.937 | 4.645 / 7.637 / 8.378 / 9.249 | 86 → 0，合计 540 刻 |
+| 转向 | 9.828 | 8.481 | 4.247 / 7.877 / 10.577 / 26.620 | 0 → 8，合计 540 刻 |
+
+全程 540 刻的 p95 分别从 15.759、8.300 降至 6.757、6.220。转向尾段三轮 p95 为 7.877、7.778、16.118 ms，8 个超预算刻集中在第三轮。单轮仍可能超出 8 ms 的 p95 目标。与压力回归同时运行的另一轮转向尾段 p95 为 24.102 ms，最大 53.407 ms，28 刻超预算，未计入上表。
+
+集成版另跑六轮实时回放，54 次操作均在下一刻生效，末尾无积压。同向和转向 UPS 中位分别为 59.83、59.79，最慢复制回执分别为 18.12、25.31 ms。这里测的是第 25 箱投放并继续演算 180 刻后的实时交互。
+
+用 `ab75e82` 的 `--live-drop` 夹具对照两版引擎，每版同向、转向各三轮。下表每行合并 84 次复制和 24 次移动或松键的回执，UPS 取三轮中位。移动按发布的玩家速度计，复制按权威回执计。两版均完成全部操作，末尾无积压。集成版转向组有一轮测试端最晚比计划晚提交 1 刻，其余各轮均按时提交。
+
+| 实时连续投放 | UPS | 下一刻生效 | 响应刻数 p95 / 最大 | 复制延迟 p95 / 最大（ms） | 移动与松键延迟 p95 / 最大（ms） |
+|---|---:|---:|---:|---:|---:|
+| 原版同向 | 59.94 | 102/108 | 2 / 2 | 23.94 / 29.61 | 28.92 / 29.55 |
+| 集成版同向 | 59.91 | 108/108 | 1 / 1 | 20.17 / 22.63 | 18.68 / 18.86 |
+| 原版转向 | 59.84 | 94/108 | 2 / 3 | 24.00 / 41.55 | 48.76 / 63.73 |
+| 集成版转向 | 59.91 | 106/108 | 1 / 2 | 23.69 / 25.30 | 25.07 / 25.23 |
+
+规模对照将 `35a3fbb` 的夹具用于 `ba0e113` 引擎，与 `c29e460` 串行、四线程轮换测量。每行各版本采样前状态指纹相同，集成版串并行逐刻指纹相同。相对原版只有 `wake10` 在独立收敛后改变了轨迹。
+
+| 纯物理负载 | 原版 p95 | 集成版串行 p95 | 集成版四线程 p50 / p95 / p99 / 最大 |
+|---|---:|---:|---:|
+| `drop100` 分散落箱 | 0.218 | 0.139 | 0.037 / 0.136 / 0.146 / 0.164 |
+| `stack1000` 250 座四层货堆 | 2.336 | 0.455 | 0.419 / 0.439 / 0.509 / 0.559 |
+| `wake10` 前十堆各偏心加一箱 | 61.665 | 22.101 | 1.437 / 8.783 / 9.204 / 9.780 |
+| `sparse10000` 无重力静置 | 1.012 | 0.782 | 0.674 / 0.767 / 0.801 / 0.831 |
+| `convoy10000` 无重力 80 m/s 共移 | 5.494 | 0.769 | 0.702 / 0.762 / 0.792 / 0.911 |
+| `remote` 千箱静置和远处 80 m/s 二次撞击 | 2.488 | 0.629 | 0.527 / 0.564 / 0.583 / 0.750 |
+
+相对 `d6e4dea`，每 120 刻 `drop100` 的工作线程派发从 350 批降至 0，`wake10` 仍派发 740 批。`stack1000` 复用 480,000 行固定反力，`remote` 的越界重算从 120 次降至 0。两组万箱均间隔 4 m，没有接触。`wake10` 只验证十座塔的独立偏载，未覆盖千箱相互挤压或共用一艘自由船的成本。
+
+### 9.4 正确性对照
+
+在 `d6e4dea` 上仅叠加 `a88f219` 的小批派发、`c29e460` 的改轨净空及对应回归，按[原 PVS 入口](PHYSICS_VALIDATION.md#execution)复验。Quick 109、Full 6,241、Stress 164、Soak 2 均全过。物理 199 项、逻辑 132 项、验证包 27 项、任务池 24 项通过。BP3 的 15 类场景各跑 1 次冷启动和 100 次采样。工坊 63 项在 `c29e460` 通过。
+
+`77f4865` 同期新增的 [14 组承载测试](../crates/isleward_physics_test/src/traverse/bearing.rs)在 `ba0e113` 和 `d6e4dea` 均为 6 过 8 败。`c29e460` 包含 `7faa5c3` 的跨阶修复，长梁 4 组均通过。集成结果为 Quick 110/110、Full 6,247/6,251、Stress 165/168、Soak 2/2。余下 7 组均为 `PVS-RELOAD-001` 的 `mode=tilt`，首错与原版一致。2 层在第 31 刻超差，4、7、8、9、10、12 层在第 18 刻超差。Full 和 Stress 的最大受压点法向速度误差分别为 0.008231、0.016388 m/s，预算仍为 1e-8 m/s。
+
+```sh
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-RELOAD-001 --tier full
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-RELOAD-001 --tier stress
+```
 
 实现参考：[Jolt 四子节点树](https://github.com/jrouwe/JoltPhysics/blob/master/Jolt/Physics/Collision/BroadPhase/QuadTree.h)、[Bepu 活跃与稳定树](https://docs.bepuphysics.com/api/BepuPhysics.CollisionDetection.BroadPhase.html)、[Rapier 场景查询](https://rapier.rs/docs/user_guides/rust/scene_queries/)、[PhysX 宽相负载取舍](https://nvidia-omniverse.github.io/PhysX/physx/5.2.1/_build/physx/latest/struct_px_broad_phase_type.html)。实验参考：[分离证书](https://arxiv.org/abs/cs/9809035)、[线性轨迹 CCD](https://arxiv.org/abs/2112.06300)、[Newton 隐式树](https://github.com/newton-physics/newton/pull/5912)、[Mochi 球形粒子](https://arxiv.org/abs/2604.23520)。这些是对照思路，不是新增运行时依赖。

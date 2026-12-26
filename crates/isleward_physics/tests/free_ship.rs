@@ -739,3 +739,42 @@ fn a_closed_stop_carries_the_centrifugal_load_without_a_fictitious_impact() {
         }
     }
 }
+
+#[test]
+fn a_stop_reached_by_centrifugal_motion_charges_one_impact_then_supports_the_remainder() {
+    for gap in [1e-6_f64, 1e-4, 2.25e-4] {
+        let inertia = 20. + 12. * gap.sin();
+        let reduced = 4. - (4. + 6. * gap.sin()).powi(2) / inertia;
+        let omega = 20. / inertia;
+        let loss = 120. * gap.sin() / inertia;
+        let incoming = (2. * loss / reduced).sqrt();
+        let t = 2. * gap / incoming;
+        assert!(t > 0. && t < DT);
+        for side in [-1., 1.] {
+            let limits = if side > 0. { [-gap, 1.] } else { [-1., gap] };
+            let mut s = spinning_arm(Some(limits), side);
+            s.begin(stamp(0)).unwrap();
+            let out = s.advance(&[(2, OFF)]).unwrap();
+            assert_eq!(
+                out.limits.len(),
+                2,
+                "gap={gap} side={side} {:?}",
+                out.limits
+            );
+            for event in &out.limits {
+                near(event.time, t);
+            }
+            near(out.limits[0].impulse, side * reduced * incoming);
+            near(
+                out.limits[1].impulse,
+                side * 6. * gap.cos() * omega * omega * (DT - t),
+            );
+            near(out.axes[0].state.angle, -side * gap);
+            near(out.axes[0].state.speed, 0.);
+            near(out.impact_j, loss);
+            s.begin(stamp(1)).unwrap();
+            near(s.hull().angular.z, omega);
+            near(s.advance(&[(2, OFF)]).unwrap().impact_j, 0.);
+        }
+    }
+}

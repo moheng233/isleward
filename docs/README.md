@@ -4,15 +4,15 @@
 
 ## 世界与玩法
 
-- [世界观与叙事](LORE.md)：空间域、灵能、跃迁与文明背景。
-- [灵能场、供能网络与灵晶采运](ENERGY.md)：[汲取与交接](ENERGY.md#field)、[高低压场态](ENERGY.md#pressure)、[发生器与中继](ENERGY.md#network)、[整矿开采](ENERGY.md#extraction)、[定着场](ENERGY.md#anchoring)和[牵引阵列自动码垛](ENERGY.md#stacking)。
-- [玩家术式、锁定与造物](SPELLS.md)：[载体与通道](SPELLS.md#carriers)、[终端插件与战斗术式](SPELLS.md#terminal-plugins)、[玩家护盾与紧急脱离](SPELLS.md#player-shield)、[控制图编译与实例执行](SPELLS.md#program-plan)、[空间与目标锁定](SPELLS.md#locks)、[灵能形成与物质构造](SPELLS.md#constructs)、[蓝图部署和锁定交接](SPELLS.md#deployment)。
-- [工业生产与自动化](INDUSTRY.md)：工况加工、序列装配、[原料储罐与制品库存](INDUSTRY.md#storage)、图形化控制与生产蓝图。
-- [工业科研与科技树](TECHNOLOGY.md)：制造工艺、科研包、探索与工程挑战。
+- [世界观与叙事](LORE.md)：空间域、[术、式与灵构](LORE.md#linggou)、母域四纪元、[共鸣与公共算力](LORE.md#resonance)、[灵饰](LORE.md#charms)、跃迁和[灾后开局](LORE.md#first-repair)。
+- [灵能场、供能网络与灵晶采运](ENERGY.md)：[汲取与交接](ENERGY.md#field)、[个人灵势与补能](ENERGY.md#personal-energy)、[高低压场态](ENERGY.md#pressure)、[发生器与中继](ENERGY.md#network)、[整矿开采](ENERGY.md#extraction)、[定着场](ENERGY.md#anchoring)和[牵引阵列自动码垛](ENERGY.md#stacking)。
+- [玩家术式、锁定与造物](SPELLS.md)：[逐术构筑与解锁](SPELLS.md#personal-work)、[强化灵构拼装](SPELLS.md#linggou-layout)、[开局复运与修复](SPELLS.md#restart)、[纳物佩与护身佩](SPELLS.md#field-gear)、[破盾与紧急脱离](SPELLS.md#player-shield)、[载体与通道](SPELLS.md#carriers)、[控制图编译与实例执行](SPELLS.md#program-plan)、[空间与目标锁定](SPELLS.md#locks)、[灵能形成与物质构造](SPELLS.md#constructs)、[蓝图部署和锁定交接](SPELLS.md#deployment)。
+- [工业生产与自动化](INDUSTRY.md)：工况加工、序列装配、[原料储罐与制品库存](INDUSTRY.md#storage)、[纳物佩与工位](INDUSTRY.md#portable-storage)、图形化控制与生产蓝图。
+- [工业科研与科技树](TECHNOLOGY.md)：制造工艺、科研包、探索、工程挑战和[开局可达性验收](TECHNOLOGY.md#reachability)。
 
 ## 数据与模拟
 
-- [游戏内核](GAME_CORE.md#layers)：[三个计算时机与增量失效](GAME_CORE.md#incremental)、[原生能力契约](GAME_CORE.md#contracts)、[稀疏调度](GAME_CORE.md#execution)、[请求与事实](GAME_CORE.md#messages)、[设备工作](GAME_CORE.md#work)、[六种能力对照](GAME_CORE.md#contract-cases)。
+- [游戏内核](GAME_CORE.md#layers)：[三个计算时机与增量失效](GAME_CORE.md#incremental)、[原生能力契约](GAME_CORE.md#contracts)、[稀疏调度](GAME_CORE.md#execution)、[请求与事实](GAME_CORE.md#messages)、[徒手与机载解构](GAME_CORE.md#work)、[六种能力对照](GAME_CORE.md#contract-cases)。
 - [定义、实体与能力](CONTENT.md)：[只读规格](CONTENT.md#definitions)、[公开能力与内部身份](CONTENT.md#component-identity)、[专用存储](CONTENT.md#part-ecs)、[Status 与 Modifier](CONTENT.md#status)、[存档与联机](CONTENT.md#compatibility)。
 - 贯穿示例：[剑气斩杀](CONTENT.md#attack) · [砍树与恢复](CONTENT.md#tree-lifecycle) · [物流交接](INDUSTRY.md#transfer-request) · [箱子 UI 与光标库存](INDUSTRY.md#cursor) · [火蛇与导弹共用追踪程序](SPELLS.md#guidance)。
 - [专用物理](PHYSICS.md)：[工坊断梁回放 P4](../STATUS.md#physics-p4)、[实施顺序 P0–P7](../STATUS.md#physics-roadmap)、[结构拆分](PHYSICS.md#structure-split)、[玩家与支撑](PHYSICS.md#character)、[双箱落船](PHYSICS.md#two-boxes)、[机构传根](PHYSICS.md#root-feedback)、[碰撞组与即时响应](PHYSICS.md#contact-routing)、[并行边界](PHYSICS.md#parallel)。
@@ -29,4 +29,4 @@
 
 ## 历史方案
 
-[内容 DSL](DSL.md)与[类型及绑定判例](DSL_TYPES.md)保留作[首树原型](../STATUS.md#first-tree)的迁移参考，不再是开发路线。**玩家图形化术式仍是正式玩法**，使用固定节点和受权设备端口，不依赖这门内容语言。
+[内容 DSL](DSL.md)与[类型及绑定判例](DSL_TYPES.md)保留作[首树原型](../STATUS.md#first-tree)的迁移参考，不再是开发路线。**玩家图形化术式仍是正式玩法**，使用固定节点和经授权的载体端口，不依赖这门内容语言。

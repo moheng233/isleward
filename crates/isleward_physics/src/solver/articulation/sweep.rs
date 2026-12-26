@@ -1,4 +1,6 @@
-use super::{Articulation, DQuat, DT, DVec3, Error, LocalTree, Motion, Pose, impact::Events};
+use super::{
+    Articulation, DQuat, DT, DVec3, Error, LocalTree, Motion, Pose, System, impact::Events,
+};
 use crate::{
     Collider,
     broad_phase::{Aabb, Pair},
@@ -281,7 +283,9 @@ impl Articulation {
         })?;
         Ok(fraction)
     }
+}
 
+impl System<'_> {
     pub(super) fn advance(&self, motion: &mut Motion, events: &mut Events) -> Result<(), Error> {
         let mut time = 0.;
         let mut dt = DT;
@@ -297,12 +301,12 @@ impl Articulation {
                 dt *= 0.5;
                 continue;
             };
-            let fraction = self.interval(motion, &next)?;
+            let fraction = self.rig.interval(motion, &next)?;
             if fraction < 1. && dt * fraction < dt {
                 dt *= fraction;
                 continue;
             }
-            for (node, q) in self.nodes.iter().zip(&mut next.angles) {
+            for (node, q) in self.rig.nodes.iter().zip(&mut next.angles) {
                 if let Some([lo, hi]) = node.joint.mount.limits {
                     *q = q.clamp(lo, hi);
                 }

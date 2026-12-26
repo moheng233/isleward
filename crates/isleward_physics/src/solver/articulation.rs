@@ -7,8 +7,12 @@ use glam::{DMat3, DQuat, DVec3};
 use std::collections::BTreeMap;
 
 mod dynamics;
+mod floating;
 mod impact;
+mod ship;
 mod sweep;
+
+pub use ship::{Receipt, Ship, Stamp};
 
 pub struct Joint {
     pub mount: Mount,
@@ -74,6 +78,11 @@ struct Frame {
 struct Motion {
     angles: Vec<f64>,
     rates: Vec<f64>,
+}
+
+struct System<'a> {
+    rig: &'a Articulation,
+    carrier: Option<floating::Carrier>,
 }
 
 impl Load {
@@ -211,17 +220,9 @@ impl Articulation {
         }
     }
 
-    fn momentum(&self, i: usize, frame: &Frame, rates: &[f64]) -> Load {
-        let node = &self.nodes[i];
-        let mass = node.joint.link.mass;
-        let pose = frame.poses[i + 1];
-        let p = pose.point(mass.center);
-        let (v, w) = frame.velocity(&node.path, p, rates);
-        let linear = mass.kg * v;
-        let spin = pose.rotation * (mass.inertia * (pose.rotation.conjugate() * w));
-        Load {
-            linear,
-            angular: spin + p.cross(linear),
+    fn sync(&mut self, base: &Body) {
+        if !std::sync::Arc::ptr_eq(self.base_tree.colliders(), &base.colliders) {
+            self.base_tree = LocalTree::new(base.colliders.clone());
         }
     }
 
@@ -244,42 +245,73 @@ impl Articulation {
             return Err(Error::Input);
         }
         let commands = self.inputs(commands)?;
-        if !std::sync::Arc::ptr_eq(self.base_tree.colliders(), &base.colliders) {
-            self.base_tree = LocalTree::new(base.colliders.clone());
+        self.sync(base);
+        let system = System {
+            rig: self,
+            carrier: None,
+        };
+        system.simulate(base, &commands, gravity)
+    }
+}
+
+struct Kinematics {
+    pose: Pose,
+    linear: DVec3,
+    angular: DVec3,
+}
+
+impl Kinematics {
+    fn momentum(&self, mass: crate::Mass) -> Load {
+        let q = self.pose.rotation;
+        let linear = self.linear * mass.kg;
+        Load {
+            linear,
+            angular: q * (mass.inertia * (q.conjugate() * self.angular))
+                + self.pose.point(mass.center).cross(linear),
         }
+    }
+}
+
+impl System<'_> {
+    fn simulate(&self, base: &Body, commands: &[Command], gravity: DVec3) -> Result<Step, Error> {
+        let rig = self.rig;
         let angles = commands.iter().map(|c| c.state.angle).collect::<Vec<_>>();
-        let speeds = commands.iter().map(|c| c.state.speed).collect::<Vec<_>>();
-        let start = self.frame(&angles);
+        let start = rig.frame(&angles);
         let rot = base.pose.rotation;
-        let g = rot.conjugate() * gravity;
+        let mut speeds = commands.iter().map(|c| c.state.speed).collect::<Vec<_>>();
+        let start_motion = self.members(&start, &speeds, false);
+        let g = if let Some(carrier) = &self.carrier {
+            speeds.clone_from(&carrier.rates);
+            DVec3::ZERO
+        } else {
+            rot.conjugate() * gravity
+        };
         let mut loads = vec![Load::ZERO];
-        for (i, node) in self.nodes.iter().enumerate() {
+        for (i, node) in rig.nodes.iter().enumerate() {
             let m = node.joint.link.mass;
             let linear = m.kg * DT * g;
             let angular = start.poses[i + 1].point(m.center).cross(linear);
-            loads.push(
-                self.momentum(i, &start, &speeds)
-                    .plus(Load { linear, angular }),
-            );
+            loads.push(start_motion[i].momentum(m).plus(Load { linear, angular }));
         }
         let mut held = vec![false; speeds.len()];
-        let mut drive = self.drive(&commands, &start, &speeds, g, &held)?;
+        let mut drive = self.drive(commands, &start, &speeds, g, &held)?;
         let mut motion = Motion {
             angles,
             rates: drive.rates.clone(),
         };
-        let mut events = impact::Events::new(self.nodes.len());
+        let mut events = impact::Events::new(rig.nodes.len());
         self.resolve(&motion.angles, &mut motion.rates, 0., &mut events)?;
         for i in 0..speeds.len() {
             held[i] = speeds[i] == 0. && motion.rates[i] == 0. && drive.rates[i] != 0.;
         }
         if events.has_stop() && held.iter().any(|x| *x) {
-            let mut candidate = self.drive(&commands, &start, &speeds, g, &held)?;
+            let mut candidate = self.drive(commands, &start, &speeds, g, &held)?;
             let mut trial = candidate.rates.clone();
-            let mut stalled = impact::Events::new(self.nodes.len());
+            let mut stalled = impact::Events::new(rig.nodes.len());
             self.resolve(&motion.angles, &mut trial, 0., &mut stalled)?;
             if held.iter().zip(&trial).all(|(&h, &w)| !h || w == 0.)
-                && let Some(loss) = self.stalled_cost(&start, &commands, &mut candidate, &trial)
+                && let Some(loss) =
+                    self.stalled_cost(&start, commands, &speeds, &mut candidate, &trial)
             {
                 drive = candidate;
                 motion.rates = trial;
@@ -288,16 +320,17 @@ impl Articulation {
             }
         }
         self.advance(&mut motion, &mut events)?;
-        let end = self.frame(&motion.angles);
-        let mut axes = Vec::with_capacity(self.nodes.len());
+        let end = rig.frame(&motion.angles);
+        let end_motion = self.members(&end, &motion.rates, true);
+        let root = self.origin(&end, DT);
+        let mut axes = Vec::with_capacity(rig.nodes.len());
         for (load, contact) in loads.iter_mut().zip(events.loads) {
             *load = load.plus(contact);
         }
-        for (i, node) in self.nodes.iter().enumerate().rev() {
-            let pose = end.poses[i + 1];
+        for (i, node) in rig.nodes.iter().enumerate().rev() {
+            let k = &end_motion[i];
             let link = &node.joint.link;
-            let after = self.momentum(i, &end, &motion.rates);
-            let (_, omega) = end.velocity(&node.path, pose.point(link.mass.center), &motion.rates);
+            let after = k.momentum(link.mass);
             let member = Body {
                 id: link.id,
                 mass: link.mass,
@@ -306,16 +339,16 @@ impl Articulation {
                 sleeping: false,
                 prescribed: false,
                 pose: Pose {
-                    translation: base.pose.point(pose.translation) + base.linear * DT,
-                    rotation: (rot * pose.rotation).normalize(),
+                    translation: base.pose.point(k.pose.translation) + base.linear * DT,
+                    rotation: (rot * k.pose.rotation).normalize(),
                 },
-                linear: base.linear + rot * (after.linear / link.mass.kg),
-                angular: rot * omega,
+                linear: base.linear + rot * k.linear,
+                angular: rot * k.angular,
             };
             // 各级都关于根原点相加，发布轴载时才转到本刻末轴心。内碰的两端在公共祖先处抵消。
             let net = loads[i + 1].plus(after.opposite());
             loads[node.parent] = loads[node.parent].plus(net);
-            let bearing = net.shifted(-end.pivots[i]).rotated(rot);
+            let bearing = net.shifted(-root.point(end.pivots[i])).rotated(rot);
             if !bearing.is_finite()
                 || !member.pose.translation.is_finite()
                 || !member.linear.is_finite()
@@ -338,7 +371,7 @@ impl Articulation {
             });
         }
         axes.reverse();
-        let on_root = loads[0].rotated(rot);
+        let on_root = loads[0].shifted(-root.translation).rotated(rot);
         if !on_root.is_finite() || !events.impact_j.is_finite() {
             return Err(Error::UnsafeStep);
         }

@@ -1,6 +1,6 @@
 use super::{
     Articulation, Command, DMat3, DT, DVec3, Error, Frame, Motion, SOLVER_DELTA_MPS,
-    SOLVER_ITERATIONS, positive_work,
+    SOLVER_ITERATIONS, System, positive_work,
 };
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
@@ -10,7 +10,7 @@ pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn apply(matrix: &Matrix, v: &[f64]) -> Vec<f64> {
+pub(super) fn apply(matrix: &Matrix, v: &[f64]) -> Vec<f64> {
     matrix.iter().map(|row| dot(row, v)).collect()
 }
 
@@ -19,7 +19,7 @@ pub(super) fn energy(m: &Matrix, rates: &[f64]) -> f64 {
 }
 
 // 关节坐标只含独立自由度。非正定或退化输入不能靠对角正则化改写载荷。
-fn cholesky(mut m: Matrix) -> Result<Matrix, Error> {
+pub(super) fn cholesky(mut m: Matrix) -> Result<Matrix, Error> {
     for i in 0..m.len() {
         for j in 0..=i {
             let r = m[i][j] - dot(&m[i][..j], &m[j][..j]);
@@ -32,7 +32,7 @@ fn cholesky(mut m: Matrix) -> Result<Matrix, Error> {
     Ok(m)
 }
 
-fn solve(l: &Matrix, mut b: Vec<f64>) -> Vec<f64> {
+pub(super) fn solve(l: &Matrix, mut b: Vec<f64>) -> Vec<f64> {
     for i in 0..b.len() {
         b[i] = (b[i] - dot(&l[i][..i], &b[..i])) / l[i][i];
     }
@@ -104,6 +104,15 @@ impl Articulation {
         }
         matrix
     }
+}
+
+impl System<'_> {
+    pub(super) fn mass(&self, frame: &Frame) -> Matrix {
+        match &self.carrier {
+            None => self.rig.mass(frame),
+            Some(c) => c.metric(self.rig, frame).reduced,
+        }
+    }
 
     pub(super) fn drive(
         &self,
@@ -113,11 +122,11 @@ impl Articulation {
         gravity: DVec3,
         held: &[bool],
     ) -> Result<DriveStep, Error> {
-        let n = self.nodes.len();
+        let n = self.rig.nodes.len();
         let mass = self.mass(frame);
         let inv = inverse(mass.clone())?;
         let mut external = vec![0.; n];
-        for (k, node) in self.nodes.iter().enumerate() {
+        for (k, node) in self.rig.nodes.iter().enumerate() {
             let m = node.joint.link.mass;
             let p = frame.poses[k + 1].point(m.center);
             let j = m.kg * DT * gravity;
@@ -141,7 +150,7 @@ impl Articulation {
         let mut impulses = apply(&mass, &desired);
         let mut motors = Vec::with_capacity(n);
         let cost = |i: usize, j: f64, w: f64| {
-            let loss = self.nodes[i].joint.motor.loss_w_per_nm2 * j.powi(2) / DT;
+            let loss = self.rig.nodes[i].joint.motor.loss_w_per_nm2 * j.powi(2) / DT;
             MotorResult {
                 impulse: j,
                 loss,
@@ -150,7 +159,7 @@ impl Articulation {
             }
             .at_speed(initial[i], if held[i] { 0. } else { w })
         };
-        let max = |i: usize| self.nodes[i].joint.motor.max_torque * DT;
+        let max = |i: usize| self.rig.nodes[i].joint.motor.max_torque * DT;
         for (i, j) in impulses.iter_mut().enumerate() {
             *j = if commands[i].drive.available_j == 0. {
                 0.
@@ -230,13 +239,14 @@ impl Articulation {
         &self,
         frame: &Frame,
         commands: &[Command],
+        initial: &[f64],
         drive: &mut DriveStep,
         end: &[f64],
     ) -> Option<f64> {
         let mut work = 0.;
         let m = self.mass(frame);
         for (i, cmd) in commands.iter().enumerate() {
-            let motor = drive.motors[i].at_speed(cmd.state.speed, end[i]);
+            let motor = drive.motors[i].at_speed(initial[i], end[i]);
             if !(motor.consumed.is_finite()
                 && motor.braking.is_finite()
                 && motor.consumed <= cmd.drive.available_j)
@@ -249,7 +259,7 @@ impl Articulation {
                 .zip(end.iter().zip(&drive.rates))
                 .map(|(&k, (&a, &b))| k * (b - a))
                 .sum::<f64>();
-            work += 0.5 * reaction * (cmd.state.speed + end[i]);
+            work += 0.5 * reaction * (initial[i] + end[i]);
         }
         if !work.is_finite() || work < -64. * f64::EPSILON * energy(&m, &drive.rates) {
             return None;
@@ -257,33 +267,53 @@ impl Articulation {
         Some(work.max(0.))
     }
 
-    fn mixed_energy(&self, angles: &[f64], a: &[f64], b: &[f64]) -> f64 {
-        let frame = self.frame(angles);
+    fn mixed_energy(&self, angles: &[f64], a: &[f64], b: &[f64], spin: [DVec3; 2]) -> f64 {
+        let frame = self.rig.frame(angles);
         let mut sum = 0.;
-        for (i, node) in self.nodes.iter().enumerate() {
+        let mut pa = DVec3::ZERO;
+        let mut pb = DVec3::ZERO;
+        for (i, node) in self.rig.nodes.iter().enumerate() {
             let pose = frame.poses[i + 1];
             let m = node.joint.link.mass;
             let center = pose.point(m.center);
-            let (va, wa) = frame.velocity(&node.path, center, a);
-            let (vb, wb) = frame.velocity(&node.path, center, b);
+            let (mut va, mut wa) = frame.velocity(&node.path, center, a);
+            let (mut vb, mut wb) = frame.velocity(&node.path, center, b);
+            if let Some(c) = &self.carrier {
+                let arm = center - c.hull.center;
+                va += spin[0].cross(arm);
+                vb += spin[1].cross(arm);
+                wa += spin[0];
+                wb += spin[1];
+                pa += m.kg * va;
+                pb += m.kg * vb;
+            }
             let inv = pose.rotation.conjugate();
             sum += m.kg * va.dot(vb) + (inv * wa).dot(m.inertia * (inv * wb));
+        }
+        if let Some(c) = &self.carrier {
+            sum += spin[0].dot(c.hull.inertia * spin[1]) - pa.dot(pb) / c.kg;
         }
         0.5 * sum
     }
 
     // 固定其余轴时，v₀ᵀ M(q) v₁ / 2 对单个轴至多含二次谐波。用奇部取割线，避免小转角下两次大动能相减。
-    fn gradient(&self, start: &Motion, angles: &[f64], rates: &[f64]) -> Vec<f64> {
+    fn gradient(
+        &self,
+        start: &Motion,
+        angles: &[f64],
+        rates: &[f64],
+        spin: [DVec3; 2],
+    ) -> Vec<f64> {
         let sinc = |x: f64| if x == 0. { 1. } else { x.sin() / x };
         let mut at = start.angles.clone();
         let mut gradient = vec![0.; at.len()];
-        for (i, node) in self.nodes.iter().enumerate() {
-            if node.parent != 0 {
+        for (i, node) in self.rig.nodes.iter().enumerate() {
+            if node.parent != 0 || self.carrier.is_some() {
                 let half = (angles[i] - at[i]) * 0.5;
                 let mid = at[i] + half;
                 let mut sample = |offset| {
                     at[i] = mid + offset;
-                    self.mixed_energy(&at, &start.rates, rates)
+                    self.mixed_energy(&at, &start.rates, rates, spin)
                 };
                 let first = (sample(FRAC_PI_2) - sample(-FRAC_PI_2)) * 0.5;
                 let second = sample(FRAC_PI_4) - sample(-FRAC_PI_4) - SQRT_2 * first;
@@ -296,7 +326,15 @@ impl Articulation {
 
     // p₁−p₀ = h ∇(v₀ᵀ M v₁/2)，角位移取首末速度的均值。逐轴割线之和恰好抵消惯量变化。
     pub(super) fn drift(&self, start: &Motion, dt: f64) -> Option<Motion> {
-        let mass = self.mass(&self.frame(&start.angles));
+        let start_frame = self.rig.frame(&start.angles);
+        let phase = |frame: &Frame, w: &[f64]| {
+            if let Some(c) = &self.carrier {
+                c.metric(self.rig, frame).phase(c.spin, w)
+            } else {
+                (self.rig.mass(frame), vec![0.; w.len()], DVec3::ZERO, 0.)
+            }
+        };
+        let (mass, bias, omega, carried) = phase(&start_frame, &start.rates);
         let initial = apply(&mass, &start.rates);
         let mut rates = start.rates.clone();
         for _ in 0..32 {
@@ -307,12 +345,14 @@ impl Articulation {
                 .zip(&rates)
                 .map(|((q, v), w)| q + 0.5 * dt * (v + w))
                 .collect();
-            let gradient = self.gradient(start, &angles, &rates);
-            let next = self.mass(&self.frame(&angles));
+            let (next, next_bias, next_omega, next_carried) =
+                phase(&self.rig.frame(&angles), &rates);
+            let gradient = self.gradient(start, &angles, &rates, [omega, next_omega]);
             let rhs: Vec<_> = initial
                 .iter()
                 .zip(gradient)
-                .map(|(p, g)| p + dt * g)
+                .enumerate()
+                .map(|(i, (p, g))| p + (bias[i] - next_bias[i]) + dt * g)
                 .collect();
             let corrected = solve(&cholesky(next.clone()).ok()?, rhs);
             if corrected
@@ -320,8 +360,10 @@ impl Articulation {
                 .zip(&rates)
                 .all(|(a, b)| (a - b).abs() <= 32. * f64::EPSILON * (1. + b.abs()))
             {
-                let e = energy(&mass, &start.rates);
-                if (energy(&next, &rates) - e).abs() <= 128. * f64::EPSILON * (1. + e) {
+                let e = energy(&mass, &start.rates) + carried;
+                if (energy(&next, &rates) + next_carried - e).abs()
+                    <= 128. * f64::EPSILON * (1. + e)
+                {
                     return Some(Motion { angles, rates });
                 }
             }

@@ -1,6 +1,6 @@
 use super::{
     Articulation, ContactDiagnostic, DVec3, Error, Frame, Limit, Load, SOLVER_DELTA_MPS,
-    SOLVER_ITERATIONS, dynamics,
+    SOLVER_ITERATIONS, System, dynamics,
 };
 use crate::{
     Body, Mass, Pose,
@@ -208,7 +208,9 @@ impl Articulation {
         }
         Ok(rows)
     }
+}
 
+impl System<'_> {
     pub(super) fn resolve(
         &self,
         angles: &[f64],
@@ -216,11 +218,11 @@ impl Articulation {
         time: f64,
         events: &mut Events,
     ) -> Result<(), Error> {
-        let frame = self.frame(angles);
-        let bodies = self.bodies(&frame, rates);
+        let frame = self.rig.frame(angles);
+        let bodies = self.rig.bodies(&frame, rates);
         let mass = self.mass(&frame);
         let inv = dynamics::inverse(mass.clone())?;
-        let mut rows = self.rows(angles, &frame, &bodies, &inv)?;
+        let mut rows = self.rig.rows(angles, &frame, &bodies, &inv)?;
         let feasible = |rows: &[Row], rates: &[f64]| rows.iter().all(|r| r.feasible(rates));
         if feasible(&rows, rates) {
             return Ok(());
@@ -268,6 +270,7 @@ impl Articulation {
             return Err(Error::UnsafeStep);
         }
         events.impact_j += loss.max(0.);
+        let root = self.origin(&frame, time);
         for row in rows.into_iter().filter(|r| r.pressure > 0.) {
             let j = row.normal * row.pressure + row.shear;
             if !j.is_finite() {
@@ -281,9 +284,11 @@ impl Articulation {
                 }),
                 Source::Face(c) => {
                     let (a, b) = (c.pair.a, c.pair.b);
+                    let point = root.point(c.point);
+                    let j = root.rotation * j;
                     let load = Load {
                         linear: j,
-                        angular: c.point.cross(j),
+                        angular: point.cross(j),
                     };
                     events.loads[b] = events.loads[b].plus(load);
                     events.loads[a] = events.loads[a].plus(load.opposite());
@@ -291,11 +296,11 @@ impl Articulation {
                         first: bodies[a].id,
                         second: bodies[b].id,
                         time,
-                        point: c.point,
-                        normal: c.normal,
+                        point,
+                        normal: root.rotation * c.normal,
                         penetration: c.depth,
                         normal_impulse: row.pressure,
-                        friction_impulse: row.shear,
+                        friction_impulse: root.rotation * row.shear,
                     });
                 }
             }

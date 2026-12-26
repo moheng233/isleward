@@ -1,5 +1,5 @@
 use super::{
-    BroadPhase, Constraint, ContactDiagnostic, ContactPass, PENETRATION_M, collect_contacts,
+    BroadPhase, Constraint, ContactDiagnostic, PENETRATION_M, Shape, contact, pair_contacts,
     safe_interval,
 };
 use crate::{Body, Collider, DT, Mass, Pose};
@@ -108,6 +108,16 @@ fn positive_work(start: f64, end: f64) -> f64 {
     } else {
         0.5 * high * (high / (high - low))
     }
+}
+
+// 绕固定轴转动不改变轴向投影。只共用端面的两片不能由转动产生法向冲量。
+fn axial_overlap(axis: DVec3, rest: Pose, root: &Collider, member: &Collider) -> bool {
+    let (a, b) = Shape::new(Pose::IDENTITY, root).project(axis, rest.translation);
+    let (c, d) = Shape::new(rest, member).project(axis, rest.translation);
+    let extent = |s: &Collider| s.min.abs().max(s.max.abs()).max_element();
+    let scale = extent(root) + extent(member) + rest.translation.abs().max_element();
+    let roundoff = (16. * f64::EPSILON * scale).min(PENETRATION_M);
+    (b - c).min(d - a) > roundoff
 }
 
 impl Revolute {
@@ -256,11 +266,28 @@ impl Revolute {
         };
         loop {
             pair[1].pose = self.pose(angle + speed * time);
-            collect_contacts(
-                &mut self.broad,
-                &pair,
+            let left = end - time;
+            let mut next = end;
+            self.contacts.clear();
+            self.broad.for_each_contact_pair(&pair, left, |p, a, b| {
+                let root = &a.colliders()[p.ca];
+                let member = &b.colliders()[p.cb];
+                if !axial_overlap(self.mount.axis, self.link.rest, root, member) {
+                    return;
+                }
+                pair_contacts(&pair, p, a, b, None, &mut self.contacts);
+                if left > 0. {
+                    let safe = safe_interval(&pair[0], root, &pair[1], member, left);
+                    if safe < left {
+                        next = next.min(time + safe);
+                    }
+                }
+            });
+            contact::merge_supports(
                 &mut self.contacts,
-                ContactPass::Refresh,
+                &pair,
+                |i| self.broad.local(i).surface(),
+                None,
             );
             if self.contacts.iter().any(|c| c.depth > PENETRATION_M) {
                 return Err(Error::Interference);
@@ -273,20 +300,6 @@ impl Revolute {
             if time >= end {
                 return Ok(None);
             }
-            let left = end - time;
-            let mut next = end;
-            self.broad.for_each_contact_pair(&pair, left, |p, a, b| {
-                let safe = safe_interval(
-                    &pair[p.a],
-                    &a.colliders()[p.ca],
-                    &pair[p.b],
-                    &b.colliders()[p.cb],
-                    left,
-                );
-                if safe < left {
-                    next = next.min(time + safe);
-                }
-            });
             if next <= time {
                 return Err(Error::UnsafeStep);
             }

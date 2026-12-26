@@ -33,6 +33,74 @@ fn sleeping_face_with_a_loaded_low_edge_settles_before_the_next_impact() {
     }
 }
 
+#[test]
+fn sleeping_beam_fit_is_limited_by_distance_to_the_turn_axis() {
+    let mut deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    for (perpendicular, width) in [(true, 0.0625), (false, 0.0625), (false, 1.)] {
+        deck.colliders = [Collider::cuboid(
+            DVec3::new(-width, -4., -4.),
+            DVec3::new(width, 4., 0.),
+        )]
+        .into();
+        let half = if perpendicular {
+            DVec3::new(2., 0.0625, 0.0625)
+        } else {
+            DVec3::new(0.0625, 2., 0.0625)
+        };
+        let mut beam = body(2, DVec3::Z * (half.z + 4.5e-9), 100., -9.81 * DVec3::Z);
+        beam.pose.rotation = DQuat::from_rotation_y(7e-8);
+        beam.mass = Mass::cuboid(-half, half, 100.);
+        beam.colliders = [Collider::cuboid(-half, half)].into();
+        let mut bodies = [deck.clone(), beam.clone()];
+        let mut broad = BroadPhase::default();
+        broad.step(&mut bodies, DT).unwrap();
+        let b = &bodies[1];
+        assert!(b.sleeping, "{width}: {:?} {:?}", b.linear, b.angular);
+        if perpendicular {
+            assert_eq!(b.pose, beam.pose);
+        } else {
+            for x in [-half.x, half.x] {
+                let z = b.pose.point(DVec3::new(x, 0., -half.z)).z;
+                assert!(z.abs() <= PENETRATION_M, "{width}: {z}");
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_width_tilted_beam_retains_the_four_overlap_corners() {
+    let h = 0.0625;
+    let floor = Collider::cuboid(DVec3::new(-h, -4., -4.), DVec3::new(h, 4., 0.));
+    let half = DVec3::new(h, 2., h);
+    let beam = Collider::cuboid(-half, half);
+    for sign in [-1., 1.] {
+        let pose = Pose {
+            translation: DVec3::Z * (h + 4.5e-9),
+            rotation: DQuat::from_rotation_y(sign * 7e-8),
+        };
+        let left = pose.point(DVec3::new(-h, 0., -h)).x.max(-h);
+        let right = pose.point(DVec3::new(h, 0., -h)).x.min(h);
+        let a = Shape::new(Pose::IDENTITY, &floor);
+        let b = Shape::new(pose, &beam);
+        for (x, y, v) in [(&a, &b, DVec3::Z), (&b, &a, -DVec3::Z)] {
+            let plane = contact::contact_plane(x, y, v);
+            let patch = manifold(x, y, &plane);
+            assert_eq!(patch.len(), 4, "{patch:?}");
+            for u in [left, right] {
+                for t in [-2., 2.] {
+                    let expected = DVec3::new(u, t, 0.);
+                    assert!(
+                        patch
+                            .iter()
+                            .any(|c| c.point.with_z(0.).distance(expected) <= PENETRATION_M),
+                        "{expected} {patch:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn leaning_stack() -> (BroadPhase, Vec<Body>, settling::Loads) {
     let mut broad = BroadPhase::default();
     let mut bodies = vec![

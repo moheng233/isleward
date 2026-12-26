@@ -326,7 +326,7 @@ fn offset(rng: &mut Sequence) -> f64 {
 }
 
 pub(super) fn register(out: &mut Vec<Case>) {
-    out.extend((0..32).map(|seed| Sample::new(seed).case()));
+    out.extend((0..32).chain([168]).map(|seed| Sample::new(seed).case()));
     out.push(overhang());
 }
 

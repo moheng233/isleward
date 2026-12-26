@@ -24,6 +24,43 @@ fn body(id: u64, x: f64) -> Body {
 }
 
 #[test]
+fn resweeping_a_subset_visits_exactly_the_invalidated_pairs_once() {
+    let mut bodies = [
+        body(1, 0.),
+        body(2, 1.),
+        body(3, 2.),
+        body(4, 4.),
+        body(5, 10.),
+    ];
+    bodies[0].prescribed = true;
+    bodies[1].colliders = Arc::from([cube(-0.5), cube(0.8)]);
+    bodies[2].sleeping = true;
+    bodies[3].linear = -200. * DVec3::X;
+    bodies[4].colliders = Arc::from([cube(-10.), cube(-6.)]);
+    let mut phase = BroadPhase::default();
+    for dt in [0., DT] {
+        let mut full = Vec::new();
+        phase.for_each_contact_pair(&bodies, dt, |pair, _, _| full.push(pair));
+        assert!(full.len() > 3);
+        for mask in 1..16 {
+            let mut active: Vec<_> = (0..5).map(|i| (mask << 1) & (1 << i) != 0).collect();
+            let expected: Vec<_> = full
+                .iter()
+                .copied()
+                .filter(|p| active[p.a] || active[p.b])
+                .collect();
+            let mut found = Vec::new();
+            phase.visit_active(&mut active, |pair, _, _| {
+                found.push(pair);
+                false
+            });
+            found.sort_unstable();
+            assert_eq!(found, expected, "mask={mask} dt={dt}");
+        }
+    }
+}
+
+#[test]
 fn surface_views_follow_geometry_not_body_id_and_preserve_query_indices() {
     use crate::{CELL, geometry::Geometry};
     use glam::IVec3;

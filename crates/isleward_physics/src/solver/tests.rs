@@ -98,6 +98,56 @@ fn body(id: u64, translation: DVec3, mass: f64, gravity: DVec3) -> Body {
 }
 
 #[test]
+fn local_rechecks_match_full_contact_closure_and_keep_leaf_order() {
+    let mut deck = body(1, -DVec3::Z, 0., DVec3::ZERO);
+    deck.colliders = Arc::from([Collider::cuboid(DVec3::splat(-9.), DVec3::new(9., 9., 0.5))]);
+    let mut bridge = body(2, DVec3::ZERO, 2., DVec3::ZERO);
+    bridge.colliders = [-1., 1.]
+        .map(|x| {
+            let p = DVec3::X * x;
+            Collider::cuboid(p - DVec3::splat(0.5), p + DVec3::splat(0.5))
+        })
+        .into();
+    let mut bodies = [
+        deck,
+        bridge,
+        body(3, -DVec3::X + DVec3::Z, 1., DVec3::ZERO),
+        body(4, DVec3::X + DVec3::Z, 1., DVec3::ZERO),
+        body(5, DVec3::ZERO, 1., DVec3::ZERO),
+        body(6, 4. * DVec3::X, 1., DVec3::ZERO),
+    ];
+    bodies[4].colliders = Arc::from([Collider::cuboid(-DVec3::splat(0.25), DVec3::splat(0.25))]);
+    let mut broad = BroadPhase::default();
+    for free in [false, true] {
+        for _ in 0..2 {
+            bodies.reverse();
+            let mut full = Vec::new();
+            collect_contacts(&mut broad, &bodies, &mut full, false);
+            let mut active: Vec<_> = bodies.iter().map(|b| b.id == 3).collect();
+            let mut local = Vec::new();
+            collect_connected(&mut broad, &bodies, &mut active, &mut local);
+            assert_eq!(
+                active,
+                bodies
+                    .each_ref()
+                    .map(|b| matches!(b.id, 2..=4) || (free && b.id != 5))
+            );
+            let expected: Vec<_> = full
+                .iter()
+                .filter(|c| active[c.pair.a] || active[c.pair.b])
+                .collect();
+            assert_eq!(local.len(), expected.len());
+            for (a, b) in local.iter().zip(expected) {
+                assert_eq!(a.pair, b.pair);
+                assert_eq!(a.diagnostic(&bodies, 0.), b.diagnostic(&bodies, 0.));
+            }
+        }
+        bodies[0].prescribed = false;
+        bodies[0].mass = crate::Mass::cuboid(DVec3::splat(-9.), DVec3::new(9., 9., 0.5), 100.);
+    }
+}
+
+#[test]
 fn one_cell_strut_settles_without_spurious_torque() {
     use crate::{CELL, DT, Mass};
     let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);

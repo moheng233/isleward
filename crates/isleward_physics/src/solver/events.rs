@@ -1,29 +1,10 @@
-use super::{Body, BroadPhase, Constraint, Pair, Pose, Report, block, integrate, safe_interval};
+use super::{Body, BroadPhase, LocalTree, Pair, Pose, Report, integrate, safe_interval};
 
 #[derive(Default)]
 pub(super) struct Events {
     pub active: Vec<bool>,
     pending: Vec<(Pair, f64)>,
     origins: Vec<(Pose, f64)>,
-}
-
-pub(super) fn connected(contacts: &mut Vec<Constraint>, bodies: &[Body], active: &mut [bool]) {
-    if active.is_empty() || contacts.is_empty() {
-        return;
-    }
-    for group in block::groups(contacts.iter().map(|c| c.pair), bodies) {
-        if group.iter().any(|&i| {
-            let p = contacts[i].pair;
-            active[p.a] || active[p.b]
-        }) {
-            for i in group {
-                let p = contacts[i].pair;
-                active[p.a] = !bodies[p.a].prescribed;
-                active[p.b] = !bodies[p.b].prescribed;
-            }
-        }
-    }
-    contacts.retain(|c| active[c.pair.a] || active[c.pair.b]);
 }
 
 impl Events {
@@ -44,10 +25,8 @@ impl Events {
         self.pending.retain(|&(p, _)| !changed(p));
         let remaining = end - time;
         let mut valid = true;
-        broad.for_each_contact_pair(bodies, remaining, |p, left, right| {
-            if !changed(p) {
-                return;
-            }
+        let retained = self.pending.len();
+        let mut sweep = |p: Pair, left: &LocalTree, right: &LocalTree| {
             let safe = safe_interval(
                 &bodies[p.a],
                 &left.colliders()[p.ca],
@@ -60,7 +39,17 @@ impl Events {
             } else if safe < remaining && time + safe < end {
                 self.pending.push((p, time + safe));
             }
-        });
+        };
+        if self.active.is_empty() {
+            broad.for_each_contact_pair(bodies, remaining, sweep);
+        } else {
+            broad.sync(bodies, remaining);
+            broad.visit_active(&mut self.active, |p, left, right| {
+                sweep(p, left, right);
+                false
+            });
+            self.pending[retained..].sort_unstable_by_key(|&(pair, _)| pair);
+        }
         let next = self.pending.iter().map(|&(_, t)| t).fold(end, f64::min);
         if !valid || next <= time {
             return Err("invalid continuous collision step".into());

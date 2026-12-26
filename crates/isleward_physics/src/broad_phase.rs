@@ -296,6 +296,43 @@ impl BroadPhase {
         }
     }
 
+    // 中途改轨只使相邻扫掠失效。瞬时求解由窄相命中向可写邻居扩展，规定基座不传递依赖。
+    pub(crate) fn visit_active(
+        &mut self,
+        active: &mut [bool],
+        mut visit: impl FnMut(Pair, &LocalTree, &LocalTree) -> bool,
+    ) {
+        debug_assert!(self.indexed && active.len() == self.proxies.len());
+        let mut queue: Vec<_> = (0..active.len()).filter(|&i| active[i]).collect();
+        let mut visited = vec![false; active.len()];
+        while let Some(i) = queue.pop() {
+            visited[i] = true;
+            let Some(bounds) = self.proxies[i].bounds else {
+                continue;
+            };
+            self.roots.clear();
+            self.tree.any(bounds, u8::MAX, |j| {
+                if !visited[j] && self.proxies[j].bounds.unwrap().intersects(bounds) {
+                    self.roots.push((i.min(j), i.max(j)));
+                }
+                false
+            });
+            self.expand(LocalTree::surface);
+            for &pair in &self.pairs {
+                let j = if pair.a == i { pair.b } else { pair.a };
+                let hit = visit(
+                    pair,
+                    self.local(pair.a).surface(),
+                    self.local(pair.b).surface(),
+                );
+                if hit && !active[j] && self.proxies[j].mask != PRESCRIBED {
+                    active[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+    }
+
     // 只扩展已承压两体的局部查询，不改变世界树的接触带。
     pub(crate) fn support_pairs(
         &self,

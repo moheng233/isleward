@@ -632,6 +632,28 @@ fn collect_contacts(
     );
 }
 
+fn collect_connected(
+    broad: &mut BroadPhase,
+    bodies: &[Body],
+    active: &mut [bool],
+    contacts: &mut Vec<Constraint>,
+) {
+    contacts.clear();
+    broad.visit_active(active, |pair, left, right| {
+        let before = contacts.len();
+        pair_contacts(bodies, pair, left, right, None, contacts);
+        contacts.len() != before
+    });
+    // 同一叶对内部仍按滑速排序，联立求解保持全场收集时的行序。
+    contacts.sort_by_key(|c| c.pair);
+    contact::merge_supports(
+        contacts,
+        bodies,
+        |i| broad.local(i).surface().colliders(),
+        None,
+    );
+}
+
 fn solve_contacts(
     broad: &mut BroadPhase,
     bodies: &mut [Body],
@@ -662,7 +684,11 @@ fn solve_active(
 ) {
     let initial = actor.is_none() && time == 0.;
     let mut contacts = Vec::new();
-    collect_contacts(broad, bodies, &mut contacts, initial);
+    if events.active.is_empty() {
+        collect_contacts(broad, bodies, &mut contacts, initial);
+    } else {
+        broad.sync(bodies, 0.);
+    }
     let last = time >= broad.supports.duration;
     let mut sample = match report {
         Report::Audit(log) => Some(log.substeps.last_mut().unwrap()),
@@ -691,10 +717,16 @@ fn solve_active(
     }
     if fitted {
         broad.step_stats.contact_queries += 1;
-        collect_contacts(broad, bodies, &mut contacts, false);
+        if events.active.is_empty() {
+            collect_contacts(broad, bodies, &mut contacts, false);
+        } else {
+            broad.sync(bodies, 0.);
+        }
     }
     let active = &mut events.active;
-    events::connected(&mut contacts, bodies, active);
+    if !active.is_empty() {
+        collect_connected(broad, bodies, active, &mut contacts);
+    }
     if let Some(s) = &mut sample {
         s.before = audit::Motion::snapshot(bodies);
     }
@@ -807,8 +839,12 @@ fn solve_active(
         }
         block::correct_pose(&contacts, bodies, &state);
         broad.step_stats.contact_queries += 1;
-        collect_contacts(broad, bodies, &mut contacts, false);
-        events::connected(&mut contacts, bodies, active);
+        if active.is_empty() {
+            collect_contacts(broad, bodies, &mut contacts, false);
+        } else {
+            broad.sync(bodies, 0.);
+            collect_connected(broad, bodies, active, &mut contacts);
+        }
     }
 }
 

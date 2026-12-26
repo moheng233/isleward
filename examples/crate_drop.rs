@@ -42,6 +42,7 @@ fn summary(stage: &str, times: &[f64]) {
 
 fn main() -> Result<(), String> {
     let trace = std::env::args().any(|a| a == "--trace");
+    let states = std::env::args().any(|a| a == "--states");
     let aligned = std::env::args().any(|a| a == "--aligned");
     let mut world = LogicWorld::default();
     let terrain = yard::forest();
@@ -121,6 +122,14 @@ fn main() -> Result<(), String> {
         }
         assert_eq!(published.len(), copies + 2);
         assert_eq!(published[0].player.unwrap().velocity, direction * 3.5);
+        if states {
+            for (i, s) in published.iter().enumerate() {
+                eprintln!(
+                    "{tick} {i} {:?} {:?} {:?} {}",
+                    s.pose, s.linear, s.angular, s.sleeping
+                );
+            }
+        }
         if trace {
             let sleeping = published.iter().filter(|s| s.sleeping).count();
             println!("tick={tick} copies={copies} sleeping={sleeping} ms={ms:.4}");

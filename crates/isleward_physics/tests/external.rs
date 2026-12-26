@@ -96,7 +96,10 @@ fn hub(id: u64, p: DVec3, fixed: bool) -> Body {
 fn begin(ships: &mut [Ship]) {
     for s in ships {
         let receipt = s.begin(s.stamp()).unwrap();
-        assert!(receipt.is_none(), "unexpected deferred response: {receipt:?}");
+        assert!(
+            receipt.is_none(),
+            "unexpected deferred response: {receipt:?}"
+        );
     }
 }
 
@@ -287,6 +290,40 @@ fn centered_loose_cargo_spins_up_by_friction_and_never_becomes_welded() {
         advance_group(std::slice::from_mut(&mut free), &[]).unwrap();
         vector(free.hull().linear, -9.81 * DT * Z);
         vector(free.hull().angular, box_speed * Z);
+    }
+}
+
+#[test]
+fn a_refitted_bearing_carries_the_existing_contact_without_a_second_impact() {
+    for dz in [0., -7e-14, -4e-12, -2e-10] {
+        for leaving in [false, true] {
+            let plate = Collider::cuboid(-X - Y + 0.4 * Z, X + Y + 0.5 * Z);
+            let mut cargo = body(3, (0.75 + dz) * Z, DVec3::splat(0.25), 6., false);
+            cargo.gravity = -9.81 * Z;
+            if leaving {
+                cargo.linear = 2. * Z;
+            }
+            let mut ships = [rotor(hub(1, O, true), Z, vec![plate], 0., 0.), loose(cargo)];
+            begin(&mut ships);
+            let result = advance_group(&mut ships, &[(2, OFF)]);
+            if dz < -1e-10 {
+                assert!(matches!(
+                    result,
+                    Err(isleward_physics::solver::revolute::Error::Interference)
+                ));
+                assert_eq!(ships[1].stamp(), stamp(3));
+                continue;
+            }
+            let step = result.unwrap();
+            if leaving {
+                assert!(step.contacts.is_empty());
+                vector(ships[1].hull().linear, (2. - 9.81 * DT) * Z);
+            } else {
+                impulse(&step, 2, 3, 0., 6. * 9.81 * DT * Z);
+                vector(ships[1].hull().linear, O);
+                assert!((ships[1].hull().center().z - (0.75 + dz)).abs() < 1e-14);
+            }
+        }
     }
 }
 

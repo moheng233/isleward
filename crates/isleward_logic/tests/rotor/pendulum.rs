@@ -220,3 +220,117 @@ fn short_forearms_can_drop_onto_the_deck_and_restart_under_load() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn long_perpendicular_arms_coast_and_restart_over_the_workshop_deck() {
+    let mut world = LogicWorld::default();
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    for x in -72..72 {
+        for y in -64..72 {
+            edit.set(IVec3::new(x, y, -1), Symbol::cube(STEEL_PANEL))
+                .unwrap();
+        }
+    }
+    for x in -33..-29 {
+        for z in 0..20 {
+            edit.set(
+                IVec3::new(x, -3, z),
+                Symbol::cube(isleward_logic::material::OAK),
+            )
+            .unwrap();
+        }
+    }
+    edit.publish();
+    let support = IVec3::new(-31, -3, 16);
+    let base = world.spawn(model, Pose::IDENTITY).unwrap();
+    world.enable_island(base, support, DVec3::ZERO).unwrap();
+    let cargo = std::array::from_fn::<_, 8, _>(|i| {
+        let at = DVec3::new(16. + i as f64 * 4., 8., 0.) * CELL;
+        (drop_box(&mut world, at, DVec3::ZERO), at)
+    });
+    let side = Orientation {
+        base: Face::PosY,
+        spin: Spin::Deg0,
+    };
+    commit(&mut world, install(base, support, side));
+    let a = rotor(&world, base);
+    run(&mut world, a, 0, 1);
+    commit(&mut world, beam(a.head, -11));
+    commit(
+        &mut world,
+        install(a.head, IVec3::new(-10, 1, 1), Orientation::default()),
+    );
+    let b = rotor(&world, a.head);
+    let mut forearm = beam(b.head, -13);
+    for v in &mut forearm.voxels {
+        v.cell = IVec3::new(v.cell.y, v.cell.x, v.cell.z);
+    }
+    commit(&mut world, forearm);
+    assert_eq!(world.snapshots().len(), 11);
+    world.set_contact_debug(true);
+    let mut touched = false;
+    let mut powered_motion = false;
+    for targets in [
+        [None, None],
+        [Some(15), Some(15)],
+        [None, None],
+        [Some(-15), Some(15)],
+        [None, None],
+    ] {
+        for t in 0..1600 {
+            let commands = [a, b]
+                .into_iter()
+                .zip(targets)
+                .filter(|_| t == 0)
+                .map(|(r, rpm)| drive(r, rpm.is_some(), rpm.unwrap_or(15)));
+            let result = world.step_commands(commands).unwrap();
+            assert_eq!(result.accepted.len(), if t == 0 { 2 } else { 0 });
+            assert!(result.accepted.iter().all(Result::is_ok));
+            let [s, e] = [a, b].map(|r| world.snapshot(r.head).unwrap());
+            vector(s.pose.point(HUB * CELL), DVec3::new(-31., -4., 17.) * CELL);
+            vector(
+                e.pose.point(HUB * CELL),
+                s.pose.point(DVec3::new(-9., 2., 3.) * CELL),
+            );
+            for (head, xs, ys, rpm) in [
+                (&s, [-11., 3.], [1., 3.], targets[0]),
+                (&e, [1., 3.], [-13., 3.], targets[1]),
+            ] {
+                let r = head.rotor_head().unwrap();
+                assert_eq!(
+                    (r.powered, r.target_rpm),
+                    (rpm.is_some(), rpm.unwrap_or(15))
+                );
+                assert!(r.load_n.is_finite() && r.power_w >= 0. && r.power_w <= 1800. + 1e-8);
+                if r.powered {
+                    powered_motion |= r.power_w > 0. && r.rpm.abs() > 1.;
+                } else {
+                    assert_eq!(r.power_w, 0.);
+                }
+                for x in xs {
+                    for y in ys {
+                        let p = head.pose.point(DVec3::new(x, y, 1.) * CELL);
+                        assert!(p.z >= -1e-10, "tick={} {p:?}", head.tick);
+                    }
+                }
+            }
+            let contacts = e.debug_contacts().unwrap();
+            assert!(!contacts.truncated);
+            for hit in &contacts.events {
+                if hit.first == b.head || hit.second == b.head {
+                    assert!(hit.penetration <= 1e-10 && (0.0..=DT).contains(&hit.time));
+                    touched |= !e.rotor_head().unwrap().powered
+                        && hit.normal_impulse > 0.
+                        && hit.point.z.abs() <= 1e-8;
+                }
+            }
+            for (id, at) in cargo {
+                let box_ = world.snapshot(id).unwrap();
+                assert!(box_.sleeping);
+                vector(box_.pose.translation, at);
+            }
+        }
+    }
+    assert!(touched && powered_motion);
+}

@@ -15,7 +15,8 @@ use std::{
 };
 
 const PERIOD: usize = 15;
-const LAST: usize = 24 * PERIOD;
+const COUNT: usize = 25;
+const LAST: usize = (COUNT - 1) * PERIOD;
 const END: usize = LAST + 180;
 
 fn command(sample: ObjectCopy, i: usize, origin: DVec3, aligned: bool) -> ObjectCommand {
@@ -45,24 +46,45 @@ fn summary(stage: &str, times: &[f64]) {
     );
 }
 
-fn live(world: LogicWorld, sample: ObjectCopy, origin: DVec3, aligned: bool) -> Result<(), String> {
+enum Live {
+    DuringDrop,
+    AfterDrop,
+}
+
+fn live(
+    world: LogicWorld,
+    sample: ObjectCopy,
+    origin: DVec3,
+    aligned: bool,
+    phase: Live,
+) -> Result<(), String> {
+    let (initial, tail) = match phase {
+        Live::DuringDrop => (0, LAST as u64),
+        Live::AfterDrop => (COUNT, 0),
+    };
+    let extra = [(60, -DVec3::X), (90, DVec3::X), (120, -DVec3::X)];
+    let mut placing = (initial..COUNT)
+        .map(|i| (i * PERIOD) as u64)
+        .chain(extra.map(|(at, _)| tail + at))
+        .peekable();
+    let flight = [(LAST as u64 - 6, DVec3::X), (LAST as u64 + 6, DVec3::ZERO)];
+    let mut actions = flight
+        .into_iter()
+        .filter(|_| initial == 0)
+        .chain(
+            extra
+                .into_iter()
+                .flat_map(|(at, v)| [(tail + at, v), (tail + at + 12, DVec3::ZERO)]),
+        )
+        .peekable();
     let first = world.next_tick();
     let mut host = Realtime::start_scene(world);
     let start = Instant::now();
     let mut movement = VecDeque::<(DVec3, u64, Instant)>::new();
     let mut requests = VecDeque::<(u64, Instant)>::new();
-    let mut actions = [
-        (60, -DVec3::X),
-        (72, DVec3::ZERO),
-        (90, DVec3::X),
-        (102, DVec3::ZERO),
-        (120, -DVec3::X),
-        (132, DVec3::ZERO),
-    ]
-    .into_iter()
-    .peekable();
-    let mut copies = 25;
+    let mut copies = initial;
     let mut accepted = 0;
+    let mut late = 0;
     loop {
         if start.elapsed() > Duration::from_secs(30) {
             return Err("实时落箱超时".into());
@@ -89,15 +111,16 @@ fn live(world: LogicWorld, sample: ObjectCopy, origin: DVec3, aligned: bool) -> 
             let (at, sent) = requests.pop_front().unwrap();
             println!(
                 "live copy={} ticks={} ms={:.2}",
-                26 + accepted,
+                initial + accepted + 1,
                 receipt.tick - first - at,
                 sent.elapsed().as_secs_f64() * 1000.
             );
             accepted += 1;
         }
-        assert_eq!(update.snapshot.len(), 27 + accepted);
-        if let Some((_, direction)) = actions.next_if(|(at, _)| tick >= *at) {
-            let sent = Instant::now();
+        assert_eq!(update.snapshot.len(), initial + 2 + accepted);
+        let sent = Instant::now();
+        if let Some((at, direction)) = actions.next_if(|(at, _)| tick >= *at) {
+            late = late.max(tick - at);
             host.workshop_control(WorkshopControl {
                 movement: Control {
                     direction,
@@ -106,19 +129,23 @@ fn live(world: LogicWorld, sample: ObjectCopy, origin: DVec3, aligned: bool) -> 
                 ..WorkshopControl::default()
             })?;
             movement.push_back((3.5 * direction, tick, sent));
-            if direction != DVec3::ZERO {
-                assert!(host.submit(command(sample, copies, origin, aligned))?);
-                requests.push_back((tick, sent));
-                copies += 1;
-            }
         }
-        if tick >= 180 {
+        if let Some(at) = placing.next_if(|&at| tick >= at) {
+            late = late.max(tick - at);
+            assert!(host.submit(command(sample, copies, origin, aligned))?);
+            requests.push_back((tick, sent));
+            copies += 1;
+        }
+        if tick >= tail + 180 {
             println!(
-                "live ticks={tick} ups={:.2} accepted={accepted} pending_inputs={}",
+                "live ticks={tick} ups={:.2} accepted={accepted} pending_inputs={} max_schedule_lag={late}",
                 tick as f64 / start.elapsed().as_secs_f64(),
-                movement.len()
+                movement.len() + requests.len()
             );
-            if accepted != 3
+            if initial + accepted != COUNT + extra.len()
+                || actions.peek().is_some()
+                || placing.peek().is_some()
+                || !requests.is_empty()
                 || !movement.is_empty()
                 || !player.flying()
                 || player.velocity != DVec3::ZERO
@@ -134,6 +161,11 @@ fn main() -> Result<(), String> {
     let trace = std::env::args().any(|a| a == "--trace");
     let states = std::env::args().any(|a| a == "--states");
     let aligned = std::env::args().any(|a| a == "--aligned");
+    let during = std::env::args().any(|a| a == "--live-drop");
+    let after = std::env::args().any(|a| a == "--live");
+    if during && (after || trace || states) {
+        return Err("--live-drop 只与 --aligned 组合，离线轨迹请单独运行".into());
+    }
     let mut world = LogicWorld::default();
     let terrain = yard::forest();
     let install = forest::island(&PartType::native(PartId::Oak), &terrain.snapshot())?;
@@ -184,6 +216,9 @@ fn main() -> Result<(), String> {
         state.pose.point(0.375 * DVec3::Z) - player.eye(),
     )?;
     assert_eq!(sample.target(), source);
+    if during {
+        return live(world, sample, origin, aligned, Live::DuringDrop);
+    }
     let mut times = Vec::with_capacity(END);
     let mut copies = 0;
     for tick in 0..END {
@@ -225,14 +260,14 @@ fn main() -> Result<(), String> {
             println!("tick={tick} copies={copies} sleeping={sleeping} ms={ms:.4}");
         }
     }
-    assert_eq!(copies, 25);
+    assert_eq!(copies, COUNT);
     assert!((world.player().unwrap().feet - player.feet - 0.7 * DVec3::X).length() < 1e-10);
     summary("drop", &times[..LAST]);
     summary("move", &times[LAST - 6..LAST + 6]);
     summary("tail", &times[LAST..]);
     summary("all", &times);
-    if std::env::args().any(|a| a == "--live") {
-        live(world, sample, origin, aligned)?;
+    if after {
+        live(world, sample, origin, aligned, Live::AfterDrop)?;
     }
     Ok(())
 }

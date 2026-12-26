@@ -149,6 +149,7 @@ fn cutting_a_powered_loaded_axis_preserves_pose_and_spin_then_the_pad_brakes_it(
     input.coupling = Coupling::Bearing;
     let passive = bench.step(input).unwrap();
     assert!(passive.load_n > 0.);
+    near(passive.load_n, (676.171875 + 70.3125) * 9.81);
     near(passive.energy_j, used);
     input.coupling = Coupling::Motor;
     input.powered = true;

@@ -294,6 +294,49 @@ fn centered_loose_cargo_spins_up_by_friction_and_never_becomes_welded() {
 }
 
 #[test]
+fn a_refitted_pad_cannot_react_against_axial_rotation_by_roundoff() {
+    for tilt in [-6.4e-15, 6.4e-15] {
+        for speed in [-2., 2.] {
+            let mut base = hub(1, O, true);
+            base.gravity = -9.81 * Z;
+            let plate = Collider::cuboid(-X - Y + 0.25 * Z, X + Y + 0.5 * Z);
+            let axis = DQuat::from_rotation_x(tilt) * Z;
+            let mut ships = [rotor(base, axis, vec![plate], 0.8, speed)];
+            for _ in 0..60 {
+                begin(&mut ships);
+                let result = advance_group(&mut ships, &[(2, OFF)]).unwrap();
+                assert!(result.contacts.is_empty(), "{:?}", result.contacts);
+                vector(result.axes[0].bearing.linear, -6. * 9.81 * DT * Z);
+                near(result.axes[0].state.speed, speed);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_loaded_refit_has_no_axial_leverage_against_its_own_pad() {
+    for tilt in [-6.4e-15, 6.4e-15] {
+        for speed in [-2., 2.] {
+            let mut base = hub(1, O, true);
+            base.gravity = -9.81 * Z;
+            let plate = Collider::cuboid(-X - Y + 0.25 * Z, X + Y + 0.5 * Z);
+            let mut cargo = body(3, 0.75 * Z, DVec3::splat(0.25), 6., false);
+            cargo.gravity = base.gravity;
+            cargo.angular = speed * Z;
+            let axis = DQuat::from_rotation_x(tilt) * Z;
+            let table = rotor(base, axis, vec![plate], 0.8, speed);
+            let mut ships = [table, loose(cargo)];
+            begin(&mut ships);
+            let result = advance_group(&mut ships, &[(2, OFF)]).unwrap();
+            impulse(&result, 2, 3, 0., 6. * 9.81 * DT * Z);
+            vector(result.axes[0].bearing.linear, -12. * 9.81 * DT * Z);
+            assert!(result.contacts.iter().all(|c| c.first != 1));
+            near(result.axes[0].state.speed, speed);
+        }
+    }
+}
+
+#[test]
 fn a_refitted_bearing_carries_the_existing_contact_without_a_second_impact() {
     for dz in [0., -7e-14, -4e-12, -2e-10] {
         for leaving in [false, true] {

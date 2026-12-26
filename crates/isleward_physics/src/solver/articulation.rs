@@ -131,38 +131,46 @@ impl Articulation {
                 return Err(Error::Link);
             }
         }
-        let mut nodes: Vec<Node> = Vec::with_capacity(pending.len());
-        let mut slots: BTreeMap<u64, usize> = BTreeMap::from([(root, 0)]);
+        let mut rig = Self::bare(root, LocalTree::default());
+        rig.nodes.reserve(pending.len());
         while !pending.is_empty() {
             let id = pending
                 .iter()
-                .find_map(|(&id, j)| slots.contains_key(&j.mount.base_id).then_some(id))
+                .find_map(|(&id, j)| rig.slots.contains_key(&j.mount.base_id).then_some(id))
                 .ok_or(Error::Mount)?;
             let joint = pending.remove(&id).unwrap();
             let (pivot, _) = Revolute::validate(joint.mount, &joint.link, joint.motor)?;
-            let parent = slots[&joint.mount.base_id];
-            let mut path = if parent == 0 {
-                Vec::new()
-            } else {
-                nodes[parent - 1].path.clone()
-            };
-            path.push(nodes.len());
             let tree = LocalTree::new(joint.link.colliders.clone());
-            nodes.push(Node {
-                joint,
-                parent,
-                pivot,
-                path,
-                tree,
-            });
-            slots.insert(id, nodes.len());
+            rig.append(joint, pivot, tree);
         }
-        Ok(Self {
+        Ok(rig)
+    }
+
+    fn bare(root: u64, base_tree: LocalTree) -> Self {
+        Self {
             root,
-            nodes,
-            slots,
-            base_tree: LocalTree::default(),
-        })
+            nodes: Vec::new(),
+            slots: BTreeMap::from([(root, 0)]),
+            base_tree,
+        }
+    }
+
+    fn append(&mut self, joint: Joint, pivot: DVec3, tree: LocalTree) {
+        let parent = self.slots[&joint.mount.base_id];
+        let mut path = if parent == 0 {
+            Vec::new()
+        } else {
+            self.nodes[parent - 1].path.clone()
+        };
+        path.push(self.nodes.len());
+        self.slots.insert(joint.link.id, self.nodes.len() + 1);
+        self.nodes.push(Node {
+            joint,
+            parent,
+            pivot,
+            path,
+            tree,
+        });
     }
 
     fn inputs(&self, commands: &[Command]) -> Result<Vec<Command>, Error> {

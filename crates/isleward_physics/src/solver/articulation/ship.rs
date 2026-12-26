@@ -12,6 +12,7 @@ pub struct Stamp {
 
 #[derive(Debug)]
 pub struct Receipt {
+    pub issued: Stamp,
     pub due: Stamp,
     pub point: DVec3,
     pub impulse: Load,
@@ -144,6 +145,58 @@ impl Ship {
         }
     }
 
+    pub fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    pub fn detach(&mut self, stamp: Stamp, member: u64) -> Result<Ship, Error> {
+        if stamp != self.stamp || !matches!(self.phase, Phase::Waiting(_)) {
+            return Err(Error::Input);
+        }
+        let cut = self
+            .rig
+            .slots
+            .get(&member)
+            .and_then(|i| i.checked_sub(1))
+            .ok_or(Error::Link)?;
+        let generation = stamp.generation.checked_add(1).ok_or(Error::Input)?;
+        let mut branch = Ship {
+            hull: self.members[cut].clone(),
+            rig: Articulation::bare(member, self.rig.nodes[cut].tree.clone()),
+            stamp: Stamp {
+                id: member,
+                generation,
+                ..stamp
+            },
+            commands: Vec::new(),
+            members: Vec::new(),
+            phase: Phase::Waiting(None),
+        };
+        // 已结算的动件按世界末态拆出。未施加的冲量只属于旧船壳，拆轴不改变其质量矩和参考点。
+        self.stamp.generation = generation;
+        if let Phase::Waiting(Some(r)) = &mut self.phase {
+            r.due = self.stamp;
+        }
+        let nodes = std::mem::take(&mut self.rig.nodes);
+        let commands = std::mem::take(&mut self.commands);
+        let members = std::mem::take(&mut self.members);
+        self.rig.slots = std::collections::BTreeMap::from([(stamp.id, 0)]);
+        for ((node, cmd), body) in nodes.into_iter().zip(commands).zip(members) {
+            if body.id == member {
+                continue;
+            }
+            let target = if node.path.contains(&cut) {
+                &mut branch
+            } else {
+                &mut *self
+            };
+            target.rig.append(node.joint, node.pivot, node.tree);
+            target.commands.push(cmd);
+            target.members.push(body);
+        }
+        Ok(branch)
+    }
+
     pub fn begin(&mut self, stamp: Stamp) -> Result<Option<Receipt>, Error> {
         if stamp != self.stamp || self.hull.id != stamp.id {
             return Err(Error::Input);
@@ -239,18 +292,19 @@ impl Ship {
         {
             return Err(Error::UnsafeStep);
         }
-        let receipt = Receipt {
+        let receipt = (!self.commands.is_empty()).then_some(Receipt {
+            issued: self.stamp,
             due,
             point: hull.center(),
             impulse,
-        };
+        });
         for (cmd, a) in self.commands.iter_mut().zip(&step.axes) {
             cmd.state = a.state;
         }
         self.members = step.axes.iter().map(|a| a.member.clone()).collect();
         self.hull = hull;
         self.stamp = due;
-        self.phase = Phase::Waiting(Some(receipt));
+        self.phase = Phase::Waiting(receipt);
         Ok(step)
     }
 }

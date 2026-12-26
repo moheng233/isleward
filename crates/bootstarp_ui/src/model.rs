@@ -1,8 +1,11 @@
-use crate::{Element, Model, Orbit, texture::Blitter};
+mod batch;
+mod cache;
+
+use crate::{Element, Model, Orbit};
 use bootstarp_render::wgpu;
+use cache::Pipeline;
 use iced::{Length, Point, Rectangle, mouse, widget::shader, window};
 use iced_wgpu::core::widget::Id;
-use std::collections::HashMap;
 
 pub fn model_preview(model: &Model) -> ModelPreview {
     ModelPreview {
@@ -184,107 +187,6 @@ struct Picture {
     orbit: Orbit,
 }
 
-struct Pipeline {
-    blitter: Blitter,
-    pictures: HashMap<Id, Target>,
-}
-
-impl shader::Pipeline for Pipeline {
-    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        Self {
-            blitter: Blitter::new(
-                device,
-                format,
-                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-            ),
-            pictures: HashMap::new(),
-        }
-    }
-
-    fn trim(&mut self) {
-        self.pictures
-            .retain(|_, target| std::mem::take(&mut target.used));
-    }
-}
-
-struct Target {
-    size: wgpu::Extent3d,
-    color: wgpu::TextureView,
-    depth: wgpu::TextureView,
-    binding: wgpu::BindGroup,
-    content: Option<(Model, Orbit)>,
-    used: bool,
-}
-
-impl Target {
-    fn new(device: &wgpu::Device, blitter: &Blitter, size: wgpu::Extent3d) -> Self {
-        let attachment = |format, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("bootstarp_ui.model"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                })
-                .create_view(&Default::default())
-        };
-        let color = attachment(Model::COLOR, wgpu::TextureUsages::TEXTURE_BINDING);
-        Self {
-            binding: blitter.bind(device, &color),
-            color,
-            size,
-            depth: attachment(Model::DEPTH, wgpu::TextureUsages::empty()),
-            content: None,
-            used: false,
-        }
-    }
-
-    fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, picture: &Picture) {
-        self.used = true;
-        if let Some((model, orbit)) = &self.content
-            && model.same_source(&picture.model)
-            && *orbit == picture.orbit
-        {
-            return;
-        }
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bootstarp_ui.model"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            let aspect = f64::from(self.size.width) / f64::from(self.size.height);
-            picture.model.draw(queue, &mut pass, picture.orbit, aspect);
-        }
-        // 浏览器 WebGPU 即使提交成功也不返回可等待的索引。
-        let submitted = queue.submit([encoder.finish()]).is_some()
-            || device.adapter_info().backend == wgpu::Backend::BrowserWebGpu;
-        self.content = submitted.then(|| (picture.model.clone(), picture.orbit));
-    }
-}
-
 impl shader::Primitive for Picture {
     type Pipeline = Pipeline;
 
@@ -292,7 +194,7 @@ impl shader::Primitive for Picture {
         &self,
         pipeline: &mut Pipeline,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _: &wgpu::Queue,
         bounds: &Rectangle,
         viewport: &shader::Viewport,
     ) {
@@ -311,23 +213,11 @@ impl shader::Primitive for Picture {
             height: (px.height * scale).round().max(1.) as u32,
             depth_or_array_layers: 1,
         };
-        let allocate = || Target::new(device, &pipeline.blitter, size);
-        let target = pipeline
-            .pictures
-            .entry(self.id.clone())
-            .or_insert_with(allocate);
-        if target.size != size {
-            *target = allocate();
-        }
-        target.update(device, queue, self);
+        pipeline.prepare(self, size);
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        if let Some(target) = pipeline.pictures.get(&self.id)
-            && target.content.is_some()
-        {
-            pipeline.blitter.draw(pass, &target.binding);
-        }
+        pipeline.draw(pass, &self.id);
         true
     }
 }

@@ -4,7 +4,7 @@ use iced::widget::{column, row};
 use isleward::{
     part::{PartId, PartType},
     scenes::{MATERIALS, fittings, scene_materials},
-    ui::{Model, model_preview},
+    ui::{Model, Orbit, model_preview},
 };
 use isleward_render::RenderScene;
 use std::sync::{Arc, Mutex};
@@ -144,6 +144,234 @@ fn removing_a_preview_releases_its_cached_model() {
     ui.program.0.clear();
     ui.draw_to(&view).unwrap();
     assert_eq!(Arc::strong_count(&drawn), 1);
+}
+
+#[test]
+fn warm_up_uses_host_dpi_without_changing_live_input_or_viewport() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default()).unwrap();
+    let draws = Arc::new(AtomicUsize::new(0));
+    let counter = draws.clone();
+    let model = Model::instanced([DVec3::ZERO, DVec3::ONE], move || {
+        let counter = counter.clone();
+        move |_, _, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut ui = Ui::offscreen(
+        &gpu,
+        FORMAT,
+        PhysicalSize::new(WIDTH, HEIGHT),
+        2.,
+        Pair(model.clone(), model.clone()),
+        Settings::default(),
+    );
+    let view = target(&gpu.device).create_view(&Default::default());
+    let warm = |ui: &mut Ui<Pair>| {
+        ui.warm_up(
+            &gpu.device,
+            Size::new(100, 100),
+            model_preview(&model).size(100.).interactive(true).into(),
+        )
+        .unwrap();
+        assert_eq!(ui.viewport().unwrap().logical_size(), Size::new(320., 160.));
+        assert!(ui.take_host_actions().is_empty());
+    };
+    warm(&mut ui);
+    assert_eq!(draws.load(Ordering::Relaxed), 1);
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.load(Ordering::Relaxed), 1);
+
+    let mut host = Host::default();
+    host.send(&mut ui, cursor(300., 100.));
+    assert_eq!(
+        host.send(&mut ui, button(ElementState::Pressed)),
+        InputStatus::Captured
+    );
+    warm(&mut ui);
+    host.send(&mut ui, cursor(350., 140.));
+    assert_eq!(
+        host.send(&mut ui, button(ElementState::Released)),
+        InputStatus::Captured
+    );
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.load(Ordering::Relaxed), 2);
+    ui.set_scale_factor(0.75);
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn identical_previews_share_work_and_reuse_recent_images_without_retaining_models() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default()).unwrap();
+    let draws = Arc::new(AtomicUsize::new(0));
+    let source = || {
+        let marker = draws.clone();
+        Model::instanced([DVec3::ZERO, DVec3::ONE], move || {
+            let counter = marker.clone();
+            move |_, _, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    let model = source();
+    let mut ui = Ui::offscreen(
+        &gpu,
+        FORMAT,
+        PhysicalSize::new(WIDTH, HEIGHT),
+        1.,
+        Grid(vec![model.clone(); 6]),
+        Settings::default(),
+    );
+    let view = target(&gpu.device).create_view(&Default::default());
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.load(Ordering::Relaxed), 1);
+    ui.program.0 = vec![source()];
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.load(Ordering::Relaxed), 2);
+    ui.program.0 = vec![model.clone()];
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.load(Ordering::Relaxed), 2);
+    assert_eq!(Arc::strong_count(&draws), 2);
+    ui.program.0.clear();
+    ui.draw_to(&view).unwrap();
+    ui.program.0.push(model);
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn recent_previews_are_bounded_and_expire_while_the_hud_stays_visible() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default()).unwrap();
+    let draws = Arc::new(AtomicUsize::new(0));
+    let models = (0..37)
+        .map(|_| {
+            let draws = draws.clone();
+            Model::instanced([DVec3::ZERO, DVec3::ONE], move || {
+                let draws = draws.clone();
+                move |_, _, _| {
+                    draws.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut ui = Ui::offscreen(
+        &gpu,
+        FORMAT,
+        PhysicalSize::new(WIDTH, HEIGHT),
+        1.,
+        Grid(models.clone()),
+        Settings::default(),
+    );
+    let view = target(&gpu.device).create_view(&Default::default());
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.swap(0, Ordering::Relaxed), 37);
+    ui.program.0.truncate(1);
+    ui.draw_to(&view).unwrap();
+    ui.program.0.clone_from(&models);
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.swap(0, Ordering::Relaxed), 36 - 32);
+    ui.program.0.truncate(1);
+    for _ in 0..121 {
+        ui.draw_to(&view).unwrap();
+    }
+    assert_eq!(draws.load(Ordering::Relaxed), 0);
+    ui.program.0 = models;
+    ui.draw_to(&view).unwrap();
+    assert_eq!(draws.load(Ordering::Relaxed), 36);
+}
+
+struct Angles(Model, Vec<Orbit>);
+
+impl Program for Angles {
+    type Message = ();
+
+    fn view(&self) -> Element<'_, ()> {
+        column(self.1.chunks(8).map(|angles| {
+            row(angles
+                .iter()
+                .map(|&angle| model_preview(&self.0).size(SIDE as f32).orbit(angle).into()))
+            .into()
+        }))
+        .into()
+    }
+
+    fn update(&mut self, (): ()) -> Task<()> {
+        Task::none()
+    }
+}
+
+#[test]
+fn simultaneous_angles_match_independent_renders_and_survive_partial_updates() {
+    let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default()).unwrap();
+    let scene = RenderScene::with_materials(&gpu.device, &gpu.queue, &scene_materials()).unwrap();
+    let model = || {
+        scene
+            .voxel_model(Shape::RampUpXPos, MATERIALS[0].0.slot)
+            .unwrap()
+    };
+    let angles = (0..32)
+        .map(|i| Orbit {
+            azimuth: f64::from(i) * 0.17,
+            ..Orbit::default()
+        })
+        .collect::<Vec<_>>();
+    let mut ui = Ui::offscreen(
+        &gpu,
+        FORMAT,
+        PhysicalSize::new(WIDTH, HEIGHT),
+        1.,
+        Angles(model(), angles.clone()),
+        Settings::default(),
+    );
+    let draw = |ui: &mut Ui<Angles>| {
+        let texture = target(&gpu.device);
+        ui.draw_to(&texture.create_view(&Default::default()))
+            .unwrap();
+        let data = readback(&gpu, &texture);
+        (0..ui.program.1.len())
+            .map(|i| {
+                let x = i % 8 * SIDE;
+                let y = i / 8 * SIDE;
+                data.as_chunks::<{ WIDTH as usize * 4 }>()
+                    .0
+                    .iter()
+                    .skip(y)
+                    .take(SIDE)
+                    .flat_map(|line| line[x * 4..(x + SIDE) * 4].iter().copied())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut expected = draw(&mut ui);
+    assert!(expected[0] != expected[15]);
+    ui.program.1.swap(1, 30);
+    expected.swap(1, 30);
+    ui.program.1[8] = angles[3];
+    expected[8] = expected[3].clone();
+    let new_angle = Orbit {
+        azimuth: 1.15,
+        elevation: -0.73,
+    };
+    ui.program.1[0] = new_angle;
+    let updated = draw(&mut ui);
+    for (index, angle) in [
+        (0, new_angle),
+        (15, angles[15]),
+        (30, angles[1]),
+        (31, angles[31]),
+    ] {
+        ui.program = Angles(model(), vec![angle]);
+        let single = draw(&mut ui);
+        assert!(single[0] == updated[index], "wrong camera for tile {index}");
+    }
+    assert!(updated[0] != expected[0]);
+    assert!(updated[1..] == expected[1..]);
 }
 
 #[test]

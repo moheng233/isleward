@@ -189,7 +189,7 @@ impl std::fmt::Display for ErrorOrigin {
 ///
 /// `state_builder` 在 `resumed` 中 `Context` 创建完成后被调用一次，
 /// 以允许用户在创建 `Context`（窗口/图形/音频已就绪）后初始化游戏状态。
-struct App<S: EventHandler, F: FnOnce(&mut Context) -> S> {
+struct App<S: EventHandler, F: FnOnce(&mut Context) -> Result<S, BootError>> {
     ctx: Option<Context>,
     state: Option<S>,
     state_builder: Option<F>,
@@ -239,7 +239,9 @@ fn try_quit<S: EventHandler>(
     }
 }
 
-impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S, F> {
+impl<S: EventHandler, F: FnOnce(&mut Context) -> Result<S, BootError>> ApplicationHandler
+    for App<S, F>
+{
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // 仅首次创建（移动端可能多次调用）
         if self.ctx.is_some() {
@@ -298,7 +300,14 @@ impl<S: EventHandler, F: FnOnce(&mut Context) -> S> ApplicationHandler for App<S
             .state_builder
             .take()
             .expect("state builder called exactly once");
-        let state = builder(&mut ctx);
+        let state = match builder(&mut ctx) {
+            Ok(state) => state,
+            Err(error) => {
+                self.fatal = Some(error);
+                event_loop.exit();
+                return;
+            }
+        };
         self.ctx = Some(ctx);
         self.state = Some(state);
     }
@@ -581,6 +590,18 @@ pub fn run<S, F>(
 where
     S: EventHandler + 'static,
     F: FnOnce(&mut Context) -> S + 'static,
+{
+    try_run(conf, event_loop, move |ctx| Ok(state_builder(ctx)))
+}
+
+pub fn try_run<S, F>(
+    conf: Conf,
+    event_loop: winit::event_loop::EventLoop<()>,
+    state_builder: F,
+) -> Result<(), BootError>
+where
+    S: EventHandler + 'static,
+    F: FnOnce(&mut Context) -> Result<S, BootError> + 'static,
 {
     let mut app = App {
         ctx: None,

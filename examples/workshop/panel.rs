@@ -52,6 +52,24 @@ pub(super) fn resize(ui: &mut Ui<Panel>, camera: &Camera, dpi: f64) {
     ui.set_scale_factor(scale(size) / dpi as f32);
 }
 
+pub(super) fn warm_up(
+    ui: &mut Ui<Panel>,
+    device: &wgpu::Device,
+    scene: &RenderScene,
+    catalog: &fittings::Catalog,
+) -> GameResult {
+    ui.program.art.warm_up(scene, catalog).map_err(gpu_error)?;
+    let content = library::warm_up(&ui.program.art);
+    if ui
+        .warm_up(device, iced::Size::new(640, 256), content)
+        .is_none()
+        && device.adapter_info().backend != wgpu::Backend::BrowserWebGpu
+    {
+        return Err(gpu_error("workshop model preview submission failed"));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     state: Option<State>,

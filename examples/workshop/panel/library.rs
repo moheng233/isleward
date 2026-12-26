@@ -149,13 +149,23 @@ fn checked<'a>(selected: bool) -> View<'a> {
     }
 }
 
-fn materials<'a>(s: &State, art: &'a art::Art, over: Option<Choice>) -> View<'a> {
+pub(super) fn warm_up(art: &art::Art) -> View<'static> {
+    let mut parts = row![].align_y(Center);
+    for kind in fittings::Kind::ALL {
+        parts = parts
+            .push(art.part(kind, 32.))
+            .push(label(kind.name(), 19., WHITE));
+    }
+    column![material_cards(art, None, None), parts].into()
+}
+
+fn material_cards(art: &art::Art, selected: Option<usize>, over: Option<Choice>) -> View<'static> {
     let mut grid = column![label("材质", 16., MUTED)].spacing(10);
     for (group, materials) in MATERIALS.chunks(3).enumerate() {
         let mut cards = row![].spacing(10);
         for (column, (m, name)) in materials.iter().enumerate() {
             let i = group * 3 + column;
-            let chosen = s.material == i && s.equipped == BuildItem::Voxel;
+            let chosen = selected == Some(i);
             let cube = art.voxel(StateId::CUBE.geometry(), m.slot, 58.);
             let detail = column![
                 label(*name, 17., WHITE),
@@ -173,6 +183,12 @@ fn materials<'a>(s: &State, art: &'a art::Art, over: Option<Choice>) -> View<'a>
         }
         grid = grid.push(cards);
     }
+    grid.into()
+}
+
+fn materials<'a>(s: &State, art: &'a art::Art, over: Option<Choice>) -> View<'a> {
+    let selected = (s.equipped == BuildItem::Voxel).then_some(s.material);
+    let grid = column![material_cards(art, selected, over)].spacing(10);
     let mut shapes = row![].spacing(10);
     for form in Form::ALL {
         let selected = s.form == form && s.equipped == BuildItem::Voxel;

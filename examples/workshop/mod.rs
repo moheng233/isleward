@@ -171,32 +171,56 @@ pub fn run() -> GameResult {
                 .title(&window_title(aa)),
         )
         .build()?;
-    let make_host = move |ctx: &mut Context| {
-        let g = &ctx.gfx;
-        let s = g.window.inner_size();
-        let mut host = Workshop::with_clock(
-            &g.device,
-            g.surface_format,
-            s.width.max(1),
-            s.height.max(1),
-            aa,
-            !window_check,
-            Some(planted),
-        );
-        host.meter = Some(performance::Meter::default());
-        host.panel = Some(bootstarp_ui::Ui::new(
-            g,
-            panel::Panel::default(),
-            panel::settings(s, g.window.scale_factor()),
-        ));
-        host
-    };
+    let make_host =
+        move |ctx: &mut Context| Workshop::windowed(&ctx.gfx, aa, planted, !window_check);
     if window_check {
-        event::run(config, events, move |ctx| {
-            audit::Window::new(make_host(ctx))
+        event::try_run(config, events, move |ctx| {
+            make_host(ctx).map(audit::Window::new)
         })
     } else {
-        event::run(config, events, make_host)
+        event::try_run(config, events, make_host)
+    }
+}
+
+impl Workshop {
+    fn windowed(
+        g: &bootstarp_render::GraphicsContext,
+        aa: AntiAliasing,
+        planted: tree::Planted,
+        live: bool,
+    ) -> GameResult<Self> {
+        let s = g.window.inner_size();
+        let (w, h) = (s.width.max(1), s.height.max(1));
+        let (device, queue, format) = (&g.device, &g.queue, g.surface_format);
+        let catalog = fittings::Catalog::native();
+        let (target, scene, ui) = std::thread::scope(|scope| -> GameResult<_> {
+            let target = std::thread::Builder::new()
+                .name("workshop-view".into())
+                .spawn_scoped(scope, || RenderView::new(device, format, w, h, aa))?;
+            let scene = std::thread::Builder::new()
+                .name("workshop-scene".into())
+                .spawn_scoped(scope, || Self::load_scene(device, queue, Some(&catalog)))?;
+            let mut ui = bootstarp_ui::Ui::new(
+                g,
+                panel::Panel::default(),
+                panel::settings(s, g.window.scale_factor()),
+            );
+            let scene = scene
+                .join()
+                .map_err(|_| gpu_error("scene loader panicked"))?
+                .map_err(gpu_error)?;
+            panel::warm_up(&mut ui, device, &scene, &catalog)?;
+            let mut target = target
+                .join()
+                .map_err(|_| gpu_error("view loader panicked"))?;
+            target.prepare_construction(&scene).map_err(gpu_error)?;
+            Ok((target, scene, ui))
+        })?;
+        let mut host = Self::with_clock(target, w, h, live, Some((planted, catalog)));
+        host.meter = Some(performance::Meter::default());
+        host.renderer = Some(scene);
+        host.panel = Some(ui);
+        Ok(host)
     }
 }
 
@@ -286,45 +310,54 @@ fn initialize_physics(
 }
 
 impl Workshop {
-    fn new(
+    fn offscreen(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         w: u32,
         h: u32,
         aa: AntiAliasing,
+        planted: Option<tree::Planted>,
     ) -> Self {
-        Self::with_clock(device, format, w, h, aa, false, None)
+        let target = RenderView::new(device, format, w, h, aa);
+        Self::with_clock(
+            target,
+            w,
+            h,
+            false,
+            planted.map(|p| (p, fittings::Catalog::native())),
+        )
     }
 
     fn with_clock(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        target: RenderView,
         w: u32,
         h: u32,
-        aa: AntiAliasing,
         live: bool,
-        planted: Option<tree::Planted>,
+        planted: Option<(tree::Planted, fittings::Catalog)>,
     ) -> Self {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
-        let target = RenderView::new(device, format, w, h, aa);
-        let debug_camera = planted.as_ref().is_some_and(|p| p.trees.close_up.is_some());
-        let (mut world, id, trees) = if let Some(planted) = planted {
-            (planted.world, planted.id, Some(planted.trees))
+        let (mut world, id, trees, catalog) = if let Some((planted, catalog)) = planted {
+            (
+                planted.world,
+                planted.id,
+                Some(planted.trees),
+                Some(catalog),
+            )
         } else {
             let mut world = LogicWorld::default();
             let id = world
                 .spawn(yard::yard(), Pose::IDENTITY)
                 .expect("valid yard");
-            (world, id, None)
+            (world, id, None, None)
         };
+        let debug_camera = trees.as_ref().is_some_and(|trees| trees.close_up.is_some());
         if live {
             initialize_live_physics(&mut world).expect("valid workshop physics");
             if !debug_camera {
                 gravity::practice_crate(&mut world).expect("clear deck for practice crate");
             }
         }
-        let catalog = trees.as_ref().map(|_| fittings::Catalog::native());
         let states = world.snapshots();
         let tick = states[0].tick;
         let mut brush = Brush::default();
@@ -845,13 +878,22 @@ impl Workshop {
         bootstarp_render::profile_plot!("Workshop accepted cells", n);
         self.notice = (n == 0).then_some((self.tick + 65, "没有可编辑的体素"));
     }
+    fn load_scene(
+        d: &wgpu::Device,
+        q: &wgpu::Queue,
+        catalog: Option<&fittings::Catalog>,
+    ) -> Result<RenderScene, String> {
+        let mut scene = RenderScene::with_materials(d, q, &scene_materials())?;
+        if let Some(catalog) = catalog {
+            catalog.meshes(&mut scene)?;
+        }
+        Ok(scene)
+    }
     fn prepare(&mut self, d: &wgpu::Device, q: &wgpu::Queue) -> GameResult {
         bootstarp_render::profile_zone!("Workshop.Prepare");
         if self.renderer.is_none() {
-            let materials = scene_materials();
-            let mut scene = RenderScene::with_materials(d, q, &materials).map_err(gpu_error)?;
-            if let Some(catalog) = &self.catalog {
-                catalog.meshes(&mut scene).map_err(gpu_error)?;
+            let scene = Self::load_scene(d, q, self.catalog.as_ref()).map_err(gpu_error)?;
+            if self.catalog.is_some() {
                 self.target
                     .prepare_construction(&scene)
                     .map_err(gpu_error)?;

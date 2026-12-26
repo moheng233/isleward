@@ -14,6 +14,48 @@ pub(super) struct Art {
 }
 
 impl Art {
+    pub(super) fn warm_up(&mut self, scene: &RenderScene, catalog: &Catalog) -> Result<(), String> {
+        for (material, _) in &MATERIALS {
+            self.load_voxel(scene, StateId::CUBE.geometry(), material.slot)?;
+        }
+        for kind in Kind::ALL {
+            self.load_part(scene, catalog, PartTool::default().for_kind(kind))?;
+        }
+        Ok(())
+    }
+
+    fn load_part(
+        &mut self,
+        scene: &RenderScene,
+        catalog: &Catalog,
+        source: PartTool,
+    ) -> Result<(), String> {
+        let entry = &mut self.parts[source.selected as usize];
+        if entry
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous == source)
+        {
+            return Ok(());
+        }
+        let placement = source
+            .placement(catalog, IVec3::ZERO, Face::NegZ)?
+            .resolve()?;
+        let model = scene.part_model(
+            placement.kind(),
+            placement.orientation(),
+            placement.tree_config(),
+        )?;
+        *entry = Some((source, model));
+        Ok(())
+    }
+
+    fn load_voxel(&mut self, scene: &RenderScene, shape: Shape, slot: u8) -> Result<(), String> {
+        if let Entry::Vacant(entry) = self.voxels.entry((shape.as_u8(), slot)) {
+            entry.insert(scene.voxel_model(shape, slot)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare(
         &mut self,
         scene: &RenderScene,
@@ -29,44 +71,22 @@ impl Art {
                 if page.is_none() && kind != tool.selected {
                     continue;
                 }
-                let source = tool.for_kind(kind);
-                let entry = &mut self.parts[kind as usize];
-                if entry
-                    .as_ref()
-                    .is_some_and(|(previous, _)| *previous == source)
-                {
-                    continue;
-                }
-                let placement = source
-                    .placement(catalog, IVec3::ZERO, Face::NegZ)?
-                    .resolve()?;
-                let model = scene.part_model(
-                    placement.kind(),
-                    placement.orientation(),
-                    placement.tree_config(),
-                )?;
-                *entry = Some((source, model));
+                self.load_part(scene, catalog, tool.for_kind(kind))?;
             }
             return Ok(());
         }
 
-        let mut load = |shape: Shape, slot: u8| -> Result<(), String> {
-            if let Entry::Vacant(entry) = self.voxels.entry((shape.as_u8(), slot)) {
-                entry.insert(scene.voxel_model(shape, slot)?);
-            }
-            Ok(())
-        };
         let active = state.form.state(state.orientation).geometry();
         let slot = MATERIALS[state.material].0.slot;
         if page.is_none() {
-            return load(active, slot);
+            return self.load_voxel(scene, active, slot);
         }
         for (material, _) in &MATERIALS {
-            load(StateId::CUBE.geometry(), material.slot)?;
-            load(active, material.slot)?;
+            self.load_voxel(scene, StateId::CUBE.geometry(), material.slot)?;
+            self.load_voxel(scene, active, material.slot)?;
         }
         for form in Form::ALL {
-            load(form.state(state.orientation).geometry(), slot)?;
+            self.load_voxel(scene, form.state(state.orientation).geometry(), slot)?;
         }
         Ok(())
     }

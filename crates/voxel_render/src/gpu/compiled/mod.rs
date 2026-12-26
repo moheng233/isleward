@@ -643,7 +643,11 @@ impl GpuScene {
     }
 
     pub fn preview_parent(&self) -> PreviewParent {
-        self.draw.preview_parent()
+        self.preview_cameras()()
+    }
+
+    pub fn preview_cameras(&self) -> impl Fn() -> PreviewParent + use<> {
+        self.draw.preview_cameras()
     }
 
     pub fn parent_binding(&self, id: LogicalEntityId) -> Option<&wgpu::BindGroup> {

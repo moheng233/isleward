@@ -143,7 +143,7 @@ fn scenario(
     let mut planted = tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?;
     let island = planted.id;
     initialize_physics(&mut planted.world, Some((island, velocity))).map_err(BootError::Generic)?;
-    let mut h = Workshop::with_clock(device, FORMAT, WIDTH, HEIGHT, aa, false, Some(planted));
+    let mut h = Workshop::offscreen(device, FORMAT, WIDTH, HEIGHT, aa, Some(planted));
     h.captured = true;
     let mut reads = FrameReadbacks::default();
     let mut previous = Vec::new();

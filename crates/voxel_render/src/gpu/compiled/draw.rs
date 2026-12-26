@@ -642,23 +642,28 @@ impl Draw {
         &self.entity_layout
     }
 
-    pub(super) fn preview_parent(&self) -> PreviewParent {
-        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Preview camera rebase"),
-            size: ENTITY_UNIFORM_BYTES,
-            usage: U::UNIFORM | U::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let binding = bind_group(
-            &self.device,
-            "Preview parent",
-            &self.entity_layout,
-            [
-                uniform.as_entire_buffer_binding(),
-                self.template_lut.as_entire_buffer_binding(),
-            ],
-        );
-        PreviewParent { uniform, binding }
+    pub(super) fn preview_cameras(&self) -> impl Fn() -> PreviewParent + use<> {
+        let device = self.device.clone();
+        let layout = self.entity_layout.clone();
+        let lut = self.template_lut.clone();
+        move || {
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Preview camera rebase"),
+                size: ENTITY_UNIFORM_BYTES,
+                usage: U::UNIFORM | U::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let binding = bind_group(
+                &device,
+                "Preview parent",
+                &layout,
+                [
+                    uniform.as_entire_buffer_binding(),
+                    lut.as_entire_buffer_binding(),
+                ],
+            );
+            PreviewParent { uniform, binding }
+        }
     }
 
     pub(super) fn parent_binding(&self, entity: &EntityDraw) -> &wgpu::BindGroup {

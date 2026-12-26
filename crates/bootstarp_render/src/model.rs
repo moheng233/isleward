@@ -1,5 +1,11 @@
 use glam::{DMat4, DVec3};
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Orbit {
@@ -54,9 +60,18 @@ impl View {
 
 type Draw = dyn Fn(&wgpu::Queue, &mut wgpu::RenderPass<'_>, View) + Send + Sync;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ModelId(u64);
+
+enum Painter {
+    Direct(Box<Draw>),
+    Instanced(Box<dyn Fn() -> Box<Draw> + Send + Sync>),
+}
+
 struct Source {
+    id: ModelId,
     points: Box<[DVec3]>,
-    draw: Box<Draw>,
+    painter: Painter,
 }
 
 #[derive(Clone)]
@@ -76,12 +91,50 @@ impl Model {
         points: impl Into<Box<[DVec3]>>,
         draw: impl Fn(&wgpu::Queue, &mut wgpu::RenderPass<'_>, View) + Send + Sync + 'static,
     ) -> Self {
+        Self::from_painter(points, Painter::Direct(Box::new(draw)))
+    }
+
+    pub fn instanced<F>(
+        points: impl Into<Box<[DVec3]>>,
+        create_view: impl Fn() -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Fn(&wgpu::Queue, &mut wgpu::RenderPass<'_>, View) + Send + Sync + 'static,
+    {
+        // 同一批内所有 queue.write_buffer 都先于绘制生效，每个视角须有独立可写绑定。
+        Self::from_painter(
+            points,
+            Painter::Instanced(Box::new(move || Box::new(create_view()))),
+        )
+    }
+
+    fn from_painter(points: impl Into<Box<[DVec3]>>, painter: Painter) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let points = points.into();
         assert!(!points.is_empty() && points.iter().all(|p| p.is_finite()));
         Self(Arc::new(Source {
+            id: ModelId(NEXT.fetch_add(1, Ordering::Relaxed)),
             points,
-            draw: Box::new(draw),
+            painter,
         }))
+    }
+
+    pub fn id(&self) -> ModelId {
+        self.0.id
+    }
+
+    pub fn is_instanced(&self) -> bool {
+        matches!(self.0.painter, Painter::Instanced(_))
+    }
+
+    pub fn instance(&self) -> ModelInstance {
+        ModelInstance {
+            model: self.clone(),
+            draw: match &self.0.painter {
+                Painter::Direct(_) => None,
+                Painter::Instanced(create) => Some(create()),
+            },
+        }
     }
 
     pub fn same_source(&self, other: &Self) -> bool {
@@ -95,7 +148,29 @@ impl Model {
         orbit: Orbit,
         aspect: f64,
     ) {
-        (self.0.draw)(queue, pass, View::fit(&self.0.points, orbit, aspect));
+        self.instance().draw(queue, pass, orbit, aspect);
+    }
+}
+
+pub struct ModelInstance {
+    model: Model,
+    draw: Option<Box<Draw>>,
+}
+
+impl ModelInstance {
+    pub fn draw(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        orbit: Orbit,
+        aspect: f64,
+    ) {
+        let source = &self.model.0;
+        let draw = match &source.painter {
+            Painter::Direct(draw) => draw,
+            Painter::Instanced(_) => self.draw.as_ref().expect("instanced model view"),
+        };
+        draw(queue, pass, View::fit(&source.points, orbit, aspect));
     }
 }
 

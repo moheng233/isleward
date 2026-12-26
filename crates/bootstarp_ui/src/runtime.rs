@@ -149,6 +149,52 @@ impl<P: Program> Ui<P> {
             .load_font(bytes);
     }
 
+    pub fn warm_up(
+        &mut self,
+        device: &wgpu::Device,
+        logical_size: core::Size<u32>,
+        content: Element<'_, P::Message>,
+    ) -> Option<wgpu::SubmissionIndex> {
+        let scale = self.viewport().map_or(1., Viewport::scale_factor);
+        let limit = device.limits().max_texture_dimension_2d;
+        let pixels = |n: u32| ((n as f32 * scale).ceil() as u32).clamp(1, limit);
+        let size = core::Size::new(pixels(logical_size.width), pixels(logical_size.height));
+        let viewport = Viewport::with_physical_size(size, scale);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bootstarp_ui.warm_up"),
+            size: wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let mut ui = UserInterface::build(
+            content,
+            viewport.logical_size(),
+            user_interface::Cache::new(),
+            &mut self.renderer,
+        );
+        ui.draw(
+            &mut self.renderer,
+            &self.theme,
+            &renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        self.renderer.present(
+            Some(core::Color::TRANSPARENT),
+            self.format,
+            &texture.create_view(&Default::default()),
+            &viewport,
+        )
+    }
+
     pub fn set_mode(&mut self, mode: InputMode) {
         if self.mode == mode {
             return;

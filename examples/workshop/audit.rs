@@ -469,7 +469,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     let mut reads = FrameReadbacks::default();
     if matches!(mode, Capture::Forest) {
         let planted = tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?;
-        let mut h = Workshop::with_clock(d, FORMAT, WIDTH, HEIGHT, aa, false, Some(planted));
+        let mut h = Workshop::offscreen(d, FORMAT, WIDTH, HEIGHT, aa, Some(planted));
         let mut reference = None;
         for name in [
             "home", "overlook", "trail", "clearing", "far-full", "far-lod",
@@ -516,7 +516,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         return reads.finish_sync(d).map_err(|e| capture_error(&e));
     }
     if let Capture::Tree(planted) = mode {
-        let mut h = Workshop::with_clock(d, FORMAT, WIDTH, HEIGHT, aa, false, Some(*planted));
+        let mut h = Workshop::offscreen(d, FORMAT, WIDTH, HEIGHT, aa, Some(*planted));
         h.prepare(d, q)?;
         let scene = h.renderer.as_ref().unwrap();
         let (west, hit) = h.hit().expect("single-tree close-up");
@@ -551,9 +551,9 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
             tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?;
         initialize_live_physics(&mut planted.world).map_err(BootError::Generic)?;
         gravity::practice_crate(&mut planted.world).map_err(BootError::Generic)?;
-        Workshop::with_clock(d, FORMAT, WIDTH, HEIGHT, aa, false, Some(planted))
+        Workshop::offscreen(d, FORMAT, WIDTH, HEIGHT, aa, Some(planted))
     } else {
-        Workshop::new(d, FORMAT, WIDTH, HEIGHT, aa)
+        Workshop::offscreen(d, FORMAT, WIDTH, HEIGHT, aa, None)
     };
     // Offscreen targets have no swapchain backpressure. Bound outstanding draws
     // here, not in the interactive renderer or the authority/commit path.

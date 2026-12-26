@@ -50,12 +50,17 @@ impl RenderScene {
         points: impl Into<Box<[DVec3]>>,
         draw: impl Fn(&mut wgpu::RenderPass<'_>, &wgpu::BindGroup) + Send + Sync + 'static,
     ) -> Model {
-        let parent = self.voxels.preview_parent();
-        Model::new(points, move |queue, pass, view| {
-            let camera = parent
-                .update(queue, RigidPose::default(), view.eye, view.relative_to_clip)
-                .expect("finite model preview transform");
-            draw(pass, camera);
+        let cameras = self.voxels.preview_cameras();
+        let draw = Arc::new(draw);
+        Model::instanced(points, move || {
+            let parent = cameras();
+            let draw = draw.clone();
+            move |queue, pass, view| {
+                let camera = parent
+                    .update(queue, RigidPose::default(), view.eye, view.relative_to_clip)
+                    .expect("finite model preview transform");
+                draw(pass, camera);
+            }
         })
     }
 }

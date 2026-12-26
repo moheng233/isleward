@@ -333,3 +333,197 @@ fn a_powered_turn_into_a_hull_stop_transfers_no_net_momentum_twice() {
     vec_near(s.hull().linear, O);
     vec_near(s.hull().angular, O);
 }
+
+#[test]
+fn two_driven_axes_hit_the_same_ship_at_half_tick_then_stall() {
+    let mut b = hull();
+    b.mass.center = 3. * Z;
+    b.colliders = vec![
+        Collider::cuboid(DVec3::new(0.55, 1., -0.1), DVec3::new(0.85, 1.05, 0.1)),
+        Collider::cuboid(DVec3::new(0.55, -0.1, -1.05), DVec3::new(0.85, 0.1, -1.)),
+    ]
+    .into();
+    let yaw = rotor(2, 1, -3. * Z);
+    let mut pitch = rotor(3, 2, 3. * Z);
+    pitch.mount.pivot = 3. * Z;
+    pitch.mount.axis = Y;
+    pitch.link.mass = Mass::cuboid(-DVec3::ONE, DVec3::ONE, 6.);
+    pitch.link.colliders = vec![Collider::cuboid(-DVec3::ONE, DVec3::ONE)].into();
+    let drive = Drive {
+        target_speed: 0.4,
+        ..RUN
+    };
+    let state = State {
+        angle: -drive.target_speed * DT / 2.,
+        ..REST
+    };
+    let mut s = Ship::new(
+        b,
+        Articulation::new(1, vec![pitch, yaw]).unwrap(),
+        stamp(0),
+        &[(3, state), (2, state)],
+    )
+    .unwrap();
+    s.begin(stamp(0)).unwrap();
+    let hit = s.advance(&[(2, drive), (3, drive)]).unwrap();
+    let mut faces = [O; 2];
+    let mut torque = O;
+    for row in &hit.contacts {
+        assert_eq!((row.first, row.second), (1, 3));
+        near(row.time, DT / 2.);
+        let face = usize::from(row.point.z < -0.5);
+        let normal = [-Y, Z][face];
+        near(row.point.dot(normal), -1.);
+        assert!((row.normal - normal).length() <= 16. * f64::EPSILON);
+        faces[face] += row.normal_impulse * row.normal;
+        torque += row
+            .point
+            .cross(row.normal_impulse * row.normal + row.friction_impulse);
+    }
+    let iy = 4. * 113. / 117.;
+    let iz = 5. * 4. / 9.;
+    assert!(faces[0].dot(-Y) > 0. && faces[1].dot(Z) > 0.);
+    near(torque.y, -iy * 0.4);
+    near(torque.z, -iz * 0.4);
+    near(hit.impact_j, 0.5 * (iy + iz) * 0.4 * 0.4);
+    for (a, m) in hit.axes.iter().zip([iz, iy]) {
+        near(a.state.angle, 0.);
+        near(a.state.speed, 0.);
+        near(a.motor_impulse, 0.4 * m);
+        assert!(a.bearing.linear.length() > 0.1);
+    }
+    s.begin(stamp(1)).unwrap();
+    vec_near(s.hull().angular, O);
+    vec_near(s.hull().linear, O);
+    let stalled = s.advance(&[(3, RUN), (2, RUN)]).unwrap();
+    for a in &stalled.axes {
+        near(a.consumed_j, 0.24);
+        near(a.state.speed, 0.);
+    }
+    near(stalled.impact_j, 0.);
+    vec_near(stalled.on_root.angular, O);
+}
+
+fn offset_turret() -> Ship {
+    let mut b = hull();
+    b.angular = 0.47 * X - 0.32 * Y + 0.3 * Z;
+    b.pose.rotation = DQuat::from_scaled_axis(Y - 0.7 * X);
+    b.linear = 0.35 * Y;
+    let yaw = rotor(2, 1, 3. * Z);
+    let mut pitch = rotor(3, 2, 3. * Z + 0.8 * X);
+    pitch.mount.axis = Y;
+    pitch.mount.pivot = 3. * Z;
+    let states = [
+        (
+            2,
+            State {
+                angle: 0.51,
+                speed: 0.73,
+            },
+        ),
+        (
+            3,
+            State {
+                angle: 0.31,
+                speed: -1.18,
+            },
+        ),
+    ];
+    Ship::new(
+        b,
+        Articulation::new(1, vec![yaw, pitch]).unwrap(),
+        stamp(0),
+        &states,
+    )
+    .unwrap()
+}
+
+fn assembly(s: &Ship) -> (DVec3, DVec3, DVec3, f64) {
+    let b = [s.hull(), &s.members()[0], &s.members()[1]];
+    let center = b.iter().map(|x| x.center() * x.mass.kg).sum::<DVec3>() / 18.;
+    let (p, l, k) = totals(&b, center, O);
+    (center, p, l, k)
+}
+
+#[test]
+fn eccentric_turret_conserves_inertial_momentum_and_tracks_the_motor_work_on_a_spinning_hull() {
+    for powered in [false, true] {
+        let mut s = offset_turret();
+        let (c0, p0, l0, mut energy) = assembly(&s);
+        for tick in 0..=600 {
+            s.begin(stamp(tick)).unwrap();
+            let (center, p, l, k) = assembly(&s);
+            vec_near(center, c0 + p0 * (tick as f64 * DT / 18.));
+            vec_near(p, p0);
+            vec_near(l, l0);
+            assert!(
+                (energy - k).abs() <= 1e-9,
+                "powered={powered} tick={tick} {energy} != {k}"
+            );
+            if tick == 600 {
+                break;
+            }
+            let input = |id| {
+                let angle = (tick as f64 * 0.03 + id as f64).sin();
+                let drive = Drive {
+                    target_speed: 2. * angle,
+                    available_j: 0.003 + (angle + 1.) * 0.2,
+                };
+                (id, if powered { drive } else { OFF })
+            };
+            let out = s
+                .advance(&[input(3), input(2)])
+                .unwrap_or_else(|e| panic!("powered={powered} tick={tick}: {e:?}"));
+            assert!(out.contacts.is_empty());
+            for a in &out.axes {
+                assert!(a.consumed_j <= input(a.member.id).1.available_j);
+                energy += a.consumed_j - a.loss_j - a.braking_j;
+            }
+        }
+    }
+}
+
+#[test]
+fn two_power_limited_motors_must_not_overdraw_or_lose_both_commands() {
+    let mut errors = Vec::new();
+    for i in 0..128 {
+        let mut s = offset_turret();
+        let input = |id| {
+            (
+                id,
+                Drive {
+                    target_speed: if i & id == 0 { 6. } else { -6. },
+                    available_j: 0.001 * (1. + (i * id % 71) as f64),
+                },
+            )
+        };
+        let (_, p, l, k) = assembly(&s);
+        s.begin(stamp(0)).unwrap();
+        let step = match s.advance(&[input(2), input(3)]) {
+            Ok(out) => out,
+            Err(e) => {
+                errors.push((i, e));
+                continue;
+            }
+        };
+        let mut work = 0.;
+        for a in &step.axes {
+            let d = input(a.member.id).1;
+            assert!(a.consumed_j <= d.available_j);
+            assert!(a.motor_impulse * d.target_speed > 0.);
+            near(a.consumed_j, d.available_j);
+            work += a.consumed_j - a.loss_j - a.braking_j;
+        }
+        s.begin(stamp(1)).unwrap();
+        let (_, after_p, after_l, after_k) = assembly(&s);
+        vec_near(p, after_p);
+        vec_near(l, after_l);
+        near(k + work, after_k);
+    }
+    assert!(
+        errors.is_empty(),
+        "{} failed, first={:?}",
+        errors.len(),
+        errors.first()
+    );
+}

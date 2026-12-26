@@ -716,6 +716,36 @@ fn distant_toi_does_not_subdivide_an_unconnected_turret() {
 }
 
 #[test]
+fn a_blade_leaving_one_corner_then_hitting_the_other_has_a_new_time_of_impact() {
+    let omega = 0.01;
+    for delta in [4e-8_f64, 4e-7, 4e-5] {
+        let (sin, cos) = delta.sin_cos();
+        let face = 2. * cos + 0.05 * sin;
+        let arm = 0.05 * cos - 2. * sin;
+        let time = 2. * delta / omega;
+        let drift = omega * face * Y;
+        let blade = Collider::cuboid(0.5 * X - 0.05 * (Y + Z), 2. * X + 0.05 * (Y + Z));
+        let start = (face + 0.25) * X - arm * Y - drift * time;
+        let mut target = body(3, start, DVec3::splat(0.25), 2., false);
+        target.linear = drift;
+        let mut pair = [
+            rotor(hub(1, O, true), Z, vec![blade], -delta, omega),
+            loose(target),
+        ];
+        begin(&mut pair);
+        let s = advance_group(&mut pair, &[(2, OFF)]).unwrap();
+        let j = omega * arm / (0.5 + arm * arm / 4.);
+        impulse(&s, 2, 3, time, j * X);
+        near(s.axes[0].state.speed, omega - arm * j / 4.);
+        vector(pair[1].hull().linear, drift + 0.5 * j * X);
+        vector(
+            pair[1].hull().center(),
+            start + drift * DT + 0.5 * j * (DT - time) * X,
+        );
+    }
+}
+
+#[test]
 fn an_external_radial_extremum_requires_crossing_not_touching() {
     let r = 2_f64.hypot(0.05);
     for w in [

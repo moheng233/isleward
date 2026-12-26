@@ -294,6 +294,61 @@ fn centered_loose_cargo_spins_up_by_friction_and_never_becomes_welded() {
 }
 
 #[test]
+fn a_released_turntable_and_its_load_stick_together_below_the_torsion_limit() {
+    for sign in [-1., 1.] {
+        let omega = sign * 0.15110817752207092;
+        let base = body(1, 0.5 * Z, DVec3::new(0.5, 0.5, 0.25), 1000., true);
+        let mut plate = body(2, 0.875 * Z, DVec3::new(1., 1., 0.125), 676.171875, false);
+        let mut load = body(
+            3,
+            1.3125 * Z,
+            DVec3::new(0.375, 0.375, 0.3125),
+            421.875,
+            false,
+        );
+        plate.mass.inertia = glam::DMat3::from_diagonal(DVec3::new(
+            256.22117754905497,
+            256.22117754905497,
+            505.89599609376364,
+        ));
+        plate.pose.rotation = DQuat::from_rotation_z(0.36);
+        load.pose.rotation = DQuat::from_rotation_z(-2.43);
+        plate.gravity = -9.81 * Z;
+        load.gravity = plate.gravity;
+        plate.angular = omega * Z;
+        load.angular = omega * Z;
+        let base_j = (plate.mass.kg + load.mass.kg) * 9.81 * DT;
+        let load_j = load.mass.kg * 9.81 * DT;
+        let inertia = plate.mass.inertia.z_axis.z + load.mass.inertia.z_axis.z;
+        assert!(inertia * omega.abs() < 0.65 * base_j * 0.5_f64.sqrt());
+        assert!(load.mass.inertia.z_axis.z * omega.abs() < 0.65 * load_j * 0.375 * 2_f64.sqrt());
+        let mut ships = [loose(base), loose(plate), loose(load)];
+        begin(&mut ships);
+        let step = advance_group(&mut ships, &[]).unwrap();
+        impulse(&step, 1, 2, 0., base_j * Z);
+        impulse(&step, 2, 3, 0., load_j * Z);
+        let mut torque = O;
+        for c in step.contacts {
+            assert!(c.friction_impulse.length() <= 0.65 * c.normal_impulse + 1e-12);
+            if c.first == 1 {
+                torque += c
+                    .point
+                    .cross(c.normal * c.normal_impulse + c.friction_impulse);
+            }
+        }
+        vector(torque, -inertia * omega * Z);
+        near(
+            step.impact_j,
+            0.5 * inertia * omega.powi(2) + 0.5 * base_j * 9.81 * DT,
+        );
+        for ship in &ships[1..] {
+            vector(ship.hull().angular, O);
+            vector(ship.hull().linear, O);
+        }
+    }
+}
+
+#[test]
 fn a_refitted_pad_cannot_react_against_axial_rotation_by_roundoff() {
     for tilt in [-6.4e-15, 6.4e-15] {
         for speed in [-2., 2.] {

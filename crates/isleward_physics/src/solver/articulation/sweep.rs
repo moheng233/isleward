@@ -11,6 +11,8 @@ use crate::{
     },
 };
 
+mod slide;
+
 struct Turn {
     origin: DVec3,
     local: DVec3,
@@ -287,7 +289,12 @@ impl Articulation {
         Ok(())
     }
 
-    fn interval(&self, start: &Motion, end: &Motion) -> Result<(f64, Option<Crossing>), Error> {
+    fn interval(
+        &self,
+        start: &Motion,
+        end: &Motion,
+        supported: Option<Pair>,
+    ) -> Result<(f64, Option<Crossing>), Error> {
         let mut fraction: f64 = 1.;
         let mut hit = None;
         for (i, node) in self.nodes.iter().enumerate() {
@@ -300,7 +307,8 @@ impl Articulation {
             }
         }
         self.visit_pairs(&start.angles, &end.angles, |path, p| {
-            if let Some(crossing) = path.first(p, fraction)?
+            if Some(p) != supported
+                && let Some(crossing) = path.first(p, fraction)?
                 && crossing.fraction < fraction
             {
                 fraction = crossing.fraction;
@@ -351,7 +359,15 @@ impl System<'_> {
         loop {
             let mut guess = None;
             if let Some((next, supporting)) = self.drift(motion, dt, anchors) {
-                let (fraction, hit) = self.rig.interval(motion, &next)?;
+                let (fraction, hit) = self.rig.interval(motion, &next, None)?;
+                if boundary.is_none()
+                    && anchors.is_empty()
+                    && let Some(c) = hit
+                    && c.witness.is_none()
+                    && let Some((h, slide)) = self.slide(motion, &next, c.pair, dt)
+                {
+                    return Ok((h, slide, Vec::new()));
+                }
                 // 重新积分会改变整条路径，必须在新路径上复验起点或中途的分离，才能按符号夹逼零间隙。
                 let witness = match &boundary {
                     Some(Boundary::Crossed(_, Some(c))) if hit.is_none() => {

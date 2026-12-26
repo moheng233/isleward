@@ -12,6 +12,8 @@ mod floating;
 mod impact;
 mod ship;
 mod sweep;
+#[cfg(test)]
+mod tests;
 
 pub use ship::{GroupStep, Receipt, RootStep, Ship, Stamp, advance_group, advance_mixed};
 

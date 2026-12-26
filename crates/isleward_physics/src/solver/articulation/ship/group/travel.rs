@@ -190,8 +190,13 @@ impl Leaf<'_> {
             x.moving.base.translation.abs().max_element()
                 + Aabb::from(x.collider).radius(DVec3::ZERO)
         };
-        let tol =
+        let roundoff =
             (32. * f64::EPSILON * (1. + scale(self) + scale(other))).min(PENETRATION_M * 0.25);
+        // 受压初态已由约束验收。只追踪新增穿入，脱离后恢复零间隙首撞。
+        let mut floor = separation(&self.at(0.), &other.at(0.)).gap.min(0.);
+        if floor < -PENETRATION_M {
+            return Err(Error::Interference);
+        }
         let mut intervals = vec![(0., until)];
         let mut separated = 0.;
         let mut visits = 0;
@@ -206,7 +211,9 @@ impl Leaf<'_> {
             let end = separation(&c, &d);
             if start.gap > 0. {
                 separated = lo;
+                floor = 0.;
             }
+            let tol = (roundoff - floor).min(PENETRATION_M);
             let safe = |axis| {
                 let x = a.gap_on(&b, axis) + tol;
                 let y = c.gap_on(&d, axis) + tol;
@@ -229,7 +236,7 @@ impl Leaf<'_> {
                     if t == a || t == b {
                         return Ok(a);
                     }
-                    if separation(&self.at(t), &other.at(t)).gap > 0. {
+                    if separation(&self.at(t), &other.at(t)).gap > floor {
                         a = t;
                     } else {
                         b = t;

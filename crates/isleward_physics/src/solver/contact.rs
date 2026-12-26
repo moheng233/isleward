@@ -925,6 +925,14 @@ pub(super) fn face_gaps(a: &Shape<'_>, b: &Shape<'_>, n: DVec3, limit: f64) -> V
 }
 
 pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<ContactPoint> {
+    patch(a, b, plane, MANIFOLD_MARGIN_M)
+}
+
+pub(super) fn touching(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<ContactPoint> {
+    patch(a, b, plane, PENETRATION_M)
+}
+
+fn patch(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane, band: f64) -> Vec<ContactPoint> {
     let origin = a.pose.translation;
     let n = plane.normal;
     let u = n.any_orthonormal_vector();
@@ -935,11 +943,11 @@ pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<Conta
     let feature = |s: &Shape<'_>, axis, opposite| {
         if s.shape.hull.is_none() && plane.gap > 0. {
             let span = s.box_face(axis).1;
-            if span <= MANIFOLD_MARGIN_M && span + plane.gap > RIGID_CONTACT_M {
+            if span <= band && span + plane.gap > RIGID_CONTACT_M {
                 return s.clipped_face(axis, origin, opposite - RIGID_CONTACT_M, u, v);
             }
         }
-        s.feature(axis, origin, depth + MANIFOLD_MARGIN_M, u, v)
+        s.feature(axis, origin, depth + band, u, v)
     };
     let face_a = feature(a, n, bottom);
     let face_b = feature(b, -n, -top);

@@ -178,9 +178,9 @@ fn cross(r: DVec3) -> DMat3 {
 }
 
 #[derive(Clone, Copy)]
-struct Impulse {
-    pressure: f64,
-    shear: DVec3,
+pub(super) struct Impulse {
+    pub pressure: f64,
+    pub shear: DVec3,
 }
 
 impl Impulse {
@@ -353,6 +353,67 @@ impl Coupling {
             start = end;
             Band { first, blocks }
         })
+    }
+}
+
+pub(super) struct Coupled {
+    coupling: Coupling,
+    points: Vec<Point>,
+    system: Vec<Vec<f64>>,
+    path: Option<continuation::Path>,
+}
+
+impl Coupled {
+    pub fn new(
+        contacts: impl ExactSizeIterator<Item = (Constraint, f64)>,
+        response: impl Fn(usize, usize) -> DMat3,
+    ) -> Option<Self> {
+        let count = contacts.len();
+        if count > Rows::BITS as usize {
+            return None;
+        }
+        let mut coupling = Coupling::default();
+        let mut points = Vec::with_capacity(count);
+        for (i, (c, scale)) in contacts.enumerate() {
+            coupling.blocks.extend((0..count).map(|j| response(i, j)));
+            coupling.rows.push((0, coupling.blocks.len()));
+            points.push(Point {
+                rows: 1 << i,
+                arms: [(c.pair.a, c.point, -1.), (c.pair.b, c.point, 1.)],
+                n: c.normal,
+                velocity: DVec3::ZERO,
+                load: DVec3::ZERO,
+                response: scale,
+                rhs: DVec3::ZERO,
+                derivative: DMat3::ZERO,
+            });
+        }
+        let mut system = Vec::new();
+        prepare(&mut system, 3 * count);
+        Some(Self {
+            coupling,
+            points,
+            system,
+            path: None,
+        })
+    }
+
+    pub fn correct(
+        &mut self,
+        states: impl Iterator<Item = (DVec3, DVec3)>,
+    ) -> Option<Vec<Impulse>> {
+        for (p, (v, impulse)) in self.points.iter_mut().zip(states) {
+            p.velocity = v;
+            p.load = impulse;
+            (p.rhs, p.derivative) = residual(impulse, v, p.n, p.response);
+        }
+        let p = &self.points;
+        let (_, changes) = refine(p, &self.coupling, &mut self.system).or_else(|| {
+            self.path
+                .get_or_insert_with(|| continuation::Path::new(p))
+                .next(p, &self.coupling, &mut self.system)
+        })?;
+        Some(changes)
     }
 }
 

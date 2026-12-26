@@ -6,10 +6,12 @@ use crate::{
     Body,
     broad_phase::{Aabb, Pair},
     solver::{
-        ContactDiagnostic, FRICTION, LocalTree, PENETRATION_M, RIGID_CONTACT_M,
+        ContactDiagnostic, FRICTION, LocalTree, PENETRATION_M, REST_FRICTION_LIMIT,
+        RIGID_CONTACT_M, SOLVER_DELTA_MPS, SOLVER_ITERATIONS,
         articulation::Limit,
+        collect_patch,
         contact::{self, Shape},
-        friction, pair_contacts,
+        friction,
     },
 };
 
@@ -261,13 +263,15 @@ impl<'a> Layout<'a> {
                             {
                                 continue;
                             }
-                            pair_contacts(
+                            // 机构扫掠按零间隙分段，不能让尚在刚体预留带内的下一条棱提前施力。
+                            collect_patch(
                                 &self.bodies,
                                 Pair { a, b, ca, cb },
                                 left,
                                 right,
                                 None,
                                 &mut contacts,
+                                contact::touching,
                             );
                         }
                     }
@@ -438,7 +442,7 @@ fn face_solution(rows: &mut [Row], rates: &mut [f64]) -> Option<()> {
 
 // 粘着时接触点速度同时归零。取冲量 Jx 消去冗余自应力，按 Jᵀ(J M⁻¹ Jᵀ)J 解广义坐标，
 // 再回到所有原始接触点复核；不能以合力矩可行替代逐点摩擦锥。
-fn stick(rows: &mut [Row], before: &[f64], rates: &mut [f64]) -> Option<()> {
+fn stick(rows: &mut [Row], before: &[f64], rates: &mut [f64], warm: bool) -> Option<()> {
     let n = before.len();
     if n > 96 || rows.iter().any(|r| matches!(r.source, Source::Bound(_))) {
         return None;
@@ -446,7 +450,8 @@ fn stick(rows: &mut [Row], before: &[f64], rates: &mut [f64]) -> Option<()> {
     let mut gram = vec![vec![0.; n]; n];
     let mut response = gram.clone();
     let mut rhs = vec![0.; n];
-    for r in rows.iter() {
+    let active = |r: &Row| !warm || r.shear.length() < REST_FRICTION_LIMIT * r.pressure;
+    for r in rows.iter().filter(|r| active(r)) {
         let v = r.velocity(before);
         for (i, &a) in r.jac.iter().enumerate() {
             if a == DVec3::ZERO {
@@ -468,10 +473,15 @@ fn stick(rows: &mut [Row], before: &[f64], rates: &mut [f64]) -> Option<()> {
     }
     let x = friction::eliminate(&mut matrix)?;
     rates.copy_from_slice(before);
-    for r in rows.iter_mut() {
+    for r in rows.iter_mut().filter(|r| active(r)) {
         let impulse: DVec3 = r.jac.iter().zip(&x).map(|(a, &k)| *a * k).sum();
-        r.pressure = r.normal.dot(impulse);
-        r.shear = impulse.reject_from_normalized(r.normal);
+        if warm {
+            r.pressure += r.normal.dot(impulse);
+            r.shear += impulse.reject_from_normalized(r.normal);
+        } else {
+            r.pressure = r.normal.dot(impulse);
+            r.shear = impulse.reject_from_normalized(r.normal);
+        }
         if r.pressure < 0. || r.shear.length() > FRICTION * r.pressure {
             return None;
         }
@@ -480,6 +490,146 @@ fn stick(rows: &mut [Row], before: &[f64], rates: &mut [f64]) -> Option<()> {
         }
     }
     rows.iter().all(|r| r.feasible(rates)).then_some(())
+}
+
+fn coupling(a: &Row, b: &Row) -> DMat3 {
+    a.jac
+        .iter()
+        .zip(&b.response)
+        .map(|(x, y)| DMat3::from_cols(x * y.x, x * y.y, x * y.z))
+        .sum()
+}
+
+// 投影的速度残差在微滑时不能辨明摩擦方向。沿滑向及其垂线分别线性化库仑等式。
+fn slip_step(row: &mut Row, v: DVec3, change: &mut [f64]) -> Option<()> {
+    let n = row.normal;
+    let slip = v.reject_from_normalized(n);
+    let u = slip.try_normalize()?;
+    let t = n.cross(u);
+    let w = coupling(row, row).transpose();
+    let limit = FRICTION * row.pressure;
+    let derivative =
+        DMat3::from_cols(w * n, u + FRICTION * n, slip.length() * t + limit * (w * t)).transpose();
+    let delta = derivative.inverse()
+        * DVec3::new(
+            -n.dot(v),
+            -u.dot(row.shear) - limit,
+            -slip.length() * t.dot(row.shear),
+        );
+    let pressure = row.pressure + n.dot(delta);
+    if !delta.is_finite() || pressure <= 0. {
+        return None;
+    }
+    let shear = (row.shear + delta).reject_from_normalized(n).normalize() * (FRICTION * pressure);
+    if !shear.is_finite() {
+        return None;
+    }
+    row.apply(change, delta);
+    row.pressure = pressure;
+    row.shear = shear;
+    Some(())
+}
+
+// 微滑时速度的末位舍入会放大为滑向误差。沿可写自由度消去垂直于摩擦力的剩余点速，
+// 最终速度必须同时通过逐点库仑条件和从碰前速度重放冲量的核对。
+fn finish_slide(rows: &[Row], before: &[f64], rates: &mut [f64], change: &[f64]) -> Option<()> {
+    let mut replay = before.to_vec();
+    for row in rows {
+        row.apply(&mut replay, row.pressure * row.normal + row.shear);
+    }
+    let mut result: Vec<_> = rates.iter().zip(change).map(|(a, b)| a + b).collect();
+    for r in rows {
+        if r.feasible(&result) {
+            continue;
+        }
+        let transverse = r.normal.cross(r.shear).try_normalize()?;
+        let error = r.velocity(&result).dot(transverse);
+        for (i, j) in r.jac.iter().enumerate() {
+            let derivative = j.dot(transverse);
+            if derivative == 0. {
+                continue;
+            }
+            let old = result[i];
+            let new = old - error / derivative;
+            if (new - old).abs() > SOLVER_DELTA_MPS {
+                continue;
+            }
+            result[i] = new;
+            if r.feasible(&result) {
+                break;
+            }
+            result[i] = old;
+        }
+    }
+    if rows.iter().all(|r| {
+        r.feasible(&result) && r.velocity(&result).distance(r.velocity(&replay)) <= SOLVER_DELTA_MPS
+    }) {
+        rates.copy_from_slice(&result);
+        return Some(());
+    }
+    None
+}
+
+// 同一转盘的所有接触点共享角速度。用完整的 J M⁻¹ Jᵀ 复用刚体接触的粘滑切换，逐点复核原约束。
+fn slide(rows: &mut [Row], before: &[f64], rates: &mut [f64]) -> Option<()> {
+    let contacts = rows
+        .iter()
+        .map(|r| {
+            let Source::Face(c) = r.source else {
+                return None;
+            };
+            Some((c, r.inverse_mass))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut work =
+        friction::Coupled::new(contacts.into_iter(), |i, j| coupling(&rows[i], &rows[j]))?;
+    let mut change = vec![0.; rates.len()];
+    for _ in 0..SOLVER_ITERATIONS {
+        let state = rows.iter().map(|r| {
+            (
+                r.point_velocity(&change, r.velocity(rates)),
+                r.pressure * r.normal + r.shear,
+            )
+        });
+        if let Some(next) = work.correct(state) {
+            change.fill(0.);
+            rates.copy_from_slice(before);
+            for (r, impulse) in rows.iter_mut().zip(next) {
+                r.pressure = impulse.pressure;
+                r.shear = impulse.shear;
+                let j = r.pressure * r.normal + r.shear;
+                r.apply(rates, j);
+            }
+        } else {
+            for r in rows.iter_mut() {
+                let v = r.point_velocity(&change, r.velocity(rates));
+                if r.feasible_at(v) {
+                    continue;
+                }
+                if r.pressure > 0.
+                    && r.shear.length() >= REST_FRICTION_LIMIT * r.pressure
+                    && v.reject_from_normalized(r.normal).length() > SOLVER_DELTA_MPS
+                    && slip_step(r, v, &mut change).is_some()
+                {
+                    continue;
+                }
+                for (w, dw) in rates.iter_mut().zip(&mut change) {
+                    *w += *dw;
+                    *dw = 0.;
+                }
+                r.normal_step(rates);
+                r.shear_step(rates);
+            }
+        }
+        if rows
+            .iter()
+            .all(|r| r.feasible_at(r.point_velocity(&change, r.velocity(rates))))
+            && finish_slide(rows, before, rates, &change).is_some()
+        {
+            return Some(());
+        }
+    }
+    None
 }
 
 pub(super) fn resolve(units: &mut [Unit<'_>], time: f64, out: &mut GroupStep) -> Result<(), Error> {
@@ -492,7 +642,17 @@ pub(super) fn resolve(units: &mut [Unit<'_>], time: f64, out: &mut GroupStep) ->
     if face_solution(&mut rows, &mut layout.rates).is_none()
         && System::iterate(&mut rows, &mut layout.rates).is_err()
     {
-        stick(&mut rows, &before, &mut layout.rates).ok_or(Error::UnsafeStep)?;
+        let mut trial = rows.clone();
+        let mut rates = before.clone();
+        if stick(&mut trial, &before, &mut rates, false).is_some() || {
+            trial.clone_from_slice(&rows);
+            stick(&mut trial, &layout.rates, &mut rates, true).is_some()
+        } {
+            rows = trial;
+            layout.rates = rates;
+        } else if slide(&mut rows, &before, &mut layout.rates).is_none() {
+            return Err(Error::UnsafeStep);
+        }
     }
     let mut direct = vec![false; units.len()];
     let mut loss = 0.;

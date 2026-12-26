@@ -685,6 +685,18 @@ fn pair_contacts(
     initial_dt: Option<f64>,
     contacts: &mut Vec<Constraint>,
 ) {
+    collect_patch(bodies, pair, left, right, initial_dt, contacts, manifold);
+}
+
+fn collect_patch(
+    bodies: &[Body],
+    pair: Pair,
+    left: &LocalTree,
+    right: &LocalTree,
+    initial_dt: Option<f64>,
+    contacts: &mut Vec<Constraint>,
+    patch: impl FnOnce(&Shape<'_>, &Shape<'_>, &contact::Plane) -> Vec<contact::ContactPoint>,
+) {
     let a = &bodies[pair.a];
     let b = &bodies[pair.b];
     let sa = Shape::new(a.pose, &left.colliders()[pair.ca]);
@@ -694,7 +706,7 @@ fn pair_contacts(
         return;
     }
     let start = contacts.len();
-    for contact::ContactPoint { point, depth } in manifold(&sa, &sb, &plane) {
+    for contact::ContactPoint { point, depth } in patch(&sa, &sb, &plane) {
         let c = Constraint {
             pair,
             point,

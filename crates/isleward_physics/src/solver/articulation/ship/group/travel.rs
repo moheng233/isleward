@@ -4,6 +4,7 @@ use super::{
 use crate::{
     Collider,
     broad_phase::Aabb,
+    precision::CONTACT_ARC_M,
     solver::{
         PENETRATION_M, RIGID_CONTACT_M, SOLVER_DELTA_MPS,
         contact::{Shape, separation},
@@ -17,6 +18,7 @@ struct Flight<'a> {
     support: Vec<Row>,
     base: Pose,
     velocity: DVec3,
+    correction: DVec3,
     dt: f64,
 }
 
@@ -46,6 +48,7 @@ impl<'a> Flight<'a> {
             support,
             base: unit.hull.pose,
             velocity,
+            correction: DVec3::ZERO,
             dt,
         })
     }
@@ -63,7 +66,8 @@ impl<'a> Flight<'a> {
         let pose = frame.poses[slot];
         Pose {
             translation: self.base.point(root.point(pose.translation))
-                + self.velocity * (t * self.dt),
+                + self.velocity * (t * self.dt)
+                + self.correction * t,
             rotation: (self.base.rotation * root.rotation * pose.rotation).normalize(),
         }
     }
@@ -197,13 +201,25 @@ impl Leaf<'_> {
             * self.span
     }
 
-    fn crossing(&self, other: &Self, until: f64) -> Result<f64, Error> {
+    fn chord(&self, lo: f64, hi: f64) -> (DVec3, f64) {
+        let a = self.moving.pose(self.slot, self.start + lo * self.span);
+        let b = self.moving.pose(self.slot, self.start + hi * self.span);
+        let center = (self.collider.min + self.collider.max) * 0.5;
+        let radius = (self.collider.max - self.collider.min).length() * 0.5;
+        let turn = (b.rotation * a.rotation.conjugate()).xyz().length();
+        (b.point(center) - a.point(center), 2. * radius * turn)
+    }
+
+    fn roundoff(&self, other: &Self) -> f64 {
         let scale = |x: &Self| {
             x.moving.base.translation.abs().max_element()
                 + Aabb::from(x.collider).radius(DVec3::ZERO)
         };
-        let roundoff =
-            (32. * f64::EPSILON * (1. + scale(self) + scale(other))).min(PENETRATION_M * 0.25);
+        (32. * f64::EPSILON * (1. + scale(self) + scale(other))).min(PENETRATION_M * 0.25)
+    }
+
+    fn crossing(&self, other: &Self, until: f64) -> Result<Option<Crossing>, Error> {
+        let roundoff = self.roundoff(other);
         // 受压初态已由约束验收。只追踪新增穿入，脱离后恢复零间隙首撞。
         let mut floor = separation(&self.at(0.), &other.at(0.)).gap.min(0.);
         if floor < -PENETRATION_M {
@@ -211,12 +227,11 @@ impl Leaf<'_> {
         }
         let mut intervals = vec![(0., until)];
         let mut separated = 0.;
+        let mut detached = false;
+        let shift = self.moving.correction.distance(other.moving.correction);
         let mut visits = 0;
         while let Some((lo, hi)) = intervals.pop() {
             visits += 1;
-            if visits > 16384 {
-                return Err(Error::UnsafeStep);
-            }
             let (a, b) = (self.at(lo), other.at(lo));
             let (c, d) = (self.at(hi), other.at(hi));
             let start = separation(&a, &b);
@@ -224,8 +239,12 @@ impl Leaf<'_> {
             if start.gap > 0. {
                 separated = lo;
                 floor = 0.;
+                detached |= start.gap > roundoff + lo * shift;
             }
             let tol = (roundoff - floor).min(PENETRATION_M);
+            if visits > 16384 {
+                return Err(Error::UnsafeStep);
+            }
             let safe = |axis| {
                 let x = a.gap_on(&b, axis) + tol;
                 let y = c.gap_on(&d, axis) + tol;
@@ -239,6 +258,18 @@ impl Leaf<'_> {
             if safe(start.normal) || safe(end.normal) {
                 continue;
             }
+            // 插值分离轴随接触面转动。对任意顶点对，弦差之外只剩轴差与相对位移的交叉项。
+            let margin = 0.5 * (start.normal + end.normal).length() * tol;
+            if margin > 0. && start.gap >= -margin && end.gap >= -margin {
+                let (x, rx) = self.chord(lo, hi);
+                let (y, ry) = other.chord(lo, hi);
+                let bend = |n| self.curvature(Some(n)) + other.curvature(Some(n));
+                let error = 0.5 * bend(start.normal).max(bend(end.normal)) * (hi - lo).powi(2)
+                    + (x.distance(y) + rx + ry) * start.normal.distance(end.normal);
+                if ((start.gap + margin).sqrt() + (end.gap + margin).sqrt()).powi(2) >= error {
+                    continue;
+                }
+            }
             let mid = (lo + hi) * 0.5;
             if end.gap < -tol && start.gap <= tol && (hi - lo) <= f64::EPSILON.sqrt() {
                 let mut a = separated;
@@ -246,7 +277,7 @@ impl Leaf<'_> {
                 loop {
                     let t = (a + b) * 0.5;
                     if t == a || t == b {
-                        return Ok(a);
+                        return Ok(Some(Crossing { time: a, detached }));
                     }
                     if separation(&self.at(t), &other.at(t)).gap > floor {
                         a = t;
@@ -261,11 +292,21 @@ impl Leaf<'_> {
             intervals.push((mid, hi));
             intervals.push((lo, mid));
         }
-        Ok(until)
+        Ok(None)
     }
 }
 
-fn first(flights: &[Flight<'_>]) -> Result<f64, Error> {
+struct Crossing {
+    time: f64,
+    detached: bool,
+}
+
+enum Advance {
+    Through(f64),
+    Adjust(usize, usize, DVec3),
+}
+
+fn first(flights: &[Flight<'_>]) -> Result<Advance, Error> {
     let mut leaves = Vec::new();
     let mut until = 1.;
     for (i, moving) in flights.iter().enumerate() {
@@ -308,10 +349,53 @@ fn first(flights: &[Flight<'_>]) -> Result<f64, Error> {
             {
                 continue;
             }
-            until = left.crossing(right, until)?;
+            if let Some(Crossing { time: t, detached }) = left.crossing(right, until)? {
+                let corrected = left.moving.correction != right.moving.correction;
+                if !detached
+                    && (left.moving.system.carrier.is_some()
+                        || right.moving.system.carrier.is_some())
+                    && (corrected || t < 1. / 1024.)
+                {
+                    // 盘沿换面可能先穿入再分离，整段终点已分开时先细分，不能沿初始切点反复取零时段。
+                    let start = separation(&left.at(0.), &right.at(0.));
+                    let end = separation(&left.at(1.), &right.at(1.));
+                    if end.normal.dot(start.normal) <= 0.
+                        || end.gap >= 0.
+                        || -end.gap > CONTACT_ARC_M
+                    {
+                        return Ok(Advance::Through(t.max(0.5)));
+                    }
+                    return Ok(Advance::Adjust(*i, *j, -end.gap * end.normal));
+                }
+                // 校正量依赖时长。缩短后原轨迹上的首触点可能消失，先二分并重算整段。
+                if corrected && t < 0.5 {
+                    return Ok(Advance::Through(0.5));
+                }
+                until = t;
+            }
         }
     }
-    Ok(until)
+    Ok(Advance::Through(until))
+}
+
+fn constrained(flights: &mut [Flight<'_>]) -> Result<f64, Error> {
+    // 受压时，切向速度可行不保证有限转角后的几何可行。只校正质心积分，不能重复施加速度冲量。
+    for _ in 0..8 {
+        match first(flights)? {
+            Advance::Through(t) => return Ok(t),
+            Advance::Adjust(a, b, shift) => {
+                let inverse =
+                    |k: usize| flights[k].system.carrier.as_ref().map_or(0., |c| 1. / c.kg);
+                let (x, y) = (inverse(a), inverse(b));
+                flights[a].correction -= shift * (x / (x + y));
+                flights[b].correction += shift * (y / (x + y));
+                if flights[a].correction.length() + flights[b].correction.length() > CONTACT_ARC_M {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(0.5)
 }
 
 struct Passage<'a> {
@@ -368,7 +452,7 @@ impl<'a> Passage<'a> {
                 if [0., 1.]
                     .into_iter()
                     .any(|t| separation(&x.at(t), &y.at(t)).gap <= RIGID_CONTACT_M)
-                    || x.crossing(&y, 1.) != Ok(1.)
+                    || !matches!(x.crossing(&y, 1.), Ok(None))
                 {
                     return true;
                 }
@@ -397,7 +481,7 @@ fn simulate<'a>(
             if attempts > 128 || time + dt <= time {
                 return Err(Error::UnsafeStep);
             }
-            let flights = units
+            let mut flights = units
                 .iter()
                 .map(|u| Flight::predict(u, dt))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -406,7 +490,7 @@ fn simulate<'a>(
                 dt = common;
                 continue;
             }
-            let t = first(&flights)?;
+            let t = constrained(&mut flights)?;
             if t >= 1. {
                 break flights;
             }

@@ -42,7 +42,7 @@ pub(super) struct Row {
     pub jac: Vec<DVec3>,
     pub response: Vec<DVec3>,
     pub normal: DVec3,
-    inverse_mass: f64,
+    pub inverse_mass: f64,
     tangent: f64,
     pub pressure: f64,
     pub shear: DVec3,
@@ -91,27 +91,30 @@ impl Row {
     }
 
     pub fn velocity(&self, w: &[f64]) -> DVec3 {
+        self.point_velocity(w, self.bias)
+    }
+
+    pub fn point_velocity(&self, w: &[f64], initial: DVec3) -> DVec3 {
+        // 平移与转动几乎抵消时，乘积的舍入误差会被放大成滑动方向误差。
         self.jac
             .iter()
             .zip(w)
-            .map(|(j, &rate)| *j * rate)
-            .sum::<DVec3>()
-            + self.bias
+            .fold(initial, |v, (j, &rate)| j.mul_add(DVec3::splat(rate), v))
     }
 
-    fn apply(&self, w: &mut [f64], j: DVec3) {
+    pub fn apply(&self, w: &mut [f64], j: DVec3) {
         for (r, x) in self.response.iter().zip(w) {
             *x += r.dot(j);
         }
     }
 
-    fn normal_step(&mut self, w: &mut [f64]) {
+    pub fn normal_step(&mut self, w: &mut [f64]) {
         let next = (self.pressure - self.normal.dot(self.velocity(w)) / self.inverse_mass).max(0.);
         self.apply(w, (next - self.pressure) * self.normal);
         self.pressure = next;
     }
 
-    fn shear_step(&mut self, w: &mut [f64]) {
+    pub fn shear_step(&mut self, w: &mut [f64]) {
         if self.tangent <= 0. {
             return;
         }
@@ -122,7 +125,10 @@ impl Row {
     }
 
     pub fn feasible(&self, w: &[f64]) -> bool {
-        let v = self.velocity(w);
+        self.feasible_at(self.velocity(w))
+    }
+
+    pub fn feasible_at(&self, v: DVec3) -> bool {
         let normal = v.dot(self.normal);
         if (matches!(self.source, Source::Bound(_)) && normal < 0. && self.pressure == 0.)
             || normal < -SOLVER_DELTA_MPS

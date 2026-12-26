@@ -515,6 +515,40 @@ fn axial_tangency_does_not_hide_a_thin_overlapping_stop() {
 }
 
 #[test]
+fn only_a_crossing_of_the_radial_extremum_can_stop_the_arm() {
+    let radius = 2_f64.hypot(0.05);
+    let mut joint = Revolute::new(mount(), arm(), MOTOR).unwrap();
+    let mut base = island(DQuat::from_rotation_y(0.61), -15. * X + 42. * Z);
+    for speed in [TAU, -TAU, TAU * 50.] {
+        let state = State {
+            angle: -speed.signum() * 0.05,
+            speed,
+        };
+        for gap in [-2.5e-8, 0., 1e-9, -1e-5] {
+            let center = PIVOT + X * (radius + gap + 0.125);
+            base.colliders = [Collider::cuboid(center - 0.125, center + 0.125)].into();
+            let step = joint.step(&base, state, O, drive(speed, 0.)).unwrap();
+            if gap >= 0. {
+                assert!(step.stop.is_none(), "{speed} {gap} {:?}", step.stop);
+                near(step.state.angle, state.angle + speed * DT, 1e-13);
+                assert_eq!(step.energy.impact_j, 0.);
+                continue;
+            }
+            let Some(Stop::Contact(rows)) = step.stop else {
+                panic!("missed: {speed} {gap}")
+            };
+            let theta = -speed.signum() * (0.05_f64.atan2(2.) + ((radius + gap) / radius).acos());
+            near(rows[0].time, (theta - state.angle) / speed, DT * 1e-6);
+            near(step.state.angle, theta, 1e-8);
+            let lever = (-gap * (2. * radius + gap)).sqrt();
+            let impulse: f64 = rows.iter().map(|c| c.normal_impulse).sum();
+            let expected = 4.0025 * speed.abs();
+            near(impulse * lever, expected, 1e-7 * expected);
+        }
+    }
+}
+
+#[test]
 fn spinning_tangent_to_a_voxel_ramp_has_no_normal_approach() {
     let mut base = island(DQuat::IDENTITY, 5. * Y);
     base.colliders = cell_colliders(

@@ -337,6 +337,57 @@ fn a_loaded_refit_has_no_axial_leverage_against_its_own_pad() {
 }
 
 #[test]
+fn an_axially_invariant_pad_cannot_brake_a_refitted_rotor_at_existing_depth() {
+    for tilt in [-7.5e-14, 7.5e-14] {
+        for depth in [5e-14, 2e-12, 2e-10] {
+            let mut root = hub(1, O, true);
+            root.gravity = -9.81 * Z;
+            let plate = Collider::cuboid(-X - Y + (0.25 - depth) * Z, X + Y + 0.5 * Z);
+            let joint = Joint {
+                mount: Mount {
+                    base_id: 1,
+                    axis: Z,
+                    pivot: O,
+                    limits: None,
+                },
+                motor: Motor {
+                    max_torque: 120.,
+                    loss_w_per_nm2: 0.001,
+                },
+                link: Link {
+                    id: 2,
+                    rest: Pose {
+                        rotation: DQuat::from_rotation_x(tilt),
+                        translation: O,
+                    },
+                    mass: Mass::cuboid(-DVec3::ONE, DVec3::ONE, 6.),
+                    colliders: vec![plate].into(),
+                },
+            };
+            let rig = Articulation::new(1, vec![joint]).unwrap();
+            let state = State {
+                angle: 0.8,
+                speed: 2.,
+            };
+            let mut ships = [Ship::mounted(root, rig, stamp(1), &[(2, state)]).unwrap()];
+            begin(&mut ships);
+            let step = advance_group(&mut ships, &[(2, OFF)]);
+            if depth > 1e-10 {
+                assert!(matches!(
+                    step,
+                    Err(isleward_physics::solver::revolute::Error::Interference)
+                ));
+            } else {
+                let report = step.unwrap();
+                assert!(report.contacts.is_empty(), "{:?}", report.contacts);
+                vector(report.axes[0].bearing.linear, -6. * 9.81 * DT * Z);
+                near(report.axes[0].state.speed, state.speed);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_refitted_bearing_carries_the_existing_contact_without_a_second_impact() {
     for dz in [0., -7e-14, -4e-12, -2e-10] {
         for leaving in [false, true] {

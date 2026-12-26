@@ -831,3 +831,57 @@ fn a_turning_hull_catches_a_coasting_arm_at_the_corner_and_keeps_the_support() {
         }
     }
 }
+
+#[test]
+fn an_arm_reversing_inside_a_tick_must_hit_the_near_stop_and_clear_the_far_one() {
+    for side in [-1., 1.] {
+        let speed = 0.01;
+        let spin = 20. + side * 4. * speed;
+        let initial = 10. + side * 4. * speed + 2. * speed * speed;
+        for gap in [1e-5_f64, 5e-5] {
+            let mut b = hull();
+            b.angular = Z;
+            let mut arm = rotor(2, 1, 2. * X + side * Y);
+            arm.mount.pivot = 2. * X;
+            arm.mount.limits = Some(if side > 0. { [-1., gap] } else { [-gap, 1.] });
+            let start = State {
+                angle: 0.,
+                speed: side * speed,
+            };
+            let mut s = Ship::new(
+                b,
+                Articulation::new(1, vec![arm]).unwrap(),
+                stamp(0),
+                &[(2, start)],
+            )
+            .unwrap();
+            s.begin(stamp(0)).unwrap();
+            let out = s.advance(&[(2, OFF)]).unwrap();
+            let inertia = 20. - 12. * gap.sin();
+            let reduced = 4. - (4. - 6. * gap.sin()).powi(2) / inertia;
+            let available = initial - spin * spin / (2. * inertia);
+            if available > 0. {
+                let incoming = (2. * available / reduced).sqrt();
+                let t = 2. * gap / (speed + incoming);
+                assert!(t < DT);
+                assert_eq!(out.limits.len(), 1, "side={side} gap={gap} {out:?}");
+                near(out.limits[0].time, t);
+                near(out.limits[0].impulse, -side * reduced * incoming);
+                near(out.impact_j, available);
+            } else {
+                assert!(out.limits.is_empty());
+                near(out.impact_j, 0.);
+            }
+            let end = out.axes[0].state;
+            assert!(end.speed * side < 0. && end.angle * side < 0.);
+            s.begin(stamp(1)).unwrap();
+            let w = s.hull().angular.z;
+            let d = side * end.angle.sin();
+            near((20. - 12. * d) * w + (4. - 6. * d) * end.speed, spin);
+            near(
+                (10. - 6. * d) * w * w + (4. - 6. * d) * w * end.speed + 2. * end.speed.powi(2),
+                initial - out.impact_j,
+            );
+        }
+    }
+}

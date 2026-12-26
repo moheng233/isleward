@@ -81,6 +81,26 @@ fn equal_drift_rejects_disjoint_roots_before_leaf_traversal() {
 }
 
 #[test]
+fn a_shared_translation_keeps_only_touching_leaves_in_both_directions() {
+    let shape: Arc<[_]> = (0..16).map(|i| cube(3. * i as f64 * X)).collect();
+    let mut bodies = [body(1, O, shape.clone()), body(2, O, shape)];
+    let mut tree = BroadPhase::default();
+    for d in [1., 1. + 1e-8, 1. + 2.1e-8, 1.5] {
+        bodies[1].pose.translation = d * X;
+        for v in [O, 180. * X - 60. * Z, 90. * Y - 300. * X] {
+            bodies[0].linear = v;
+            bodies[1].linear = v;
+            let expected = translations(&bodies, DT);
+            assert_eq!(expected.len(), if d <= 1. + 2e-8 { 16 } else { 0 });
+            if v != O {
+                assert!(exhaustive(&bodies, DT).len() > expected.len());
+            }
+            assert_eq!(tree.pairs(&bodies, DT), expected);
+        }
+    }
+}
+
+#[test]
 fn entry_and_exit_must_share_a_time_including_one_instant() {
     let shape: Arc<[_]> = [Collider::cuboid(
         DVec3::splat(-0.0625),

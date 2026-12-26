@@ -292,7 +292,8 @@ impl Ship {
         {
             return Err(Error::UnsafeStep);
         }
-        let receipt = (!self.commands.is_empty()).then_some(Receipt {
+        let residual = impulse.linear != DVec3::ZERO || impulse.angular != DVec3::ZERO;
+        let receipt = (!self.commands.is_empty() && residual).then_some(Receipt {
             issued: self.stamp,
             due,
             point: hull.center(),

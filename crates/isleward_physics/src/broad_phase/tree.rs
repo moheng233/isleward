@@ -39,6 +39,13 @@ impl<K> Default for DynamicTree<K> {
 }
 
 impl<K: Copy> DynamicTree<K> {
+    pub(super) fn translate(&mut self, delta: DVec3) {
+        for node in &mut self.nodes {
+            node.bounds.min += delta;
+            node.bounds.max += delta;
+        }
+    }
+
     fn allocate(&mut self, node: Node<K>) -> usize {
         if let Some(i) = self.free.pop() {
             self.nodes[i] = node;

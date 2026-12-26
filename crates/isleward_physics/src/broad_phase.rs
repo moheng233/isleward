@@ -293,6 +293,15 @@ impl BroadPhase {
         self.publish();
     }
 
+    pub(crate) fn translate_index(&mut self, delta: DVec3) {
+        self.islands.common_translation = true;
+        if delta != DVec3::ZERO {
+            // 仅平移松包围盒。刻末按实际位姿重建紧界并逐叶校验包含关系。
+            self.tree.translate(delta);
+            self.indexed = false;
+        }
+    }
+
     pub(crate) fn predict(&mut self, bodies: &[Body], dt: f64) {
         self.prepare(bodies, Motion::CharacterPrediction(dt));
         self.publish();

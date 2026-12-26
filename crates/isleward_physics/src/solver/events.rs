@@ -1,4 +1,5 @@
 use super::{Body, BroadPhase, LocalTree, Pair, Pose, Report, integrate, safe_interval};
+use glam::DVec3;
 
 mod islands;
 
@@ -22,6 +23,16 @@ impl Events {
         end: f64,
         report: &mut Report<'_>,
     ) -> Result<f64, String> {
+        if time == 0.
+            && matches!(report, Report::Off)
+            && bodies
+                .iter()
+                .all(|b| b.angular == DVec3::ZERO && b.linear == bodies[0].linear)
+        {
+            broad.translate_index(bodies[0].linear * end);
+            self.project(bodies, time, end, end, report);
+            return Ok(end);
+        }
         // 没有改轨的两端仍受上次整段扫掠的保证。远处的时间切分不续期、不提前重解。
         let changed = |p: Pair| self.active.is_empty() || self.active[p.a] || self.active[p.b];
         self.pending.retain(|&(p, _)| !changed(p));

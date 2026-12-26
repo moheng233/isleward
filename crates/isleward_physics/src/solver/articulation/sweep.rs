@@ -335,17 +335,14 @@ impl System<'_> {
             let mut guess = None;
             if let Some((next, supporting)) = self.drift(motion, dt, anchors) {
                 let (fraction, hit) = self.rig.interval(motion, &next)?;
-                // 已有穿面证据时只夹逼真实零点。回到容差带末端会改变浅入射冲量和并发面法线。
+                // 起点已经贴合时，角度插值的穿面不等于重新积分后发生了新碰撞。
+                // 只有确认过分离才按间隙符号夹逼零点，否则仍由整段扫掠证明穿面。
                 let witness = match &boundary {
-                    Some(Boundary::Crossed(_, Some(p)))
-                        if self
-                            .rig
-                            .relative(p.a, p.b, &next.angles, &next.angles)
-                            .plane(*p, 0.)
-                            .gap
-                            < 0. =>
-                    {
-                        Some(*p)
+                    Some(Boundary::Crossed(_, Some(p))) => {
+                        let start = self.rig.relative(p.a, p.b, &motion.angles, &motion.angles);
+                        let end = self.rig.relative(p.a, p.b, &next.angles, &next.angles);
+                        (start.plane(*p, 0.).gap > start.roundoff(*p) && end.plane(*p, 0.).gap < 0.)
+                            .then_some(*p)
                     }
                     _ => None,
                 };

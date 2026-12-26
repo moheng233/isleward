@@ -334,7 +334,7 @@ impl Articulation {
         start: &Motion,
         end: &Motion,
         bend: Bend,
-        supported: Option<Pair>,
+        supported: Option<slide::Support>,
     ) -> Result<(f64, Option<Crossing>), Error> {
         let mut fraction: f64 = 1.;
         let mut hit = None;
@@ -348,7 +348,7 @@ impl Articulation {
             }
         }
         self.visit_pairs(&start.angles, &end.angles, bend, |path, p| {
-            if Some(p) != supported
+            if !supported.is_some_and(|s| s.contains(p))
                 && let Some(crossing) = path.first(p, fraction)?
                 && crossing.fraction < fraction
             {

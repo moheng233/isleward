@@ -1,8 +1,22 @@
-use super::{Aabb, Bend, DVec3, Motion, PENETRATION_M, Pair, Path, Segment, System, contact};
+use super::{
+    Aabb, Bend, DVec3, LocalTree, Motion, PENETRATION_M, Pair, Path, Segment, System, contact,
+};
 use crate::{
     precision::CONTACT_ARC_M,
     solver::{SOLVER_DELTA_MPS, articulation::dynamics, contact::AxisSource},
 };
+
+#[derive(Clone, Copy)]
+pub(super) struct Support {
+    first: Pair,
+    next: Option<Pair>,
+}
+
+impl Support {
+    pub(super) fn contains(self, p: Pair) -> bool {
+        p == self.first || Some(p) == self.next
+    }
+}
 
 impl Path<'_> {
     // 三阶导数界 S³ + 3 S A ≤ 3 S (S² + A)。S、A 分别为累计角速度、角加速度上界。
@@ -40,7 +54,7 @@ impl Path<'_> {
     }
 
     // 端点间隙和弦差给出穿入上界。还须证明同一支点全程在面内，未分离后再撞，也没有新棱接手。
-    fn follows_face(&self, p: Pair, n: DVec3) -> bool {
+    fn support(&self, p: Pair, n: DVec3, tree: &LocalTree) -> Option<Support> {
         let base = &self.left[p.ca];
         let leaf = &self.right[p.cb];
         let axis = n.abs().max_position();
@@ -50,7 +64,7 @@ impl Path<'_> {
         let sag = curvature / 8. + tol;
         let error = self.jerk(curvature) + 16. * tol;
         let [first, mid, last] = [0., 0.5, 1.].map(|t| self.pose(t));
-        let mut supported = false;
+        let mut footprint: Option<Aabb> = None;
         let mut clear = true;
         contact::vertices(leaf, |v| {
             let a = first.point(v);
@@ -64,13 +78,51 @@ impl Path<'_> {
             let second = 4. * (x + y - 2. * (mid.point(v).dot(n) - plane));
             clear &= x.min(y) - (second + error) / 8. - tol >= -PENETRATION_M
                 && x.max(y) <= tol
-                && second > error
-                && (0..3).filter(|&i| i != axis).all(|i| {
-                    a[i].min(b[i]) - sag >= base.min[i] && a[i].max(b[i]) + sag <= base.max[i]
-                });
-            supported = true;
+                && second > error;
+            let span = Aabb {
+                min: a.min(b),
+                max: a.max(b),
+            };
+            footprint = Some(footprint.map_or(span, |f| f.union(span)));
         });
-        clear && supported
+        if !clear {
+            return None;
+        }
+        let mut span = footprint?.expanded(sag);
+        span.min[axis] = plane * n[axis];
+        span.max[axis] = span.min[axis];
+        let mut support = Support {
+            first: p,
+            next: None,
+        };
+        let mut overhang =
+            (0..3).filter(|&i| span.min[i] < base.min[i] || span.max[i] > base.max[i]);
+        let Some(i) = overhang.next() else {
+            return Some(support);
+        };
+        if overhang.next().is_some() || i == axis {
+            return None;
+        }
+        // 跨缝须由两个严格共面的实心面覆盖整个包络；盒并集本身不能证明没有缺口。
+        let j = 3 - axis - i;
+        tree.any(span, |ca| {
+            let other = &self.left[ca];
+            if ca == p.ca
+                || other.hull.is_some()
+                || other.max.dot(n).max(other.min.dot(n)) != plane
+                || other.min[j] > span.min[j]
+                || other.max[j] < span.max[j]
+                || other.min[i] > base.max[i]
+                || other.max[i] < base.min[i]
+                || base.min[i].min(other.min[i]) > span.min[i]
+                || base.max[i].max(other.max[i]) < span.max[i]
+            {
+                return false;
+            }
+            support.next = Some(Pair { ca, ..p });
+            true
+        })
+        .then_some(support)
     }
 }
 
@@ -185,8 +237,8 @@ impl System<'_> {
                 <= 128. * f64::EPSILON * (1. + energy)
                 && v.dot(n) < 0.
                 && start.reversal(&end).is_none()
-                && corrected.follows_face(p, n)
-                && self.rig.interval(start, &end, bend, Some(p)).ok()?.0 == 1.
+                && let Some(support) = corrected.support(p, n, self.rig.tree(0))
+                && self.rig.interval(start, &end, bend, Some(support)).ok()?.0 == 1.
             {
                 return Some(Segment {
                     dt: h,

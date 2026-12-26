@@ -112,6 +112,29 @@ fn recorded_state(ship: &Ship) {
     let [a, b] = ship.members() else { panic!() };
     assert_eq!((a.id, a.mass.kg, a.colliders.len()), (10, 122.4375, 10));
     assert_eq!((b.id, b.mass.kg, b.colliders.len()), (11, 107.8125, 9));
+    for (body, xyzw) in [
+        (
+            a,
+            [
+                0.449463674584955,
+                -0.5458776467566608,
+                0.5458776467566608,
+                0.449463674584955,
+            ],
+        ),
+        (
+            b,
+            [
+                -0.5812086423184922,
+                -0.40273628355823005,
+                0.40273628355823005,
+                -0.5812086423184922,
+            ],
+        ),
+    ] {
+        let delta = body.pose.rotation * DQuat::from_array(xyzw).conjugate();
+        assert!(delta.to_scaled_axis().length() < 1e-14, "{delta:?}");
+    }
     for (v, expected) in [
         (
             a.mass.center,

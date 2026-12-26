@@ -1,6 +1,6 @@
 # Isleward 物理正确性测试套件开发计划（PVS）
 
-**状态：PVS0–PVS4 核心验收已落地，PVS5–PVS8 有首批扩展，已复验动态摩擦、[异形阶面承载](#stairs)、[双侧异形组合与独立静力](#statics)和[复杂表面多体运动](#traverse)。** 2026-12-25，原评估 `3edf1c6`，本次引擎 `8fa3161`，独立参考 `648c18b`。[执行命令](#execution)和[实测边界](#handoff)见末节。下文保留修复前的反例及原始预算；路线图不是全部已测清单。
+**2026-12-26 更新**　PVS0–PVS4 核心验收和 PVS5–PVS8 的首批扩展已落地。在[异形阶面承载](#stairs)、[独立静力](#statics)和[复杂表面多体运动](#traverse)基础上，新增 [P1.3 结构交接](#transactions)、[P2 拓扑缩减与动态负载](#random-topology)和 [BP3 逐刻对照](#bp3-parity)。原评估为 `3edf1c6`，当前物理实现为 `e74031f`，工坊回放为 `25ccba2`。下文保留修复前的反例和预算，覆盖范围以[执行命令](#execution)与[实测记录](#handoff)为准。
 
 目标是让自动测试先于玩家发现这几类错误：货箱没有穿墙却接收了错误的冲量；上层滚走后下层一直颤动；同一座桥只因支座顺序不同而无法休眠；远处空岛发生碰撞，本地机器却改变运动。判断依据是玩家搭建的**真实几何、接触时序、逐体响应和可写自由度**，不是某版引擎恰好输出的轨迹。
 
@@ -46,7 +46,7 @@ cargo test --offline --locked --release --no-default-features -p isleward_logic 
 
 共同约定：SI 单位，`f64`，`DT = 1/60 s`，每组从冷态走**恰好一个权威刻**。用[物理包类型](../crates/isleward_physics/src/lib.rs)构造 `Body`：`h = (0.5, 0.5, 0.5) m`，单个 `Collider::cuboid(-h, h)`，`Mass::cuboid(-h, h, m)`；单位旋转，零角速度、零重力，无地板、角色或外力，`prescribed = false`、`sleeping = false`。使用生产碰撞规则，不替换成一维引擎或关闭生产摩擦。对心无初始切向运动时，解析解不需要切向冲量。
 
-每组克隆初态，分别用全新的 `BroadPhase::default()` 跑 `step`、`step_with_diagnostics`、`step_with_convergence`、`step_with_contact_debug` 和 `step_with_audit`，不得在同一末态上顺次执行。先按相同 ID 核对五条路径的 `pose / linear / angular / sleeping` 完全相同，再与物理判据比较。评估时前三个入口同轨，**同轨不等于正确**。多刻场景则在各自回放内复用索引和缓存。
+每组克隆初态，分别用全新的 `BroadPhase::default()` 跑 `step`、`step_with_diagnostics`、`step_with_convergence`、`step_with_contact_debug` 和 `step_with_audit`，再用 `BroadPhase::bp2()` 独立跑一次审计。先按相同 ID 核对六条路径的 `pose / linear / angular / sleeping` 完全相同，逐行核对两次审计的非零净冲量，再与物理判据比较。评估时前三个入口同轨，**同轨不等于正确**。多刻场景在各自回放内复用索引和缓存。
 
 <a id="chain"></a>
 
@@ -301,9 +301,16 @@ cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-RO
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-ROLLOFF-002
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-RECOIL-001 --param arm=0.2,fixed=false,reverse=true
 cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GEN-001 --seed 12
+cargo test --offline --locked --release --no-default-features -p isleward_logic --lib physics::tests:: -- --test-threads=1
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GEN-002 --seed 2
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GEN-002 --tier stress --seed 30
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-SCALE-002 --tier stress --param n=10000
+cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-SOAK-002 --tier soak
+cargo run --offline --locked --release -p isleward_physics_test -- --replay crates/isleward_physics_test/tests/fixtures/overhang.pvs
+cargo run --offline --locked --release --example workshop -- --pvs-replay crates/isleward_physics_test/tests/fixtures/overhang.pvs
 ```
 
-无选项默认 Quick；指定 `--case` 或 `--seed` 默认 Full，显式 `--tier` 优先。`--param` 按完整键值取交集。`--replay` 独占，不允许覆盖参数；使用失败时输出的命令。空集、未知选项和无效回放返回 2，物理失败或未判定返回 1。CLI 对[清单](../crates/isleward_physics_test/src/report/inventory.rs)设置超时，Quick 120 s、Full/Stress 1,800 s、Soak 28,800 s，超时返回 124，不把部分完成计为通过。下表是日常预算，不是超时门槛。
+无选项默认 Quick。指定 `--case` 默认 Full，显式 `--tier` 优先。单独使用 `--seed` 仍选择原箱列生成器。`--case PVS-GEN-002 --seed N` 直接重建对应的异形输入，包括登记在 Stress 的种子。`--param` 按完整键值取交集。`--replay` 独占，不允许覆盖参数。空集、未知选项和无效回放返回 2，物理失败或未判定返回 1。CLI 对[清单](../crates/isleward_physics_test/src/report/inventory.rs)设置超时，Quick 120 s、Full/Stress 1,800 s、Soak 28,800 s，超时返回 124，不把部分完成计为通过。下表列出日常预算。
 
 | 档位 | 执行时机和内容 | 候选墙钟预算（不含编译） |
 |---|---|---:|
@@ -420,7 +427,46 @@ cargo run --offline --locked --release -p isleward_physics_test -- --case PVS-GE
 
 修前、修后 Full 的 6,226 组 ID、参数和顺序逐一相同，原 6 份失败回放各自通过。Quick 107/107、Full 6,226/6,226、Stress 142/142、Soak 1/1，无未判定、跳过或超时。新增案例无触顶。Stress 中 `PVS-STAIR-001` 的 `yaw=24,y=26.25` 和 `yaw=76,y=28.25` 各触顶一次，法向残差分别为 2.66e−10 和 4.87e−9 m/s，均通过原物理判据。物理 168/168、逻辑 123/123、验证包 26/26。
 
-**剩余边界：** 非主轴转动按恒世界角速度模型对照，另报相对无力矩对称陀螺的偏差。PVS5–PVS8 已接入表面、结构交接、独立参考、种子缩减和分档；无摩擦法向参考限 2–16 体、至多 15 行，超域不计通过。下一步扩展承压拆分、运动中焊接及同刻结构组合操作。已测规模不外推到任意密集运动或并行调度。
+<a id="transactions"></a>
+
+#### P1.3 · 结构事务与运动交接
+
+逻辑包的 7 项测试共覆盖 32 组输入，在原引擎上全部通过。场景使用权威事务、到期结算和实际发布状态，单独计数。
+
+| 对照 | 组数 | 关键验收 |
+|---|---:|---|
+| [承压拆分](../crates/isleward_logic/src/logic/physics/tests/loaded.rs) `b937d57` | 20 | 规定与自由基座、负坐标跨块、共移、取消切割、双层货物随断板落地。双支板分开后先保持承压，分别撤走左右支点再查唤醒和转向 |
+| [运动中焊接](../crates/isleward_logic/src/logic/physics/tests/moving_weld.rs) `d453e89` | 4 | 按焊接规则保留目标格点速度，反转源体线速和角速，独立核算 L 形质量、质心和非对角惯量。移动树干在截止刻进入或离开，核对拒绝、源体保留和解锁重试 |
+| [同刻组合操作](../crates/isleward_logic/src/logic/physics/tests/compound.rs) `48f6141` | 8 | 原子换梁与顺序拆装、先焊后切与先切后焊、跨分量预约撤销或保留。核对部件归属、订单交接次数、旧面失效和失败回滚 |
+
+<a id="random-topology"></a>
+
+#### P2 · 异形拓扑、缩减与长时负载
+
+`32197e7` 冻结[生成器](../crates/isleward_physics_test/src/statics/variation.rs)和规模场景。`PVS-GEN-002` 的 `gen=1` 固定 32 个种子，0–1 进 Quick，2–11 进 Full，12–31 进 Stress。手动指定新种子时用 `--case PVS-GEN-002 --seed N`。偶数种子生成异形拼板和带翼混合体的落姿，要求真实首撞与摇摆，第 600 刻已睡，随后连续 3,600 刻核对支点、载荷和漂移。奇数种子生成承压桥，先验静力可行，4 刻加载和 3,600 刻稳态后撤左支，另证静力不可行，检查当刻唤醒、倾倒方向和已撤支点的零反馈。
+
+修前仅 22/32 通过。种子 `2,4,12,14,18,20,22,24,28,30` 失败，其中 30 未按时休眠。`37bada3` 固定混合内角与盒体在拼板上的支点，`fece6e2` 让两类几何共用真实顶点的覆盖检查。32 组复跑全部通过，最大受压法向速度误差从 1.941e−3 降至 3.416e−14 m/s，滑动摩擦方向残差从 6.022e−3 降至 9.149e−14 m/s。稳态窗口未发生错误支撑切换。
+
+[缩减](../crates/isleward_physics_test/src/report.rs)按十六进制 `keep` 掩码分块删除无关刚体、可选载荷与外围体素，保留原随机序列、相对排列及必要接触。候选必须复现首错阶段、判据和对象。早期碰撞可先短跑筛选，最终从初态完整重跑，保留原例及缩减例各自的 `.pvs` 和 `.trace`。原 10 份缩减回放均已独立通过。缩减得到可重建的子集，不保证全局最小。
+
+进一步删除种子 2 的全部可选项，得到[有限承台悬伸](../crates/isleward_physics_test/tests/fixtures/overhang.pvs)，同一输入另以 `PVS-OVERHANG-001` 登记。第 5 刻有顶点低于台面 1.67 µm，位于承台外。以真实凸片分离轴复核深度，仍执行 1e−10 m 穿透预算。第 6 刻确有接触律超差，`29a0ff5` 独立保留反例。`e272263` 在[有限支面](../crates/isleward_physics/src/solver/contact.rs)上只合并同向、同接触带且纠位深度一致的交片，保留真实极点与缺角边界。闭合误差从 1.076e−3 降至 2.607e−9 m/s，滑动摩擦方向残差从 7.115e−3 降至 9.457e−10 m/s，预算均为 1e−8 m/s。
+
+| 规模与时长 | 输入与检查 | 最大偏差 |
+|---|---|---|
+| [PVS-SCALE-002](../crates/isleward_physics_test/src/scale/groups.rs) | 100、1,000、10,000 体，种子 20261226。每五箱一组，两端同时夹击，三档交时，逐组对照独立执行与混场执行 | 逐组差分 0，速度 2.665e−15 m/s，界面冲量 2.274e−13 N·s |
+| [PVS-SOAK-002](../crates/isleward_physics_test/src/scale/cycles.rs) | 1,200、36,000 刻，种子 20261224。30 m/s 共移托盘每 120 刻落货、承压换版、卸货、降台再落地。长档共 300 轮、600 次撞击，按半隐式重力解析交时 | 速度 4.44e−16 m/s，漂移 5.01e−9 m 以内，高度峰峰值 2.51e−9 m 以内 |
+
+[工坊只读回放](../examples/workshop/pvs.rs)与无图形入口读取同一 `.pvs`，按当前引擎重算初态、每刻末态与净冲量。支持 `PVS-GEN-001`、`PVS-GEN-002` 和上述悬伸例。`F` 跳到首错或首次接触，空格播放或暂停，左右键单步，Home / End 跳首尾，WASD 转视角，`+` / `-` 调距离。橙色箭头表示第二体所受合冲量，按本刻最大法向冲量缩放。命令末尾追加 `--capture-dir 新目录` 可离屏输出关键帧。已验离屏和按键逻辑，未做交互窗口人工验收。
+
+<a id="bp3-parity"></a>
+
+#### BP3 · 宽相等价性复验
+
+`e74031f` 将共同时间窗接入默认宽相。[固定刻执行器](../crates/isleward_physics_test/src/world.rs)保留原五路，加一条 BP2 审计路径，逐条核对已提交的非零冲量、叶、时间、点和法线，逐体比较状态。原 BP1/BP2 的误报对照仍用原输入和原期望。独立真值和性能边界见[宽相实测](BROAD_PHASE.md#bp3-results)。
+
+2026-12-26 离线 Release 复验通过 Quick 109/109、Full 6,241/6,241、Stress 164/164、Soak 2/2，无未判定、跳过或超时。Full 中悬伸场景 5 次触顶，Stress 中旧阶面 2 次触顶，均保留诊断并通过独立判据。逻辑 132/132、物理 180/180、验证包 27/27、工坊 63/63。两组工坊连续落箱各 540 刻，共 20,160 条逐体状态与原基线逐字节一致。
+
+**剩余边界**　非主轴转动按恒世界角速度模型对照，另报相对无力矩对称陀螺的偏差。无摩擦法向参考限 2–16 体、至多 15 行，超域不计通过。万体分组结果仅适用于分组冲击，尚未验证万体同时发生密集非静态接触或并行调度。
 
 记录阶段、实际提交、可运行命令、已覆盖的场景与数量、最大偏差、未通过案例及下一项工作。验收依据优先级为玩法与权威契约、适用的独立真值、物理不变量、变形对照、历史轨迹。若判据冲突，先核对模型前提与参考实现，不用新跑分覆盖旧问题。
 

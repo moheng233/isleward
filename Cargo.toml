@@ -46,3 +46,8 @@ name = "workshop"
 path = "examples/workshop/main.rs"
 test = true
 required-features = ["workshop"]
+
+[[example]]
+name = "crate_drop"
+path = "examples/crate_drop.rs"
+required-features = ["scenes"]

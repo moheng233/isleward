@@ -67,6 +67,26 @@ pub fn forest() -> VoxelModel {
     build(false, forest::terrain)
 }
 
+pub fn practice_crate() -> Result<VoxelModel, String> {
+    let mut model = VoxelModel::empty();
+    let mut edit = model.begin_edit();
+    for z in 0..6 {
+        for y in -3..3 {
+            for x in -4..4 {
+                let slot = match (x, y, z) {
+                    (-1 | 0, -3, 3 | 4) | (-4 | 3, -3 | 2, 0 | 5) => STEEL_PANEL,
+                    (-4 | 3, -3 | 2, _) | (_, -3 | 2, 0 | 5) | (-4 | 3, _, 0 | 5) => OAK,
+                    _ => TIMBER_PANEL,
+                };
+                edit.set(IVec3::new(x, y, z), Symbol::cube(slot))
+                    .map_err(|e| format!("practice crate: {e:?}"))?;
+            }
+        }
+    }
+    edit.publish();
+    Ok(model)
+}
+
 pub(super) type Block<'a> = dyn FnMut([i32; 3], [i32; 3], u8) + 'a;
 
 impl Island {

@@ -521,6 +521,69 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_tick_does_not_queue_live_actions_behind_wall_time() {
+        use super::super::{ObjectCommand, ObjectCopy};
+        use glam::DVec3;
+
+        let mut world = LogicWorld::default();
+        world.spawn_player(DVec3::ZERO).unwrap();
+        let mut model = VoxelModel::empty();
+        let mut edit = model.begin_edit();
+        edit.set(IVec3::ZERO, Symbol::cube(31)).unwrap();
+        edit.publish();
+        let mut pose = Pose::IDENTITY;
+        pose.translation = world.player().unwrap().eye() + 3. * DVec3::Y - DVec3::splat(0.0625);
+        world.spawn_rigid(model, pose, DVec3::ZERO).unwrap();
+        let tap = WorkshopControl {
+            movement: Control {
+                jump: true,
+                ..Control::default()
+            },
+            ..WorkshopControl::default()
+        };
+        for _ in 0..2 {
+            world.workshop_control(tap);
+            world.step([]).unwrap();
+        }
+        let sample = ObjectCopy::pick(&world.snapshots(), DVec3::Y).unwrap();
+        let first = world.next_tick();
+        let (sent, seen) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let mut host = Realtime::spawn(world, move |w| {
+            let tick = w.next_tick() - 1;
+            let state = (tick, w.player().unwrap().velocity.x, w.snapshots().len());
+            sent.send(state).unwrap();
+            if tick == first {
+                gate.recv_timeout(timeout).unwrap();
+            }
+            Ok(state)
+        });
+        assert_eq!(seen.recv_timeout(timeout).unwrap(), (first, 0., 1));
+        thread::sleep(boundary(8));
+        host.workshop_control(WorkshopControl {
+            movement: Control {
+                direction: DVec3::X,
+                ..Control::default()
+            },
+            ..WorkshopControl::default()
+        })
+        .unwrap();
+        pose.translation += DVec3::X;
+        assert!(host.submit(ObjectCommand::Copy { sample, pose }).unwrap());
+        let issued = host.tractor(TractorInput::Release).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(seen.recv_timeout(timeout).unwrap(), (first + 1, 0., 1));
+        assert_eq!(seen.recv_timeout(timeout).unwrap(), (first + 2, 3.5, 2));
+        assert_eq!(issued, first + 2);
+        seen.recv_timeout(timeout).unwrap();
+        let update = host.poll().unwrap().unwrap();
+        assert_eq!(update.receipts.len(), 1);
+        assert_eq!(update.receipts[0].tick, issued);
+        assert_eq!(update.receipts[0].accepted, Ok(1));
+    }
+
+    #[test]
     fn live_grab_and_release_are_acknowledged_on_the_world_clock() {
         use glam::DVec3;
 

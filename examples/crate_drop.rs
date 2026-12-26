@@ -1,0 +1,136 @@
+use glam::{DQuat, DVec3, IVec3};
+use isleward::{
+    logic::{
+        Control, LogicWorld, ObjectCommand, ObjectCopy, Pose, StructureCommand, WorkshopControl,
+    },
+    part::{PartId, PartType},
+    placement::Action,
+    scenes::{forest, yard},
+};
+use std::time::Instant;
+
+const PERIOD: usize = 15;
+const LAST: usize = 24 * PERIOD;
+const END: usize = LAST + 180;
+
+fn command(sample: ObjectCopy, i: usize, origin: DVec3, aligned: bool) -> ObjectCommand {
+    let phase = i as f64 * 2.4;
+    let turn = if aligned { 0. } else { 0.31 * i as f64 };
+    let pose = Pose {
+        translation: origin + DVec3::new(0.92 * phase.cos(), 0.79 * phase.sin(), 5.2),
+        rotation: DQuat::from_rotation_z(turn),
+    };
+    ObjectCommand::Copy { sample, pose }
+}
+
+fn summary(stage: &str, times: &[f64]) {
+    let mut sorted = times.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let p = |k: usize| sorted[(n * k).div_ceil(100) - 1];
+    let total = times.iter().sum::<f64>();
+    let slow = times.iter().filter(|&&ms| ms > 1000. / 60.).count();
+    println!(
+        "{stage} ticks={n} total_ms={total:.2} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} over_budget={slow} ticks_per_second={:.1}",
+        p(50),
+        p(95),
+        p(99),
+        p(100),
+        n as f64 * 1000. / total
+    );
+}
+
+fn main() -> Result<(), String> {
+    let trace = std::env::args().any(|a| a == "--trace");
+    let aligned = std::env::args().any(|a| a == "--aligned");
+    let mut world = LogicWorld::default();
+    let terrain = yard::forest();
+    let install = forest::island(&PartType::native(PartId::Oak), &terrain.snapshot())?;
+    let origin = forest::CENTER.as_dvec3() / 8.;
+    let target = world.spawn(
+        terrain,
+        Pose {
+            translation: origin,
+            ..Pose::IDENTITY
+        },
+    )?;
+    forest::settle_all(
+        &mut world,
+        vec![StructureCommand {
+            target,
+            install,
+            action: Action::Place,
+            voxels: vec![],
+            remove: vec![],
+        }],
+    )?;
+    world.enable_island(target, IVec3::NEG_Z, DVec3::ZERO)?;
+    let source = world.spawn_rigid(
+        yard::practice_crate()?,
+        Pose {
+            translation: origin + DVec3::new(-2., -6., 0.8),
+            ..Pose::IDENTITY
+        },
+        DVec3::ZERO,
+    )?;
+    world.spawn_player(origin + DVec3::new(-2., -7., 7.))?;
+    for tick in 0..60 {
+        world.workshop_control(WorkshopControl {
+            movement: Control {
+                jump: tick == 0 || tick == 2,
+                ..Control::default()
+            },
+            ..WorkshopControl::default()
+        });
+        world.step([])?;
+    }
+    let player = world.player().unwrap();
+    assert!(player.flying());
+    let state = world.snapshot(source).unwrap();
+    assert_eq!(state.free_mass, Some(196.09375));
+    let sample = ObjectCopy::pick(
+        &world.snapshots(),
+        state.pose.point(0.375 * DVec3::Z) - player.eye(),
+    )?;
+    assert_eq!(sample.target(), source);
+    let mut times = Vec::with_capacity(END);
+    let mut copies = 0;
+    for tick in 0..END {
+        let moving = (LAST - 6..LAST + 6).contains(&tick);
+        let direction = if moving { DVec3::X } else { DVec3::ZERO };
+        let placing = tick <= LAST && tick % PERIOD == 0;
+        let cmd = placing.then(|| command(sample, tick / PERIOD, origin, aligned).into());
+        let start = Instant::now();
+        world.workshop_control(WorkshopControl {
+            movement: Control {
+                direction,
+                ..Control::default()
+            },
+            ..WorkshopControl::default()
+        });
+        let report = world.step_commands(cmd)?;
+        let published = world.snapshots();
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        times.push(ms);
+        if placing {
+            let accepted = report.accepted[0]
+                .as_ref()
+                .map_err(|e| format!("tick {tick}: {e}"))?;
+            assert_eq!(accepted.count, 1);
+            copies += 1;
+        }
+        assert_eq!(published.len(), copies + 2);
+        assert_eq!(published[0].player.unwrap().velocity, direction * 3.5);
+        if trace {
+            let sleeping = published.iter().filter(|s| s.sleeping).count();
+            println!("tick={tick} copies={copies} sleeping={sleeping} ms={ms:.4}");
+        }
+    }
+    assert_eq!(copies, 25);
+    assert!((world.player().unwrap().feet - player.feet - 0.7 * DVec3::X).length() < 1e-10);
+    summary("drop", &times[..LAST]);
+    summary("move", &times[LAST - 6..LAST + 6]);
+    summary("tail", &times[LAST..]);
+    summary("all", &times);
+    Ok(())
+}

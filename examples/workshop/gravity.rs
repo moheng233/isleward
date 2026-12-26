@@ -1,7 +1,6 @@
 use super::*;
 use crate::logic::{Grip, ObjectCommand, ObjectCopy, TractorInput};
 use glam::DQuat;
-use isleward_logic::material::{OAK, STEEL_PANEL, TIMBER_PANEL};
 use isleward_render::preview::StructureGhost;
 
 mod preview;
@@ -12,24 +11,8 @@ pub(super) use preview::Framing;
 pub(super) const PRACTICE: DVec3 = DVec3::new(1.875, -0.5, 0.);
 
 pub(super) fn practice_crate(world: &mut LogicWorld) -> Result<SpatialId, String> {
-    let mut model = voxel::VoxelModel::empty();
-    let mut edit = model.begin_edit();
-    for z in 0..6 {
-        for y in -3..3 {
-            for x in -4..4 {
-                let slot = match (x, y, z) {
-                    (-1 | 0, -3, 3 | 4) | (-4 | 3, -3 | 2, 0 | 5) => STEEL_PANEL,
-                    (-4 | 3, -3 | 2, _) | (_, -3 | 2, 0 | 5) | (-4 | 3, _, 0 | 5) => OAK,
-                    _ => TIMBER_PANEL,
-                };
-                edit.set(IVec3::new(x, y, z), Symbol::cube(slot))
-                    .map_err(|e| format!("practice crate: {e:?}"))?;
-            }
-        }
-    }
-    edit.publish();
     world.spawn_rigid(
-        model,
+        yard::practice_crate()?,
         Pose {
             translation: PRACTICE,
             ..Pose::IDENTITY

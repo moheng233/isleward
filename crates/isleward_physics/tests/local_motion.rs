@@ -113,6 +113,41 @@ fn impulse(log: &StepAudit, a: u64, b: u64) -> f64 {
     contacts(log, a, b).map(|c| c.normal_impulse).sum()
 }
 
+#[test]
+fn convoy_translates_the_index_until_relative_motion_requires_a_sweep() {
+    for spin in [false, true] {
+        let mut replay = Replay::default();
+        let mut bodies: Vec<_> = (0..32)
+            .map(|i| {
+                let x = if i == 1 { 0.4 } else { 4. * i as f64 };
+                let mut b = block(i, DVec3::X * x, DVec3::new(0.2, 2., 0.5), 1.);
+                b.gravity = DVec3::ZERO;
+                b.linear = DVec3::new(80., -3.1, 1.25);
+                b.prescribed = i == 1;
+                b
+            })
+            .collect();
+        for _ in 0..8 {
+            let log = replay.step(&mut bodies);
+            assert_eq!(log.substeps.len(), 2);
+            assert!(replay.live.island_stats().common_translation);
+            assert_eq!(replay.live.stats().reinserts, 0);
+            assert!(replay.live.query_pairs().is_empty());
+        }
+        if spin {
+            bodies[0].angular.z = 5. * std::f64::consts::TAU;
+        } else {
+            bodies[1].linear.x -= 30.;
+        }
+        let log = replay.step(&mut bodies);
+        assert!(!replay.live.island_stats().common_translation);
+        let hit = contacts(&log, 0, 1).next().unwrap();
+        assert!(hit.time > 0. && hit.time < DT);
+        let mut cold = BroadPhase::default();
+        assert_eq!(replay.live.query_pairs(), cold.pairs(&bodies, 0.));
+    }
+}
+
 fn four_layers() -> Vec<Body> {
     let mut initial = stacks(&[-2., 2.]);
     for b in &mut initial[1..] {

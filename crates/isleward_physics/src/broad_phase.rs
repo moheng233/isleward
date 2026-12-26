@@ -36,6 +36,7 @@ pub struct StepStats {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IslandStats {
+    pub common_translation: bool,
     pub groups: usize,
     pub local_body_steps: usize,
     pub retries: usize,

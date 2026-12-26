@@ -76,6 +76,64 @@ fn changing_edges_follow_the_support_normal_not_the_world_frame() {
     }
 }
 
+#[test]
+fn a_corner_crossing_the_extension_of_a_finite_deck_does_not_set_the_clock() {
+    let deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+    let mut top = body(2, (1. + 1.05e-8) * DVec3::Z, 100., DVec3::ZERO);
+    top.pose.rotation = DQuat::from_rotation_y(-8e-9);
+    top.angular = 0.4 * DVec3::Y;
+    top.linear = -0.2 * DVec3::Z;
+    let sweep = Sweep {
+        body: &top,
+        leaf: &top.colliders[0],
+        start: top.pose.translation,
+        linear: top.linear,
+    };
+    for width in [0., 1.] {
+        let leaf = Collider::cuboid(-DVec3::ONE, DVec3::new(width, 1., 0.5));
+        let floor = Sweep {
+            body: &deck,
+            leaf: &leaf,
+            start: DVec3::ZERO,
+            linear: DVec3::ZERO,
+        };
+        let t = vertex_transition(&floor, &floor.at(0.), &sweep, DVec3::Z, crate::DT);
+        if width == 0. {
+            assert_eq!(t, crate::DT);
+        } else {
+            let tip = pose_at(&top, t).point(DVec3::new(0.5, 0., -0.5));
+            assert!(t > 0. && t < crate::DT && (0. ..SKIN).contains(&(tip.z - 0.5)));
+        }
+    }
+}
+
+#[test]
+fn a_loaded_rim_does_not_clear_the_opposite_corner_on_two_rotating_boxes() {
+    for u in [DVec3::ZERO, DVec3::new(-30., 8., 40.)] {
+        let mut base = body(1, DVec3::ZERO, 100., DVec3::ZERO);
+        let mut top = body(2, (1. + 1.05e-8) * DVec3::Z, 100., DVec3::ZERO);
+        top.pose.rotation = DQuat::from_rotation_y(-8e-9);
+        base.angular = -0.1 * DVec3::Y;
+        top.angular = 0.4 * DVec3::Y;
+        base.linear = u;
+        top.linear = u - 0.25 * DVec3::Z;
+        let closing = |x| {
+            let point = DVec3::new(x, 0., 0.5);
+            (base.velocity_at(point) - top.velocity_at(point)).z
+        };
+        assert!(closing(-0.5).abs() < 1e-13 && (closing(0.5) - 0.5).abs() < 1e-13);
+        let clearance = |time| {
+            let tip = pose_at(&top, time).point(DVec3::new(0.5, 0., -0.5));
+            pose_at(&base, time).local(tip).z - 0.5
+        };
+        assert!(clearance(0.) > SKIN && clearance(crate::DT) < -0.008);
+        for (a, b) in [(&base, &top), (&top, &base)] {
+            let t = safe_interval(a, &a.colliders[0], b, &b.colliders[0], crate::DT);
+            assert!(t > 0. && t < crate::DT && clearance(t) >= -1e-5, "t={t}");
+        }
+    }
+}
+
 fn body(id: u64, translation: DVec3, mass: f64, gravity: DVec3) -> Body {
     Body {
         id,

@@ -33,6 +33,7 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-LOOP-001", [2, 2, 0, 0]),
     ("PVS-META-001", [0, 19, 0, 0]),
     ("PVS-ORIENT-001", [8, 138, 0, 0]),
+    ("PVS-OVERHANG-001", [0, 1, 0, 0]),
     ("PVS-PAIR-001", [4, 5325, 0, 0]),
     ("PVS-RECOIL-001", [1, 11, 0, 0]),
     ("PVS-REFERENCE-001", [0, 8, 0, 0]),

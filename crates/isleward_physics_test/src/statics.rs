@@ -5,6 +5,8 @@ mod replay;
 mod terrain;
 pub(crate) mod variation;
 
+pub(crate) use replay::observe;
+
 use crate::{
     Case, Checks, Tier,
     world::{Frame, World},

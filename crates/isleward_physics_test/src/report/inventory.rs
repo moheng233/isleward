@@ -8,6 +8,7 @@ use std::{
 
 // 各档新增数量独立于注册循环；Full 执行时另含 Quick。
 const REQUIRED: &[(&str, [usize; 4])] = &[
+    ("PVS-BEAM-001", [1, 3, 0, 0]),
     ("PVS-BODY-001", [3, 0, 0, 0]),
     ("PVS-BRIDGE-001", [4, 10, 0, 0]),
     ("PVS-CCD-001", [13, 0, 0, 0]),
@@ -37,6 +38,7 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-PAIR-001", [4, 5325, 0, 0]),
     ("PVS-RECOIL-001", [1, 11, 0, 0]),
     ("PVS-REFERENCE-001", [0, 8, 0, 0]),
+    ("PVS-RELOAD-001", [0, 6, 4, 0]),
     ("PVS-ROLL-001", [1, 7, 0, 0]),
     ("PVS-ROLLOFF-001", [0, 4, 0, 0]),
     ("PVS-ROLLOFF-002", [0, 1, 0, 0]),

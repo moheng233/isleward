@@ -1,3 +1,4 @@
+pub(crate) mod bearing;
 mod chase;
 mod recoil;
 mod roll;
@@ -23,6 +24,7 @@ const G: f64 = 9.81;
 const MU: f64 = 0.65;
 
 pub(crate) fn register(out: &mut Vec<Case>) {
+    bearing::register(out);
     chase::register(out);
     recoil::register(out);
     roll::register(out);

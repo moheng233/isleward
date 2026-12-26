@@ -127,7 +127,7 @@ fn support_switch_distinguishes_order_from_chatter_and_loss() {
     assert!(check(&[a, (4, 3, b.2)]));
 }
 
-pub(super) fn observe(c: &mut Checks, world: &mut World, bodies: &mut [Body]) {
+pub(crate) fn observe(c: &mut Checks, world: &mut World, bodies: &mut [Body]) {
     let start = bodies.to_vec();
     let mut baseline = None;
     for t in 0..WINDOW {

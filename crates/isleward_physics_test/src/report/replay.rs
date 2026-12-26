@@ -48,6 +48,11 @@ pub fn replay(path: &Path) -> Result<Replay, String> {
     let (id, params) = read(path)?;
     let case = generated_case(&id, &params)?
         .or_else(|| Some(variation::overhang()).filter(|c| c.id == id && c.params == params))
+        .or_else(|| {
+            let mut cases = Vec::new();
+            crate::traverse::bearing::register(&mut cases);
+            cases.into_iter().find(|c| c.id == id && c.params == params)
+        })
         .ok_or_else(|| format!("不支持的工坊回放或参数错误 {id} {params}"))?;
     let checks = case.evaluate(Checks {
         playback: Some(Vec::new()),

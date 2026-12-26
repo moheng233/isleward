@@ -247,6 +247,19 @@ fn drop_box(c: &mut Checks, yaw: i32, y: f64) {
     for _ in 0..DEADLINE {
         let f = world.step(c, &mut bodies);
         crate::reference::friction::check(c, &f);
+        for s in f.audit.substeps.iter().skip(1) {
+            for state in [&s.fit_from, &s.before] {
+                if let Some(m) = state.get(1) {
+                    c.scalar(
+                        "stair-advance[m]",
+                        s.time,
+                        (-clearance(m.pose)).max(0.),
+                        0.,
+                        1e-5,
+                    );
+                }
+            }
+        }
         hit |= f
             .contacts
             .iter()

@@ -23,7 +23,7 @@ const REQUIRED: &[(&str, [usize; 4])] = &[
     ("PVS-FREE-001", [1, 0, 0, 0]),
     ("PVS-FRICTION-001", [2, 0, 0, 0]),
     ("PVS-GEN-001", [2, 30, 0, 0]),
-    ("PVS-GEN-002", [2, 12, 20, 0]),
+    ("PVS-GEN-002", [2, 16, 20, 0]),
     ("PVS-GEOMETRY-001", [1, 0, 0, 0]),
     ("PVS-GUARD-001", [0, 2, 0, 0]),
     ("PVS-IMPACT-001", [29, 0, 0, 0]),

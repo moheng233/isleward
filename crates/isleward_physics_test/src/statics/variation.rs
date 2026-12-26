@@ -188,6 +188,7 @@ impl Sample {
         let extent = if self.keep & rim == rim { 3. } else { 2. } * CELL;
         for tick in 1..=replay::DEADLINE {
             let f = traverse::step(c, &mut world, &mut bodies);
+            geometry::check_advance(c, &f);
             // 顶面按格完整铺满，边缘之外的悬伸点和底面的真实折角不在此判据内。
             for r in &f.contacts {
                 let p = r.point;
@@ -338,7 +339,7 @@ fn offset(rng: &mut Sequence) -> f64 {
 pub(super) fn register(out: &mut Vec<Case>) {
     out.extend(
         (0..32)
-            .chain([168, 206])
+            .chain([168, 206, 38, 42, 90, 208])
             .map(|seed| Sample::new(seed).case()),
     );
     out.push(overhang());

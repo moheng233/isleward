@@ -5,6 +5,7 @@ mod replay;
 mod terrain;
 pub(crate) mod variation;
 
+pub(crate) use geometry::check_advance;
 pub(crate) use replay::observe;
 
 use crate::{

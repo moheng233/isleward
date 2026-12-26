@@ -367,6 +367,56 @@ pub(super) fn check_frame(c: &mut Checks, f: &Frame) {
     }
 }
 
+pub(crate) fn check_advance(c: &mut Checks, f: &Frame) {
+    for (prev, next) in f.audit.substeps.iter().zip(f.audit.substeps.iter().skip(1)) {
+        // 不能拿校正后的高度证明推进没有越过接触。若发生滚动或贴面，还要复核其落点。
+        let mut start = &prev.after;
+        for end in [&next.fit_from, &next.before] {
+            if end.is_empty() || start.iter().zip(end).all(|(a, b)| a.pose == b.pose) {
+                continue;
+            }
+            assert_eq!(f.before.len(), end.len());
+            let mut bodies = f.before.clone();
+            for (b, m) in bodies.iter_mut().zip(end) {
+                assert_eq!(b.id, m.id);
+                b.pose = m.pose;
+            }
+            check_depth(c, &bodies, next.time);
+            start = end;
+        }
+    }
+}
+
+fn check_depth(c: &mut Checks, bodies: &[Body], time: f64) {
+    let Ok(parts) = pieces(bodies) else {
+        c.undecided("invalid swept geometry");
+        return;
+    };
+    let mut deepest = (0_f64, 0, 0);
+    for (b, right) in parts.iter().enumerate() {
+        for (a, left) in parts[..b].iter().enumerate() {
+            if bodies[a].prescribed && bodies[b].prescribed {
+                continue;
+            }
+            for l in left {
+                for r in right {
+                    let d = -separation(l, r).0;
+                    if d > deepest.0 {
+                        deepest = (d, bodies[a].id, bodies[b].id);
+                    }
+                }
+            }
+        }
+    }
+    c.scalar(
+        "advance-penetration[m]",
+        format_args!("t={time}:{}:{}", deepest.1, deepest.2),
+        deepest.0,
+        0.,
+        1e-5,
+    );
+}
+
 pub(super) fn contacts(bodies: &[Body]) -> Result<Vec<Site>, &'static str> {
     let parts = pieces(bodies)?;
     let mut out = Vec::new();

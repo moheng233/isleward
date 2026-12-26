@@ -221,6 +221,7 @@ fn tower(c: &mut Checks, n: usize, mode: &str, side: f64, dh: f64) {
     c.stage = "additional-load";
     for i in 1..=DEADLINE {
         let f = step(c, &mut world, &mut bodies);
+        crate::statics::check_advance(c, &f);
         let j = impulse(&f, id - 1, id);
         if !hit && j.z > 0. {
             c.require("first-impact", id, i == 14);

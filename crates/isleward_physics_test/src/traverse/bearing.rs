@@ -107,7 +107,13 @@ pub(crate) fn register(out: &mut Vec<Case>) {
             move |c| tower(c, n, mode, 1., 0.),
         ));
     }
-    for (n, side, dh) in [(7, -1., 1e-6), (8, 1., 2.5e-9), (8, -1., -1e-6)] {
+    for (n, side, dh) in [
+        (7, -1., 1e-6),
+        (8, 1., 2.5e-9),
+        (8, -1., -1e-6),
+        (7, -1., 0.),
+        (8, 1., -1e-6),
+    ] {
         out.push(Case::new(
             "PVS-RELOAD-002",
             format!("layers={n},side={side},dh={dh:e}"),

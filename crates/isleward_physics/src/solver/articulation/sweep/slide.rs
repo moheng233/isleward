@@ -133,7 +133,8 @@ impl System<'_> {
             let free = self
                 .rig
                 .relative(0, p.b, &start.angles, &end.angles, Bend::Linear);
-            let gap = free.plane(p, 1.).gap;
+            // 越过有限面后最大分离轴会改变。沿原支点的法向试算，再用真实面界裁短区间。
+            let gap = n.dot(free.pose(1.).point(local) - point) + first.gap;
             if gap >= first.gap.min(0.) - free.roundoff(p) {
                 return None;
             }

@@ -518,8 +518,55 @@ fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
     best
 }
 
-fn axes(a: &Shape<'_>, b: &Shape<'_>, visit: impl FnMut(f64, f64, DVec3, AxisSource)) {
-    generic_axes(a, b, visit);
+fn axes(a: &Shape<'_>, b: &Shape<'_>, mut visit: impl FnMut(f64, f64, DVec3, AxisSource)) {
+    if a.shape.hull.is_some() || b.shape.hull.is_some() {
+        return generic_axes(a, b, visit);
+    }
+    // 同轴两盒并排投影，仍按局部 x、y、z 累加。改用中心和半径会改变临界间隙的舍入。
+    let pack = |x: DVec3, y: DVec3| {
+        [
+            DVec2::new(x.x, y.x),
+            DVec2::new(x.y, y.y),
+            DVec2::new(x.z, y.z),
+        ]
+    };
+    let axes = [0, 1, 2].map(|k| pack(a.axes.col(k), b.axes.col(k)));
+    let low = pack(a.shape.min, b.shape.min);
+    let high = pack(a.shape.max, b.shape.max);
+    let delta = b.pose.translation - a.pose.translation;
+    let mut test = |axis: DVec3, source| {
+        let len = axis.length_squared();
+        if len < AXIS_MIN_LENGTH_SQ {
+            return;
+        }
+        let n = axis / len.sqrt();
+        let component = |k: usize| {
+            let [x, y, z] = axes[k];
+            let local = x * n.x + y * n.y + z * n.z;
+            let u = low[k] * local;
+            let v = high[k] * local;
+            (u.min(v), u.max(v))
+        };
+        let (x0, x1) = component(0);
+        let (y0, y1) = component(1);
+        let (z0, z1) = component(2);
+        let offset = DVec2::new(DVec3::ZERO.dot(n), delta.dot(n));
+        let lo = x0 + y0 + z0 + offset;
+        let hi = x1 + y1 + z1 + offset;
+        visit(lo.y - hi.x, lo.x - hi.y, n, source);
+    };
+    for k in 0..3 {
+        test(a.axes.col(k), AxisSource::FirstFace);
+    }
+    for k in 0..3 {
+        test(b.axes.col(k), AxisSource::SecondFace);
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            let (x, y) = (a.axes.col(i), b.axes.col(j));
+            test(x.cross(y), AxisSource::Edges(x, y));
+        }
+    }
 }
 
 #[test]

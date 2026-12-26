@@ -2,12 +2,12 @@ use glam::{DQuat, DVec3, IVec3};
 use isleward_logic::{
     logic::{
         Command, LogicWorld, ObjectCommand, ObjectCopy, Pose, RotorCommand, RotorState, SpatialId,
-        StructureCommand, TractorInput,
+        SpatialSnapshot, StructureCommand, TractorInput,
     },
     part::{PartId, PartType, Placement},
     placement::Action,
 };
-use isleward_physics::{CELL, DT};
+use isleward_physics::{CELL, Collider, DT, geometry::cell_colliders, solver::overlaps};
 use voxel::Orientation;
 
 #[path = "../../../src/scenes/forest.rs"]
@@ -336,15 +336,52 @@ fn thrown_crate_can_tip_off_the_disk_and_reach_the_deck() {
     }
 }
 
-#[test]
-fn practice_crate_survives_tilted_landings_at_different_disk_phases() {
-    use isleward_physics::{Collider, geometry::cell_colliders, solver::overlaps};
+fn disk_surface(disk: &SpatialSnapshot) -> Vec<Collider> {
+    (0..4)
+        .flat_map(|i| (0..4).map(move |j| IVec3::new(i, j, 0)))
+        .flat_map(|p| cell_colliders(p, disk.voxels.symbol_at(p)))
+        .collect()
+}
 
-    let mut failures = Vec::new();
+#[track_caller]
+fn check_loose_crate(
+    surface: &[Collider],
+    disk: &SpatialSnapshot,
+    cargo: &SpatialSnapshot,
+    case: impl std::fmt::Debug,
+) {
     let bounds = Collider::cuboid(
         DVec3::new(-4., -3., 0.) * CELL,
         DVec3::new(4., 3., 6.) * CELL,
     );
+    assert!(!surface.is_empty());
+    assert_eq!(cargo.free_mass, Some(KG));
+    assert!(cargo.grip.is_none() && !disk.rotor_head().unwrap().has_direct_mounts);
+    assert!(cargo.linear.is_finite() && cargo.angular.is_finite());
+    let frame = cargo.debug_contacts().unwrap();
+    assert_eq!(frame.tick, cargo.tick);
+    assert!(!frame.truncated, "{case:?}");
+    assert!(
+        surface
+            .iter()
+            .all(|c| !overlaps(disk.pose, c, cargo.pose, &bounds)),
+        "{case:?}"
+    );
+    for x in [-4., 4.] {
+        for y in [-3., 3.] {
+            for z in [0., 6.] {
+                assert!(
+                    cargo.pose.point(DVec3::new(x, y, z) * CELL).z >= -1e-5,
+                    "{case:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn practice_crate_survives_tilted_landings_at_different_disk_phases() {
+    let mut failures = Vec::new();
     for rpm in [0, 15, -15, 30] {
         for (phase, x, y, yaw, pitch, roll) in [
             (1, 0., 0., 0.3, -0.1, 0.04),
@@ -365,11 +402,7 @@ fn practice_crate_survives_tilted_landings_at_different_disk_phases() {
                 .as_ref()
                 .unwrap();
             w.advance_before(w.next_tick() + phase).unwrap();
-            let disk = w.snapshot(axis.head).unwrap();
-            let surface: Vec<_> = (0..4)
-                .flat_map(|i| (0..4).map(move |j| IVec3::new(i, j, 0)))
-                .flat_map(|p| cell_colliders(p, disk.voxels.symbol_at(p)))
-                .collect();
+            let surface = disk_surface(&w.snapshot(axis.head).unwrap());
             let id = copy(
                 &mut w,
                 source,
@@ -389,30 +422,12 @@ fn practice_crate_survives_tilted_landings_at_different_disk_phases() {
                 }
                 let s = w.snapshot(id).unwrap();
                 let d = w.snapshot(axis.head).unwrap();
-                assert_eq!(s.free_mass, Some(KG));
-                assert!(!d.rotor_head().unwrap().has_direct_mounts);
-                assert!(s.linear.is_finite() && s.angular.is_finite());
+                check_loose_crate(&surface, &d, &s, case);
                 hit |= s.debug_contacts().unwrap().events.iter().any(|c| {
                     c.normal_impulse > 0.
                         && ((c.first == id && c.second == axis.head)
                             || (c.second == id && c.first == axis.head))
                 });
-                assert!(
-                    surface
-                        .iter()
-                        .all(|c| !overlaps(d.pose, c, s.pose, &bounds)),
-                    "{case:?}"
-                );
-                for u in [-4., 4.] {
-                    for v in [-3., 3.] {
-                        for z in [0., 6.] {
-                            assert!(
-                                s.pose.point(DVec3::new(u, v, z) * CELL).z >= -1e-5,
-                                "{case:?}"
-                            );
-                        }
-                    }
-                }
                 if tick == 180 {
                     assert!(hit, "{case:?}");
                 }
@@ -422,9 +437,11 @@ fn practice_crate_survives_tilted_landings_at_different_disk_phases() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-#[test]
-fn letting_go_of_the_practice_crate_keeps_its_spin_until_the_unpowered_rotor_takes_load() {
-    let (mut w, source, axis) = workshop(false);
+fn release_above_disk(
+    powered: bool,
+    turn: DQuat,
+) -> (LogicWorld, RotorState, SpatialId, f64, DVec3) {
+    let (mut w, source, axis) = workshop(powered);
     let eye = w.player().unwrap().eye();
     let grab = DVec3::new(0., -3., 3.) * CELL;
     w.tractor(TractorInput::Grab {
@@ -448,7 +465,7 @@ fn letting_go_of_the_practice_crate_keeps_its_spin_until_the_unpowered_rotor_tak
         w.advance_before(w.next_tick() + 90).unwrap();
         assert!((w.snapshot(source).unwrap().pose.translation - p).length() < 1e-5);
     }
-    w.tractor(aim(above, DQuat::from_rotation_z(0.125)));
+    w.tractor(aim(above, turn));
     w.step([]).unwrap();
     let held = w.snapshot(source).unwrap();
     assert!(held.grip.is_some() && held.angular.z > 0. && held.linear.truncate().length() > 0.);
@@ -458,5 +475,38 @@ fn letting_go_of_the_practice_crate_keeps_its_spin_until_the_unpowered_rotor_tak
     assert_eq!(free.grip, None);
     assert!((free.angular - held.angular).length() < 1e-8);
     assert!((free.linear - held.linear - GRAVITY * DT).length() < 1e-8);
-    check_fall(w, axis, source, held.pose.translation.z, held.linear);
+    (w, axis, source, held.pose.translation.z, held.linear)
+}
+
+#[test]
+fn letting_go_of_the_practice_crate_keeps_its_spin_until_the_unpowered_rotor_takes_load() {
+    let (w, axis, source, height, velocity) =
+        release_above_disk(false, DQuat::from_rotation_z(0.125));
+    check_fall(w, axis, source, height, velocity);
+}
+
+#[test]
+fn releasing_a_tumbling_crate_hits_the_uncovered_disk_before_the_deck() {
+    for powered in [false, true] {
+        for tilt in [DVec3::X, -DVec3::Y, DVec3::new(-0.6, 0.8, 0.)] {
+            let turn = DQuat::from_rotation_z(0.125) * DQuat::from_axis_angle(tilt, 0.1);
+            let (mut w, axis, id, _, _) = release_above_disk(powered, turn);
+            let surface = disk_surface(&w.snapshot(axis.head).unwrap());
+            assert!(w.snapshot(id).unwrap().angular.truncate().length() > 0.);
+            let mut first = None;
+            for tick in 2..=180 {
+                w.step([])
+                    .unwrap_or_else(|e| panic!("{powered} {tilt:?} {tick} {e}"));
+                let cargo = w.snapshot(id).unwrap();
+                let disk = w.snapshot(axis.head).unwrap();
+                check_loose_crate(&surface, &disk, &cargo, (powered, tilt, tick));
+                for c in &cargo.debug_contacts().unwrap().events {
+                    if c.normal_impulse > 0. && (c.first == id || c.second == id) {
+                        first.get_or_insert(if c.first == id { c.second } else { c.first });
+                    }
+                }
+            }
+            assert_eq!(first, Some(axis.head));
+        }
+    }
 }

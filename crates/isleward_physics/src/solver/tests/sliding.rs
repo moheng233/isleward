@@ -103,7 +103,12 @@ fn tiled_hulls_keep_only_supported_corners_in_either_order() {
                 }
             }
             let mut rows = Vec::new();
-            collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+            collect_contacts(
+                &mut BroadPhase::default(),
+                &bodies,
+                &mut rows,
+                ContactPass::Refresh,
+            );
             if !missing {
                 assert_eq!(rows.len(), 4);
             }
@@ -147,7 +152,12 @@ fn mixed_box_and_hull_share_only_covered_vertices_on_a_tiled_plane() {
                     }
                 }
                 let mut rows = Vec::new();
-                collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+                collect_contacts(
+                    &mut BroadPhase::default(),
+                    &bodies,
+                    &mut rows,
+                    ContactPass::Refresh,
+                );
                 for x in [-0.5, 1.5] {
                     for y in [0.25, 1.25] {
                         let p = CELL * DVec3::new(x, y, 0.);
@@ -207,7 +217,12 @@ fn free_deck_keeps_the_witnesses_of_a_rolling_edge_not_the_tile_seams() {
                 }
             }
             let mut rows = Vec::new();
-            collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+            collect_contacts(
+                &mut BroadPhase::default(),
+                &bodies,
+                &mut rows,
+                ContactPass::Refresh,
+            );
             let right = if complete { 0.5 } else { 0. };
             for x in [-0.5, right] {
                 let p = CELL * DVec3::new(x, 0.25, 0.);
@@ -244,7 +259,12 @@ fn tilted_edge_keeps_its_local_depth_across_a_tiled_plane() {
     assert!(edge[0].z < -PENETRATION_M && (0. ..SKIN).contains(&edge[1].z));
     for bodies in [[floor.clone(), top.clone()], [top, floor]] {
         let mut rows = Vec::new();
-        collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+        collect_contacts(
+            &mut BroadPhase::default(),
+            &bodies,
+            &mut rows,
+            ContactPass::Refresh,
+        );
         assert_eq!(rows.len(), 2);
         for p in edge {
             let midpoint = p - 0.5 * p.z * DVec3::Z;
@@ -319,7 +339,12 @@ fn tilted_hull_only_loads_the_edge_within_the_contact_band() {
         assert!(edge.iter().all(|p| (0. ..=SKIN).contains(&p.dot(n))));
         for bodies in [[floor.clone(), top.clone()], [top.clone(), floor.clone()]] {
             let mut rows = Vec::new();
-            collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+            collect_contacts(
+                &mut BroadPhase::default(),
+                &bodies,
+                &mut rows,
+                ContactPass::Refresh,
+            );
             assert_eq!(rows.len(), 2, "staggered={staggered}");
             for p in edge {
                 let midpoint = p - 0.5 * p.dot(n) * n;

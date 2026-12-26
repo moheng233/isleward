@@ -7,6 +7,7 @@ struct Group {
     rows: Vec<Constraint>,
     fixed: bool,
     moving: bool,
+    end_clear: bool,
     matched: usize,
     changed: bool,
 }
@@ -128,6 +129,59 @@ impl Equilibrium {
             let i = self.owner[writable(p, bodies)];
             i == usize::MAX || self.groups[i].moving || self.groups[i].rows.is_empty()
         }));
+    }
+
+    // 刻末没有重力初速，临界棱的选轴可能与刻首不同。只沿用曾在同一末态验证过的无穿透组。
+    pub(super) fn select_end(&mut self, pairs: &[Pair], bodies: &[Body]) -> usize {
+        self.active.clear();
+        self.same.fill(false);
+        for indices in block::groups(pairs.iter().copied(), bodies) {
+            let key = writable(pairs[indices[0]], bodies);
+            let Some(g) = self.groups.get_mut(self.owner[key]) else {
+                continue;
+            };
+            if !g.fixed
+                || g.moving
+                || !g
+                    .pairs
+                    .iter()
+                    .copied()
+                    .eq(indices.iter().map(|&i| pairs[i]))
+            {
+                continue;
+            }
+            if !g.pairs.iter().all(|p| {
+                [p.a, p.b].into_iter().all(|k| {
+                    let b = &bodies[k];
+                    b.pose == self.before[k].pose
+                        && b.linear == DVec3::ZERO
+                        && b.angular == DVec3::ZERO
+                })
+            }) {
+                continue;
+            }
+            for p in &g.pairs {
+                self.same[writable(*p, bodies)] = g.end_clear;
+            }
+            g.end_clear = true;
+        }
+        self.active.extend(
+            pairs
+                .iter()
+                .copied()
+                .filter(|&p| !self.same[writable(p, bodies)]),
+        );
+        pairs.len() - self.active.len()
+    }
+
+    pub(super) fn check_end(&mut self, contacts: &[Constraint]) {
+        for c in contacts.iter().filter(|c| c.depth > super::PENETRATION_M) {
+            for k in [c.pair.a, c.pair.b] {
+                if let Some(g) = self.groups.get_mut(self.owner[k]) {
+                    g.end_clear = false;
+                }
+            }
+        }
     }
 
     // 共移会改变世界坐标裁剪中的舍入。重建后逐行核对接触特征与点序再跳过求解。

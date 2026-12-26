@@ -155,7 +155,7 @@ fn local_rechecks_match_full_contact_closure_and_keep_leaf_order() {
         for _ in 0..2 {
             bodies.reverse();
             let mut full = Vec::new();
-            collect_contacts(&mut broad, &bodies, &mut full, false);
+            collect_contacts(&mut broad, &bodies, &mut full, ContactPass::Refresh);
             let mut active: Vec<_> = bodies.iter().map(|b| b.id == 3).collect();
             let mut local = Vec::new();
             collect_connected(&mut broad, &bodies, &mut active, &mut local);

@@ -272,6 +272,7 @@ fn measure(name: &str, rounds: usize, executor: Option<&TaskExecutor>) -> Result
     let workers = executor.map_or(0, |e| e.limits().workers);
     let mut reused = 0;
     let mut fixed = 0;
+    let mut cached_end = 0;
     let (mut groups, mut tasks, mut retries, mut local_body_steps) = (0, 0, 0, 0);
     let mut ns = Vec::with_capacity(TICKS * rounds);
     let (mut contacts, mut sweeps, mut peak_sweeps) = (0, 0, 0);
@@ -297,6 +298,7 @@ fn measure(name: &str, rounds: usize, executor: Option<&TaskExecutor>) -> Result
             let local = broad.island_stats();
             reused += local.restored_rows;
             fixed += local.fixed_rows;
+            cached_end += local.cached_end_pairs;
             groups += local.groups;
             tasks += local.tasks;
             retries += local.retries;
@@ -325,7 +327,7 @@ fn measure(name: &str, rounds: usize, executor: Option<&TaskExecutor>) -> Result
     println!(
         "{{\"case\":\"{name}\",\"hz\":{HZ},\"bodies\":{bodies},\"dynamic\":{dynamic},\"warmup\":{WARMUP},\"ticks\":{TICKS},\"rounds\":{rounds},\"samples\":{samples},\
         \"input\":\"{input:016x}\",\"trace\":\"{trace:016x}\",\"contact_queries\":{contacts},\"sweep_queries\":{sweeps},\"peak_sweeps\":{peak_sweeps},\"sleeping_body_ticks\":{sleeping},\
-        \"workers\":{workers},\"tasks\":{tasks},\"groups\":{groups},\"retries\":{retries},\"local_body_steps\":{local_body_steps},\"restored_rows\":{reused},\"fixed_rows\":{fixed},\
+        \"workers\":{workers},\"tasks\":{tasks},\"groups\":{groups},\"retries\":{retries},\"local_body_steps\":{local_body_steps},\"restored_rows\":{reused},\"fixed_rows\":{fixed},\"cached_end_pairs\":{cached_end},\
         \"last_candidates\":{last_candidates},\"last_world_node_tests\":{last_world_node_tests},\"p50_ns\":{},\"p95_ns\":{},\"p99_ns\":{},\"max_ns\":{}}}",
         percentile(50),
         percentile(95),

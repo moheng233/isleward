@@ -654,17 +654,29 @@ fn pair_contacts(
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ContactPass {
+    Initial,
+    End,
+    Refresh,
+}
+
 fn collect_contacts(
     broad: &mut BroadPhase,
     bodies: &[Body],
     contacts: &mut Vec<Constraint>,
-    initial: bool,
+    pass: ContactPass,
 ) {
-    let initial_dt = initial.then_some(broad.supports.duration);
+    let initial_dt = (pass == ContactPass::Initial).then_some(broad.supports.duration);
     contacts.clear();
-    if initial && broad.equilibrium.enabled() {
+    if pass != ContactPass::Refresh && broad.equilibrium.enabled() {
         let mut cache = std::mem::take(&mut broad.equilibrium);
-        cache.select(broad.contact_pairs(bodies, 0.), bodies);
+        let pairs = broad.contact_pairs(bodies, 0.);
+        if pass == ContactPass::Initial {
+            cache.select(pairs, bodies);
+        } else {
+            broad.islands.cached_end_pairs = cache.select_end(pairs, bodies);
+        }
         for &pair in &cache.active {
             let left = broad.local(pair.a).surface();
             let right = broad.local(pair.b).surface();
@@ -682,6 +694,9 @@ fn collect_contacts(
         |i| broad.local(i).surface().colliders(),
         initial_dt,
     );
+    if pass == ContactPass::End && broad.equilibrium.enabled() {
+        broad.equilibrium.check_end(contacts);
+    }
 }
 
 fn collect_connected(
@@ -735,9 +750,16 @@ fn solve_active(
     events: &mut events::Events,
 ) {
     let initial = actor.is_none() && time == 0.;
+    let last = time >= broad.supports.duration;
+    let plain_end = last && actor.is_none() && matches!(report, Report::Off);
     let mut contacts = Vec::new();
     if events.active.is_empty() {
-        collect_contacts(broad, bodies, &mut contacts, initial);
+        let pass = match (initial, plain_end) {
+            (true, _) => ContactPass::Initial,
+            (_, true) => ContactPass::End,
+            _ => ContactPass::Refresh,
+        };
+        collect_contacts(broad, bodies, &mut contacts, pass);
         if initial && broad.equilibrium.enabled() {
             broad.islands.restored_rows = broad.equilibrium.restore(bodies, loads, &mut contacts);
             broad.islands.fixed_rows = broad.equilibrium.restored.len();
@@ -745,8 +767,6 @@ fn solve_active(
     } else {
         broad.sync(bodies, 0.);
     }
-    let last = time >= broad.supports.duration;
-    let plain_end = last && actor.is_none() && matches!(report, Report::Off);
     let mut sample = match report {
         Report::Audit(log) => Some(log.substeps.last_mut().unwrap()),
         _ => None,
@@ -775,7 +795,7 @@ fn solve_active(
     if fitted {
         broad.step_stats.contact_queries += 1;
         if events.active.is_empty() {
-            collect_contacts(broad, bodies, &mut contacts, false);
+            collect_contacts(broad, bodies, &mut contacts, ContactPass::Refresh);
         } else {
             broad.sync(bodies, 0.);
         }
@@ -925,7 +945,7 @@ fn solve_active(
         block::correct_pose(&contacts, bodies, &state);
         broad.step_stats.contact_queries += 1;
         if active.is_empty() {
-            collect_contacts(broad, bodies, &mut contacts, false);
+            collect_contacts(broad, bodies, &mut contacts, ContactPass::Refresh);
         } else {
             broad.sync(bodies, 0.);
             collect_connected(broad, bodies, active, &mut contacts);

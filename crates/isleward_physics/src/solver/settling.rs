@@ -743,7 +743,7 @@ impl Island<'_> {
             b.angular = DVec3::ZERO;
         }
         let state: Vec<_> = trial.iter().map(SolverBody::of).collect();
-        let (_, mut groups) = block::seed(
+        let (_, groups) = block::seed(
             &mut rows,
             trial,
             &state,
@@ -755,15 +755,10 @@ impl Island<'_> {
             .iter()
             .map(|c| super::ContactResponse::new(c, trial, &state))
             .collect();
+        let mut work = friction::Iterations::new(groups);
         for iteration in 1..=SOLVER_ITERATIONS {
             let delta = friction::sweep(
-                &mut groups,
-                &mut rows,
-                &responses,
-                trial,
-                &state,
-                iteration,
-                None,
+                &mut work, &mut rows, &responses, trial, &state, iteration, None,
             );
             if delta < SOLVER_DELTA_MPS {
                 break;

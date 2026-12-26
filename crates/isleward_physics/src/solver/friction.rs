@@ -11,8 +11,26 @@ fn window(iteration: usize) -> bool {
     iteration > SOLVER_ITERATIONS / 2 && iteration <= SOLVER_ITERATIONS * 5 / 8
 }
 
+#[derive(Default)]
+pub(super) struct Iterations {
+    pub groups: Vec<Vec<usize>>,
+    points: Vec<Point>,
+    coupling: Vec<DMat3>,
+    first: Option<usize>,
+    system: Vec<Vec<f64>>,
+}
+
+impl Iterations {
+    pub(super) fn new(groups: Vec<Vec<usize>>) -> Self {
+        Self {
+            groups,
+            ..Self::default()
+        }
+    }
+}
+
 pub(super) fn sweep(
-    groups: &mut Vec<Vec<usize>>,
+    work: &mut Iterations,
     contacts: &mut [Constraint],
     responses: &[ContactResponse],
     bodies: &mut [Body],
@@ -20,6 +38,13 @@ pub(super) fn sweep(
     iteration: usize,
     mut sample: Option<&mut Substep>,
 ) -> f64 {
+    let Iterations {
+        groups,
+        points,
+        coupling,
+        first,
+        system,
+    } = work;
     let mut max_delta: f64 = 0.;
     if !window(iteration) && groups.len() == 1 && groups[0].len() == contacts.len() {
         for (c, row) in contacts.iter_mut().zip(responses) {
@@ -27,7 +52,6 @@ pub(super) fn sweep(
         }
         return max_delta;
     }
-    let mut points = Vec::new();
     // 每组只共享只读基座，保留组内行序和与单独运行时相同的退出点。
     groups.retain(|group| {
         points.clear();
@@ -59,7 +83,20 @@ pub(super) fn sweep(
         let needs_refinement = points
             .iter()
             .any(|p| p.rhs.length_squared() > SOLVER_DELTA_MPS.powi(2));
-        let correction = needs_refinement.then(|| refine(&points, state)).flatten();
+        let correction = needs_refinement
+            .then(|| {
+                // 单次定姿求解中只删整组，组首行唯一，力臂与世界逆惯量不随冲量改变。
+                if *first != Some(group[0]) {
+                    *first = Some(group[0]);
+                    coupling.clear();
+                    coupling.reserve(points.len() * points.len());
+                    for p in points.iter() {
+                        coupling.extend(points.iter().map(|q| p.coupling(q, state)));
+                    }
+                }
+                refine(points, coupling, system)
+            })
+            .flatten();
         if needs_refinement && let Some(s) = &mut sample {
             s.attempts.push(Attempt {
                 kind: AttemptKind::Friction { iteration },
@@ -208,19 +245,29 @@ impl Point {
     }
 }
 
-fn refine(points: &[Point], state: &[SolverBody]) -> Option<(f64, Vec<Impulse>)> {
+fn refine(
+    points: &[Point],
+    coupling: &[DMat3],
+    system: &mut Vec<Vec<f64>>,
+) -> Option<(f64, Vec<Impulse>)> {
     let merit = points.iter().map(|p| p.rhs.length_squared()).sum::<f64>();
     if !merit.is_finite() {
         return None;
     }
     let size = points.len() * 3;
-    let mut system = vec![vec![0.; size + 1]; size];
-    let mut coupling = Vec::with_capacity(points.len() * points.len());
-    for (i, p) in points.iter().enumerate() {
+    if system.len() != size {
+        system.resize_with(size, Vec::new);
+        for row in system.iter_mut() {
+            row.resize(size + 1, 0.);
+        }
+    }
+    for (i, (p, row)) in points
+        .iter()
+        .zip(coupling.chunks_exact(points.len()))
+        .enumerate()
+    {
         let d = p.derivative;
-        for (j, q) in points.iter().enumerate() {
-            let w = p.coupling(q, state);
-            coupling.push(w);
+        for (j, &w) in row.iter().enumerate() {
             let mut block = d * w;
             if i == j {
                 block += (DMat3::IDENTITY - d) * p.response;
@@ -282,7 +329,7 @@ fn refine(points: &[Point], state: &[SolverBody]) -> Option<(f64, Vec<Impulse>)>
 }
 
 // 共面接触的压力分摊有零空间。全选主元，只修正可独立确定的方向。
-fn eliminate(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
+fn eliminate(a: &mut [Vec<f64>]) -> Option<Vec<f64>> {
     let n = a.len();
     let mut order: Vec<_> = (0..n).collect();
     let peak = |row: &[f64]| row.iter().map(|x| x.abs()).fold(0., f64::max);
@@ -307,7 +354,7 @@ fn eliminate(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
         a.swap(i, k);
         peaks.swap(i, k);
         order.swap(j, k);
-        for row in &mut a {
+        for row in a.iter_mut() {
             row.swap(j, k);
         }
         let (top, bottom) = a.split_at_mut(k + 1);
@@ -356,7 +403,7 @@ mod tests {
 
     #[test]
     fn tied_peak_in_unchanged_row_follows_current_column_order() {
-        let x = eliminate(vec![
+        let x = eliminate(&mut [
             vec![1., -1., 0., 2.],
             vec![0., 0., 4., 12.],
             vec![2., -2., 0., 4.],
@@ -367,7 +414,7 @@ mod tests {
 
     #[test]
     fn redundant_rows_leave_free_corrections_zero_after_column_pivoting() {
-        let x = eliminate(vec![
+        let x = eliminate(&mut [
             vec![0., 2., 4., 6.],
             vec![0., 1., 2., 3.],
             vec![1., 0., 0., 1.],

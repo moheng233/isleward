@@ -836,7 +836,7 @@ fn solve_active(
     }
     let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
     let mut chains = support::Chains::default();
-    let (warm_rows, mut groups) = block::seed(
+    let (warm_rows, groups) = block::seed(
         &mut contacts,
         bodies,
         &state,
@@ -851,6 +851,7 @@ fn solve_active(
         .iter()
         .map(|c| ContactResponse::new(c, bodies, &state))
         .collect();
+    let mut work = friction::Iterations::new(groups);
     for iteration in 1..=SOLVER_ITERATIONS {
         let mut max_delta_mps: f64 = 0.;
         if let Some((player, landings)) = &mut actor {
@@ -862,7 +863,7 @@ fn solve_active(
             }
         } else {
             max_delta_mps = friction::sweep(
-                &mut groups,
+                &mut work,
                 &mut contacts,
                 &responses,
                 bodies,
@@ -894,7 +895,7 @@ fn solve_active(
             broad.supports.extend(&broad.equilibrium.restored, bodies);
         }
         if !stopped_by_delta {
-            chains.discard_unconverged(&groups);
+            chains.discard_unconverged(&work.groups);
         }
         break;
     }

@@ -263,6 +263,71 @@ fn yaw_and_pitch_hit_the_bridge_together_then_stall_without_replaying_the_impact
 }
 
 #[test]
+fn a_slewing_eccentric_barrel_hits_both_faces_with_the_inertia_at_contact() {
+    let pitch_inertia = 16.0625;
+    let yaw_end = 1. + pitch_inertia;
+    for (pitch, yaw_rate, pitch_rate) in [(-0.025_f64, 3.5, 4.), (-0.08, 8., 12.)] {
+        let yaw_start = 1. + pitch_inertia * pitch.cos().powi(2) + 0.125 * pitch.sin().powi(2);
+        let p = yaw_start * yaw_rate;
+        let k = 0.5 * (p * yaw_rate + pitch_inertia * pitch_rate * pitch_rate);
+        let incoming = ((2. * k - p * p / yaw_end) / pitch_inertia).sqrt();
+        let time = -2. * pitch / (pitch_rate + incoming);
+        let yaw = -0.5 * time * (yaw_rate + p / yaw_end);
+        assert!(time > 0. && time < DT);
+        let q = DQuat::from_scaled_axis(0.2 * Z - 0.6 * X);
+        let u = 30. * Y - X;
+        let root = base(q, u, walls(0.125));
+        let mut rig = Articulation::new(1, barrel()).unwrap();
+        let input = [
+            command(3, pitch, pitch_rate, 0., 0.),
+            command(2, yaw, yaw_rate, 0., 0.),
+        ];
+        let hit = rig.step(&root, &input, O).unwrap();
+        let mut moment = O;
+        let mut faces = [0.; 2];
+        for row in &hit.contacts {
+            assert_eq!((row.first, row.second), (1, 3));
+            near(row.time, time);
+            let local = root.pose.local(row.point - row.time * u);
+            let normal = q.conjugate() * row.normal;
+            let face = usize::from(normal.z > 0.5);
+            vector(normal, [-Y, Z][face]);
+            near(local.dot(normal), -0.125);
+            faces[face] += row.normal_impulse;
+            moment +=
+                local.cross(normal * row.normal_impulse + q.conjugate() * row.friction_impulse);
+        }
+        assert!(faces.iter().all(|&j| j > 0.));
+        near(moment.z, -p);
+        near(moment.y, -pitch_inertia * incoming);
+        near(hit.impact_j, k);
+        for a in &hit.axes {
+            near(a.state.speed, 0.);
+            near(a.state.angle, 0.);
+            assert!(a.bearing.linear.length() > 1.);
+        }
+        let mut next = root;
+        next.pose.translation += u * DT;
+        let blocked = rig.step(&next, &replay(&hit, 2., 1.), O).unwrap();
+        near(blocked.impact_j, 0.);
+        for a in &blocked.axes {
+            near(a.consumed_j, 0.24);
+            near(a.state.speed, 0.);
+        }
+        next.colliders = Vec::new().into();
+        next.pose.translation += u * DT;
+        let clear = rig.step(&next, &replay(&blocked, 2., 1.), O).unwrap();
+        assert!(clear.contacts.is_empty());
+        assert!(
+            clear
+                .axes
+                .iter()
+                .all(|a| a.state.speed > 0. && a.state.angle > 0.)
+        );
+    }
+}
+
+#[test]
 fn first_limit_releases_the_other_axis_to_complete_the_remainder() {
     let mut joints = balanced();
     joints[0].mount.limits = Some([-1., 0.]);

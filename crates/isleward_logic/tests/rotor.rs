@@ -467,3 +467,100 @@ fn an_obstacle_only_in_the_rotating_layer_rejects_the_whole_installation() {
         Symbol::cube(7)
     );
 }
+
+fn slab(size: IVec3) -> VoxelModel {
+    let mut m = VoxelModel::empty();
+    let mut e = m.begin_edit();
+    for x in 0..size.x {
+        for y in 0..size.y {
+            for z in 0..size.z {
+                e.set(IVec3::new(x, y, z), Symbol::cube(7)).unwrap();
+            }
+        }
+    }
+    e.publish();
+    m
+}
+
+fn deck() -> (LogicWorld, SpatialId) {
+    let mut w = LogicWorld::default();
+    let id = w.spawn(slab(IVec3::new(32, 8, 1)), Pose::IDENTITY).unwrap();
+    w.enable_island(id, IVec3::ZERO, DVec3::ZERO).unwrap();
+    (w, id)
+}
+
+fn drop_box(w: &mut LogicWorld, at: DVec3, speed: DVec3) -> SpatialId {
+    let pose = Pose {
+        translation: at,
+        ..Pose::IDENTITY
+    };
+    w.spawn_rigid(slab(IVec3::new(2, 2, 2)), pose, speed)
+        .unwrap()
+}
+
+#[test]
+fn cargo_on_the_same_island_sleeps_exactly_as_without_the_motor() {
+    let (mut plain, _) = deck();
+    let (mut machine, island) = deck();
+    let load = |w: &mut LogicWorld| {
+        [1., 3., 5.].map(|z| drop_box(w, DVec3::new(26., 3., z) * CELL, DVec3::ZERO))
+    };
+    let a = load(&mut plain);
+    let b = load(&mut machine);
+    for w in [&mut plain, &mut machine] {
+        w.advance_before(30).unwrap();
+    }
+    for i in a {
+        assert!(plain.snapshot(i).unwrap().sleeping);
+    }
+    commit(
+        &mut machine,
+        install(island, IVec3::new(3, 3, 0), Orientation::default()),
+    );
+    let r = rotor(&machine, island);
+    plain.advance_before(machine.next_tick()).unwrap();
+    for t in 0..120 {
+        if t == 30 {
+            for w in [&mut plain, &mut machine] {
+                drop_box(w, DVec3::new(26., 3., 14.) * CELL, -DVec3::Z * 2.);
+            }
+        }
+        machine
+            .step_commands((t == 0).then_some(drive(r, true, 30)))
+            .unwrap();
+        plain.step([]).unwrap();
+        for (left, right) in a.into_iter().zip(b) {
+            let expected = plain.snapshot(left).unwrap();
+            let actual = machine.snapshot(right).unwrap();
+            assert_eq!(
+                actual.sleeping, expected.sleeping,
+                "tick {t}, body {right:?}"
+            );
+            assert_eq!(actual.pose, expected.pose);
+            assert_eq!(actual.angular, expected.angular);
+            assert_eq!(actual.linear, expected.linear);
+        }
+    }
+    near(rotor(&machine, island).rpm, 30.);
+}
+
+#[test]
+fn a_fast_loose_box_hits_the_head_and_transmits_the_whole_impulse_once() {
+    let (mut w, island) = deck();
+    commit(
+        &mut w,
+        install(island, IVec3::new(3, 3, 0), Orientation::default()),
+    );
+    let r = rotor(&w, island);
+    let id = drop_box(&mut w, DVec3::new(3., 3., 7.) * CELL, -DVec3::Z * 80.);
+    let kg = 1000. * (2. * CELL).powi(3);
+    for tick in 0..8 {
+        w.step([]).unwrap();
+        let hit = w.snapshot(id).unwrap();
+        vector(hit.pose.translation, DVec3::splat(3. * CELL));
+        vector(hit.linear, DVec3::ZERO);
+        vector(hit.angular, DVec3::ZERO);
+        let extra = (rotor(&w, island).load_n - r.load_n) * DT;
+        near(extra, kg * (9.81 * DT + if tick == 0 { 80. } else { 0. }));
+    }
+}

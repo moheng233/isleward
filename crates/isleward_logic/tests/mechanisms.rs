@@ -6,6 +6,14 @@ fn near(a: f64, b: f64) {
     assert!((a - b).abs() <= 1e-8, "{a} != {b}");
 }
 
+fn table_inertia() -> f64 {
+    let square = |size: f64| size.powi(4) / 6.;
+    let outside = square(2.) - square(1.75) + square(0.5);
+    let middle = square(1.75) - square(0.5);
+    let trim = 4. * 0.5 * 0.125 * (0.9375_f64.powi(2) + (0.5 * 0.5 + 0.125 * 0.125) / 12.);
+    (outside * 2. * 1200. + middle * (750. + 200.) + trim * (750. - 1200.)) / 8.
+}
+
 #[test]
 fn motor_is_limited_and_coasts_without_power_then_brakes_and_reverses() {
     let mut bench = Bench::new().unwrap();
@@ -32,11 +40,25 @@ fn motor_is_limited_and_coasts_without_power_then_brakes_and_reverses() {
     input.powered = true;
     let brake = bench.step(input).unwrap();
     assert!(brake.rpm < 20. && brake.rpm > 0. && brake.torque_nm < 0.);
+    let decel = 360. / table_inertia() / TAU;
+    near(brake.rpm, 20. - decel);
     input.rpm = -10;
-    for _ in 0..240 {
-        bench.step(input).unwrap();
+    for i in 1..=240 {
+        let m = bench.step(input).unwrap();
+        near(m.torque_nm, -360.);
+        near(m.rpm, 20. - f64::from(i + 1) * decel);
+    }
+    near(bench.meter().rpm, 20. - 241. * decel);
+    let reach = (30. / decel).ceil() as i32;
+    assert_eq!(reach, 265);
+    for i in 242..=reach {
+        near(
+            bench.step(input).unwrap().rpm,
+            (20. - f64::from(i) * decel).max(-10.),
+        );
     }
     near(bench.meter().rpm, -10.);
+    near(bench.step(input).unwrap().torque_nm, 0.);
 }
 
 #[test]

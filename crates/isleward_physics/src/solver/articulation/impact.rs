@@ -1,6 +1,6 @@
 use super::{
-    Articulation, ContactDiagnostic, DVec3, Error, Frame, Limit, Load, SOLVER_DELTA_MPS,
-    SOLVER_ITERATIONS, System, dynamics,
+    Articulation, ContactDiagnostic, DVec3, Error, Frame, Limit, Load, SOLVER_DELTA_MPS, System,
+    constraints, dynamics,
 };
 use crate::{
     Body, Mass, Pose,
@@ -281,58 +281,17 @@ impl System<'_> {
     }
 
     fn project(rows: &mut [Row], mass: &dynamics::Matrix, rates: &mut [f64]) -> Result<f64, Error> {
+        if rows.iter().all(|r| r.feasible(rates)) {
+            return Ok(0.);
+        }
         let initial = dynamics::energy(mass, rates);
-        Self::iterate(rows, rates)?;
+        let before = rates.to_vec();
+        constraints::solve(rows, rates, &before)?;
         let loss = initial - dynamics::energy(mass, rates);
         if !loss.is_finite() || loss < -64. * f64::EPSILON * initial {
             return Err(Error::UnsafeStep);
         }
         Ok(loss.max(0.))
-    }
-
-    pub(super) fn iterate(rows: &mut [Row], rates: &mut [f64]) -> Result<(), Error> {
-        let feasible = |rows: &[Row], rates: &[f64]| rows.iter().all(|r| r.feasible(rates));
-        if feasible(rows, rates) {
-            return Ok(());
-        }
-        let before = rates.to_vec();
-        for _ in 0..SOLVER_ITERATIONS {
-            for r in rows.iter_mut() {
-                r.normal_step(rates);
-            }
-            for r in rows.iter_mut() {
-                r.shear_step(rates);
-            }
-            if !feasible(rows, rates) {
-                continue;
-            }
-            // 触限轴必须精确落在边界的切空间，否则一个向外的舍入尾数会令下一安全时段为零。
-            for row in rows.iter() {
-                if let Source::Bound(i) = row.source
-                    && row.pressure > 0.
-                {
-                    rates[i] = 0.;
-                }
-            }
-            if feasible(rows, rates) {
-                break;
-            }
-        }
-        let mut rest = rates.to_vec();
-        for (i, w) in rest.iter_mut().enumerate() {
-            if w.abs() <= SOLVER_DELTA_MPS
-                && w.abs() < before[i].abs()
-                && rows
-                    .iter()
-                    .any(|r| r.pressure > 0. && r.jac[i] != DVec3::ZERO)
-            {
-                *w = 0.;
-            }
-        }
-        if feasible(rows, &rest) {
-            rates.copy_from_slice(&rest);
-        }
-        feasible(rows, rates).then_some(()).ok_or(Error::UnsafeStep)
     }
 
     pub(super) fn record(

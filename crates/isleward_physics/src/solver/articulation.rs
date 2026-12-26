@@ -6,6 +6,7 @@ use crate::{Body, DT, Pose};
 use glam::{DMat3, DQuat, DVec3};
 use std::collections::BTreeMap;
 
+mod constraints;
 mod dynamics;
 mod floating;
 mod impact;

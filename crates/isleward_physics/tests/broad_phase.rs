@@ -5,6 +5,9 @@ use isleward_physics::{
 };
 use std::sync::Arc;
 
+#[path = "broad_phase/windows.rs"]
+mod windows;
+
 fn body(id: u64, translation: DVec3, colliders: Arc<[Collider]>) -> Body {
     Body {
         id,

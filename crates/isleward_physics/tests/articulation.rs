@@ -386,3 +386,135 @@ fn a_coasting_barrel_conserves_yaw_momentum_as_pitch_changes_the_inertia() {
     }
     assert!(range > 4.);
 }
+
+#[test]
+fn eccentric_weight_goes_through_every_mount_only_once() {
+    let q = DQuat::from_scaled_axis(0.43 * Y - 0.22 * Z);
+    for n in [2, 3, 10] {
+        let mut parts = coax(n);
+        parts.last_mut().unwrap().link.rest.translation += X;
+        let mut rig = Articulation::new(1, parts).unwrap();
+        let input: Vec<_> = (2..n + 2).map(|i| command(i, 0., 0., 0., 0.)).collect();
+        let result = rig
+            .step(&base(q, 25. * X, vec![]), &input, q * (-9.81 * Z))
+            .unwrap();
+        let j = 6. * DT * 9.81;
+        for (i, axis) in result.axes.iter().enumerate() {
+            vector(axis.bearing.linear, q * (-(n as f64 - i as f64) * j * Z));
+            vector(axis.bearing.angular, q * (j * Y));
+            near(axis.motor_impulse, 0.);
+            near(axis.consumed_j, 0.);
+        }
+        vector(result.on_root.linear, q * (-(n as f64) * j * Z));
+        vector(result.on_root.angular, q * (j * Y));
+    }
+}
+
+fn boom() -> Articulation {
+    let mut joints = barrel();
+    joints[1] = joint(3, 3. * Z, Z, 3. * Z + X, X + 0.05 * (Y + Z), 3.);
+    Articulation::new(1, joints).unwrap()
+}
+
+#[test]
+fn distal_boom_skims_the_bridge_or_hits_its_thin_side_in_mid_turn() {
+    let mut rig = boom();
+    for sign in [-1., 1.] {
+        let speed = sign * 10. * PI;
+        let input = [
+            command(2, 0., 0., 0., 0.),
+            command(3, -speed * DT / 2., speed, 0., 0.),
+        ];
+        for dz in [0., 2.5e-8, -2.5e-8, 0.] {
+            let lift = sign * (0.15 + dz) * Z;
+            let wall = Collider::cuboid(
+                lift + DVec3::new(1.4, -0.01, -0.1),
+                lift + DVec3::new(1.6, 0.01, 0.1),
+            );
+            let out = rig
+                .step(
+                    &base(DQuat::from_rotation_x(0.3), 30. * Y, vec![wall]),
+                    &input,
+                    O,
+                )
+                .unwrap();
+            near(out.axes[0].state.speed, 0.);
+            if dz >= 0. {
+                assert!(out.contacts.is_empty(), "{sign} {dz} {:?}", out.contacts);
+                near(out.axes[1].state.angle, speed * DT / 2.);
+                continue;
+            }
+            let angle = -sign * ((0.05 / 1.4f64.hypot(0.01)).asin() + 0.01f64.atan2(1.4));
+            near(out.contacts[0].time, DT / 2. + angle / speed);
+            near(out.axes[1].state.speed, 0.);
+            near(out.axes[1].state.angle, angle);
+            near(out.impact_j, 0.5 * 4.0025 * speed * speed);
+        }
+    }
+}
+
+#[test]
+fn distal_boom_must_cross_the_radial_extremum_to_generate_an_impulse() {
+    let mut rig = boom();
+    let r = 2f64.hypot(0.05);
+    for speed in [2. * PI, -2. * PI, 100. * PI] {
+        let start = -speed.signum() * 0.05;
+        let input = [command(2, 0., 0., 0., 0.), command(3, start, speed, 0., 0.)];
+        for gap in [0., 1e-9, -1e-5, -2.5e-8] {
+            let p = (r + gap + 0.125) * X;
+            let wall = Collider::cuboid(p - 0.125, p + 0.125);
+            let out = rig
+                .step(
+                    &base(DQuat::from_rotation_y(0.61), -15. * X + 42. * Z, vec![wall]),
+                    &input,
+                    O,
+                )
+                .unwrap();
+            near(out.axes[0].state.speed, 0.);
+            if gap >= 0. {
+                assert!(out.contacts.is_empty());
+                near(out.axes[1].state.angle, start + speed * DT);
+                continue;
+            }
+            let angle = -speed.signum() * (0.05f64.atan2(2.) + ((r + gap) / r).acos());
+            near(out.contacts[0].time, (angle - start) / speed);
+            near(out.axes[1].state.angle, angle);
+            near(out.axes[1].state.speed, 0.);
+            let j: f64 = out.contacts.iter().map(|c| c.normal_impulse).sum();
+            let lever = (-gap * (2. * r + gap)).sqrt();
+            let expected = 4.0025 * speed.abs();
+            assert!(
+                (j * lever - expected).abs() <= expected * 1e-7,
+                "{speed} {gap} {j} {lever}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tilted_bearings_can_rotate_flush_against_a_voxel_slope() {
+    use isleward_physics::{CELL, geometry::cell_colliders};
+    use voxel::{Shape, Symbol};
+    let slope = Symbol::from_geometry(Shape::RampUpXPos as u8, 1);
+    let root = base(
+        DQuat::IDENTITY,
+        30. * X,
+        cell_colliders(glam::IVec3::ZERO, slope),
+    );
+    let q = DQuat::from_rotation_y(PI * 0.25);
+    let pivot = DVec3::splat(CELL * 0.5);
+    for axis in [q * Z, (X + Z).normalize()] {
+        let mut carrier = joint(2, pivot, axis, pivot - 3. * axis, DVec3::splat(0.5), 6.);
+        carrier.link.rest.rotation = q;
+        let wrist = joint(3, 3. * Z, Z, 3.02 * Z, DVec3::splat(0.02), 0.5);
+        let mut rig = Articulation::new(1, vec![carrier, wrist]).unwrap();
+        let mut input = vec![command(2, 0., 2., 0., 0.), command(3, 0., 5., 0., 0.)];
+        for tick in 1..=60 {
+            let result = rig.step(&root, &input, O).unwrap();
+            assert!(result.contacts.is_empty());
+            near(result.axes[0].state.angle, 2. * DT * tick as f64);
+            near(result.axes[1].state.angle, 5. * DT * tick as f64);
+            input = replay(&result, 0., 0.);
+        }
+    }
+}

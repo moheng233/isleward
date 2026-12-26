@@ -3,12 +3,42 @@ use super::{
     SolverBody,
     audit::{Attempt, AttemptKind, Substep},
 };
+use std::collections::BTreeMap;
 
-// 稠密消元只用于仍未收敛的小岛，预留普通扫掠复核切换后的受压集。
-const MAX_POINTS: usize = u32::BITS as usize;
+mod continuation;
 
-fn window(iteration: usize) -> bool {
-    iteration > SOLVER_ITERATIONS / 2 && iteration <= SOLVER_ITERATIONS * 5 / 8
+type Rows = u128;
+const DIRECT_LIMIT: usize = 32;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    Sweep,
+    Direct,
+    Continuation,
+}
+
+fn method(group: &[usize], contacts: &[Constraint], bodies: &[Body], iteration: usize) -> Method {
+    // 稠密修正有固定的空间上界；超出时仍逐行解完整接触组。末尾保留四轮原约束复核。
+    if iteration <= SOLVER_ITERATIONS / 4
+        || iteration > SOLVER_ITERATIONS - 4
+        || group.len() > Rows::BITS as usize
+    {
+        return Method::Sweep;
+    }
+    // 点、棱的受压集容易切换，可写体之间的冲量还会沿整条支撑链传播。
+    let coupled = group.len() < 3
+        || group.iter().any(|&i| {
+            let p = contacts[i].pair;
+            !bodies[p.a].prescribed && !bodies[p.b].prescribed
+        });
+    if coupled && iteration > SOLVER_ITERATIONS * 3 / 8 {
+        return Method::Continuation;
+    }
+    let face_window = iteration > SOLVER_ITERATIONS / 2 && iteration <= SOLVER_ITERATIONS * 5 / 8;
+    if group.len() <= DIRECT_LIMIT && (coupled || face_window) {
+        return Method::Direct;
+    }
+    Method::Sweep
 }
 
 #[derive(Default)]
@@ -18,6 +48,7 @@ pub(super) struct Iterations {
     coupling: Vec<DMat3>,
     first: Option<usize>,
     system: Vec<Vec<f64>>,
+    paths: BTreeMap<usize, continuation::Path>,
 }
 
 impl Iterations {
@@ -44,9 +75,13 @@ pub(super) fn sweep(
         coupling,
         first,
         system,
+        paths,
     } = work;
     let mut max_delta: f64 = 0.;
-    if !window(iteration) && groups.len() == 1 && groups[0].len() == contacts.len() {
+    if groups.len() == 1
+        && groups[0].len() == contacts.len()
+        && method(&groups[0], contacts, bodies, iteration) == Method::Sweep
+    {
         for (c, row) in contacts.iter_mut().zip(responses) {
             max_delta = max_delta.max(c.solve(bodies, state, row));
         }
@@ -54,16 +89,17 @@ pub(super) fn sweep(
     }
     // 每组只共享只读基座，保留组内行序和与单独运行时相同的退出点。
     groups.retain(|group| {
-        points.clear();
-        if window(iteration) && group.len() <= MAX_POINTS {
+        let mode = method(group, contacts, bodies, iteration);
+        if mode != Method::Sweep && *first != Some(group[0]) {
+            points.clear();
             // 同一刚体对的拼缝可能重复给出同一条摩擦锥。相同力臂上只有总冲量影响速度。
-            let mut used = 0_u32;
+            let mut used: Rows = 0;
             for (k, &i) in group.iter().enumerate() {
                 if used & (1 << k) != 0 {
                     continue;
                 }
                 let c = &contacts[i];
-                let mut rows = 1_u32 << k;
+                let mut rows: Rows = 1 << k;
                 let mut load = c.j * c.normal + c.friction;
                 for (l, &j) in group.iter().enumerate().skip(k + 1) {
                     let other = &contacts[j];
@@ -79,22 +115,35 @@ pub(super) fn sweep(
                 used |= rows;
                 points.push(Point::new(c, bodies, &responses[i], load, rows));
             }
+            // 单次定姿求解中只删整组，组首行唯一，力臂与世界逆惯量不随冲量改变。
+            *first = Some(group[0]);
+            coupling.clear();
+        } else if mode != Method::Sweep {
+            for p in points.iter_mut() {
+                p.refresh(group, contacts, responses, bodies);
+            }
         }
-        let needs_refinement = points
-            .iter()
-            .any(|p| p.rhs.length_squared() > SOLVER_DELTA_MPS.powi(2));
+        let needs_refinement = mode != Method::Sweep
+            && points
+                .iter()
+                .any(|p| p.rhs.length_squared() > SOLVER_DELTA_MPS.powi(2));
         let correction = needs_refinement
             .then(|| {
-                // 单次定姿求解中只删整组，组首行唯一，力臂与世界逆惯量不随冲量改变。
-                if *first != Some(group[0]) {
-                    *first = Some(group[0]);
-                    coupling.clear();
+                if coupling.is_empty() {
                     coupling.reserve(points.len() * points.len());
                     for p in points.iter() {
                         coupling.extend(points.iter().map(|q| p.coupling(q, state)));
                     }
                 }
-                refine(points, coupling, system)
+                prepare(system, 3 * points.len());
+                if mode == Method::Continuation {
+                    paths
+                        .entry(group[0])
+                        .or_insert_with(|| continuation::Path::new(points))
+                        .next(points, coupling, system)
+                } else {
+                    refine(points, coupling, system)
+                }
             })
             .flatten();
         if needs_refinement && let Some(s) = &mut sample {
@@ -178,7 +227,7 @@ fn residual(j: DVec3, v: DVec3, n: DVec3, response: f64) -> (DVec3, DMat3) {
 }
 
 struct Point {
-    rows: u32,
+    rows: Rows,
     arms: [(usize, DVec3, f64); 2],
     n: DVec3,
     velocity: DVec3,
@@ -189,7 +238,13 @@ struct Point {
 }
 
 impl Point {
-    fn new(c: &Constraint, bodies: &[Body], row: &ContactResponse, load: DVec3, rows: u32) -> Self {
+    fn new(
+        c: &Constraint,
+        bodies: &[Body],
+        row: &ContactResponse,
+        load: DVec3,
+        rows: Rows,
+    ) -> Self {
         let (a, b) = (c.pair.a, c.pair.b);
         let velocity = row.relative(&bodies[a], &bodies[b]);
         let response = row.normal;
@@ -204,6 +259,26 @@ impl Point {
             rhs,
             derivative,
         }
+    }
+
+    fn refresh(
+        &mut self,
+        group: &[usize],
+        contacts: &[Constraint],
+        responses: &[ContactResponse],
+        bodies: &[Body],
+    ) {
+        let mut rows = self.rows;
+        let first = group[rows.trailing_zeros() as usize];
+        let p = contacts[first].pair;
+        self.velocity = responses[first].relative(&bodies[p.a], &bodies[p.b]);
+        self.load = DVec3::ZERO;
+        while rows != 0 {
+            let c = &contacts[group[rows.trailing_zeros() as usize]];
+            self.load += c.j * c.normal + c.friction;
+            rows &= rows - 1;
+        }
+        (self.rhs, self.derivative) = residual(self.load, self.velocity, self.n, self.response);
     }
 
     fn coupling(&self, other: &Self, state: &[SolverBody]) -> DMat3 {
@@ -245,40 +320,73 @@ impl Point {
     }
 }
 
-fn refine(
-    points: &[Point],
-    coupling: &[DMat3],
-    system: &mut Vec<Vec<f64>>,
-) -> Option<(f64, Vec<Impulse>)> {
-    let merit = points.iter().map(|p| p.rhs.length_squared()).sum::<f64>();
-    if !merit.is_finite() {
-        return None;
-    }
-    let size = points.len() * 3;
+fn prepare(system: &mut Vec<Vec<f64>>, size: usize) {
     if system.len() != size {
         system.resize_with(size, Vec::new);
         for row in system.iter_mut() {
             row.resize(size + 1, 0.);
         }
     }
+}
+
+fn linearize(
+    system: &mut [Vec<f64>],
+    i: usize,
+    row: &[DMat3],
+    d: DMat3,
+    response: f64,
+    rhs: DVec3,
+) {
+    let size = system.len();
+    let rows = &mut system[3 * i..3 * i + 3];
+    for (j, &w) in row.iter().enumerate() {
+        let mut block = d * w;
+        if i == j {
+            block += (DMat3::IDENTITY - d) * response;
+        }
+        for (k, r) in rows.iter_mut().enumerate() {
+            r[3 * j..3 * j + 3].copy_from_slice(&block.row(k).to_array());
+        }
+    }
+    for (k, r) in rows.iter_mut().enumerate() {
+        r[size] = rhs[k];
+    }
+}
+
+fn apply(row: &[DMat3], delta: &[DVec3]) -> DVec3 {
+    row.iter().zip(delta).map(|(&w, &dj)| w * dj).sum()
+}
+
+fn score(points: &[Point], coupling: &[DMat3], next: &[Impulse], delta: &[DVec3]) -> f64 {
+    let mut sum = 0.;
+    for ((p, w), impulse) in points
+        .iter()
+        .zip(coupling.chunks_exact(points.len()))
+        .zip(next)
+    {
+        let v = p.velocity + apply(w, delta);
+        sum += residual(impulse.vector(p.n), v, p.n, p.response)
+            .0
+            .length_squared();
+    }
+    sum
+}
+
+fn refine(
+    points: &[Point],
+    coupling: &[DMat3],
+    system: &mut [Vec<f64>],
+) -> Option<(f64, Vec<Impulse>)> {
+    let merit = points.iter().map(|p| p.rhs.length_squared()).sum::<f64>();
+    if !merit.is_finite() {
+        return None;
+    }
     for (i, (p, row)) in points
         .iter()
         .zip(coupling.chunks_exact(points.len()))
         .enumerate()
     {
-        let d = p.derivative;
-        for (j, &w) in row.iter().enumerate() {
-            let mut block = d * w;
-            if i == j {
-                block += (DMat3::IDENTITY - d) * p.response;
-            }
-            for k in 0..3 {
-                system[3 * i + k][3 * j..3 * j + 3].copy_from_slice(&block.row(k).to_array());
-            }
-        }
-        for k in 0..3 {
-            system[3 * i + k][size] = p.rhs[k];
-        }
+        linearize(system, i, row, p.derivative, p.response, p.rhs);
     }
     let direction = eliminate(system)?;
     let mut next = Vec::with_capacity(points.len());
@@ -303,18 +411,7 @@ fn refine(
             next.push(impulse);
             delta.push(diff);
         }
-        let mut score = 0.;
-        for ((p, w), impulse) in points
-            .iter()
-            .zip(coupling.chunks_exact(points.len()))
-            .zip(&next)
-        {
-            let dv: DVec3 = w.iter().zip(&delta).map(|(&w, &dj)| w * dj).sum();
-            let j = impulse.vector(p.n);
-            score += residual(j, p.velocity + dv, p.n, p.response)
-                .0
-                .length_squared();
-        }
+        let score = score(points, coupling, &next, &delta);
         if score < merit && change >= SOLVER_DELTA_MPS {
             return Some((change, next));
         }
@@ -385,6 +482,19 @@ fn eliminate(a: &mut [Vec<f64>]) -> Option<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_groups_and_final_sweeps_never_enter_the_dense_solver() {
+        let large: Vec<_> = (0..=Rows::BITS as usize).collect();
+        for k in 1..=SOLVER_ITERATIONS {
+            assert!(method(&large, &[], &[], k) == Method::Sweep);
+        }
+        let edge = [0, 1];
+        assert!(method(&edge, &[], &[], SOLVER_ITERATIONS / 2) == Method::Continuation);
+        for k in SOLVER_ITERATIONS - 3..=SOLVER_ITERATIONS {
+            assert!(method(&edge, &[], &[], k) == Method::Sweep);
+        }
+    }
 
     #[test]
     fn detached_sticking_and_sliding_derivatives_match_centered_differences() {

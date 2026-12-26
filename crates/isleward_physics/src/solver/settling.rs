@@ -716,9 +716,21 @@ impl Island<'_> {
             &mut support::Chains::default(),
             None,
         );
+        let responses: Vec<_> = rows
+            .iter()
+            .map(|c| super::ContactResponse::new(c, trial, &state))
+            .collect();
         let mut groups = None;
         for iteration in 1..=SOLVER_ITERATIONS {
-            let delta = friction::sweep(&mut groups, &mut rows, trial, &state, iteration, None);
+            let delta = friction::sweep(
+                &mut groups,
+                &mut rows,
+                &responses,
+                trial,
+                &state,
+                iteration,
+                None,
+            );
             if delta < SOLVER_DELTA_MPS {
                 break;
             }

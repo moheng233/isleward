@@ -98,6 +98,39 @@ fn body(id: u64, translation: DVec3, mass: f64, gravity: DVec3) -> Body {
 }
 
 #[test]
+fn separating_row_retracts_its_previous_normal_and_shear_impulses() {
+    let mut bodies = [
+        body(1, -DVec3::Z, 0., DVec3::ZERO),
+        body(2, DVec3::ZERO, 1., DVec3::ZERO),
+    ];
+    let state = bodies.each_ref().map(SolverBody::of);
+    let mut c = Constraint {
+        pair: Pair {
+            a: 0,
+            b: 1,
+            ca: 0,
+            cb: 0,
+        },
+        point: -0.5 * DVec3::Z,
+        normal: DVec3::Z,
+        depth: 0.,
+        j: 0.,
+        friction: DVec3::ZERO,
+        steady: false,
+    };
+    let row = ContactResponse::new(&c, &bodies, &state);
+    bodies[1].linear = DVec3::X - DVec3::Z;
+    c.solve(&mut bodies, &state, &row);
+    assert!(c.j > 0. && c.friction.x < 0. && bodies[1].angular.y > 0.);
+    bodies[1].linear += 2. * DVec3::Z;
+    assert!(c.solve(&mut bodies, &state, &row) > 0.);
+    assert_eq!((c.j, c.friction), (0., DVec3::ZERO));
+    assert_eq!(c.solve(&mut bodies, &state, &row), 0.);
+    assert_eq!(bodies[1].linear, DVec3::X + DVec3::Z);
+    assert_eq!(bodies[1].angular, DVec3::ZERO);
+}
+
+#[test]
 fn local_rechecks_match_full_contact_closure_and_keep_leaf_order() {
     let mut deck = body(1, -DVec3::Z, 0., DVec3::ZERO);
     deck.colliders = Arc::from([Collider::cuboid(DVec3::splat(-9.), DVec3::new(9., 9., 0.5))]);

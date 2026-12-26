@@ -87,10 +87,21 @@ fn coincident_ridge_rows_preserve_motion_and_resultant_impulse() {
             &mut support::Chains::default(),
             None,
         );
+        let responses: Vec<_> = rows
+            .iter()
+            .map(|c| ContactResponse::new(c, &bodies, &state))
+            .collect();
         let mut groups = None;
         for iteration in 1..=SOLVER_ITERATIONS {
-            if friction::sweep(&mut groups, &mut rows, &mut bodies, &state, iteration, None)
-                < SOLVER_DELTA_MPS
+            if friction::sweep(
+                &mut groups,
+                &mut rows,
+                &responses,
+                &mut bodies,
+                &state,
+                iteration,
+                None,
+            ) < SOLVER_DELTA_MPS
             {
                 break;
             }

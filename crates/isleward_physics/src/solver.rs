@@ -424,6 +424,26 @@ struct Constraint {
     steady: bool,
 }
 
+struct ContactResponse {
+    ra: DVec3,
+    rb: DVec3,
+    normal: f64,
+}
+
+impl ContactResponse {
+    fn new(c: &Constraint, bodies: &[Body], inv: &[SolverBody]) -> Self {
+        let Pair { a, b, .. } = c.pair;
+        let ra = c.point - bodies[a].center();
+        let rb = c.point - bodies[b].center();
+        let normal = inv[a].response(ra, c.normal) + inv[b].response(rb, c.normal);
+        Self { ra, rb, normal }
+    }
+
+    fn relative(&self, a: &Body, b: &Body) -> DVec3 {
+        (b.linear + b.angular.cross(self.rb)) - (a.linear + a.angular.cross(self.ra))
+    }
+}
+
 impl Constraint {
     fn diagnostic(&self, bodies: &[Body], time: f64) -> ContactDiagnostic {
         ContactDiagnostic {
@@ -453,25 +473,25 @@ impl Constraint {
             })
     }
 
-    fn solve(&mut self, bodies: &mut [Body], inv: &[SolverBody]) -> f64 {
+    fn solve(&mut self, bodies: &mut [Body], inv: &[SolverBody], row: &ContactResponse) -> f64 {
         let Pair { a: i, b: k, .. } = self.pair;
         let (left, right) = bodies.split_at_mut(k);
         let a = &mut left[i];
         let b = &mut right[0];
-        let ra = self.point - a.center();
-        let rb = self.point - b.center();
+        let (ra, rb) = (row.ra, row.rb);
         let response = |dir| inv[i].response(ra, dir) + inv[k].response(rb, dir);
         let apply = |a: &mut Body, b: &mut Body, j| {
             inv[i].apply(a, ra, -j);
             inv[k].apply(b, rb, j);
         };
-        let relative = |a: &Body, b: &Body| b.velocity_at(self.point) - a.velocity_at(self.point);
-        let normal_mass_inv = response(self.normal);
-        let next = (self.j - relative(a, b).dot(self.normal) / normal_mass_inv).max(0.);
+        let next = (self.j - row.relative(a, b).dot(self.normal) / row.normal).max(0.);
         let dj = next - self.j;
+        if next == 0. && dj == 0. && self.friction == DVec3::ZERO {
+            return 0.;
+        }
         self.j = next;
         apply(a, b, self.normal * dj);
-        let v = relative(a, b);
+        let v = row.relative(a, b);
         let tangent = v - self.normal * v.dot(self.normal);
         let mut candidate = self.friction;
         if tangent.length_squared() > TANGENT_MPS * TANGENT_MPS {
@@ -481,7 +501,7 @@ impl Constraint {
         let df = friction - self.friction;
         self.friction = friction;
         apply(a, b, df);
-        (dj.abs() + df.length()) * normal_mass_inv
+        (dj.abs() + df.length()) * row.normal
     }
 
     fn normal_error_mps(&self, bodies: &[Body]) -> f64 {
@@ -752,6 +772,10 @@ fn solve_active(
     if let Some(s) = &mut sample {
         s.seeded(&contacts, bodies);
     }
+    let responses: Vec<_> = contacts
+        .iter()
+        .map(|c| ContactResponse::new(c, bodies, &state))
+        .collect();
     let mut groups = None;
     for iteration in 1..=SOLVER_ITERATIONS {
         let mut max_delta_mps: f64 = 0.;
@@ -759,13 +783,14 @@ fn solve_active(
             for c in landings.iter_mut() {
                 max_delta_mps = max_delta_mps.max(c.solve(player, bodies));
             }
-            for c in &mut contacts {
-                max_delta_mps = max_delta_mps.max(c.solve(bodies, &state));
+            for (c, row) in contacts.iter_mut().zip(&responses) {
+                max_delta_mps = max_delta_mps.max(c.solve(bodies, &state, row));
             }
         } else {
             max_delta_mps = friction::sweep(
                 &mut groups,
                 &mut contacts,
+                &responses,
                 bodies,
                 &state,
                 iteration,

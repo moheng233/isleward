@@ -1,5 +1,6 @@
 use super::{
-    Body, Constraint, DMat3, DVec3, FRICTION, SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SolverBody,
+    Body, Constraint, ContactResponse, DMat3, DVec3, FRICTION, SOLVER_DELTA_MPS, SOLVER_ITERATIONS,
+    SolverBody,
     audit::{Attempt, AttemptKind, Substep},
 };
 
@@ -13,6 +14,7 @@ fn window(iteration: usize) -> bool {
 pub(super) fn sweep(
     groups: &mut Option<Vec<Vec<usize>>>,
     contacts: &mut [Constraint],
+    responses: &[ContactResponse],
     bodies: &mut [Body],
     state: &[SolverBody],
     iteration: usize,
@@ -20,8 +22,8 @@ pub(super) fn sweep(
 ) -> f64 {
     let mut max_delta: f64 = 0.;
     if !window(iteration) {
-        for c in contacts {
-            max_delta = max_delta.max(c.solve(bodies, state));
+        for (c, row) in contacts.iter_mut().zip(responses) {
+            max_delta = max_delta.max(c.solve(bodies, state, row));
         }
         return max_delta;
     }
@@ -52,7 +54,7 @@ pub(super) fn sweep(
                     }
                 }
                 used |= rows;
-                points.push(Point::new(c, bodies, state, load, rows));
+                points.push(Point::new(c, bodies, &responses[i], load, rows));
             }
         }
         let needs_refinement = points
@@ -68,7 +70,7 @@ pub(super) fn sweep(
         }
         let Some((delta, impulses)) = correction else {
             for &i in group {
-                max_delta = max_delta.max(contacts[i].solve(bodies, state));
+                max_delta = max_delta.max(contacts[i].solve(bodies, state, &responses[i]));
             }
             continue;
         };
@@ -147,16 +149,14 @@ struct Point {
 }
 
 impl Point {
-    fn new(c: &Constraint, bodies: &[Body], state: &[SolverBody], load: DVec3, rows: u32) -> Self {
+    fn new(c: &Constraint, bodies: &[Body], row: &ContactResponse, load: DVec3, rows: u32) -> Self {
         let (a, b) = (c.pair.a, c.pair.b);
-        let ra = c.point - bodies[a].center();
-        let rb = c.point - bodies[b].center();
-        let velocity = bodies[b].velocity_at(c.point) - bodies[a].velocity_at(c.point);
-        let response = state[a].response(ra, c.normal) + state[b].response(rb, c.normal);
+        let velocity = row.relative(&bodies[a], &bodies[b]);
+        let response = row.normal;
         let (rhs, derivative) = residual(load, velocity, c.normal, response);
         Self {
             rows,
-            arms: [(a, ra, -1.), (b, rb, 1.)],
+            arms: [(a, row.ra, -1.), (b, row.rb, 1.)],
             n: c.normal,
             velocity,
             load,

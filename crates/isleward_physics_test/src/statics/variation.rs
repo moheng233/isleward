@@ -25,7 +25,7 @@ pub(crate) struct Sample {
 impl Sample {
     pub(crate) fn new(seed: u64) -> Self {
         let optional = if seed.is_multiple_of(2) {
-            (1 << 20) - 1 | ((seed as u32 >> 1 & 1) << 20)
+            ((1 << 20) - 1) | ((seed as u32 >> 1 & 1) << 20)
         } else {
             1 | (seed as u32 >> 1 & 6)
         };

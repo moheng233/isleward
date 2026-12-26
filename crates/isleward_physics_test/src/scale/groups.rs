@@ -172,7 +172,9 @@ fn simulate(c: &mut Checks, groups: &[Group]) -> (Vec<Body>, Vec<Impact>) {
         );
         impact.impulses[index % 5] += sign * (r.normal * r.normal_impulse + r.friction_impulse);
     }
-    for ((g, hit), local) in groups.iter().zip(&impacts).zip(bodies.chunks_exact(5)) {
+    let (packs, tail) = bodies.as_chunks::<5>();
+    assert!(tail.is_empty() && packs.len() == groups.len());
+    for ((g, hit), local) in groups.iter().zip(&impacts).zip(packs) {
         g.check(c, local, hit);
     }
     (bodies, impacts)
@@ -183,7 +185,9 @@ fn run(c: &mut Checks, n: usize) {
     let groups: Vec<_> = (0..n / 5).map(|i| Group::new(i, &mut rng)).collect();
     let (all, hits) = simulate(c, &groups);
     assert_eq!(all.len(), n);
-    for ((g, hit), local) in groups.iter().zip(hits).zip(all.chunks_exact(5)) {
+    let (packs, tail) = all.as_chunks::<5>();
+    assert!(tail.is_empty());
+    for ((g, hit), local) in groups.iter().zip(hits).zip(packs) {
         let (alone, isolated) = simulate(c, std::slice::from_ref(g));
         let reference = &isolated[0];
         c.scalar(

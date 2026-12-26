@@ -1,0 +1,312 @@
+use glam::{DQuat, DVec3};
+use isleward_physics::{
+    Body, Collider, DT, Mass, Pose,
+    solver::{
+        articulation::{Articulation, GroupStep, Joint, Ship, Stamp, advance_group},
+        revolute::{Drive, Link, Motor, Mount, State},
+    },
+};
+
+const O: DVec3 = DVec3::ZERO;
+const X: DVec3 = DVec3::X;
+const Y: DVec3 = DVec3::Y;
+const Z: DVec3 = DVec3::Z;
+const OFF: Drive = Drive {
+    target_speed: 0.,
+    available_j: 0.,
+};
+
+fn stamp(id: u64) -> Stamp {
+    Stamp {
+        id,
+        generation: 7,
+        tick: 1,
+    }
+}
+
+fn near(a: f64, b: f64) {
+    assert!((a - b).abs() <= 1e-9, "{a:?} != {b:?}");
+}
+
+fn vector(a: DVec3, b: DVec3) {
+    assert!((a - b).length() <= 1e-9, "{a:?} != {b:?}");
+}
+
+fn body(id: u64, p: DVec3, h: DVec3, kg: f64, fixed: bool) -> Body {
+    Body {
+        id,
+        mass: Mass::cuboid(-h, h, kg),
+        colliders: vec![Collider::cuboid(-h, h)].into(),
+        pose: Pose {
+            translation: p,
+            rotation: DQuat::IDENTITY,
+        },
+        prescribed: fixed,
+        sleeping: false,
+        linear: O,
+        angular: O,
+        gravity: O,
+    }
+}
+
+fn loose(b: Body) -> Ship {
+    let id = b.id;
+    Ship::rigid(b, stamp(id)).unwrap()
+}
+
+fn rotor(base: Body, axis: DVec3, leaves: Vec<Collider>, angle: f64, speed: f64) -> Ship {
+    let id = base.id;
+    let joint = Joint {
+        mount: Mount {
+            base_id: id,
+            axis,
+            pivot: O,
+            limits: None,
+        },
+        link: Link {
+            id: id + 1,
+            rest: Pose::IDENTITY,
+            colliders: leaves.into(),
+            mass: Mass::cuboid(-DVec3::ONE, DVec3::ONE, 6.),
+        },
+        motor: Motor {
+            max_torque: 120.,
+            loss_w_per_nm2: 0.001,
+        },
+    };
+    let rig = Articulation::new(id, vec![joint]).unwrap();
+    let states = [(id + 1, State { angle, speed })];
+    if base.prescribed {
+        Ship::mounted(base, rig, stamp(id), &states).unwrap()
+    } else {
+        Ship::new(base, rig, stamp(id), &states).unwrap()
+    }
+}
+
+fn blades() -> Vec<Collider> {
+    let a = 1.5 * X - 0.2 * Y - 0.25 * Z;
+    let b = 2. * X + 0.25 * Z;
+    vec![Collider::cuboid(a, b), Collider::cuboid(-b, -a)]
+}
+
+fn hub(id: u64, p: DVec3, fixed: bool) -> Body {
+    body(id, p, DVec3::splat(0.25), 6., fixed)
+}
+
+fn begin(ships: &mut [Ship]) {
+    for s in ships {
+        assert!(s.begin(s.stamp()).unwrap().is_none());
+    }
+}
+
+fn impulse(step: &GroupStep, a: u64, b: u64, time: f64, expected: DVec3) {
+    let mut j = O;
+    let mut count = 0;
+    for r in &step.contacts {
+        let sign = if (r.first, r.second) == (a, b) {
+            1.
+        } else if (r.first, r.second) == (b, a) {
+            -1.
+        } else {
+            continue;
+        };
+        near(r.time, time);
+        assert!(
+            r.normal_impulse > 0. && r.friction_impulse.length() <= 0.65 * r.normal_impulse + 1e-12
+        );
+        near(r.normal.dot(r.friction_impulse), 0.);
+        j += sign * (r.normal * r.normal_impulse + r.friction_impulse);
+        count += 1;
+    }
+    assert!(count > 0, "missing {a}-{b}");
+    vector(j, expected);
+}
+
+#[test]
+fn sweeping_paddle_hits_a_free_crate_and_finishes_the_tick_in_the_moving_frame() {
+    for fixed in [false, true] {
+        for u in [O, 30. * X - 6. * Z + 1.5 * Y] {
+            for t in [0., DT / 4., DT / 2., DT * 0.875] {
+                let mut base = hub(1, O, fixed);
+                let mut target = body(3, 2. * X + 0.25 * Y, DVec3::splat(0.25), 2., false);
+                base.linear = u;
+                target.linear = u;
+                let mut pair = [rotor(base, Z, blades(), -3. * t, 3.), loose(target)];
+                begin(&mut pair);
+                let s = advance_group(&mut pair, &[(2, OFF)]).unwrap();
+                let inv = if fixed { 0. } else { 1. / 12. };
+                let j = 6. / (2. * 2. / 4. + inv + 0.5);
+                let w = 3. - 2. * j / 4.;
+                impulse(&s, 2, 3, t, j * Y);
+                near(s.impact_j, 3. * j);
+                vector(pair[0].hull().linear, u - inv * j * Y);
+                vector(pair[0].hull().angular, O);
+                vector(pair[0].members()[0].angular, w * Z);
+                near(s.axes[0].state.angle, w * (DT - t));
+                vector(pair[1].hull().linear, u + j * 0.5 * Y);
+                vector(pair[1].hull().angular, O);
+                vector(
+                    pair[1].hull().center(),
+                    2. * X + 0.25 * Y + DT * u + j * 0.5 * (DT - t) * Y,
+                );
+                vector(s.axes[0].bearing.linear, (inv * 6. - 1.) * j * Y);
+                begin(&mut pair);
+                let next = advance_group(&mut pair, &[(2, OFF)]).unwrap();
+                assert!(next.contacts.is_empty());
+                vector(pair[1].hull().linear, u + j * 0.5 * Y);
+            }
+        }
+    }
+}
+
+#[test]
+fn crossing_blades_share_both_ships_and_ignore_storage_order() {
+    for reverse in [false, true] {
+        let t = DT * 0.625;
+        let mut ships = [
+            rotor(hub(1, O, false), Z, blades(), -3. * t, 3.),
+            rotor(hub(3, 4. * X, false), Z, blades(), -3. * t, 3.),
+        ];
+        if reverse {
+            ships.reverse();
+        }
+        begin(&mut ships);
+        let result = advance_group(&mut ships, &[(4, OFF), (2, OFF)]).unwrap();
+        let j = 12. / (2. * (1. + 1. / 12.));
+        impulse(&result, 2, 4, t, j * Y);
+        near(result.impact_j, 6. * j);
+        for s in &ships {
+            let sign = if s.stamp().id == 1 { -1. } else { 1. };
+            vector(s.hull().linear, sign * j / 12. * Y);
+            vector(s.hull().angular, O);
+            vector(s.members()[0].angular, (3. - j / 2.) * Z);
+            assert!(s.pending().is_none());
+        }
+    }
+}
+
+#[test]
+fn translating_barrel_is_stopped_by_the_bulkhead_in_the_contact_tick() {
+    for speed in [3., 80.] {
+        let t = DT * 0.375;
+        let mut b = hub(1, O, false);
+        b.linear = speed * X;
+        let tube = Collider::cuboid(0.5 * X - 0.1 * (Y + Z), 2. * X + 0.1 * (Y + Z));
+        let wall = body(3, (2.01 + speed * t) * X, 0.01 * X + Y + Z, 10., true);
+        let mut ships = [rotor(b, X, vec![tube], 0., 0.), loose(wall)];
+        begin(&mut ships);
+        let result = advance_group(&mut ships, &[(2, OFF)]).unwrap();
+        impulse(&result, 2, 3, t, 12. * speed * X);
+        near(result.impact_j, 6. * speed * speed);
+        vector(result.axes[0].bearing.linear, -6. * speed * X);
+        vector(ships[0].hull().center(), t * speed * X);
+        vector(ships[0].hull().linear, O);
+        vector(ships[0].members()[0].linear, O);
+        begin(&mut ships);
+        let next = advance_group(&mut ships, &[(2, OFF)]).unwrap();
+        assert!(next.contacts.is_empty());
+        vector(ships[0].hull().center(), t * speed * X);
+    }
+}
+
+#[test]
+fn a_second_impact_reopens_the_first_contact_and_each_exchange_is_counted_once() {
+    let mut b = hub(1, O, false);
+    b.linear = 6. * X;
+    let tube = Collider::cuboid(0.5 * X - 0.25 * (Y + Z), 2. * X + 0.25 * (Y + Z));
+    let t1 = DT / 4.;
+    let t2 = 3. * DT / 4.;
+    let p = 2.25 + 6. * t1;
+    let mut ships = [
+        rotor(b, X, vec![tube], 0., 0.),
+        loose(body(3, p * X, DVec3::splat(0.25), 12., false)),
+        loose(body(
+            4,
+            (p + 0.5 + 3. * (t2 - t1)) * X,
+            DVec3::splat(0.25),
+            12.,
+            false,
+        )),
+    ];
+    begin(&mut ships);
+    let result = advance_group(&mut ships, &[(2, OFF)]).unwrap();
+    let mut sums = [0.; 3];
+    for r in &result.contacts {
+        let i = match (r.first, r.second) {
+            (2, 3) if r.time < DT / 2. => 0,
+            (2, 3) => 1,
+            (3, 4) => 2,
+            _ => panic!("{r:?}"),
+        };
+        near(r.time, if i == 0 { t1 } else { t2 });
+        sums[i] += r.normal_impulse;
+    }
+    for (a, b) in sums.into_iter().zip([36., 12., 24.]) {
+        near(a, b);
+    }
+    for s in &ships {
+        vector(s.hull().linear, 2. * X);
+    }
+    vector(
+        ships[0].hull().center(),
+        (6. * t1 + 3. * (t2 - t1) + 2. * (DT - t2)) * X,
+    );
+    near(result.impact_j, 144.);
+    begin(&mut ships);
+}
+
+#[test]
+fn centered_loose_cargo_spins_up_by_friction_and_never_becomes_welded() {
+    for speed in [0., 0.01, 3., -3.] {
+        let plate = Collider::cuboid(-X - Y + 0.4 * Z, X + Y + 0.5 * Z);
+        let mut cargo = body(3, 0.75 * Z, DVec3::splat(0.25), 6., false);
+        cargo.gravity = -9.81 * Z;
+        let mut ships = [
+            rotor(hub(1, O, true), Z, vec![plate], 0., speed),
+            loose(cargo),
+        ];
+        let j = 6. * 9.81 * DT;
+        let cap = 0.65 * j * 0.25 * 2f64.sqrt();
+        let mut plate_speed = speed;
+        let mut box_speed = 0.;
+        for _ in 0..120 {
+            begin(&mut ships);
+            let result = advance_group(&mut ships, &[(2, OFF)]).unwrap();
+            let k = ((plate_speed - box_speed) / (1. / 4. + 1. / 0.25)).clamp(-cap, cap);
+            plate_speed -= k / 4.;
+            box_speed += k / 0.25;
+            impulse(&result, 2, 3, 0., j * Z);
+            vector(ships[0].members()[0].angular, plate_speed * Z);
+            vector(ships[1].hull().angular, box_speed * Z);
+            vector(ships[1].hull().center(), 0.75 * Z);
+            vector(result.axes[0].bearing.linear, -j * Z);
+        }
+        let [_, mut free] = ships;
+        free.begin(free.stamp()).unwrap();
+        advance_group(std::slice::from_mut(&mut free), &[]).unwrap();
+        vector(free.hull().linear, -9.81 * DT * Z);
+        vector(free.hull().angular, box_speed * Z);
+    }
+}
+
+#[test]
+fn group_rejects_duplicate_ids_wrong_epoch_and_incomplete_drives_atomically() {
+    let mut ships = [
+        rotor(hub(1, O, false), Z, blades(), 0., 0.),
+        loose(hub(2, 7. * X, false)),
+    ];
+    begin(&mut ships);
+    assert!(advance_group(&mut ships, &[(2, OFF)]).is_err());
+    ships[1] = loose(hub(3, 7. * X, false));
+    assert!(advance_group(&mut ships, &[(2, OFF)]).is_err());
+    begin(&mut ships[1..]);
+    assert!(advance_group(&mut ships, &[]).is_err());
+    assert!(advance_group(&mut ships, &[(2, OFF), (2, OFF)]).is_err());
+    assert_eq!(ships[0].stamp(), stamp(1));
+    advance_group(&mut ships, &[(2, OFF)]).unwrap();
+    assert!(advance_group(&mut ships, &[(2, OFF)]).is_err());
+    begin(&mut ships);
+    advance_group(&mut ships[..1], &[(2, OFF)]).unwrap();
+    begin(&mut ships[..1]);
+    assert!(advance_group(&mut ships, &[(2, OFF)]).is_err());
+}

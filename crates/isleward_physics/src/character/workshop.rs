@@ -109,7 +109,7 @@ impl Character {
         let base = &bodies[i];
         let bounds = capsule(self.feet, base.pose, CONTACT_MARGIN);
         let underfoot = broad.local(i).any(bounds, |ci| {
-            contact(self.feet, base.pose, &base.colliders[ci], CONTACT_MARGIN)
+            surface_contact(self.feet, base.pose, broad.local(i), ci, CONTACT_MARGIN)
                 .is_some_and(|hit| hit.normal.z >= WALKABLE)
         });
         (!underfoot).then_some(body)
@@ -122,7 +122,7 @@ impl Character {
             let body = &bodies[i];
             let bounds = capsule(self.feet, body.pose, CONTACT_MARGIN);
             broad.local(i).any(bounds, |ci| {
-                let hit = contact(self.feet, body.pose, &body.colliders[ci], CONTACT_MARGIN);
+                let hit = surface_contact(self.feet, body.pose, broad.local(i), ci, CONTACT_MARGIN);
                 if let Some(hit) = hit
                     && hit.normal.z >= WALKABLE
                     && best.is_none_or(|id| (body.id, ci) < id)

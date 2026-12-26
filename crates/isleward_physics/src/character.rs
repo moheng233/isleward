@@ -11,7 +11,7 @@ mod sweep;
 mod tests;
 mod workshop;
 
-use collision::{Contact, contact};
+use collision::{Contact, contact, surface_contact};
 use sweep::{Sweep, capsule};
 pub use workshop::{Walk, WorkshopControl};
 
@@ -347,13 +347,12 @@ impl Character {
                     let body = &bodies[i];
                     let bounds = capsule(self.feet, body.pose, SUPPORT_GAP);
                     broad.local(i).any(bounds, |ci| {
-                        contact(self.feet, body.pose, &body.colliders[ci], SUPPORT_GAP).is_some_and(
-                            |hit| {
+                        surface_contact(self.feet, body.pose, broad.local(i), ci, SUPPORT_GAP)
+                            .is_some_and(|hit| {
                                 hit.normal.z >= WALKABLE
                                     && (self.velocity - body.velocity_at(hit.point)).dot(hit.normal)
                                         <= SUPPORT_SEPARATION_SPEED
-                            },
-                        )
+                            })
                     })
                 })
         });
@@ -485,7 +484,9 @@ impl Character {
             sweep.leaves(self.feet, i, pose, 0);
             while let Some(ci) = sweep.shapes.pop() {
                 let collider = &body.colliders[ci];
-                let Some(hit) = contact(self.feet, pose, collider, CONTACT_MARGIN) else {
+                let Some(hit) =
+                    surface_contact(self.feet, pose, sweep.broad.local(i), ci, CONTACT_MARGIN)
+                else {
                     continue;
                 };
                 let velocity = predicted_velocity(body, pose, hit.point, dt);

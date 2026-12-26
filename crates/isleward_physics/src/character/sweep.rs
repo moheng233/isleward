@@ -1,4 +1,6 @@
-use super::{CONTACT_MARGIN, Character, Contact, HEIGHT, MAX_TRAVEL, RADIUS, SKIN, contact};
+use super::{
+    CONTACT_MARGIN, Character, Contact, HEIGHT, MAX_TRAVEL, RADIUS, SKIN, contact, surface_contact,
+};
 use crate::{
     Body, Pose,
     broad_phase::{Aabb, BroadPhase},
@@ -73,7 +75,8 @@ impl<'a> Sweep<'a> {
             });
             self.leaves(start, i, pose, 0);
             while let Some(ci) = self.shapes.pop() {
-                let Some(hit) = contact(player.feet, pose, &body.colliders[ci], CONTACT_MARGIN)
+                let Some(hit) =
+                    surface_contact(player.feet, pose, self.broad.local(i), ci, CONTACT_MARGIN)
                 else {
                     continue;
                 };

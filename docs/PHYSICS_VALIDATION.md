@@ -1,6 +1,6 @@
 # Isleward 物理正确性测试套件开发计划（PVS）
 
-**2026-12-27 更新**　PVS0–PVS4 核心验收和 PVS5–PVS8 的首批扩展已落地。在[异形阶面承载](#stairs)、[独立静力](#statics)和[复杂表面多体运动](#traverse)基础上，新增 [P1.3 结构交接](#transactions)、[P2 拓扑缩减与动态负载](#random-topology)、[BP3 逐刻对照](#bp3-parity)、[跨台阶长件与高堆加箱](#bearing)及 [P5 前多体与部件扩测](#pre-p5)。P5 已验证[单轴带载](#revolute)、[双轴炮塔、多级传载和自由船交接](#articulation)、[跨船接触与工坊转台试验台](#external)、[普通工坊一体式旋转轴](#rotor)、[独立实体落盘与交互配置](#rotor-drop)及[侧装双轴贴地和换向](#rotor-arm)。原评估为 `3edf1c6`。下文保留修复前的反例和预算，覆盖范围以[执行命令](#execution)与[实测记录](#handoff)为准。
+**2026-12-27 更新**　PVS0–PVS4 核心验收和 PVS5–PVS8 的首批扩展已落地。在[异形阶面承载](#stairs)、[独立静力](#statics)和[复杂表面多体运动](#traverse)基础上，新增 [P1.3 结构交接](#transactions)、[P2 拓扑缩减与动态负载](#random-topology)、[BP3 逐刻对照](#bp3-parity)、[跨台阶长件与高堆加箱](#bearing)及 [P5 前多体与部件扩测](#pre-p5)。P5 已验证[单轴带载](#revolute)、[双轴炮塔、多级传载和自由船交接](#articulation)、[跨船接触与工坊转台试验台](#external)、[普通工坊一体式旋转轴](#rotor)、[独立实体落盘与交互配置](#rotor-drop)、[侧装双轴贴地和换向](#rotor-arm)及[第 6,058 刻断电双长臂滑动](#rotor-coast)。原评估为 `3edf1c6`。下文保留修复前的反例和预算，覆盖范围以[执行命令](#execution)与[实测记录](#handoff)为准。
 
 目标是让自动测试先于玩家发现这几类错误：货箱没有穿墙却接收了错误的冲量；上层滚走后下层一直颤动；同一座桥只因支座顺序不同而无法休眠；远处空岛发生碰撞，本地机器却改变运动。判断依据是玩家搭建的**真实几何、接触时序、逐体响应和可写自由度**，不是某版引擎恰好输出的轨迹。
 
@@ -568,7 +568,7 @@ cargo test --offline --locked --release -p isleward_physics --test revolute --te
 |---|---|
 | [双轴同时撞桥](../crates/isleward_physics/tests/articulation.rs#L204-L328) | 300 rpm 平衡构件在半刻撞到两个面。另用长 2 m、质量 12 kg、偏心 1 m 的炮管，按俯仰角重算水平轴惯量，由角动量、动能和离散角行程独立求首撞。两组在 6.249259 / 6.662007 ms 同时撞到两面，分别耗散 232.946814 / 1,699.242957 J。持续堵转时每台马达每刻仅耗 0.24 J，撞击不重放，撤障后两轴复转。 |
 | [分时限位、双臂互撞与偏载](../crates/isleward_physics/tests/articulation.rs#L330-L500) | 两轴分别在 1/4、3/4 刻止动，角冲量 −10、−16 N·m·s，合计耗散 42 J。单轴受阻时 0.06 J 可给 1 N·m·s，另一轴仍做功。对照 600 刻变惯量滑行及 2、3、10 级偏心承重，各级只接收自身下游的负载。 |
-| [斜坡与径向近切](../crates/isleward_physics/tests/articulation.rs#L508-L636) | `bf79cae` 复现共轴转动贴合真实斜坡时拒绝推进、浅入射止动角偏晚。`c3071e8` 用链上投影界排除相切，再对确有穿入的轨迹求首个零间隙。保留 1 nm 净空与 25 nm 真实搭接对照。 |
+| [斜坡与径向近切](../crates/isleward_physics/tests/articulation.rs#L508-L674) | `bf79cae` 复现共轴转动贴合真实斜坡时拒绝推进、浅入射止动角偏晚。`c3071e8` 用链上投影界排除相切，再对确有穿入的轨迹求首个零间隙。保留 1 nm 净空与 25 nm 真实搭接对照。 |
 | [自由船反作用](../crates/isleward_physics/tests/free_ship.rs#L94-L254) | 1、2、10 级驱动都只向 4 kg·m² 船壳交接一次 −2 N·m·s，下一刻角速度 −0.5 rad/s。对转保留两个轴承和两笔能耗。`4f91603` 复现完全相消仍生成待收项，`dbfe071` 只省去严格为零的余量，8×10⁻¹³ N·m·s 仍消费一次。3,600 刻加速、反转和制动共 300 轮，逐刻验证动量与能量。 |
 | [双面内碰与限能](../crates/isleward_physics/tests/free_ship.rs#L362-L554) | 两轴同刻碰本船后没有净推进。偏心炮塔在转动船壳上分别通电和断电 600 刻，另验 128 组双马达临界电量。`49b1a6d` 复现第 65 刻试算与核销相差约 6.94×10⁻¹⁸ J 导致拒绝，`d9e7db2` 统一求和次序，继续严格要求每轴消耗不超过供给。 |
 | [旋转中拆轴](../crates/isleward_physics/tests/free_ship.rs#L565-L682) | 在有待收反作用时释放末轴或仍有子轴的分支。核对姿态、速度、碰撞形状、所属世代和待收项，拒绝旧代与重复消费，分离后继续逐刻核对两组总动量和动能。 |
@@ -582,7 +582,7 @@ cargo test --offline --locked --release -p isleward_physics --test revolute --te
 
 #### P5 · 跨船接触与工坊转台试验台
 
-`443a5a1` 先固定四类外部响应，`753b3ef` 接入 [advance_group](../crates/isleward_physics/src/solver/articulation/ship/group.rs#L400-L471)。每个根在同一刻先 `begin`，一起提交驱动。船体六个自由度、各轴、独立货物按接触点速度联立。以已试算的[整段运动](../crates/isleward_physics/src/solver/articulation/ship/group/travel.rs#L532-L589)检查交叉，合组后从同一初态重算，并继续查第三方。各组确认前不发布。根的外部交换、已直接施加的冲量和未施加的机械余量分列，只有最后一项会在下一刻消费。重复身份、错刻或驱动不全均拒绝整批提交。
+`443a5a1` 先固定四类外部响应，`753b3ef` 接入 [advance_group](../crates/isleward_physics/src/solver/articulation/ship/group.rs#L400-L471)。每个根在同一刻先 `begin`，一起提交驱动。船体六个自由度、各轴、独立货物按接触点速度联立。以已试算的[整段运动](../crates/isleward_physics/src/solver/articulation/ship/group/travel.rs#L551-L609)检查交叉，合组后从同一初态重算，并继续查第三方。各组确认前不发布。根的外部交换、已直接施加的冲量和未施加的机械余量分列，只有最后一项会在下一刻消费。重复身份、错刻或驱动不全均拒绝整批提交。
 
 | 常驻验收 | 独立对照和修复证据 |
 |---|---|
@@ -662,7 +662,7 @@ cargo run --offline --locked --release --example workshop -- --capture-rotor tar
 | 测试提交 | 修复前的失败条件 | 修复与独立判据 |
 |---|---|---|
 | `2a1f546`、`525c195` | 主轴高 6 格，两轴均为 15 rpm，第 133 刻贴地滑动时失败 | `cc63204` 联立计算法向压力与滑动摩擦，`43d601b` 让独立机构和工坊共用[逐点复验](../crates/isleward_physics/src/solver/articulation/constraints.rs)。[双臂解析对照](../crates/isleward_physics/tests/external.rs#L109-L202)检验四组力臂下的冲量、两轴角速和耗散。两段竖向偏距为 0.375 和 0.374 m 时，法向冲量为 10.620110471 N·s，切向冲量为 6.903071806 N·s |
-| `19e6d23`、`7e3611a` | 主轴高 8 格，断电后两轴切到 −30 和 +30 rpm，第 2,164 刻反复判定为即刻碰撞 | `82a6b8a`、`c03b095` 对[重新积分的路径](../crates/isleward_physics/src/solver/articulation/sweep.rs#L331-L407)重新确认分离和穿面，按真实贴合点生成约束。[另一棱再撞](../crates/isleward_physics/tests/articulation.rs#L545-L570)原本把 80 µs 误报成 0，正反转三组按 `2Δθ / abs(ω)` 校验碰撞时刻，误差不超过 `1e−10 s` |
+| `19e6d23`、`7e3611a` | 主轴高 8 格，断电后两轴切到 −30 和 +30 rpm，第 2,164 刻反复判定为即刻碰撞 | `82a6b8a`、`c03b095` 对[重新积分的路径](../crates/isleward_physics/src/solver/articulation/sweep.rs#L388-L474)重新确认分离和穿面，按真实贴合点生成约束。[另一棱再撞](../crates/isleward_physics/tests/articulation.rs#L545-L570)原本把 80 µs 误报成 0，正反转三组按 `2Δθ / abs(ω)` 校验碰撞时刻，误差不超过 `1e−10 s` |
 | `f9bd132` | 主轴高 5 格，梁长 9 和 6 格，第 507 刻断电后贴地，微小闭合余速使扫掠反复细分 | `f230c69` 仅对静摩擦锥内仍在闭合的粘着接触[补算剩余冲量](../crates/isleward_physics/src/solver/articulation/constraints.rs#L410-L445)，保留无约束方向。`512ca9d` 单独固定斜抛箱第 107 刻的[微滑输入](../crates/isleward_physics/src/solver/articulation/tests.rs)，`2ede1e0` 补偿平移和自旋抵消时的点速舍入，逐项核对方向、耗散和冲量重放 |
 
 **覆盖**　45 组共 40,680 个控制刻全部通过，包括 18 组各 180 刻、3 组各 8,000 刻、8 组各 600 刻和 16 组各 540 刻。主轴离地 4、5、6、7、8 或 20 格，主梁长 7–10 格、副梁长 5–8 格，均宽 2 格、厚 1 格。逐刻核对实体身份、两处轴心、角速度、控制、能耗、梁底和接触记录。低位必须测到甲板正冲量，20 格高的对照组必须无甲板正冲量。保持 `1e−13 m/s` 的求解精度与 `1e−10 m` 的穿透上限。
@@ -675,6 +675,30 @@ cargo test --offline --locked --release -p isleward_physics --lib --test articul
 **故障定位**　`1dc7c96` 仅在旋转轴求解返回错误时向标准错误流写入 [`[rotor]` 记录](../crates/isleward_logic/src/logic/physics/rotor/diagnostic.rs)。首行给出实际求解刻和阶段。后续逐轴记录父局部安装位置与朝向、目标转速、供电、角度和角速度，并列出相关刚体的质量、位姿、速度和重力。窗口保留最后确认帧。日志不包含完整世界和历史操作。
 
 **回归**　`f230c69` 的 Quick 110、Full 6,264、Stress 168、Soak 2 全过，无跳过、未判定或超时。截至 `9fb1a69`，离线 Release 通过定义 2、逻辑 180、物理 310、验证器 28、主程序及界面 19、工坊 78、渲染 41 项，共 658 项。正式及示例构建、格式和严格 Clippy 通过。双轴场景通过逻辑层回放核验。另用 `--capture-rotor` 复跑原工坊单轴交互、落箱和反转，GPU 离屏生成 11 幅画面。
+
+<a id="rotor-coast"></a>
+
+#### P5 · 第 6,058 刻断电双长臂滑动
+
+**现场与复现范围**　最后有效画面是第 6,057 刻，`[rotor]` 报 `tick=6058 stage=advance_mixed error=旋转轴求解失败 UnsafeStep`。`7cfda4f` 用[原始轴状态](../crates/isleward_logic/src/logic/physics/rotor/tests/coast.rs#L4-L195)和 14、16 格钢梁重现失败。两轴均断电，保留副轴累计角 `41.006443880302086 rad`。核对两臂质量（122.4375、107.8125 kg）、质心、碰撞叶数（10、9）、位姿及线角速度。只需规定基座的局部甲板和两臂，无引力枪输入也会失败。日志未给出全部 370 个基座碰撞叶、其余 8 个实体及此前操作，不把对照场景当成完整存档。
+
+| 修复前的证据 | 修复及独立对照 |
+|---|---|
+| `afbb2ba` 在分块甲板上把段初约 `1.27e−13 m` 的微重叠当成新增穿入，反复缩步到无可用时段。整片甲板上沿切线试走，1,024 次子步仍未走完一刻 | `02cd745` 只在尚未分离时保留[已验收的初始深度](../crates/isleward_physics/src/solver/articulation/sweep.rs#L168-L230)。`fc45d9c` 分别验证[超限拒绝、离开无冲量、分离后另一棱再撞](../crates/isleward_physics/tests/articulation.rs#L572-L608)，正反向均按零间隙判定再撞 |
+| 仅修初始深度，整片甲板首刻角动量残差仍为 `1.04e−10 N·m·s`，超过 `1e−10` 的独立预算 | `6c42651`、`57741ab` 在规定基座上对[持续贴面滑动](../crates/isleward_physics/src/solver/articulation/sweep/slide.rs)复核曲线覆盖、穿入、动量与动能，同根与跨根均扫掠修正后的轨迹。`a525d3a` 以[两梁绝对角速](../crates/isleward_logic/src/logic/physics/rotor/tests/coast.rs#L198-L313)独立核对首刻摩擦、角动量和耗散。两种甲板各跑 240 刻，第 6,060 刻起停稳，端点每刻法向冲量约 8.0869 N·s，马达冲量和用电均为零 |
+| `d8738a3` 另用[工坊建造指令](../crates/isleward_logic/tests/rotor/pendulum.rs#L224-L336)搭两臂并放 8 个静箱。带载换向第 4,927 刻反复缩短已确认的时段，第 4,934 刻线性贴面细分耗尽 | `6119714` 只复用[时长相同的规定根试算](../crates/isleward_physics/src/solver/articulation/ship/group/travel.rs#L478-L529)，自由根仍重算。`57741ab` 加入二次角轨迹。断电、双轴 +15 rpm、断电、−15/+15 rpm、断电各 1,600 刻，逐刻验两轴、梁底、支撑和远箱休眠 |
+
+`49ab8a7`、`8be2499` 只在两块严格共面、无缺口的实心支面覆盖整段时连续过缝。[边界对照](../crates/isleward_logic/src/logic/physics/rotor/tests/coast.rs#L319-L441)验证叶序反转仍承重，断边、0.25 mm 缺口和 0.020 mm 落差均卸载；另设 0.120 mm 外的同根或独立挡块，两者均在刻内撞停，时差小于 `1e−8 s`。`ea78bd0` 让[八箱在故障刻分时落地](../crates/isleward_logic/src/logic/physics/rotor/tests/coast.rs#L443-L508)，240 刻的双轴状态、轴载、接触记录和耗散与无箱时逐项相等。原 `1e−10 m` 穿透上限、`1e−13 m/s` 求解精度和失败保护不变。
+
+**单刻耗时**　Apple M4 / 16 GiB，macOS 27.2.1，Rust nightly `a27f10be2`，单线程 Release。原版带诊断试跑分块、整片甲板分别约 372 ms、7.26 s 后失败。`8be2499` 仅计三体 `advance_mixed`，启用接触记录，每种布局首样本另计，再采 20 次取最近秩。分块甲板首样本 331 µs，p50 / p95 / 最大 290 / 308 / 309 µs，整片 278 / 285 / 291 µs；断边、缺口、下阶 p50 为 3.53–3.65 ms。以上不是完整工坊的帧时或 UPS。
+
+```sh
+cargo test --offline --locked --release -p isleward_logic --lib -- tick_6058 --test-threads=1
+cargo test --offline --locked --release -p isleward_logic --test rotor -- pendulum::long_perpendicular_arms
+cargo test --offline --locked --release -p isleward_physics --test articulation -- a_departing_edge
+```
+
+**回归**　以上三条命令分别运行 5、1、1 项，均通过。`8be2499` 的 Quick 110、Full 6,264、Stress 168、Soak 2 全过，无跳过、未判定或超时。含 `ea78bd0` 的隔离对照，离线 Release 共通过 665 项：定义 2、逻辑 186、物理 311、验证器 28、主程序及界面 19、工坊 78、渲染 41。正式和示例构建、格式和严格 Clippy 通过。双长臂用逻辑层和求解器回放验证；另跑原工坊 `--capture-rotor` 单轴交互，GPU 离屏生成 11 幅画面。
 
 记录阶段、实际提交、可运行命令、已覆盖的场景与数量、最大偏差、未通过案例及下一项工作。验收依据优先级为玩法与权威契约、适用的独立真值、物理不变量、变形对照、历史轨迹。若判据冲突，先核对模型前提与参考实现，不用新跑分覆盖旧问题。
 

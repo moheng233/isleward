@@ -1,4 +1,4 @@
-use crate::{generated, world::Frame};
+use crate::{generated, statics::variation, world::Frame};
 use glam::DVec3;
 use isleward_physics::{DT, solver::audit::AttemptKind};
 use std::{
@@ -75,6 +75,8 @@ pub(crate) struct Checks {
     count: usize,
     first: Option<String>,
     pub first_rule: Option<&'static str>,
+    pub stage: &'static str,
+    first_site: Option<(&'static str, String)>,
     undecided: Option<String>,
     violations: BTreeSet<&'static str>,
     peaks: BTreeMap<&'static str, (f64, String)>,
@@ -198,12 +200,23 @@ impl Checks {
         if failed {
             if self.first.is_none() {
                 self.first_rule = Some(name);
+                self.first_site = Some((self.stage, at.to_string()));
             }
             self.fail(format!("{name} error={error:e} {location}"));
         }
         if peak {
             self.peaks.insert(name, (error, location));
         }
+    }
+
+    pub(crate) fn failed_stage(&self) -> Option<&'static str> {
+        self.first_site.as_ref().map(|s| s.0)
+    }
+
+    pub(crate) fn reproduces(&self, original: &Self) -> bool {
+        self.first_rule.is_some()
+            && self.first_rule == original.first_rule
+            && self.first_site == original.first_site
     }
 
     #[cfg(test)]
@@ -278,7 +291,9 @@ impl Filter {
             } else {
                 Tier::Quick
             });
-        let selected = case.tier == tier || (tier == Tier::Full && case.tier == Tier::Quick);
+        let selected = case.tier == tier
+            || (tier == Tier::Full && case.tier == Tier::Quick)
+            || (self.seed.is_some() && self.tier.is_none() && case.id == variation::ID);
         selected
             && self
                 .params
@@ -305,11 +320,18 @@ pub(crate) fn run(
     let filter = Filter::parse(args)?;
     generated::register(&mut cases);
     inventory::validate(&cases)?;
-    if filter.replay.is_some() && filter.id.as_deref() == Some(generated::ID) {
+    if filter.replay.is_some() && filter.id.as_deref() == Some(variation::ID) {
+        cases = vec![variation::Sample::parse(&filter.params[0])?.case()];
+    } else if filter.replay.is_some() && filter.id.as_deref() == Some(generated::ID) {
         cases = vec![generated::Sample::parse(&filter.params[0])?.case()];
     } else if let Some(seed) = filter.seed {
-        cases.retain(|c| c.id != generated::ID);
-        cases.push(generated::Sample::new(seed).case());
+        if filter.id.as_deref() == Some(variation::ID) {
+            cases.retain(|c| c.id != variation::ID);
+            cases.push(variation::Sample::new(seed).case());
+        } else {
+            cases.retain(|c| c.id != generated::ID && c.id != variation::ID);
+            cases.push(generated::Sample::new(seed).case());
+        }
     }
     let selected: Vec<_> = cases
         .into_iter()
@@ -387,24 +409,31 @@ pub(crate) fn run(
                 "undecided"
             };
             if status == "fail"
-                && case.id == generated::ID
+                && matches!(case.id, generated::ID | variation::ID)
                 && let Some(rule) = c.first_rule
             {
-                let original = generated::Sample::parse(&case.params)?;
-                let (small, attempts) =
-                    original.reduce(|s| s.case().execute(None).first_rule == Some(rule));
-                if small != original {
-                    let minimal = small.case();
+                let (minimal, attempts) = if case.id == variation::ID {
+                    let original = variation::Sample::parse(&case.params)?;
+                    let (small, attempts) = original.reduce(|s| s.reproduces(&c));
+                    (small.case(), attempts)
+                } else {
+                    let original = generated::Sample::parse(&case.params)?;
+                    let (small, attempts) =
+                        original.reduce(|s| s.case().execute(None).reproduces(&c));
+                    (small.case(), attempts)
+                };
+                if minimal.params != case.params {
                     let path = dir.join(format!("{i}.min.pvs"));
                     minimal.save(&path).unwrap();
+                    let reduced = minimal.execute(None);
                     let check = minimal.execute(Some((
                         File::create(dir.join(format!("{i}.min.trace"))).unwrap(),
-                        c.focus,
+                        reduced.focus,
                     )));
-                    check.trace.unwrap().flush().unwrap();
-                    if check.first_rule != Some(rule) {
+                    if !check.reproduces(&c) || reduced.first != check.first {
                         status = "nonrepeatable";
                     }
+                    check.trace.unwrap().flush().unwrap();
                     writeln!(
                         metadata,
                         "{i}: reduced {rule} attempts={attempts} params={} replay={}",

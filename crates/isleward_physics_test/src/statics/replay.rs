@@ -3,8 +3,8 @@ use glam::DQuat;
 use isleward_physics::CELL;
 use voxel::ShapeKind::{InnerCorner, OuterCorner, Ramp};
 
-const DEADLINE: usize = 600;
-const WINDOW: usize = 3600;
+pub(super) const DEADLINE: usize = 600;
+pub(super) const WINDOW: usize = 3600;
 
 pub(super) fn register(out: &mut Vec<Case>) {
     for lower in [Ramp, OuterCorner, InnerCorner] {
@@ -127,7 +127,7 @@ fn support_switch_distinguishes_order_from_chatter_and_loss() {
     assert!(check(&[a, (4, 3, b.2)]));
 }
 
-fn observe(c: &mut Checks, world: &mut World, bodies: &mut [Body]) {
+pub(super) fn observe(c: &mut Checks, world: &mut World, bodies: &mut [Body]) {
     let start = bodies.to_vec();
     let mut baseline = None;
     for t in 0..WINDOW {

@@ -40,4 +40,15 @@ fn replay_starts_a_fresh_process_and_excludes_parameter_overrides() {
     assert_eq!(run(&["--case", "PVS-MISSING"]).status.code(), Some(2));
     fs::write(&file, "pvs-v2\tPVS-GEN-001\tgen=1,seed=12,n=3,extras=0\n").unwrap();
     assert_eq!(run(&["--replay", path]).status.code(), Some(2));
+    for (params, expected) in [
+        ("gen=1,seed=2,mode=drop,keep=0", 0),
+        ("gen=1,seed=1,mode=bridge,keep=0", 0),
+        ("gen=1,seed=1,mode=bridge,keep=80", 2),
+        ("gen=1,seed=1,mode=drop,keep=0", 2),
+        ("gen=2,seed=2,mode=drop,keep=0", 2),
+    ] {
+        fs::write(&file, format!("pvs-v1\tPVS-GEN-002\t{params}\n")).unwrap();
+        let result = run(&["--replay", path]);
+        assert_eq!(result.status.code(), Some(expected), "{result:?}");
+    }
 }

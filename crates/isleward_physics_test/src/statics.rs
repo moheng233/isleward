@@ -3,6 +3,7 @@ mod geometry;
 mod orient;
 mod replay;
 mod terrain;
+pub(crate) mod variation;
 
 use crate::{
     Case, Checks, Tier,
@@ -36,6 +37,7 @@ struct Fixture {
 pub(super) fn register(out: &mut Vec<Case>) {
     orient::register(out);
     replay::register(out);
+    variation::register(out);
 }
 
 fn confirm(c: &mut Checks, bodies: &[Body], expected: Verdict, dims: Option<[u8; 2]>) -> bool {

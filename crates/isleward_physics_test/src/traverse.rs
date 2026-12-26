@@ -42,7 +42,7 @@ fn energy(bodies: &[Body], states: &[Motion], u: DVec3) -> f64 {
         .sum()
 }
 
-fn step(c: &mut Checks, world: &mut World, bodies: &mut [Body]) -> Frame {
+pub(crate) fn step(c: &mut Checks, world: &mut World, bodies: &mut [Body]) -> Frame {
     let frame = world.step(c, bodies);
     let mut fixed = frame.before.iter().filter(|b| b.prescribed);
     let u = fixed.next().map_or(O, |b| b.linear);

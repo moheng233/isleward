@@ -13,7 +13,11 @@ fn template(kind: ShapeKind, base: Face, spin: Spin) -> StateId {
     StateId::for_orientation(kind, Orientation { base, spin })
 }
 
-fn voxels(id: u64, fixed: bool, cells: impl IntoIterator<Item = (IVec3, StateId)>) -> Body {
+pub(super) fn voxels(
+    id: u64,
+    fixed: bool,
+    cells: impl IntoIterator<Item = (IVec3, StateId)>,
+) -> Body {
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
     for (cell, state) in cells {

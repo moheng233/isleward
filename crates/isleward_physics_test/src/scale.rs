@@ -1,3 +1,6 @@
+mod cycles;
+mod groups;
+
 use crate::{
     Case, Checks, Tier, cube,
     generated::Sequence,
@@ -15,6 +18,8 @@ const GAP: f64 = 1. / 64.;
 const SEED: u64 = 20261224;
 
 pub fn register(out: &mut Vec<Case>) {
+    groups::register(out);
+    cycles::register(out);
     for (nx, ny, nz) in [(5, 5, 4), (10, 10, 10), (25, 20, 20)] {
         let n = nx * ny * nz;
         for mode in ["broad", "sparse", "dense"] {

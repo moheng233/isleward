@@ -323,8 +323,32 @@ fn impact_exiting_the_original_sweep_joins_a_previously_unreachable_third_body()
         .step_with_audit(&mut control, DT)
         .unwrap();
     live.step(&mut bodies, DT).unwrap();
+    assert_eq!(live.island_stats().retries, 1);
+    assert_eq!(live.island_stats().groups, 0);
     same_motion(&bodies, &control);
     let second = contacts(&log, 10, 11).next().unwrap();
     assert!(0. < second.time && second.time < DT);
     assert!((bodies[11].linear.x - 320. / 6.).abs() < 1e-8);
+}
+
+#[test]
+fn local_time_only_visits_the_impacted_lanes() {
+    let mut bodies = volley(6, 1.15);
+    for b in &mut bodies[9..] {
+        if b.linear.x != 0. {
+            b.linear.x = 8.;
+        }
+    }
+    let mut live = BroadPhase::default();
+    let mut control = bodies.clone();
+    let audit = BroadPhase::default()
+        .step_with_audit(&mut control, DT)
+        .unwrap();
+    live.step(&mut bodies, DT).unwrap();
+    same_motion(&bodies, &control);
+    let stats = live.island_stats();
+    assert_eq!(stats.retries, 0);
+    assert_eq!(stats.groups, 6);
+    assert_eq!(live.step_stats().sweep_queries + 1, audit.substeps.len());
+    assert!(stats.local_body_steps < (audit.substeps.len() - 2) * bodies.len());
 }

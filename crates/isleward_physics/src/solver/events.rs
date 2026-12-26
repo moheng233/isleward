@@ -1,5 +1,7 @@
 use super::{Body, BroadPhase, LocalTree, Pair, Pose, Report, integrate, safe_interval};
 
+mod islands;
+
 #[derive(Default)]
 pub(super) struct Events {
     pub active: Vec<bool>,
@@ -54,12 +56,24 @@ impl Events {
         if !valid || next <= time {
             return Err("invalid continuous collision step".into());
         }
+        self.project(bodies, time, next, end, report);
+        Ok(next)
+    }
+
+    fn project(
+        &mut self,
+        bodies: &mut [Body],
+        time: f64,
+        next: f64,
+        end: f64,
+        report: &mut Report<'_>,
+    ) {
         if next < end && self.origins.is_empty() {
             self.origins.extend(bodies.iter().map(|b| (b.pose, time)));
         }
         for (i, b) in bodies.iter_mut().enumerate() {
             if self.origins.is_empty() {
-                integrate(b, remaining);
+                integrate(b, end - time);
                 continue;
             }
             if !self.active.is_empty() && self.active[i] {
@@ -86,6 +100,5 @@ impl Events {
                 }
             }
         }
-        Ok(next)
     }
 }

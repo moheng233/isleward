@@ -35,6 +35,13 @@ pub struct StepStats {
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IslandStats {
+    pub groups: usize,
+    pub local_body_steps: usize,
+    pub retries: usize,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
     pub proxies: usize,
     pub leaves: usize,
@@ -120,6 +127,9 @@ pub struct BroadPhase {
     pairs: Vec<Pair>,
     stats: Stats,
     pub(crate) step_stats: StepStats,
+    pub(crate) islands: IslandStats,
+    limits: Vec<Aabb>,
+    pub(crate) escaped: bool,
     pub(crate) supports: crate::solver::SupportCache,
 }
 
@@ -140,6 +150,27 @@ impl BroadPhase {
 
     pub fn step_stats(&self) -> StepStats {
         self.step_stats
+    }
+
+    pub fn island_stats(&self) -> IslandStats {
+        self.islands
+    }
+
+    pub(crate) fn sweep_bounds(&self, i: usize) -> Aabb {
+        self.proxies[i].bounds.unwrap()
+    }
+
+    pub(crate) fn restricted(&self, indices: &[usize], margin: f64) -> Self {
+        let mut local = Self {
+            spatial_only: self.spatial_only,
+            ..Self::default()
+        };
+        for &i in indices {
+            let p = &self.proxies[i];
+            local.limits.push(self.sweep_bounds(i).expanded(margin));
+            local.set_local(p.id, Some(p.local.clone()));
+        }
+        local
     }
 
     pub fn stats(&self) -> Stats {
@@ -225,6 +256,13 @@ impl BroadPhase {
             p.update(b, motion);
             self.stats.proxies += usize::from(p.bounds.is_some());
             self.stats.leaves += b.colliders.len();
+        }
+        if !self.limits.is_empty() {
+            self.escaped |= self
+                .proxies
+                .iter()
+                .zip(&self.limits)
+                .any(|(p, limit)| !limit.contains(p.bounds.unwrap()));
         }
     }
 

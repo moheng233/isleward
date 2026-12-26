@@ -158,6 +158,44 @@ impl Roll {
 }
 
 impl Loads {
+    pub(super) fn distribute<T>(
+        &self,
+        owner: &[usize],
+        groups: &mut [T],
+        group: impl Fn(&mut T) -> (&[usize], &mut Self),
+    ) -> bool {
+        for mut load in self.0.iter().copied() {
+            let p = &mut load.pair;
+            let index = owner[p.a].min(owner[p.b]);
+            if index == usize::MAX {
+                continue;
+            }
+            let (indices, local) = group(&mut groups[index]);
+            let (Ok(a), Ok(b)) = (indices.binary_search(&p.a), indices.binary_search(&p.b)) else {
+                return false;
+            };
+            p.a = a;
+            p.b = b;
+            local.0.push(load);
+        }
+        true
+    }
+
+    pub(super) fn append_local(&mut self, indices: &[usize], loads: Self) {
+        self.0
+            .extend(loads.0.into_iter().filter(|l| l.time > 0.).map(|mut l| {
+                l.pair.a = indices[l.pair.a];
+                l.pair.b = indices[l.pair.b];
+                l
+            }));
+    }
+
+    pub(super) fn merge(&mut self) {
+        self.0
+            .sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| b.time.total_cmp(&a.time)));
+        self.0.dedup_by_key(|load| load.pair);
+    }
+
     pub(super) fn record(&mut self, contacts: &[Constraint], time: f64) {
         let start = self.0.len();
         for patch in contacts.chunk_by(|a, b| a.pair == b.pair) {
@@ -175,10 +213,7 @@ impl Loads {
             }
         }
         if start != 0 && self.0.len() != start {
-            self.0.sort_unstable_by(|a, b| {
-                a.pair.cmp(&b.pair).then_with(|| b.time.total_cmp(&a.time))
-            });
-            self.0.dedup_by_key(|load| load.pair);
+            self.merge();
         }
     }
 

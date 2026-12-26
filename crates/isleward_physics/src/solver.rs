@@ -894,6 +894,7 @@ fn advance(
     mut report: Report<'_>,
 ) -> Result<(), String> {
     broad.step_stats = Default::default();
+    broad.islands = Default::default();
     if !dt.is_finite() || dt < 0. {
         return Err("invalid physics step duration".into());
     }
@@ -965,7 +966,16 @@ fn advance(
             return Ok(());
         }
         broad.step_stats.sweep_queries += 1;
-        time = events.advance(broad, bodies, time, dt, &mut report)?;
+        let next = events.advance(broad, bodies, time, dt, &mut report)?;
+        time = if time == 0.
+            && next < dt
+            && matches!(report, Report::Off)
+            && events.try_local(broad, bodies, &mut loads, dt)
+        {
+            dt
+        } else {
+            next
+        };
     }
 }
 

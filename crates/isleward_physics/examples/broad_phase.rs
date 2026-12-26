@@ -3,7 +3,7 @@ mod cases;
 
 use cases::Scene;
 use isleward_physics::{
-    DT,
+    Body, DT,
     broad_phase::{BroadPhase, Stats, StepStats},
 };
 use std::{hint::black_box, time::Instant};
@@ -33,8 +33,11 @@ fn main() -> Result<(), String> {
 fn measure(name: &str, samples: usize) -> Result<(), String> {
     let mut scene = Scene::new(name)?;
     let mut linear = BroadPhase::default();
-    let mut indexed = BroadPhase::default();
-    let mut solver = BroadPhase::default();
+    let mut indexed = BroadPhase::bp2();
+    let mut timed = BroadPhase::default();
+    let mut diagnostics = BroadPhase::bp2();
+    let mut spatial_step = BroadPhase::bp2();
+    let mut timed_step = BroadPhase::default();
     for tick in 0..=WARMUP + samples {
         scene.set_tick(tick);
         let bodies = &scene.bodies;
@@ -42,14 +45,29 @@ fn measure(name: &str, samples: usize) -> Result<(), String> {
         let reference = black_box(linear.pairs_linear(bodies, DT));
         let linear_ns = start.elapsed().as_nanos();
 
-        let start = Instant::now();
-        indexed.sync(bodies, DT);
-        let updated = Instant::now();
-        let pairs = black_box(indexed.query_pairs());
-        let finished = Instant::now();
-        let count = pairs.len();
-        assert_eq!(count, scene.expected, "{name} tick {tick}");
-        assert_eq!(reference, pairs, "{name} tick {tick}");
+        let query = |tree: &mut BroadPhase, expected: usize| {
+            let start = Instant::now();
+            tree.sync(bodies, DT);
+            let updated = Instant::now();
+            let pairs = black_box(tree.query_pairs());
+            let finished = Instant::now();
+            assert_eq!(pairs.len(), expected, "{name} tick {tick}");
+            if expected != 0 {
+                assert_eq!(reference, pairs, "{name} tick {tick}");
+            }
+            (
+                (updated - start).as_nanos(),
+                (finished - updated).as_nanos(),
+            )
+        };
+        let (bp2, bp3);
+        if tick % 2 == 0 {
+            bp2 = query(&mut indexed, scene.expected);
+            bp3 = query(&mut timed, scene.timed_candidates());
+        } else {
+            bp3 = query(&mut timed, scene.timed_candidates());
+            bp2 = query(&mut indexed, scene.expected);
+        }
         assert_eq!(
             linear.root_pairs(),
             indexed.root_pairs(),
@@ -69,16 +87,28 @@ fn measure(name: &str, samples: usize) -> Result<(), String> {
             reinserts,
             ..
         } = indexed.stats();
-        assert_eq!(candidates, count);
-        let step = measure_step(&scene, &mut solver)?;
+        assert_eq!(candidates, scene.expected);
+        let step = measure_step(&scene, &mut diagnostics)?;
+        let plain = compare_steps(&scene, &mut spatial_step, &mut timed_step, tick)?;
         if (1..=WARMUP).contains(&tick) {
             continue;
         }
         let sample = tick.saturating_sub(WARMUP);
         let roots = indexed.root_pairs().len();
-        let update_ns = (updated - start).as_nanos();
-        let query_ns = (finished - updated).as_nanos();
+        let (update_ns, query_ns) = bp2;
         let bp2_ns = update_ns + query_ns;
+        let (bp3_update_ns, bp3_query_ns) = bp3;
+        let bp3_ns = bp3_update_ns + bp3_query_ns;
+        let bp3_roots = timed.root_pairs().len();
+        let Stats {
+            candidates: bp3_candidates,
+            leaf_tests: bp3_leaf_tests,
+            local_node_tests: bp3_local_node_tests,
+            pruned_roots,
+            pruned_nodes,
+            pruned_leaves,
+            ..
+        } = timed.stats();
         let bp1_roots = linear.stats().root_tests;
         println!(
             "{{\"case\":\"{name}\",\"sample\":{sample},\"tick\":{tick},\
@@ -89,10 +119,52 @@ fn measure(name: &str, samples: usize) -> Result<(), String> {
             \"local_builds\":{local_builds},\"inserts\":{inserts},\
             \"removals\":{removals},\"reinserts\":{reinserts},\
             \"bp1_ns\":{linear_ns},\"update_ns\":{update_ns},\
-            \"query_ns\":{query_ns},\"bp2_ns\":{bp2_ns},{step}}}"
+            \"query_ns\":{query_ns},\"bp2_ns\":{bp2_ns},\"bp3_update_ns\":{bp3_update_ns},\
+            \"bp3_query_ns\":{bp3_query_ns},\"bp3_ns\":{bp3_ns},\"bp3_roots\":{bp3_roots},\
+            \"bp3_local_node_tests\":{bp3_local_node_tests},\"bp3_leaf_tests\":{bp3_leaf_tests},\
+            \"bp3_candidates\":{bp3_candidates},\"pruned_roots\":{pruned_roots},\
+            \"pruned_nodes\":{pruned_nodes},\"pruned_leaves\":{pruned_leaves},{step},{plain}}}"
         );
     }
     Ok(())
+}
+
+fn compare_steps(
+    scene: &Scene,
+    old: &mut BroadPhase,
+    new: &mut BroadPhase,
+    tick: usize,
+) -> Result<String, String> {
+    if scene.name == "dense" {
+        return Ok("\"bp2_plain_ns\":null,\"bp3_plain_ns\":null,\"bp3_sweep_queries\":null".into());
+    }
+    let measure = |tree: &mut BroadPhase, bodies: &mut [Body]| -> Result<u128, String> {
+        let start = Instant::now();
+        tree.step(black_box(bodies), DT)?;
+        Ok(start.elapsed().as_nanos())
+    };
+    let mut a = scene.bodies.clone();
+    let mut b = scene.bodies.clone();
+    let (bp2, bp3);
+    if tick % 2 == 0 {
+        bp2 = measure(old, &mut a)?;
+        bp3 = measure(new, &mut b)?;
+    } else {
+        bp3 = measure(new, &mut b)?;
+        bp2 = measure(old, &mut a)?;
+    }
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(
+            (x.id, x.pose, x.linear, x.angular, x.sleeping),
+            (y.id, y.pose, y.linear, y.angular, y.sleeping),
+            "{} tick {tick}",
+            scene.name
+        );
+    }
+    let sweeps = new.step_stats().sweep_queries;
+    Ok(format!(
+        "\"bp2_plain_ns\":{bp2},\"bp3_plain_ns\":{bp3},\"bp3_sweep_queries\":{sweeps}"
+    ))
 }
 
 fn measure_step(scene: &Scene, solver: &mut BroadPhase) -> Result<String, String> {

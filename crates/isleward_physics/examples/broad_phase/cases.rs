@@ -1,10 +1,23 @@
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 use isleward_physics::{Body, Collider, DT, Mass, Pose, solver::ContactDiagnostic};
 use std::sync::Arc;
 
-pub const NAMES: [&str; 11] = [
-    "ship", "fleet100", "fleet300", "islands", "sparse", "convoy", "burst", "dense", "wake",
-    "chain", "remote",
+pub const NAMES: [&str; 15] = [
+    "ship",
+    "fleet100",
+    "fleet300",
+    "islands",
+    "sparse",
+    "convoy",
+    "burst",
+    "dense",
+    "wake",
+    "chain",
+    "remote",
+    "packed",
+    "crossing",
+    "rotors",
+    "interleaved",
 ];
 
 pub struct Scene {
@@ -92,6 +105,29 @@ fn strike(name: &str) -> Vec<Body> {
     group
 }
 
+fn flybys(rotate: bool) -> Vec<Body> {
+    let mut out = Vec::with_capacity(2048);
+    for i in 0..1024 {
+        let origin = grid(i, 32) * 16.;
+        if rotate {
+            let half = DVec3::new(4., 0.01, 0.01);
+            let mut rod = body(2 * i, origin, 0., [Collider::cuboid(-half, half)].into());
+            rod.pose.rotation = DQuat::from_rotation_z(-15_f64.to_radians());
+            rod.angular = std::f64::consts::TAU * 5. * DVec3::Z;
+            let target = body(2 * i + 1, origin + 4.5 * DVec3::X, 0., hull(1, 1));
+            out.extend([rod, target]);
+        } else {
+            let h = DVec3::splat(1. / 16.);
+            let shapes: Arc<[_]> = [Collider::cuboid(-h, h)].into();
+            let left = body(2 * i, origin - 0.25 * DVec3::X, 60., shapes.clone());
+            let mut right = body(2 * i + 1, origin - 0.75 * DVec3::Y, 0., shapes);
+            right.linear = 60. * DVec3::Y;
+            out.extend([left, right]);
+        }
+    }
+    out
+}
+
 impl Scene {
     pub fn new(name: &str) -> Result<Self, String> {
         let name = NAMES
@@ -112,8 +148,30 @@ impl Scene {
                         )
                     })
                     .collect();
-                // 扫掠盒覆盖相邻船首尾各 10 对；共移误报留到 BP3。
+                // BP2 的扫掠盒覆盖相邻船首尾各 10 对。
                 (fleet, n / 10 * 9 * 10)
+            }
+            "packed" => (
+                (0..10_000)
+                    .map(|i| body(i, grid(i, 100) * 1.5, 80., hull(1, 1)))
+                    .collect(),
+                9900,
+            ),
+            "crossing" | "rotors" => (flybys(name == "rotors"), 1024),
+            "interleaved" => {
+                let leaves: Arc<[_]> = (0..1024)
+                    .map(|i| {
+                        let p = 3. * grid(i, 32);
+                        Collider::cuboid(p - 0.375, p + 0.375)
+                    })
+                    .collect();
+                (
+                    vec![
+                        body(0, DVec3::ZERO, 80., leaves.clone()),
+                        body(1, 1.5 * DVec3::X, 80., leaves),
+                    ],
+                    32 * 63,
+                )
             }
             "islands" => (decks(), 20),
             "sparse" | "convoy" | "burst" => {
@@ -145,7 +203,10 @@ impl Scene {
     }
 
     pub fn set_tick(&mut self, tick: usize) {
-        if matches!(self.name, "chain" | "remote" | "wake") {
+        if matches!(
+            self.name,
+            "chain" | "remote" | "wake" | "crossing" | "rotors"
+        ) {
             return;
         }
         if self.name == "burst" {
@@ -164,6 +225,13 @@ impl Scene {
         }
         for (body, origin) in self.bodies.iter_mut().zip(&self.origins) {
             body.pose.translation = origin + body.linear * (DT * tick as f64);
+        }
+    }
+
+    pub fn timed_candidates(&self) -> usize {
+        match self.name {
+            "fleet100" | "fleet300" | "packed" | "crossing" | "rotors" | "interleaved" => 0,
+            _ => self.expected,
         }
     }
 

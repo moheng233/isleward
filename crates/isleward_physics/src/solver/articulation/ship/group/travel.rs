@@ -476,15 +476,22 @@ fn simulate<'a>(
         }
         let mut dt = DT - time;
         let mut attempts = 0;
-        let flights = loop {
+        let mut flights: Vec<Flight<'_>> = Vec::with_capacity(units.len());
+        loop {
             attempts += 1;
             if attempts > 128 || time + dt <= time {
                 return Err(Error::UnsafeStep);
             }
-            let mut flights = units
-                .iter()
-                .map(|u| Flight::predict(u, dt))
-                .collect::<Result<Vec<_>, _>>()?;
+            // 规定根的已验证区间可直接保留。自由根的陀螺输运依赖试算时长，缩短时必须重算。
+            for (i, u) in units.iter().enumerate() {
+                if let Some(f) = flights.get_mut(i) {
+                    if !u.hull.prescribed || f.dt != dt {
+                        *f = Flight::predict(u, dt)?;
+                    }
+                } else {
+                    flights.push(Flight::predict(u, dt)?);
+                }
+            }
             let common = flights.iter().map(|f| f.dt).fold(dt, f64::min);
             if common < dt {
                 dt = common;
@@ -492,10 +499,10 @@ fn simulate<'a>(
             }
             let t = constrained(&mut flights)?;
             if t >= 1. {
-                break flights;
+                break;
             }
             dt = (t * dt).min(dt.next_down());
-        };
+        }
         for (u, f) in units.iter_mut().zip(flights) {
             f.commit(u, time, out)?;
             if trace && !u.boundary() {

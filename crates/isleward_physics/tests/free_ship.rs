@@ -778,3 +778,56 @@ fn a_stop_reached_by_centrifugal_motion_charges_one_impact_then_supports_the_rem
         }
     }
 }
+
+#[test]
+fn a_turning_hull_catches_a_coasting_arm_at_the_corner_and_keeps_the_support() {
+    for gap in [1e-6_f64, 1e-4, 2.25e-4] {
+        let inertia = 20. + 12. * gap.sin();
+        let reduced = 4. - (4. + 6. * gap.sin()).powi(2) / inertia;
+        let omega = 20. / inertia;
+        let loss = 120. * gap.sin() / inertia;
+        let incoming = (2. * loss / reduced).sqrt();
+        let t = 2. * gap / incoming;
+        for side in [-1., 1.] {
+            let mut b = hull();
+            b.angular = Z;
+            let face = 2. + 0.5 * gap.cos() + 1.5 * gap.sin();
+            let p = face * X + side * 1.5 * Y;
+            let h = 0.2 * (Y + Z);
+            b.colliders = vec![Collider::cuboid(p - h, p + h + 0.1 * X)].into();
+            let mut arm = rotor(2, 1, 2. * X + side * Y);
+            arm.mount.pivot = 2. * X;
+            let mut s = ship(b, vec![arm]);
+            s.begin(stamp(0)).unwrap();
+            let out = s.advance(&[(2, OFF)]).unwrap();
+            assert!(out.limits.is_empty());
+            let mut moment = 0.;
+            for c in &out.contacts {
+                near(c.time, t);
+                let local = DQuat::from_rotation_z(-c.time);
+                vec_near(local * c.normal, -X);
+                // 从整组质心的直线运动还原接触时刻的活动轴心。
+                let center = X + 0.5 * side * Y;
+                let world_center = center + Z.cross(center) * t;
+                let local_center = X + 0.5 * (gap.sin() * X + side * gap.cos() * Y);
+                let point = local * (c.point - world_center) + local_center;
+                near(point.x, face);
+                near(point.y, side * (1.5 * gap.cos() - 0.5 * gap.sin()));
+                let j = local * (c.normal * c.normal_impulse + c.friction_impulse);
+                moment += (point - 2. * X).cross(j).z;
+            }
+            let support = 6. * gap.cos() * omega * omega * (DT - t);
+            near(moment, side * (reduced * incoming + support));
+            near(out.axes[0].state.angle, -side * gap);
+            near(out.axes[0].state.speed, 0.);
+            near(out.impact_j, loss);
+            s.begin(stamp(1)).unwrap();
+            near(s.hull().angular.z, omega);
+            let held = s.advance(&[(2, OFF)]).unwrap();
+            assert!(!held.contacts.is_empty());
+            near(held.impact_j, 0.);
+            near(held.axes[0].state.angle, -side * gap);
+            near(held.axes[0].state.speed, 0.);
+        }
+    }
+}

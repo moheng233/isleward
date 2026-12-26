@@ -310,3 +310,173 @@ fn group_rejects_duplicate_ids_wrong_epoch_and_incomplete_drives_atomically() {
     begin(&mut ships[..1]);
     assert!(advance_group(&mut ships, &[(2, OFF)]).is_err());
 }
+
+#[test]
+fn a_live_motor_pressed_against_another_island_pays_only_for_the_confirmed_hold() {
+    let wall = body(3, 2. * X + 0.25 * Y, DVec3::splat(0.25), 10., true);
+    let mut ships = [rotor(hub(1, O, true), Z, blades(), 0., 0.), loose(wall)];
+    for available_j in [0.06, 0.24, 1., 0.06, 0.] {
+        begin(&mut ships);
+        let input = Drive {
+            target_speed: 3.,
+            available_j,
+        };
+        let s = advance_group(&mut ships, &[(2, input)]).unwrap();
+        let j = (available_j * DT / 0.001).sqrt().min(120. * DT);
+        let a = &s.axes[0];
+        near(a.state.angle, 0.);
+        near(a.state.speed, 0.);
+        near(a.motor_impulse, j);
+        near(a.consumed_j, 0.001 * j * j / DT);
+        near(a.loss_j, a.consumed_j);
+        assert!(a.consumed_j <= available_j);
+        near(s.impact_j, 0.);
+        near(s.roots[0].external.angular.z, -j);
+        vector(s.roots[1].external.linear, -s.roots[0].external.linear);
+        assert!(s.contacts.iter().all(|r| r.time == 0.));
+        assert_eq!(s.contacts.is_empty(), j == 0.);
+    }
+    begin(&mut ships);
+    let s = advance_group(
+        &mut ships,
+        &[(
+            2,
+            Drive {
+                target_speed: -3.,
+                available_j: 1.,
+            },
+        )],
+    )
+    .unwrap();
+    near(s.axes[0].state.speed, -0.5);
+    near(s.axes[0].consumed_j, 0.74);
+    assert!(s.contacts.is_empty());
+}
+
+fn barrel(omega: DVec3, angle: f64, speed: f64) -> Ship {
+    let mut hull = hub(1, O, false);
+    hull.angular = omega;
+    let a = 0.5 * X - 0.2 * Y - 0.125 * Z;
+    let b = 2. * X + 0.125 * Z;
+    let joint = Joint {
+        mount: Mount {
+            base_id: 1,
+            axis: Z,
+            pivot: O,
+            limits: None,
+        },
+        motor: Motor {
+            max_torque: 120.,
+            loss_w_per_nm2: 0.001,
+        },
+        link: Link {
+            id: 2,
+            rest: Pose::IDENTITY,
+            mass: Mass::cuboid(a, b + 0.2 * Y, 6.),
+            colliders: vec![Collider::cuboid(a, b)].into(),
+        },
+    };
+    Ship::new(
+        hull,
+        Articulation::new(1, vec![joint]).unwrap(),
+        stamp(1),
+        &[(2, State { angle, speed })],
+    )
+    .unwrap()
+}
+
+#[test]
+fn off_center_barrel_transfers_the_reduced_inertia_and_not_fixed_deck_impulse() {
+    for kg in [1., 3., 6.] {
+        let mut ships = [
+            barrel(O, 0., 3.),
+            loose(body(3, 2. * X + 0.25 * Y, DVec3::splat(0.25), kg, false)),
+        ];
+        begin(&mut ships);
+        let result = advance_group(&mut ships, &[(2, OFF)]).unwrap();
+        let iz = 6. * (1.5_f64.powi(2) + 0.4_f64.powi(2)) / 12. + 3. * 1.25_f64.powi(2);
+        let arm = 2. - 0.625;
+        let j = 6. / (1. / kg + 1. / 12. + arm * arm / iz);
+        impulse(&result, 2, 3, 0., j * Y);
+        near(result.impact_j, 3. * j);
+        near(result.axes[0].state.speed, 3. - arm * j / iz);
+        vector(ships[1].hull().linear, j / kg * Y);
+        vector(result.roots[0].external.linear, -j * Y);
+        vector(
+            result.roots[0].direct.linear,
+            6. * (-j / 12. + 0.625 * arm * j / iz) * Y,
+        );
+        let hull = &mut ships[0];
+        let receipt = hull.begin(hull.stamp()).unwrap().unwrap();
+        assert!(receipt.impulse.linear.length() > 1e-6);
+        let link = &hull.members()[0];
+        vector(
+            6. * (hull.hull().linear + link.linear) + j * Y,
+            6. * 1.25 * 3. * Y,
+        );
+        vector(hull.hull().angular, O);
+        vector(link.angular, result.axes[0].state.speed * Z);
+    }
+}
+
+#[test]
+fn distant_toi_does_not_subdivide_an_unconnected_turret() {
+    let local = || barrel(0.7 * X + 0.41 * Y + 0.8 * Z, 0.15, 2.);
+    let mut control = [local()];
+    begin(&mut control);
+    let reference = advance_group(&mut control, &[(2, OFF)]).unwrap();
+    for fraction in [0.25, 0.5, 0.75] {
+        let mut a = hub(3, 100. * Y, false);
+        a.linear = 3. * X;
+        let b = hub(4, a.center() + (0.5 + 3. * DT * fraction) * X, false);
+        let mut ships = [loose(b), local(), loose(a)];
+        begin(&mut ships);
+        let result = advance_group(&mut ships, &[(2, OFF)]).unwrap();
+        impulse(&result, 3, 4, DT * fraction, 9. * X);
+        let actual = &result.axes[0];
+        let expected = &reference.axes[0];
+        near(actual.state.angle, expected.state.angle);
+        near(actual.state.speed, expected.state.speed);
+        vector(actual.member.angular, expected.member.angular);
+        vector(actual.member.center(), expected.member.center());
+        vector(actual.bearing.linear, expected.bearing.linear);
+        vector(
+            ships[1].pending().unwrap().impulse.angular,
+            control[0].pending().unwrap().impulse.angular,
+        );
+    }
+}
+
+#[test]
+fn an_external_radial_extremum_requires_crossing_not_touching() {
+    let r = 2_f64.hypot(0.05);
+    for w in [
+        std::f64::consts::TAU,
+        -std::f64::consts::TAU,
+        50. * std::f64::consts::TAU,
+    ] {
+        for gap in [0., 1e-9, -2.5e-8, -1e-5] {
+            let p = (r + gap + 0.125) * X;
+            let start = -w.signum() * 0.05;
+            let arm = Collider::cuboid(0.5 * X - 0.05 * (Y + Z), 2. * X + 0.05 * (Y + Z));
+            let mut pair = [
+                rotor(hub(1, O, true), Z, vec![arm], start, w),
+                loose(body(3, p, DVec3::splat(0.125), 1., true)),
+            ];
+            begin(&mut pair);
+            let s =
+                advance_group(&mut pair, &[(2, OFF)]).unwrap_or_else(|e| panic!("{w} {gap} {e:?}"));
+            if gap >= 0. {
+                assert!(s.contacts.is_empty());
+                near(s.axes[0].state.angle, start + DT * w);
+                continue;
+            }
+            let expected = -w.signum() * (0.05_f64.atan2(2.) + ((r + gap) / r).acos());
+            near(s.axes[0].state.angle, expected);
+            near(s.axes[0].state.speed, 0.);
+            near(s.contacts[0].time, (expected - start) / w);
+            near(s.impact_j, 2. * w * w);
+            near(s.roots[0].external.angular.z, -4. * w);
+        }
+    }
+}

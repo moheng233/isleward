@@ -1,6 +1,6 @@
 # Isleward 物理正确性测试套件开发计划（PVS）
 
-**2026-12-26 更新**　PVS0–PVS4 核心验收和 PVS5–PVS8 的首批扩展已落地。在[异形阶面承载](#stairs)、[独立静力](#statics)和[复杂表面多体运动](#traverse)基础上，新增 [P1.3 结构交接](#transactions)、[P2 拓扑缩减与动态负载](#random-topology)、[BP3 逐刻对照](#bp3-parity)、[跨台阶长件与高堆加箱](#bearing)及 [P5 前多体与部件扩测](#pre-p5)。P5 已验证[单轴带载](#revolute)、[双轴炮塔、多级传载和自由船交接](#articulation)、[跨船接触与工坊转台试验台](#external)及[普通工坊一体式旋转轴](#rotor)。原评估为 `3edf1c6`。下文保留修复前的反例和预算，覆盖范围以[执行命令](#execution)与[实测记录](#handoff)为准。
+**2026-12-26 更新**　PVS0–PVS4 核心验收和 PVS5–PVS8 的首批扩展已落地。在[异形阶面承载](#stairs)、[独立静力](#statics)和[复杂表面多体运动](#traverse)基础上，新增 [P1.3 结构交接](#transactions)、[P2 拓扑缩减与动态负载](#random-topology)、[BP3 逐刻对照](#bp3-parity)、[跨台阶长件与高堆加箱](#bearing)及 [P5 前多体与部件扩测](#pre-p5)。P5 已验证[单轴带载](#revolute)、[双轴炮塔、多级传载和自由船交接](#articulation)、[跨船接触与工坊转台试验台](#external)、[普通工坊一体式旋转轴](#rotor)及[独立实体落盘与交互配置](#rotor-drop)。原评估为 `3edf1c6`。下文保留修复前的反例和预算，覆盖范围以[执行命令](#execution)与[实测记录](#handoff)为准。
 
 目标是让自动测试先于玩家发现这几类错误：货箱没有穿墙却接收了错误的冲量；上层滚走后下层一直颤动；同一座桥只因支座顺序不同而无法休眠；远处空岛发生碰撞，本地机器却改变运动。判断依据是玩家搭建的**真实几何、接触时序、逐体响应和可写自由度**，不是某版引擎恰好输出的轨迹。
 
@@ -616,12 +616,13 @@ cargo run --offline --locked --release --example workshop -- --capture-mechanism
 
 | 操作 | 普通工坊行为 |
 |---|---|
-| `M` 通断电 | 初始断电，目标 15 rpm。断电后保留惯性，偏心载荷仍受重力作用 |
-| `N` 反向，`←` / `→` 调速，`0` 归零 | 每次调整 1 rpm，范围 ±30 rpm。目标归零保留供电，可主动制动或承受静载 |
+| 空手或建造时瞄准底座、原生盘格，按 `E` | 打开「旋转轴设置」。面板实时显示实际转速、功率和轴载。箱子挡住盘面时可以瞄准底座侧面 |
+| 鼠标选供电、正转或反转，拖动滑条或点 `−` / `+` | 初始断电，目标 15 rpm。按 1 rpm 调节，幅值 0–30 rpm。通电设零为主动制动，断电保留惯性 |
+| 点击「应用设置」或「取消」 | 应用时才提交这根轴的设置。`Esc`、窗口失焦或轴被拆除均撤销未提交的改动。关闭面板后恢复操作，失焦时保持鼠标释放 |
 | 建造模式下 `F` 切到拆除，再右键 | 拆掉底座和原生盘格。直接挂在原生盘格上的部件须先拆下。盘上自建体素按连通性释放，继承拆下时的点速 |
 
 ```bash
-cargo test --offline --locked --release -p isleward_logic --test rotor
+cargo test --offline --locked --release -p isleward_logic --test rotor --test rotor_workshop
 cargo test --offline --locked --release -p isleward_physics --test shaft_inputs --test external
 cargo test --offline --locked --release --example workshop rotor::
 cargo run --offline --locked --release --example workshop -- --capture-rotor target/rotor-capture
@@ -629,9 +630,28 @@ cargo run --offline --locked --release --example workshop -- --capture-rotor tar
 
 [结构与驱动验收](../crates/isleward_logic/tests/rotor.rs)覆盖六面共 24 种朝向、上层受阻、非直角施工、二级串联、旧指令失效、断柱转交、带载拆轴和侧装偏心摆。[外力验收](../crates/isleward_physics/tests/shaft_inputs.rs)核对角色、牵引及局部重力差向根和各级轴的投影。`b53dff3` 复现装轴后同岛远堆在第一刻失去休眠，`598f90f` 让独立散货保留原解，按试算轨迹的扫掠范围合并可能相撞的物体并重算。近处 80 m/s 落箱、[改速后新增的第二次碰撞](../crates/isleward_physics/tests/external.rs#L262-L315)和下一刻不重复施力均通过。`277611b` 复现直装部件未拆时预览仍允许拆轴，`9e0adb7` 让两端预览和到期拒绝保持一致。
 
-[普通工坊离屏回放](../examples/workshop/audit/rotor_check.rs)在第 90 刻测得转角 37.5°、转速 15 rpm、空载轴载 321.890625 N。转动中加装 40 kg 货箱后，轴载为 714.343890 N。从底座断电后，第 134 刻仍为 15 rpm，功率 0 W，累计耗能维持 1.610548 J。五幅画面覆盖选件、放置、空载、带载和断电。未人工操作独立窗口。
+[普通工坊离屏回放](../examples/workshop/audit/rotor_check.rs)在第 90 刻测得转角 37.5°、转速 15 rpm、空载轴载 321.890625 N。转动中加装 40 kg 货箱后，轴载为 714.343890 N。从底座断电后，第 134 刻仍为 15 rpm，功率 0 W，累计耗能维持 1.610548 J。
 
 **复验与边界**　`9e0adb7` 离线 Release 通过定义 2 项、逻辑 161 项、物理 305 项、验证 28 项、主程序及界面 19 项、工坊 76 项、渲染 41 项。正式与示例构建、格式和严格 Clippy 通过。`598f90f` 的 Quick 110、Full 6,264、Stress 168、Soak 2 全过，无未判定、跳过或超时。每根轴沿用试验台 360 N·m 和 1,800 W 上限，按刻提供能量，尚未接入共享电网。连接中的结构须先拆轴才能整件复制、删除或作为焊接源。
+
+<a id="rotor-drop"></a>
+
+#### P5 · 独立实体落盘与交互配置
+
+**复现**　只放旋转轴，盘上不搭体素。把工坊原装练习箱（288 格，196.09375 kg）复制到转盘上方 1 m，水平偏心 0.125 m，转盘通电设为 15 rpm。另一路用重力枪抓住原箱，移到断电转盘上方，转动后松手。`51ce159` 在两条路径的第 27 个下落刻都复现 `旋转轴求解失败 UnsafeStep`。`e9ad274` 的 18 组垂落通过，36 组斜撞中有 32 组失败。
+
+**修复与判据**　`0e4ffe3` 保持独立散货在无接触时的恒世界角速度，碰撞时按当下质心核算角冲量。`7a931f8` 在[连续扫掠](../crates/isleward_physics/src/solver/articulation/ship/group/travel.rs)中区分受压贴合与分离后的再次撞击。贴合运动按逆质量分配几何校正，整段重查才可推进。多点接触共享轴速，[联立校正粘着与滑动](../crates/isleward_physics/src/solver/articulation/ship/group/collision.rs)，逐点复核库仑条件与冲量重放。保持原 `1e−13 m/s` 求解精度和 `1e−10 m` 穿透判据。
+
+| 验收入口 | 实测结果 |
+|---|---|
+| [独立箱体](../crates/isleward_logic/tests/rotor.rs#L596-L743) | 同一批 18 组垂落、36 组斜撞各 180 刻全部通过，检查轴载、自由体身份与盘面几何 |
+| [原装练习箱](../crates/isleward_logic/tests/rotor_workshop.rs) | 两条原失败路径和断电对中落箱通过。另验 24 组倾角与转盘相位、通断电各一次倾落甲板、6 组重力枪翻转松手。翻转松手时首个正冲量来自盘面，逐刻检查箱体与削角盘、甲板的位置及接触记录完整性 |
+| [带载换向](../crates/isleward_logic/tests/rotor_workshop.rs#L208-L296) | 通电正转、反转、目标归零、断电共 484 刻。`547f614` 更正新增参考中 120 刻必达目标的假设。按材料分布计算箱体的质心和转动惯量，再按角动量与驱动角冲量逐刻核对转速，误差小于 `1e−8 rpm` |
+| [换棱再撞](../crates/isleward_physics/tests/external.rs#L718-L753) | 最短一组先分离，8 µs 后才发生碰撞。`c4b4dc3` 补入新增参考遗漏的法向与切向耦合，并检查箱体自旋。两项参考订正均保留原输入、时长和阈值 |
+
+**交互回放**　`3c26674` 用[设置面板](../examples/workshop/panel/motor.rs)取代普通工坊的马达快捷键。`c35d37d` 的 `--capture-rotor` 在七组窗口尺寸与缩放下检查九个控件的鼠标操作，另验输入隔离、取消、失焦和拆轴。回放输出 11 幅画面。练习箱落盘首刻的轴载为 52,261.29 N。第 373 刻箱体仍然独立，轴载 2,246.26 N，转速 14.225 rpm。通过底座面板应用反转后，第 494 刻实测 −14.346 rpm。以上为 GPU 离屏回放，未人工操作独立窗口。
+
+**回归与故障边界**　截至 `1472e3d`，离线 Release 通过定义 2、逻辑 173、物理 307、验证器 28、主程序及界面 19、工坊 78、渲染 41 项，共 648 项。正式与示例构建、格式和严格 Clippy 通过。`7a931f8` 的 Quick 110、Full 6,264、Stress 168、Soak 2 全过，无跳过、未判定或超时。`3b8e6df` 对实时逻辑线程显式返回的错误保留最后确认快照，显示错误并停止接收操作。测试与回放仍报告失败，保护范围不含进程异常中止。
 
 记录阶段、实际提交、可运行命令、已覆盖的场景与数量、最大偏差、未通过案例及下一项工作。验收依据优先级为玩法与权威契约、适用的独立真值、物理不变量、变形对照、历史轨迹。若判据冲突，先核对模型前提与参考实现，不用新跑分覆盖旧问题。
 

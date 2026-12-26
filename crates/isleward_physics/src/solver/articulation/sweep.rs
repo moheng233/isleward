@@ -267,26 +267,125 @@ impl Articulation {
         Ok(())
     }
 
-    fn interval(&self, start: &Motion, end: &Motion) -> Result<f64, Error> {
+    fn interval(&self, start: &Motion, end: &Motion) -> Result<(f64, Option<Pair>), Error> {
         let mut fraction: f64 = 1.;
+        let mut hit = None;
         for (i, node) in self.nodes.iter().enumerate() {
             if let Some([lo, hi]) = node.joint.mount.limits {
                 let angle = end.angles[i];
                 if angle < lo || angle > hi {
-                    fraction = fraction
-                        .min((angle.clamp(lo, hi) - start.angles[i]) / (angle - start.angles[i]));
+                    let t = (angle.clamp(lo, hi) - start.angles[i]) / (angle - start.angles[i]);
+                    fraction = fraction.min(t).min(1f64.next_down());
                 }
             }
         }
         self.visit_pairs(&start.angles, &end.angles, |path, p| {
-            fraction = path.first(p, fraction)?;
+            let t = path.first(p, fraction)?;
+            if t < fraction {
+                fraction = t;
+                hit = Some(p);
+            }
             Ok(())
         })?;
-        Ok(fraction)
+        Ok((fraction, hit))
+    }
+}
+
+enum Boundary {
+    Crossed(Vec<f64>, Option<Pair>),
+    Reversed(Motion, Vec<Row>),
+}
+
+impl Motion {
+    fn reversal(&self, end: &Self) -> Option<f64> {
+        self.rates
+            .iter()
+            .zip(&end.rates)
+            .filter(|&(&a, &b)| a * b < 0.)
+            .map(|(&a, &b)| a / (a - b))
+            .reduce(f64::min)
     }
 }
 
 impl System<'_> {
+    // 角行程比例只能预测时刻。惯性会在试算中改变速度，所有候选都要从同一边界重新积分与扫掠。
+    fn segment(
+        &self,
+        motion: &Motion,
+        anchors: &[Row],
+        remaining: f64,
+    ) -> Result<(f64, Motion, Vec<Row>), Error> {
+        let mut safe = None;
+        let mut lo = 0.;
+        let mut hi = remaining;
+        let mut dt = hi;
+        let mut boundary = None;
+        loop {
+            let mut guess = None;
+            if let Some((next, supporting)) = self.drift(motion, dt, anchors) {
+                let (fraction, hit) = self.rig.interval(motion, &next)?;
+                // 已有穿面证据时只夹逼真实零点。回到容差带末端会改变浅入射冲量和并发面法线。
+                let witness = match &boundary {
+                    Some(Boundary::Crossed(_, Some(p)))
+                        if self
+                            .rig
+                            .relative(p.a, p.b, &next.angles, &next.angles)
+                            .plane(*p, 0.)
+                            .gap
+                            < 0. =>
+                    {
+                        Some(*p)
+                    }
+                    _ => None,
+                };
+                if fraction < 1. || witness.is_some() {
+                    hi = dt;
+                    boundary = Some(Boundary::Crossed(next.angles, hit.or(witness)));
+                    guess = Some(fraction * dt);
+                } else if let Some(t) = motion.reversal(&next) {
+                    // 去程与回程的端点可能落在同一侧，必须先查到第一个角速度过零点。
+                    hi = dt;
+                    boundary = Some(Boundary::Reversed(next, supporting));
+                    guess = Some(t * dt);
+                } else {
+                    if boundary.is_none() {
+                        return Ok((dt, next, supporting));
+                    }
+                    lo = dt;
+                    safe = Some((next, supporting));
+                }
+            } else {
+                hi = dt;
+                boundary = None;
+            }
+            let mid = 0.5 * (hi + lo);
+            if mid == lo || mid == hi {
+                if let Some(Boundary::Reversed(next, supporting)) = boundary {
+                    return Ok((hi, next, supporting));
+                }
+                let (mut next, supporting) = safe.ok_or(Error::UnsafeStep)?;
+                if let Some(Boundary::Crossed(angles, _)) = boundary {
+                    for (i, node) in self.rig.nodes.iter().enumerate() {
+                        if let Some([a, b]) = node.joint.mount.limits
+                            && (angles[i] < a || angles[i] > b)
+                        {
+                            let limit = angles[i].clamp(a, b);
+                            let scale = 1. + limit.abs() + motion.angles[i].abs();
+                            if (next.angles[i] - limit).abs() > 32. * f64::EPSILON * scale {
+                                return Err(Error::UnsafeStep);
+                            }
+                            next.angles[i] = limit;
+                        }
+                    }
+                }
+                return Ok((lo, next, supporting));
+            }
+            dt = guess
+                .filter(|t| *t > lo && *t < (mid + hi) * 0.5)
+                .unwrap_or(mid);
+        }
+    }
+
     pub(super) fn advance(
         &self,
         motion: &mut Motion,
@@ -294,35 +393,20 @@ impl System<'_> {
         mut anchors: Vec<Row>,
     ) -> Result<(), Error> {
         let mut time = 0.;
-        let mut dt = DT;
         let rotating = self.carrier.as_ref().is_some_and(|c| c.spin != DVec3::ZERO);
         // 每次改速都从确认边界重算构型、扫掠和关节响应。无法证明余程安全就拒绝整个试算。
         for _ in 0..1024 {
             if time >= DT || (!rotating && motion.rates.iter().all(|w| *w == 0.)) {
                 return Ok(());
             }
+            let (dt, mut next, supporting) = self.segment(motion, &anchors, DT - time)?;
             if time + dt <= time {
                 return Err(Error::UnsafeStep);
-            }
-            let Some((mut next, supporting)) = self.drift(motion, dt, &anchors) else {
-                dt *= 0.5;
-                continue;
-            };
-            let fraction = self.rig.interval(motion, &next)?;
-            if fraction < 1. && dt * fraction < dt {
-                dt *= fraction;
-                continue;
-            }
-            for (node, q) in self.rig.nodes.iter().zip(&mut next.angles) {
-                if let Some([lo, hi]) = node.joint.mount.limits {
-                    *q = q.clamp(lo, hi);
-                }
             }
             self.record(&motion.angles, &supporting, time, events)?;
             time += dt;
             anchors = self.resolve(&next.angles, &mut next.rates, time, events)?;
             *motion = next;
-            dt = DT - time;
         }
         Err(Error::UnsafeStep)
     }

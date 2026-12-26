@@ -439,3 +439,70 @@ fn tick_6058_another_block_stops_the_sliding_forearm_inside_the_tick() {
     }
     assert!((times[0] - times[1]).abs() < 1e-8, "{times:?}");
 }
+
+#[test]
+fn tick_6058_with_eight_remote_landings_matches_the_isolated_arms() {
+    let deck = Collider::cuboid(
+        DVec3::new(-72., -64., -4.) * CELL,
+        DVec3::new(72., 72., 0.) * CELL,
+    );
+    let mut alone = rig(deck.clone());
+    let mut mixed = rig(deck);
+    let mut cargo = Vec::new();
+    let half = DVec3::splat(CELL);
+    for id in 2..=9 {
+        let arrival = (id - 1) as f64 * DT / 9.;
+        cargo.push(Body {
+            id,
+            pose: Pose {
+                translation: DVec3::new(id as f64 * 0.5, 1., CELL + (2. + 9.81 * DT) * arrival),
+                rotation: DQuat::IDENTITY,
+            },
+            mass: Mass::cuboid(-half, half, 40.),
+            colliders: vec![Collider::cuboid(-half, half)].into(),
+            linear: -2. * DVec3::Z,
+            angular: DVec3::ZERO,
+            gravity: -9.81 * DVec3::Z,
+            prescribed: false,
+            sleeping: false,
+        });
+    }
+    let drives = [(10, UNPOWERED), (11, UNPOWERED)];
+    let mut broad = BroadPhase::default();
+    for tick in 6058..6298 {
+        for ship in [&mut alone, &mut mixed] {
+            assert_eq!(ship.stamp().tick, tick);
+            assert!(ship.begin(ship.stamp()).unwrap().is_none());
+        }
+        let (expected, _) = advance_mixed(
+            std::slice::from_mut(&mut alone),
+            &drives,
+            &mut [],
+            &mut BroadPhase::default(),
+            true,
+        )
+        .unwrap();
+        let (actual, _) = advance_mixed(
+            std::slice::from_mut(&mut mixed),
+            &drives,
+            &mut cargo,
+            &mut broad,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("tick={tick} {e:?}"));
+        assert_eq!(actual.contacts, expected.contacts, "tick={tick}");
+        assert_eq!(actual.impact_j, expected.impact_j);
+        assert_eq!(actual.axes.len(), 2);
+        for (a, b) in actual.axes.iter().zip(&expected.axes) {
+            assert_eq!(a.member.id, b.member.id);
+            assert_eq!(a.state.angle, b.state.angle);
+            assert_eq!(a.state.speed, b.state.speed);
+            assert_eq!(a.bearing.linear, b.bearing.linear);
+            assert_eq!(a.bearing.angular, b.bearing.angular);
+        }
+        for b in &cargo {
+            assert!((b.center().z - CELL).abs() < 1e-8, "tick={tick} {b:?}");
+            assert!(b.linear.length() < 1e-8 && b.angular.length() < 1e-8);
+        }
+    }
+}

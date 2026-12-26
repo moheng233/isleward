@@ -49,21 +49,26 @@ fn cutting_the_drive_disconnects_power_and_reset_replaces_the_world() {
     assert_ne!(panel.bench.snapshots()[0].id, original);
     assert_eq!(panel.input.coupling, Coupling::Motor);
     assert_eq!(panel.bench.meter().energy_j, 0.);
-    assert_eq!(panel.bench.meter().tick, 1);
+    assert_eq!(panel.bench.meter().tick, 0);
+    assert!(panel.bench.snapshots().iter().all(|s| s.tick == 0));
 }
 
 #[test]
 fn render_cadence_does_not_change_motor_or_cargo_motion() {
     let run = |periods: usize, ticks: f64| {
         let mut panel = Console::new().unwrap();
+        let start = panel.bench.meter().tick;
+        assert_eq!(start, 0);
         for code in [KeyQ, KeyE, KeyG] {
             panel.press(code, false);
         }
         for _ in 0..periods {
             panel.advance(STEP_SECONDS * ticks);
+            let tick = panel.bench.meter().tick;
+            assert!(panel.bench.snapshots().iter().all(|s| s.tick == tick));
         }
         let meter = panel.bench.meter();
-        assert_eq!(meter.tick, 121);
+        assert_eq!(meter.tick, start + 120);
         assert!(meter.rpm < 0. && meter.contact_ns > 0.);
         let states = panel.bench.snapshots();
         (meter, states[1].pose, states[2].pose)

@@ -627,9 +627,9 @@ pub(super) fn seed(
             continue;
         }
         delta.resize(bodies.len(), Change::default());
-        let common = transfer::solve(&mut rows, bodies, state, &mut delta);
-        attempted(AttemptKind::Transfer, common.is_some());
-        if let Some(velocity) = common {
+        let motion = transfer::solve(&mut rows, bodies, state, &mut delta);
+        attempted(AttemptKind::Transfer, motion.is_some());
+        if let Some(motion) = motion {
             for (&i, row) in group.iter().zip(&rows) {
                 contacts[i].j = row.impulse;
             }
@@ -637,7 +637,7 @@ pub(super) fn seed(
                 group,
                 contacts,
                 bodies,
-                Update::Common(velocity),
+                Update::Transfer(motion),
                 initial.as_deref(),
                 chains,
             );
@@ -796,7 +796,7 @@ fn refine_support(
 }
 
 enum Update<'a> {
-    Common(DVec3),
+    Transfer(transfer::Motion),
     Delta(&'a mut [Change]),
 }
 
@@ -814,10 +814,11 @@ fn commit(
         for k in [p.a, p.b] {
             let b = &mut bodies[k];
             match &mut update {
-                Update::Common(v) => {
-                    if !b.prescribed && b.linear != *v {
+                Update::Transfer(motion) => {
+                    let v = motion.velocity(k);
+                    if !b.prescribed && b.linear != v {
                         b.sleeping = false;
-                        b.linear = *v;
+                        b.linear = v;
                     }
                 }
                 Update::Delta(delta) => {

@@ -1,6 +1,38 @@
 use std::{fs, path::Path, process::Command};
 
 #[test]
+fn bearing_replays_include_load_changes_and_release_with_stable_ids() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (file, initial, warmup) in [("beam.pvs", 2, 0), ("reload.pvs", 9, 4)] {
+        let replay = isleward_physics_test::replay(&fixtures.join(file)).unwrap();
+        assert_eq!(replay.failure, None);
+        let frames = replay.frames;
+        assert_eq!(frames.len(), warmup + 4202);
+        assert_eq!(frames[warmup].bodies.len(), initial);
+        if warmup > 0 {
+            assert!(frames[warmup].bodies[1..].iter().all(|b| b.sleeping));
+            assert_eq!(frames[warmup + 1].bodies.len(), initial + 1);
+            assert_eq!(
+                frames.iter().position(|f| f
+                    .contacts
+                    .iter()
+                    .any(|r| { (r.first == 10 || r.second == 10) && r.normal_impulse > 0. })),
+                Some(warmup + 14)
+            );
+        }
+        let settled = &frames[warmup + 4200];
+        let released = &frames[warmup + 4201];
+        assert!(!settled.contacts.is_empty() && released.contacts.is_empty());
+        assert_eq!(settled.bodies[0].id, 1);
+        assert_eq!(settled.bodies.len(), released.bodies.len() + 1);
+        for (a, b) in settled.bodies[1..].iter().zip(&released.bodies) {
+            assert_eq!(a.id, b.id);
+            assert!(a.sleeping && !b.sleeping && b.linear.z < 0.);
+        }
+    }
+}
+
+#[test]
 fn replay_starts_a_fresh_process_and_excludes_parameter_overrides() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../reports/pvs/cli-{}", std::process::id()));

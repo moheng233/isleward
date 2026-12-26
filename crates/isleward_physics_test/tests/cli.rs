@@ -50,5 +50,20 @@ fn replay_starts_a_fresh_process_and_excludes_parameter_overrides() {
         fs::write(&file, format!("pvs-v1\tPVS-GEN-002\t{params}\n")).unwrap();
         let result = run(&["--replay", path]);
         assert_eq!(result.status.code(), Some(expected), "{result:?}");
+        let replay = isleward_physics_test::replay(&file);
+        assert_eq!(replay.is_ok(), expected == 0);
+        if let Ok(replay) = replay {
+            assert_eq!(replay.failure, None);
+            assert_eq!(replay.params, params);
+            assert!(replay.frames[0].contacts.is_empty());
+            if params.contains("mode=bridge") {
+                assert_eq!(replay.frames.len(), 3606);
+                let left = |i: usize| replay.frames[i].bodies.iter().any(|b| b.id == 1);
+                assert!(left(3604) && !left(3605));
+            } else {
+                assert_eq!(replay.frames.len(), 4201);
+                assert!(!replay.frames[6].contacts.is_empty());
+            }
+        }
     }
 }

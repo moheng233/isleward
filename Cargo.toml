@@ -49,6 +49,7 @@ wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 isleward_logic = { path = "crates/isleward_logic", features = ["test-support"] }
+isleward_physics_test = { path = "crates/isleward_physics_test" }
 
 [[test]]
 name = "iced_overlay"

@@ -327,15 +327,19 @@ fn offset(rng: &mut Sequence) -> f64 {
 
 pub(super) fn register(out: &mut Vec<Case>) {
     out.extend((0..32).map(|seed| Sample::new(seed).case()));
+    out.push(overhang());
+}
+
+pub(crate) fn overhang() -> Case {
     let overhang = Sample { seed: 2, keep: 0 };
-    out.push(Case::new(
+    Case::new(
         "PVS-OVERHANG-001",
         overhang.params(),
         Tier::Full,
         move |c| {
             overhang.drop(c, &mut Sequence(overhang.seed), false);
         },
-    ));
+    )
 }
 
 #[test]

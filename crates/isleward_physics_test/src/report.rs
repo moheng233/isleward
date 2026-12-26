@@ -13,6 +13,7 @@ use std::{
 };
 
 mod inventory;
+pub(crate) mod replay;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Tier {
@@ -49,11 +50,14 @@ impl Case {
     }
 
     pub(crate) fn execute(&self, trace: Option<(File, usize)>) -> Checks {
-        let mut c = Checks {
+        self.evaluate(Checks {
             focus: trace.as_ref().map(|(_, tick)| *tick).unwrap_or(0),
             trace: trace.map(|(file, _)| BufWriter::new(file)),
             ..Checks::default()
-        };
+        })
+    }
+
+    fn evaluate(&self, mut c: Checks) -> Checks {
         if let Err(e) = catch_unwind(AssertUnwindSafe(|| (self.check)(&mut c))) {
             let reason = e
                 .downcast_ref::<String>()
@@ -81,6 +85,7 @@ pub(crate) struct Checks {
     violations: BTreeSet<&'static str>,
     peaks: BTreeMap<&'static str, (f64, String)>,
     trace: Option<BufWriter<File>>,
+    playback: Option<Vec<replay::ReplayFrame>>,
     focus: usize,
     solves: usize,
     capped: usize,
@@ -111,6 +116,9 @@ impl Checks {
     }
 
     pub fn record(&mut self, frame: &Frame) {
+        if let Some(frames) = &mut self.playback {
+            replay::record(frames, self.tick, frame);
+        }
         self.solves += frame.solves.len();
         self.capped += frame.solves.iter().filter(|s| !s.stopped_by_delta).count();
         self.sweeps += frame.stats.sweep_queries;
@@ -266,13 +274,9 @@ impl Filter {
             if f.id.is_some() || !f.params.is_empty() || f.tier.is_some() {
                 return Err("--replay must be used alone".into());
             }
-            let input = fs::read_to_string(path).map_err(|e| e.to_string())?;
-            let fields = input.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
-            let ["pvs-v1", id, params] = fields[..] else {
-                return Err("invalid replay".into());
-            };
-            f.id = Some(id.to_owned());
-            f.params = vec![params.to_owned()];
+            let (id, params) = replay::read(Path::new(path))?;
+            f.id = Some(id);
+            f.params = vec![params];
         }
         Ok(f)
     }
@@ -320,10 +324,12 @@ pub(crate) fn run(
     let filter = Filter::parse(args)?;
     generated::register(&mut cases);
     inventory::validate(&cases)?;
-    if filter.replay.is_some() && filter.id.as_deref() == Some(variation::ID) {
-        cases = vec![variation::Sample::parse(&filter.params[0])?.case()];
-    } else if filter.replay.is_some() && filter.id.as_deref() == Some(generated::ID) {
-        cases = vec![generated::Sample::parse(&filter.params[0])?.case()];
+    if filter.replay.is_some() {
+        if let Some(case) =
+            replay::generated_case(filter.id.as_deref().unwrap(), &filter.params[0])?
+        {
+            cases = vec![case];
+        }
     } else if let Some(seed) = filter.seed {
         if filter.id.as_deref() == Some(variation::ID) {
             cases.retain(|c| c.id != variation::ID);

@@ -35,7 +35,7 @@ use voxel::{Shape, VoxelModel};
 mod audit;
 mod brush;
 mod build;
-mod capture;
+pub(super) mod capture;
 mod fittings;
 mod forest;
 mod gravity;

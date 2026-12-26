@@ -16,6 +16,7 @@ mod traverse;
 mod world;
 
 use report::{Case, Checks, Tier};
+pub use report::replay::{Replay, ReplayFrame, replay};
 use world::{cube, once};
 
 pub fn run(

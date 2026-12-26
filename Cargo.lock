@@ -1767,6 +1767,7 @@ dependencies = [
  "iced_wgpu",
  "iced_winit",
  "isleward_logic",
+ "isleward_physics_test",
  "isleward_render",
  "voxel",
  "wgpu",

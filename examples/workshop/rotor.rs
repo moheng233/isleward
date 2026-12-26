@@ -1,16 +1,12 @@
 use super::{
-    Command, Driver, GameResult, Hit, HitTarget, IVec3, KeyCode, SpatialSnapshot, Tool, Workshop,
+    Command, Driver, GameResult, Hit, HitTarget, KeyCode, SpatialSnapshot, Tool, Workshop,
 };
 use crate::logic::{RotorCommand, RotorState, mechanisms::MAX_RPM};
-
-fn disc_cell(cell: IVec3) -> bool {
-    cell.z == 0 && (0..4).contains(&cell.x) && (0..4).contains(&cell.y)
-}
 
 pub(super) fn aimed(state: &SpatialSnapshot, target: HitTarget) -> Option<RotorState> {
     match target {
         HitTarget::Part(key) => state.rotor(key),
-        HitTarget::Voxel { cell, .. } if disc_cell(cell) => state.rotor_head(),
+        HitTarget::Voxel { cell, .. } if RotorState::disk_cell(cell) => state.rotor_head(),
         _ => None,
     }
 }
@@ -22,7 +18,7 @@ pub(super) fn as_part<'a>(
     let HitTarget::Voxel { cell, .. } = hit.target else {
         return Some((state, hit));
     };
-    let Some(rotor) = state.rotor_head().filter(|_| disc_cell(cell)) else {
+    let Some(rotor) = state.rotor_head().filter(|_| RotorState::disk_cell(cell)) else {
         return Some((state, hit));
     };
     let index = states.binary_search_by_key(&rotor.base, |s| s.id).ok()?;
@@ -181,6 +177,7 @@ mod tests {
     };
     use KeyCode::*;
     use glam::DVec3;
+    use glam::IVec3;
     use voxel::{Symbol, VoxelModel};
 
     fn commit(world: &mut LogicWorld, order: StructureCommand) {
@@ -389,7 +386,7 @@ mod tests {
             for y in -1..=4 {
                 for z in -1..=1 {
                     let cell = IVec3::new(x, y, z);
-                    if disc_cell(cell) {
+                    if RotorState::disk_cell(cell) {
                         owned.push(cell);
                     }
                 }

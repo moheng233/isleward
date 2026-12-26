@@ -180,12 +180,18 @@ impl PartTool {
                 cmd.remove.push(key);
                 let blocked = if state.removing(key) {
                     Some("正在拆除")
+                } else if removing && state.rotor(key).is_some_and(|r| r.has_direct_mounts) {
+                    Some("请先拆除直接安装在转盘上的部件")
                 } else {
                     (!removing).then_some("左键吸取    F 切换拆除")
                 };
                 guidance.frames.push(part.extent());
                 if removing {
-                    guidance.intent = PartIntent::Remove;
+                    guidance.intent = if blocked.is_some() {
+                        PartIntent::Blocked
+                    } else {
+                        PartIntent::Remove
+                    };
                 }
                 (name, blocked)
             }

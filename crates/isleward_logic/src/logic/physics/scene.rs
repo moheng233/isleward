@@ -294,6 +294,16 @@ impl Physics {
             }
             return;
         };
+        if let Some(&key) = self.rotors.heads.get(&id) {
+            let directly_mounted = entity
+                .config
+                .parts
+                .current
+                .iter()
+                .any(|part| part.support().is_some_and(RotorState::disk_cell));
+            let axes = &mut Arc::make_mut(&mut self.rotors).axes;
+            axes.get_mut(&key).unwrap().has_direct_mounts = directly_mounted;
+        }
         let mut object = Object::new(entity, leaf);
         object.publish(&mut scene.tree, id);
         scene.objects.insert(id, object);

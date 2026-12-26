@@ -23,6 +23,7 @@ pub struct RotorState {
     pub base: SpatialId,
     pub key: PartKey,
     pub head: SpatialId,
+    pub has_direct_mounts: bool,
     pub angle: f64,
     pub rpm: f64,
     pub target_rpm: i16,
@@ -55,6 +56,7 @@ impl Rotors {
                 base,
                 key,
                 head,
+                has_direct_mounts: false,
                 angle: 0.,
                 rpm: 0.,
                 target_rpm: 15,
@@ -104,8 +106,10 @@ impl Physics {
     }
 }
 
-pub(super) fn disk_cell(c: IVec3) -> bool {
-    c.z == 0 && (0..ROTOR_WIDTH).contains(&c.x) && (0..ROTOR_WIDTH).contains(&c.y)
+impl RotorState {
+    pub fn disk_cell(c: IVec3) -> bool {
+        c.z == 0 && (0..ROTOR_WIDTH).contains(&c.x) && (0..ROTOR_WIDTH).contains(&c.y)
+    }
 }
 
 pub(super) fn disk_cells() -> impl Iterator<Item = IVec3> {

@@ -271,8 +271,8 @@ impl Physics {
         let blocked = |c: &Collider| obstructed(target, pose, self.player, &self.projection, c);
         if self.rotors.is_head(target) {
             let touches_disk = match &*command {
-                Command::Brush(c) => c.cells.iter().copied().any(rotor::disk_cell),
-                Command::Structure(c) => c.voxels.iter().any(|v| rotor::disk_cell(v.cell)),
+                Command::Brush(c) => c.cells.iter().copied().any(RotorState::disk_cell),
+                Command::Structure(c) => c.voxels.iter().any(|v| RotorState::disk_cell(v.cell)),
                 _ => false,
             };
             if touches_disk {

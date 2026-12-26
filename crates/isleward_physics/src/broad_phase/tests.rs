@@ -272,7 +272,7 @@ fn sparse_compounds_prune_whole_blocks_and_large_part_keeps_its_far_end() {
 #[test]
 fn tight_sweeps_are_refreshed_inside_fat_boxes_and_after_center_changes() {
     let mut bodies = [body(1, 0.), body(2, 1.05)];
-    let mut phase = BroadPhase::default();
+    let mut phase = BroadPhase::bp2();
     assert!(phase.pairs(&bodies, 0.).is_empty());
     bodies[0].linear = DVec3::X * 6.;
     assert_eq!(phase.pairs(&bodies, DT).len(), 1);
@@ -295,6 +295,25 @@ fn tight_sweeps_are_refreshed_inside_fat_boxes_and_after_center_changes() {
     bodies[1].prescribed = true;
     assert!(phase.pairs(&bodies, DT).is_empty());
     assert_eq!(phase.stats().world_node_tests, 0);
+}
+
+#[test]
+fn changing_the_pivot_invalidates_a_rotational_separation() {
+    let mut bodies = [body(1, 0.), body(2, 1.05)];
+    let mut phase = BroadPhase::default();
+    bodies[0].angular = DVec3::Z;
+    bodies[0].mass.center = DVec3::X * 12.;
+    assert!(12. - 11. * DT.cos() < 1.05);
+    assert!(phase.pairs(&bodies, DT).is_empty());
+    assert_eq!(phase.stats().pruned_roots, 1);
+    bodies[0].mass.center = DVec3::Y * 12.;
+    let corner = bodies[0].project(DVec3::ZERO, DT).point(DVec3::X);
+    assert!(corner.x > 1.05 && (0.0..1.).contains(&corner.y));
+    assert_eq!(phase.pairs(&bodies, DT).len(), 1);
+    assert_eq!(phase.stats().local_builds, 0);
+    assert_eq!(phase.stats().reinserts, 0);
+    bodies[0].mass.center = DVec3::X * 12.;
+    assert!(phase.pairs(&bodies, DT).is_empty());
 }
 
 #[test]

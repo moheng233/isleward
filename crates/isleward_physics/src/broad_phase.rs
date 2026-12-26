@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::Body;
-use bounds::Sweep;
+use bounds::{Sweep, Window};
 use glam::DVec3;
 use local::Traversal;
 
@@ -47,6 +47,9 @@ pub struct Stats {
     pub reinserts: usize,
     pub removals: usize,
     pub candidates: usize,
+    pub pruned_roots: usize,
+    pub pruned_nodes: usize,
+    pub pruned_leaves: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +111,7 @@ impl Proxy {
 
 #[derive(Default)]
 pub struct BroadPhase {
+    spatial_only: bool,
     proxies: Vec<Proxy>,
     compiled: HashMap<u64, LocalTree>,
     tree: DynamicTree<usize>,
@@ -120,6 +124,13 @@ pub struct BroadPhase {
 }
 
 impl BroadPhase {
+    pub fn bp2() -> Self {
+        Self {
+            spatial_only: true,
+            ..Self::default()
+        }
+    }
+
     pub fn debug_cached_contacts(
         &self,
         bodies: &[Body],
@@ -275,7 +286,7 @@ impl BroadPhase {
 
     pub fn query_pairs(&mut self) -> &[Pair] {
         self.find_roots();
-        self.expand(|tree| tree)
+        self.expand(|tree| tree, !self.spatial_only)
     }
 
     pub(crate) fn for_each_contact_pair(
@@ -286,7 +297,7 @@ impl BroadPhase {
     ) {
         self.sync(bodies, dt);
         self.find_roots();
-        self.expand(LocalTree::surface);
+        self.expand(LocalTree::surface, !self.spatial_only);
         for &pair in &self.pairs {
             visit(
                 pair,
@@ -317,7 +328,7 @@ impl BroadPhase {
                 }
                 false
             });
-            self.expand(LocalTree::surface);
+            self.expand(LocalTree::surface, !self.spatial_only);
             for &pair in &self.pairs {
                 let j = if pair.a == i { pair.b } else { pair.a };
                 let hit = visit(
@@ -350,7 +361,7 @@ impl BroadPhase {
             stats: &mut Stats::default(),
             output: &mut pairs,
         }
-        .run();
+        .run(Window::Spatial);
         pairs
     }
 
@@ -384,7 +395,7 @@ impl BroadPhase {
                     stats: &mut stats,
                     output: &mut pairs,
                 }
-                .run();
+                .run(Window::Spatial);
                 false
             });
         }
@@ -430,16 +441,36 @@ impl BroadPhase {
             }
         }
         self.roots.sort_unstable();
-        self.expand(|tree| tree)
+        self.expand(|tree| tree, false)
     }
 
-    fn expand(&mut self, view: impl Fn(&LocalTree) -> &LocalTree) -> &[Pair] {
+    fn expand(&mut self, view: impl Fn(&LocalTree) -> &LocalTree, timed: bool) -> &[Pair] {
         self.pairs.clear();
         self.stats.local_node_tests = 0;
         self.stats.leaf_tests = 0;
+        self.stats.pruned_roots = 0;
+        self.stats.pruned_nodes = 0;
+        self.stats.pruned_leaves = 0;
         self.pairs.reserve(self.roots.len());
-        for &(a, b) in &self.roots {
+        let mut kept = 0;
+        for i in 0..self.roots.len() {
+            let (a, b) = self.roots[i];
             let (x, y) = (&self.proxies[a], &self.proxies[b]);
+            let sweeps = [&x.sweep, &y.sweep];
+            let mut window = Window::root(timed, &x.sweep, &y.sweep);
+            if !matches!(window, Window::Spatial) {
+                let Some(common) = window.intersect(
+                    sweeps,
+                    [x.local.bounds().unwrap(), y.local.bounds().unwrap()],
+                    [x.bounds.unwrap(), y.bounds.unwrap()],
+                ) else {
+                    self.stats.pruned_roots += 1;
+                    continue;
+                };
+                window = common;
+            }
+            self.roots[kept] = (a, b);
+            kept += 1;
             if x.root_is_leaf && y.root_is_leaf {
                 self.pairs.push(Pair { a, b, ca: 0, cb: 0 });
                 continue;
@@ -447,15 +478,16 @@ impl BroadPhase {
             let start = self.pairs.len();
             Traversal {
                 trees: [view(&x.local), view(&y.local)],
-                sweeps: [&x.sweep, &y.sweep],
+                sweeps,
                 bodies: (a, b),
                 stats: &mut self.stats,
                 output: &mut self.pairs,
             }
-            .run();
+            .run(window);
             // 根对已按 (a,b) 排序，只需恢复这一对内部的叶序。
             self.pairs[start..].sort_unstable_by_key(|p| (p.ca, p.cb));
         }
+        self.roots.truncate(kept);
         self.pairs.dedup();
         self.stats.candidates = self.pairs.len();
         &self.pairs

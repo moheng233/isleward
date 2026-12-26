@@ -3,7 +3,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use super::{Aabb, Pair, Stats, bounds::Sweep};
+use super::{
+    Aabb, Pair, Stats,
+    bounds::{Sweep, Window},
+};
 use crate::{CELL, Collider, geometry::surface};
 use glam::IVec3;
 
@@ -359,14 +362,14 @@ pub(super) struct Traversal<'a> {
 }
 
 impl Traversal<'_> {
-    pub fn run(&mut self) {
+    pub fn run(&mut self, window: Window) {
         let [a, b] = self
             .trees
             .map(|t| Cursor::at(t.root.as_deref().unwrap(), None));
-        self.cross(a, b);
+        self.cross(a, b, window);
     }
 
-    fn cross(&mut self, a: Cursor, b: Cursor) {
+    fn cross(&mut self, a: Cursor, b: Cursor, window: Window) {
         match (&a.node.kind, &b.node.kind) {
             (Kind::Leaves(left), Kind::Leaves(right)) => {
                 let [ta, tb] = self.trees;
@@ -375,26 +378,38 @@ impl Traversal<'_> {
                     if ca == usize::MAX {
                         continue;
                     }
-                    let first = self.sweeps[0].leaf((&ta.colliders[ca]).into());
+                    let x = (&ta.colliders[ca]).into();
+                    let first = self.sweeps[0].leaf(x);
                     for &j in right {
                         let cb = tb.slot(b.index(j));
                         if cb == usize::MAX {
                             continue;
                         }
                         self.stats.leaf_tests += 1;
-                        let second = self.sweeps[1].leaf((&tb.colliders[cb]).into());
-                        if first.intersects(second) {
-                            let (a, b) = self.bodies;
-                            self.output.push(Pair { a, b, ca, cb });
+                        let y = (&tb.colliders[cb]).into();
+                        let second = self.sweeps[1].leaf(y);
+                        if !first.intersects(second) {
+                            continue;
                         }
+                        if window
+                            .intersect(self.sweeps, [x, y], [first, second])
+                            .is_none()
+                        {
+                            self.stats.pruned_leaves += 1;
+                            continue;
+                        }
+                        let (a, b) = self.bodies;
+                        self.output.push(Pair { a, b, ca, cb });
                     }
                 }
             }
-            (Kind::Branch(children), Kind::Leaves(_)) => self.open(children, a.indices, b, 0),
-            (Kind::Branch(children), _) if a.node.bounds.area() >= b.node.bounds.area() => {
-                self.open(children, a.indices, b, 0)
+            (Kind::Branch(children), Kind::Leaves(_)) => {
+                self.open(children, a.indices, b, 0, window)
             }
-            (_, Kind::Branch(children)) => self.open(children, b.indices, a, 1),
+            (Kind::Branch(children), _) if a.node.bounds.area() >= b.node.bounds.area() => {
+                self.open(children, a.indices, b, 0, window)
+            }
+            (_, Kind::Branch(children)) => self.open(children, b.indices, a, 1, window),
             _ => unreachable!(),
         }
     }
@@ -405,18 +420,28 @@ impl Traversal<'_> {
         indices: Option<&[usize]>,
         other: Cursor,
         side: usize,
+        window: Window,
     ) {
         let fixed = self.sweeps[1 - side].node(other.node.bounds);
         for n in children {
             self.stats.local_node_tests += 1;
-            if !self.sweeps[side].node(n.bounds).intersects(fixed) {
+            let swept = self.sweeps[side].node(n.bounds);
+            if !swept.intersects(fixed) {
                 continue;
             }
+            let Some(child) = window.intersect(
+                [self.sweeps[side], self.sweeps[1 - side]],
+                [n.bounds, other.node.bounds],
+                [swept, fixed],
+            ) else {
+                self.stats.pruned_nodes += 1;
+                continue;
+            };
             let n = Cursor::at(n, indices);
             if side == 0 {
-                self.cross(n, other);
+                self.cross(n, other, child);
             } else {
-                self.cross(other, n);
+                self.cross(other, n, child);
             }
         }
     }

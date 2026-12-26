@@ -27,14 +27,28 @@ pub(crate) fn cube(id: u64, kg: f64, position: DVec3, velocity: DVec3) -> Body {
     cuboid(id, DVec3::splat(0.5), kg, position, velocity)
 }
 
-#[derive(Default)]
 pub(crate) struct World {
+    bp2: BroadPhase,
     plain: BroadPhase,
     diagnostic: BroadPhase,
     convergence: BroadPhase,
     debug: BroadPhase,
     audit: BroadPhase,
     tick: usize,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            bp2: BroadPhase::bp2(),
+            plain: BroadPhase::default(),
+            diagnostic: BroadPhase::default(),
+            convergence: BroadPhase::default(),
+            debug: BroadPhase::default(),
+            audit: BroadPhase::default(),
+            tick: 0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -49,11 +63,21 @@ pub(crate) struct Frame {
     pub hud_truncated: bool,
 }
 
+fn committed(audit: &StepAudit) -> impl Iterator<Item = ([usize; 2], ContactDiagnostic)> + '_ {
+    audit
+        .substeps
+        .iter()
+        .flat_map(|s| &s.rows)
+        .filter(|r| r.net.normal_impulse != 0. || r.net.friction_impulse != DVec3::ZERO)
+        .map(|r| (r.leaves, r.net))
+}
+
 impl World {
     pub fn step(&mut self, c: &mut Checks, bodies: &mut [Body]) -> Frame {
         self.tick += 1;
         c.tick = self.tick;
         let before = bodies.to_vec();
+        let mut spatial = before.clone();
         let mut observed = before.clone();
         let mut converged = before.clone();
         let mut debugged = before.clone();
@@ -72,13 +96,19 @@ impl World {
             .step_with_contact_debug(&mut debugged, DT)
             .unwrap();
         let audit = self.audit.step_with_audit(&mut audited, DT).unwrap();
-        let contacts: Vec<_> = audit
-            .substeps
-            .iter()
-            .flat_map(|s| s.rows.iter())
-            .map(|r| r.net)
-            .filter(|r| r.normal_impulse != 0. || r.friction_impulse != DVec3::ZERO)
-            .collect();
+        let baseline = self.bp2.step_with_audit(&mut spatial, DT).unwrap();
+        let mut expected = committed(&baseline);
+        let mut contacts = Vec::new();
+        for row in committed(&audit) {
+            assert_eq!(
+                expected.next(),
+                Some(row),
+                "BP2/BP3 impulses tick={}",
+                self.tick
+            );
+            contacts.push(row.1);
+        }
+        assert_eq!(expected.next(), None, "BP3 lost impulse tick={}", self.tick);
         assert!(
             reported
                 .iter()
@@ -95,7 +125,7 @@ impl World {
                 "non-finite state: id={}",
                 b.id
             );
-            for path in [&observed, &converged, &debugged, &audited] {
+            for path in [&observed, &converged, &debugged, &audited, &spatial] {
                 let x = &path[i];
                 assert_eq!(
                     (b.id, b.pose, b.linear, b.angular, b.sleeping),

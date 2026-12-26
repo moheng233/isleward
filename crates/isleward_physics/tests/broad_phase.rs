@@ -74,10 +74,20 @@ fn exhaustive(bodies: &[Body], dt: f64) -> Vec<Pair> {
     pairs
 }
 
-#[derive(Default)]
 struct Check {
     linear: BroadPhase,
     tree: BroadPhase,
+    timed: BroadPhase,
+}
+
+impl Default for Check {
+    fn default() -> Self {
+        Self {
+            linear: BroadPhase::default(),
+            tree: BroadPhase::bp2(),
+            timed: BroadPhase::default(),
+        }
+    }
 }
 
 impl Check {
@@ -96,6 +106,12 @@ impl Check {
         );
         assert!(self.tree.root_pairs().windows(2).all(|p| p[0] < p[1]));
         assert_eq!(self.tree.stats().candidates, expected.len());
+        let timed = self.timed.pairs(bodies, dt);
+        assert!(timed.windows(2).all(|p| p[0] < p[1]));
+        assert!(timed.iter().all(|p| expected.binary_search(p).is_ok()));
+        if dt == 0. {
+            assert_eq!(timed, expected);
+        }
         expected.len()
     }
 }

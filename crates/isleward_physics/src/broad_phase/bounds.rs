@@ -1,5 +1,5 @@
 use crate::{Body, Collider, Pose, precision::RIGID_CONTACT_M};
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
@@ -85,6 +85,7 @@ pub(super) struct Sweep {
     axes: DMat3,
     center: DVec3,
     delta: DVec3,
+    turn: DVec3,
     spin: f64,
     dt: f64,
     margin: f64,
@@ -94,6 +95,7 @@ impl Sweep {
     pub fn prediction(body: &Body, dt: f64) -> Self {
         let mut sweep = Self::new(body, body.linear_after_gravity(dt), dt);
         sweep.spin = body.angular.length();
+        sweep.turn = body.angular * dt;
         sweep
     }
 
@@ -103,6 +105,11 @@ impl Sweep {
             axes: DMat3::from_quat(body.pose.rotation).abs(),
             center: body.mass.center,
             delta: linear * dt,
+            turn: if body.prescribed {
+                DVec3::ZERO
+            } else {
+                body.angular * dt
+            },
             spin: if body.prescribed {
                 0.
             } else {
@@ -144,5 +151,101 @@ impl Sweep {
             min: center.min(end) - extent,
             max: center.max(end) + extent,
         }
+    }
+
+    fn endpoints(&self, local: Aabb, swept: Aabb) -> [Aabb; 2] {
+        let slack = local.roundoff(self.pose, self.delta);
+        if self.spin == 0. {
+            let lo = self.delta.min(DVec3::ZERO);
+            let hi = self.delta.max(DVec3::ZERO);
+            let b = swept.expanded(slack);
+            return [
+                Aabb {
+                    min: b.min - lo,
+                    max: b.max - hi,
+                },
+                Aabb {
+                    min: b.min + hi,
+                    max: b.max + lo,
+                },
+            ];
+        }
+        let radius = local.radius(self.center);
+        // 同一顶点的弧线与端点弦偏差 ≤ r·θ²/8。两端取极值的顶点可以不同。
+        let bend = radius * self.turn.length_squared() * 0.125;
+        let offset = (DQuat::from_scaled_axis(self.turn) * self.pose.rotation).normalize();
+        let end = Pose {
+            translation: self.pose.point(self.center) + self.delta - offset * self.center,
+            rotation: offset,
+        };
+        let margin =
+            self.margin + bend + slack + 64. * f64::EPSILON * self.center.abs().max_element();
+        [
+            local.world(self.pose).expanded(margin),
+            local.world(end).expanded(margin),
+        ]
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Window {
+    Spatial,
+    CoMoving,
+    Segment { enter: f64, exit: f64 },
+}
+
+impl Window {
+    pub fn root(timed: bool, a: &Sweep, b: &Sweep) -> Self {
+        if !timed || a.dt == 0. {
+            return Self::Spatial;
+        }
+        if a.spin == 0. && b.spin == 0. && a.delta == b.delta {
+            return if a.delta == DVec3::ZERO {
+                Self::Spatial
+            } else {
+                Self::CoMoving
+            };
+        }
+        Self::Segment {
+            enter: 0.,
+            exit: 1.,
+        }
+    }
+
+    pub fn intersect(
+        self,
+        [a, b]: [&Sweep; 2],
+        [x, y]: [Aabb; 2],
+        [left, right]: [Aabb; 2],
+    ) -> Option<Self> {
+        let (mut enter, mut exit) = match self {
+            Self::Spatial => return Some(self),
+            Self::CoMoving => {
+                // 同速扫掠将两种方向的有符号间隙都缩小了 |Δx|，恢复后整段恒定。
+                let slack = x.roundoff(a.pose, a.delta) + y.roundoff(b.pose, b.delta);
+                let gap = (left.min - right.max).max(right.min - left.max) + a.delta.abs();
+                return (gap.max_element() <= slack).then_some(self);
+            }
+            Self::Segment { enter, exit } => (enter, exit),
+        };
+        let [a0, a1] = a.endpoints(x, left);
+        let [b0, b1] = b.endpoints(y, right);
+        // 归一到本次扫掠的 [0,1]。六个线性间隙须同时非正；恰好相切也保留。
+        for (start, end) in [
+            (a0.min - b0.max, a1.min - b1.max),
+            (b0.min - a0.max, b1.min - a1.max),
+        ] {
+            if (start.min(end)).max_element() > 0. {
+                return None;
+            }
+            for k in 0..3 {
+                if start[k] > 0. {
+                    enter = enter.max((start[k] / (start[k] - end[k])).next_down());
+                } else if end[k] > 0. {
+                    exit = exit.min((start[k] / (start[k] - end[k])).next_up());
+                }
+            }
+        }
+        (enter <= exit).then_some(Self::Segment { enter, exit })
     }
 }

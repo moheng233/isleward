@@ -18,7 +18,8 @@ const CLOCK_S: f64 = 1e-13;
 
 fn broad(c: &mut Checks, bodies: &[Body], now: &[[usize; 2]], swept: &[[usize; 2]]) {
     let mut linear = BroadPhase::default();
-    let mut tree = BroadPhase::default();
+    let mut tree = BroadPhase::bp2();
+    let mut timed = BroadPhase::default();
     for (dt, indices) in [(0., now), (DT, swept), (0., now)] {
         let expected: Vec<_> = indices
             .iter()
@@ -30,6 +31,15 @@ fn broad(c: &mut Checks, bodies: &[Body], now: &[[usize; 2]], swept: &[[usize; 2
             linear.pairs_linear(bodies, dt) == expected,
         );
         c.require("BP2-leaf-set", dt, tree.pairs(bodies, dt) == expected);
+        let actual = timed.pairs(bodies, dt);
+        c.require(
+            "BP3-subset",
+            dt,
+            actual.iter().all(|p| expected.contains(p)),
+        );
+        if dt == 0. {
+            c.require("BP3-instant", dt, actual == expected);
+        }
     }
 }
 
@@ -228,9 +238,13 @@ fn crossing(c: &mut Checks, offset: f64) {
         offset,
         overlap_window(d, v, h).is_none(),
     );
-    // BP1/2 保留扫掠盒交集；BP3 可用上面的公共时窗证明剪掉这对。
     let bodies = vec![a, b];
     broad(c, &bodies, &[], &[[0, 1]]);
+    c.require(
+        "BP3-disjoint",
+        offset,
+        BroadPhase::default().pairs(&bodies, DT).is_empty(),
+    );
     let f = once(c, bodies);
     linear(c, &f, &[], CLOCK_S);
 }

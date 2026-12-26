@@ -60,5 +60,5 @@ pub use context::{Context, ContextBuilder};
 pub use error::{BootError, GameResult};
 pub use event::{ErrorOrigin, EventHandler};
 pub use graphics::{Frame, GraphicsContext, OffscreenDevice};
-pub use input::{KeyboardContext, MouseContext};
+pub use input::{InputLayer, InputMode, InputRouter, InputStatus, KeyboardContext, MouseContext};
 pub use time::TimeContext;

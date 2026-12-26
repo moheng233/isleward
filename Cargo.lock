@@ -391,6 +391,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bootstarp_ui"
+version = "0.1.0"
+dependencies = [
+ "bootstarp_render",
+ "iced",
+ "iced_nodegraph",
+ "iced_wgpu",
+ "iced_winit",
+]
+
+[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1761,11 +1772,8 @@ name = "isleward"
 version = "0.1.0"
 dependencies = [
  "bootstarp_render",
+ "bootstarp_ui",
  "glam 0.34.3",
- "iced",
- "iced_nodegraph",
- "iced_wgpu",
- "iced_winit",
  "isleward_logic",
  "isleward_physics_test",
  "isleward_render",

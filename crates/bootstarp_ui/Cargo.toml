@@ -1,0 +1,11 @@
+[package]
+name = "bootstarp_ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bootstarp_render = { path = "../bootstarp_render", default-features = false }
+iced.workspace = true
+iced_nodegraph.workspace = true
+iced_wgpu.workspace = true
+iced_winit.workspace = true

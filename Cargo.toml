@@ -32,15 +32,12 @@ iced_wgpu = { git = "https://github.com/moheng233/iced.git", rev = "b1d893cc0f01
 default = ["workshop"]
 scenes = ["dep:isleward_render", "dep:glam"]
 workshop = ["scenes", "dep:bootstarp_render", "dep:wgpu"]
-iced = ["dep:bootstarp_render", "dep:iced", "dep:iced_nodegraph", "dep:iced_wgpu", "dep:iced_winit"]
+iced = ["dep:bootstarp_render", "dep:bootstarp_ui"]
 tracy = ["bootstarp_render/tracy"]
 
 [dependencies]
 bootstarp_render = { path = "crates/bootstarp_render", default-features = false, optional = true }
-iced = { workspace = true, optional = true }
-iced_nodegraph = { workspace = true, optional = true }
-iced_wgpu = { workspace = true, optional = true }
-iced_winit = { workspace = true, optional = true }
+bootstarp_ui = { path = "crates/bootstarp_ui", optional = true }
 isleward_logic = { path = "crates/isleward_logic" }
 isleward_render = { path = "crates/isleward_render", optional = true }
 voxel = { path = "crates/voxel" }

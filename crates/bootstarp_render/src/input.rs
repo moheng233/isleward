@@ -2,6 +2,9 @@ use std::collections::HashSet;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 use winit::keyboard::{KeyCode, ModifiersState};
 
+mod router;
+pub use router::{InputLayer, InputMode, InputRouter, InputStatus};
+
 /// 键盘输入上下文。
 ///
 /// 追踪每帧的按键状态：持续按住、刚按下、刚释放。
@@ -15,8 +18,6 @@ pub struct KeyboardContext {
     pub just_released: HashSet<KeyCode>,
     /// 当前修饰键状态
     pub modifiers: ModifiersState,
-    /// 上一帧按住的键（内部用）
-    prev_pressed: HashSet<KeyCode>,
 }
 
 impl KeyboardContext {
@@ -26,7 +27,6 @@ impl KeyboardContext {
             just_pressed: HashSet::new(),
             just_released: HashSet::new(),
             modifiers: ModifiersState::empty(),
-            prev_pressed: HashSet::new(),
         }
     }
 
@@ -79,10 +79,7 @@ impl KeyboardContext {
     }
 
     pub(crate) fn end_frame(&mut self) {
-        // 刚按下 = 本帧按下 - 上帧已按下
-        self.just_pressed.retain(|k| !self.prev_pressed.contains(k));
-        // 更新「上帧」
-        self.prev_pressed = self.pressed.clone();
+        self.just_pressed.clear();
         self.just_released.clear();
     }
 }
@@ -98,10 +95,11 @@ impl Default for KeyboardContext {
 /// 追踪鼠标位置、移动增量、滚轮、按钮状态。
 #[derive(Debug, Clone)]
 pub struct MouseContext {
-    /// 当前鼠标位置（逻辑像素）
+    /// 当前鼠标位置（物理像素）
     pub position: (f32, f32),
     /// 本帧移动增量
     pub delta: (f32, f32),
+    pub(crate) motion: (f32, f32),
     /// 本帧滚轮增量
     pub wheel: (f32, f32),
     pub last_wheel_delta: Option<MouseScrollDelta>,
@@ -113,7 +111,7 @@ pub struct MouseContext {
     pub just_released: HashSet<MouseButton>,
     /// 鼠标是否在窗口内
     pub cursor_in_window: bool,
-    prev_pressed: HashSet<MouseButton>,
+    pub(crate) last_position: Option<(f32, f32)>,
 }
 
 impl MouseContext {
@@ -121,13 +119,14 @@ impl MouseContext {
         Self {
             position: (0.0, 0.0),
             delta: (0.0, 0.0),
+            motion: (0.0, 0.0),
             wheel: (0.0, 0.0),
             last_wheel_delta: None,
             pressed: HashSet::new(),
             just_pressed: HashSet::new(),
             just_released: HashSet::new(),
             cursor_in_window: false,
-            prev_pressed: HashSet::new(),
+            last_position: None,
         }
     }
 
@@ -146,20 +145,24 @@ impl MouseContext {
         self.pressed.contains(&button)
     }
 
-    pub(crate) fn set_position(&mut self, x: f32, y: f32) {
+    pub(crate) fn move_to(&mut self, x: f32, y: f32) {
+        let (last_x, last_y) = self.last_position.replace((x, y)).unwrap_or((x, y));
         self.position = (x, y);
-    }
-
-    pub(crate) fn add_delta(&mut self, dx: f32, dy: f32) {
+        let (dx, dy) = (x - last_x, y - last_y);
         self.delta.0 += dx;
         self.delta.1 += dy;
+        self.motion = (dx, dy);
+    }
+
+    pub(crate) fn wheel_delta(delta: MouseScrollDelta) -> (f32, f32) {
+        match delta {
+            MouseScrollDelta::LineDelta(x, y) => (x, y),
+            MouseScrollDelta::PixelDelta(pos) => (pos.x as f32, pos.y as f32),
+        }
     }
 
     pub(crate) fn add_wheel(&mut self, delta: MouseScrollDelta) -> (f32, f32) {
-        let (dx, dy) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => (x, y),
-            MouseScrollDelta::PixelDelta(pos) => (pos.x as f32, pos.y as f32),
-        };
+        let (dx, dy) = Self::wheel_delta(delta);
         self.last_wheel_delta = Some(delta);
         self.wheel.0 += dx;
         self.wheel.1 += dy;
@@ -184,8 +187,7 @@ impl MouseContext {
         self.delta = (0.0, 0.0);
         self.wheel = (0.0, 0.0);
         self.last_wheel_delta = None;
-        self.just_pressed.retain(|k| !self.prev_pressed.contains(k));
-        self.prev_pressed = self.pressed.clone();
+        self.just_pressed.clear();
         self.just_released.clear();
     }
 }
@@ -200,6 +202,24 @@ impl Default for MouseContext {
 mod tests {
     use super::*;
     use winit::dpi::PhysicalPosition;
+
+    #[test]
+    fn edges_last_one_frame_even_on_a_short_tap() {
+        let mut keyboard = KeyboardContext::default();
+        let mut mouse = MouseContext::default();
+        keyboard.set_key(KeyCode::KeyW, ElementState::Pressed);
+        mouse.set_button(MouseButton::Left, ElementState::Pressed);
+        mouse.set_button(MouseButton::Left, ElementState::Released);
+        assert!(mouse.is_button_pressed(MouseButton::Left));
+        assert!(mouse.is_button_released(MouseButton::Left));
+        keyboard.end_frame();
+        mouse.end_frame();
+        keyboard.set_key(KeyCode::KeyW, ElementState::Pressed);
+        assert!(keyboard.is_key_down(KeyCode::KeyW));
+        assert!(!keyboard.is_key_pressed(KeyCode::KeyW));
+        assert!(!mouse.is_button_pressed(MouseButton::Left));
+        assert!(!mouse.is_button_released(MouseButton::Left));
+    }
 
     #[test]
     fn wheel_preserves_event_units_and_frame_totals() {

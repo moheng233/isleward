@@ -593,3 +593,77 @@ fn spinning_tangent_to_a_voxel_ramp_has_no_normal_approach() {
         }
     }
 }
+
+#[test]
+fn shifting_the_mount_along_the_same_shaft_only_transports_the_bearing_moment() {
+    let q = DQuat::from_rotation_x(0.61);
+    let mut base = island(q, 30. * X - 2. * Z);
+    let mut reference = Revolute::new(mount(), arm(), MOTOR).unwrap();
+    for offset in [-3.5 * Z, 2.25 * Z] {
+        let mut shifted = Revolute::new(
+            Mount {
+                pivot: PIVOT + offset,
+                ..mount()
+            },
+            arm(),
+            MOTOR,
+        )
+        .unwrap();
+        near(shifted.inertia(), reference.inertia(), 1e-13);
+        for blocked in [false, true] {
+            base.colliders = if blocked {
+                [wall(0.)].into()
+            } else {
+                [].into()
+            };
+            for sign in [-1., 1.] {
+                let state = State {
+                    angle: -sign * PI / 12.,
+                    speed: sign * TAU * 5.,
+                };
+                let input = drive(0., 3.);
+                let a = reference.step(&base, state, -9.81 * Z, input).unwrap();
+                let b = shifted.step(&base, state, -9.81 * Z, input).unwrap();
+                assert_eq!(a.stop.is_some(), blocked);
+                assert_eq!(b.stop.is_some(), blocked);
+                near(a.state.angle, b.state.angle, 1e-12);
+                near(a.state.speed, b.state.speed, 1e-12);
+                vector(a.member.center(), b.member.center());
+                vector(a.member.linear, b.member.linear);
+                vector(a.on_root.linear, b.on_root.linear);
+                vector(a.on_root.angular, b.on_root.angular);
+                vector(a.bearing.linear, b.bearing.linear);
+                vector(
+                    a.bearing.angular - (q * offset).cross(a.bearing.linear),
+                    b.bearing.angular,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_skew_inertia_cannot_model_a_rigid_member() {
+    let mut link = arm();
+    link.mass.inertia.x_axis.y += 1.;
+    assert!(matches!(
+        Revolute::new(mount(), link, MOTOR),
+        Err(Error::Link)
+    ));
+}
+
+#[test]
+fn an_overflowing_spin_cannot_publish_a_nonfinite_reaction() {
+    let base = island(DQuat::IDENTITY, O);
+    let mut joint = Revolute::new(mount(), arm(), MOTOR).unwrap();
+    let spin = State {
+        speed: f64::MAX,
+        ..REST
+    };
+    assert!(matches!(
+        joint.step(&base, spin, O, drive(0., 0.)),
+        Err(Error::Input)
+    ));
+    let valid = joint.step(&base, REST, O, drive(1., 2.)).unwrap();
+    near(valid.motor_impulse, 2., 1e-13);
+}

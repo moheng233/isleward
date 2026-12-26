@@ -1,4 +1,4 @@
-use super::{Body, Collider, Constraint, DVec3, Pair, Pose, support};
+use super::{Aabb, Body, Collider, Constraint, DVec3, LocalTree, Pair, Pose, support};
 use crate::precision::{
     AXIS_CLOSING_MPS, AXIS_MIN_LENGTH_SQ, AXIS_TIE_DEPTH_M, EDGE_DET_MIN_M2, HULL_MERGE_M,
     MANIFOLD_MARGIN_M, PENETRATION_M, RIGID_CONTACT_M,
@@ -265,7 +265,7 @@ fn sweep_preserves_axis_sign_and_feature_at_ties() {
 pub(super) fn merge_supports<'a>(
     contacts: &mut Vec<Constraint>,
     bodies: &[Body],
-    surface: impl Fn(usize) -> &'a [Collider],
+    surface: impl Fn(usize) -> &'a LocalTree,
     initial: Option<f64>,
 ) {
     let mut count = 0;
@@ -290,11 +290,65 @@ pub(super) fn merge_supports<'a>(
     contacts.truncate(count);
 }
 
+// 多片共顶点时，经过该点的每一段半边都必须被反向邻边封闭；缺角不能靠凸包补齐。
+fn interior<'a>(tiles: impl Iterator<Item = &'a [DVec2]> + Clone, p: DVec2) -> bool {
+    if tiles
+        .clone()
+        .any(|tile| contains(tile, p, -MANIFOLD_MARGIN_M))
+    {
+        return true;
+    }
+    let mut covered = false;
+    for (a, b) in tiles.clone().flat_map(edges) {
+        let d = (b - a).normalize();
+        let left = (p - a).dot(d);
+        let right = (b - p).dot(d);
+        if (p - a).perp_dot(d).abs() > MANIFOLD_MARGIN_M || left.min(right) < -HULL_MERGE_M {
+            continue;
+        }
+        covered = true;
+        for (length, offset) in [(left, -HULL_MERGE_M), (right, HULL_MERGE_M)] {
+            if length <= HULL_MERGE_M {
+                continue;
+            }
+            if !tiles.clone().flat_map(edges).any(|(c, e)| {
+                (c - a).perp_dot(d).abs() <= HULL_MERGE_M
+                    && (e - a).perp_dot(d).abs() <= HULL_MERGE_M
+                    && (c - p).dot(d) > offset
+                    && (e - p).dot(d) < offset
+            }) {
+                return false;
+            }
+        }
+    }
+    covered
+}
+
+#[test]
+fn only_opposite_sides_of_a_shared_edge_hide_a_contact() {
+    let patch = |x: f64, y: f64| {
+        let a = DVec2::new(x, y);
+        [a, a + DVec2::X, a + DVec2::ONE, a + DVec2::Y]
+    };
+    let a = patch(0., 0.);
+    let b = patch(1., 0.25);
+    let p = DVec2::new(1., 0.5);
+    let inside = |tiles: &[[DVec2; 4]], p| interior(tiles.iter().map(|t| t.as_slice()), p);
+    assert!(inside(&[a, b], p) && inside(&[b, a], p));
+    assert!(!inside(&[a, b], DVec2::new(1., 0.2)));
+    assert!(!inside(&[a, a], p));
+    assert!(!inside(&[a, patch(1., 1.)], DVec2::ONE));
+    assert!(!inside(&[a, patch(1. + MANIFOLD_MARGIN_M, 0.)], p));
+    let meeting = [a, patch(1., 0.), patch(1., 1.), patch(0., 1.)];
+    assert!(inside(&meeting, DVec2::ONE));
+    assert!(!inside(&meeting[..3], DVec2::ONE));
+}
+
 // 拼缝把同一承压棱裁成多段。先验证完整顶点覆盖，有限支面还需保留裁剪形成的真实端点。
 fn on_support_plane<'a>(
     rows: &mut [Constraint],
     bodies: &[Body],
-    surface: impl Fn(usize) -> &'a [Collider],
+    surface: impl Fn(usize) -> &'a LocalTree,
     initial: Option<f64>,
 ) -> Option<usize> {
     let pair = rows[0].pair;
@@ -323,8 +377,9 @@ fn on_support_plane<'a>(
     };
     let base = &bodies[i];
     let load = &bodies[j];
-    let support = surface(i);
-    let cargo = surface(j);
+    let tree = surface(i);
+    let support = tree.colliders();
+    let cargo = surface(j).colliders();
     let indices = |p: Pair| {
         if first_is_base {
             (p.ca, p.cb)
@@ -338,13 +393,38 @@ fn on_support_plane<'a>(
     }) {
         return None;
     }
-    let (l, _) = indices(pair);
+    let anchor = if rows.iter().any(|r| r.normal.dot(rows[0].normal) <= 0.) {
+        rows.iter().max_by(|a, b| a.depth.total_cmp(&b.depth))?
+    } else {
+        &rows[0]
+    };
+    let (l, _) = indices(anchor.pair);
     let plane = Shape::new(base.pose, &support[l]);
-    let n = plane.nearest_axis(sign * rows[0].normal).normalize();
+    let n = plane.nearest_axis(sign * anchor.normal).normalize();
     let u = n.any_orthonormal_vector();
     let v = n.cross(u);
     let origin = base.pose.translation;
     let top = plane.project(n, origin).1;
+    // 相邻片即便未生成接触行，也可能封闭拼缝。只在见证点附近查同一刚体的真实共面片。
+    let inside = |pos: DVec3| {
+        let p = DVec2::new(pos.dot(u), pos.dot(v));
+        let x = base.pose.rotation.conjugate() * (pos + (top - pos.dot(n)) * n);
+        let mut tiles = Vec::new();
+        tree.any(
+            Aabb { min: x, max: x }.expanded(MANIFOLD_MARGIN_M),
+            |index| {
+                let face = Shape::new(base.pose, &support[index]);
+                if (face.project(n, origin).1 - top).abs() <= HULL_MERGE_M {
+                    let tile = face.feature(n, origin, HULL_MERGE_M, u, v);
+                    if tile.len() >= 3 && contains(&tile, p, MANIFOLD_MARGIN_M) {
+                        tiles.push(tile);
+                    }
+                }
+                false
+            },
+        );
+        interior(tiles.iter().map(Vec::as_slice), p)
+    };
     let constraint = |pair, pos: DVec3, gap: f64| {
         let point = origin + pos - 0.5 * gap * n;
         Constraint {
@@ -363,14 +443,24 @@ fn on_support_plane<'a>(
         let p = chunk[0].pair;
         let (l, r) = indices(p);
         let f = Shape::new(base.pose, &support[l]);
-        if (f.project(n, origin).1 - top).abs() > HULL_MERGE_M
-            || chunk.iter().any(|c| c.normal.dot(sign * n) <= 0.)
-        {
+        if (f.project(n, origin).1 - top).abs() > HULL_MERGE_M {
             return None;
         }
         let polygon = f.feature(n, origin, HULL_MERGE_M, u, v);
         if polygon.len() < 3 {
             return None;
+        }
+        for row in chunk.iter().filter(|c| c.normal.dot(sign * n) <= 0.) {
+            let pos = row.point - origin;
+            if (pos.dot(n) - top).abs() > MANIFOLD_MARGIN_M
+                || !inside(pos)
+                || !rows.iter().any(|other| {
+                    let (k, s) = indices(other.pair);
+                    k != l && s == r && other.normal.dot(sign * n) > 0.
+                })
+            {
+                return None;
+            }
         }
         // 裁剪见证点沿各自的分离轴取中点，并非真实高度。直接在公共面上验算每片。
         let mut near = false;
@@ -397,6 +487,22 @@ fn on_support_plane<'a>(
     if candidates.len() != coverage.len() {
         if free {
             return None;
+        }
+        // 悬伸的端点可能真正在外棱，不能整片换轴。已证共面的内部点仍只有面法线。
+        for row in rows.iter_mut() {
+            let cosine = row.normal.dot(sign * n);
+            let pos = row.point - origin;
+            if row.normal == sign * n
+                || cosine <= 0.
+                || (pos.dot(n) - top).abs() > RIGID_CONTACT_M
+                || row.depth * (1. - cosine) > PENETRATION_M
+            {
+                continue;
+            }
+            if inside(pos) {
+                row.normal = sign * n;
+                row.depth *= cosine;
+            }
         }
         // 悬伸时按实际交片取极点，只保留有来源的见证点，不能把凸包内部当作实面。
         let mut clipped = Vec::new();

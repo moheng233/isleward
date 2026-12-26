@@ -757,7 +757,7 @@ impl Island<'_> {
         contact::merge_supports(
             &mut rows,
             trial,
-            |i| self.broad.local(self.indices[i]).surface().colliders(),
+            |i| self.broad.local(self.indices[i]).surface(),
             None,
         );
         for b in &mut *trial {

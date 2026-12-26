@@ -688,12 +688,7 @@ fn collect_contacts(
             pair_contacts(bodies, pair, left, right, initial_dt, contacts);
         });
     }
-    contact::merge_supports(
-        contacts,
-        bodies,
-        |i| broad.local(i).surface().colliders(),
-        initial_dt,
-    );
+    contact::merge_supports(contacts, bodies, |i| broad.local(i).surface(), initial_dt);
     if pass == ContactPass::End && broad.equilibrium.enabled() {
         broad.equilibrium.check_end(contacts);
     }
@@ -713,12 +708,7 @@ fn collect_connected(
     });
     // 同一叶对内部仍按滑速排序，联立求解保持全场收集时的行序。
     contacts.sort_by_key(|c| c.pair);
-    contact::merge_supports(
-        contacts,
-        bodies,
-        |i| broad.local(i).surface().colliders(),
-        None,
-    );
+    contact::merge_supports(contacts, bodies, |i| broad.local(i).surface(), None);
 }
 
 fn solve_contacts(

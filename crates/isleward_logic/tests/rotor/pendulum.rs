@@ -52,15 +52,16 @@ fn assemble(height: i32) -> (LogicWorld, [RotorState; 2]) {
     (world, [shoulder, elbow])
 }
 
-fn replay(height: i32, targets: [Option<i16>; 2], ticks: u64) -> Result<(), String> {
+fn replay(height: i32, sequence: &[[Option<i16>; 2]], period: u64) -> Result<(), String> {
     let (mut world, axes) = assemble(height);
     let start = world.next_tick();
     let mut touched = false;
-    for i in 0..ticks {
+    for i in 0..period * sequence.len() as u64 {
+        let targets = sequence[(i / period) as usize];
         let commands = axes
             .into_iter()
             .zip(targets)
-            .filter(|_| i == 0)
+            .filter(|_| i.is_multiple_of(period))
             .map(|(a, t)| drive(a, t.is_some(), t.unwrap_or(15)));
         let previous = axes.map(|r| rotor(&world, r.base));
         let report = world.step_commands(commands).map_err(|e| {
@@ -70,6 +71,10 @@ fn replay(height: i32, targets: [Option<i16>; 2], ticks: u64) -> Result<(), Stri
                 previous.map(|r| (r.angle, r.rpm))
             )
         })?;
+        assert_eq!(
+            report.accepted.len(),
+            if i.is_multiple_of(period) { 2 } else { 0 }
+        );
         assert!(report.accepted.iter().all(Result::is_ok));
         let [a, b] = axes.map(|r| world.snapshot(r.head).unwrap());
         let [s, e] = [&a, &b].map(|x| x.rotor_head().unwrap());
@@ -89,6 +94,10 @@ fn replay(height: i32, targets: [Option<i16>; 2], ticks: u64) -> Result<(), Stri
                 (axes[idx].key, axes[idx].head, start + i)
             );
             assert!(r.angle.is_finite() && r.load_n.is_finite() && r.load_n >= 0.);
+            assert_eq!(
+                (r.powered, r.target_rpm),
+                (targets[idx].is_some(), targets[idx].unwrap_or(15))
+            );
             assert!(r.power_w >= 0. && r.power_w <= 1800. + 1e-8);
             near(r.energy_j, previous[idx].energy_j + r.power_w * DT);
             if targets[idx].is_none() {
@@ -131,9 +140,34 @@ fn two_horizontal_rotors_carry_offset_steel_arms_above_and_against_the_deck() {
             [Some(30), Some(-30)],
             [Some(0), Some(0)],
         ] {
-            if let Err(e) = replay(height, targets, 180) {
+            if let Err(e) = replay(height, &[targets], 180) {
                 failures.push(e);
             }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn long_running_horizontal_arms_and_control_changes_keep_both_pivots() {
+    let cycle = [
+        [Some(15), Some(15)],
+        [None, None],
+        [Some(-30), Some(30)],
+        [Some(0), None],
+        [None, Some(15)],
+        [Some(30), Some(-30)],
+        [Some(0), Some(0)],
+        [Some(-15), Some(-15)],
+    ];
+    let mut failures = Vec::new();
+    for (height, sequence, period) in [
+        (6, &cycle[..1], 8_000),
+        (8, &cycle[..], 1_000),
+        (20, &cycle[..], 1_000),
+    ] {
+        if let Err(e) = replay(height, sequence, period) {
+            failures.push(e);
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

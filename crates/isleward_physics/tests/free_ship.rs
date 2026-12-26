@@ -527,3 +527,131 @@ fn two_power_limited_motors_must_not_overdraw_or_lose_both_commands() {
         errors.first()
     );
 }
+
+fn same_motion(a: &Body, b: &Body) {
+    assert_eq!(a.id, b.id);
+    assert_eq!(a.mass, b.mass);
+    assert_eq!(a.pose, b.pose);
+    assert_eq!(a.linear, b.linear);
+    assert_eq!(a.angular, b.angular);
+    assert_eq!(a.colliders, b.colliders);
+}
+
+#[test]
+fn removing_the_last_motor_after_spinup_does_not_discard_or_clone_the_due_reaction() {
+    let mut s = ship(hull(), vec![rotor(2, 1, 2. * Z)]);
+    s.begin(stamp(0)).unwrap();
+    assert!(s.detach(stamp(0), 2).is_err());
+    let step = s.advance(&[(2, RUN)]).unwrap();
+    for (when, id) in [(stamp(0), 2), (stamp(1), 1), (stamp(1), 3)] {
+        assert!(s.detach(when, id).is_err());
+        assert_eq!(s.stamp(), stamp(1));
+        assert_eq!(s.pending().unwrap().due, stamp(1));
+        same_motion(&s.members()[0], &step.axes[0].member);
+    }
+    let mut wheel = s.detach(stamp(1), 2).unwrap();
+    let parent = Stamp {
+        generation: 8,
+        ..stamp(1)
+    };
+    let released = Stamp { id: 2, ..parent };
+    assert_eq!(s.stamp(), parent);
+    assert_eq!(wheel.stamp(), released);
+    assert!(s.members().is_empty() && wheel.members().is_empty());
+    assert!(s.begin(stamp(1)).is_err());
+    assert!(wheel.begin(parent).is_err());
+    assert!(wheel.begin(released).unwrap().is_none());
+    same_motion(wheel.hull(), &step.axes[0].member);
+    assert_eq!(s.hull().angular, O);
+    let receipt = s.begin(parent).unwrap().unwrap();
+    assert_eq!(receipt.issued, stamp(0));
+    assert_eq!(receipt.due, parent);
+    vec_near(receipt.impulse.angular, -2. * Z);
+    assert!(s.begin(parent).is_err());
+    assert!(s.advance(&[(2, RUN)]).is_err());
+    for tick in 2..=120 {
+        for x in [&mut s, &mut wheel] {
+            let coast = x.advance(&[]).unwrap();
+            assert!(coast.axes.is_empty() && coast.contacts.is_empty());
+            vec_near(coast.on_root.angular, O);
+            x.begin(Stamp { tick, ..x.stamp() }).unwrap();
+        }
+        vec_near(s.hull().angular, -0.5 * Z);
+        vec_near(wheel.hull().angular, 2. * Z);
+        let (p, l, k) = totals(&[s.hull(), wheel.hull()], O, O);
+        vec_near(p, O);
+        vec_near(l, O);
+        near(k, 2.5);
+    }
+}
+
+#[test]
+fn separating_a_driven_subtree_preserves_both_world_states_and_all_internal_axes() {
+    let mut b = hull();
+    b.pose.rotation = DQuat::from_scaled_axis(0.4 * X + 0.8 * Y);
+    b.pose.translation = 3. * Y - 2. * X;
+    b.linear = X - 3. * Y;
+    b.angular = 0.1 * X + 0.2 * Z;
+    let mut link = rotor(3, 2, 2. * Z + X);
+    link.mount.axis = Y;
+    link.mount.pivot = 2. * Z;
+    let mut s = ship(
+        b,
+        vec![
+            rotor(5, 1, -3. * Z),
+            rotor(4, 3, 2. * Z),
+            link,
+            rotor(2, 1, 2. * Z),
+        ],
+    );
+    let start = std::iter::once(s.hull())
+        .chain(s.members())
+        .collect::<Vec<_>>();
+    let (p0, l0, k0) = totals(&start, O, O);
+    s.begin(stamp(0)).unwrap();
+    let out = s
+        .advance(&[(4, RUN), (3, RUN), (2, OFF), (5, OFF)])
+        .unwrap();
+    let k1 = k0
+        + out
+            .axes
+            .iter()
+            .map(|a| a.consumed_j - a.loss_j - a.braking_j)
+            .sum::<f64>();
+    let pending = s.pending().unwrap().impulse;
+    assert!(pending.linear.length() > 0.01 && pending.angular.length() > 0.01);
+    let mut branch = s.detach(stamp(1), 3).unwrap();
+    assert_eq!(s.members().iter().map(|b| b.id).collect::<Vec<_>>(), [2, 5]);
+    assert_eq!(branch.hull().id, 3);
+    assert_eq!(branch.members().len(), 1);
+    assert!(branch.pending().is_none());
+    for a in &out.axes {
+        let member = s
+            .members()
+            .iter()
+            .chain([branch.hull()])
+            .chain(branch.members())
+            .find(|b| b.id == a.member.id)
+            .unwrap();
+        same_motion(member, &a.member);
+    }
+    let received = s.begin(s.stamp()).unwrap().unwrap();
+    assert_eq!(received.impulse.linear, pending.linear);
+    assert_eq!(received.impulse.angular, pending.angular);
+    branch.begin(branch.stamp()).unwrap();
+    for _ in 0..120 {
+        let bodies = [s.hull(), branch.hull()]
+            .into_iter()
+            .chain(s.members())
+            .chain(branch.members())
+            .collect::<Vec<_>>();
+        let (p, l, k) = totals(&bodies, O, O);
+        vec_near(p, p0);
+        vec_near(l, l0);
+        near(k, k1);
+        s.advance(&[(5, OFF), (2, OFF)]).unwrap();
+        branch.advance(&[(4, OFF)]).unwrap();
+        s.begin(s.stamp()).unwrap();
+        branch.begin(branch.stamp()).unwrap();
+    }
+}

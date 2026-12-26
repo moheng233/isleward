@@ -213,3 +213,257 @@ fn disconnecting_power_preserves_the_turn_and_velocity_without_drawing_energy() 
     near(reverse.rpm, -30.);
     assert!(reverse.energy_j > running.energy_j);
 }
+
+fn dismantle(r: RotorState) -> StructureCommand {
+    StructureCommand {
+        target: r.base,
+        action: Action::Dismantle,
+        voxels: vec![],
+        remove: vec![r.key],
+        install: vec![],
+    }
+}
+
+fn build(target: SpatialId, cells: impl IntoIterator<Item = IVec3>) -> StructureCommand {
+    StructureCommand {
+        target,
+        action: Action::Place,
+        voxels: cells
+            .into_iter()
+            .map(|cell| isleward_logic::placement::Change {
+                cell,
+                before: Symbol::AIR,
+                after: Symbol::cube(7),
+            })
+            .collect(),
+        remove: vec![],
+        install: vec![],
+    }
+}
+
+fn rejected(world: &mut LogicWorld, order: StructureCommand) {
+    let due = world.next_tick() + order.action.duration();
+    let accepted = world.step_commands([order.into()]).unwrap();
+    if let Ok(receipt) = &accepted.accepted[0] {
+        let tx = receipt.transaction.unwrap();
+        world.advance_before(due).unwrap();
+        let report = world.step([]).unwrap();
+        assert!(
+            matches!(report.outcomes.as_slice(), [Outcome::Rejected(id, _)] if *id == tx),
+            "{:?}",
+            report.outcomes
+        );
+    }
+}
+
+fn run(world: &mut LogicWorld, r: RotorState, rpm: i16, ticks: u64) -> RotorState {
+    let end = world.next_tick() + ticks;
+    world.step_commands([drive(r, true, rpm)]).unwrap().accepted[0]
+        .as_ref()
+        .unwrap();
+    world.advance_before(end).unwrap();
+    let state = rotor(world, r.base);
+    assert_eq!((state.key, state.head), (r.key, r.head));
+    near(state.rpm, f64::from(rpm));
+    state
+}
+
+#[test]
+fn building_off_axis_uses_the_turning_grid_and_transmits_voxel_and_part_weights_once() {
+    let (mut world, r) = mounted();
+    run(&mut world, r, 15, 30);
+    let stationary = run(&mut world, r, 0, 120);
+    assert!((2. * stationary.angle).sin().abs() > 0.1);
+    let initial = world.snapshot(r.head).unwrap();
+    let pad = [
+        IVec3::new(1, 1, 1),
+        IVec3::new(1, 2, 1),
+        IVec3::new(2, 1, 1),
+        IVec3::new(2, 2, 1),
+    ];
+    commit(&mut world, build(r.head, pad));
+    let after_pad = rotor(&world, r.base);
+    let weight = 4. * 1000. * CELL.powi(3) * 9.81;
+    near(after_pad.load_n - stationary.load_n, weight);
+    let fixture = Placement::new(
+        PartType::native(PartId::Cargo),
+        pad[0] + IVec3::Z,
+        Orientation::default(),
+    )
+    .supported_by(pad[0]);
+    commit(
+        &mut world,
+        StructureCommand {
+            install: vec![fixture],
+            ..build(r.head, [])
+        },
+    );
+    let final_state = rotor(&world, r.base);
+    assert_eq!((final_state.key, final_state.head), (r.key, r.head));
+    near(final_state.load_n - stationary.load_n, weight + 40. * 9.81);
+    near(final_state.angle, stationary.angle);
+    let disk = world.snapshot(r.head).unwrap();
+    assert_eq!(disk.parts.iter().count(), 1);
+    let cargo = disk.parts.iter().next().unwrap();
+    assert_eq!(cargo.kind().name(), "workshop:part/cargo");
+    assert_eq!(cargo.support(), Some(pad[0]));
+    assert!(disk.rotor(cargo.key()).is_none());
+    assert_eq!(world.snapshot(r.base).unwrap().parts.iter().count(), 1);
+    assert_eq!(world.snapshots().len(), 2);
+    for cell in pad {
+        assert!(initial.voxels.symbol_at(cell).is_air());
+        assert_eq!(disk.voxels.symbol_at(cell), Symbol::cube(7));
+        let point = (cell.as_dvec3() + DVec3::splat(0.5)) * CELL;
+        vector(
+            disk.pose.point(point),
+            initial.pose.point(point) + VELOCITY * ((disk.tick - initial.tick) as f64 * DT),
+        );
+    }
+}
+
+#[test]
+fn a_second_motor_uses_its_parents_rotating_frame_and_an_independent_key() {
+    let (mut world, first) = mounted();
+    let support = IVec3::new(1, 1, 0);
+    commit(
+        &mut world,
+        install(first.head, support, Orientation::default()),
+    );
+    let second = rotor(&world, first.head);
+    assert_ne!(first.key, second.key);
+    assert_eq!(world.snapshots().len(), 3);
+    let report = world
+        .step_commands([drive(first, true, 15), drive(second, true, -10)])
+        .unwrap();
+    assert!(report.accepted.iter().all(Result::is_ok));
+    world.advance_before(world.next_tick() + 120).unwrap();
+    let a = rotor(&world, first.base);
+    let b = rotor(&world, second.base);
+    near(a.rpm, 15.);
+    near(b.rpm, -10.);
+    let lower = world.snapshot(first.head).unwrap();
+    let upper = world.snapshot(second.head).unwrap();
+    vector(lower.angular, DVec3::Z * (TAU * 15. / 60.));
+    vector(upper.angular, DVec3::Z * (TAU * 5. / 60.));
+    vector(
+        upper.pose.point(HUB * CELL),
+        lower.pose.point((HUB + DVec3::Z * 2.) * CELL),
+    );
+    vector(
+        upper.pose.rotation * DVec3::X,
+        lower.pose.rotation * (DQuat::from_rotation_z(b.angle) * DVec3::X),
+    );
+    assert_eq!(lower.rotor_head().unwrap().key, a.key);
+    assert!(lower.rotor(a.key).is_none() && upper.rotor(b.key).is_none());
+}
+
+#[test]
+fn detaching_an_eccentric_voxel_preserves_its_grid_and_inherits_the_point_velocity() {
+    let (mut world, r) = mounted();
+    let cell = IVec3::new(2, 1, 1);
+    commit(&mut world, build(r.head, [cell]));
+    run(&mut world, r, 15, 120);
+    let order = dismantle(r);
+    let due = world.next_tick() + order.action.duration();
+    let accepted = world.step_commands([order.into()]).unwrap();
+    let tx = accepted.accepted[0].as_ref().unwrap().transaction.unwrap();
+    world.advance_before(due).unwrap();
+    let before = world.snapshot(r.head).unwrap();
+    assert_eq!(before.rotor_head().unwrap().key, r.key);
+    let local = (cell.as_dvec3() + DVec3::splat(0.5)) * CELL;
+    let point = before.pose.point(local);
+    let omega = DVec3::Z * (TAU * 15. / 60.);
+    let expected =
+        VELOCITY + omega.cross(point - before.pose.point(HUB * CELL)) - DVec3::Z * (9.81 * DT);
+    let done = world.step([]).unwrap();
+    assert!(matches!(done.outcomes.as_slice(), [Outcome::Committed(id, _)] if *id == tx));
+    let released = world.snapshot(r.head).unwrap();
+    assert!(released.rotor_head().is_none());
+    assert!(world.snapshot(r.base).unwrap().rotor(r.key).is_none());
+    assert_eq!(world.snapshots().len(), 2);
+    assert_eq!(released.voxels.occupied_voxels(), 1);
+    assert_eq!(released.voxels.symbol_at(cell), Symbol::cube(7));
+    near(released.free_mass.unwrap(), 1000. * CELL.powi(3));
+    vector(released.linear, expected);
+    vector(released.angular, omega);
+    vector(released.pose.point(local), point + expected * DT);
+    assert!(world.step_commands([drive(r, true, -10)]).unwrap().accepted[0].is_err());
+    let next = world.snapshot(r.head).unwrap();
+    vector(next.linear, expected - DVec3::Z * (9.81 * DT));
+    vector(next.angular, omega);
+}
+
+#[test]
+fn protected_disk_and_reinstalled_motor_reject_forged_or_stale_edits() {
+    let (mut world, old) = mounted();
+    let disk = world.snapshot(old.head).unwrap();
+    let cell = IVec3::new(1, 1, 0);
+    let material = disk.voxels.symbol_at(cell);
+    assert!(!material.is_air());
+    rejected(
+        &mut world,
+        StructureCommand {
+            action: Action::Dismantle,
+            voxels: vec![isleward_logic::placement::Change {
+                cell,
+                before: material,
+                after: Symbol::AIR,
+            }],
+            ..build(old.head, [])
+        },
+    );
+    let unchanged = world.snapshot(old.head).unwrap();
+    assert_eq!(unchanged.voxels.symbol_at(cell), material);
+    assert!(!unchanged.reserved(cell));
+    assert_eq!(unchanged.structure_revision, disk.structure_revision);
+    commit(&mut world, dismantle(old));
+    assert_eq!(world.snapshots().len(), 1);
+    assert!(world.snapshot(old.head).is_none());
+    assert!(world.part_ref(old.base, old.key).is_none());
+    commit(
+        &mut world,
+        install(old.base, SUPPORT, Orientation::default()),
+    );
+    let fresh = rotor(&world, old.base);
+    assert_ne!(fresh.key, old.key);
+    assert_ne!(fresh.head, old.head);
+    let forged = RotorState {
+        base: fresh.head,
+        ..fresh
+    };
+    for command in [
+        drive(old, true, 30),
+        drive(forged, true, 30),
+        drive(fresh, true, 31),
+        drive(fresh, true, -31),
+    ] {
+        assert!(world.step_commands([command]).unwrap().accepted[0].is_err());
+        let off = rotor(&world, fresh.base);
+        assert_eq!((off.powered, off.target_rpm), (false, 15));
+        near(off.rpm, 0.);
+        near(off.energy_j, 0.);
+    }
+}
+
+#[test]
+fn an_obstacle_only_in_the_rotating_layer_rejects_the_whole_installation() {
+    let (mut world, base) = island();
+    let mut obstacle = VoxelModel::empty();
+    let mut edit = obstacle.begin_edit();
+    let blocked = SUPPORT + 2 * IVec3::Z;
+    edit.set(blocked, Symbol::cube(7)).unwrap();
+    edit.publish();
+    let initial = world.snapshot(base).unwrap();
+    let other = world.spawn(obstacle, initial.pose).unwrap();
+    world.enable_island(other, blocked, VELOCITY).unwrap();
+    rejected(&mut world, install(base, SUPPORT, Orientation::default()));
+    let after = world.snapshot(base).unwrap();
+    assert_eq!(world.snapshots().len(), 2);
+    assert_eq!(after.structure_revision, initial.structure_revision);
+    assert!(after.parts.is_empty() && after.part_candidate.is_none());
+    assert!(!after.reserved(SUPPORT + IVec3::Z));
+    assert_eq!(
+        world.snapshot(other).unwrap().voxels.symbol_at(blocked),
+        Symbol::cube(7)
+    );
+}

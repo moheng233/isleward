@@ -2,6 +2,8 @@ use super::*;
 use crate::part::{PartId, PartType};
 use voxel::{Face, Orientation, Spin};
 
+mod coast;
+
 fn install(
     world: &mut LogicWorld,
     base: SpatialId,

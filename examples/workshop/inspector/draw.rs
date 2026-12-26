@@ -1,12 +1,11 @@
 use super::{
     DebugDraw, Depth, Display, Frame, Geometry, Layer, Options, Scope, SpatialId, SpatialSnapshot,
-    Viewport, Workshop,
-    display::{self, CYAN, GOLD, LIME, ORANGE, RED, VIOLET},
+    Workshop,
+    display::{BRIGHT as WHITE, CYAN, DIM as MUTED, GOLD, LIME, ORANGE, RED, TEAL, VIOLET},
     support::{self, Reason, Stability},
 };
 use crate::logic::debug::{self, Contact, ContactFrame};
 use glam::DVec3;
-use isleward::scenes::hud::{MUTED, TEAL, WHITE};
 use isleward_render::{Camera, RenderScene, debug::Marker};
 use std::collections::BTreeSet;
 
@@ -333,7 +332,7 @@ impl Workshop {
     pub(in crate::workshop) fn inspection(&self, scene: &RenderScene) -> Frame {
         let i = &self.inspector;
         let o = i.options;
-        if self.menu || (!o.enabled && !i.settings) {
+        if self.library.is_some() || (!o.enabled && !i.settings) {
             return Frame::default();
         }
         let tick = self.deck().tick;
@@ -341,7 +340,6 @@ impl Workshop {
         let mut d = Display {
             options: o,
             settings: i.settings,
-            hover: display::hover(Viewport::new(&self.camera), self.mouse),
             pins: i.pins.len(),
             target: String::new(),
             details: Vec::new(),

@@ -114,6 +114,16 @@ impl Platform {
         self.set_cursor(mouse::Interaction::None);
     }
 
+    pub fn set_viewport(&mut self, size: PhysicalSize<u32>, dpi: f64) -> bool {
+        if self.size == size && self.dpi == dpi as f32 {
+            return false;
+        }
+        self.size = size;
+        self.dpi = dpi as f32;
+        self.resize();
+        true
+    }
+
     fn resize(&mut self) {
         let scale = self.dpi * self.scale;
         assert!(scale.is_finite() && scale > 0.0, "无效的 UI 缩放比例");

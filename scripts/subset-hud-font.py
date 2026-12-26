@@ -28,6 +28,9 @@ if sha256(source).hexdigest() != "a3041811a78c361b1de50f953c805e0244951c21c5bd41
 font = TTFont(BytesIO(source), recalcTimestamp=False)
 codepoints = set(range(32, 127))
 for path in (
+    *sorted((root / "examples/workshop/panel").glob("*.rs")),
+    *sorted((root / "examples/workshop/pvs").glob("*.rs")),
+    "examples/workshop/pvs.rs",
     "examples/workshop/mod.rs", "examples/workshop/build.rs", "examples/workshop/panel.rs", "examples/workshop/forest.rs",
     "examples/workshop/fittings.rs", "examples/workshop/overlay.rs", "examples/workshop/gravity.rs",
     "examples/workshop/weld.rs", "src/scenes/mod.rs", "src/scenes/hud.rs",

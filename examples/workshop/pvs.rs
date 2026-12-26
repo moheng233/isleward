@@ -5,22 +5,22 @@ use bootstarp_render::{
     error::WgpuError,
     event,
     winit::{
+        dpi::PhysicalSize,
         event::KeyEvent,
         keyboard::{KeyCode, PhysicalKey},
     },
 };
+use bootstarp_ui::{InputLayer, Ui, iced_winit::runtime::Action};
 use glam::DVec3;
-use isleward::scenes::{
-    hud::{self, Canvas, INK, MUTED, TEAL, Viewport, WHITE},
-    scene_materials,
-};
+use isleward::scenes::scene_materials;
 use isleward_physics_test::{Replay, ReplayFrame, replay};
 use isleward_render::{
     AntiAliasing, Camera, OverlayFrame, RenderScene, RenderView, ViewTiming,
     debug::{DebugDraw, Depth, Marker},
-    hud::{Hud, Text},
 };
 use std::{ffi::OsString, path::Path};
+
+mod display;
 
 pub fn run(args: Vec<OsString>) -> GameResult {
     let (file, capture) = match &args[..] {
@@ -38,7 +38,7 @@ pub fn run(args: Vec<OsString>) -> GameResult {
     }
     let player = Player::new(replay);
     if let Some(dir) = capture {
-        return player.capture(dir);
+        return Viewer::capture(player, dir);
     }
     let (config, events) = ContextBuilder::new("workshop", "isleward")
         .window_mode(
@@ -47,7 +47,9 @@ pub fn run(args: Vec<OsString>) -> GameResult {
                 .title("体素工坊 · 物理回放"),
         )
         .build()?;
-    event::run(config, events, move |_| player)
+    event::run(config, events, move |ctx| {
+        Viewer::new(Ui::new(&ctx.gfx, player, display::settings()))
+    })
 }
 
 struct Player {
@@ -59,8 +61,6 @@ struct Player {
     center: DVec3,
     distance: f64,
     camera: Camera,
-    text: Text,
-    graphics: Option<(RenderScene, RenderView)>,
 }
 
 impl Player {
@@ -98,8 +98,6 @@ impl Player {
                 width: 0,
                 height: 0,
             },
-            text: hud::text(),
-            graphics: None,
         }
     }
 
@@ -132,6 +130,17 @@ impl Player {
             _ => (),
         }
     }
+}
+
+struct Viewer {
+    ui: Ui<Player>,
+    graphics: Option<(RenderScene, RenderView)>,
+}
+
+impl Viewer {
+    fn new(ui: Ui<Player>) -> Self {
+        Self { ui, graphics: None }
+    }
 
     fn render(
         &mut self,
@@ -139,136 +148,62 @@ impl Player {
         q: &wgpu::Queue,
         output: &wgpu::TextureView,
         format: wgpu::TextureFormat,
-        size: [u32; 2],
+        size: PhysicalSize<u32>,
     ) -> GameResult {
-        let cam = &mut self.camera;
+        self.ui.resize(size, display::scale(size));
+        let player = &mut self.ui.program;
+        let cam = &mut player.camera;
         if self.graphics.is_none() {
             let scene = RenderScene::with_materials(d, q, &scene_materials())
                 .map_err(BootError::Generic)?;
-            let view = RenderView::new(d, format, size[0], size[1], AntiAliasing::default());
+            let view = RenderView::new(d, format, size.width, size.height, AntiAliasing::default());
             self.graphics = Some((scene, view));
         }
         let (scene, view) = self.graphics.as_mut().unwrap();
-        if [cam.width, cam.height] != size {
-            cam.resize(size[0], size[1]);
-            view.view.resize(d, size[0], size[1]);
+        if (cam.width, cam.height) != (size.width, size.height) {
+            cam.resize(size.width, size.height);
+            view.view.resize(d, size.width, size.height);
         }
-        cam.position = self.center - self.distance * cam.forward();
+        cam.position = player.center - player.distance * cam.forward();
         scene.prepare(0, &[], cam).map_err(BootError::Generic)?;
-        let frame = &self.data.frames[self.tick];
+        let frame = &player.data.frames[player.tick];
         let draw = geometry(frame);
         if draw.is_full() {
             return Err(BootError::Generic("回放绘图超限".into()));
         }
-        let v = Viewport::new(cam);
-        self.text.set_scale(v.scale);
-        let mut layers = [Vec::new()];
-        let mut c = Canvas::new(v, &mut layers[0], &mut self.text);
-        c.rect([16., 16., 512., 136.], INK, 9.);
-        c.text(
-            32.,
-            38.,
-            18.,
-            TEAL,
-            &format!(
-                "{}    {} / {} 刻    {}",
-                self.data.id,
-                self.tick,
-                self.data.frames.len() - 1,
-                if self.playing {
-                    "回放中"
-                } else {
-                    "已暂停"
-                }
-            ),
-        );
-        c.text(32., 64., 15., WHITE, &self.data.params);
-        let impulse: f64 = frame.contacts.iter().map(|r| r.normal_impulse).sum();
-        c.text(
-            32.,
-            88.,
-            15.,
-            WHITE,
-            &format!(
-                "{} 个刚体    冲量记录 {}    法向总冲量 {impulse:.6} N·s",
-                frame.bodies.len(),
-                frame.contacts.len()
-            ),
-        );
-        if let Some(r) = frame
-            .contacts
-            .iter()
-            .max_by(|a, b| a.normal_impulse.total_cmp(&b.normal_impulse))
-        {
-            c.text(
-                32.,
-                112.,
-                15.,
-                WHITE,
-                &format!(
-                    "法向峰值 {:.6} N·s    A #{}    B #{}    t + {:.4} ms",
-                    r.normal_impulse,
-                    r.first,
-                    r.second,
-                    1000. * r.time
-                ),
-            );
-        } else {
-            c.text(32., 112., 15., MUTED, "无接触冲量");
-        }
-        let status = if self.data.failure.is_some() {
-            "未达标"
-        } else {
-            "达标"
-        };
-        c.text(
-            32.,
-            136.,
-            13.,
-            MUTED,
-            &format!(
-                "{status}    F 跳至 {} 刻    橙色为接触对中 B 体的冲量",
-                self.focus
-            ),
-        );
-        c.banner(v.h - 32., 800., 15., WHITE, "空格  回放 / 暂停     左右键  单步     Home / End  开始 / 结束     WASD  旋转     + / -  距离     Esc  退出");
-        let hud = Hud {
-            size: [v.w, v.h],
-            layers: &layers,
-            text: Some(&self.text),
-        };
         view.submit_debug(
             scene,
             cam,
             output,
             ViewTiming::default(),
-            OverlayFrame {
-                hud: Some(hud),
-                ..Default::default()
-            },
+            OverlayFrame::default(),
             &draw,
         )?;
+        self.ui.draw_to(output);
         Ok(())
     }
 
-    fn capture(mut self, dir: &Path) -> GameResult {
+    fn capture(player: Player, dir: &Path) -> GameResult {
         let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default())?;
         let target = CaptureTarget::new(&gpu.device);
+        let size = PhysicalSize::new(WIDTH, HEIGHT);
+        let mut viewer = Self::new(Ui::offscreen(
+            &gpu,
+            FORMAT,
+            size,
+            display::scale(size),
+            player,
+            display::settings(),
+        ));
         let mut reads = FrameReadbacks::default();
         std::fs::create_dir(dir).map_err(|e| BootError::Generic(e.to_string()))?;
         for (name, i) in [
             ("initial", 0),
-            ("contact", self.focus),
-            ("final", self.data.frames.len() - 1),
+            ("contact", viewer.ui.program.focus),
+            ("final", viewer.ui.program.data.frames.len() - 1),
         ] {
-            self.seek(i);
-            self.render(
-                &gpu.device,
-                &gpu.queue,
-                target.view(),
-                FORMAT,
-                [WIDTH, HEIGHT],
-            )?;
+            viewer.ui.program.seek(i);
+            viewer.render(&gpu.device, &gpu.queue, target.view(), FORMAT, size)?;
             reads
                 .enqueue(
                     &gpu.device,
@@ -336,13 +271,23 @@ fn geometry(frame: &ReplayFrame) -> DebugDraw {
     draw
 }
 
-impl EventHandler for Player {
+impl EventHandler for Viewer {
+    fn input_layer(&mut self) -> Option<&mut dyn InputLayer> {
+        Some(&mut self.ui)
+    }
+
     fn update(&mut self, ctx: &mut Context) -> GameResult {
-        if self.playing {
-            self.elapsed += ctx.time.delta.as_secs_f64() * 60.;
-            self.tick = (self.tick + self.elapsed as usize).min(self.data.frames.len() - 1);
-            self.elapsed = self.elapsed.fract();
-            self.playing = self.tick + 1 < self.data.frames.len();
+        for action in self.ui.take_host_actions() {
+            if matches!(action, Action::Exit) {
+                ctx.request_quit();
+            }
+        }
+        let player = &mut self.ui.program;
+        if player.playing {
+            player.elapsed += ctx.time.delta.as_secs_f64() * 60.;
+            player.tick = (player.tick + player.elapsed as usize).min(player.data.frames.len() - 1);
+            player.elapsed = player.elapsed.fract();
+            player.playing = player.tick + 1 < player.data.frames.len();
         }
         Ok(())
     }
@@ -350,7 +295,7 @@ impl EventHandler for Player {
     fn key_down_event(&mut self, ctx: &mut Context, key: KeyEvent, repeat: bool) -> GameResult {
         match key.physical_key {
             PhysicalKey::Code(KeyCode::Escape) => ctx.request_quit(),
-            PhysicalKey::Code(code) => self.press(code, repeat),
+            PhysicalKey::Code(code) => self.ui.program.press(code, repeat),
             _ => (),
         }
         Ok(())
@@ -373,13 +318,7 @@ impl EventHandler for Player {
             }
             Err(e) => return Err(e),
         };
-        self.render(
-            &g.device,
-            &g.queue,
-            frame.view(),
-            g.surface_format,
-            [size.width, size.height],
-        )?;
+        self.render(&g.device, &g.queue, frame.view(), g.surface_format, size)?;
         frame.present();
         Ok(())
     }
@@ -388,6 +327,9 @@ impl EventHandler for Player {
 #[test]
 fn seeks_reuse_recorded_frames_and_keep_contact_focus() {
     use KeyCode::*;
+    use bootstarp_ui::Program;
+    use display::Message;
+
     let input = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("crates/isleward_physics_test/tests/fixtures/overhang.pvs");
     let mut player = Player::new(replay(&input).unwrap());
@@ -405,7 +347,80 @@ fn seeks_reuse_recorded_frames_and_keep_contact_focus() {
     player.press(KeyF, false);
     assert_eq!(player.tick, 1);
     assert!(!geometry(&player.data.frames[player.tick]).is_empty());
-    for ch in "未达标回放中已暂停法向总冲量刚体记录无接触对峰值橙色为的跳至刻空格左右键单步开始结束旋转距离退出".chars() {
-        assert_ne!(player.text.line(16., &ch.to_string()).glyphs[0].id, 0, "{ch}");
+
+    let _ = player.update(Message::Press(End));
+    assert_eq!(player.tick, 4200);
+    let _ = player.update(Message::Press(Space));
+    assert!(player.playing && player.tick == 0);
+    let _ = player.update(Message::Seek(1234));
+    assert!(!player.playing && player.tick == 1234);
+    let _ = player.update(Message::Press(KeyF));
+    assert_eq!(player.tick, player.focus);
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn transport_handles_clicks_and_scrubbing_across_viewports() {
+    use bootstarp_render::winit::{
+        dpi::PhysicalPosition,
+        event::{DeviceId, ElementState, MouseButton, WindowEvent},
+    };
+    use bootstarp_ui::InputStatus;
+
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/isleward_physics_test/tests/fixtures/overhang.pvs");
+    let player = Player::new(replay(&input).unwrap());
+    let gpu = OffscreenDevice::new_blocking(GraphicsOptions::default()).unwrap();
+    let size = PhysicalSize::new(800, 600);
+    let mut ui = Ui::offscreen(
+        &gpu,
+        FORMAT,
+        size,
+        display::scale(size),
+        player,
+        display::settings(),
+    );
+    let device_id = DeviceId::dummy();
+    let left = |state| WindowEvent::MouseInput {
+        device_id,
+        state,
+        button: MouseButton::Left,
+    };
+    for (w, h) in [(800, 600), (1024, 768), (2560, 1440)] {
+        let size = PhysicalSize::new(w, h);
+        let scale = display::scale(size);
+        ui.program.camera.resize(w, h);
+        ui.resize(size, scale);
+        let click = |ui: &mut Ui<Player>, id: &'static str, drag: bool| {
+            let bounds = ui.container_bounds(id).unwrap();
+            assert!(bounds.x >= 0. && bounds.y >= 0. && bounds.height >= 28.);
+            assert!(f64::from(bounds.x + bounds.width) * scale <= f64::from(w));
+            assert!(f64::from(bounds.y + bounds.height) * scale <= f64::from(h));
+            let cursor = |fraction: f32| WindowEvent::CursorMoved {
+                device_id,
+                position: PhysicalPosition::new(
+                    f64::from(bounds.x + bounds.width * fraction) * scale,
+                    f64::from(bounds.center_y()) * scale,
+                ),
+            };
+            ui.window_event(&cursor(if drag { 0.2 } else { 0.5 }));
+            assert_eq!(
+                ui.window_event(&left(ElementState::Pressed)),
+                InputStatus::Captured
+            );
+            if drag {
+                ui.window_event(&cursor(0.5));
+            }
+            ui.window_event(&left(ElementState::Released));
+        };
+        for (key, tick) in [("End", 4200), ("Home", 0), ("→", 1), ("←", 0), ("F", 1)] {
+            click(&mut ui, key, false);
+            assert_eq!(ui.program.tick, tick);
+        }
+        click(&mut ui, "空格", false);
+        assert!(ui.program.playing);
+        click(&mut ui, "timeline", true);
+        assert!(!ui.program.playing);
+        assert_eq!(ui.program.tick, 2100);
     }
 }

@@ -81,8 +81,34 @@ impl<P: Program> Ui<P> {
         program: P,
         settings: Settings,
     ) -> Self {
+        Self::from_device(
+            &gpu.device,
+            &gpu.queue,
+            format,
+            size,
+            dpi,
+            program,
+            settings,
+        )
+    }
+
+    pub fn from_device(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        size: PhysicalSize<u32>,
+        dpi: f64,
+        program: P,
+        settings: Settings,
+    ) -> Self {
         let platform = Platform::new(None, size, dpi, settings.scale_factor);
-        Self::create(&gpu.device, &gpu.queue, format, platform, program, settings)
+        Self::create(device, queue, format, platform, program, settings)
+    }
+
+    pub fn resize(&mut self, size: PhysicalSize<u32>, dpi: f64) {
+        if self.platform.set_viewport(size, dpi) && self.platform.viewport.is_none() {
+            self.cancel_input();
+        }
     }
 
     fn create(
@@ -137,6 +163,34 @@ impl<P: Program> Ui<P> {
 
     pub fn viewport(&self) -> Option<&Viewport> {
         self.platform.viewport.as_ref()
+    }
+
+    pub fn container_bounds(&mut self, id: impl Into<widget::Id>) -> Option<core::Rectangle> {
+        struct Bounds(widget::Id, Option<core::Rectangle>);
+        impl widget::Operation for Bounds {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn widget::Operation)) {
+                if self.1.is_none() {
+                    visit(self);
+                }
+            }
+
+            fn container(&mut self, id: Option<&widget::Id>, bounds: core::Rectangle) {
+                if id == Some(&self.0) {
+                    self.1 = Some(bounds);
+                }
+            }
+        }
+        let size = self.viewport()?.logical_size();
+        let mut ui = UserInterface::build(
+            self.program.view(),
+            size,
+            mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let mut bounds = Bounds(id.into(), None);
+        ui.operate(&self.renderer, &mut bounds);
+        self.cache = ui.into_cache();
+        bounds.1
     }
 
     pub fn input_method(&self) -> &InputMethod {

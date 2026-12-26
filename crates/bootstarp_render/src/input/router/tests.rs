@@ -21,6 +21,9 @@ impl InputLayer for Layer {
     fn has_keyboard_focus(&self) -> bool {
         self.focus
     }
+    fn overlay_trigger(&self) -> Option<PhysicalKey> {
+        Some(PhysicalKey::Code(KeyCode::Tab))
+    }
 }
 
 struct Host {
@@ -67,6 +70,33 @@ fn moved(x: f64) -> WindowEvent {
     WindowEvent::CursorMoved {
         device_id: DeviceId::dummy(),
         position: PhysicalPosition::new(x, 2.0),
+    }
+}
+
+#[test]
+fn hold_to_open_only_returns_the_trigger_release_to_the_game() {
+    let mut h = Host::overlay();
+    let tab = Control::Key(PhysicalKey::Code(KeyCode::Tab));
+    for next in [InputMode::Overlay, InputMode::Editor] {
+        h.layer.mode = InputMode::Game;
+        h.route(moved(1.));
+        h.route(click(ElementState::Pressed));
+        h.router.held.insert(tab, Owner::Game);
+        h.router
+            .held
+            .insert(Control::Key(PhysicalKey::Code(KeyCode::KeyW)), Owner::Game);
+        h.keys.pressed.insert(KeyCode::KeyW);
+        h.layer.mode = next;
+        h.route(moved(2.));
+        assert!(h.keys.pressed.is_empty());
+        assert_eq!(h.router.held.len(), usize::from(next == InputMode::Overlay));
+        assert_eq!(
+            h.router.held.get(&tab),
+            (next == InputMode::Overlay).then_some(&Owner::Game)
+        );
+        h.route(WindowEvent::Focused(false));
+        assert!(h.router.held.is_empty());
+        h.route(WindowEvent::Focused(true));
     }
 }
 

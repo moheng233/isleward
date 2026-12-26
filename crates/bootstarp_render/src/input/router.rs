@@ -30,6 +30,10 @@ pub trait InputLayer {
     fn has_keyboard_focus(&self) -> bool {
         false
     }
+
+    fn overlay_trigger(&self) -> Option<PhysicalKey> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,7 +107,16 @@ impl InputRouter {
                     && matches!(mode, Some(InputMode::Overlay | InputMode::Editor));
             let last_position = mouse.last_position;
             let cursor_in_window = mouse.cursor_in_window;
+            // 按住打开的浮层只继承触发键的释放，不继承移动和拖拽。
+            let trigger = layer
+                .filter(|_| self.mode == Some(InputMode::Game) && mode == Some(InputMode::Overlay))
+                .and_then(InputLayer::overlay_trigger)
+                .map(Control::Key)
+                .filter(|key| self.held.get(key) == Some(&Owner::Game));
             self.cancel(keyboard, mouse);
+            if let Some(key) = trigger {
+                self.held.insert(key, Owner::Game);
+            }
             if preserve_pointer {
                 mouse.last_position = last_position;
                 mouse.cursor_in_window = cursor_in_window;

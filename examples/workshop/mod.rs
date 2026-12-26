@@ -8,13 +8,13 @@ use crate::{
     placement::Action,
 };
 use bootstarp_render::{
-    BootError, Context, ContextBuilder, EventHandler, GameResult, WindowMode,
+    BootError, Context, ContextBuilder, EventHandler, GameResult, InputLayer, InputMode,
+    WindowMode,
     error::WgpuError,
     event,
     winit::{
         event::{KeyEvent, MouseButton, MouseScrollDelta},
         keyboard::{KeyCode, PhysicalKey},
-        window::CursorGrabMode,
     },
 };
 use brush::{Brush, BuildItem, Form, Plane, Preview, Region, Tool};
@@ -184,6 +184,11 @@ pub fn run() -> GameResult {
             Some(planted),
         );
         host.meter = Some(performance::Meter::default());
+        host.panel = Some(bootstarp_ui::Ui::new(
+            g,
+            panel::Panel::default(),
+            panel::settings(s, g.window.scale_factor()),
+        ));
         host
     };
     if window_check {
@@ -237,7 +242,7 @@ struct Workshop {
     catalog: Option<fittings::Catalog>,
     parts: fittings::PartTool,
     part_press: Option<build::PartPress>,
-    library: BuildItem,
+    library: Option<panel::Library>,
     guides: Option<overlay::Cache>,
     driver: Driver,
     deck_id: SpatialId,
@@ -253,15 +258,13 @@ struct Workshop {
     jump_pending: bool,
     tick: u64,
     captured: bool,
-    menu: bool,
     wireframe: bool,
     inspector: inspector::Inspector,
     meter: Option<performance::Meter>,
-    mouse: [f32; 2],
     scroll: PixelScroll,
     notice: Option<(u64, &'static str)>,
     target: RenderView,
-    panel: panel::Panel,
+    panel: Option<bootstarp_ui::Ui<panel::Panel>>,
     renderer: Option<RenderScene>,
 }
 
@@ -336,7 +339,7 @@ impl Workshop {
             catalog,
             parts: fittings::PartTool::default(),
             part_press: None,
-            library: BuildItem::Voxel,
+            library: None,
             guides: None,
             driver,
             deck_id: id,
@@ -352,15 +355,13 @@ impl Workshop {
             jump_pending: false,
             tick,
             captured: false,
-            menu: false,
             wireframe: false,
             inspector: inspector::Inspector::default(),
             meter: None,
-            mouse: [-1.; 2],
             scroll: PixelScroll::default(),
             notice: None,
             target,
-            panel: panel::Panel::new(),
+            panel: None,
             renderer: None,
         };
         host.home();
@@ -387,18 +388,36 @@ impl Workshop {
         Ok(())
     }
 
+    fn toggle_meter(&mut self) {
+        self.meter = self.meter.is_none().then(performance::Meter::default);
+    }
+
     fn press_key(&mut self, ctx: &Context, key: KeyCode, repeat: bool) -> GameResult {
-        if repeat {
+        if repeat
+            && !(self.library.is_some()
+                && matches!(
+                    key,
+                    KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight
+                ))
+        {
             return Ok(());
         }
-        if !self.menu && self.inspector_key(ctx, key)? {
+        if self.library.is_none() && self.inspector_key(ctx, key)? {
+            return Ok(());
+        }
+        if let Some(library) = self.library
+            && self.library_key(library, key)?
+        {
             return Ok(());
         }
         if self.brush.placing_voxels()
             && matches!(key, KeyCode::KeyR | KeyCode::KeyX | KeyCode::KeyG)
             && self.brush.orientation_key(
                 key,
-                self.captured || (self.menu && self.library == BuildItem::Voxel),
+                self.captured || self.library.is_some_and(|l| l.page() == BuildItem::Voxel),
                 &self.camera,
                 &self.states[self.target_index()],
             )
@@ -407,24 +426,27 @@ impl Workshop {
         }
         match key {
             KeyCode::Escape => {
-                self.menu = false;
+                self.library = None;
                 self.jump_pending = false;
-                self.grab(ctx, false)?;
+                self.grab(false)?;
             }
             KeyCode::Space if self.captured && !self.debug_camera => self.jump_pending = true,
             KeyCode::Tab if self.captured && self.brush.tool == Tool::Build => {
-                self.grab(ctx, false)?;
-                self.library = self.brush.item;
-                self.menu = true;
+                self.grab(false)?;
+                self.library = Some(panel::Library::Quick(self.brush.item));
+                self.refresh_library()?;
             }
-            KeyCode::KeyB if self.captured => self.equip(Tool::Build)?,
-            KeyCode::KeyQ | KeyCode::KeyE if self.captured && self.brush.physical_tools => {
+            KeyCode::Tab if !self.captured && self.library.is_none() => self.browse()?,
+            KeyCode::KeyB if self.library.is_none() => self.activate_tool(Tool::Build)?,
+            KeyCode::KeyQ | KeyCode::KeyE
+                if self.library.is_none() && self.brush.physical_tools =>
+            {
                 let tool = if key == KeyCode::KeyQ {
                     Tool::Gravity
                 } else {
                     Tool::Weld
                 };
-                self.equip(if self.brush.tool == tool {
+                self.activate_tool(if self.captured && self.brush.tool == tool {
                     Tool::Hand
                 } else {
                     tool
@@ -443,7 +465,7 @@ impl Workshop {
                 self.begin_delete();
             }
             KeyCode::KeyR if self.brush.tool == Tool::Gravity => {}
-            KeyCode::KeyR if self.brush.tool == Tool::Weld => self.turn_weld(),
+            KeyCode::KeyR if self.captured && self.brush.tool == Tool::Weld => self.turn_weld(),
             KeyCode::KeyR if self.captured && self.brush.tool == Tool::Build => {
                 if !self.brush.removing
                     && self.brush.item == BuildItem::Part
@@ -462,7 +484,7 @@ impl Workshop {
             {
                 self.brush.cycle_plane()
             }
-            KeyCode::F3 => self.meter = self.meter.is_none().then(performance::Meter::default),
+            KeyCode::F3 => self.toggle_meter(),
             KeyCode::F4 => {
                 self.cancel_build();
                 self.release_control()?;
@@ -487,7 +509,8 @@ impl Workshop {
             KeyCode::KeyO => self.target.view.ao_enabled = !self.target.view.ao_enabled,
             KeyCode::KeyR if self.captured => self.home(),
             KeyCode::KeyH
-                if self.trees.as_ref().is_some_and(|o| o.close_up.is_none()) && !self.menu =>
+                if self.trees.as_ref().is_some_and(|o| o.close_up.is_none())
+                    && self.library.is_none() =>
             {
                 self.cancel_build();
                 self.release_control()?;
@@ -616,25 +639,20 @@ impl Workshop {
         Ok(())
     }
 
-    fn grab(&mut self, ctx: &Context, lock: bool) -> GameResult {
+    fn grab(&mut self, lock: bool) -> GameResult {
         self.cancel_build();
         self.scroll = PixelScroll::default();
         if !lock {
             self.release_control()?;
         }
-        if matches!(self.driver, Driver::Replay(_)) {
-            self.captured = lock;
-            return Ok(());
-        }
-        let win = &ctx.gfx.window;
-        if lock {
-            win.set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined))?;
-        } else if self.captured {
-            win.set_cursor_grab(CursorGrabMode::None)?;
-        }
-        win.set_cursor_visible(!lock);
         self.captured = lock;
+        if let Some(ui) = &mut self.panel {
+            ui.set_mode(if lock {
+                InputMode::Game
+            } else {
+                InputMode::Overlay
+            });
+        }
         Ok(())
     }
     fn set_view(&mut self, position: DVec3, target: DVec3) {
@@ -953,22 +971,48 @@ impl Workshop {
         };
         let reading = self.meter.as_ref().map(|m| m.reading);
         let inspection = self.inspection(scene);
-        self.panel
-            .inspection(&inspection, &self.camera, reading.is_some());
         let overlays = OverlayFrame {
             grid,
             previews: &previews,
             part,
-            hud: Some(self.panel.update(state, reading)),
+            hud: None,
         };
-        self.target.submit_debug(
+        let scene_submission = self.target.submit_debug(
             scene,
             &self.camera,
             view,
             ViewTiming::default(),
             overlays,
             &inspection.draw,
-        )
+        )?;
+        let size =
+            bootstarp_render::winit::dpi::PhysicalSize::new(self.camera.width, self.camera.height);
+        let ui = self.panel.get_or_insert_with(|| {
+            bootstarp_ui::Ui::from_device(
+                d,
+                q,
+                capture::FORMAT,
+                size,
+                1.,
+                panel::Panel::default(),
+                panel::settings(size, 1.),
+            )
+        });
+        ui.set_mode(if self.captured {
+            InputMode::Game
+        } else {
+            InputMode::Overlay
+        });
+        ui.program.size = ui.viewport().map(|v| v.logical_size()).unwrap_or_default();
+        ui.program.publish(
+            scene,
+            state,
+            self.catalog.as_ref(),
+            self.parts,
+            reading,
+            inspection.display,
+        )?;
+        Ok(ui.draw_to(view).unwrap_or(scene_submission))
     }
 
     fn present(&mut self, ctx: &Context) -> GameResult<bool> {
@@ -1022,11 +1066,15 @@ fn flight_velocity(yaw: f64, down: impl Fn(KeyCode) -> bool) -> DVec3 {
 }
 
 impl EventHandler for Workshop {
+    fn input_layer(&mut self) -> Option<&mut dyn InputLayer> {
+        Some(self)
+    }
     fn quit_event(&mut self, ctx: &mut Context) -> GameResult<bool> {
         self.finish_profile(&ctx.gfx.device, &ctx.gfx.queue);
         Ok(false)
     }
     fn update(&mut self, ctx: &mut Context) -> GameResult {
+        self.apply_ui()?;
         if let Driver::Live(live) = &mut self.driver
             && let Some(publication) = live.poll().map_err(BootError::Generic)?
         {
@@ -1071,6 +1119,9 @@ impl EventHandler for Workshop {
         self.camera.resize(w as u32, h as u32);
         if w > 0. && h > 0. {
             self.target.view.resize(&ctx.gfx.device, w as u32, h as u32);
+            if let Some(ui) = &mut self.panel {
+                panel::resize(ui, &self.camera, ctx.gfx.window.scale_factor());
+            }
         }
         Ok(())
     }
@@ -1080,25 +1131,29 @@ impl EventHandler for Workshop {
             ctx.keyboard = Default::default();
             ctx.mouse = Default::default();
             self.jump_pending = false;
-            self.menu = false;
+            self.library = None;
             self.inspector.settings = false;
-            self.grab(ctx, false)?;
+            self.grab(false)?;
         }
         Ok(())
     }
     fn key_down_event(&mut self, ctx: &mut Context, input: KeyEvent, repeat: bool) -> GameResult {
+        self.apply_ui()?;
         if let PhysicalKey::Code(key) = input.physical_key {
             self.press_key(ctx, key, repeat)?;
         }
         Ok(())
     }
-    fn key_up_event(&mut self, ctx: &mut Context, input: KeyEvent) -> GameResult {
+    fn key_up_event(&mut self, _: &mut Context, input: KeyEvent) -> GameResult {
+        self.apply_ui()?;
         if input.physical_key == PhysicalKey::Code(KeyCode::KeyX) {
             self.cancel_delete();
         }
-        if self.menu && input.physical_key == PhysicalKey::Code(KeyCode::Tab) {
-            self.menu = false;
-            self.grab(ctx, true)?;
+        if matches!(self.library, Some(panel::Library::Quick(_)))
+            && input.physical_key == PhysicalKey::Code(KeyCode::Tab)
+        {
+            self.library = None;
+            self.grab(true)?;
         }
         Ok(())
     }
@@ -1106,26 +1161,19 @@ impl EventHandler for Workshop {
         &mut self,
         ctx: &mut Context,
         button: MouseButton,
-        x: f32,
-        y: f32,
+        _: f32,
+        _: f32,
     ) -> GameResult {
-        if self.inspector.settings {
-            self.mouse = [x, y];
-            if button == MouseButton::Left {
-                self.inspector_click(ctx)?;
-            }
-        } else if self.menu {
-            if button == MouseButton::Left {
-                self.mouse = [x, y];
-                panel::click(self);
-            }
-        } else if self.captured && button == MouseButton::Middle {
+        if self.inspector.settings || self.library.is_some() {
+            return Ok(());
+        }
+        if self.captured && button == MouseButton::Middle {
             self.pin_target(ctx);
         } else if button == MouseButton::Left && (self.brush.dragging() || self.part_pressed()) {
             self.cancel_build();
             self.notice = Some((self.tick + 45, "已取消选区"));
         } else if button == MouseButton::Left && !self.captured {
-            self.grab(ctx, true)?;
+            self.grab(true)?;
         } else if self.captured && self.brush.tool == Tool::Weld {
             match button {
                 MouseButton::Right => self.select_weld()?,
@@ -1177,17 +1225,6 @@ impl EventHandler for Workshop {
             self.validate_part_press();
             self.aim_held()?;
         }
-        Ok(())
-    }
-    fn mouse_motion_event(
-        &mut self,
-        _: &mut Context,
-        x: f32,
-        y: f32,
-        _: f32,
-        _: f32,
-    ) -> GameResult {
-        self.mouse = [x, y];
         Ok(())
     }
     fn mouse_wheel_event(&mut self, ctx: &mut Context, _: f32, y: f32) -> GameResult {

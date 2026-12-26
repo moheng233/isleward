@@ -42,13 +42,8 @@ pub(in crate::workshop) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -
             assert!(h.inspector.settings && !h.captured);
         }
         3 => {
-            let v = Viewport::new(&h.camera);
-            h.mouse_button_down_event(
-                ctx,
-                Left,
-                (v.w * 0.5 - 80.) * v.scale,
-                (v.h * 0.5 - 166.) * v.scale,
-            )?;
+            h.check_controls(ctx, &display::controls());
+            h.click_ui(Action::Preset(Preset::Balance).id())?;
             assert_eq!(h.inspector.options.layers, Preset::Balance.layers());
             h.mouse_button_down_event(ctx, Right, 0., 0.)?;
             assert!(!h.brush.dragging() && h.held.is_none() && h.weld.is_none());
@@ -115,7 +110,11 @@ pub(in crate::workshop) fn replay(
 ) -> GameResult {
     let start = h.tick;
     h.advance(start + 20)?;
+    h.meter = Some(Default::default());
+    draw(h, "welcome")?;
+    h.meter = None;
     h.captured = true;
+    draw(h, "explore")?;
     h.debug_camera = true;
     h.set_view(
         gravity::PRACTICE + DVec3::new(1.75, -2.15, 1.52),
@@ -176,9 +175,11 @@ pub(in crate::workshop) fn replay(
     h.advance(start + 24)?;
     h.meter = Some(Default::default());
     draw(h, "08-all-layers")?;
-    h.menu = true;
     h.captured = false;
     h.brush.tool = crate::workshop::Tool::Build;
+    h.browse()?;
     draw(h, "09-library")?;
-    Ok(())
+    h.click_ui(crate::workshop::panel::Choice::Tab(crate::workshop::BuildItem::Part).id())?;
+    draw(h, "10-parts")?;
+    h.check_model_preview(draw)
 }

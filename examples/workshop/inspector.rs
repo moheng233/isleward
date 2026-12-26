@@ -1,5 +1,4 @@
 use super::{Context, Driver, GameResult, KeyCode, SpatialId, SpatialSnapshot, Workshop};
-use isleward::scenes::hud::Viewport;
 use isleward_render::debug::{DebugDraw, Depth};
 
 pub(super) mod check;
@@ -7,10 +6,10 @@ mod display;
 mod draw;
 mod support;
 
-use display::{Action, Display};
+pub(super) use display::{Action, Display};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Layer {
+pub(super) enum Layer {
     Center,
     Collider,
     Character,
@@ -30,7 +29,7 @@ impl Layer {
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-enum Geometry {
+pub(super) enum Geometry {
     Raw,
     #[default]
     Solved,
@@ -38,7 +37,7 @@ enum Geometry {
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-enum Scope {
+pub(super) enum Scope {
     #[default]
     Target,
     Neighbors,
@@ -47,7 +46,7 @@ enum Scope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Preset {
+pub(super) enum Preset {
     Structure,
     Balance,
     Collision,
@@ -228,35 +227,39 @@ impl Workshop {
         }
     }
 
-    fn close_inspector(&mut self, ctx: &Context) -> GameResult {
+    fn close_inspector(&mut self) -> GameResult {
         self.inspector.settings = false;
         if self.inspector.resume {
-            self.grab(ctx, true)?;
+            self.grab(true)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn open_inspector(&mut self) -> GameResult {
+        if self.held.is_some()
+            || self.replica.is_some()
+            || self.brush.dragging()
+            || self.part_pressed()
+            || self.weld.is_some()
+        {
+            self.notice = Some((self.tick + 90, "请先结束当前操作"));
+            return Ok(());
+        }
+        self.inspector.resume = self.captured;
+        if self.captured {
+            self.grab(false)?;
+        }
+        self.inspector.settings = true;
         Ok(())
     }
 
     pub(super) fn inspector_key(&mut self, ctx: &Context, key: KeyCode) -> GameResult<bool> {
         use KeyCode::*;
-        if self.inspector.settings && key == Escape {
-            self.close_inspector(ctx)?;
-        } else if key == KeyP && shift(ctx) {
-            if self.inspector.settings {
-                self.close_inspector(ctx)?;
-            } else if self.held.is_some()
-                || self.replica.is_some()
-                || self.brush.dragging()
-                || self.part_pressed()
-                || self.weld.is_some()
-            {
-                self.notice = Some((self.tick + 90, "请先结束当前操作"));
-            } else {
-                self.inspector.resume = self.captured;
-                if self.captured {
-                    self.grab(ctx, false)?;
-                }
-                self.inspector.settings = true;
-            }
+        let toggle = key == KeyP && shift(ctx);
+        if self.inspector.settings && (key == Escape || toggle) {
+            self.close_inspector()?;
+        } else if toggle {
+            self.open_inspector()?;
         } else {
             let action = match key {
                 KeyC => Action::Toggle(Layer::Center),
@@ -270,12 +273,11 @@ impl Workshop {
         Ok(true)
     }
 
-    pub(super) fn inspector_click(&mut self, ctx: &Context) -> GameResult {
-        match display::hover(Viewport::new(&self.camera), self.mouse) {
-            Some(Action::Close) => self.close_inspector(ctx)?,
-            Some(action) => self.configure(action),
-            None => (),
+    pub(super) fn inspect_action(&mut self, action: Action) -> GameResult {
+        if action == Action::Close {
+            return self.close_inspector();
         }
+        self.configure(action);
         Ok(())
     }
 

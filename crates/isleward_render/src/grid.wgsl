@@ -8,7 +8,7 @@ const GRID_RADIUS = 16.;
 
 @vertex fn grid_vs(@builtin(vertex_index) i: u32, @builtin(instance_index) j: u32) -> Grid {
     let plane = items[j];
-    let offset = (quad(i) * 2. - 1.) * GRID_RADIUS;
+    let offset = (quad_uv(i) * 2. - 1.) * GRID_RADIUS;
     var p = plane.a + plane.b * offset.x + plane.c * offset.y;
     p.z *= 1.00002; // Tolerate coplanar depth rounding without moving the lattice.
     return Grid(p, offset, plane.d.xyz);

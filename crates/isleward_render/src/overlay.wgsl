@@ -7,38 +7,8 @@ fn effect_tint(effect:vec4f)->vec4f {
     return vec4f(color,effect.y);
 }
 
-fn quad(i:u32)->vec2f {
+fn quad_uv(i:u32)->vec2f {
     return array<vec2f,6>(vec2f(0,0),vec2f(1,0),vec2f(1,1),vec2f(0,0),vec2f(1,1),vec2f(0,1))[i%6u];
-}
-// Intersect a unit cube with one or two diagonal planes. Inset corners use
-// the nearer of two wedges. Used for both the toolbar icons and ghost stamps.
-struct Hit { t:f32, far:f32, n:vec3f }
-fn clip(h:Hit,p:vec3f,v:vec3f,n:vec3f)->Hit {
-    let f=dot(p-vec3f(0.5),n);
-    let k=dot(v,n);
-    var s=h;
-    if abs(k)<0.000001 {if f>0.0 {s.far=-1.0;}}
-    else if k>0.0 {s.far=min(h.far,-f/k);}
-    else if -f/k>h.t {s.t=-f/k;s.n=normalize(n);}
-    return s;
-}
-fn shape_hit(p:vec3f,dir:vec3f,id:u32)->Hit {
-    let v=select(dir,vec3f(1e-7),abs(dir)<vec3f(1e-7));
-    let a=-p/v;
-    let b=(1.0-p)/v;
-    let near=min(a,b);let far=max(a,b);
-    let t=max(max(near.x,near.y),near.z);
-    var h=Hit(t,min(min(far.x,far.y),far.z),-sign(v)*select(vec3f(0),vec3f(1),near==vec3f(t)));
-    if id==0u {return Hit(1.,0.,vec3f(0.));}
-    let x=PLANES[2u*id];
-    if x.w==CUBE {return h;}
-    let hx=clip(h,p,v,x.xyz);
-    if x.w==RAMP {return hx;}
-    let y=PLANES[2u*id+1u].xyz;
-    if x.w==OUTER {return clip(hx,p,v,y);}
-    let hy=clip(h,p,v,y);
-    if hx.far<=hx.t || (hy.far>hy.t && hy.t<hx.t) {return hy;}
-    return hx;
 }
 struct World {
     @builtin(position) pos:vec4f,
@@ -50,7 +20,7 @@ struct World {
 }
 fn corner(i:u32)->vec3f {
     let axis=i/12u; let side=(i/6u)%2u;
-    let uv=quad(i); let p=vec3f(select(1.0-uv.x,uv.x,side==1u),uv.y,f32(side));
+    let uv=quad_uv(i); let p=vec3f(select(1.0-uv.x,uv.x,side==1u),uv.y,f32(side));
     if axis==1u {return p.zxy;}
     if axis==2u {return p.yzx;}
     return p;
@@ -58,7 +28,7 @@ fn corner(i:u32)->vec3f {
 @vertex fn world_vs(@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32)->World {
     let obj=items[j];let m=items[u32(obj.c.w)];let extent=obj.b.xyz;
     let axis=i/12u; let side=(i/6u)%2u;
-    let uv=quad(i); let p=corner(i);
+    let uv=quad_uv(i); let p=corner(i);
     var wh=extent.xy;
     if axis==1u {wh=extent.yz;}
     if axis==2u {wh=extent.zx;}
@@ -115,7 +85,7 @@ fn corner(i:u32)->vec3f {
 @group(1) @binding(0) var<storage,read> glyph_masks:array<u32>;
 struct Hud { @builtin(position) pos:vec4f,@location(0) uv:vec2f,@location(1) tint:vec4f,@location(2) @interpolate(flat) style:vec4f }
 @vertex fn hud_vs(@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32)->Hud {
-    let item=items[j];let uv=quad(i);
+    let item=items[j];let uv=quad_uv(i);
     return Hud(vec4f(item.a.xy+uv*item.a.zw,0.,1.),uv,item.b,item.c);
 }
 @fragment fn hud_fs(in:Hud)->@location(0) vec4f {
@@ -134,18 +104,7 @@ struct Hud { @builtin(position) pos:vec4f,@location(0) uv:vec2f,@location(1) tin
         let h=shape_hit(p,-eye,u32(round(in.style.x)));
         if h.t>=h.far {discard;}
         if in.style.w>0. {
-            let m=materials[u32(in.style.w)-1u];
-            // Project the pixel footprint onto the hit plane, not across silhouette edges.
-            let slope=h.n/dot(eye,h.n);
-            let dx=right-eye*dot(right,slope);
-            let dy=up-eye*dot(up,slope);
-            // A 1.5 m swatch keeps board widths comparable across tile periods.
-            let size=12.;
-            let s=SurfaceInput(surface_uv(p-eye*h.t,h.n)*size,
-                surface_uv(dx,h.n)*(1.8*size*pixel.x),surface_uv(dy,h.n)*(-1.8*size*pixel.y),eye);
-            let key=max(0.,dot(h.n,normalize(vec3f(0.,-0.48,1.))));
-            let light=0.49+0.65*(key+m.sheen);
-            return vec4f(mix(eval_extended(s,m),vec3f(1.),surface_sheen(s,m,h.n))*light,1.);
+            return vec4f(voxel_sample(p, h, eye, right*1.8*pixel.x, -up*1.8*pixel.y, u32(in.style.w)-1u),1.);
         }
         let light=0.36+0.64*max(0.,dot(h.n,normalize(vec3f(0.08,-0.34,1.0))));
         return vec4f(in.tint.rgb*light,1.);

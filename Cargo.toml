@@ -14,7 +14,7 @@ edition = "2024"
 
 [workspace.dependencies]
 glam = "0.34.3"
-iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "thread-pool", "x11", "advanced"] }
+iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "thread-pool", "x11", "advanced", "canvas"] }
 iced_nodegraph = "=0.5.0"
 iced_wgpu = { version = "=0.14.0", features = ["image", "geometry"] }
 iced_winit = { version = "0.14.1", default-features = false, features = ["x11"] }
@@ -31,7 +31,7 @@ iced_wgpu = { git = "https://github.com/moheng233/iced.git", rev = "b1d893cc0f01
 [features]
 default = ["workshop"]
 scenes = ["dep:isleward_render", "dep:glam"]
-workshop = ["scenes", "dep:bootstarp_render", "dep:wgpu"]
+workshop = ["scenes", "iced", "dep:wgpu"]
 iced = ["dep:bootstarp_render", "dep:bootstarp_ui"]
 tracy = ["bootstarp_render/tracy"]
 

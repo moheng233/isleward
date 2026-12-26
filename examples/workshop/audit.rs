@@ -102,16 +102,16 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
     h.begin_input(tick)?;
     match n {
         1 => {
+            panel::check_browser(h, ctx)?;
             h.captured = true;
             h.mouse_wheel_event(ctx, 0., 1.)?;
             assert!(h.brush.placing_voxels());
             h.captured = false;
-            h.menu = true;
-            h.library = BuildItem::Voxel;
+            h.library = Some(panel::Library::Quick(BuildItem::Voxel));
             panel::check_clicks(h, ctx)?;
         }
         2 => {
-            h.menu = false;
+            h.library = None;
             h.captured = true;
             h.brush.form = Form::Ramp;
             h.camera.position = DVec3::new(33.5, -8., 3.5) / 8.;
@@ -252,12 +252,11 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
             h.press_key(ctx, KeyCode::KeyB, false)?;
             assert_eq!(h.brush.tool, Tool::Build);
             h.captured = false;
-            h.menu = true;
-            h.library = BuildItem::Part;
+            h.library = Some(panel::Library::Quick(BuildItem::Part));
             panel::check_clicks(h, ctx)?;
         }
         141 => {
-            h.menu = false;
+            h.library = None;
             h.captured = true;
             h.parts.choose(fittings::Kind::Cargo);
             let pose = woodland(h).pose;
@@ -606,9 +605,9 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     }
     draw(&mut h, "start")?;
     h.brush.wheel(1);
-    h.menu = true;
+    h.library = Some(panel::Library::Quick(BuildItem::Voxel));
     draw(&mut h, "library")?;
-    h.menu = false;
+    h.library = None;
     h.captured = true;
     let aim = |h: &mut Workshop, x: f64, y: f64, z: f64| {
         h.camera.look_at(DVec3::new(x, y, z) / 8.);
@@ -685,10 +684,10 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     assert_eq!(oriented.area, Some(area));
     draw(&mut h, "wall")?;
     h.captured = false;
-    h.menu = true;
+    h.library = Some(panel::Library::Quick(BuildItem::Voxel));
     assert!(h.preview().grid.is_none());
     draw(&mut h, "library-oriented")?;
-    h.menu = false;
+    h.library = None;
     h.captured = true;
     h.release()?;
     for t in 76..=108 {
@@ -799,11 +798,10 @@ fn capture_parts(
     forest::visit(&mut h.camera);
     h.brush.tool = Tool::Build;
     h.brush.item = BuildItem::Part;
-    h.library = BuildItem::Part;
     h.parts.choose(fittings::Kind::Beacon);
-    h.menu = true;
+    h.library = Some(panel::Library::Quick(BuildItem::Part));
     capture(h, "part-library")?;
-    h.menu = false;
+    h.library = None;
     h.captured = true;
     let id = woodland(h).id;
     let count = part_count(h);
@@ -966,9 +964,9 @@ fn material_replay(
     use isleward_logic::material::{GRASS, OAK, ROCK, SOIL, STEEL_PANEL, TIMBER_PANEL};
 
     h.brush.wheel(1);
-    h.menu = true;
+    h.library = Some(panel::Library::Quick(BuildItem::Voxel));
     draw(h, "library")?;
-    h.menu = false;
+    h.library = None;
     h.brush.wheel(-1);
     h.captured = true;
     let edge = DVec3::new(0., 148., 2.) / 8.;

@@ -16,7 +16,7 @@ fn neighbours(bits: f32) -> vec2f {
     let m = items[u32(obj.c.w)];
     let project = mat4x4f(m.a, m.b, m.c, m.d);
     let kind = obj.a.w;
-    let uv = quad(i);
+    let uv = quad_uv(i);
     var g: Guide;
     g.tint = vec4f(obj.c.rgb, kind);
     g.pos = vec4f(0., 0., -1., 1.);

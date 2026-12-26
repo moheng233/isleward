@@ -92,6 +92,40 @@ impl PartTool {
         true
     }
 
+    pub fn for_kind(mut self, kind: Kind) -> Self {
+        if self.selected != kind {
+            self.choose(kind);
+        }
+        self
+    }
+
+    pub fn placement(
+        &self,
+        catalog: &Catalog,
+        target: IVec3,
+        base: voxel::Face,
+    ) -> Result<Placement, &'static str> {
+        let kind = catalog.kinds[self.selected as usize];
+        let mut install = Placement::new(
+            kind,
+            target,
+            Orientation {
+                base,
+                spin: self.spin,
+            },
+        );
+        if self.selected == Kind::Oak {
+            let mut config = self
+                .sampled
+                .or_else(|| kind.definition().default_tree_config())
+                .ok_or("树木配置无效")?;
+            config.yaw_deg = (config.yaw_deg.rem_euclid(360) + self.spin as i32 * 90) % 360;
+            install.orientation = Orientation::default();
+            install.config = PartConfig::Tree(config);
+        }
+        Ok(install)
+    }
+
     pub fn aim(
         &self,
         catalog: &Catalog,
@@ -133,26 +167,8 @@ impl PartTool {
                 }
                 let (_, base) = brush::mounting_face(normal).ok_or("请瞄准体素表面")?;
                 let target = cell.checked_add(normal).ok_or("超出操作范围")?;
-                let kind = catalog.kinds[self.selected as usize];
-                let mut install = Placement::new(
-                    kind,
-                    target,
-                    Orientation {
-                        base,
-                        spin: self.spin,
-                    },
-                )
-                .supported_by(cell);
+                let install = self.placement(catalog, target, base)?.supported_by(cell);
                 let tree = self.selected == Kind::Oak;
-                if tree {
-                    let mut config = self
-                        .sampled
-                        .or_else(|| kind.definition().default_tree_config())
-                        .ok_or("树木配置无效")?;
-                    config.yaw_deg = (config.yaw_deg.rem_euclid(360) + self.spin as i32 * 90) % 360;
-                    install.orientation = Orientation::default();
-                    install.config = PartConfig::Tree(config);
-                }
                 let model = install.resolve().map_err(|_| "超出操作范围")?;
                 let boxes: Vec<_> = model.occupancy().collect();
                 guidance.conflicts = state.placement_conflicts(&boxes);

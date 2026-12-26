@@ -29,6 +29,7 @@ fn shader_source() -> &'static str {
         }
         source.push_str(");\n");
         material::append_shader(&mut source);
+        source.push_str(include_str!("voxel.wgsl"));
         source.push_str(include_str!("overlay.wgsl"));
         source.push_str(include_str!("grid.wgsl"));
         source.push_str(include_str!("guides.wgsl"));

@@ -337,6 +337,92 @@ fn thrown_crate_can_tip_off_the_disk_and_reach_the_deck() {
 }
 
 #[test]
+fn practice_crate_survives_tilted_landings_at_different_disk_phases() {
+    use isleward_physics::{Collider, geometry::cell_colliders, solver::overlaps};
+
+    let mut failures = Vec::new();
+    let bounds = Collider::cuboid(
+        DVec3::new(-4., -3., 0.) * CELL,
+        DVec3::new(4., 3., 6.) * CELL,
+    );
+    for rpm in [0, 15, -15, 30] {
+        for (phase, x, y, yaw, pitch, roll) in [
+            (1, 0., 0., 0.3, -0.1, 0.04),
+            (5, 0.11, 0.01, 1.4, 0.17, -0.12),
+            (9, -0.07, -0.1, -0.6, 0.23, 0.22),
+            (17, -0.22, 0.11, 0.43, 0.06, 0.17),
+            (21, -0.31, -0.05, 0.1, -0.04, -0.35),
+            (29, 0.26, -0.15, -1.1, 0.35, -0.12),
+        ] {
+            let (mut w, source, axis) = workshop(false);
+            let command = RotorCommand {
+                base: axis.base,
+                key: axis.key,
+                powered: rpm != 0,
+                target_rpm: rpm,
+            };
+            w.step_commands([Command::Rotor(command)]).unwrap().accepted[0]
+                .as_ref()
+                .unwrap();
+            w.advance_before(w.next_tick() + phase).unwrap();
+            let disk = w.snapshot(axis.head).unwrap();
+            let surface: Vec<_> = (0..4)
+                .flat_map(|i| (0..4).map(move |j| IVec3::new(i, j, 0)))
+                .flat_map(|p| cell_colliders(p, disk.voxels.symbol_at(p)))
+                .collect();
+            let id = copy(
+                &mut w,
+                source,
+                Pose {
+                    translation: TOP + DVec3::new(x, y, 1.),
+                    rotation: DQuat::from_rotation_z(yaw)
+                        * DQuat::from_rotation_y(pitch)
+                        * DQuat::from_rotation_x(roll),
+                },
+            );
+            let mut hit = false;
+            for tick in 2..=180 {
+                let case = (rpm, phase, tick);
+                if let Err(error) = w.step([]) {
+                    failures.push((case, error));
+                    break;
+                }
+                let s = w.snapshot(id).unwrap();
+                let d = w.snapshot(axis.head).unwrap();
+                assert_eq!(s.free_mass, Some(KG));
+                assert!(!d.rotor_head().unwrap().has_direct_mounts);
+                assert!(s.linear.is_finite() && s.angular.is_finite());
+                hit |= s.debug_contacts().unwrap().events.iter().any(|c| {
+                    c.normal_impulse > 0.
+                        && ((c.first == id && c.second == axis.head)
+                            || (c.second == id && c.first == axis.head))
+                });
+                assert!(
+                    surface
+                        .iter()
+                        .all(|c| !overlaps(d.pose, c, s.pose, &bounds)),
+                    "{case:?}"
+                );
+                for u in [-4., 4.] {
+                    for v in [-3., 3.] {
+                        for z in [0., 6.] {
+                            assert!(
+                                s.pose.point(DVec3::new(u, v, z) * CELL).z >= -1e-5,
+                                "{case:?}"
+                            );
+                        }
+                    }
+                }
+                if tick == 180 {
+                    assert!(hit, "{case:?}");
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn letting_go_of_the_practice_crate_keeps_its_spin_until_the_unpowered_rotor_takes_load() {
     let (mut w, source, axis) = workshop(false);
     let eye = w.player().unwrap().eye();

@@ -520,6 +520,9 @@ pub(super) fn resolve(units: &mut [Unit<'_>], time: f64, out: &mut GroupStep) ->
                 for (i, impulse) in [(a, -j), (b, j)] {
                     let (k, slot) = layout.owners[i];
                     let u = &mut units[k];
+                    if let Some(spin) = &mut u.loose_spin {
+                        *spin += (c.point - u.hull.center()).cross(impulse);
+                    }
                     let load = Load {
                         linear: impulse,
                         angular: (c.point - u.reference(time)).cross(impulse),

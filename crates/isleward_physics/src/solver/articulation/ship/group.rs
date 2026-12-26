@@ -42,6 +42,7 @@ pub struct GroupStep {
 #[derive(Clone)]
 struct Unit<'a> {
     index: usize,
+    loose_spin: Option<DVec3>,
     ship: &'a Ship,
     hull: Body,
     motion: Motion,
@@ -111,6 +112,7 @@ impl<'a> Unit<'a> {
         }
         Ok(Self {
             index,
+            loose_spin: None,
             ship,
             hull,
             commands,
@@ -131,6 +133,8 @@ impl<'a> Unit<'a> {
         let rig = self.rig();
         let carrier = if self.hull.prescribed {
             None
+        } else if self.loose_spin.is_some() {
+            Some(Carrier::loose(&self.hull))
         } else {
             Some(Carrier::during(
                 rig,
@@ -190,7 +194,7 @@ impl<'a> Unit<'a> {
 
     fn mechanical(&mut self, next: Body) {
         // 各质心和转动主轴共线时，自由转运没有陀螺反作用，重建角速度的舍入差不能生成回执。
-        if !self.hull.prescribed && self.coaxial() {
+        if self.loose_spin.is_some() || (!self.hull.prescribed && self.coaxial()) {
             self.hull.pose = next.pose;
             return;
         }
@@ -287,7 +291,9 @@ impl<'a> Unit<'a> {
             Load {
                 linear: self.hull.mass.kg
                     * (self.hull.linear - (self.baseline + DT * self.hull.gravity)),
-                angular: spin(&self.hull) - spin(&self.ship.hull),
+                angular: self
+                    .loose_spin
+                    .unwrap_or_else(|| spin(&self.hull) - spin(&self.ship.hull)),
             }
             .plus(self.deferred.opposite())
             .plus(kicks.first().map_or(Load::ZERO, |k| k.applied))
@@ -391,20 +397,20 @@ struct Plan {
     bounds: Vec<Aabb>,
 }
 
-fn plan<'a>(
-    ships: impl Iterator<Item = &'a Ship>,
+fn plan(
+    ships: &[Ship],
+    extras: &[Ship],
     drives: &[(u64, Drive)],
     trace: bool,
 ) -> Result<Plan, Error> {
-    let mut ships = ships.peekable();
-    let tick = ships.peek().ok_or(Error::Input)?.stamp.tick;
+    let tick = ships.first().ok_or(Error::Input)?.stamp.tick;
     let mut ids = BTreeSet::new();
     let mut inputs: BTreeMap<_, _> = drives.iter().copied().collect();
     if inputs.len() != drives.len() {
         return Err(Error::Input);
     }
-    let mut units = Vec::with_capacity(ships.size_hint().0);
-    for (index, ship) in ships.enumerate() {
+    let mut units = Vec::with_capacity(ships.len() + extras.len());
+    for (index, ship) in ships.iter().chain(extras).enumerate() {
         if !matches!(ship.phase, Phase::Ready(_))
             || ship.stamp.tick != tick
             || ship.rig.slots.keys().any(|&id| !ids.insert(id))
@@ -412,6 +418,9 @@ fn plan<'a>(
             return Err(Error::Input);
         }
         let mut unit = Unit::new(index, ship, &mut inputs)?;
+        if index >= ships.len() {
+            unit.loose_spin = Some(DVec3::ZERO);
+        }
         if trace {
             unit.paths.resize(ship.members.len() + 1, None);
         }
@@ -458,5 +467,5 @@ impl Plan {
 }
 
 pub fn advance_group(ships: &mut [Ship], drives: &[(u64, Drive)]) -> Result<GroupStep, Error> {
-    Ok(plan(ships.iter(), drives, false)?.publish(ships, &mut []))
+    Ok(plan(ships, &[], drives, false)?.publish(ships, &mut []))
 }

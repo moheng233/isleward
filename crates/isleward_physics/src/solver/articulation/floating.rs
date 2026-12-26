@@ -129,6 +129,21 @@ impl Metric {
 }
 
 impl Carrier {
+    // 松散刚体只在冲量发生时改速。扫掠并组不能将其从恒世界角速度切换为船体的陀螺积分。
+    pub fn loose(hull: &Body) -> Self {
+        let angular = hull.pose.rotation.conjugate() * hull.angular;
+        Self {
+            hull: hull.mass,
+            kg: hull.mass.kg,
+            center: hull.mass.center,
+            spin: hull.mass.inertia * angular,
+            rates: Vec::new(),
+            angular,
+            translation: DVec3::ZERO,
+            transport: angular,
+        }
+    }
+
     pub fn new(
         rig: &Articulation,
         hull: &Body,

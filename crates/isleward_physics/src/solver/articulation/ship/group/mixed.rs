@@ -29,11 +29,7 @@ pub fn advance_mixed(
     let mut joined = vec![false; loose.len()];
     // 规定基座在两种求解中均为只读边界。只重算可写轨迹相交的组，试算不消费回执和支撑历史。
     loop {
-        let attempt = plan(
-            ships.iter().chain(&extras),
-            drives,
-            extras.len() < loose.len(),
-        )?;
+        let attempt = plan(ships, &extras, drives, extras.len() < loose.len())?;
         let mut plain: Vec<_> = loose
             .iter()
             .zip(&joined)

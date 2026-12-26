@@ -95,11 +95,18 @@ impl Row {
     }
 
     pub fn point_velocity(&self, w: &[f64], initial: DVec3) -> DVec3 {
-        // 平移与转动几乎抵消时，乘积的舍入误差会被放大成滑动方向误差。
-        self.jac
-            .iter()
-            .zip(w)
-            .fold(initial, |v, (j, &rate)| j.mul_add(DVec3::splat(rate), v))
+        // 平移和自旋几乎抵消时，滑向取决于各乘积和部分和的低位。
+        let mut sum = initial;
+        let mut tail = DVec3::ZERO;
+        for (j, &rate) in self.jac.iter().zip(w) {
+            let product = *j * rate;
+            let next = sum + product;
+            let part = next - sum;
+            let roundoff = (sum - (next - part)) + (product - part);
+            tail += j.mul_add(DVec3::splat(rate), -product) + roundoff;
+            sum = next;
+        }
+        sum + tail
     }
 
     pub fn apply(&self, w: &mut [f64], j: DVec3) {

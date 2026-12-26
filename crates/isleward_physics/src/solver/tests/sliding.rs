@@ -123,6 +123,61 @@ fn tiled_hulls_keep_only_supported_corners_in_either_order() {
 }
 
 #[test]
+fn mixed_box_and_hull_share_only_covered_vertices_on_a_tiled_plane() {
+    use crate::{CELL, geometry::cell_colliders};
+    use voxel::{Face, ShapeKind};
+    for missing in [false, true] {
+        let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
+        floor.colliders = (-1..=1)
+            .flat_map(|x| (0..=1).map(move |y| IVec3::new(x, y, -1)))
+            .filter(|p| !missing || p.x != -1 || p.y != 0)
+            .flat_map(|p| cell_colliders(p, tile(ShapeKind::InnerCorner, Face::PosZ)))
+            .collect();
+        for (wing, count) in [(ShapeKind::Ramp, 4), (ShapeKind::InnerCorner, 6)] {
+            let mut load = body(2, CELL * DVec3::new(-0.5, 0.25, 0.), 1., -DVec3::Z);
+            let mut pieces = vec![Collider::cuboid(DVec3::ZERO, DVec3::splat(CELL))];
+            pieces.extend(cell_colliders(IVec3::X, tile(wing, Face::NegZ)));
+            load.colliders = pieces.into();
+            for reverse in [false, true] {
+                let mut bodies = [floor.clone(), load.clone()];
+                if reverse {
+                    bodies.reverse();
+                    for b in &mut bodies {
+                        Arc::make_mut(&mut b.colliders).reverse();
+                    }
+                }
+                let mut rows = Vec::new();
+                collect_contacts(&mut BroadPhase::default(), &bodies, &mut rows, false);
+                for x in [-0.5, 1.5] {
+                    for y in [0.25, 1.25] {
+                        let p = CELL * DVec3::new(x, y, 0.);
+                        assert_eq!(
+                            rows.iter().any(|r| r.point.distance(p) < EPS),
+                            !missing || x > 0. || y > 1.,
+                            "missing={missing} reverse={reverse} p={p:?} rows={:?}",
+                            rows.iter().map(|r| (r.pair, r.point)).collect::<Vec<_>>()
+                        );
+                    }
+                }
+                if missing {
+                    assert!(
+                        rows.iter()
+                            .all(|r| r.point.x >= -EPS || r.point.y >= CELL - EPS)
+                    );
+                } else {
+                    assert_eq!(rows.len(), count, "{wing:?} reverse={reverse}");
+                    for (i, row) in rows.iter().enumerate() {
+                        assert!(rows[..i].iter().all(|r| r.point != row.point));
+                        let p = row.point / CELL;
+                        assert!([-0.5, 0.5, 1.5].contains(&p.x) && [0.25, 1.25].contains(&p.y));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn free_deck_keeps_the_witnesses_of_a_rolling_edge_not_the_tile_seams() {
     use crate::{CELL, geometry::cell_colliders};
     use voxel::{Face, ShapeKind};

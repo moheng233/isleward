@@ -491,9 +491,11 @@ fn impact_exiting_the_original_sweep_joins_a_previously_unreachable_third_body()
 fn isolated_fast_impacts_include_distant_prescribed_stops_without_a_global_retry() {
     for speed in [0., -4.] {
         let mut bodies = volley(2, 1.75);
-        for lane in bodies[9..].chunks_exact_mut(3) {
-            lane[2].prescribed = true;
-            lane[2].linear.x = speed;
+        let (lanes, rest) = bodies[9..].as_chunks_mut::<3>();
+        assert!(rest.is_empty());
+        for [_, _, stop] in lanes {
+            stop.prescribed = true;
+            stop.linear.x = speed;
         }
         let mut replay = Replay::default();
         let log = replay.step(&mut bodies);

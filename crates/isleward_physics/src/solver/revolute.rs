@@ -110,14 +110,49 @@ fn positive_work(start: f64, end: f64) -> f64 {
     }
 }
 
-// 绕固定轴转动不改变轴向投影。只共用端面的两片不能由转动产生法向冲量。
-fn axial_overlap(axis: DVec3, rest: Pose, root: &Collider, member: &Collider) -> bool {
-    let (a, b) = Shape::new(Pose::IDENTITY, root).project(axis, rest.translation);
-    let (c, d) = Shape::new(rest, member).project(axis, rest.translation);
+fn projection_roundoff(rest: Pose, root: &Collider, member: &Collider) -> f64 {
     let extent = |s: &Collider| s.min.abs().max(s.max.abs()).max_element();
     let scale = extent(root) + extent(member) + rest.translation.abs().max_element();
-    let roundoff = (16. * f64::EPSILON * scale).min(PENETRATION_M);
-    (b - c).min(d - a) > roundoff
+    (16. * f64::EPSILON * scale).min(PENETRATION_M)
+}
+
+// 进入 CCD 接受带不等于能穿过支面，近切时尤其不能用带内的短力臂结算止动。
+// 固定当前分离轴，顶点距平面为 a + b cos θ + c sin θ。首次穿面之前整对都安全。
+fn plane_entry(
+    pair: &[Body; 2],
+    root: &Collider,
+    member: &Collider,
+    axis: DVec3,
+    speed: f64,
+    roundoff: f64,
+) -> f64 {
+    let base = Shape::new(pair[0].pose, root);
+    let link = Shape::new(pair[1].pose, member);
+    let plane = contact::separation(&base, &link);
+    if plane.gap < -roundoff || speed == 0. {
+        return 0.;
+    }
+    let n = plane.normal;
+    let h = base.project(n, DVec3::ZERO).1;
+    let mut angle = f64::INFINITY;
+    contact::vertices(member, |p| {
+        let r = pair[1].pose.point(p);
+        let parallel = axis.dot(r) * axis.dot(n);
+        let a = parallel - h;
+        let b = r.dot(n) - parallel;
+        let c = speed.signum() * axis.cross(r).dot(n);
+        let radius = b.hypot(c);
+        if a - radius >= -roundoff {
+            return;
+        }
+        if a + b <= roundoff {
+            angle = 0.;
+            return;
+        }
+        let minimum = (-c).atan2(-b).rem_euclid(TAU);
+        angle = angle.min((minimum - (a / radius).acos()).max(0.));
+    });
+    angle / speed.abs()
 }
 
 impl Revolute {
@@ -272,10 +307,25 @@ impl Revolute {
             self.broad.for_each_contact_pair(&pair, left, |p, a, b| {
                 let root = &a.colliders()[p.ca];
                 let member = &b.colliders()[p.cb];
-                if !axial_overlap(self.mount.axis, self.link.rest, root, member) {
+                let axis = self.mount.axis;
+                let rest = self.link.rest;
+                let roundoff = projection_roundoff(rest, root, member);
+                // 绕固定轴转动不改变轴向投影，齐平的端面在整个时窗都不会互相穿入。
+                let (lo, hi) = Shape::new(Pose::IDENTITY, root).project(axis, rest.translation);
+                let (x, y) = Shape::new(rest, member).project(axis, rest.translation);
+                if (hi - x).min(y - lo) <= roundoff {
                     return;
                 }
+                let start = self.contacts.len();
                 pair_contacts(&pair, p, a, b, None, &mut self.contacts);
+                if self.contacts.len() > start {
+                    let entry = plane_entry(&pair, root, member, axis, speed, roundoff);
+                    if entry > 0. {
+                        self.contacts.truncate(start);
+                        next = next.min(time + entry);
+                        return;
+                    }
+                }
                 if left > 0. {
                     let safe = safe_interval(&pair[0], root, &pair[1], member, left);
                     if safe < left {

@@ -154,26 +154,28 @@ impl<'a> Shape<'a> {
     fn feature(&self, normal: DVec3, origin: DVec3, band: f64, u: DVec3, v: DVec3) -> Vec<DVec2> {
         let limit = self.project(normal, origin).1 - band;
         let mut points = Vec::with_capacity(4);
-        let mut visit = |local: DVec3| {
+        vertices(self.shape, |local| {
             let p = self.axes * local + (self.pose.translation - origin);
             if p.dot(normal) >= limit {
                 points.push(DVec2::new(p.dot(u), p.dot(v)));
             }
-        };
-        if let Some(hull) = &self.shape.hull {
-            hull.vertices.iter().copied().for_each(visit);
-        } else {
-            let lo = self.shape.min;
-            let hi = self.shape.max;
-            for x in [lo.x, hi.x] {
-                for y in [lo.y, hi.y] {
-                    for z in [lo.z, hi.z] {
-                        visit(DVec3::new(x, y, z));
-                    }
-                }
+        });
+        convex_hull(points)
+    }
+}
+
+fn vertices(shape: &Collider, mut visit: impl FnMut(DVec3)) {
+    if let Some(hull) = &shape.hull {
+        hull.vertices.iter().copied().for_each(visit);
+        return;
+    }
+    let (lo, hi) = (shape.min, shape.max);
+    for x in [lo.x, hi.x] {
+        for y in [lo.y, hi.y] {
+            for z in [lo.z, hi.z] {
+                visit(DVec3::new(x, y, z));
             }
         }
-        convex_hull(points)
     }
 }
 
@@ -264,15 +266,20 @@ fn on_support_plane<'a>(
             (p.cb, p.ca)
         }
     };
-    let (l, r) = indices(pair);
-    cargo[r].hull.as_ref()?;
+    if !rows.iter().any(|row| {
+        let (l, r) = indices(row.pair);
+        cargo[r].hull.is_some() || support[l].hull.is_some()
+    }) {
+        return None;
+    }
+    let (l, _) = indices(pair);
     let plane = Shape::new(base.pose, &support[l]);
     let n = plane.nearest_axis(sign * rows[0].normal).normalize();
     let u = n.any_orthonormal_vector();
     let v = n.cross(u);
     let origin = base.pose.translation;
     let top = plane.project(n, origin).1;
-    let mut vertices = BTreeMap::new();
+    let mut coverage = BTreeMap::new();
     let mut candidates = Vec::new();
     for chunk in rows.chunk_by(|x, y| x.pair == y.pair) {
         let p = chunk[0].pair;
@@ -287,21 +294,20 @@ fn on_support_plane<'a>(
         if polygon.len() < 3 {
             return None;
         }
-        let hull = cargo[r].hull.as_ref()?;
         // 裁剪见证点沿各自的分离轴取中点，并非真实高度。直接在公共面上验算每片。
         let mut near = false;
-        for &x in &hull.vertices {
+        vertices(&cargo[r], |x| {
             let pos = (load.pose.translation - origin) + load.pose.rotation * x;
             let gap = pos.dot(n) - top;
             if gap > RIGID_CONTACT_M {
-                continue;
+                return;
             }
             near = true;
             let key = x.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
-            let covered = vertices.entry(key).or_insert(false);
+            let covered = coverage.entry(key).or_insert(false);
             let uv = DVec2::new(pos.dot(u), pos.dot(v));
             if *covered || !contains(&polygon, uv) {
-                continue;
+                return;
             }
             *covered = true;
             let point = origin + pos - 0.5 * gap * n;
@@ -314,13 +320,13 @@ fn on_support_plane<'a>(
                 j: 0.,
                 friction: DVec3::ZERO,
             });
-        }
+        });
         if !near {
             return None;
         }
     }
     let count = candidates.len();
-    if count == 0 || count > rows.len() || count != vertices.len() || (free && count != 2) {
+    if count == 0 || count > rows.len() || count != coverage.len() || (free && count != 2) {
         return None;
     }
     // 内部裁剪点可以消去，真实的纠位深度不能因换用公共支面而消失或增大。

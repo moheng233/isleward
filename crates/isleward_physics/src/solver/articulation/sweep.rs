@@ -63,8 +63,9 @@ impl Path<'_> {
         let left = Shape::new(Pose::IDENTITY, &self.left[p.ca]);
         let right = Shape::new(pose, &self.right[p.cb]);
         let mut n = self.turns[0].axis;
-        let slack = left.gap_on(&right, n).max(left.gap_on(&right, -n)) + self.roundoff(p);
-        if slack < 0. {
+        let gap = left.gap_on(&right, n).max(left.gap_on(&right, -n));
+        let roundoff = self.roundoff(p);
+        if gap < -PENETRATION_M {
             return false;
         }
         let mut bound = 0.;
@@ -79,7 +80,8 @@ impl Path<'_> {
             bound += 2. * sines * arm;
             n = t.rest.conjugate() * (DQuat::from_axis_angle(t.axis, -t.start) * n);
         }
-        bound <= slack
+        // 复装时已贴合的承压面若轴向投影恒定，既有深度给出了全程穿入上界。
+        bound <= gap + roundoff || (bound == 0. && contact::separation(&left, &right).gap <= 0.)
     }
 
     // 先证实会穿面，再回到零间隙。把舍入带边缘直接当成碰点会放大近切冲量。

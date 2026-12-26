@@ -6,6 +6,7 @@ use super::{
 use std::collections::BTreeMap;
 
 mod continuation;
+mod normal_map;
 
 type Rows = u128;
 const DIRECT_LIMIT: usize = 32;

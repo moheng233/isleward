@@ -11,6 +11,7 @@ enum Start {
     Residual,
     Geometric,
     SupportEdge,
+    Release,
 }
 
 pub(super) struct Path {
@@ -21,6 +22,7 @@ pub(super) struct Path {
     released: Rows,
     steps: usize,
     start: Start,
+    map: Option<super::normal_map::Path>,
 }
 
 // 近共线承压点可能要转移大冲量才能消除微小开离。沿最长跨度保留压力一阶矩，
@@ -132,7 +134,7 @@ fn separating_slide(points: &[Point]) -> Rows {
 }
 
 // 用同一速度尺度平滑法向正部和切向圆盘边界。epsilon 归零后恢复单边接触与库仑摩擦。
-fn smooth(y: DVec3, n: DVec3, epsilon: f64) -> (DVec3, DMat3) {
+pub(super) fn smooth(y: DVec3, n: DVec3, epsilon: f64) -> (DVec3, DMat3) {
     if epsilon == 0. {
         let (p, d) = project(y, n);
         return (p.vector(n), d);
@@ -170,10 +172,11 @@ impl Path {
             released: 0,
             steps: 0,
             start: Start::Residual,
+            map: None,
         }
     }
 
-    fn restart(&mut self, points: &[Point]) {
+    fn restart(&mut self, points: &[Point], coupling: &Coupling) {
         let previous = self.start;
         *self = Self::new(points);
         match previous {
@@ -186,6 +189,7 @@ impl Path {
                 self.released = unload(points, &mut self.load);
             }
             Start::SupportEdge => {
+                self.start = Start::Release;
                 self.released = unload(points, &mut self.load);
                 if self.released == 0 {
                     self.released = separating_slide(points);
@@ -193,6 +197,21 @@ impl Path {
                 if self.released != 0 {
                     self.response = 1.;
                     self.epsilon = 0.;
+                }
+            }
+            Start::Release => {
+                // 速度残差远小于既有载荷响应时，重建活动集会丢掉已求得的微小压力差。
+                let scale = points
+                    .iter()
+                    .map(|p| p.load.length() * p.response)
+                    .fold(0., f64::max);
+                if self.epsilon > scale * f64::EPSILON.sqrt() {
+                    self.map = Some(super::normal_map::Path::new(
+                        points,
+                        coupling,
+                        self.epsilon,
+                        scale,
+                    ));
                 }
             }
         }
@@ -271,7 +290,10 @@ impl Path {
         system: &mut [Vec<f64>],
     ) -> Option<(f64, Vec<Impulse>)> {
         if self.steps >= STALLED_STEPS {
-            self.restart(points);
+            self.restart(points, coupling);
+        }
+        if let Some(path) = &mut self.map {
+            return path.next(points, coupling, system);
         }
         self.steps += 1;
         let mut diff: Vec<_> = points

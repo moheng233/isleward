@@ -12,7 +12,7 @@ pub(super) struct Carrier {
     pub rates: Vec<f64>,
     pub translation: DVec3,
     angular: DVec3,
-    transport: DVec3,
+    pub transport: DVec3,
 }
 
 pub(super) struct Metric {
@@ -28,7 +28,7 @@ fn product(columns: &[DVec3], v: &[f64]) -> DVec3 {
 }
 
 impl Articulation {
-    fn assembled(&self, hull: Mass, frame: &Frame) -> Mass {
+    pub(super) fn assembled(&self, hull: Mass, frame: &Frame) -> Mass {
         let mut mass = hull;
         for (i, node) in self.nodes.iter().enumerate() {
             let m = node.joint.link.mass;
@@ -53,12 +53,13 @@ impl Articulation {
             let m = node.joint.link.mass;
             let pose = frame.poses[k + 1];
             let p = pose.point(m.center);
-            let r = pose.rotation;
+            let r = DMat3::from_quat(pose.rotation);
+            let inertia = r * m.inertia * r.transpose();
             for &i in &node.path {
                 let a = frame.axes[i];
                 let j = a.cross(p - frame.pivots[i]) * m.kg;
                 linear[i] += j;
-                angular[i] += r * (m.inertia * (r.conjugate() * a)) + (p - mass.center).cross(j);
+                angular[i] += inertia * a + (p - mass.center).cross(j);
             }
         }
         // 消去整组平移和转动的公共未知量。两条不同分支也经同一船体耦合。
@@ -97,7 +98,12 @@ impl Metric {
     }
 
     // 固定轴位，保持各轴广义动量。以首末角速度的中点为转轴，世界角动量和动能同时不变。
-    fn transport(&self, spin: DVec3, rates: &[f64]) -> Result<(DVec3, DVec3, Vec<f64>), Error> {
+    fn transport(
+        &self,
+        spin: DVec3,
+        rates: &[f64],
+        dt: f64,
+    ) -> Result<(DVec3, DVec3, Vec<f64>), Error> {
         let start = self.omega(spin, rates);
         let mut rotation = start;
         let factor = cholesky(self.reduced.clone())?;
@@ -106,7 +112,7 @@ impl Metric {
             return Err(Error::Input);
         }
         for _ in 0..64 {
-            let end = DQuat::from_scaled_axis(-rotation * DT) * spin;
+            let end = DMat3::from_quat(DQuat::from_scaled_axis(-rotation * dt)) * spin;
             let delta = solve(&factor, self.bias(spin - end));
             let v: Vec<_> = rates.iter().zip(delta).map(|(x, y)| x + y).collect();
             let next = (start + self.omega(end, &v)) * 0.5;
@@ -129,6 +135,16 @@ impl Carrier {
         frame: &Frame,
         rates: &[f64],
     ) -> Result<Self, Error> {
+        Self::during(rig, hull, frame, rates, DT)
+    }
+
+    pub fn during(
+        rig: &Articulation,
+        hull: &Body,
+        frame: &Frame,
+        rates: &[f64],
+        dt: f64,
+    ) -> Result<Self, Error> {
         let metric = rig.metric(hull.mass, frame);
         let kg = metric.mass.kg;
         let center = metric.mass.center;
@@ -136,7 +152,7 @@ impl Carrier {
         let spin = metric.mass.inertia * angular + product(&metric.angular, rates);
         let translation =
             angular.cross(center - hull.mass.center) + product(&metric.linear, rates) / kg;
-        let (transport, spin, rates) = metric.transport(spin, rates)?;
+        let (transport, spin, rates) = metric.transport(spin, rates, dt)?;
         Ok(Self {
             hull: hull.mass,
             kg,
@@ -162,8 +178,12 @@ impl Carrier {
     }
 
     pub fn base(&self, rig: &Articulation, frame: &Frame, rates: &[f64]) -> Kinematics {
+        self.at(rig, frame, rates, DT)
+    }
+
+    pub fn at(&self, rig: &Articulation, frame: &Frame, rates: &[f64], time: f64) -> Kinematics {
         let m = self.metric(rig, frame);
-        let pose = self.origin(m.mass.center, DT);
+        let pose = self.origin(m.mass.center, time);
         let w = m.omega(self.spin, rates);
         let v = w.cross(self.hull.center - m.mass.center) - product(&m.linear, rates) / self.kg;
         Kinematics {

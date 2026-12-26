@@ -65,6 +65,7 @@ pub(super) struct MotorResult {
     pub braking: f64,
 }
 
+#[derive(Clone)]
 pub(super) struct DriveStep {
     pub rates: Vec<f64>,
     pub motors: Vec<MotorResult>,
@@ -288,7 +289,7 @@ impl System<'_> {
                 pa += m.kg * va;
                 pb += m.kg * vb;
             }
-            let inv = pose.rotation.conjugate();
+            let inv = DMat3::from_quat(pose.rotation).transpose();
             sum += m.kg * va.dot(vb) + (inv * wa).dot(m.inertia * (inv * wb));
         }
         if let Some(c) = &self.carrier {

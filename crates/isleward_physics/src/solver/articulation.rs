@@ -12,7 +12,7 @@ mod impact;
 mod ship;
 mod sweep;
 
-pub use ship::{Receipt, Ship, Stamp};
+pub use ship::{GroupStep, Receipt, RootStep, Ship, Stamp, advance_group};
 
 pub struct Joint {
     pub mount: Mount,
@@ -75,6 +75,7 @@ struct Frame {
     axes: Vec<DVec3>,
 }
 
+#[derive(Clone)]
 struct Motion {
     angles: Vec<f64>,
     rates: Vec<f64>,

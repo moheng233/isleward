@@ -1,0 +1,314 @@
+use super::{Phase, Receipt, Ship, Stamp, angular, spin};
+use crate::{
+    Body, DT, Pose,
+    solver::{
+        ContactDiagnostic, SOLVER_DELTA_MPS,
+        articulation::{
+            Articulation, AxisStep, Command, Frame, Kinematics, Limit, Motion, System,
+            dynamics::{self, DriveStep},
+            floating::Carrier,
+            impact::{Events, Row, Source},
+        },
+        revolute::{Drive, Error, Load, State},
+    },
+};
+use glam::{DMat3, DVec3};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod collision;
+mod travel;
+
+#[derive(Debug)]
+pub struct RootStep {
+    pub id: u64,
+    pub on_root: Load,
+    pub external: Load,
+    pub direct: Load,
+}
+
+#[derive(Debug, Default)]
+pub struct GroupStep {
+    pub roots: Vec<RootStep>,
+    pub axes: Vec<AxisStep>,
+    pub contacts: Vec<ContactDiagnostic>,
+    pub limits: Vec<Limit>,
+    pub impact_j: f64,
+}
+
+#[derive(Clone)]
+struct Unit<'a> {
+    index: usize,
+    ship: &'a Ship,
+    hull: Body,
+    motion: Motion,
+    commands: Vec<Command>,
+    drive: DriveStep,
+    loads: Vec<Load>,
+    external: Load,
+    deferred: Load,
+    baseline: DVec3,
+}
+
+struct Commit {
+    index: usize,
+    hull: Body,
+    start: usize,
+    end: usize,
+    due: Stamp,
+    receipt: Option<Receipt>,
+}
+
+fn relative(body: &Body, origin: DVec3, velocity: DVec3) -> Load {
+    Kinematics {
+        pose: Pose {
+            translation: body.pose.translation - origin,
+            ..body.pose
+        },
+        linear: body.linear - velocity,
+        angular: body.angular,
+    }
+    .momentum(body.mass)
+}
+
+impl<'a> Unit<'a> {
+    fn rig(&self) -> &'a Articulation {
+        &self.ship.rig
+    }
+
+    fn new(index: usize, ship: &'a Ship, inputs: &mut BTreeMap<u64, Drive>) -> Result<Self, Error> {
+        let mut commands = ship.commands.clone();
+        for c in &mut commands {
+            c.drive = inputs.remove(&c.id).ok_or(Error::Input)?;
+        }
+        let commands = ship.rig.inputs(&commands)?;
+        let motion = Motion {
+            angles: commands.iter().map(|c| c.state.angle).collect(),
+            rates: commands.iter().map(|c| c.state.speed).collect(),
+        };
+        let mut hull = ship.hull.clone();
+        hull.sleeping = false;
+        let baseline = hull.linear;
+        let origin = hull.center();
+        let mut loads = vec![Load::ZERO];
+        for b in &ship.members {
+            let mut m = relative(b, origin, baseline);
+            let j = hull.gravity * DT * b.mass.kg;
+            m.linear += j;
+            m.angular += (b.center() - origin).cross(j);
+            loads.push(m);
+        }
+        if !hull.prescribed {
+            hull.linear += DT * hull.gravity;
+        }
+        let mut unit = Self {
+            index,
+            ship,
+            hull,
+            commands,
+            motion,
+            loads,
+            baseline,
+            drive: DriveStep {
+                rates: Vec::new(),
+                motors: Vec::new(),
+            },
+            external: Load::ZERO,
+            deferred: Load::ZERO,
+        };
+        unit.start(&vec![false; unit.commands.len()])?;
+        Ok(unit)
+    }
+
+    fn system(&self, dt: f64) -> Result<System<'a>, Error> {
+        let rig = self.rig();
+        let carrier = if self.hull.prescribed {
+            None
+        } else {
+            Some(Carrier::during(
+                rig,
+                &self.hull,
+                &rig.frame(&self.motion.angles),
+                &self.motion.rates,
+                dt,
+            )?)
+        };
+        Ok(System { rig, carrier })
+    }
+
+    fn start(&mut self, held: &[bool]) -> Result<(), Error> {
+        let frame = self.rig().frame(&self.motion.angles);
+        let system = self.system(0.)?;
+        let r = self.hull.pose.rotation;
+        let g = if self.hull.prescribed {
+            r.conjugate() * self.hull.gravity
+        } else {
+            DVec3::ZERO
+        };
+        self.drive = system.drive(&self.commands, &frame, &self.motion.rates, g, held)?;
+        if let Some(c) = &system.carrier
+            && self.drive.rates != self.motion.rates
+        {
+            let k = c.at(self.rig(), &frame, &self.drive.rates, 0.);
+            let mut next = self.hull.clone();
+            next.linear += r * (c.translation + k.linear);
+            next.angular = r * k.angular;
+            self.mechanical(next);
+        }
+        self.motion.rates.clone_from(&self.drive.rates);
+        Ok(())
+    }
+
+    fn mechanical(&mut self, next: Body) {
+        if !self.hull.prescribed && !self.commands.is_empty() {
+            self.deferred = self.deferred.plus(Load {
+                linear: (next.linear - self.hull.linear) * self.hull.mass.kg,
+                angular: spin(&next) - spin(&self.hull),
+            });
+        }
+        self.hull = next;
+    }
+
+    fn reference(&self, t: f64) -> DVec3 {
+        self.ship.hull.center() + self.baseline * t
+    }
+
+    fn bodies(&self, frame: &Frame) -> Vec<Body> {
+        let mut bodies = self.rig().bodies(frame, &self.motion.rates);
+        let root = &self.hull;
+        bodies[0] = root.clone();
+        let q = root.pose.rotation;
+        for b in &mut bodies[1..] {
+            b.pose.translation = root.pose.point(b.pose.translation);
+            b.pose.rotation = (q * b.pose.rotation).normalize();
+            b.linear = root.velocity_at(b.center()) + q * b.linear;
+            b.angular = root.angular + q * b.angular;
+            b.gravity = root.gravity;
+        }
+        bodies
+    }
+
+    fn finish(mut self, out: &mut GroupStep) -> Result<Commit, Error> {
+        let frame = self.rig().frame(&self.motion.angles);
+        let origin = self.reference(DT);
+        let start = out.axes.len();
+        for (i, member) in self.bodies(&frame).into_iter().skip(1).enumerate().rev() {
+            let node = &self.rig().nodes[i];
+            let after = relative(&member, origin, self.baseline);
+            let net = self.loads[i + 1].plus(after.opposite());
+            self.loads[node.parent] = self.loads[node.parent].plus(net);
+            let bearing = net.shifted(origin - self.hull.pose.point(frame.pivots[i]));
+            if !bearing.is_finite()
+                || !member.center().is_finite()
+                || !member.angular.is_finite()
+                || !member.linear.is_finite()
+            {
+                return Err(Error::UnsafeStep);
+            }
+            let motor = self.drive.motors[i];
+            out.axes.push(AxisStep {
+                member,
+                bearing,
+                state: State {
+                    angle: self.motion.angles[i],
+                    speed: self.motion.rates[i],
+                },
+                motor_impulse: motor.impulse,
+                consumed_j: motor.consumed,
+                loss_j: motor.loss,
+                braking_j: motor.braking,
+            });
+        }
+        out.axes[start..].reverse();
+        let due = Stamp {
+            tick: self.ship.stamp.tick.checked_add(1).ok_or(Error::Input)?,
+            ..self.ship.stamp
+        };
+        let point = self.hull.center();
+        let on_root = self.loads[0].shifted(origin - point);
+        let external = self.external.shifted(origin - point);
+        let direct = if self.hull.prescribed {
+            on_root
+        } else {
+            Load {
+                linear: self.hull.mass.kg
+                    * (self.hull.linear - (self.baseline + DT * self.hull.gravity)),
+                angular: spin(&self.hull) - spin(&self.ship.hull),
+            }
+            .plus(self.deferred.opposite())
+        };
+        out.roots.push(RootStep {
+            id: due.id,
+            on_root,
+            external,
+            direct,
+        });
+        let receipt = (self.deferred.linear != DVec3::ZERO || self.deferred.angular != DVec3::ZERO)
+            .then(|| {
+                self.hull.linear -= self.deferred.linear / self.hull.mass.kg;
+                self.hull.angular -= angular(&self.hull, self.deferred.angular);
+                Receipt {
+                    issued: self.ship.stamp,
+                    due,
+                    point,
+                    impulse: self.deferred,
+                }
+            });
+        if !on_root.is_finite()
+            || !direct.is_finite()
+            || !external.is_finite()
+            || !point.is_finite()
+            || !self.hull.linear.is_finite()
+            || !self.hull.angular.is_finite()
+        {
+            return Err(Error::UnsafeStep);
+        }
+        Ok(Commit {
+            index: self.index,
+            hull: self.hull,
+            start,
+            end: out.axes.len(),
+            due,
+            receipt,
+        })
+    }
+}
+
+pub fn advance_group(ships: &mut [Ship], drives: &[(u64, Drive)]) -> Result<GroupStep, Error> {
+    let tick = ships.first().ok_or(Error::Input)?.stamp.tick;
+    let mut ids = BTreeSet::new();
+    let mut inputs: BTreeMap<_, _> = drives.iter().copied().collect();
+    if inputs.len() != drives.len() {
+        return Err(Error::Input);
+    }
+    let mut units = Vec::with_capacity(ships.len());
+    for (index, ship) in ships.iter().enumerate() {
+        if !matches!(ship.phase, Phase::Ready)
+            || ship.stamp.tick != tick
+            || ship.rig.slots.keys().any(|&id| !ids.insert(id))
+        {
+            return Err(Error::Input);
+        }
+        units.push(Unit::new(index, ship, &mut inputs)?);
+    }
+    if !inputs.is_empty() {
+        return Err(Error::Input);
+    }
+    units.sort_by_key(|u| u.hull.id);
+    let mut out = GroupStep::default();
+    travel::advance(&mut units, &mut out)?;
+    let commits = units
+        .into_iter()
+        .map(|u| u.finish(&mut out))
+        .collect::<Result<Vec<_>, _>>()?;
+    // 多船共享一个确认边界。任一输入、余程或回执失败，所有权威对象仍可从原刻重试。
+    for commit in commits {
+        let ship = &mut ships[commit.index];
+        ship.hull = commit.hull;
+        ship.publish(
+            commit.due,
+            &out.axes[commit.start..commit.end],
+            commit.receipt,
+        );
+    }
+    Ok(out)
+}

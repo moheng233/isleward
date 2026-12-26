@@ -267,7 +267,11 @@ impl Articulation {
         Ok(())
     }
 
-    fn interval(&self, start: &Motion, end: &Motion) -> Result<(f64, Option<Pair>), Error> {
+    pub(super) fn interval(
+        &self,
+        start: &Motion,
+        end: &Motion,
+    ) -> Result<(f64, Option<Pair>), Error> {
         let mut fraction: f64 = 1.;
         let mut hit = None;
         for (i, node) in self.nodes.iter().enumerate() {
@@ -297,7 +301,7 @@ enum Boundary {
 }
 
 impl Motion {
-    fn reversal(&self, end: &Self) -> Option<f64> {
+    pub(super) fn reversal(&self, end: &Self) -> Option<f64> {
         self.rates
             .iter()
             .zip(&end.rates)
@@ -309,7 +313,7 @@ impl Motion {
 
 impl System<'_> {
     // 角行程比例只能预测时刻。惯性会在试算中改变速度，所有候选都要从同一边界重新积分与扫掠。
-    fn segment(
+    pub(super) fn segment(
         &self,
         motion: &Motion,
         anchors: &[Row],

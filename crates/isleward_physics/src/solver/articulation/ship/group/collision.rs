@@ -1,0 +1,464 @@
+use super::{
+    DMat3, DVec3, Error, Frame, GroupStep, Load, Pose, Row, Source, System, Unit, dynamics,
+};
+use crate::{
+    Body,
+    broad_phase::{Aabb, Pair},
+    solver::{
+        ContactDiagnostic, FRICTION, LocalTree, PENETRATION_M, RIGID_CONTACT_M,
+        articulation::Limit,
+        contact::{self, Shape},
+        pair_contacts,
+    },
+};
+
+struct Block {
+    offset: usize,
+    axis: usize,
+    center: DVec3,
+    axes: Vec<DVec3>,
+    pivots: Vec<DVec3>,
+    inverse: dynamics::Matrix,
+}
+
+impl Block {
+    fn jacobian(&self, path: &[usize], p: DVec3) -> (Vec<DVec3>, Vec<DVec3>) {
+        let mut v = vec![DVec3::ZERO; self.axis - self.offset + self.axes.len()];
+        let mut w = v.clone();
+        if self.axis != self.offset {
+            for (i, dir) in [DVec3::X, DVec3::Y, DVec3::Z].into_iter().enumerate() {
+                v[i] = dir;
+                v[i + 3] = dir.cross(p - self.center);
+                w[i + 3] = dir;
+            }
+        }
+        for &j in path {
+            let index = self.axis - self.offset + j;
+            w[index] = self.axes[j];
+            v[index] = w[index].cross(p - self.pivots[j]);
+        }
+        (v, w)
+    }
+
+    fn new(u: &Unit<'_>, f: &Frame, bodies: &[Body], rates: &mut Vec<f64>) -> Result<Self, Error> {
+        let offset = rates.len();
+        let root = &u.hull;
+        if !root.prescribed {
+            rates.extend(root.linear.to_array());
+            rates.extend(root.angular.to_array());
+        }
+        let axis = rates.len();
+        rates.extend(&u.motion.rates);
+        let mut block = Self {
+            offset,
+            axis,
+            center: root.center(),
+            axes: f.axes.iter().map(|&a| root.pose.rotation * a).collect(),
+            pivots: f.pivots.iter().map(|&p| root.pose.point(p)).collect(),
+            inverse: Vec::new(),
+        };
+        let count = rates.len() - offset;
+        let mut mass = vec![vec![0.; count]; count];
+        // 用同一组列计算 M 和接触点速度，轴上的动件只贡献一次质量矩。
+        for (slot, b) in bodies.iter().enumerate() {
+            if b.prescribed {
+                continue;
+            }
+            let (v, w) = block.jacobian(path(u, slot), b.center());
+            let r = DMat3::from_quat(b.pose.rotation);
+            let inertia = r * b.mass.inertia * r.transpose();
+            for i in 0..count {
+                for j in 0..=i {
+                    mass[i][j] += b.mass.kg * v[i].dot(v[j]) + w[i].dot(inertia * w[j]);
+                    mass[j][i] = mass[i][j];
+                }
+            }
+        }
+        block.inverse = dynamics::inverse(mass)?;
+        Ok(block)
+    }
+}
+
+fn path<'a>(u: &Unit<'a>, slot: usize) -> &'a [usize] {
+    slot.checked_sub(1).map_or(&[], |i| &u.rig().nodes[i].path)
+}
+
+fn response(blocks: &[Block], jac: &[DVec3]) -> Vec<DVec3> {
+    let mut result = vec![DVec3::ZERO; jac.len()];
+    for b in blocks {
+        let part = &jac[b.offset..b.offset + b.inverse.len()];
+        if part.iter().all(|&v| v == DVec3::ZERO) {
+            continue;
+        }
+        for (i, row) in b.inverse.iter().enumerate() {
+            result[b.offset + i] = row.iter().zip(part).map(|(&a, &x)| a * x).sum();
+        }
+    }
+    result
+}
+
+struct Layout<'a> {
+    owners: Vec<(usize, usize)>,
+    bodies: Vec<Body>,
+    trees: Vec<&'a LocalTree>,
+    blocks: Vec<Block>,
+    rates: Vec<f64>,
+}
+
+impl<'a> Layout<'a> {
+    fn new(units: &[Unit<'a>]) -> Result<Self, Error> {
+        let mut rates = Vec::new();
+        let mut blocks = Vec::new();
+        let mut bodies = Vec::new();
+        let mut trees = Vec::new();
+        let mut owners = Vec::new();
+        for (k, u) in units.iter().enumerate() {
+            let f = u.rig().frame(&u.motion.angles);
+            let group = u.bodies(&f);
+            blocks.push(Block::new(u, &f, &group, &mut rates)?);
+            for (slot, b) in group.into_iter().enumerate() {
+                owners.push((k, slot));
+                trees.push(u.rig().tree(slot));
+                bodies.push(b);
+            }
+        }
+        Ok(Self {
+            owners,
+            bodies,
+            trees,
+            blocks,
+            rates,
+        })
+    }
+
+    fn constraints(&self, units: &[Unit<'a>]) -> Result<Vec<Row>, Error> {
+        let mut rows = Vec::new();
+        let n = self.rates.len();
+        for (k, u) in units.iter().enumerate() {
+            for (i, node) in u.rig().nodes.iter().enumerate() {
+                let Some([lo, hi]) = node.joint.mount.limits else {
+                    continue;
+                };
+                let q = u.motion.angles[i];
+                let normal = if q <= lo {
+                    DVec3::X
+                } else if q >= hi {
+                    -DVec3::X
+                } else {
+                    continue;
+                };
+                let ix = self.blocks[k].axis + i;
+                let mut jac = vec![DVec3::ZERO; n];
+                jac[ix] = DVec3::X;
+                let delta = response(&self.blocks, &jac);
+                rows.push(
+                    Row::coupled(Source::Bound(ix), jac, normal, delta, DVec3::ZERO)
+                        .ok_or(Error::UnsafeStep)?,
+                );
+            }
+        }
+        let mut contacts = Vec::new();
+        let mut hits = Vec::new();
+        for a in 0..self.bodies.len() {
+            let left = self.trees[a];
+            let Some(bound) = left.bounds() else { continue };
+            let l = &self.bodies[a];
+            for b in a + 1..self.bodies.len() {
+                let r = &self.bodies[b];
+                if l.prescribed && r.prescribed {
+                    continue;
+                }
+                let right = self.trees[b];
+                let Some(other) = right.bounds() else {
+                    continue;
+                };
+                let relative = Pose::between(l.pose, r.pose);
+                if !other
+                    .world(relative)
+                    .expanded(RIGID_CONTACT_M)
+                    .intersects(bound)
+                {
+                    continue;
+                }
+                for (cb, leaf) in right.colliders().iter().enumerate() {
+                    left.ordered(
+                        Aabb::from(leaf).world(relative).expanded(RIGID_CONTACT_M),
+                        0,
+                        &mut hits,
+                    );
+                    while let Some(ca) = hits.pop() {
+                        let item = &left.colliders()[ca];
+                        let gap = contact::separation(
+                            &Shape::new(l.pose, item),
+                            &Shape::new(r.pose, leaf),
+                        )
+                        .gap;
+                        if gap < -PENETRATION_M {
+                            return Err(Error::Interference);
+                        }
+                        let scale = l
+                            .pose
+                            .translation
+                            .abs()
+                            .max(r.pose.translation.abs())
+                            .max_element()
+                            + Aabb::from(item).radius(DVec3::ZERO)
+                            + Aabb::from(leaf).radius(DVec3::ZERO);
+                        if gap <= (64. * f64::EPSILON * (1. + scale)).min(PENETRATION_M) {
+                            pair_contacts(
+                                &self.bodies,
+                                Pair { a, b, ca, cb },
+                                left,
+                                right,
+                                None,
+                                &mut contacts,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        contact::merge_supports(&mut contacts, &self.bodies, |i| self.trees[i], None);
+        for c in contacts {
+            let mut jac = vec![DVec3::ZERO; n];
+            let mut bias = DVec3::ZERO;
+            for (slot, sign) in [(c.pair.a, -1.), (c.pair.b, 1.)] {
+                let (k, part) = self.owners[slot];
+                let u = &units[k];
+                let block = &self.blocks[k];
+                if u.hull.prescribed {
+                    bias += sign * u.hull.linear;
+                }
+                let (v, _) = block.jacobian(path(u, part), c.point);
+                for (x, y) in jac[block.offset..].iter_mut().zip(v) {
+                    *x += sign * y;
+                }
+            }
+            let delta = response(&self.blocks, &jac);
+            if let Some(row) = Row::coupled(Source::Face(c), jac, c.normal, delta, bias) {
+                rows.push(row);
+            } else if c.normal.dot(bias) < 0. {
+                return Err(Error::UnsafeStep);
+            }
+        }
+        Ok(rows)
+    }
+}
+
+impl Pose {
+    fn between(a: Self, b: Self) -> Self {
+        Self {
+            translation: a.local(b.translation),
+            rotation: (a.rotation.conjugate() * b.rotation).normalize(),
+        }
+    }
+}
+
+struct Face {
+    pair: (usize, usize),
+    normal: DVec3,
+    speed: f64,
+    points: Vec<usize>,
+}
+
+impl Face {
+    // 沿各点相反滑向同时施力，按共同滑移模态的有效质量限制到粘着，逐点裁到库仑锥。
+    fn friction(&self, rows: &mut [Row], rates: &mut [f64]) {
+        let mut jac = vec![0.; rates.len()];
+        let mut response = jac.clone();
+        let mut speed = 0.;
+        for &i in &self.points {
+            let r = &mut rows[i];
+            let slip = r.velocity(rates).reject_from_normalized(r.normal);
+            if slip.length() <= super::SOLVER_DELTA_MPS {
+                continue;
+            }
+            r.shear = -slip.normalize() * FRICTION * r.pressure;
+            speed -= r.shear.dot(slip);
+            for k in 0..rates.len() {
+                jac[k] += r.jac[k].dot(r.shear);
+                response[k] += r.response[k].dot(r.shear);
+            }
+        }
+        if speed == 0. {
+            return;
+        }
+        let scale = (speed / dynamics::dot(&jac, &response)).clamp(0., 1.);
+        for &i in &self.points {
+            rows[i].shear *= scale;
+        }
+        for (r, x) in rates.iter_mut().zip(response) {
+            *r += scale * x;
+        }
+    }
+}
+
+// 同一支面上闭合最快的极点先试等压合力。只在全部原始点都满足互补和摩擦条件时接受。
+fn face_solution(rows: &mut [Row], rates: &mut [f64]) -> Option<()> {
+    let mut sets: Vec<Face> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let Source::Face(c) = r.source else {
+            return None;
+        };
+        let speed = r.normal.dot(r.velocity(rates));
+        if speed > super::SOLVER_DELTA_MPS {
+            continue;
+        }
+        let pair = (c.pair.a, c.pair.b);
+        if let Some(s) = sets
+            .iter_mut()
+            .find(|s| s.pair == pair && s.normal == r.normal)
+        {
+            if speed < s.speed - super::SOLVER_DELTA_MPS {
+                s.points.clear();
+                s.speed = speed;
+            }
+            if speed <= s.speed + super::SOLVER_DELTA_MPS {
+                s.points.push(i);
+            }
+        } else {
+            sets.push(Face {
+                pair,
+                normal: r.normal,
+                speed,
+                points: vec![i],
+            });
+        }
+    }
+    let mut response = Vec::new();
+    let mut jac = Vec::new();
+    let mut rhs = Vec::new();
+    for Face {
+        normal: n,
+        points: group,
+        ..
+    } in &sets
+    {
+        let weight = 1. / group.len() as f64;
+        let mut x = vec![0.; rates.len()];
+        let mut y = x.clone();
+        let mut speed = 0.;
+        for &i in group {
+            speed += rows[i].velocity(rates).dot(*n) * weight;
+            for k in 0..rates.len() {
+                x[k] += rows[i].jac[k].dot(*n) * weight;
+                y[k] += rows[i].response[k].dot(*n) * weight;
+            }
+        }
+        jac.push(x);
+        response.push(y);
+        rhs.push(-speed);
+    }
+    let a = jac
+        .iter()
+        .map(|x| response.iter().map(|y| dynamics::dot(x, y)).collect())
+        .collect();
+    let j = dynamics::solve(&dynamics::cholesky(a).ok()?, rhs);
+    if j.iter().any(|&v| v < 0. || !v.is_finite()) {
+        return None;
+    }
+    let mut candidate = rates.to_vec();
+    for (v, column) in j.iter().zip(response) {
+        for (w, r) in candidate.iter_mut().zip(column) {
+            *w += v * r;
+        }
+    }
+    for (v, face) in j.iter().zip(&sets) {
+        for &i in &face.points {
+            rows[i].pressure = *v / face.points.len() as f64;
+        }
+        face.friction(rows, &mut candidate);
+    }
+    if rows.iter().all(|r| r.feasible(&candidate)) {
+        rates.copy_from_slice(&candidate);
+        return Some(());
+    }
+    for r in rows {
+        r.pressure = 0.;
+        r.shear = DVec3::ZERO;
+    }
+    None
+}
+
+pub(super) fn resolve(units: &mut [Unit<'_>], time: f64, out: &mut GroupStep) -> Result<(), Error> {
+    let mut layout = Layout::new(units)?;
+    let mut rows = layout.constraints(units)?;
+    let before = layout.rates.clone();
+    if rows.iter().all(|r| r.feasible(&layout.rates)) {
+        return Ok(());
+    }
+    if face_solution(&mut rows, &mut layout.rates).is_none() {
+        System::iterate(&mut rows, &mut layout.rates)?;
+    }
+    let mut direct = vec![false; units.len()];
+    let mut loss = 0.;
+    for row in rows.iter().filter(|r| r.pressure > 0.) {
+        let j = row.pressure * row.normal + row.shear;
+        // 规定基座可以做功。耗散按双方的相对点速积分，不对世界系动能差取绝对值。
+        loss -= 0.5 * j.dot(row.velocity(&before) + row.velocity(&layout.rates));
+        match row.source {
+            Source::Bound(index) => {
+                let (k, b) = layout
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .rfind(|(_, b)| b.axis <= index)
+                    .ok_or(Error::UnsafeStep)?;
+                out.limits.push(Limit {
+                    id: units[k].commands[index - b.axis].id,
+                    time,
+                    impulse: j.x,
+                });
+            }
+            Source::Face(c) => {
+                let (a, b) = (c.pair.a, c.pair.b);
+                let external = layout.owners[a].0 != layout.owners[b].0;
+                for (i, impulse) in [(a, -j), (b, j)] {
+                    let (k, slot) = layout.owners[i];
+                    let u = &mut units[k];
+                    let load = Load {
+                        linear: impulse,
+                        angular: (c.point - u.reference(time)).cross(impulse),
+                    };
+                    u.loads[slot] = u.loads[slot].plus(load);
+                    if external {
+                        u.external = u.external.plus(load);
+                        direct[k] = true;
+                    }
+                }
+                out.contacts.push(ContactDiagnostic {
+                    first: layout.bodies[a].id,
+                    second: layout.bodies[b].id,
+                    time,
+                    point: c.point,
+                    normal: row.normal,
+                    penetration: c.depth,
+                    normal_impulse: row.pressure,
+                    friction_impulse: row.shear,
+                });
+            }
+        }
+    }
+    if !loss.is_finite() || loss < -super::SOLVER_DELTA_MPS {
+        return Err(Error::UnsafeStep);
+    }
+    out.impact_j += loss.max(0.);
+    for (k, u) in units.iter_mut().enumerate() {
+        let block = &layout.blocks[k];
+        let rates = &layout.rates[block.offset..];
+        if !u.hull.prescribed {
+            let mut next = u.hull.clone();
+            next.linear = DVec3::from_slice(rates);
+            next.angular = DVec3::from_slice(&rates[3..]);
+            if direct[k] {
+                u.hull = next;
+            } else {
+                u.mechanical(next);
+            }
+        }
+        u.motion
+            .rates
+            .copy_from_slice(&layout.rates[block.axis..block.axis + u.commands.len()]);
+    }
+    Ok(())
+}

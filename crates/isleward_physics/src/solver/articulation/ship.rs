@@ -3,6 +3,9 @@ use super::{
     floating::Carrier,
 };
 
+mod group;
+pub use group::{GroupStep, RootStep, advance_group};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub id: u64,
@@ -45,6 +48,35 @@ fn angular(body: &Body, spin: DVec3) -> DVec3 {
 impl Ship {
     pub fn new(
         hull: Body,
+        rig: Articulation,
+        stamp: Stamp,
+        states: &[(u64, State)],
+    ) -> Result<Self, Error> {
+        if hull.prescribed {
+            return Err(Error::Base);
+        }
+        Self::build(hull, rig, stamp, states)
+    }
+
+    pub fn mounted(
+        base: Body,
+        rig: Articulation,
+        stamp: Stamp,
+        states: &[(u64, State)],
+    ) -> Result<Self, Error> {
+        if !base.prescribed || base.angular != DVec3::ZERO {
+            return Err(Error::Base);
+        }
+        Self::build(base, rig, stamp, states)
+    }
+
+    pub fn rigid(body: Body, stamp: Stamp) -> Result<Self, Error> {
+        let rig = Articulation::bare(body.id, super::LocalTree::default());
+        Self::build(body, rig, stamp, &[])
+    }
+
+    fn build(
+        hull: Body,
         mut rig: Articulation,
         stamp: Stamp,
         states: &[(u64, State)],
@@ -52,7 +84,7 @@ impl Ship {
         let m = hull.mass;
         let i = m.inertia;
         let scale = i.x_axis.x.max(i.y_axis.y).max(i.z_axis.z);
-        if hull.prescribed
+        if (hull.prescribed && hull.angular != DVec3::ZERO)
             || stamp.id != rig.root
             || hull.id != stamp.id
             || !hull.pose.rotation.is_normalized()
@@ -60,14 +92,15 @@ impl Ship {
             || !hull.linear.is_finite()
             || !hull.angular.is_finite()
             || !hull.gravity.is_finite()
-            || m.kg <= 0.
-            || !m.kg.is_finite()
-            || !i.is_finite()
-            || !i.abs_diff_eq(i.transpose(), 64. * f64::EPSILON * scale)
-            || i.x_axis.x <= 0.
-            || i.x_axis.cross(i.y_axis).z <= 0.
-            || i.determinant() <= 0.
-            || !i.inverse().is_finite()
+            || (!hull.prescribed
+                && (m.kg <= 0.
+                    || !m.kg.is_finite()
+                    || !i.is_finite()
+                    || !i.abs_diff_eq(i.transpose(), 64. * f64::EPSILON * scale)
+                    || i.x_axis.x <= 0.
+                    || i.x_axis.cross(i.y_axis).z <= 0.
+                    || i.determinant() <= 0.
+                    || !i.inverse().is_finite()))
         {
             return Err(Error::Base);
         }
@@ -244,6 +277,12 @@ impl Ship {
             });
         }
         let commands = self.rig.inputs(&commands)?;
+        if self.hull.prescribed {
+            let result = self.rig.step(&self.hull, &commands, self.hull.gravity)?;
+            self.hull.pose.translation += self.hull.linear * DT;
+            self.publish(due, &result.axes, None);
+            return Ok(result);
+        }
         let angles: Vec<_> = commands.iter().map(|cmd| cmd.state.angle).collect();
         let rates: Vec<_> = commands.iter().map(|cmd| cmd.state.speed).collect();
         let start = self.rig.frame(&angles);
@@ -299,13 +338,17 @@ impl Ship {
             point: hull.center(),
             impulse,
         });
-        for (cmd, a) in self.commands.iter_mut().zip(&step.axes) {
+        self.hull = hull;
+        self.publish(due, &step.axes, receipt);
+        Ok(step)
+    }
+
+    fn publish(&mut self, due: Stamp, axes: &[super::AxisStep], receipt: Option<Receipt>) {
+        for (cmd, a) in self.commands.iter_mut().zip(axes) {
             cmd.state = a.state;
         }
-        self.members = step.axes.iter().map(|a| a.member.clone()).collect();
-        self.hull = hull;
+        self.members = axes.iter().map(|a| a.member.clone()).collect();
         self.stamp = due;
         self.phase = Phase::Waiting(receipt);
-        Ok(step)
     }
 }

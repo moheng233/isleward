@@ -30,20 +30,22 @@ impl Events {
 }
 
 #[derive(Clone, Copy)]
-enum Source {
+pub(super) enum Source {
     Face(Constraint),
     Bound(usize),
 }
 
+#[derive(Clone)]
 pub(super) struct Row {
-    source: Source,
-    jac: Vec<DVec3>,
-    response: Vec<DVec3>,
-    normal: DVec3,
+    pub source: Source,
+    bias: DVec3,
+    pub jac: Vec<DVec3>,
+    pub response: Vec<DVec3>,
+    pub normal: DVec3,
     inverse_mass: f64,
     tangent: f64,
-    pressure: f64,
-    shear: DVec3,
+    pub pressure: f64,
+    pub shear: DVec3,
 }
 
 impl Row {
@@ -52,6 +54,16 @@ impl Row {
             .iter()
             .map(|row| row.iter().zip(&jac).map(|(&x, &j)| x * j).sum::<DVec3>())
             .collect();
+        Self::coupled(source, jac, normal, response, DVec3::ZERO)
+    }
+
+    pub fn coupled(
+        source: Source,
+        jac: Vec<DVec3>,
+        normal: DVec3,
+        response: Vec<DVec3>,
+        bias: DVec3,
+    ) -> Option<Self> {
         let inverse_mass: f64 = jac
             .iter()
             .zip(&response)
@@ -67,6 +79,7 @@ impl Row {
             .sum();
         Some(Self {
             source,
+            bias,
             jac,
             response,
             normal,
@@ -77,8 +90,13 @@ impl Row {
         })
     }
 
-    fn velocity(&self, w: &[f64]) -> DVec3 {
-        self.jac.iter().zip(w).map(|(j, &rate)| *j * rate).sum()
+    pub fn velocity(&self, w: &[f64]) -> DVec3 {
+        self.jac
+            .iter()
+            .zip(w)
+            .map(|(j, &rate)| *j * rate)
+            .sum::<DVec3>()
+            + self.bias
     }
 
     fn apply(&self, w: &mut [f64], j: DVec3) {
@@ -103,7 +121,7 @@ impl Row {
         self.shear = next;
     }
 
-    fn feasible(&self, w: &[f64]) -> bool {
+    pub fn feasible(&self, w: &[f64]) -> bool {
         let v = self.velocity(w);
         let normal = v.dot(self.normal);
         if (matches!(self.source, Source::Bound(_)) && normal < 0. && self.pressure == 0.)
@@ -123,7 +141,7 @@ impl Row {
 }
 
 impl Articulation {
-    fn bodies(&self, f: &Frame, w: &[f64]) -> Vec<Body> {
+    pub(super) fn bodies(&self, f: &Frame, w: &[f64]) -> Vec<Body> {
         let mut bodies = vec![Body {
             id: self.root,
             pose: Pose::IDENTITY,
@@ -154,7 +172,7 @@ impl Articulation {
         bodies
     }
 
-    fn rows(
+    pub(super) fn rows(
         &self,
         angles: &[f64],
         frame: &Frame,
@@ -249,11 +267,20 @@ impl System<'_> {
     }
 
     fn project(rows: &mut [Row], mass: &dynamics::Matrix, rates: &mut [f64]) -> Result<f64, Error> {
+        let initial = dynamics::energy(mass, rates);
+        Self::iterate(rows, rates)?;
+        let loss = initial - dynamics::energy(mass, rates);
+        if !loss.is_finite() || loss < -64. * f64::EPSILON * initial {
+            return Err(Error::UnsafeStep);
+        }
+        Ok(loss.max(0.))
+    }
+
+    pub(super) fn iterate(rows: &mut [Row], rates: &mut [f64]) -> Result<(), Error> {
         let feasible = |rows: &[Row], rates: &[f64]| rows.iter().all(|r| r.feasible(rates));
         if feasible(rows, rates) {
-            return Ok(0.);
+            return Ok(());
         }
-        let initial = dynamics::energy(mass, rates);
         let before = rates.to_vec();
         for _ in 0..SOLVER_ITERATIONS {
             for r in rows.iter_mut() {
@@ -291,11 +318,7 @@ impl System<'_> {
         if feasible(rows, &rest) {
             rates.copy_from_slice(&rest);
         }
-        let loss = initial - dynamics::energy(mass, rates);
-        if !feasible(rows, rates) || !loss.is_finite() || loss < -64. * f64::EPSILON * initial {
-            return Err(Error::UnsafeStep);
-        }
-        Ok(loss.max(0.))
+        feasible(rows, rates).then_some(()).ok_or(Error::UnsafeStep)
     }
 
     pub(super) fn record(

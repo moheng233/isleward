@@ -1,4 +1,4 @@
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use isleward_physics::{Body, Collider, DT, HZ, Mass, Pose, broad_phase::BroadPhase};
 use std::sync::Arc;
 
@@ -102,6 +102,49 @@ fn reversed_crates_on_translating_base() {
 fn light_bias_inside_support_remains_balanced() {
     // 增重 40% 后质心偏移 75/800 m，仍在支点半宽内。
     check_balance(seesaw(0.5, 1400.));
+}
+
+#[test]
+fn tilted_edge_contact_corrects_the_intersection_inside_the_projected_patch() {
+    let [_, mut plank, _, mut load] = seesaw(1., 1400.);
+    plank.pose = Pose {
+        translation: DVec3::new(
+            4.1018946623587425e-5,
+            2.385406957887909e-17,
+            0.06258186422507536,
+        ),
+        rotation: DQuat::from_xyzw(
+            4.215739204388181e-17,
+            0.00032749512275261257,
+            1.516236455388149e-17,
+            0.999999946373471,
+        ),
+    };
+    load.pose = Pose {
+        translation: DVec3::new(1.500418688880021, -4.998880553476969e-6, 0.6241031580354851),
+        rotation: DQuat::from_xyzw(
+            4.998880356881348e-6,
+            0.0003363924039673951,
+            -1.3416669250616808e-9,
+            0.9999999434075793,
+        ),
+    };
+    let gap = |a: &Body, b: &Body| {
+        let n = (b.pose.rotation * DVec3::X)
+            .cross(a.pose.rotation * DVec3::Y)
+            .normalize();
+        let low = b.pose.point(DVec3::new(0., -0.5, -0.5));
+        let high = a.pose.point(DVec3::new(2., 0., 0.0625));
+        (low - high).dot(n)
+    };
+    assert!((gap(&plank, &load) + 9.99e-6).abs() < 1e-12);
+    for i in 0..2 {
+        let mut bodies = [plank.clone(), load.clone()];
+        bodies.swap(0, i);
+        BroadPhase::default().step(&mut bodies, DT).unwrap();
+        let d = gap(&bodies[i], &bodies[1 - i]);
+        assert!(d.abs() <= 1e-10, "order={i} gap={d:e}");
+    }
 }
 
 #[test]

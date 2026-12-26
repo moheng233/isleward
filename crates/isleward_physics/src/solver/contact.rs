@@ -196,6 +196,55 @@ pub(super) fn separation(a: &Shape<'_>, b: &Shape<'_>) -> Plane {
     separating_axis(a, b, DVec3::ZERO)
 }
 
+#[test]
+fn sweep_preserves_axis_sign_and_feature_at_ties() {
+    use crate::{CELL, geometry::cell_colliders};
+    use glam::{DQuat, IVec3};
+    let mut leaves = vec![Collider::cuboid(DVec3::ZERO, DVec3::splat(CELL))];
+    leaves.extend(cell_colliders(
+        IVec3::ZERO,
+        voxel::Symbol::from_geometry(voxel::Shape::RampUpXPos as u8, 1),
+    ));
+    let source = |s| match s {
+        AxisSource::FirstFace => (0, DVec3::ZERO, DVec3::ZERO),
+        AxisSource::SecondFace => (1, DVec3::ZERO, DVec3::ZERO),
+        AxisSource::Edges(x, y) => (2, x, y),
+    };
+    for leaf in &leaves {
+        for other in &leaves {
+            for angle in [0., 1e-13, 1e-11, 1e-7, -0.3125, 1.25] {
+                for gap in [
+                    -CELL,
+                    -1e-9,
+                    -AXIS_TIE_DEPTH_M,
+                    0.,
+                    1e-10,
+                    RIGID_CONTACT_M,
+                    1.,
+                ] {
+                    for offset in [DVec3::Z, DVec3::X + DVec3::Z, -DVec3::ONE] {
+                        let a = Shape::new(Pose::IDENTITY, leaf);
+                        let b = Shape::new(
+                            Pose {
+                                rotation: DQuat::from_scaled_axis(DVec3::new(1., -2., 3.) * angle),
+                                translation: offset * (CELL + gap),
+                            },
+                            other,
+                        );
+                        for (x, y) in [(&a, &b), (&b, &a)] {
+                            let axis = separation(x, y);
+                            let reference = separating_axis(x, y, DVec3::ZERO);
+                            assert_eq!(axis.gap.to_bits(), reference.gap.to_bits());
+                            assert_eq!(axis.normal, reference.normal);
+                            assert_eq!(source(axis.source), source(reference.source));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn merge_supports<'a>(
     contacts: &mut Vec<Constraint>,
     bodies: &[Body],

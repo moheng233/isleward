@@ -296,11 +296,21 @@ fn plate(left: f64, right: f64, depth: f64) -> Collider {
 #[test]
 fn tick_6058_a_deck_seam_keeps_support_but_a_real_edge_does_not() {
     let edge = -5.3227485926344595 - 0.000155;
-    for seam in [false, true] {
-        let mut deck = vec![plate(edge, -4., 0.5)];
-        if seam {
-            deck.push(plate(-8., edge, 0.25));
-        }
+    let first = plate(edge, -4., 0.5);
+    let next = plate(-8., edge, 0.25);
+    let mut lower = next.clone();
+    lower.max.z = -0.00002;
+    for (name, seam, deck) in [
+        ("edge", false, vec![first.clone()]),
+        ("seam", true, vec![first.clone(), next.clone()]),
+        ("reversed", true, vec![next, first.clone()]),
+        (
+            "gap",
+            false,
+            vec![first.clone(), plate(-8., edge - 0.00025, 0.25)],
+        ),
+        ("step", false, vec![first, lower]),
+    ] {
         let mut ship = rig_on(deck);
         recorded_state(&ship);
         ship.begin(ship.stamp()).unwrap();
@@ -311,7 +321,7 @@ fn tick_6058_a_deck_seam_keeps_support_but_a_real_edge_does_not() {
             &mut BroadPhase::default(),
             true,
         )
-        .unwrap_or_else(|e| panic!("seam={seam} {e:?}"));
+        .unwrap_or_else(|e| panic!("{name} {e:?}"));
         let tip = ship.members()[1].pose.point(TIP);
         assert!(tip.x < edge - 0.0001, "{tip:?}");
         assert!(
@@ -334,7 +344,8 @@ fn tick_6058_a_deck_seam_keeps_support_but_a_real_edge_does_not() {
                     .any(|c| c.point.x < edge && c.normal_impulse > 0.)
             );
         } else {
-            assert!(tip.z < -1e-10, "{tip:?}");
+            assert!(tip.z < -1e-10, "{name} {tip:?}");
+            assert!(tip.x > edge - 0.00025 && tip.z > -0.00002, "{name} {tip:?}");
             assert!(step.contacts.iter().all(|c| c.time < 0.6 * DT));
         }
     }

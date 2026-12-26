@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod collision;
 mod travel;
+pub(super) use collision::project;
 
 #[derive(Debug)]
 pub struct RootStep {
@@ -154,13 +155,44 @@ impl<'a> Unit<'a> {
             let mut next = self.hull.clone();
             next.linear += r * (c.translation + k.linear);
             next.angular = r * k.angular;
-            self.mechanical(next);
+            self.react(next);
         }
         self.motion.rates.clone_from(&self.drive.rates);
         Ok(())
     }
 
+    fn coaxial(&self) -> bool {
+        let Some(first) = self.rig().nodes.first() else {
+            return false;
+        };
+        let axis = first.joint.mount.axis;
+        let aligned = |value: DVec3| axis.cross(value) == DVec3::ZERO;
+        let local = DMat3::from_quat(self.hull.pose.rotation).transpose() * self.hull.angular;
+        if !aligned(local) || !aligned(self.hull.mass.inertia * axis) {
+            return false;
+        }
+        let frame = self.rig().frame(&self.motion.angles);
+        self.rig().nodes.iter().enumerate().all(|(i, n)| {
+            let pose = frame.poses[i + 1];
+            let mass = n.joint.link.mass;
+            let r = DMat3::from_quat(pose.rotation);
+            aligned(frame.axes[i])
+                && aligned(frame.pivots[i] - self.hull.mass.center)
+                && aligned(pose.point(mass.center) - self.hull.mass.center)
+                && aligned(r * mass.inertia * r.transpose() * axis)
+        })
+    }
+
     fn mechanical(&mut self, next: Body) {
+        // 各质心和转动主轴共线时，自由转运没有陀螺反作用，重建角速度的舍入差不能生成回执。
+        if !self.hull.prescribed && self.coaxial() {
+            self.hull.pose = next.pose;
+            return;
+        }
+        self.react(next);
+    }
+
+    fn react(&mut self, next: Body) {
         if !self.hull.prescribed && !self.commands.is_empty() {
             self.deferred = self.deferred.plus(Load {
                 linear: (next.linear - self.hull.linear) * self.hull.mass.kg,
@@ -192,6 +224,22 @@ impl<'a> Unit<'a> {
     fn finish(mut self, out: &mut GroupStep) -> Result<Commit, Error> {
         let frame = self.rig().frame(&self.motion.angles);
         let origin = self.reference(DT);
+        let Phase::Ready(kicks) = &self.ship.phase else {
+            return Err(Error::Input);
+        };
+        // 投影已改变初速。各动件只把未变成自身动量的部分传给轴承，规定基座在试算归并后记一次。
+        for (slot, kick) in kicks.iter().enumerate() {
+            let mut load = kick.external;
+            if slot != 0 {
+                let arm = self.ship.members[slot - 1].center() - self.ship.hull.center();
+                load = load.shifted(arm);
+                self.loads[slot] =
+                    self.loads[slot].plus(load.plus(kick.applied.shifted(arm).opposite()));
+            } else {
+                self.loads[0] = self.loads[0].plus(load);
+            }
+            self.external = self.external.plus(load);
+        }
         let start = out.axes.len();
         for (i, member) in self.bodies(&frame).into_iter().skip(1).enumerate().rev() {
             let node = &self.rig().nodes[i];
@@ -237,6 +285,7 @@ impl<'a> Unit<'a> {
                 angular: spin(&self.hull) - spin(&self.ship.hull),
             }
             .plus(self.deferred.opposite())
+            .plus(kicks.first().map_or(Load::ZERO, |k| k.applied))
         };
         out.roots.push(RootStep {
             id: due.id,
@@ -340,7 +389,7 @@ pub fn advance_group(ships: &mut [Ship], drives: &[(u64, Drive)]) -> Result<Grou
     }
     let mut units = Vec::with_capacity(ships.len());
     for (index, ship) in ships.iter().enumerate() {
-        if !matches!(ship.phase, Phase::Ready)
+        if !matches!(ship.phase, Phase::Ready(_))
             || ship.stamp.tick != tick
             || ship.rig.slots.keys().any(|&id| !ids.insert(id))
         {

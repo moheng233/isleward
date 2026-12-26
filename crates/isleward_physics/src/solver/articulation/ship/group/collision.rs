@@ -1,5 +1,6 @@
 use super::{
-    DMat3, DVec3, Error, Frame, GroupStep, Load, Pose, Row, Source, System, Unit, dynamics,
+    Articulation, DMat3, DVec3, Error, Frame, GroupStep, Load, Pose, Row, Ship, Source, System,
+    Unit, dynamics,
 };
 use crate::{
     Body,
@@ -40,15 +41,14 @@ impl Block {
         (v, w)
     }
 
-    fn new(u: &Unit<'_>, f: &Frame, bodies: &[Body], rates: &mut Vec<f64>) -> Result<Self, Error> {
-        let offset = rates.len();
-        let root = &u.hull;
-        if !root.prescribed {
-            rates.extend(root.linear.to_array());
-            rates.extend(root.angular.to_array());
-        }
-        let axis = rates.len();
-        rates.extend(&u.motion.rates);
+    fn new(
+        rig: &Articulation,
+        f: &Frame,
+        root: &Body,
+        members: &[Body],
+        offset: usize,
+    ) -> Result<Self, Error> {
+        let axis = offset + if root.prescribed { 0 } else { 6 };
         let mut block = Self {
             offset,
             axis,
@@ -57,14 +57,14 @@ impl Block {
             pivots: f.pivots.iter().map(|&p| root.pose.point(p)).collect(),
             inverse: Vec::new(),
         };
-        let count = rates.len() - offset;
+        let count = axis - offset + members.len();
         let mut mass = vec![vec![0.; count]; count];
         // 用同一组列计算 M 和接触点速度，轴上的动件只贡献一次质量矩。
-        for (slot, b) in bodies.iter().enumerate() {
+        for (slot, b) in std::iter::once(root).chain(members).enumerate() {
             if b.prescribed {
                 continue;
             }
-            let (v, w) = block.jacobian(path(u, slot), b.center());
+            let (v, w) = block.jacobian(path(rig, slot), b.center());
             let r = DMat3::from_quat(b.pose.rotation);
             let inertia = r * b.mass.inertia * r.transpose();
             for i in 0..count {
@@ -79,8 +79,37 @@ impl Block {
     }
 }
 
-fn path<'a>(u: &Unit<'a>, slot: usize) -> &'a [usize] {
-    slot.checked_sub(1).map_or(&[], |i| &u.rig().nodes[i].path)
+fn path(rig: &Articulation, slot: usize) -> &[usize] {
+    slot.checked_sub(1).map_or(&[], |i| &rig.nodes[i].path)
+}
+
+pub(in super::super) struct Projection {
+    pub velocities: Vec<(DVec3, DVec3)>,
+    pub rates: Vec<f64>,
+}
+
+pub(in super::super) fn project(ship: &Ship, loads: &[Load]) -> Result<Projection, Error> {
+    let angles: Vec<_> = ship.commands.iter().map(|c| c.state.angle).collect();
+    let f = ship.rig.frame(&angles);
+    let block = Block::new(&ship.rig, &f, &ship.hull, &ship.members, 0)?;
+    let mut impulse = vec![0.; block.inverse.len()];
+    let jacobians: Vec<_> = std::iter::once(&ship.hull)
+        .chain(&ship.members)
+        .enumerate()
+        .map(|(slot, body)| {
+            let (v, w) = block.jacobian(path(&ship.rig, slot), body.center());
+            let load = loads[slot];
+            for ((total, a), b) in impulse.iter_mut().zip(&v).zip(&w) {
+                *total += a.dot(load.linear) + b.dot(load.angular);
+            }
+            (v, w)
+        })
+        .collect();
+    let mut rates = dynamics::apply(&block.inverse, &impulse);
+    let sum = |j: &[DVec3]| j.iter().zip(&rates).map(|(&a, &x)| x * a).sum();
+    let velocities = jacobians.iter().map(|(v, w)| (sum(v), sum(w))).collect();
+    rates.drain(..block.axis);
+    Ok(Projection { velocities, rates })
 }
 
 fn response(blocks: &[Block], jac: &[DVec3]) -> Vec<DVec3> {
@@ -115,7 +144,18 @@ impl<'a> Layout<'a> {
         for (k, u) in units.iter().enumerate() {
             let f = u.rig().frame(&u.motion.angles);
             let group = u.bodies(&f);
-            blocks.push(Block::new(u, &f, &group, &mut rates)?);
+            blocks.push(Block::new(
+                u.rig(),
+                &f,
+                &group[0],
+                &group[1..],
+                rates.len(),
+            )?);
+            if !u.hull.prescribed {
+                rates.extend(u.hull.linear.to_array());
+                rates.extend(u.hull.angular.to_array());
+            }
+            rates.extend(&u.motion.rates);
             for (slot, b) in group.into_iter().enumerate() {
                 owners.push((k, slot));
                 trees.push(u.rig().tree(slot));
@@ -245,7 +285,7 @@ impl<'a> Layout<'a> {
                 if u.hull.prescribed {
                     bias += sign * u.hull.linear;
                 }
-                let (v, _) = block.jacobian(path(u, part), c.point);
+                let (v, _) = block.jacobian(path(u.rig(), part), c.point);
                 for (x, y) in jac[block.offset..].iter_mut().zip(v) {
                     *x += sign * y;
                 }
@@ -517,7 +557,7 @@ pub(super) fn resolve(units: &mut [Unit<'_>], time: f64, out: &mut GroupStep) ->
             if direct[k] {
                 u.hull = next;
             } else {
-                u.mechanical(next);
+                u.react(next);
             }
         }
         u.motion

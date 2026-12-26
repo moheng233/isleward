@@ -21,9 +21,15 @@ pub struct Receipt {
     pub impulse: Load,
 }
 
+#[derive(Clone, Copy)]
+struct Kick {
+    external: Load,
+    applied: Load,
+}
+
 enum Phase {
     Waiting(Option<Receipt>),
-    Ready,
+    Ready(Vec<Kick>),
 }
 
 pub struct Ship {
@@ -38,6 +44,11 @@ pub struct Ship {
 fn spin(body: &Body) -> DVec3 {
     let q = body.pose.rotation;
     q * (body.mass.inertia * (q.conjugate() * body.angular))
+}
+
+fn angular_momentum(body: &Body, velocity: DVec3) -> DVec3 {
+    let r = glam::DMat3::from_quat(body.pose.rotation);
+    r * body.mass.inertia * r.transpose() * velocity
 }
 
 fn angular(body: &Body, spin: DVec3) -> DVec3 {
@@ -171,10 +182,96 @@ impl Ship {
         &self.members
     }
 
+    pub fn states(&self) -> impl Iterator<Item = (u64, State)> + '_ {
+        self.commands.iter().map(|c| (c.id, c.state))
+    }
+
+    pub fn apply_kicks(&mut self, kicks: &[(u64, DVec3, DVec3)]) -> Result<(), Error> {
+        if kicks.is_empty() {
+            return Ok(());
+        }
+        let mut loads = vec![Load::ZERO; 1 + self.members.len()];
+        for &(id, dv, dw) in kicks {
+            let &slot = self.rig.slots.get(&id).ok_or(Error::Input)?;
+            let body = if slot == 0 {
+                &self.hull
+            } else {
+                &self.members[slot - 1]
+            };
+            loads[slot] = loads[slot].plus(Load {
+                linear: body.mass.kg * dv,
+                angular: angular_momentum(body, dw),
+            });
+            if !loads[slot].is_finite() {
+                return Err(Error::Input);
+            }
+        }
+        if loads
+            .iter()
+            .all(|j| j.linear == DVec3::ZERO && j.angular == DVec3::ZERO)
+        {
+            return Ok(());
+        }
+        let mut projection = group::project(self, &loads)?;
+        let mut ledger = Vec::new();
+        for (slot, (body, (dv, dw))) in std::iter::once(&self.hull)
+            .chain(&self.members)
+            .zip(&mut projection.velocities)
+            .enumerate()
+        {
+            if let Phase::Ready(previous) = &self.phase {
+                let mut kick = Kick {
+                    external: loads[slot],
+                    applied: Load {
+                        linear: body.mass.kg * *dv,
+                        angular: angular_momentum(body, *dw),
+                    },
+                };
+                if let Some(old) = previous.get(slot) {
+                    kick.external = kick.external.plus(old.external);
+                    kick.applied = kick.applied.plus(old.applied);
+                }
+                if !kick.external.is_finite() || !kick.applied.is_finite() {
+                    return Err(Error::UnsafeStep);
+                }
+                ledger.push(kick);
+            }
+            *dv += body.linear;
+            *dw += body.angular;
+            if !dv.is_finite() || !dw.is_finite() {
+                return Err(Error::UnsafeStep);
+            }
+        }
+        for (cmd, rate) in self.commands.iter().zip(&mut projection.rates) {
+            *rate += cmd.state.speed;
+            if !rate.is_finite() {
+                return Err(Error::UnsafeStep);
+            }
+        }
+        // Waiting 的成员已含未交给船壳的反作用，只叠加增量，不用船壳的暂存速度重建成员。
+        for (body, (linear, angular)) in std::iter::once(&mut self.hull)
+            .chain(&mut self.members)
+            .zip(projection.velocities)
+        {
+            if body.linear != linear || body.angular != angular {
+                body.sleeping = false;
+            }
+            body.linear = linear;
+            body.angular = angular;
+        }
+        for (c, speed) in self.commands.iter_mut().zip(projection.rates) {
+            c.state.speed = speed;
+        }
+        if let Phase::Ready(entries) = &mut self.phase {
+            *entries = ledger;
+        }
+        Ok(())
+    }
+
     pub fn pending(&self) -> Option<&Receipt> {
         match &self.phase {
             Phase::Waiting(r) => r.as_ref(),
-            Phase::Ready => None,
+            Phase::Ready(_) => None,
         }
     }
 
@@ -251,13 +348,25 @@ impl Ship {
             self.hull.angular = w;
         }
         let received = pending.take();
-        self.phase = Phase::Ready;
+        self.phase = Phase::Ready(Vec::new());
         Ok(received)
     }
 
     pub fn advance(&mut self, drives: &[(u64, Drive)]) -> Result<Step, Error> {
-        if !matches!(self.phase, Phase::Ready) {
+        let Phase::Ready(entries) = &self.phase else {
             return Err(Error::Input);
+        };
+        if !entries.is_empty() {
+            let group = advance_group(std::slice::from_mut(self), drives)?;
+            return Ok(Step {
+                axes: group.axes,
+                on_root: group.roots[0]
+                    .on_root
+                    .shifted(self.hull.pose.rotation * self.hull.mass.center),
+                contacts: group.contacts,
+                limits: group.limits,
+                impact_j: group.impact_j,
+            });
         }
         let due = Stamp {
             tick: self.stamp.tick.checked_add(1).ok_or(Error::Input)?,

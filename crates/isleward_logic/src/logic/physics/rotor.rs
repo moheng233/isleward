@@ -10,6 +10,12 @@ use std::f64::consts::TAU;
 use std::sync::LazyLock;
 use voxel::Shape;
 
+mod diagnostic;
+#[cfg(test)]
+mod tests;
+
+use diagnostic::Stage;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RotorCommand {
     pub base: SpatialId,
@@ -336,8 +342,14 @@ impl LogicWorld {
     }
 
     pub(super) fn prepare_shafts(&mut self, bodies: &mut [Body]) -> Result<(), String> {
+        self.physics
+            .shafts
+            .receive(bodies, self.next_tick)
+            .inspect_err(|e| {
+                self.physics
+                    .log_failure(Stage::Receive(self.next_tick), bodies, e)
+            })?;
         let shafts = &mut self.physics.shafts;
-        shafts.receive(bodies, self.next_tick)?;
         if self.physics.rotors.axes.is_empty() {
             shafts.ships.clear();
             return Ok(());
@@ -348,7 +360,10 @@ impl LogicWorld {
                 .iter()
                 .any(|s| s.hull().gravity != bodies[slot(bodies, s.hull().id)].gravity)
         {
-            let ships = self.assemblies(bodies)?;
+            let ships = self.assemblies(bodies).inspect_err(|e| {
+                self.physics
+                    .log_failure(Stage::Assemble(self.next_tick), bodies, e)
+            })?;
             self.physics.shafts = Shafts {
                 ships,
                 changed: false,
@@ -384,7 +399,9 @@ impl Physics {
                 )
             })
             .collect();
-        self.shafts.project(bodies, true)?;
+        self.shafts
+            .project(bodies, true)
+            .inspect_err(|e| self.log_failure(Stage::Project, bodies, e))?;
         let attached: BTreeSet<_> = self
             .shafts
             .ships
@@ -404,7 +421,8 @@ impl Physics {
             &mut self.broad,
             self.contact_debug,
         )
-        .map_err(fail)?;
+        .map_err(fail)
+        .inspect_err(|e| self.log_failure(Stage::Advance, bodies, e))?;
         for b in loose {
             let i = slot(bodies, b.id);
             bodies[i] = b;
@@ -454,7 +472,9 @@ impl Physics {
         if self.shafts.is_empty() {
             return Ok(());
         }
-        self.shafts.project(bodies, false)?;
+        self.shafts
+            .project(bodies, false)
+            .inspect_err(|e| self.log_failure(Stage::Finish, bodies, e))?;
         self.shafts.copy_motion(bodies);
         let rotors = Arc::make_mut(&mut self.rotors);
         for (local, state) in self.shafts.ships.iter().flat_map(Ship::states) {

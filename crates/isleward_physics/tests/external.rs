@@ -95,7 +95,8 @@ fn hub(id: u64, p: DVec3, fixed: bool) -> Body {
 
 fn begin(ships: &mut [Ship]) {
     for s in ships {
-        assert!(s.begin(s.stamp()).unwrap().is_none());
+        let receipt = s.begin(s.stamp()).unwrap();
+        assert!(receipt.is_none(), "unexpected deferred response: {receipt:?}");
     }
 }
 
@@ -479,4 +480,118 @@ fn an_external_radial_extremum_requires_crossing_not_touching() {
             near(s.roots[0].external.angular.z, -4. * w);
         }
     }
+}
+
+#[test]
+fn prescribed_deck_advances_once_and_receives_both_independent_landings() {
+    for reverse in [false, true] {
+        let u = 12. * X - 1.5 * Y + 0.25 * Z;
+        let mut deck = body(1, -0.25 * Z, 5. * X + Y + 0.25 * Z, 1., true);
+        deck.linear = u;
+        let drop = |id, x: f64, speed: f64, t: f64| {
+            let mut b = hub(id, x * X + (0.25 + speed * t) * Z, false);
+            b.linear = u - speed * Z;
+            loose(b)
+        };
+        let mut ships = [
+            loose(deck),
+            drop(2, -3., 2., 0.75 * DT),
+            drop(3, 2., 4., DT / 4.),
+        ];
+        if reverse {
+            ships.reverse();
+        }
+        begin(&mut ships);
+        let s = advance_group(&mut ships, &[]).unwrap();
+        impulse(&s, 1, 2, 0.75 * DT, 12. * Z);
+        impulse(&s, 1, 3, DT / 4., 24. * Z);
+        near(s.impact_j, 60.);
+        assert!(s.contacts.windows(2).all(|p| p[0].time <= p[1].time));
+        vector(s.roots[0].external.linear, -36. * Z);
+        vector(s.roots[0].external.angular, 12. * Y);
+        vector(s.roots[0].on_root.linear, -36. * Z);
+        for ship in &ships {
+            vector(ship.hull().linear, u);
+            vector(ship.hull().angular, O);
+            let start = match ship.stamp().id {
+                1 => -0.25 * Z,
+                2 => -3. * X + 0.25 * Z,
+                _ => 2. * X + 0.25 * Z,
+            };
+            vector(ship.hull().center(), start + DT * u);
+        }
+        begin(&mut ships);
+        assert!(advance_group(&mut ships, &[]).unwrap().contacts.is_empty());
+    }
+}
+
+#[test]
+fn simultaneous_opposing_blade_hits_keep_the_couple_and_cancel_only_translation() {
+    for fixed in [false, true] {
+        for sign in [-1., 1.] {
+            let t = DT * 0.375;
+            let mut pair = [
+                rotor(hub(1, O, fixed), Z, blades(), -3. * t, 3.),
+                loose(body(
+                    3,
+                    sign * (2. * X + 0.25 * Y),
+                    DVec3::splat(0.25),
+                    2.,
+                    false,
+                )),
+                loose(body(
+                    4,
+                    -sign * (2. * X + 0.25 * Y),
+                    DVec3::splat(0.25),
+                    2.,
+                    false,
+                )),
+            ];
+            begin(&mut pair);
+            let s = advance_group(&mut pair, &[(2, OFF)]).unwrap();
+            let j = 6. / (2. * 4. / 4. + 0.5);
+            impulse(&s, 2, 3, t, sign * j * Y);
+            impulse(&s, 2, 4, t, -sign * j * Y);
+            vector(s.roots[0].external.linear, O);
+            vector(s.roots[0].external.angular, -4. * j * Z);
+            vector(pair[0].hull().linear, O);
+            vector(pair[0].hull().angular, O);
+            near(s.axes[0].state.speed, 3. - j);
+            near(s.impact_j, 6. * j);
+            begin(&mut pair);
+        }
+    }
+}
+
+#[test]
+fn a_replanned_impact_chain_transfers_momentum_to_a_previously_unreachable_group() {
+    let mut a = hub(1, O, false);
+    a.linear = 12. * X;
+    let mut ships = vec![loose(a)];
+    let mut p = 0.;
+    for id in 2..=5 {
+        p += 0.5 + 12. * DT * 0.2 / (id - 1) as f64;
+        ships.push(loose(hub(id, p * X, false)));
+    }
+    ships.reverse();
+    begin(&mut ships);
+    let s = advance_group(&mut ships, &[]).unwrap();
+    for ship in &ships {
+        vector(ship.hull().linear, 2.4 * X);
+        vector(ship.hull().angular, O);
+    }
+    for id in 1..5 {
+        let at = s
+            .contacts
+            .iter()
+            .filter(|c| (c.first, c.second) == (id, id + 1));
+        let first = at.clone().map(|c| c.time).fold(f64::INFINITY, f64::min);
+        near(first, id as f64 * DT / 5.);
+        near(
+            at.map(|c| c.normal_impulse).sum(),
+            6. * 2.4 * (5 - id) as f64,
+        );
+    }
+    near(s.impact_j, 0.5 * 6. * (144. - 5. * 2.4 * 2.4));
+    begin(&mut ships);
 }

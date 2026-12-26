@@ -126,13 +126,14 @@ impl Path<'_> {
         result
     }
 
-    fn first(&self, p: Pair, until: f64) -> Result<f64, Error> {
+    fn first(&self, p: Pair, until: f64) -> Result<Option<Crossing>, Error> {
         let left = Shape::new(Pose::IDENTITY, &self.left[p.ca]);
         let right = &self.right[p.cb];
         let bounds = Aabb::from(right);
         let tol = self.roundoff(p);
         let mut work = vec![(0., until)];
         let mut separated = 0.;
+        let mut witness = None;
         let mut visits = 0;
         while let Some((lo, hi)) = work.pop() {
             visits += 1;
@@ -145,6 +146,9 @@ impl Path<'_> {
             let pb = contact::separation(&left, &b);
             if pa.gap > 0. {
                 separated = lo;
+                if pa.gap > tol {
+                    witness.get_or_insert(lo);
+                }
             }
             // 同一固定轴两端间隙的线性插值，减 A t(Δt−t)/2，给出区间内所有点的下界。
             let safe = |axis| {
@@ -159,23 +163,25 @@ impl Path<'_> {
                 continue;
             }
             let mid = 0.5 * (lo + hi);
-            if mid == lo || mid == hi {
-                if pb.gap < -tol || pa.gap < -tol {
-                    return Ok(self.crossing(p, separated, hi));
-                }
-                return Err(Error::UnsafeStep);
-            }
-            if pb.gap < -tol
+            let exhausted = mid == lo || mid == hi;
+            let close = pb.gap < -tol
                 && pa.gap <= tol
                 && pa.gap >= -tol
-                && (hi - lo) * self.curvature(bounds, None).sqrt() <= tol
-            {
-                return Ok(self.crossing(p, separated, hi));
+                && (hi - lo) * self.curvature(bounds, None).sqrt() <= tol;
+            if close || (exhausted && pb.gap.min(pa.gap) < -tol) {
+                return Ok(Some(Crossing {
+                    pair: p,
+                    fraction: self.crossing(p, separated, hi),
+                    witness,
+                }));
+            }
+            if exhausted {
+                return Err(Error::UnsafeStep);
             }
             work.push((mid, hi));
             work.push((lo, mid));
         }
-        Ok(until)
+        Ok(None)
     }
 }
 
@@ -274,11 +280,7 @@ impl Articulation {
         Ok(())
     }
 
-    pub(super) fn interval(
-        &self,
-        start: &Motion,
-        end: &Motion,
-    ) -> Result<(f64, Option<Pair>), Error> {
+    fn interval(&self, start: &Motion, end: &Motion) -> Result<(f64, Option<Crossing>), Error> {
         let mut fraction: f64 = 1.;
         let mut hit = None;
         for (i, node) in self.nodes.iter().enumerate() {
@@ -291,10 +293,11 @@ impl Articulation {
             }
         }
         self.visit_pairs(&start.angles, &end.angles, |path, p| {
-            let t = path.first(p, fraction)?;
-            if t < fraction {
-                fraction = t;
-                hit = Some(p);
+            if let Some(crossing) = path.first(p, fraction)?
+                && crossing.fraction < fraction
+            {
+                fraction = crossing.fraction;
+                hit = Some(crossing);
             }
             Ok(())
         })?;
@@ -302,8 +305,15 @@ impl Articulation {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Crossing {
+    pair: Pair,
+    fraction: f64,
+    witness: Option<f64>,
+}
+
 enum Boundary {
-    Crossed(Vec<f64>, Option<Pair>),
+    Crossed(Vec<f64>, Option<Crossing>),
     Reversed(Motion, Vec<Row>),
 }
 
@@ -335,14 +345,17 @@ impl System<'_> {
             let mut guess = None;
             if let Some((next, supporting)) = self.drift(motion, dt, anchors) {
                 let (fraction, hit) = self.rig.interval(motion, &next)?;
-                // 起点已经贴合时，角度插值的穿面不等于重新积分后发生了新碰撞。
-                // 只有确认过分离才按间隙符号夹逼零点，否则仍由整段扫掠证明穿面。
+                // 重新积分会改变整条路径，必须在新路径上复验起点或中途的分离，才能按符号夹逼零间隙。
                 let witness = match &boundary {
-                    Some(Boundary::Crossed(_, Some(p))) => {
-                        let start = self.rig.relative(p.a, p.b, &motion.angles, &motion.angles);
-                        let end = self.rig.relative(p.a, p.b, &next.angles, &next.angles);
-                        (start.plane(*p, 0.).gap > start.roundoff(*p) && end.plane(*p, 0.).gap < 0.)
-                            .then_some(*p)
+                    Some(Boundary::Crossed(_, Some(c))) if hit.is_none() => {
+                        let p = c.pair;
+                        let path = self.rig.relative(p.a, p.b, &motion.angles, &next.angles);
+                        c.witness
+                            .filter(|&t| {
+                                path.plane(p, t).gap > path.roundoff(p)
+                                    && path.plane(p, 1.).gap < 0.
+                            })
+                            .map(|_| *c)
                     }
                     _ => None,
                 };

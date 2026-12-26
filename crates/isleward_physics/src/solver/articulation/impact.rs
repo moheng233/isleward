@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     Body, Mass, Pose,
-    solver::{Constraint, FRICTION, PENETRATION_M, contact, pair_contacts},
+    solver::{Constraint, FRICTION, PENETRATION_M, collect_patch, contact},
 };
 
 pub(super) struct Events {
@@ -194,7 +194,15 @@ impl Articulation {
                 return Err(Error::Interference);
             }
             if plane.gap <= path.roundoff(p) {
-                pair_contacts(bodies, p, left, right, None, &mut contacts);
+                collect_patch(
+                    bodies,
+                    p,
+                    left,
+                    right,
+                    None,
+                    &mut contacts,
+                    contact::touching,
+                );
             }
             Ok(())
         })?;

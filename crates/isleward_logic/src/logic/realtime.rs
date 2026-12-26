@@ -69,11 +69,26 @@ impl From<WorkshopControl> for Movement {
 #[derive(Default)]
 struct Controls {
     next: u64,
+    delay: Duration,
     movement: VecDeque<(u64, Movement)>,
     tractor: VecDeque<(u64, TractorInput)>,
 }
 
 impl Controls {
+    fn live_time(&self, elapsed: Duration) -> Duration {
+        // 当前截止线已过时，下一条线会随派发推迟，不能把新输入排进墙钟欠下的每一刻。
+        elapsed
+            .saturating_sub(self.delay)
+            .min(boundary(self.next + 1))
+    }
+
+    fn dispatch(&mut self, tick: u64, world: &mut LogicWorld, elapsed: Duration) -> Duration {
+        self.deliver(tick, world);
+        let next = boundary(self.next);
+        self.delay = self.delay.max(elapsed.saturating_sub(next));
+        next + self.delay
+    }
+
     fn release(&mut self, elapsed: Duration) -> Result<(), String> {
         self.tool(elapsed, TractorInput::Release)?;
         self.record(
@@ -205,8 +220,8 @@ impl<S> Realtime<S> {
         let worker = thread::spawn(move || {
             let mut deferred = None;
             let mut commands = Vec::new();
+            let mut deadline = epoch;
             loop {
-                let deadline = epoch + boundary(world.next_tick() - first);
                 while let Some(wait) = deadline.checked_duration_since(Instant::now()) {
                     thread::park_timeout(wait);
                 }
@@ -224,10 +239,12 @@ impl<S> Realtime<S> {
                     }
                     commands.push(command);
                 }
-                inputs
-                    .lock()
-                    .unwrap()
-                    .deliver(world.next_tick() - first, &mut world);
+                deadline = epoch
+                    + inputs.lock().unwrap().dispatch(
+                        world.next_tick() - first,
+                        &mut world,
+                        epoch.elapsed(),
+                    );
                 world.set_contact_debug(debug_enabled.load(Ordering::Relaxed));
                 let report = world.step_commands(commands.drain(..))?;
                 let snapshot = project(&world)?;
@@ -285,10 +302,9 @@ impl<S> Realtime<S> {
         if !input.input.movement.direction.is_finite() {
             return Err("invalid movement direction".into());
         }
-        self.controls
-            .lock()
-            .unwrap()
-            .record(self.epoch.elapsed(), input)
+        let mut controls = self.controls.lock().unwrap();
+        let at = controls.live_time(self.epoch.elapsed());
+        controls.record(at, input)
     }
 
     pub fn set_contact_debug(&self, enabled: bool) {
@@ -296,15 +312,15 @@ impl<S> Realtime<S> {
     }
 
     pub fn release_control(&self) -> Result<(), String> {
-        self.controls.lock().unwrap().release(self.epoch.elapsed())
+        let mut controls = self.controls.lock().unwrap();
+        let at = controls.live_time(self.epoch.elapsed());
+        controls.release(at)
     }
 
     pub fn tractor(&self, input: TractorInput) -> Result<u64, String> {
-        let tick = self
-            .controls
-            .lock()
-            .unwrap()
-            .tool(self.epoch.elapsed(), input)?;
+        let mut controls = self.controls.lock().unwrap();
+        let at = controls.live_time(self.epoch.elapsed());
+        let tick = controls.tool(at, input)?;
         Ok(self.first + tick)
     }
 
@@ -518,6 +534,30 @@ mod tests {
             controls.tractor.pop_front(),
             Some((6, TractorInput::Release))
         );
+    }
+
+    #[test]
+    fn sustained_overload_preserves_the_cutoff_and_recovers_fixed_cadence() {
+        let mut controls = Controls::default();
+        let mut world = LogicWorld::default();
+        let mut deadline = Duration::ZERO;
+        for tick in 0..120 {
+            let late = deadline + Duration::from_millis(50);
+            assert_eq!(controls.target_tick(controls.live_time(deadline)), tick);
+            let at = controls.live_time(late);
+            assert_eq!(controls.tool(at, TractorInput::Release), Ok(tick + 1));
+            controls.release(at).unwrap();
+            deadline = controls.dispatch(tick, &mut world, late);
+            assert_eq!(deadline, late);
+            assert_eq!(controls.movement.len(), 1);
+            assert_eq!(controls.tractor.len(), 1);
+        }
+        let resumed = deadline;
+        for tick in 120..180 {
+            deadline = controls.dispatch(tick, &mut world, deadline);
+        }
+        assert_eq!(deadline - resumed, Duration::from_secs(1));
+        assert!(controls.movement.is_empty() && controls.tractor.is_empty());
     }
 
     #[test]

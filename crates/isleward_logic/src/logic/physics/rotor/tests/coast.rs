@@ -1,4 +1,5 @@
 use super::*;
+use glam::{DMat2, DVec2};
 
 const SHOULDER: State = State {
     angle: 0.19312794460285565,
@@ -164,5 +165,122 @@ fn tick_6058_unpowered_arms_advance_above_the_same_deck_surface() {
                 .all(|a| a.consumed_j == 0. && a.motor_impulse == 0.)
         );
         assert!(ship.members()[1].pose.point(TIP).z >= -1e-10);
+    }
+}
+
+const BASE: DVec3 = DVec3::new(-31. * CELL, -4. * CELL, 17. * CELL);
+
+// 用两梁的绝对角速写平面动能，独立于求解器的相对轴坐标。
+fn planar(ship: &Ship) -> (DMat2, DVec2, DVec2, DVec2) {
+    let [a, b] = ship.members() else { panic!() };
+    let elbow = b.pose.point(HUB);
+    let tangent = |r: DVec3| DVec2::new(-r.z, r.x);
+    let arm = tangent(elbow - BASE);
+    let ca = tangent(a.center() - BASE);
+    let cb = tangent(b.center() - elbow);
+    let spin = |body: &Body| {
+        let axis = body.pose.rotation.conjugate() * DVec3::Y;
+        axis.dot(body.mass.inertia * axis)
+    };
+    let cross = b.mass.kg * arm.dot(cb);
+    let mass = DMat2::from_cols(
+        DVec2::new(
+            spin(a) + a.mass.kg * ca.length_squared() + b.mass.kg * arm.length_squared(),
+            cross,
+        ),
+        DVec2::new(cross, spin(b) + b.mass.kg * cb.length_squared()),
+    );
+    let tip = tangent(b.pose.point(TIP) - elbow);
+    (
+        mass,
+        DVec2::new(-a.angular.y, -b.angular.y),
+        DVec2::new(arm.x, tip.x),
+        DVec2::new(arm.y, tip.y),
+    )
+}
+
+#[test]
+fn tick_6058_slides_then_supports_both_unpowered_arms() {
+    for (min, max) in [
+        ([-64., -32., -4.], [-32., 0., 0.]),
+        ([-72., -64., -4.], [72., 72., 0.]),
+    ] {
+        let mut ship = rig(Collider::cuboid(
+            DVec3::from_array(min) * CELL,
+            DVec3::from_array(max) * CELL,
+        ));
+        let mut broad = BroadPhase::default();
+        for tick in 6058..6298 {
+            assert_eq!(ship.stamp().tick, tick);
+            assert!(ship.begin(ship.stamp()).unwrap().is_none());
+            let (mass, w, x, z) = planar(&ship);
+            let [a, b] = ship.members() else { panic!() };
+            let elbow = b.pose.point(HUB);
+            let applied = -9.81
+                * DT
+                * DVec2::new(
+                    a.mass.kg * (a.center().x - BASE.x) + b.mass.kg * (elbow.x - BASE.x),
+                    b.mass.kg * (b.center().x - elbow.x),
+                );
+            let momentum = mass * w + applied;
+            let free = mass.inverse() * momentum;
+            let (step, _) = advance_mixed(
+                std::slice::from_mut(&mut ship),
+                &[(10, UNPOWERED), (11, UNPOWERED)],
+                &mut [],
+                &mut broad,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("tick={tick} {e:?}"));
+            let (end, speed, _, _) = planar(&ship);
+            let tip = ship.members()[1].pose.point(TIP);
+            assert!(tip.z >= -1e-10, "{tick} {tip:?}");
+            assert!(
+                step.axes
+                    .iter()
+                    .all(|a| a.consumed_j == 0. && a.motor_impulse == 0.)
+            );
+            let mut total = momentum.element_sum();
+            let mut initial = DVec3::ZERO;
+            for c in &step.contacts {
+                assert_eq!((c.first, c.second), (1, 11));
+                assert!(c.normal.abs_diff_eq(DVec3::Z, 1e-12));
+                assert!(
+                    c.normal_impulse > 0.
+                        && c.friction_impulse.length() <= 0.65 * c.normal_impulse + 1e-12
+                );
+                let j = c.normal * c.normal_impulse + c.friction_impulse;
+                total -= (c.point - BASE).cross(j).y;
+                if c.time == 0. {
+                    initial += j;
+                }
+            }
+            if tick == 6058 {
+                let response = mass.inverse() * (z + 0.65 * x);
+                let pressure = -z.dot(free) / z.dot(response);
+                assert!(pressure > 0. && x.dot(free + pressure * response) < 0.);
+                let expected = pressure * DVec3::new(0.65, 0., 1.);
+                assert!(
+                    initial.abs_diff_eq(expected, 1e-10),
+                    "{initial:?} {expected:?}"
+                );
+                assert!(speed.x < 0. && tip.z.abs() < 1e-10);
+            }
+            let balance = (end * speed).element_sum() - total;
+            let loss = 0.5 * (momentum.dot(free) - speed.dot(end * speed));
+            assert!(balance.abs() < 1e-10, "{tick} {balance}");
+            assert!(
+                step.impact_j >= 0. && (loss - step.impact_j).abs() < 1e-10,
+                "{tick} {loss} {}",
+                step.impact_j
+            );
+            if tick >= 6060 {
+                // 两轴均静止时，两力矩平衡唯一确定甲板合力，且该解必须在静摩擦锥内。
+                let force = DMat2::from_cols(x, z).inverse() * -momentum;
+                assert!(force.x.abs() < 0.65 * force.y);
+                assert!(speed.length() < 1e-12 && tip.z.abs() < 1e-10);
+                assert!(initial.abs_diff_eq(DVec3::new(force.x, 0., force.y), 1e-10));
+            }
+        }
     }
 }

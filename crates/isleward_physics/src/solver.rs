@@ -292,10 +292,11 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
     };
     let mut time = 0.;
     let mut hit = f64::INFINITY;
+    let mut arrival = None;
     for _ in 0..64 {
-        let sa = left.at(time);
-        let sb = right.at(time);
-        let plane = separation(&sa, &sb);
+        let plane = arrival
+            .take()
+            .unwrap_or_else(|| separation(&left.at(time), &right.at(time)));
         if plane.gap <= RIGID_CONTACT_M {
             if time > 0. {
                 return refine_arrival(
@@ -323,9 +324,9 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
                 }
             };
             return if a.prescribed {
-                vertex_transition(&left, &sa, &right, n, limit)
+                vertex_transition(&left, &left.at(0.), &right, n, limit)
             } else if b.prescribed {
-                vertex_transition(&right, &sb, &left, -n, limit)
+                vertex_transition(&right, &right.at(0.), &left, -n, limit)
             } else {
                 limit
             };
@@ -360,19 +361,25 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
                     let end = separation(&end_a, &end_b);
                     if end.gap < 0. {
                         hit = time + h;
-                    }
-                    let delta = end.normal - n;
-                    let bending = accel.max(curvature(end.normal)) * h * h * 0.125;
-                    let turning = (delta.dot(relative).abs() + delta.length() * spin) * h * 0.25;
-                    if plane.gap.min(end.gap) > CCD_RESERVE_M + bending + turning {
-                        advance = h;
-                        break;
+                    } else if end.gap > threshold {
+                        let delta = end.normal - n;
+                        let bending = accel.max(curvature(end.normal)) * h * h * 0.125;
+                        let turning =
+                            (delta.dot(relative).abs() + delta.length() * spin) * h * 0.25;
+                        if plane.gap.min(end.gap) > CCD_RESERVE_M + bending + turning {
+                            advance = h;
+                            arrival = Some(end);
+                            break;
+                        }
                     }
                 }
                 h *= 0.5;
             }
         }
         time += advance;
+        if time == horizon {
+            return horizon;
+        }
     }
     // 只推进已证明无碰撞的部分，下一轮重新建立候选。
     time

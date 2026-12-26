@@ -193,7 +193,24 @@ pub(super) struct Plane {
 }
 
 pub(super) fn separation(a: &Shape<'_>, b: &Shape<'_>) -> Plane {
-    separating_axis(a, b, DVec3::ZERO)
+    // 扫掠没有闭合方向偏好。并列间隙保留遍历到的第一个轴及其符号。
+    let mut best = Plane {
+        gap: f64::NEG_INFINITY,
+        normal: DVec3::ZERO,
+        source: AxisSource::FirstFace,
+    };
+    axes(a, b, |forward, reverse, axis, source| {
+        let backwards = reverse > forward;
+        let gap = if backwards { reverse } else { forward };
+        if gap > best.gap {
+            best = Plane {
+                gap,
+                normal: if backwards { -axis } else { axis },
+                source,
+            };
+        }
+    });
+    best
 }
 
 #[test]
@@ -471,7 +488,6 @@ pub(super) fn contact_plane(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Pla
 }
 
 fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
-    let origin = a.pose.translation;
     let mut best = Plane {
         gap: f64::NEG_INFINITY,
         normal: DVec3::ZERO,
@@ -495,6 +511,15 @@ fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
             };
         }
     };
+    axes(a, b, |forward, reverse, axis, source| {
+        consider(forward, axis, source);
+        consider(reverse, -axis, source);
+    });
+    best
+}
+
+fn axes(a: &Shape<'_>, b: &Shape<'_>, mut visit: impl FnMut(f64, f64, DVec3, AxisSource)) {
+    let origin = a.pose.translation;
     let mut test = |axis: DVec3, source| {
         let len = axis.length_squared();
         if len < AXIS_MIN_LENGTH_SQ {
@@ -503,13 +528,11 @@ fn separating_axis(a: &Shape<'_>, b: &Shape<'_>, closing: DVec3) -> Plane {
         let axis = axis / len.sqrt();
         let (amin, amax) = a.project(axis, origin);
         let (bmin, bmax) = b.project(axis, origin);
-        consider(bmin - amax, axis, source);
-        consider(amin - bmax, -axis, source);
+        visit(bmin - amax, amin - bmax, axis, source);
     };
     a.normals(|n| test(n, AxisSource::FirstFace));
     b.normals(|n| test(n, AxisSource::SecondFace));
     a.edges(|ea| b.edges(|eb| test(ea.cross(eb), AxisSource::Edges(ea, eb))));
-    best
 }
 
 fn convex_hull(mut points: Vec<DVec2>) -> Vec<DVec2> {

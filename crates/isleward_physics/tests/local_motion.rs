@@ -199,6 +199,23 @@ fn fixed_stack_skips_the_solver_but_preserves_warm_start_and_wakes_on_any_change
 }
 
 #[test]
+fn last_instant_impact_rechecks_the_whole_stack_but_not_the_other_stack() {
+    let mut bodies = four_layers();
+    let mut replay = Replay::settled(&mut bodies);
+    let mut striker = block(81, DVec3::new(-2., 0., 5. + 5e-9), DVec3::ONE, 1000.);
+    striker.linear = -30. * DVec3::Z;
+    striker.gravity = DVec3::ZERO;
+    bodies.push(striker);
+    let log = replay.step(&mut bodies);
+    assert_eq!(log.substeps.len(), 2);
+    assert_eq!(contacts(&log, 6, 81).next().unwrap().time, DT);
+    assert!(contacts(&log, 0, 1).any(|c| c.time == DT && c.normal_impulse > 0.));
+    let work = replay.live.island_stats();
+    assert_eq!(work.fixed_rows, 32);
+    assert_eq!(work.cached_end_pairs, 4);
+}
+
+#[test]
 fn resting_rows_require_a_fixed_point_and_rejoin_the_active_set_before_impact() {
     let mut bodies = stacks(&[-4., -2., 2., 4.]);
     let mut replay = Replay::settled(&mut bodies);

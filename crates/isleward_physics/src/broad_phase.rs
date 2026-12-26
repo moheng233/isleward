@@ -42,6 +42,7 @@ pub struct IslandStats {
     pub tasks: usize,
     pub restored_rows: usize,
     pub fixed_rows: usize,
+    pub cached_end_pairs: usize,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]

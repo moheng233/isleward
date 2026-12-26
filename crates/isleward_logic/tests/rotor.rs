@@ -594,6 +594,156 @@ fn a_fast_loose_box_hits_the_head_and_transmits_the_whole_impulse_once() {
 }
 
 #[test]
+fn loose_payloads_land_on_the_real_disk_and_remain_separate_under_drive() {
+    let mut failed = Vec::new();
+    for rpm in [0, 15, -30] {
+        for (size, dx, yaw) in [
+            (2, 0., 0.),
+            (4, 0., 0.3),
+            (5, 0.04, -0.5),
+            (8, 0., 0.),
+            (8, 0.08, 0.2),
+            (12, -0.06, 0.1),
+        ] {
+            let (mut w, island) = deck();
+            commit(
+                &mut w,
+                install(island, IVec3::new(3, 3, 0), Orientation::default()),
+            );
+            let r = rotor(&w, island);
+            w.step_commands([drive(r, rpm != 0, rpm)]).unwrap().accepted[0]
+                .as_ref()
+                .unwrap();
+            w.advance_before(w.next_tick() + 16).unwrap();
+            let rotation = DQuat::from_rotation_z(yaw);
+            let half = 0.5 * f64::from(size) * CELL;
+            let foot = DVec3::new(4. * CELL + dx, 4. * CELL, 3. * CELL);
+            let pose = Pose {
+                translation: foot + DVec3::Z - rotation * DVec3::new(half, half, 0.),
+                rotation,
+            };
+            let id = w
+                .spawn_rigid(slab(IVec3::splat(size)), pose, DVec3::ZERO)
+                .unwrap();
+            let mass = 1000. * (half * 2.).powi(3);
+            let mut peak = 0_f64;
+            for tick in 1..=180 {
+                let case = (rpm, size, dx, yaw, tick);
+                if let Err(e) = w.step([]) {
+                    failed.push((case, e));
+                    break;
+                }
+                let s = w.snapshot(id).unwrap();
+                let axis = rotor(&w, island);
+                assert_eq!(axis.head, r.head);
+                assert!(s.rotor_head().is_none() && s.free_mass.is_some());
+                assert!(s.linear.is_finite() && s.angular.is_finite() && axis.load_n.is_finite());
+                let bottom = s.pose.point(DVec3::new(half, half, 0.));
+                let t = f64::from(tick);
+                let fall = (1. - 0.5 * 9.81 * DT * DT * t * (t + 1.)).max(0.);
+                assert!(
+                    (bottom.z - foot.z - fall).abs() <= 1e-5,
+                    "{case:?} {bottom:?}"
+                );
+                vector(s.pose.rotation * DVec3::Z, DVec3::Z);
+                if rpm == 0 || dx == 0. {
+                    near(bottom.x, foot.x);
+                    near(bottom.y, foot.y);
+                }
+                if rpm == 0 && fall == 0. {
+                    vector(s.linear, DVec3::ZERO);
+                    vector(s.angular, DVec3::ZERO);
+                    if tick >= 29 {
+                        near(axis.load_n, r.load_n + mass * 9.81);
+                    }
+                }
+                peak = peak.max(axis.load_n);
+                if tick == 180 {
+                    assert!(peak > r.load_n + mass * 4. / DT, "{case:?} {peak}");
+                    if rpm != 0 {
+                        assert!(s.angular.z * f64::from(rpm) > 0., "{case:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn loose_boxes_striking_the_disk_obliquely_transfer_load_and_cannot_pass_through() {
+    use isleward_physics::{Collider, geometry::cell_colliders, solver::overlaps};
+    let mut failures = vec![];
+    for rpm in [0, 15, -30] {
+        for size in [2, 4, 8] {
+            for (roll, pitch, x, speed) in [
+                (0., 0., 0.14, 0.5),
+                (0., 0.05, 0., 0.),
+                (-0.18, 0.31, 0.04, 0.25),
+                (0.4, 0.12, -0.05, -0.5),
+            ] {
+                let (mut w, base) = deck();
+                commit(
+                    &mut w,
+                    install(base, IVec3::new(15, 3, 0), Orientation::default()),
+                );
+                let axis = rotor(&w, base);
+                w.step_commands([drive(axis, rpm != 0, rpm)])
+                    .unwrap()
+                    .accepted[0]
+                    .as_ref()
+                    .unwrap();
+                let head = w.snapshot(axis.head).unwrap();
+                let surface: Vec<_> = (0..4)
+                    .flat_map(|x| (0..4).map(move |y| IVec3::new(x, y, 0)))
+                    .flat_map(|c| cell_colliders(c, head.voxels.symbol_at(c)))
+                    .collect();
+                let cargo = Collider::cuboid(DVec3::ZERO, DVec3::splat(f64::from(size) * CELL));
+                let q = DQuat::from_rotation_z(0.37)
+                    * DQuat::from_rotation_y(pitch)
+                    * DQuat::from_rotation_x(roll);
+                let p = DVec3::new(2. + x - speed * 0.27, 0.5, 1.125 + cargo.max.z * 0.5);
+                let pose = Pose {
+                    translation: p - q * (cargo.max * 0.5),
+                    rotation: q,
+                };
+                let id = w
+                    .spawn_rigid(slab(IVec3::splat(size)), pose, DVec3::new(speed, 0., -1.5))
+                    .unwrap();
+                let mut hit = false;
+                for tick in 1..=180 {
+                    let case = (rpm, size, roll, pitch, x, speed, tick);
+                    if let Err(error) = w.step([]) {
+                        failures.push((case, error));
+                        break;
+                    }
+                    let b = w.snapshot(id).unwrap();
+                    let disk = w.snapshot(axis.head).unwrap();
+                    let load = disk.rotor_head().unwrap();
+                    hit |= load.load_n > axis.load_n + 1.;
+                    assert!(
+                        b.linear.is_finite()
+                            && b.angular.is_finite()
+                            && b.pose.translation.is_finite()
+                    );
+                    assert!(
+                        surface
+                            .iter()
+                            .all(|c| !overlaps(disk.pose, c, b.pose, &cargo)),
+                        "{case:?}"
+                    );
+                    if tick == 180 {
+                        assert!(hit, "no bearing reaction {case:?}");
+                        assert!(b.free_mass.is_some() && b.rotor_head().is_none());
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn cutting_the_post_moves_the_spinning_joint_and_its_control_address_to_the_falling_fragment() {
     let mut world = LogicWorld::default();
     let base = world

@@ -79,6 +79,40 @@ fn render_cadence_does_not_change_motor_or_cargo_motion() {
 }
 
 #[test]
+fn default_view_keeps_the_bench_and_falling_cargo_clear_of_controls() {
+    use super::{DVec3, PhysicalSize, display};
+    let mut panel = Console::new().unwrap();
+    for (width, height) in [(800, 600), (1280, 800), (1366, 640), (2560, 1440)] {
+        let size = PhysicalSize::new(width, height);
+        panel.frame(size);
+        let scale = display::scale(size);
+        let vp = panel.camera.view_projection().unwrap();
+        let diagonal = std::f64::consts::SQRT_2;
+        for (r, heights) in [
+            (2., [-0.25, 0.]),
+            (diagonal, [0.75, 1.]),
+            (0.375 * diagonal, [1., 2.125]),
+        ] {
+            for x in [-r, r] {
+                for y in [-r, r] {
+                    for z in heights {
+                        let p = DVec3::new(2. + x, 2. + y, z);
+                        let ndc = vp.project_point3(p - panel.camera.position);
+                        let u = (1. + ndc.x) * 0.5 * width as f64 / scale;
+                        let v = (1. + ndc.y) * 0.5 * height as f64 / scale;
+                        assert!((18.0..width as f64 / scale - display::PANEL - 34.).contains(&u));
+                        assert!(
+                            (112.0..height as f64 / scale - 100.).contains(&v),
+                            "{width}x{height}, {p:?}, {v} from bottom"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn labels_fit_the_shipped_font() {
     use bootstarp_ui::iced_wgpu::graphics::text::cosmic_text::skrifa::{FontRef, MetadataProvider};
     let font = FontRef::new(super::display::FONT).unwrap();

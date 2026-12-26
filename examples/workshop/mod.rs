@@ -40,6 +40,7 @@ mod fittings;
 mod forest;
 mod gravity;
 mod inspector;
+mod mechanisms;
 mod overlay;
 mod panel;
 mod performance;
@@ -47,12 +48,13 @@ mod physics_replay;
 mod tree;
 mod weld;
 
-const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--mechanisms | --capture-mechanisms NEW_DIRECTORY | --tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
 
 enum Mode {
     WindowCheck,
     Capture(audit::Capture, PathBuf),
     Physics(PathBuf),
+    Mechanisms(Option<PathBuf>),
     Tree(Option<PathBuf>, Vec<String>),
 }
 
@@ -96,6 +98,10 @@ fn parse_args(
             mode = Some(Mode::WindowCheck);
             continue;
         }
+        if name == "--mechanisms" {
+            mode = Some(Mode::Mechanisms(None));
+            continue;
+        }
         if name == "--capture-physics" {
             let dir = args.next().ok_or_else(usage)?;
             if dir.to_string_lossy().starts_with("--") {
@@ -114,6 +120,10 @@ fn parse_args(
         }
         if name == "--capture-tree" {
             mode = Some(Mode::Tree(Some(dir.into()), Vec::new()));
+            continue;
+        }
+        if name == "--capture-mechanisms" {
+            mode = Some(Mode::Mechanisms(Some(dir.into())));
             continue;
         }
         let capture = match name {
@@ -152,6 +162,7 @@ pub fn run() -> GameResult {
     let planted = match mode {
         Some(Mode::Capture(capture, dir)) => return audit::run(&dir, capture, aa),
         Some(Mode::Physics(dir)) => return physics_replay::run(&dir, aa),
+        Some(Mode::Mechanisms(dir)) => return mechanisms::run(dir.as_deref(), aa),
         Some(Mode::Tree(dir, overrides)) => {
             let planted = tree::Planted::load(tree::Planting::CloseUp(&overrides))
                 .map_err(BootError::Config)?;
@@ -1321,6 +1332,10 @@ mod tests {
         let (mode, aa) = parse(&["--capture-physics", "physics", "--aa", "fxaa"]).unwrap();
         assert_eq!(aa, AntiAliasing::Fxaa);
         assert!(matches!(mode, Some(Mode::Physics(dir)) if dir == Path::new("physics")));
+        let (mode, _) = parse(&["--mechanisms"]).unwrap();
+        assert!(matches!(mode, Some(Mode::Mechanisms(None))));
+        let (mode, _) = parse(&["--capture-mechanisms", "rig"]).unwrap();
+        assert!(matches!(mode, Some(Mode::Mechanisms(Some(dir))) if dir == Path::new("rig")));
 
         for flag in [
             "--capture-dir",
@@ -1355,6 +1370,9 @@ mod tests {
             &["--tree", "--set", "seed"],
             &["--capture-tree", "--tree"],
             &["--tree", "--window-check"],
+            &["--tree", "--mechanisms"],
+            &["--capture-mechanisms", "--mechanisms"],
+            &["--mechanisms", "--capture-mechanisms", "rig"],
             &["--aa"],
             &["--aa", "bad"],
             &["--aa", "smaa", "--aa", "fxaa"],

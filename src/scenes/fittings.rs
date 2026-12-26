@@ -124,8 +124,10 @@ fn rotor_preview_adds_the_disk_and_its_index_to_the_fixed_seat() {
         assert!((*p - *q - DVec3::Z).length() < 1e-6);
         assert!(q.z > 0. && q.z < 1.01);
     }
-    for indices in assembled.indices.chunks_exact(3) {
-        let [i, j, k] = [indices[0], indices[1], indices[2]].map(|x| x as usize);
+    let (faces, tail) = assembled.indices.as_chunks::<3>();
+    assert!(!faces.is_empty() && tail.is_empty());
+    for face in faces {
+        let [i, j, k] = face.map(|x| x as usize);
         let n = DVec3::from(assembled.vertices[i].normal.map(f64::from));
         assert!((p[j] - p[i]).cross(p[k] - p[i]).dot(n) > 0.);
     }

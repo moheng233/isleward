@@ -51,6 +51,12 @@ pub struct Load {
     pub angular: DVec3,
 }
 
+impl Load {
+    fn is_finite(self) -> bool {
+        self.linear.is_finite() && self.angular.is_finite()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Energy {
     pub consumed_j: f64,
@@ -174,6 +180,7 @@ impl Revolute {
         }
         let m = link.mass;
         let i = m.inertia;
+        let moment_scale = i.x_axis.x.max(i.y_axis.y).max(i.z_axis.z);
         let local_pivot = link.rest.local(mount.pivot);
         let axis = link.rest.rotation.conjugate() * mount.axis;
         let inertia =
@@ -186,6 +193,7 @@ impl Revolute {
             || m.kg <= 0.
             || !m.center.is_finite()
             || !i.is_finite()
+            || !i.abs_diff_eq(i.transpose(), 64. * f64::EPSILON * moment_scale)
             || i.x_axis.x <= 0.
             || i.x_axis.cross(i.y_axis).z <= 0.
             || i.determinant() <= 0.
@@ -357,7 +365,13 @@ impl Revolute {
         }
     }
 
-    fn impact(&self, base: &Body, time: f64, speed: f64, bearing: &mut Load) -> Stop {
+    fn impact(
+        &self,
+        base: &Body,
+        time: f64,
+        speed: f64,
+        bearing: &mut Load,
+    ) -> Result<Stop, Error> {
         // 单自由度非弹性止动后切速也为零；在闭合行中取非负最小范数法向解。
         let arm = |c: &Constraint| c.point.cross(c.normal).dot(self.mount.axis);
         let scale =
@@ -367,6 +381,10 @@ impl Revolute {
         for c in &self.contacts {
             let normal = q * c.normal;
             let normal_impulse = arm(c) * scale;
+            let point = base.pose.point(self.mount.pivot + c.point) + base.linear * time;
+            if !normal_impulse.is_finite() || !point.is_finite() {
+                return Err(Error::UnsafeStep);
+            }
             let impulse = normal * normal_impulse;
             bearing.linear += impulse;
             bearing.angular += (q * c.point).cross(impulse);
@@ -374,14 +392,14 @@ impl Revolute {
                 first: base.id,
                 second: self.link.id,
                 time,
-                point: base.pose.point(self.mount.pivot + c.point) + base.linear * time,
+                point,
                 normal,
                 penetration: c.depth,
                 normal_impulse,
                 friction_impulse: DVec3::ZERO,
             });
         }
-        Stop::Contact(rows)
+        Ok(Stop::Contact(rows))
     }
 
     fn momentum(&self, pose: Pose, speed: f64) -> Load {
@@ -429,11 +447,16 @@ impl Revolute {
         let jg = (q.conjugate() * gravity) * (self.link.mass.kg * DT);
         let hg = start.point(self.link.mass.center).cross(jg);
         let free = state.speed + hg.dot(self.mount.axis) / self.inertia;
-        if !free.is_finite() {
+        let kinetic = |w: f64| 0.5 * self.inertia * w.powi(2);
+        if !kinetic(state.speed).is_finite() || !kinetic(free).is_finite() {
             return Err(Error::Input);
         }
         let mut drive = self.drive(state.speed, free, input, false);
         let speed = drive.speed;
+        let kinetic_j = kinetic(speed);
+        if !kinetic_j.is_finite() {
+            return Err(Error::Input);
+        }
         let limit = self.mount.limits.and_then(|[low, high]| {
             let angle = if speed > 0. { high } else { low };
             let time = (angle - state.angle) / speed;
@@ -445,7 +468,7 @@ impl Revolute {
         if held {
             drive = self.drive(state.speed, free, input, true);
         } else if stopped {
-            drive.energy.impact_j = 0.5 * self.inertia * speed.powi(2);
+            drive.energy.impact_j = kinetic_j;
         }
         let angle = match (hit, limit) {
             (Some(t), _) => state.angle + speed * t,
@@ -469,7 +492,7 @@ impl Revolute {
             angular: bearing.angular + (q * self.mount.pivot).cross(bearing.linear),
         };
         let stop = match (hit, limit) {
-            (Some(t), _) => Some(self.impact(base, t, drive.speed, &mut bearing)),
+            (Some(t), _) => Some(self.impact(base, t, drive.speed, &mut bearing)?),
             (_, Some((time, _))) => Some(Stop::Limit { time }),
             _ => None,
         };
@@ -487,6 +510,14 @@ impl Revolute {
             sleeping: false,
             gravity,
         };
+        if !bearing.is_finite()
+            || !on_root.is_finite()
+            || !member.pose.translation.is_finite()
+            || !member.linear.is_finite()
+            || !drive.energy.braking_j.is_finite()
+        {
+            return Err(Error::UnsafeStep);
+        }
         Ok(Step {
             state: next,
             member,

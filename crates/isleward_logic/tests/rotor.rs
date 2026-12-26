@@ -564,3 +564,130 @@ fn a_fast_loose_box_hits_the_head_and_transmits_the_whole_impulse_once() {
         near(extra, kg * (9.81 * DT + if tick == 0 { 80. } else { 0. }));
     }
 }
+
+#[test]
+fn cutting_the_post_moves_the_spinning_joint_and_its_control_address_to_the_falling_fragment() {
+    let mut world = LogicWorld::default();
+    let base = world
+        .spawn(slab(IVec3::new(1, 1, 3)), Pose::IDENTITY)
+        .unwrap();
+    world.enable_island(base, IVec3::ZERO, VELOCITY).unwrap();
+    commit(
+        &mut world,
+        install(base, IVec3::Z * 2, Orientation::default()),
+    );
+    let old = rotor(&world, base);
+    let running = run(&mut world, old, 15, 36);
+    world
+        .step_commands([drive(old, false, 15)])
+        .unwrap()
+        .accepted[0]
+        .as_ref()
+        .unwrap();
+    let cut = StructureCommand {
+        action: Action::Dismantle,
+        voxels: vec![isleward_logic::placement::Change {
+            cell: IVec3::Z,
+            before: Symbol::cube(7),
+            after: Symbol::AIR,
+        }],
+        ..build(base, [])
+    };
+    let due = world.next_tick() + cut.action.duration();
+    world.step_commands([cut.into()]).unwrap().accepted[0]
+        .as_ref()
+        .unwrap();
+    world.advance_before(due).unwrap();
+    let before = world.snapshot(old.head).unwrap();
+    let origin = before.pose.point(HUB * CELL);
+    let omega = TAU / 4.;
+    let done = world.step([]).unwrap();
+    assert!(matches!(done.outcomes.as_slice(), [Outcome::Committed(..)]));
+    let moved = world.snapshot(old.head).unwrap().rotor_head().unwrap();
+    assert_ne!(moved.base, base);
+    assert_eq!((moved.head, moved.key), (old.head, old.key));
+    assert_eq!(world.snapshots().len(), 3);
+    assert!(world.snapshot(base).unwrap().rotor(old.key).is_none());
+    assert_eq!(before.rotor_head().unwrap().base, base);
+    for t in 1..=6 {
+        if t > 1 {
+            let report = world.step_commands([drive(old, true, -30)]).unwrap();
+            assert!(report.accepted[0].is_err());
+        }
+        let disk = world.snapshot(old.head).unwrap();
+        let body = world.snapshot(moved.base).unwrap();
+        let current = body.rotor(old.key).unwrap();
+        assert_eq!(disk.rotor_head(), Some(current));
+        assert!(!current.powered);
+        near(current.rpm, 15.);
+        near(current.power_w, 0.);
+        near(current.energy_j, running.energy_j);
+        near(current.load_n, 0.);
+        near(body.free_mass.unwrap(), 24. + 1000. * CELL.powi(3));
+        vector(body.angular, DVec3::ZERO);
+        vector(disk.angular, DVec3::Z * omega);
+        let k = f64::from(t);
+        let fall = DVec3::Z * (9.81 * DT * k);
+        vector(body.linear, VELOCITY - fall);
+        vector(disk.linear, VELOCITY - fall);
+        vector(
+            disk.pose.point(HUB * CELL),
+            origin + VELOCITY * (k * DT) - fall * (0.5 * (k + 1.) * DT),
+        );
+        vector(
+            disk.pose.rotation * DVec3::X,
+            DQuat::from_rotation_z(k * DT * omega) * (before.pose.rotation * DVec3::X),
+        );
+    }
+    world
+        .step_commands([drive(moved, true, 0)])
+        .unwrap()
+        .accepted[0]
+        .as_ref()
+        .unwrap();
+    let braking = rotor(&world, moved.base);
+    assert!(braking.powered && braking.rpm.abs() < 15.);
+}
+
+#[test]
+fn a_horizontal_shaft_pays_for_holding_an_eccentric_mass_then_swings_freely_without_power() {
+    let (mut w, base) = island();
+    let side = std::iter::successors(Some(Orientation::default()), |o| Some(o.cycle_base()))
+        .take(6)
+        .find(|o| o.axes()[2][2] == 0)
+        .unwrap();
+    commit(&mut w, install(base, SUPPORT, side));
+    let r = rotor(&w, base);
+    let disk = w.snapshot(r.head).unwrap();
+    let q = disk.pose.rotation;
+    let axis = q * DVec3::Z;
+    let arm = q * DVec3::new(-0.5, -0.5, 0.) * CELL;
+    let weight = -DVec3::Z * (1000. * CELL.powi(3) * 9.81);
+    let torque = |a: f64| axis.dot((DQuat::from_axis_angle(axis, a) * arm).cross(weight));
+    assert!(torque(0.).abs() > 1.);
+    run(&mut w, r, 0, 1);
+    commit(&mut w, build(r.head, [IVec3::new(1, 1, 1)]));
+    let held = rotor(&w, base);
+    near(held.angle, 0.);
+    near(held.rpm, 0.);
+    near(held.power_w, 0.001 * torque(0.).powi(2));
+    near(
+        held.load_n,
+        14. * 1200. * CELL.powi(3) * 9.81 + weight.length(),
+    );
+    // 4×4 正方形扣四个直角三角形，负载另加自身惯量与平行轴项。
+    let inertia = CELL.powi(5) * (1200. * (128. / 3. - 4. * 17. / 6.) + 1000. * (1. / 6. + 0.5));
+    let (mut omega, mut angle) = (0., 0.);
+    for tick in 0..60 {
+        omega += torque(angle) * DT / inertia;
+        angle += omega * DT;
+        w.step_commands((tick == 0).then_some(drive(r, false, 0)))
+            .unwrap();
+        let free = rotor(&w, base);
+        near(free.angle, angle);
+        near(free.rpm, omega * 60. / TAU);
+        near(free.energy_j, held.energy_j);
+        near(free.power_w, 0.);
+        vector(w.snapshot(r.head).unwrap().angular, axis * omega);
+    }
+}

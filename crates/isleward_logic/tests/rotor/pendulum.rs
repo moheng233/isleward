@@ -2,7 +2,7 @@ use super::*;
 use isleward_logic::material::STEEL_PANEL;
 use voxel::{Face, Spin};
 
-const ELBOW: IVec3 = IVec3::new(-6, 1, 1);
+const ARMS: [i32; 2] = [9, 7];
 
 fn beam(target: SpatialId, start: i32) -> StructureCommand {
     let mut order = build(
@@ -15,7 +15,7 @@ fn beam(target: SpatialId, start: i32) -> StructureCommand {
     order
 }
 
-fn assemble(height: i32) -> (LogicWorld, [RotorState; 2]) {
+fn assemble(height: i32, lengths: [i32; 2]) -> (LogicWorld, [RotorState; 2]) {
     let mut world = LogicWorld::default();
     let mut model = VoxelModel::empty();
     let mut edit = model.begin_edit();
@@ -41,19 +41,25 @@ fn assemble(height: i32) -> (LogicWorld, [RotorState; 2]) {
     commit(&mut world, install(base, support, side));
     let shoulder = rotor(&world, base);
     run(&mut world, shoulder, 0, 1);
-    commit(&mut world, beam(shoulder.head, ELBOW.x));
+    let mount = IVec3::new(3 - lengths[0], 1, 1);
+    commit(&mut world, beam(shoulder.head, mount.x));
     commit(
         &mut world,
-        install(shoulder.head, ELBOW, Orientation::default()),
+        install(shoulder.head, mount, Orientation::default()),
     );
     let elbow = rotor(&world, shoulder.head);
-    commit(&mut world, beam(elbow.head, -4));
+    commit(&mut world, beam(elbow.head, 3 - lengths[1]));
     world.set_contact_debug(true);
     (world, [shoulder, elbow])
 }
 
-fn replay(height: i32, sequence: &[[Option<i16>; 2]], period: u64) -> Result<(), String> {
-    let (mut world, axes) = assemble(height);
+fn replay(
+    height: i32,
+    lengths: [i32; 2],
+    sequence: &[[Option<i16>; 2]],
+    period: u64,
+) -> Result<(), String> {
+    let (mut world, axes) = assemble(height, lengths);
     let start = world.next_tick();
     let mut touched = false;
     for i in 0..period * sequence.len() as u64 {
@@ -66,7 +72,7 @@ fn replay(height: i32, sequence: &[[Option<i16>; 2]], period: u64) -> Result<(),
         let previous = axes.map(|r| rotor(&world, r.base));
         let report = world.step_commands(commands).map_err(|e| {
             format!(
-                "{height} {targets:?}, tick {} (+{i}) {e}, q,w={:?}",
+                "{height} {lengths:?} {targets:?}, tick {} (+{i}) {e}, q,w={:?}",
                 start + i,
                 previous.map(|r| (r.angle, r.rpm))
             )
@@ -84,7 +90,8 @@ fn replay(height: i32, sequence: &[[Option<i16>; 2]], period: u64) -> Result<(),
         );
         vector(
             b.pose.point(HUB * CELL),
-            a.pose.point(DVec3::new(-5., 2., 3.) * CELL),
+            a.pose
+                .point(DVec3::new(4. - f64::from(lengths[0]), 2., 3.) * CELL),
         );
         vector(a.angular, -DVec3::Y * (s.rpm * TAU / 60.));
         vector(b.angular, -DVec3::Y * ((s.rpm + e.rpm) * TAU / 60.));
@@ -103,7 +110,7 @@ fn replay(height: i32, sequence: &[[Option<i16>; 2]], period: u64) -> Result<(),
             if targets[idx].is_none() {
                 near(r.power_w, 0.);
             }
-            for x in [if idx == 0 { -6. } else { -4. }, 3.] {
+            for x in [3. - f64::from(lengths[idx]), 3.] {
                 for y in [1., 3.] {
                     let p = head.pose.point(DVec3::new(x, y, 1.) * CELL);
                     assert!(p.z >= -1e-10, "{height} {targets:?} {i} {p:?}");
@@ -140,7 +147,7 @@ fn two_horizontal_rotors_carry_offset_steel_arms_above_and_against_the_deck() {
             [Some(30), Some(-30)],
             [Some(0), Some(0)],
         ] {
-            if let Err(e) = replay(height, &[targets], 180) {
+            if let Err(e) = replay(height, ARMS, &[targets], 180) {
                 failures.push(e);
             }
         }
@@ -166,8 +173,28 @@ fn long_running_horizontal_arms_and_control_changes_keep_both_pivots() {
         (8, &cycle[..], 1_000),
         (20, &cycle[..], 1_000),
     ] {
-        if let Err(e) = replay(height, sequence, period) {
+        if let Err(e) = replay(height, ARMS, sequence, period) {
             failures.push(e);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn alternating_motors_release_and_pick_up_the_arm_across_nearby_grid_sizes() {
+    let controls = [
+        [None, None],
+        [Some(15), None],
+        [Some(15), Some(-15)],
+        [None, Some(30)],
+        [Some(-30), Some(0)],
+    ];
+    let mut failures = Vec::new();
+    for height in [5, 7] {
+        for lengths in [[7, 5], [8, 6], [9, 7], [10, 8]] {
+            if let Err(e) = replay(height, lengths, &controls, 120) {
+                failures.push(e);
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

@@ -543,6 +543,33 @@ fn distal_boom_skims_the_bridge_or_hits_its_thin_side_in_mid_turn() {
 }
 
 #[test]
+fn a_touching_boom_leaves_the_bridge_before_its_opposite_edge_closes() {
+    let mut rig = boom();
+    for (speed, delta) in [(0.001_f64, 4e-8_f64), (-0.01, 4e-7), (1., 0.004)] {
+        let start = -speed.signum() * delta;
+        let x = 2. * delta.cos() + 0.05 * delta.sin();
+        let wall = Collider::cuboid(x * X - 0.25 * (Y + Z), x * X + 0.25);
+        let input = [command(2, 0., 0., 0., 0.), command(3, start, speed, 0., 0.)];
+        let root = base(DQuat::IDENTITY, O, vec![wall]);
+        let out = rig.step(&root, &input, O).unwrap();
+        let time = 2. * delta / speed.abs();
+        assert!(time < DT && !out.contacts.is_empty());
+        for row in &out.contacts {
+            near(row.time, time);
+            let point = root.pose.local(row.point);
+            near(point.x, x);
+            near(
+                point.y,
+                speed.signum() * (2. * delta.sin() - 0.05 * delta.cos()),
+            );
+        }
+        near(out.axes[1].state.angle, -start);
+        near(out.axes[1].state.speed, 0.);
+        near(out.impact_j, 0.5 * 4.0025 * speed.powi(2));
+    }
+}
+
+#[test]
 fn distal_boom_must_cross_the_radial_extremum_to_generate_an_impulse() {
     let mut rig = boom();
     let r = 2f64.hypot(0.05);

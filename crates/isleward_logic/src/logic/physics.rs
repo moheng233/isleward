@@ -13,6 +13,7 @@ use isleward_physics::{
 pub mod mechanisms;
 mod movement;
 pub mod objects;
+pub(super) mod rotor;
 mod scene;
 mod split;
 #[cfg(test)]
@@ -26,6 +27,7 @@ pub(super) struct Physics {
     pub(super) projection: Arc<Projection>,
     pub(super) family_sizes: BTreeMap<SpatialId, usize>,
     pub(super) tractor: tractor::Tractor,
+    pub(super) rotors: Arc<rotor::Rotors>,
     broad: BroadPhase,
     input: WorkshopControl,
     workshop: Option<movement::Movement>,
@@ -136,6 +138,28 @@ fn obstructed(
     player.is_some_and(|c| c.overlaps(pose, shape)) || bodies.intersects(pose, shape, &[id])
 }
 
+fn blocked_install(
+    placement: &ResolvedPlacement,
+    id: SpatialId,
+    pose: Pose,
+    player: Option<Character>,
+    projection: &Projection,
+) -> bool {
+    if placement
+        .collision()
+        .any(|b| obstructed(id, pose, player, projection, &part_shape(b)))
+    {
+        return true;
+    }
+    if !placement.kind().is_rotor() {
+        return false;
+    }
+    let head = rotor::mounted_pose(pose, placement);
+    rotor::disk_colliders()
+        .iter()
+        .any(|c| obstructed(id, head, player, projection, c))
+}
+
 impl SpatialSnapshot {
     pub(super) fn has_body(&self) -> bool {
         self.bodies.body(self.id).is_some()
@@ -167,17 +191,10 @@ impl SpatialSnapshot {
     }
 
     pub fn blocked_part(&self, placement: &ResolvedPlacement) -> bool {
-        self.physics_tick().is_some()
-            && (!placement.supported_on(|cell| self.voxels.symbol_at(cell))
-                || placement.collision().any(|c| {
-                    obstructed(
-                        self.id,
-                        self.pose,
-                        self.player,
-                        &self.bodies,
-                        &part_shape(c),
-                    )
-                }))
+        (placement.kind().is_rotor() && !self.has_body())
+            || self.physics_tick().is_some()
+                && (!placement.supported_on(|cell| self.voxels.symbol_at(cell))
+                    || blocked_install(placement, self.id, self.pose, self.player, &self.bodies))
     }
 }
 
@@ -251,6 +268,16 @@ impl Physics {
         command: &mut Command,
     ) -> Result<(), String> {
         let blocked = |c: &Collider| obstructed(target, pose, self.player, &self.projection, c);
+        if self.rotors.is_head(target) {
+            let touches_disk = match &*command {
+                Command::Brush(c) => c.cells.iter().copied().any(rotor::disk_cell),
+                Command::Structure(c) => c.voxels.iter().any(|v| rotor::disk_cell(v.cell)),
+                _ => false,
+            };
+            if touches_disk {
+                return Err("转盘属于旋转轴，请拆除整个部件".into());
+            }
+        }
         match command {
             Command::Brush(edit) if edit.action == Action::Place && edit.material.is_valid() => {
                 edit.cells
@@ -267,7 +294,7 @@ impl Physics {
                     }) {
                         return Err("missing part support face".into());
                     }
-                    if part.collision().any(|b| blocked(&part_shape(b))) {
+                    if blocked_install(&part, target, pose, self.player, &self.projection) {
                         return Err("part intersects another body".into());
                     }
                 }

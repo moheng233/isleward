@@ -30,6 +30,7 @@ pub mod weld;
 
 pub use physics::mechanisms;
 pub use physics::objects::{ObjectCommand, ObjectCopy};
+pub use physics::rotor::{RotorCommand, RotorState};
 pub use physics::tractor::{Grip, TractorInput};
 use physics::{Physics, Rigid};
 use state::{CheckQueue, PartState};
@@ -99,6 +100,7 @@ impl SpatialEntity {
             free_mass: body.filter(|b| !b.prescribed).map(|b| b.mass.kg),
             grip: physics.tractor.grip(id, self.config.revision),
             bodies: physics.projection.clone(),
+            rotors: physics.rotors.clone(),
             linear: body.map_or(DVec3::ZERO, |b| b.linear),
             angular: body.map_or(DVec3::ZERO, |b| b.angular),
             sleeping: body.is_some_and(|b| b.sleeping),
@@ -141,6 +143,7 @@ pub struct StructureCommand {
 pub enum Command {
     Brush(EditCommand),
     Structure(StructureCommand),
+    Rotor(RotorCommand),
     Object(ObjectCommand),
     Weld(weld::WeldCommand),
     Cancel(TransactionId),
@@ -200,6 +203,7 @@ pub struct SpatialSnapshot {
     pub angular: DVec3,
     pub sleeping: bool,
     bodies: Arc<physics::Projection>,
+    rotors: Arc<physics::rotor::Rotors>,
     pub tick: u64,
     pub structure_revision: u64,
     pub pose: Pose,
@@ -441,6 +445,9 @@ impl LogicWorld {
     }
 
     pub fn despawn(&mut self, id: SpatialId) -> bool {
+        if self.physics.rotors.connected(id) {
+            return false;
+        }
         let Some(mut entity) = self.entities.remove(&id) else {
             return false;
         };
@@ -499,6 +506,7 @@ impl LogicWorld {
         let target = match &command {
             Command::Brush(c) => c.target,
             Command::Structure(c) => c.target,
+            Command::Rotor(c) => return self.physics.control_rotor(*c),
             Command::Object(c) => return self.accept_object(*c),
             Command::Weld(c) => return self.accept_weld(*c),
             Command::Cancel(id) => self
@@ -525,13 +533,17 @@ impl LogicWorld {
                 &entity.config.voxels,
                 &mut command,
             )?;
+        } else if let Command::Structure(order) = &command
+            && order.install.iter().any(|p| p.kind.is_rotor())
+        {
+            return Err("rotor requires a physical base".into());
         }
         let agenda = &mut entity.agenda;
         agenda.sequence_after(self.order_serial);
         let cancelling = matches!(&command, Command::Cancel(_));
         let mut release = None;
         let count = match command {
-            Command::Weld(_) | Command::Object(_) => unreachable!(),
+            Command::Weld(_) | Command::Object(_) | Command::Rotor(_) => unreachable!(),
             Command::Brush(c) => agenda.request(
                 &entity.config,
                 self.next_tick,

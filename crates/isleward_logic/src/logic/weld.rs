@@ -59,7 +59,7 @@ impl WeldFace {
         if !self.matches(state) {
             return Err(WeldError::Stale);
         }
-        if state.free_mass.is_none() {
+        if state.free_mass.is_none() || state.rotors.connected(state.id) {
             return Err(WeldError::FixedSource);
         }
         if state.reservations.export.is_some() || state.active().len() != 0 {
@@ -256,6 +256,7 @@ impl LogicWorld {
         if !weld.source.matches(&from)
             || !weld.target.matches(&to)
             || from.free_mass.is_none()
+            || from.rotors.connected(from.id)
             || from.reservations.export != Some(ticket)
             || to.id != ticket.target
         {

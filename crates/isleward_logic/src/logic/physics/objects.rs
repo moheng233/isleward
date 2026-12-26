@@ -28,6 +28,9 @@ impl SpatialSnapshot {
         if self.free_mass.is_none() || !self.has_body() {
             return Err("只能操作独立结构");
         }
+        if self.rotors.connected(self.id) {
+            return Err("请先拆开旋转轴，再操作独立结构");
+        }
         if player.support.is_some_and(|s| s.body == self.id.local) {
             return Err("不能操作脚下的支撑");
         }

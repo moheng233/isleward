@@ -10,11 +10,11 @@ use std::f64::consts::TAU;
 pub const MAX_RPM: i16 = 30;
 pub const PIVOT: DVec3 = DVec3::new(2., 2., 0.75);
 pub const STEP_SECONDS: f64 = DT;
-const MOTOR: Motor = Motor {
+pub(super) const MOTOR: Motor = Motor {
     max_torque: 360.,
     loss_w_per_nm2: 0.001,
 };
-const SUPPLY_W: f64 = 1800.;
+pub(super) const SUPPLY_W: f64 = 1800.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coupling {

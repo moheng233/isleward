@@ -39,27 +39,61 @@ impl Partition {
                 )
         };
         for change in order.part_changes() {
-            if let PartChange::Install(p) = change
-                && p.collision().any(|b| blocked(&part_shape(b)))
+            if weld.is_none()
+                && let PartChange::Install(p) = change
+                && blocked_install(
+                    p.resolved(),
+                    id,
+                    source.body.pose,
+                    physics.player,
+                    &physics.projection,
+                )
             {
                 return Err("installation obstructed at deadline".into());
             }
         }
-        let (mut config, count) =
-            entity
-                .agenda
-                .project(&entity.config, serial, |cell, symbol| {
-                    weld.is_none() && cell_colliders(cell, symbol).iter().any(blocked)
-                })?;
+        let (config, count) = entity
+            .agenda
+            .project(&entity.config, serial, |cell, symbol| {
+                weld.is_none() && cell_colliders(cell, symbol).iter().any(blocked)
+            })?;
+        Self::partition(id, entity, Some(serial), last_id, config, count)
+    }
+
+    fn release(id: SpatialId, entity: &SpatialEntity, last_id: u64) -> Result<Self, String> {
+        let mut config = entity.config.clone();
+        let mut edit = config.voxels.begin_edit();
+        for cell in rotor::disk_cells() {
+            edit.set(cell, Symbol::AIR)
+                .map_err(|e| format!("invalid disk: {e:?}"))?;
+        }
+        edit.publish();
+        config.revision = config
+            .revision
+            .checked_add(1)
+            .ok_or("structure revision overflow")?;
+        Self::partition(id, entity, None, last_id, config, 0)
+    }
+
+    fn partition(
+        id: SpatialId,
+        entity: &SpatialEntity,
+        serial: Option<u64>,
+        last_id: u64,
+        mut config: Configuration,
+        count: usize,
+    ) -> Result<Self, String> {
+        let source = entity.simulation.rigid.as_ref().unwrap();
+        let order = serial.map(|ticket| entity.agenda.reservations.order(ticket).unwrap());
         let version = config.voxels.snapshot();
         let topology = Topology::compile(&version, Some(&source.topology));
-        if weld.is_some() && topology.len() != 1 {
+        if order.is_some_and(|tx| tx.weld.is_some()) && topology.len() != 1 {
             return Err("weld must produce one connected grid".into());
         }
         if topology.is_empty() {
             if source.body.prescribed
                 || !config.parts.current.is_empty()
-                || entity.agenda.reservations.active().len() != 1
+                || entity.agenda.reservations.active().len() != usize::from(serial.is_some())
             {
                 return Err(
                     "cannot retire an island, installed parts or outstanding orders".into(),
@@ -107,7 +141,7 @@ impl Partition {
                 .agenda
                 .reservations
                 .iter()
-                .filter(|(ticket, _)| *ticket != serial)
+                .filter(|(ticket, _)| Some(*ticket) != serial)
             {
                 let owner = order_owner(&topology, &config, tx, keep)?;
                 if owner != keep {
@@ -165,9 +199,15 @@ impl Partition {
                     orders: orders.remove(&index).unwrap_or_default(),
                 });
             }
-            let order = entity.agenda.reservations.order(serial).unwrap();
+            if order.is_none() {
+                for cell in rotor::disk_cells() {
+                    detach
+                        .set(cell, Symbol::AIR)
+                        .map_err(|e| format!("invalid disk: {e:?}"))?;
+                }
+            }
             for place in [false, true] {
-                for change in order.changes() {
+                for change in order.into_iter().flat_map(|tx| tx.changes()) {
                     let cell = change.cell;
                     let symbol = version.symbol_at(cell);
                     if symbol.is_air() == place || (place && topology.component(cell) != Some(keep))
@@ -190,6 +230,17 @@ impl Partition {
             children,
             count,
         })
+    }
+
+    fn last_id(&self, previous: u64) -> u64 {
+        self.children.last().map_or(previous, |c| c.id.local)
+    }
+
+    fn owner(&self, base: SpatialId, key: PartKey) -> SpatialId {
+        self.children
+            .iter()
+            .find(|f| f.config.parts.current.get(key).is_some())
+            .map_or(base, |f| f.id)
     }
 }
 
@@ -253,6 +304,63 @@ fn order_owner(
     Ok(neighbor.unwrap_or(keep))
 }
 
+#[derive(Default)]
+struct RotorChanges {
+    release: Vec<(PartKey, SpatialId, Partition)>,
+    install: Vec<(SpatialId, PartKey, SpatialId, Configuration, Rigid)>,
+}
+
+impl RotorChanges {
+    fn prepare(
+        world: &LogicWorld,
+        id: SpatialId,
+        serial: u64,
+        plan: &Partition,
+    ) -> Result<Self, String> {
+        let mut out = Self::default();
+        let entity = &world.entities[&id];
+        let source = &entity.simulation.rigid.as_ref().unwrap().body;
+        let order = entity.agenda.reservations.order(serial).unwrap();
+        let mut last = plan.last_id(world.last_id);
+        for change in order.part_changes() {
+            if let PartChange::Remove(p) = change
+                && p.kind().is_rotor()
+            {
+                let head = world.physics.rotors.axes[&p.key()].head;
+                let cut = Partition::release(head, &world.entities[&head], last)?;
+                last = cut.last_id(last);
+                out.release.push((p.key(), head, cut));
+            }
+        }
+        for change in order.part_changes() {
+            let PartChange::Install(p) = change else {
+                continue;
+            };
+            if !p.kind().is_rotor() {
+                continue;
+            }
+            last = last.checked_add(1).ok_or("spatial id overflow")?;
+            let head = SpatialId {
+                scope: id.scope,
+                local: last,
+            };
+            let base = plan.owner(id, p.key());
+            let config = Configuration {
+                voxels: rotor::disk(),
+                revision: 1,
+                ..Default::default()
+            };
+            let topology = Topology::compile(&config.voxels.snapshot(), None);
+            let mut disk = Rigid::compile(head, &config, IVec3::new(1, 1, 0), topology, None)?;
+            disk.body.pose = rotor::mounted_pose(source.pose, p.resolved());
+            disk.body.linear = source.velocity_at(disk.body.center());
+            disk.body.angular = source.angular;
+            out.install.push((base, p.key(), head, config, disk));
+        }
+        Ok(out)
+    }
+}
+
 impl LogicWorld {
     pub(in crate::logic) fn settle_physical(
         &mut self,
@@ -288,12 +396,15 @@ impl LogicWorld {
             };
             let weld = e.agenda.reservations.order(serial).unwrap().weld;
             let checked = weld.map_or(Ok(()), |w| self.check_weld(w, tx));
-            let e = self.entities.get_mut(&id).unwrap();
-            let plan = match checked
-                .and_then(|()| Partition::build(id, e, serial, self.last_id, &self.physics))
-            {
+            let (plan, rotors) = match checked.and_then(|()| {
+                let e = self.entities.get_mut(&id).unwrap();
+                let plan = Partition::build(id, e, serial, self.last_id, &self.physics)?;
+                let rotors = RotorChanges::prepare(self, id, serial, &plan)?;
+                Ok((plan, rotors))
+            }) {
                 Ok(p) => p,
                 Err(reason) => {
+                    let e = self.entities.get_mut(&id).unwrap();
                     e.agenda.rejected += 1;
                     e.agenda.finish_order(serial, |_| {});
                     if let Some(weld) = weld {
@@ -313,47 +424,20 @@ impl LogicWorld {
             e.agenda.finish_order(serial, |key| {
                 e.simulation.parts.detach(id, key, &mut self.checks)
             });
-            for fragment in plan.children {
-                let child = fragment.id;
-                let mut agenda = Agenda::default();
-                for ticket in fragment.orders {
-                    e.agenda.transfer(ticket, id, &mut agenda);
-                    relocated.insert(ticket, child);
-                }
-                let mut parts = PartState::default();
-                for p in fragment.config.parts.current.iter() {
-                    e.simulation
-                        .parts
-                        .transfer(id, child, p.key(), &mut parts, &mut self.checks);
-                }
-                self.last_id = child.local;
-                self.entities.insert(
-                    child,
-                    SpatialEntity {
-                        family: e.family,
-                        config: fragment.config,
-                        simulation: Simulation {
-                            pose: e.simulation.pose,
-                            rigid: Some(fragment.rigid),
-                            parts,
-                        },
-                        agenda,
-                        edit_at: None,
-                    },
-                );
-                self.physics.publish(child, self.entities.get(&child));
-                changed.insert(child);
-            }
             outcomes.push(Outcome::Committed(tx, plan.config.revision));
             committed += plan.count;
-            if let Some(root) = plan.parent {
-                e.simulation.rigid = Some(root);
-                e.config = plan.config;
-                self.entities.insert(id, e);
-            } else {
-                changed.remove(&id);
+            self.publish_partition(id, e, plan, &mut relocated, &mut changed);
+            for (key, head, cut) in rotors.release {
+                let shafts = Arc::make_mut(&mut self.physics.rotors);
+                shafts.heads.remove(&head);
+                shafts.axes.remove(&key);
+                let disk = self.entities.remove(&head).unwrap();
+                self.publish_partition(head, disk, cut, &mut relocated, &mut changed);
             }
-            self.physics.publish(id, self.entities.get(&id));
+            for (base, key, head, config, disk) in rotors.install {
+                self.publish_new(head, config, disk.body.pose, Some(disk));
+                Arc::make_mut(&mut self.physics.rotors).insert(base, key, head);
+            }
         }
         for id in changed {
             let e = self.entities.get_mut(&id).unwrap();
@@ -361,5 +445,64 @@ impl LogicWorld {
             e.schedule(&mut self.editing, id, at);
         }
         committed
+    }
+
+    fn publish_partition(
+        &mut self,
+        id: SpatialId,
+        mut e: SpatialEntity,
+        plan: Partition,
+        relocated: &mut BTreeMap<u64, SpatialId>,
+        changed: &mut BTreeSet<SpatialId>,
+    ) {
+        for fragment in plan.children {
+            let child = fragment.id;
+            let mut agenda = Agenda::default();
+            for ticket in fragment.orders {
+                e.agenda.transfer(ticket, id, &mut agenda);
+                relocated.insert(ticket, child);
+            }
+            let mut parts = PartState::default();
+            for p in fragment.config.parts.current.iter() {
+                if p.kind().is_rotor()
+                    && let Some(axis) = Arc::make_mut(&mut self.physics.rotors)
+                        .axes
+                        .get_mut(&p.key())
+                {
+                    axis.base = child;
+                }
+                e.simulation
+                    .parts
+                    .transfer(id, child, p.key(), &mut parts, &mut self.checks);
+            }
+            self.last_id = child.local;
+            self.entities.insert(
+                child,
+                SpatialEntity {
+                    family: e.family,
+                    config: fragment.config,
+                    simulation: Simulation {
+                        pose: e.simulation.pose,
+                        rigid: Some(fragment.rigid),
+                        parts,
+                    },
+                    agenda,
+                    edit_at: None,
+                },
+            );
+            self.physics.publish(child, self.entities.get(&child));
+            changed.insert(child);
+        }
+        if let Some(root) = plan.parent {
+            e.simulation.rigid = Some(root);
+            e.config = plan.config;
+            self.entities.insert(id, e);
+            changed.insert(id);
+        } else {
+            e.schedule(&mut self.editing, id, None);
+            self.physics.tractor.forget(id);
+            changed.remove(&id);
+        }
+        self.physics.publish(id, self.entities.get(&id));
     }
 }

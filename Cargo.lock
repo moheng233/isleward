@@ -1845,6 +1845,7 @@ dependencies = [
 name = "isleward_logic"
 version = "0.1.0"
 dependencies = [
+ "bootstarp_tasks",
  "glam 0.34.3",
  "isleward_defs",
  "isleward_ecs",
@@ -1857,6 +1858,7 @@ dependencies = [
 name = "isleward_physics"
 version = "0.1.0"
 dependencies = [
+ "bootstarp_tasks",
  "glam 0.34.3",
  "voxel",
 ]

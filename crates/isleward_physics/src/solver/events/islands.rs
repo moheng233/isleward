@@ -3,6 +3,7 @@ use crate::{
     CELL, DT,
     solver::{settling::Loads, solve_active},
 };
+use bootstarp_tasks::{Cancellation, TaskClass};
 
 struct Island {
     indices: Vec<usize>,
@@ -14,7 +15,7 @@ struct Island {
 }
 
 impl Island {
-    fn run(&mut self, world: &BroadPhase, end: f64) -> bool {
+    fn prepare(&self, world: &BroadPhase, end: f64) -> Option<BroadPhase> {
         // 与 Roll::from_pivots 的路径上界一致，试算的纠位也不得越过组间隔离带。
         let roll = self
             .bodies
@@ -23,10 +24,14 @@ impl Island {
             .map(|b| 0.5 * b.gravity.length() * end * end)
             .fold(0., f64::max);
         if roll >= CELL {
-            return false;
+            return None;
         }
         let mut local = world.restricted(&self.indices, CELL - roll);
         local.supports.begin(end);
+        Some(local)
+    }
+
+    fn run(&mut self, mut local: BroadPhase, end: f64, cancel: Option<&Cancellation>) -> bool {
         let mut time = self
             .events
             .pending
@@ -36,6 +41,9 @@ impl Island {
         self.events
             .project(&mut self.bodies, 0., time, end, &mut Report::Off);
         while time < end {
+            if cancel.is_some_and(Cancellation::is_cancelled) {
+                return false;
+            }
             self.times.push(time);
             solve_active(
                 &mut local,
@@ -60,6 +68,47 @@ impl Island {
         self.extra_queries = local.step_stats.contact_queries;
         true
     }
+}
+
+fn run_islands(world: &mut BroadPhase, mut islands: Vec<Island>, dt: f64) -> Option<Vec<Island>> {
+    let Some(executor) = world
+        .executor
+        .as_ref()
+        .filter(|e| islands.len() > 1 && e.limits().workers > 1)
+    else {
+        for island in &mut islands {
+            let local = island.prepare(world, dt)?;
+            if !island.run(local, dt, None) {
+                return None;
+            }
+        }
+        return Some(islands);
+    };
+    let mut tasks = executor.group(TaskClass::Logic);
+    let workers = executor.limits().workers;
+    let batch_size = islands.len().div_ceil(workers * 3);
+    let mut groups = islands.into_iter();
+    while groups.len() != 0 {
+        let mut batch = Vec::with_capacity(batch_size);
+        for group in groups.by_ref().take(batch_size) {
+            let local = group.prepare(world, dt)?;
+            batch.push((group, local));
+        }
+        tasks
+            .submit(move |cancel| {
+                batch
+                    .into_iter()
+                    .map(|(mut group, local)| group.run(local, dt, Some(&cancel)).then_some(group))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok()?;
+        world.islands.tasks += 1;
+    }
+    let mut solved = Vec::new();
+    for batch in tasks.wait().ok()? {
+        solved.extend(batch?);
+    }
+    Some(solved)
 }
 
 impl Events {
@@ -131,10 +180,10 @@ impl Events {
             group.events.pending.push((p, t));
         }
         // 全场仍停在首个共同边界，任何一次改轨越界都可无损回到原事件队列。
-        if !islands.iter_mut().all(|g| g.run(broad, dt)) {
+        let Some(islands) = run_islands(broad, islands, dt) else {
             broad.islands.retries += 1;
             return false;
-        }
+        };
         self.pending.clear();
         self.active.clear();
         self.project(bodies, 0., dt, dt, &mut Report::Off);

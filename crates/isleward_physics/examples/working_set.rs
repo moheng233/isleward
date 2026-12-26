@@ -1,3 +1,4 @@
+use bootstarp_tasks::{TaskExecutor, TaskLimits, TaskScheduler};
 use glam::DVec3;
 use isleward_physics::{Body, Collider, DT, HZ, Mass, Pose, broad_phase::BroadPhase};
 use std::{hint::black_box, time::Instant};
@@ -22,9 +23,13 @@ fn main() -> Result<(), String> {
         .next()
         .map_or(Ok(5), |n| n.parse::<usize>())
         .map_err(|e| e.to_string())?;
+    let workers = args
+        .next()
+        .map_or(Ok(0), |s| s.parse::<usize>())
+        .map_err(|e| e.to_string())?;
     if case == "--help" {
         println!(
-            "working_set [all|场景名] [重复轮数，默认 5]\n\
+            "working_set [all|场景名] [重复轮数，默认 5] [任务池线程数，默认 0 串行]\n\
              每轮重建，{HZ} Hz 预热 {WARMUP} 刻，连续采样 {TICKS} 刻。\n\
              drop100：100 箱从离地 0.125–0.35 m 开始自由下落，预热后仍在空中。\n\
              stack1000：250 座四层塔共用只读地板，首刻核对逐层承压，之后核对休眠与位姿。\n\
@@ -37,16 +42,27 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
     if !(1..=10_000).contains(&rounds)
+        || workers > 64
         || args.next().is_some()
         || (case != "all" && !CASES.contains(&case.as_str()))
     {
         return Err(format!(
-            "用法：working_set [all|场景名] [重复轮数 1..10000]  {CASES:?}"
+            "用法：working_set [all|场景名] [重复轮数 1..10000] [线程数 0..64]  {CASES:?}"
         ));
     }
+    let scheduler = (workers != 0)
+        .then(|| {
+            TaskScheduler::new(TaskLimits {
+                workers,
+                background_workers: workers / 2,
+                ..TaskLimits::default()
+            })
+        })
+        .transpose()?;
+    let executor = scheduler.as_ref().map(TaskScheduler::executor);
     for name in CASES {
         if case == "all" || name == case {
-            measure(name, rounds)?;
+            measure(name, rounds, executor.as_ref())?;
         }
     }
     Ok(())
@@ -252,13 +268,16 @@ fn verify(name: &str, bodies: &[Body], tick: usize, woken: &mut [bool; 10]) {
     }
 }
 
-fn measure(name: &str, rounds: usize) -> Result<(), String> {
+fn measure(name: &str, rounds: usize, executor: Option<&TaskExecutor>) -> Result<(), String> {
+    let workers = executor.map_or(0, |e| e.limits().workers);
+    let (mut groups, mut tasks, mut retries, mut local_body_steps) = (0, 0, 0, 0);
     let mut ns = Vec::with_capacity(TICKS * rounds);
     let (mut contacts, mut sweeps, mut peak_sweeps) = (0, 0, 0);
     let (mut last_candidates, mut last_world_node_tests, mut sleeping) = (0, 0, 0);
     let mut reference = None;
     for _ in 0..rounds {
         let mut broad = BroadPhase::default();
+        broad.set_executor(executor.cloned());
         let mut bodies = prepare(name, &mut broad)?;
         let remote = (name == "remote").then(|| bodies[1001..].to_vec());
         let input = fingerprint(0xcbf29ce484222325, &bodies);
@@ -273,6 +292,11 @@ fn measure(name: &str, rounds: usize) -> Result<(), String> {
             ns.push(start.elapsed().as_nanos());
 
             let work = broad.step_stats();
+            let local = broad.island_stats();
+            groups += local.groups;
+            tasks += local.tasks;
+            retries += local.retries;
+            local_body_steps += local.local_body_steps;
             contacts += work.contact_queries;
             sweeps += work.sweep_queries;
             peak_sweeps = peak_sweeps.max(work.sweep_queries);
@@ -297,6 +321,7 @@ fn measure(name: &str, rounds: usize) -> Result<(), String> {
     println!(
         "{{\"case\":\"{name}\",\"hz\":{HZ},\"bodies\":{bodies},\"dynamic\":{dynamic},\"warmup\":{WARMUP},\"ticks\":{TICKS},\"rounds\":{rounds},\"samples\":{samples},\
         \"input\":\"{input:016x}\",\"trace\":\"{trace:016x}\",\"contact_queries\":{contacts},\"sweep_queries\":{sweeps},\"peak_sweeps\":{peak_sweeps},\"sleeping_body_ticks\":{sleeping},\
+        \"workers\":{workers},\"tasks\":{tasks},\"groups\":{groups},\"retries\":{retries},\"local_body_steps\":{local_body_steps},\
         \"last_candidates\":{last_candidates},\"last_world_node_tests\":{last_world_node_tests},\"p50_ns\":{},\"p95_ns\":{},\"p99_ns\":{},\"max_ns\":{}}}",
         percentile(50),
         percentile(95),

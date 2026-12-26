@@ -7,6 +7,7 @@ edition.workspace = true
 test-support = []
 
 [dependencies]
+bootstarp_tasks = { path = "../bootstarp_tasks" }
 glam.workspace = true
 isleward_defs = { path = "../isleward_defs" }
 isleward_ecs = { path = "../isleward_ecs" }

@@ -2,6 +2,7 @@ use super::{
     Command, Control, Health, HealthCheck, LogicWorld, Outcome, SpatialId, SpatialSnapshot,
     TractorInput, TransactionId, WorkshopControl,
 };
+use bootstarp_tasks::{TaskLimits, TaskScheduler};
 use isleward_physics::HZ;
 use std::{
     collections::VecDeque,
@@ -218,6 +219,13 @@ impl<S> Realtime<S> {
         let epoch = Instant::now();
         let first = world.next_tick();
         let worker = thread::spawn(move || {
+            let _scheduler = if world.has_task_executor() {
+                None
+            } else {
+                let scheduler = TaskScheduler::new(TaskLimits::default())?;
+                world.set_task_executor(scheduler.executor());
+                Some(scheduler)
+            };
             let mut deferred = None;
             let mut commands = Vec::new();
             let mut deadline = epoch;

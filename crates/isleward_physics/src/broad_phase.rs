@@ -39,6 +39,7 @@ pub struct IslandStats {
     pub groups: usize,
     pub local_body_steps: usize,
     pub retries: usize,
+    pub tasks: usize,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +129,7 @@ pub struct BroadPhase {
     stats: Stats,
     pub(crate) step_stats: StepStats,
     pub(crate) islands: IslandStats,
+    pub(crate) executor: Option<bootstarp_tasks::TaskExecutor>,
     limits: Vec<Aabb>,
     pub(crate) escaped: bool,
     pub(crate) supports: crate::solver::SupportCache,
@@ -154,6 +156,14 @@ impl BroadPhase {
 
     pub fn island_stats(&self) -> IslandStats {
         self.islands
+    }
+
+    pub fn set_executor(&mut self, executor: Option<bootstarp_tasks::TaskExecutor>) {
+        self.executor = executor;
+    }
+
+    pub fn executor(&self) -> Option<&bootstarp_tasks::TaskExecutor> {
+        self.executor.as_ref()
     }
 
     pub(crate) fn sweep_bounds(&self, i: usize) -> Aabb {

@@ -352,3 +352,45 @@ fn local_time_only_visits_the_impacted_lanes() {
     assert_eq!(live.step_stats().sweep_queries + 1, audit.substeps.len());
     assert!(stats.local_body_steps < (audit.substeps.len() - 2) * bodies.len());
 }
+
+#[test]
+fn parallel_islands_commit_in_order_or_retry_from_the_shared_boundary() {
+    use bootstarp_tasks::{TaskLimits, TaskScheduler};
+    let mut initial = volley(18, 1.15);
+    for b in &mut initial[9..] {
+        if b.linear.x != 0. {
+            b.linear.x = 8.;
+        }
+    }
+    for (workers, capacity, closed) in
+        [(2, 32, false), (4, 32, false), (2, 1, false), (2, 32, true)]
+    {
+        let scheduler = TaskScheduler::new(TaskLimits {
+            workers,
+            outstanding: capacity,
+            background_workers: 0,
+            background_outstanding: 0,
+        })
+        .unwrap();
+        let mut live = BroadPhase::default();
+        live.set_executor(Some(scheduler.executor()));
+        let _runtime = (!closed).then_some(scheduler);
+        let mut actual = initial.clone();
+        let mut expected = initial.clone();
+        let mut control = BroadPhase::default();
+        for tick in 0..6 {
+            control.step_with_audit(&mut expected, DT).unwrap();
+            live.step(&mut actual, DT).unwrap();
+            same_motion(&actual, &expected);
+            if tick == 0 {
+                let work = live.island_stats();
+                if capacity == 1 || closed {
+                    assert_eq!((work.groups, work.retries), (0, 1));
+                } else {
+                    assert_eq!((work.groups, work.retries), (18, 0));
+                    assert!(work.tasks >= 2 && work.tasks <= 3 * workers);
+                }
+            }
+        }
+    }
+}

@@ -283,6 +283,14 @@ impl Physics {
 }
 
 impl LogicWorld {
+    pub fn set_task_executor(&mut self, executor: bootstarp_tasks::TaskExecutor) {
+        self.physics.broad.set_executor(Some(executor));
+    }
+
+    pub(super) fn has_task_executor(&self) -> bool {
+        self.physics.broad.executor().is_some()
+    }
+
     pub fn spawn_rigid(
         &mut self,
         model: VoxelModel,

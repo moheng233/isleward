@@ -18,6 +18,7 @@ mod debug;
 mod equilibrium;
 mod events;
 mod friction;
+pub mod revolute;
 mod settling;
 mod support;
 #[cfg(test)]

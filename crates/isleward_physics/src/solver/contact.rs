@@ -835,7 +835,18 @@ fn intersection(a: &[DVec2], b: &[DVec2]) -> Vec<DVec2> {
             let t = (r - p).perp_dot(e) / det;
             let u = (r - p).perp_dot(d) / det;
             if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-                points.push(p + t * d);
+                // 重建端点 p + (q - p) 可能偏移一位，给对称压力引入额外力矩。
+                points.push(if t == 1. {
+                    q
+                } else if t == 0. {
+                    p
+                } else if u == 0. {
+                    r
+                } else if u == 1. {
+                    s
+                } else {
+                    p + t * d
+                });
             }
         }
     }
@@ -953,22 +964,34 @@ pub(super) fn manifold(a: &Shape<'_>, b: &Shape<'_>, plane: &Plane) -> Vec<Conta
             *p = (nearest(&face_a, *p) + nearest(&face_b, *p)) * 0.5;
         }
     }
-    patch
-        .into_iter()
-        .filter_map(|p| {
-            let offset = u * p.x + v * p.y;
-            let (high, low) = if local_depth {
-                (
-                    a.surface_height(origin, offset, n, top),
-                    -b.surface_height(origin, offset, -n, -bottom),
-                )
-            } else {
-                (top, bottom)
-            };
-            (low - high <= RIGID_CONTACT_M).then_some(ContactPoint {
-                point: origin + u * p.x + v * p.y + n * ((high + low) * 0.5),
-                depth: (high - low).max(0.),
-            })
+    let witness = |p: DVec2| {
+        let offset = u * p.x + v * p.y;
+        let (high, low) = if local_depth {
+            (
+                a.surface_height(origin, offset, n, top),
+                -b.surface_height(origin, offset, -n, -bottom),
+            )
+        } else {
+            (top, bottom)
+        };
+        (low - high <= RIGID_CONTACT_M).then_some(ContactPoint {
+            point: origin + u * p.x + v * p.y + n * ((high + low) * 0.5),
+            depth: (high - low).max(0.),
         })
-        .collect()
+    };
+    let mut contacts: Vec<_> = patch.into_iter().filter_map(witness).collect();
+    if local_depth && contacts.iter().all(|c| c.depth + PENETRATION_M < depth) {
+        // 穿入带可把相交的两条棱扩成面。最深交点可能在裁剪多边形内部，不能只核对外圈角点。
+        let support_a = a.feature(n, origin, PENETRATION_M, u, v);
+        let support_b = b.feature(-n, origin, PENETRATION_M, u, v);
+        for c in intersection(&support_a, &support_b)
+            .into_iter()
+            .filter_map(witness)
+        {
+            if c.depth + PENETRATION_M >= depth {
+                contacts.push(c);
+            }
+        }
+    }
+    contacts
 }

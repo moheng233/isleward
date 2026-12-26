@@ -199,7 +199,19 @@ fn yaw_and_pitch_hit_the_bridge_together_then_stall_without_replaying_the_impact
         near(total.z, -5. * w);
         near(total.y, -4. * w);
         near(result.impact_j, 4.5 * w * w);
-        vector(result.on_root.angular, q * (w * (5. * Z + 4. * Y)));
+        let pitch_start = DQuat::from_rotation_z(-w * DT / 2.) * Y;
+        vector(
+            result.on_root.angular,
+            q * (w * (5. * Z + 4. * pitch_start)),
+        );
+        vector(
+            result.axes[0].bearing.angular,
+            result.on_root.angular + q * total,
+        );
+        vector(
+            result.axes[1].bearing.angular,
+            q * (4. * w * (Z + pitch_start) + total),
+        );
         vector(result.on_root.linear, O);
         for a in &result.axes {
             near(a.state.angle, 0.);

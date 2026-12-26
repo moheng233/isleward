@@ -1,5 +1,5 @@
 use super::*;
-use crate::logic::RotorState;
+use crate::logic::{ObjectCommand, ObjectCopy, RotorState};
 use bootstarp_render::{
     InputRouter, InputStatus, KeyboardContext, MouseContext,
     winit::{
@@ -133,6 +133,81 @@ fn check_dismantle(h: &mut Workshop, eye: DVec3, mount: DVec3) -> GameResult {
     Ok(())
 }
 
+fn loose_crate(
+    h: &mut Workshop,
+    seat: DVec3,
+    view: DVec3,
+    mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
+) -> GameResult {
+    h.brush.removing = false;
+    h.parts.choose(fittings::Kind::Rotor);
+    h.set_view(view, seat - DVec3::new(0.0625, 0.0625, 0.));
+    h.begin_input(h.tick + 1)?;
+    let install = h.part_aim().unwrap().command.unwrap();
+    h.submit_part(Ok(install))?;
+    h.advance(h.tick + Action::Place.duration())?;
+    h.brush.tool = Tool::Hand;
+    let center = seat + 0.25 * DVec3::Z;
+    h.set_view(view, center);
+    assert!(h.rotor_key(KeyCode::KeyE, false)?);
+    draw(h, "")?;
+    h.click_ui("rotor/on".into())?;
+    h.click_ui("rotor/apply".into())?;
+    h.advance(h.tick + 24)?;
+    let (_, empty) = head(h);
+    assert!((empty.rpm - 15.).abs() < 1e-8);
+
+    let eye = h.deck().player.unwrap().eye();
+    let sample = ObjectCopy::pick(&h.states, gravity::PRACTICE + 0.375 * DVec3::Z - eye).unwrap();
+    let source = sample.target();
+    let pose = Pose {
+        translation: center + DVec3::Z + 0.125 * DVec3::X,
+        ..Pose::IDENTITY
+    };
+    assert!(h.submit_object(ObjectCommand::Copy { sample, pose }.into())?);
+    let kg = (12. * 1_200. + 56. * 750. + 220. * 200.) / 512.;
+    let id = h
+        .states
+        .iter()
+        .find(|s| s.id != source && s.free_mass == Some(kg))
+        .unwrap()
+        .id;
+    let start = h.tick;
+    h.set_view(
+        seat + DVec3::new(1.4, -1.85, 1.26),
+        center + 0.59 * DVec3::Z,
+    );
+    draw(h, "rotor-drop")?;
+    h.advance(start + 26)?;
+    let (_, impact) = head(h);
+    assert!(impact.load_n > empty.load_n + kg * 9.81);
+    h.advance(start + 119)?;
+    let (disc, loaded) = head(h);
+    assert!(disc.parts.is_empty() && !loaded.has_direct_mounts);
+    assert!(loaded.load_n >= empty.load_n + kg * 9.81 - 1e-6);
+    let cargo = h.states.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(cargo.free_mass, Some(kg));
+    assert!(cargo.grip.is_none() && cargo.angular.z > 0.);
+    assert!((cargo.pose.translation.z - center.z).abs() < 1e-5);
+    let mount = seat - DVec3::Y * 0.25 + DVec3::Z * 0.0625;
+    h.set_view(seat + DVec3::new(1.15, -1.85, 0.39), mount);
+    assert_eq!(h.hit().unwrap().1.target, HitTarget::Part(empty.key));
+    draw(h, "rotor-supported")?;
+    assert!(h.rotor_key(KeyCode::KeyE, false)?);
+    draw(h, "")?;
+    h.click_ui("rotor/reverse".into())?;
+    draw(h, "rotor-loaded-settings")?;
+    assert_eq!(head(h).1, loaded);
+    h.click_ui("rotor/apply".into())?;
+    h.advance(h.tick + 120)?;
+    let (_, reverse) = head(h);
+    assert!(reverse.powered && reverse.target_rpm == -15 && reverse.rpm < 0.);
+    let cargo = h.states.iter().find(|s| s.id == id).unwrap();
+    assert!(cargo.angular.z < 0. && (cargo.pose.translation.z - center.z).abs() < 1e-5);
+    println!("free crate {id:?} impact={impact:?} loaded={loaded:?} reverse={reverse:?}");
+    draw(h, "rotor-reversed")
+}
+
 pub(super) fn replay(
     h: &mut Workshop,
     mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
@@ -260,5 +335,6 @@ pub(super) fn replay(
     );
     draw(h, "rotor-payload")?;
     println!("shaft empty={running:?} loaded={loaded:?} coast={off:?}");
-    check_dismantle(h, low, seat - DVec3::Y * 0.25 + DVec3::Z * 0.0625)
+    check_dismantle(h, low, seat - DVec3::Y * 0.25 + DVec3::Z * 0.0625)?;
+    loose_crate(h, seat, view, draw)
 }

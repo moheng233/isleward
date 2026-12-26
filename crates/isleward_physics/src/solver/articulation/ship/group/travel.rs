@@ -126,7 +126,7 @@ impl<'a> Flight<'a> {
         bound
     }
 
-    fn commit(self, unit: &mut Unit<'a>, time: f64, out: &mut GroupStep) -> Result<(), Error> {
+    fn commit(&self, unit: &mut Unit<'a>, time: f64, out: &mut GroupStep) -> Result<(), Error> {
         let mut events = Events::new(unit.commands.len());
         self.system
             .record(&self.start.angles, &self.support, 0., &mut events)?;
@@ -157,7 +157,7 @@ impl<'a> Flight<'a> {
             hull.angular = q * v.angular;
         }
         unit.mechanical(hull);
-        unit.motion = self.end;
+        unit.motion = self.end.clone();
         Ok(())
     }
 }
@@ -166,16 +166,23 @@ struct Leaf<'a> {
     moving: &'a Flight<'a>,
     slot: usize,
     collider: &'a Collider,
+    start: f64,
+    span: f64,
 }
 
 impl Leaf<'_> {
     fn at(&self, t: f64) -> Shape<'_> {
-        Shape::new(self.moving.pose(self.slot, t), self.collider)
+        Shape::new(
+            self.moving.pose(self.slot, self.start + t * self.span),
+            self.collider,
+        )
     }
 
     fn curvature(&self, n: Option<DVec3>) -> f64 {
         self.moving
             .curvature(self.slot, Aabb::from(self.collider), n)
+            * self.span
+            * self.span
     }
 
     fn crossing(&self, other: &Self, until: f64) -> Result<f64, Error> {
@@ -251,6 +258,8 @@ fn first(flights: &[Flight<'_>]) -> Result<f64, Error> {
                     moving,
                     slot,
                     collider,
+                    start: 0.,
+                    span: 1.,
                 };
                 let bounds = Aabb::from(collider);
                 let envelope = bounds
@@ -286,7 +295,76 @@ fn first(flights: &[Flight<'_>]) -> Result<f64, Error> {
     Ok(until)
 }
 
-pub(super) fn advance(units: &mut [Unit<'_>], out: &mut GroupStep) -> Result<(), Error> {
+struct Passage<'a> {
+    time: f64,
+    flight: Flight<'a>,
+    bounds: Vec<(usize, usize, Aabb)>,
+}
+
+impl<'a> Passage<'a> {
+    fn new(time: f64, flight: Flight<'a>) -> Self {
+        let mut bounds = Vec::new();
+        for slot in 0..=flight.system.rig.nodes.len() {
+            let start = flight.pose(slot, 0.);
+            let end = flight.pose(slot, 1.);
+            for (k, shape) in flight.system.rig.tree(slot).colliders().iter().enumerate() {
+                let b = Aabb::from(shape);
+                let envelope = b
+                    .world(start)
+                    .union(b.world(end))
+                    .expanded(RIGID_CONTACT_M + flight.curvature(slot, b, None) / 8.);
+                bounds.push((slot, k, envelope));
+            }
+        }
+        Self {
+            time,
+            flight,
+            bounds,
+        }
+    }
+
+    fn leaf(&self, slot: usize, k: usize, lo: f64, hi: f64) -> Leaf<'_> {
+        Leaf {
+            moving: &self.flight,
+            slot,
+            collider: &self.flight.system.rig.tree(slot).colliders()[k],
+            start: (lo - self.time) / self.flight.dt,
+            span: (hi - lo) / self.flight.dt,
+        }
+    }
+
+    fn touches(&self, other: &Self) -> bool {
+        let lo = self.time.max(other.time);
+        let hi = (self.time + self.flight.dt).min(other.time + other.flight.dt);
+        if lo > hi {
+            return false;
+        }
+        for &(i, k, a) in &self.bounds {
+            for &(j, l, b) in &other.bounds {
+                if !a.intersects(b) {
+                    continue;
+                }
+                let x = self.leaf(i, k, lo, hi);
+                let y = other.leaf(j, l, lo, hi);
+                if [0., 1.]
+                    .into_iter()
+                    .any(|t| separation(&x.at(t), &y.at(t)).gap <= RIGID_CONTACT_M)
+                    || x.crossing(&y, 1.) != Ok(1.)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn simulate<'a>(
+    units: &mut [Unit<'a>],
+    out: &mut GroupStep,
+    paths: &mut Vec<Passage<'a>>,
+    trace: bool,
+) -> Result<(), Error> {
     let mut time = 0.;
     super::launch(units, out)?;
     for _ in 0..1024 {
@@ -317,9 +395,92 @@ pub(super) fn advance(units: &mut [Unit<'_>], out: &mut GroupStep) -> Result<(),
         };
         for (u, f) in units.iter_mut().zip(flights) {
             f.commit(u, time, out)?;
+            if trace && !u.boundary() {
+                paths.push(Passage::new(time, f));
+            }
         }
         time += dt;
         collision::resolve(units, time, out)?;
     }
     Err(Error::UnsafeStep)
+}
+
+struct Trial<'a> {
+    units: Vec<Unit<'a>>,
+    paths: Vec<Passage<'a>>,
+    events: GroupStep,
+}
+
+impl<'a> Trial<'a> {
+    fn run(original: &[Unit<'a>], members: &[usize], trace: bool) -> Result<Self, Error> {
+        let mut units: Vec<_> = members.iter().map(|&i| original[i].clone()).collect();
+        let mut paths = Vec::new();
+        let mut events = GroupStep::default();
+        simulate(&mut units, &mut events, &mut paths, trace)?;
+        Ok(Self {
+            units,
+            paths,
+            events,
+        })
+    }
+}
+
+// 独立机构保持原有积分分段。按已走过的整段轨迹检测交叉，合组后必须重新检查可能新增的第三方接触。
+pub(super) fn advance(units: &mut [Unit<'_>], out: &mut GroupStep) -> Result<(), Error> {
+    let mut groups: Vec<_> = (0..units.len())
+        .filter(|&i| !units[i].boundary())
+        .map(|i| vec![i])
+        .collect();
+    let boundaries: Vec<_> = (0..units.len()).filter(|&i| units[i].boundary()).collect();
+    if groups.len() <= 1 {
+        return simulate(units, out, &mut Vec::new(), false);
+    }
+    let trial = |group: &[usize]| {
+        let mut all = group.to_vec();
+        all.extend(&boundaries);
+        all.sort_unstable();
+        Trial::run(units, &all, all.len() != units.len())
+    };
+    let mut trials = groups
+        .iter()
+        .map(|g| trial(g))
+        .collect::<Result<Vec<_>, _>>()?;
+    while let Some((a, b)) = (0..trials.len()).find_map(|a| {
+        (a + 1..trials.len())
+            .find(|&b| {
+                trials[a]
+                    .paths
+                    .iter()
+                    .any(|x| trials[b].paths.iter().any(|y| x.touches(y)))
+            })
+            .map(|b| (a, b))
+    }) {
+        let appended = groups.remove(b);
+        groups[a].extend(appended);
+        groups[a].sort_unstable();
+        trials.remove(b);
+        trials[a] = trial(&groups[a])?;
+    }
+    for trial in trials {
+        out.contacts.extend(trial.events.contacts);
+        out.limits.extend(trial.events.limits);
+        out.impact_j += trial.events.impact_j;
+        for u in trial.units {
+            let k = units
+                .binary_search_by_key(&u.hull.id, |x| x.hull.id)
+                .unwrap();
+            if u.boundary() {
+                units[k].loads[0] = units[k].loads[0].plus(u.loads[0]);
+                units[k].external = units[k].external.plus(u.external);
+            } else {
+                units[k] = u;
+            }
+        }
+    }
+    for k in boundaries {
+        units[k].hull.pose.translation += units[k].hull.linear * DT;
+    }
+    out.contacts.sort_by(|a, b| a.time.total_cmp(&b.time));
+    out.limits.sort_by(|a, b| a.time.total_cmp(&b.time));
+    Ok(())
 }

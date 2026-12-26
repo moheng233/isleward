@@ -71,6 +71,10 @@ fn relative(body: &Body, origin: DVec3, velocity: DVec3) -> Load {
 }
 
 impl<'a> Unit<'a> {
+    fn boundary(&self) -> bool {
+        self.hull.prescribed && self.commands.is_empty()
+    }
+
     fn rig(&self) -> &'a Articulation {
         &self.ship.rig
     }

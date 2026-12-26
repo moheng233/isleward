@@ -21,9 +21,15 @@ pub(super) use scan::{ScanView, Scans};
 
 const TREE_THRESHOLDS: [f64; LEVELS] = [f64::INFINITY, 112., 44., 16.];
 type TreeMesh = (Vec<PieceVertex>, Vec<u32>);
+pub(super) type MeshData<'a> = (&'a [Vertex], &'a [u32]);
 
 pub(super) enum MeshSource<'a> {
     Rigid(&'a [Vertex], &'a [u32], &'a [MeshLod<'a>]),
+    Rotor {
+        seat: MeshData<'a>,
+        assembled: MeshData<'a>,
+        dial: MeshData<'a>,
+    },
     Tree([TreeMesh; LEVELS], PieceEncoding),
 }
 
@@ -40,6 +46,17 @@ impl MeshSource<'_> {
 
     pub fn bytes(&self) -> u64 {
         match self {
+            Self::Rotor {
+                seat,
+                assembled,
+                dial,
+            } => {
+                [seat, assembled, dial]
+                    .into_iter()
+                    .map(|(v, i)| (size_of_val(*v) + size_of_val(*i)) as u64)
+                    .sum::<u64>()
+                    + Instances::STRIDE
+            }
             Self::Rigid(v, i, lods) => {
                 (size_of_val(*v)
                     + size_of_val(*i)
@@ -88,6 +105,29 @@ struct Asset {
     definition: PartType,
     levels: Vec<Level>,
     layout: Layout,
+    preview: Option<Mesh>,
+}
+
+impl Asset {
+    fn preview(&self) -> &Mesh {
+        self.preview.as_ref().unwrap_or(&self.levels[0].mesh)
+    }
+}
+
+pub(super) struct Dial {
+    pub mesh: Mesh,
+    pub instances: Instances,
+    pub min: DVec3,
+    pub max: DVec3,
+    pub triangles: u64,
+}
+
+fn bounds(vertices: &[Vertex]) -> (DVec3, DVec3) {
+    let inf = DVec3::splat(f64::INFINITY);
+    vertices.iter().fold((inf, -inf), |(min, max), v| {
+        let p = DVec3::from_array(v.position.map(f64::from));
+        (min.min(p), max.max(p))
+    })
 }
 
 enum Layout {
@@ -133,6 +173,7 @@ impl Layout {
 
 pub(super) struct Assets {
     names: BTreeSet<String>,
+    pub dial: Option<Dial>,
     mesh_slots: Vec<Option<usize>>,
     meshes: Vec<Asset>,
     page_cells: IVec3,
@@ -146,6 +187,7 @@ impl Assets {
     pub fn new(size: PartPageSize) -> Self {
         Self {
             names: BTreeSet::new(),
+            dial: None,
             mesh_slots: Vec::new(),
             meshes: Vec::new(),
             page_cells: IVec3::splat(size.meters() * 8),
@@ -171,7 +213,40 @@ impl Assets {
         if required > remaining {
             return Err(format!("mesh budget exceeded: {name}"));
         }
+        let mut preview = None;
+        let mut extra_bytes = 0;
         let (levels, layout) = match (source, definition.definition().default_tree_config()) {
+            (
+                MeshSource::Rotor {
+                    seat,
+                    assembled,
+                    dial,
+                },
+                None,
+            ) if definition.is_rotor() => {
+                let fixed = Mesh::new(device, seat.0, seat.1)?;
+                let full = Mesh::new(device, assembled.0, assembled.1)?;
+                let mesh = Mesh::new(device, dial.0, dial.1)?;
+                let instances = Instances::new(
+                    device,
+                    &[instance(IVec3::ZERO, voxel::Orientation::default())],
+                )?;
+                extra_bytes = full.bytes() + mesh.bytes() + instances.bytes();
+                let (min, max) = bounds(dial.0);
+                self.dial = Some(Dial {
+                    mesh,
+                    instances,
+                    min,
+                    max,
+                    triangles: (dial.1.len() / 3) as u64,
+                });
+                preview = Some(full);
+                let (min, max) = bounds(assembled.0);
+                (
+                    vec![Level::new(fixed, seat.1, f64::INFINITY)],
+                    Layout::Rigid { min, max },
+                )
+            }
             (MeshSource::Rigid(vertices, indices, lods), None) => {
                 if lods.len() >= LEVELS {
                     return Err(format!("too many mesh levels: {name}"));
@@ -190,11 +265,9 @@ impl Assets {
                     .chain(lods.iter().map(|l| (l.vertices, l.indices, l.below_pixels)))
                 {
                     levels.push(Level::new(Mesh::new(device, v, i)?, i, threshold));
-                    for vertex in v {
-                        let p = DVec3::from_array(vertex.position.map(f64::from));
-                        min = min.min(p);
-                        max = max.max(p);
-                    }
+                    let (lo, hi) = bounds(v);
+                    min = min.min(lo);
+                    max = max.max(hi);
                 }
                 (levels, Layout::Rigid { min, max })
             }
@@ -212,7 +285,7 @@ impl Assets {
                 ));
             }
         };
-        let bytes = levels.iter().map(|l| l.mesh.bytes()).sum::<u64>();
+        let bytes = extra_bytes + levels.iter().map(|l| l.mesh.bytes()).sum::<u64>();
         debug_assert_eq!(bytes, required);
         let count = levels.len();
         self.names.insert(name.to_owned());
@@ -224,6 +297,7 @@ impl Assets {
             definition: *definition,
             levels,
             layout,
+            preview,
         });
         Ok((bytes, count))
     }
@@ -282,7 +356,7 @@ impl Assets {
                 points.push(axes * DVec3::from_array(corner));
             }
         }
-        Ok((asset.levels[0].mesh.clone(), instances, points))
+        Ok((asset.preview().clone(), instances, points))
     }
 
     fn page(&self, part: &PartInstance) -> Result<PageId, StageError> {

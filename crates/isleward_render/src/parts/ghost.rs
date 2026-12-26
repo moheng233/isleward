@@ -261,7 +261,7 @@ impl GhostView {
                 renderer.draw(
                     pass,
                     source.parent,
-                    &source.asset.levels[0].mesh,
+                    source.asset.preview(),
                     &self.batches[slot].instances,
                 );
                 slot += 1;

@@ -1,26 +1,31 @@
 use glam::DVec3;
 use isleward_render::Vertex;
 
-#[derive(Default)]
+mod rotor;
+pub use rotor::{rotor, rotor_dial, rotor_preview};
+
+#[derive(Default, Clone)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
 }
 
 impl Mesh {
-    fn quad(&mut self, points: [DVec3; 4], normal: DVec3, color: [f32; 3]) {
+    fn face<const N: usize>(&mut self, points: [DVec3; N], normal: DVec3, color: [f32; 3]) {
         let i = self.vertices.len() as u32;
         self.vertices.extend(points.map(|pos| Vertex {
             position: (pos / 8.).as_vec3().to_array(),
             normal: normal.as_vec3().to_array(),
             color,
         }));
-        self.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+        for j in 2..N as u32 {
+            self.indices.extend([i, i + j - 1, i + j]);
+        }
     }
 
     fn block(&mut self, lo: [f64; 3], hi: [f64; 3], color: [f32; 3]) {
         for (points, normal) in faces(lo, hi) {
-            self.quad(points, normal, color);
+            self.face(points, normal, color);
         }
     }
 }
@@ -48,14 +53,14 @@ pub fn cargo() -> Mesh {
     mesh.block([0., 0.04, 0.], [7., 4.96, 0.45], IRON);
     for (outer, normal) in faces([0., 0.04, 4.55], [7., 4.96, 5.]) {
         if normal != DVec3::Z {
-            mesh.quad(outer, normal, IRON);
+            mesh.face(outer, normal, IRON);
             continue;
         }
         let inset = outer.map(|p| p.clamp(DVec3::new(0.3, 0.2, 5.), DVec3::new(6.7, 4.8, 5.)));
-        mesh.quad(inset, normal, [0.82, 0.37, 0.1]);
+        mesh.face(inset, normal, [0.82, 0.37, 0.1]);
         for i in 0..4 {
             let j = (i + 1) % 4;
-            mesh.quad([outer[i], outer[j], inset[j], inset[i]], normal, IRON);
+            mesh.face([outer[i], outer[j], inset[j], inset[i]], normal, IRON);
         }
     }
     for x in [0.5, 5.9] {
@@ -97,4 +102,57 @@ fn cargo_lid_and_rim_cover_the_top_once() {
     }
     assert!((area - 7. * 4.92).abs() < 1e-5, "top area: {area}");
     assert!((wood - 6.4 * 4.6).abs() < 1e-5, "lid area: {wood}");
+}
+
+#[test]
+fn rotor_preview_adds_the_disk_and_its_index_to_the_fixed_seat() {
+    let seat = rotor();
+    let dial = rotor_dial();
+    let assembled = rotor_preview(&seat, &dial);
+    assert!(assembled.indices.starts_with(&seat.indices));
+    let positions = |m: &Mesh| {
+        m.vertices
+            .iter()
+            .map(|v| DVec3::from(v.position.map(f64::from)) * 8.)
+            .collect::<Vec<_>>()
+    };
+    let p = positions(&assembled);
+    assert!(p.iter().any(|v| v.z == 2. && v.x == 0. && v.y == 1.));
+    let d = positions(&dial);
+    assert!(!d.is_empty());
+    for (p, q) in p[p.len() - d.len()..].iter().zip(&d) {
+        assert!((*p - *q - DVec3::Z).length() < 1e-6);
+        assert!(q.z > 0. && q.z < 1.01);
+    }
+    for indices in assembled.indices.chunks_exact(3) {
+        let [i, j, k] = [indices[0], indices[1], indices[2]].map(|x| x as usize);
+        let n = DVec3::from(assembled.vertices[i].normal.map(f64::from));
+        assert!((p[j] - p[i]).cross(p[k] - p[i]).dot(n) > 0.);
+    }
+}
+
+#[test]
+fn rotor_seat_faces_are_outward_and_stay_in_the_fixed_layer() {
+    let mesh = rotor();
+    let (faces, tail) = mesh.indices.as_chunks::<3>();
+    assert!(!faces.is_empty() && tail.is_empty());
+    let mut min = DVec3::splat(f64::INFINITY);
+    let mut max = DVec3::splat(f64::NEG_INFINITY);
+    for face in faces {
+        let [a, b, c] = face.map(|i| {
+            let v = &mesh.vertices[i as usize];
+            let p = DVec3::from(v.position.map(f64::from)) * 8.;
+            assert!(p.is_finite());
+            min = min.min(p);
+            max = max.max(p);
+            p
+        });
+        let n = (b - a).cross(c - a).normalize();
+        for &i in face {
+            let normal = DVec3::from(mesh.vertices[i as usize].normal.map(f64::from));
+            assert!(n.distance(normal) < 1e-5, "{a} {b} {c} {normal}");
+        }
+    }
+    assert_eq!(min, DVec3::ZERO);
+    assert_eq!(max, DVec3::new(4., 4., 1.));
 }

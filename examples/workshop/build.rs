@@ -45,6 +45,7 @@ impl Workshop {
             self.camera.forward(),
             16.,
         )
+        .and_then(|hit| rotor::as_part(&self.states, hit))
         .and_then(|(state, hit)| match hit.target {
             HitTarget::Part(key) => {
                 let part = state.parts.get(key)?;
@@ -70,7 +71,7 @@ impl Workshop {
     pub(super) fn begin_build(&mut self) {
         self.scroll = PixelScroll::default();
         self.notice = None;
-        let Some((state, hit)) = self.hit() else {
+        let Some((state, hit)) = self.build_hit() else {
             return;
         };
         if !self.part_target(Some(hit.target)) {
@@ -94,7 +95,7 @@ impl Workshop {
     pub(super) fn validate_part_press(&mut self) {
         let Some(press) = self.part_press else { return };
         if !self
-            .hit()
+            .build_hit()
             .is_some_and(|(state, hit)| press.matches(state, hit.target, self.camera.forward()))
         {
             self.part_press = None;

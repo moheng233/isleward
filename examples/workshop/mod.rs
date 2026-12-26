@@ -45,10 +45,11 @@ mod overlay;
 mod panel;
 mod performance;
 mod physics_replay;
+mod rotor;
 mod tree;
 mod weld;
 
-const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--mechanisms | --capture-mechanisms NEW_DIRECTORY | --tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--mechanisms | --capture-mechanisms NEW_DIRECTORY | --capture-rotor NEW_DIRECTORY | --tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
 
 enum Mode {
     WindowCheck,
@@ -128,6 +129,7 @@ fn parse_args(
         }
         let capture = match name {
             "--capture-forest" => audit::Capture::Forest,
+            "--capture-rotor" => audit::Capture::Rotor,
             "--capture-gravity" => audit::Capture::Gravity,
             "--capture-weld" => audit::Capture::Weld,
             "--capture-inspector" => audit::Capture::Inspector,
@@ -277,6 +279,7 @@ struct Workshop {
     catalog: Option<fittings::Catalog>,
     parts: fittings::PartTool,
     part_press: Option<build::PartPress>,
+    pending_rotor: Option<crate::logic::RotorState>,
     library: Option<panel::Library>,
     guides: Option<overlay::Cache>,
     driver: Driver,
@@ -383,6 +386,7 @@ impl Workshop {
             catalog,
             parts: fittings::PartTool::default(),
             part_press: None,
+            pending_rotor: None,
             library: None,
             guides: None,
             driver,
@@ -437,7 +441,9 @@ impl Workshop {
     }
 
     fn press_key(&mut self, ctx: &Context, key: KeyCode, repeat: bool) -> GameResult {
+        let rotor_action = rotor::Action::key(key, repeat);
         if repeat
+            && rotor_action.is_none()
             && !(self.library.is_some()
                 && matches!(
                     key,
@@ -456,6 +462,11 @@ impl Workshop {
             && self.library_key(library, key)?
         {
             return Ok(());
+        }
+        if let Some(action) = rotor_action
+            && self.rotor_enabled()
+        {
+            return self.control_rotor(action);
         }
         if self.brush.placing_voxels()
             && matches!(key, KeyCode::KeyR | KeyCode::KeyX | KeyCode::KeyG)
@@ -593,7 +604,7 @@ impl Workshop {
         let (id, hit) = match self.brush.owner() {
             Some(owner) => (Some(owner), None),
             None => self
-                .hit()
+                .build_hit()
                 .map_or((None, None), |(s, hit)| (Some(s.id), Some(hit))),
         };
         let index = id
@@ -608,7 +619,7 @@ impl Workshop {
 
     fn part_aim(&self) -> Result<fittings::Aim, &'static str> {
         let catalog = self.catalog.as_ref().ok_or("部件库不可用")?;
-        let (state, hit) = self.hit().ok_or("超出操作范围")?;
+        let (state, hit) = self.build_hit().ok_or("超出操作范围")?;
         self.parts
             .aim(catalog, state, hit.target, self.brush.removing)
     }
@@ -648,11 +659,12 @@ impl Workshop {
         }
         Ok(())
     }
-    fn submit_object(&mut self, command: Command) -> GameResult {
+    fn submit_object(&mut self, command: Command) -> GameResult<bool> {
         match &mut self.driver {
             Driver::Live(live) => {
                 if !self.weld_feedback.send(live, command)? {
                     self.notice = Some((self.tick + 65, "编辑队列已满，请重试"));
+                    return Ok(false);
                 }
             }
             Driver::Replay(world) => {
@@ -660,7 +672,7 @@ impl Workshop {
                 self.replay_tick(tick, Some(command))?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn reset_meter(&mut self) {
@@ -761,6 +773,7 @@ impl Workshop {
 
     fn install(&mut self, states: Vec<SpatialSnapshot>) {
         self.tick = states[0].tick;
+        self.reconcile_rotor(&states);
         self.brush.physical_tools = states[0].player.is_some();
         if let Some(player) = states[0].player
             && player.flight_blocked()
@@ -951,6 +964,7 @@ impl Workshop {
             let aiming_part = self.part_target(hit.map(|hit| hit.target));
             let sample = hit
                 .filter(|_| self.brush.tool == Tool::Hand || self.brush.editing_voxels())
+                .filter(|h| rotor::aimed(target, h.target).is_none())
                 .and_then(|hit| brush::Sample::from_hit(target, hit.target));
             use overlay::Focus;
             let focus = match (preview.area, hit.map(|h| h.target)) {
@@ -1018,6 +1032,7 @@ impl Workshop {
                 (true, None, _) if self.captured => Some("超出操作范围".into()),
                 _ => label.map(str::to_owned),
             };
+            let hint = self.rotor_hint(target, hit, hint);
             let hint = weld.map(|aim| aim.message().into()).or(hint);
             let state = panel::State::new(self, preview, editable, hint, sample, aiming_part);
             (previews, grid, part, state)
@@ -1140,6 +1155,7 @@ impl EventHandler for Workshop {
                     }
                     (Ok(n), None) => self.accepted(n),
                     (Err(reason), _) => {
+                        self.pending_rotor = None;
                         eprintln!("workshop edit rejected: {reason}");
                         self.notice = Some((self.tick + 90, "操作冲突，请检查选区"));
                     }
@@ -1339,6 +1355,7 @@ mod tests {
 
         for flag in [
             "--capture-dir",
+            "--capture-rotor",
             "--capture-gravity",
             "--capture-weld",
             "--capture-transactions",
@@ -1354,6 +1371,7 @@ mod tests {
             assert!(matches!(
                 (flag, capture),
                 ("--capture-dir", audit::Capture::Brush)
+                    | ("--capture-rotor", audit::Capture::Rotor)
                     | ("--capture-gravity", audit::Capture::Gravity)
                     | ("--capture-weld", audit::Capture::Weld)
                     | ("--capture-transactions", audit::Capture::Transactions)

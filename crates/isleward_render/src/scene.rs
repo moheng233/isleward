@@ -35,6 +35,7 @@ pub enum Publication {
 struct Content {
     family: SpatialId,
     revision: u64,
+    rotor_head: bool,
     voxels: Arc<ModelVersion>,
     parts: Arc<PartVersion>,
 }
@@ -79,6 +80,7 @@ struct Resident {
     content: Content,
     pages: Pages,
     pose: RigidPose,
+    dial_visible: bool,
 }
 
 struct Stream {
@@ -196,6 +198,23 @@ impl RenderScene {
         self.register_tree_with_encoding(definition, crate::PieceEncoding::Compact)
     }
 
+    pub fn register_rotor(
+        &mut self,
+        definition: &PartType,
+        seat: (&[Vertex], &[u32]),
+        assembled: (&[Vertex], &[u32]),
+        dial: (&[Vertex], &[u32]),
+    ) -> Result<(), String> {
+        self.register_asset(
+            definition,
+            MeshSource::Rotor {
+                seat,
+                assembled,
+                dial,
+            },
+        )
+    }
+
     pub fn register_tree_with_encoding(
         &mut self,
         definition: &PartType,
@@ -286,6 +305,7 @@ impl RenderScene {
                     Content {
                         family: state.family,
                         revision: state.structure_revision,
+                        rotor_head: state.rotor_head().is_some(),
                         voxels: state.voxels.clone(),
                         parts: state.parts.clone(),
                     },
@@ -536,13 +556,21 @@ impl RenderScene {
         self.stats.lod_pages.fill(0);
         self.stats.triangles = 0;
         for (id, resident) in &mut self.active {
-            if resident.pages.len() == 0 {
+            if resident.pages.len() == 0 && !resident.content.rotor_head {
                 continue;
             }
             let test = self
                 .voxels
                 .parent_bounds_test(LogicalEntityId(id.get()))
                 .expect("published parent");
+            if resident.content.rotor_head
+                && let Some(dial) = &self.assets.dial
+            {
+                resident.dial_visible = !self.cull_parts || test(dial.min, dial.max);
+                if resident.dial_visible {
+                    self.stats.triangles += dial.triangles;
+                }
+            }
             let lod = self
                 .part_lod
                 .then(|| Projection::new(camera, projection, resident.pose));
@@ -603,6 +631,7 @@ impl RenderScene {
                     content,
                     pages,
                     pose: e.pose,
+                    dial_visible: false,
                 },
             );
         }
@@ -689,6 +718,11 @@ impl GeometryPass for RenderScene {
                     .parent_binding(LogicalEntityId(id.get()))
                     .expect("published parent");
                 resident.pages.draw(pipeline, pass, parent, &self.assets);
+                if resident.dial_visible
+                    && let Some(dial) = &self.assets.dial
+                {
+                    pipeline.draw(pass, parent, &dial.mesh, &dial.instances);
+                }
             }
         });
     }

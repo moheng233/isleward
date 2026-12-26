@@ -59,6 +59,28 @@ fn shaped_labels_fit_their_panels() {
     for (_, name) in MATERIALS {
         assert!(text.line(16., name).width <= 172., "{name}");
     }
+    for kind in fittings::Kind::ALL {
+        let (first, note) = kind.details();
+        for line in [Some(first), note].into_iter().flatten() {
+            assert!(text.line(14., line).width <= 140., "{kind:?} {line}");
+        }
+        assert!(
+            text.line(14., &kind.description()).width <= 218.,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn part_library_keeps_existing_slots_and_adds_the_rotor_once() {
+    use fittings::Kind;
+    let parts = choices(BuildItem::Part, true).filter_map(|choice| match choice {
+        Choice::Part(kind) => Some(kind),
+        _ => None,
+    });
+    assert!(parts.eq([Kind::Cargo, Kind::Beacon, Kind::Oak, Kind::Rotor]));
+    assert_eq!(Kind::Rotor.name(), "旋转轴");
+    assert!(Kind::Rotor.description().contains("4 × 4 × 2"));
 }
 
 fn state(menu: bool) -> State {

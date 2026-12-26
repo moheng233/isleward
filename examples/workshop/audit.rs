@@ -4,6 +4,7 @@ use bootstarp_render::{GraphicsOptions, OffscreenDevice};
 use capture::{CaptureTarget, FORMAT, FrameReadbacks, HEIGHT, WIDTH};
 mod cabin;
 mod gravity_check;
+mod rotor_check;
 mod weld_check;
 
 // Only the script sends input to the workshop; real focus and pointer events can interleave draws.
@@ -444,6 +445,7 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
 
 pub(super) enum Capture {
     Forest,
+    Rotor,
     Gravity,
     Inspector,
     Weld,
@@ -546,7 +548,10 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         h.finish_profile(d, q);
         return reads.finish_sync(d).map_err(|e| capture_error(&e));
     }
-    let mut h = if matches!(mode, Capture::Gravity | Capture::Weld | Capture::Inspector) {
+    let mut h = if matches!(
+        mode,
+        Capture::Gravity | Capture::Weld | Capture::Inspector | Capture::Rotor
+    ) {
         let mut planted =
             tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?;
         initialize_live_physics(&mut planted.world).map_err(BootError::Generic)?;
@@ -593,6 +598,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     if !matches!(mode, Capture::Brush) {
         match mode {
             Capture::Gravity => gravity_check::replay(&mut h, draw)?,
+            Capture::Rotor => rotor_check::replay(&mut h, draw)?,
             Capture::Inspector => inspector::check::replay(&mut h, draw)?,
             Capture::Weld => weld_check::replay(&mut h, draw)?,
             Capture::Occlusion => occlusion_replay(&mut h, draw)?,

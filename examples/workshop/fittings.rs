@@ -6,7 +6,7 @@ use crate::{
     logic::{StructureCommand, pick::HitTarget},
     part::{PartConfig, PartId, PartInstance, PartType, Placement, TreeConfig},
 };
-use isleward::scenes::fittings::{beacon, cargo};
+use isleward::scenes::fittings::{beacon, cargo, rotor, rotor_dial, rotor_preview};
 use isleward_render::PartIntent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -15,36 +15,55 @@ pub(super) enum Kind {
     Cargo,
     Beacon,
     Oak,
+    Rotor,
 }
 
 impl Kind {
-    pub const ALL: [Self; 3] = [Self::Cargo, Self::Beacon, Self::Oak];
+    pub const ALL: [Self; 4] = [Self::Cargo, Self::Beacon, Self::Oak, Self::Rotor];
+
+    fn native(self) -> PartType {
+        PartType::native(match self {
+            Self::Cargo => PartId::Cargo,
+            Self::Beacon => PartId::Beacon,
+            Self::Oak => PartId::Oak,
+            Self::Rotor => PartId::Rotor,
+        })
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Cargo => "货箱",
             Self::Beacon => "航标",
             Self::Oak => "橡树",
+            Self::Rotor => "旋转轴",
         }
     }
 
-    pub fn description(self) -> &'static str {
+    pub fn details(self) -> (&'static str, Option<&'static str>) {
         match self {
-            Self::Cargo => "7 × 5 × 5 格   贴面放置",
-            Self::Beacon => "5 × 5 × 12 格   贴面放置",
-            Self::Oak => "仅限平整草地",
+            Self::Cargo => ("7 × 5 × 5 格", Some("贴面放置")),
+            Self::Beacon => ("5 × 5 × 12 格", Some("贴面放置")),
+            Self::Oak => ("仅限平整草地", None),
+            Self::Rotor => ("4 × 4 × 2 格", Some("内置马达")),
+        }
+    }
+
+    pub fn description(self) -> String {
+        match self.details() {
+            (size, Some(note)) => format!("{size}   {note}"),
+            (note, None) => note.to_owned(),
         }
     }
 }
 
 pub(super) struct Catalog {
-    kinds: [PartType; 3],
+    kinds: [PartType; Kind::ALL.len()],
 }
 
 impl Catalog {
     pub fn native() -> Self {
         Self {
-            kinds: [PartId::Cargo, PartId::Beacon, PartId::Oak].map(PartType::native),
+            kinds: Kind::ALL.map(Kind::native),
         }
     }
 
@@ -52,6 +71,15 @@ impl Catalog {
         for (kind, mesh) in [(Kind::Cargo, cargo()), (Kind::Beacon, beacon())] {
             scene.register_mesh(&self.kinds[kind as usize], &mesh.vertices, &mesh.indices)?;
         }
+        let seat = rotor();
+        let dial = rotor_dial();
+        let preview = rotor_preview(&seat, &dial);
+        scene.register_rotor(
+            &self.kinds[Kind::Rotor as usize],
+            (&seat.vertices, &seat.indices),
+            (&preview.vertices, &preview.indices),
+            (&dial.vertices, &dial.indices),
+        )?;
         scene.register_tree(&self.kinds[Kind::Oak as usize])
     }
 
@@ -238,5 +266,102 @@ impl PartTool {
             guidance,
             command: blocked.map_or(Ok(cmd), Err),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logic::{LogicWorld, Pose};
+    use glam::DVec3;
+    use voxel::{Face, Symbol, VoxelModel};
+
+    #[test]
+    fn rotor_follows_every_mounting_face_and_spin() {
+        let catalog = Catalog::native();
+        let mut tool = PartTool::default().for_kind(Kind::Rotor);
+        let cell = IVec3::new(-31, 7, -5);
+        for base in Face::ALL {
+            for spin in Spin::ALL {
+                tool.spin = spin;
+                let orientation = Orientation { base, spin };
+                let [x, y, z] = orientation
+                    .axes()
+                    .map(|v| IVec3::from_array(v.map(i32::from)));
+                let target = cell + z;
+                let placement = tool
+                    .placement(&catalog, target, base)
+                    .unwrap()
+                    .supported_by(cell);
+                let model = placement.resolve().unwrap();
+                assert_eq!(model.kind().name(), "workshop:part/rotor");
+                assert_eq!(model.orientation(), orientation);
+                let mut collision = model.collision();
+                let seat = collision.next().unwrap();
+                assert!(collision.next().is_none());
+                assert_eq!(
+                    seat.max - seat.min,
+                    (4 * x.abs() + 4 * y.abs() + z.abs()).as_dvec3() / 8.
+                );
+                for i in -1..=2 {
+                    for j in -1..=2 {
+                        let foot = target + i * x + j * y;
+                        assert!(model.occupancy().any(|b| b.contains(foot)));
+                        assert!(model.extent().contains(foot + z));
+                        assert!(!model.extent().contains(foot + 2 * z));
+                        let center = (foot.as_dvec3() + DVec3::splat(0.5)) / 8.;
+                        assert!(seat.min.cmplt(center).all() && center.cmplt(seat.max).all());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotor_can_be_placed_sampled_and_dismantled_from_the_fixed_seat() {
+        let catalog = Catalog::native();
+        let mut tool = PartTool::default().for_kind(Kind::Rotor);
+        tool.spin = Spin::Deg270;
+        let mut world = LogicWorld::default();
+        let mut deck = VoxelModel::empty();
+        let mut edit = deck.begin_edit();
+        let cell = IVec3::ZERO;
+        edit.set(cell, Symbol::cube(7)).unwrap();
+        edit.publish();
+        let id = world.spawn(deck, Pose::IDENTITY).unwrap();
+        world.enable_island(id, cell, DVec3::ZERO).unwrap();
+        let hit = HitTarget::Voxel {
+            cell,
+            normal: IVec3::Z,
+        };
+        let aim = tool
+            .aim(&catalog, &world.snapshot(id).unwrap(), hit, false)
+            .unwrap();
+        let place = aim.command.unwrap();
+        assert!(aim.guidance.label.unwrap().contains(Kind::Rotor.name()));
+        assert_eq!(place.install[0].support, Some(cell));
+        assert_eq!(place.install[0].target, cell + IVec3::Z);
+        let commit = |world: &mut LogicWorld, order: StructureCommand| {
+            let end = world.next_tick() + order.action.duration() + 1;
+            let report = world.step_commands([order.into()]).unwrap();
+            assert!(report.accepted[0].is_ok(), "{:?}", report.accepted);
+            world.advance_before(end).unwrap();
+        };
+        commit(&mut world, place);
+        let snapshot = world.snapshot(id).unwrap();
+        let key = snapshot.parts.occupant(cell + IVec3::Z).unwrap();
+        let mut sample = PartTool::default();
+        assert!(sample.sample(&catalog, snapshot.parts.get(key).unwrap()));
+        assert_eq!(sample.selected, Kind::Rotor);
+        assert_eq!(sample.spin, tool.spin);
+        let remove = sample
+            .aim(&catalog, &snapshot, HitTarget::Part(key), true)
+            .unwrap()
+            .command
+            .unwrap();
+        assert_eq!(remove.action, Action::Dismantle);
+        assert_eq!(remove.remove, [key]);
+        commit(&mut world, remove);
+        assert!(world.snapshot(id).unwrap().parts.is_empty());
     }
 }

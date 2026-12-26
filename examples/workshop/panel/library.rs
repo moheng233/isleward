@@ -37,6 +37,16 @@ fn neighbor(page: BuildItem, from: Choice, key: KeyCode) -> Choice {
     }
 }
 
+#[test]
+fn part_selection_wraps_through_the_rotor_in_both_directions() {
+    use fittings::Kind::{Cargo, Oak, Rotor};
+    let next = |kind, key| neighbor(BuildItem::Part, Choice::Part(kind), key);
+    assert_eq!(next(Oak, KeyCode::ArrowRight), Choice::Part(Rotor));
+    assert_eq!(next(Rotor, KeyCode::ArrowRight), Choice::Part(Cargo));
+    assert_eq!(next(Cargo, KeyCode::ArrowLeft), Choice::Part(Rotor));
+    assert_eq!(next(Rotor, KeyCode::ArrowLeft), Choice::Part(Oak));
+}
+
 impl Workshop {
     pub(super) fn close_browser(&mut self) -> GameResult {
         self.library = None;
@@ -230,12 +240,17 @@ fn parts<'a>(s: &State, art: &'a art::Art, over: Option<Choice>) -> View<'a> {
     let mut cards = row![].spacing(10);
     for k in fittings::Kind::ALL {
         let selected = s.equipped == BuildItem::Part && Some(k) == s.part;
+        let (first, note) = k.details();
+        let mut info = column![label(first, 14., MUTED)].spacing(4).align_x(Center);
+        if let Some(note) = note {
+            info = info.push(label(note, 14., MUTED));
+        }
         let body = column![
             art.part(k, 134.),
             row![label(k.name(), 19., WHITE), checked(selected)]
                 .spacing(4)
                 .align_y(Center),
-            label(k.description(), 14., MUTED)
+            info.height(42)
         ]
         .spacing(12)
         .align_x(Center);
@@ -245,7 +260,7 @@ fn parts<'a>(s: &State, art: &'a art::Art, over: Option<Choice>) -> View<'a> {
         label("选择部件", 16., MUTED),
         cards,
         label(
-            "贴面部件跟随目标表面，放置前可按 R 旋转。种树时请对准平整草地。",
+            "按 R 旋转贴面部件。旋转轴的转盘可继续搭建。种树需平整草地。",
             14.,
             MUTED
         )

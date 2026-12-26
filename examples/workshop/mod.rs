@@ -641,16 +641,10 @@ impl Workshop {
                 return Ok(());
             }
         };
-        if let Driver::Live(live) = &mut self.driver {
-            let queued = self.weld_feedback.send(live, command)?;
-            self.notice = Some((
-                self.tick + 30,
-                if queued {
-                    "正在编辑部件"
-                } else {
-                    "编辑队列已满，请重试"
-                },
-            ));
+        if matches!(self.driver, Driver::Live(_)) {
+            if self.send_live(command, 30)? {
+                self.notice = Some((self.tick + 30, "正在编辑部件"));
+            }
         } else {
             let count = self.replay_tick(self.tick, Some(command.into()))?;
             self.accepted(count);
@@ -658,19 +652,53 @@ impl Workshop {
         Ok(())
     }
     fn submit_object(&mut self, command: Command) -> GameResult<bool> {
-        match &mut self.driver {
-            Driver::Live(live) => {
-                if !self.weld_feedback.send(live, command)? {
-                    self.notice = Some((self.tick + 65, "编辑队列已满，请重试"));
-                    return Ok(false);
-                }
-            }
-            Driver::Replay(world) => {
-                let tick = self.tick.max(world.next_tick());
-                self.replay_tick(tick, Some(command))?;
-            }
-        }
+        let Driver::Replay(world) = &self.driver else {
+            return self.send_live(command, 65);
+        };
+        let tick = self.tick.max(world.next_tick());
+        self.replay_tick(tick, Some(command))?;
         Ok(true)
+    }
+
+    fn send_live(&mut self, command: impl Into<Command>, retry_ticks: u64) -> GameResult<bool> {
+        if self.stopped() {
+            return Ok(false);
+        }
+        let Driver::Live(live) = &mut self.driver else {
+            return Err(BootError::Generic("cannot enqueue a replay edit".into()));
+        };
+        match self.weld_feedback.send(live, command) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {
+                self.notice = Some((self.tick + retry_ticks, "编辑队列已满，请重试"));
+            }
+            Err(error) => self.stop_live(error)?,
+        }
+        Ok(false)
+    }
+
+    fn stop_live(&mut self, error: String) -> GameResult {
+        let Driver::Live(live) = &mut self.driver else {
+            return Err(BootError::Generic(error));
+        };
+        let Some((reason, last)) = live.take_failure() else {
+            return Err(BootError::Generic(error));
+        };
+        self.library = None;
+        self.inspector.settings = false;
+        self.rotor_menu = None;
+        self.pending_rotor = None;
+        if let Some(states) = last {
+            self.install(states)?;
+            self.follow_player();
+        }
+        eprintln!(
+            "工坊模拟已停止，最后有效画面：第 {} 刻：{reason}",
+            self.tick
+        );
+        let ui = self.panel.as_mut().ok_or(BootError::Generic(error))?;
+        ui.program.stop(self.tick, reason);
+        self.grab(false)
     }
 
     fn reset_meter(&mut self) {
@@ -683,6 +711,9 @@ impl Workshop {
         self.held = None;
         self.replica = None;
         self.weld = None;
+        if self.stopped() {
+            return Ok(());
+        }
         match &mut self.driver {
             Driver::Live(live) => live.release_control().map_err(BootError::Generic)?,
             Driver::Replay(world) => {
@@ -694,6 +725,7 @@ impl Workshop {
     }
 
     fn grab(&mut self, lock: bool) -> GameResult {
+        let lock = lock && !self.stopped();
         self.cancel_build();
         self.scroll = PixelScroll::default();
         if !lock {
@@ -887,10 +919,8 @@ impl Workshop {
             self.accepted(0);
             return Ok(());
         };
-        if let Driver::Live(live) = &mut self.driver {
-            if !self.weld_feedback.send(live, command)? {
-                self.notice = Some((self.tick + 65, "编辑队列已满，请重试"));
-            }
+        if matches!(self.driver, Driver::Live(_)) {
+            self.send_live(command, 65)?;
         } else {
             let n = self.replay_tick(self.tick, Some(command.into()))?;
             self.accepted(n);
@@ -1144,9 +1174,17 @@ impl EventHandler for Workshop {
     }
     fn update(&mut self, ctx: &mut Context) -> GameResult {
         self.apply_ui()?;
-        if let Driver::Live(live) = &mut self.driver
-            && let Some(publication) = live.poll().map_err(BootError::Generic)?
-        {
+        if self.stopped() {
+            return Ok(());
+        }
+        let publication = match &mut self.driver {
+            Driver::Live(live) => match live.poll() {
+                Ok(publication) => publication,
+                Err(error) => return self.stop_live(error),
+            },
+            Driver::Replay(_) => None,
+        };
+        if let Some(publication) = publication {
             self.install(publication.snapshot)?;
             for receipt in publication.receipts {
                 let feedback = self.weld_feedback.receive(receipt.transaction);
@@ -1210,7 +1248,9 @@ impl EventHandler for Workshop {
     }
     fn key_down_event(&mut self, ctx: &mut Context, input: KeyEvent, repeat: bool) -> GameResult {
         self.apply_ui()?;
-        if let PhysicalKey::Code(key) = input.physical_key {
+        if !self.stopped()
+            && let PhysicalKey::Code(key) = input.physical_key
+        {
             self.press_key(ctx, key, repeat)?;
         }
         Ok(())

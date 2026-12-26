@@ -185,6 +185,7 @@ pub struct Realtime<S = SpatialSnapshot> {
     outstanding: usize,
     latest: Mailbox<S>,
     worker: Option<JoinHandle<Result<(), String>>>,
+    failure: Option<String>,
 }
 
 impl Realtime {
@@ -295,6 +296,7 @@ impl<S> Realtime<S> {
             outstanding: 0,
             latest,
             worker: Some(worker),
+            failure: None,
         }
     }
 
@@ -333,21 +335,20 @@ impl<S> Realtime<S> {
     }
 
     pub fn submit(&mut self, command: impl Into<Command>) -> Result<bool, String> {
+        let inbox = self.inbox.as_ref().ok_or("logic thread stopped")?;
         if self.outstanding == CAPACITY {
             return Ok(false);
         }
-        match self
-            .inbox
-            .as_ref()
-            .unwrap()
-            .try_send((Instant::now(), command.into()))
-        {
+        match inbox.try_send((Instant::now(), command.into())) {
             Ok(()) => {
                 self.outstanding += 1;
                 Ok(true)
             }
             Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err("logic thread stopped".into()),
+            Err(TrySendError::Disconnected(_)) => {
+                self.join()?;
+                Err("logic thread stopped".into())
+            }
         }
     }
 
@@ -363,10 +364,19 @@ impl<S> Realtime<S> {
         Ok(publication)
     }
 
+    pub fn take_failure(&mut self) -> Option<(String, Option<S>)> {
+        let reason = self.failure.take()?;
+        let last = self.latest.lock().unwrap().take().map(|p| p.snapshot);
+        Some((reason, last))
+    }
+
     fn join(&mut self) -> Result<(), String> {
         self.inbox.take();
         if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| "logic thread panicked")??;
+            worker
+                .join()
+                .map_err(|_| "logic thread panicked")?
+                .inspect_err(|reason| self.failure = Some(reason.clone()))?;
         }
         Ok(())
     }
@@ -393,6 +403,58 @@ mod tests {
     };
     use glam::IVec3;
     use voxel::{Symbol, VoxelModel};
+
+    #[test]
+    fn invalid_input_and_normal_shutdown_are_not_worker_failures() {
+        let mut host = Realtime::start_scene(LogicWorld::default());
+        let invalid = Control {
+            direction: glam::DVec3::NAN,
+            ..Control::default()
+        };
+        assert!(host.control(invalid).is_err());
+        assert!(host.take_failure().is_none());
+        host.join().unwrap();
+        assert!(host.poll().is_err());
+        assert!(host.take_failure().is_none());
+    }
+
+    #[test]
+    fn worker_failure_keeps_the_last_snapshot_for_poll_and_submit() {
+        for (submit, publish) in [(false, true), (true, true), (false, false)] {
+            let mut world = LogicWorld::default();
+            let id = world.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
+            let first = world.next_tick();
+            let mut host = Realtime::spawn(world, move |world| {
+                if publish && world.next_tick() == first + 1 {
+                    return Ok(world.next_tick());
+                }
+                Err("projection failed")
+            });
+            let timeout = Instant::now() + Duration::from_secs(5);
+            while !host.worker.as_ref().unwrap().is_finished() {
+                assert!(Instant::now() < timeout);
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            let edit = || EditCommand {
+                target: id,
+                action: Action::Place,
+                material: Symbol::cube(31),
+                cells: vec![IVec3::ZERO],
+            };
+            let error = if submit {
+                host.submit(edit()).unwrap_err()
+            } else {
+                host.poll().err().unwrap()
+            };
+            assert_eq!(error, "projection failed");
+            assert_eq!(
+                host.take_failure(),
+                Some((error, publish.then_some(first + 1)))
+            );
+            assert!(host.submit(edit()).is_err());
+            assert!(host.take_failure().is_none());
+        }
+    }
 
     #[test]
     fn boundaries_do_not_drift() {

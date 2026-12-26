@@ -3,6 +3,23 @@ use super::*;
 use isleward::scenes::hud as text_engine;
 
 #[test]
+fn worker_failure_replaces_open_menu_and_blocks_queued_and_late_actions() {
+    let mut panel = Panel {
+        state: Some(state(true)),
+        focus: Some(Choice::Material(2)),
+        commands: vec![Message::Resume],
+        ..Panel::default()
+    };
+    panel.stop(73, "projection failed".into());
+    let _ = panel.update(Message::Resume);
+    let _ = panel.update(Message::Hover(Choice::Material(1)));
+    assert!(panel.commands.is_empty());
+    assert!(panel.focus.is_none());
+    assert_eq!(panel.stopped, Some((73, "projection failed".into())));
+    let _ = panel.view();
+}
+
+#[test]
 fn embedded_font_rasterizes_the_hud_without_fallback() {
     let chars: std::collections::BTreeSet<_> = concat!(
         include_str!("../mod.rs"),

@@ -79,6 +79,7 @@ pub(super) struct Panel {
     inspection: Option<inspector::Display>,
     focus: Option<Choice>,
     commands: Vec<Message>,
+    stopped: Option<(u64, String)>,
     pub(super) size: iced::Size,
 }
 
@@ -115,6 +116,19 @@ impl Program for Panel {
     type Message = Message;
 
     fn view(&self) -> View<'_> {
+        if let Some((tick, reason)) = &self.stopped {
+            use style::{CORAL, MUTED, WHITE, label, modal};
+            return modal(
+                iced::widget::column![
+                    label("工坊模拟已停止", 24., CORAL),
+                    label(format!("最后有效画面：第 {tick} 刻"), 16., WHITE),
+                    label(reason.as_str(), 16., WHITE),
+                    label("无法继续操作，请关闭窗口。", 14., MUTED),
+                ]
+                .spacing(12),
+                540.,
+            );
+        }
         let Some(s) = &self.state else {
             return space().into();
         };
@@ -134,6 +148,9 @@ impl Program for Panel {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if self.stopped.is_some() {
+            return Task::none();
+        }
         match message {
             Message::Hover(choice) => self.focus = Some(choice),
             action => self.commands.push(action),
@@ -143,6 +160,12 @@ impl Program for Panel {
 }
 
 impl Panel {
+    pub(super) fn stop(&mut self, tick: u64, reason: String) {
+        self.commands.clear();
+        self.focus = None;
+        self.stopped = Some((tick, reason));
+    }
+
     pub(super) fn publish(
         &mut self,
         scene: &RenderScene,
@@ -218,6 +241,9 @@ impl InputLayer for Workshop {
         }
         let focus = ui.program.focus;
         let status = ui.window_event(event);
+        if ui.program.stopped.is_some() {
+            return InputStatus::Captured;
+        }
         // iced 先通知途经的卡片，再由详情视图捕获拖动。
         if status == InputStatus::Captured && matches!(event, WindowEvent::CursorMoved { .. }) {
             ui.program.focus = focus;
@@ -237,6 +263,12 @@ impl InputLayer for Workshop {
 }
 
 impl Workshop {
+    pub(super) fn stopped(&self) -> bool {
+        self.panel
+            .as_ref()
+            .is_some_and(|ui| ui.program.stopped.is_some())
+    }
+
     pub(super) fn activate_tool(&mut self, tool: Tool) -> GameResult {
         self.equip(tool)?;
         if !self.captured {
@@ -278,7 +310,7 @@ impl Workshop {
             return Ok(());
         }
         for action in std::mem::take(&mut ui.program.commands) {
-            if self.captured {
+            if self.captured || self.stopped() {
                 break;
             }
             if self.rotor_menu.is_some() {

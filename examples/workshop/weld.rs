@@ -20,7 +20,7 @@ impl Feedback {
         &mut self,
         live: &mut Realtime<Vec<SpatialSnapshot>>,
         command: impl Into<Command>,
-    ) -> GameResult<bool> {
+    ) -> Result<bool, String> {
         let command = command.into();
         let message = match command {
             Command::Weld(_) => Some("正在焊接"),
@@ -28,7 +28,7 @@ impl Feedback {
             Command::Object(crate::logic::ObjectCommand::Delete { .. }) => Some("已删除整个结构"),
             _ => None,
         };
-        let queued = live.submit(command).map_err(BootError::Generic)?;
+        let queued = live.submit(command)?;
         if queued {
             self.submitted.push_back(message);
         }
@@ -286,9 +286,8 @@ impl Workshop {
             }
             Ok(Action::Join(weld)) => {
                 let command = Command::Weld(weld);
-                if let Driver::Live(live) = &mut self.driver {
-                    if !self.weld_feedback.send(live, command)? {
-                        self.notice = Some((self.tick + 65, "编辑队列已满，请重试"));
+                if matches!(self.driver, Driver::Live(_)) {
+                    if !self.send_live(command, 65)? {
                         return Ok(());
                     }
                     self.notice = Some((self.tick + 30, "等待确认焊接"));

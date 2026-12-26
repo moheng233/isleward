@@ -488,6 +488,30 @@ fn impact_exiting_the_original_sweep_joins_a_previously_unreachable_third_body()
 }
 
 #[test]
+fn isolated_fast_impacts_include_distant_prescribed_stops_without_a_global_retry() {
+    for speed in [0., -4.] {
+        let mut bodies = volley(2, 1.75);
+        for lane in bodies[9..].chunks_exact_mut(3) {
+            lane[2].prescribed = true;
+            lane[2].linear.x = speed;
+        }
+        let mut replay = Replay::default();
+        let log = replay.step(&mut bodies);
+        for id in [9, 12] {
+            let first = contacts(&log, id, id + 1).next().unwrap().time;
+            let second = contacts(&log, id + 1, id + 2).next().unwrap().time;
+            assert!(0. < first && first < second && second < DT);
+            for b in &bodies[id as usize..id as usize + 3] {
+                assert!(b.linear.distance(speed * DVec3::X) < 1e-8);
+            }
+        }
+        let stats = replay.live.island_stats();
+        assert_eq!(replay.live.step_stats().sweep_queries + 1, log.substeps.len());
+        assert_eq!((stats.groups, stats.retries), (2, 0));
+    }
+}
+
+#[test]
 fn local_time_only_visits_the_impacted_lanes() {
     let mut bodies = volley(6, 1.15);
     for b in &mut bodies[9..] {

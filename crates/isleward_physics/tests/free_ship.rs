@@ -655,3 +655,57 @@ fn separating_a_driven_subtree_preserves_both_world_states_and_all_internal_axes
         branch.begin(branch.stamp()).unwrap();
     }
 }
+
+fn spinning_arm(limits: Option<[f64; 2]>, side: f64) -> Ship {
+    let mut b = hull();
+    b.angular = Z;
+    let mut j = rotor(2, 1, 2. * X + side * Y);
+    j.mount.pivot = 2. * X;
+    j.mount.limits = limits;
+    ship(b, vec![j])
+}
+
+#[test]
+fn centrifugal_load_starts_an_idle_joint_even_at_zero_relative_speed() {
+    for side in [-1., 1.] {
+        let mut s = spinning_arm(None, side);
+        s.begin(stamp(0)).unwrap();
+        let out = s.advance(&[(2, OFF)]).unwrap();
+        assert!(out.limits.is_empty() && out.contacts.is_empty());
+        let axis = &out.axes[0];
+        near(axis.consumed_j, 0.);
+        // 两个 6 kg 刚体的约化质量 3 kg。绕整组质心 I=20−12 sin(q)，交叉项 B=4−6 sin(q)。
+        let v = axis.state.speed * side;
+        let q = axis.state.angle * side;
+        assert!(v < 0. && q < 0., "{axis:?}");
+        near(q, 0.5 * DT * v);
+        s.begin(stamp(1)).unwrap();
+        let w = s.hull().angular.z;
+        let i = 20. - 12. * q.sin();
+        let b = 4. - 6. * q.sin();
+        near(i * w + b * side * v, 20.);
+        near(i * w * w + 2. * b * w * side * v + 4. * v * v, 20.);
+        near(
+            b * w + 4. * side * v - 4.,
+            -6. * side * DT * (q.sin() / q) * (w + 0.5 * side * v),
+        );
+    }
+}
+
+#[test]
+fn a_closed_stop_carries_the_centrifugal_load_without_a_fictitious_impact() {
+    for side in [-1., 1.] {
+        let bounds = if side > 0. { [0., 1.] } else { [-1., 0.] };
+        let mut s = spinning_arm(Some(bounds), side);
+        for tick in 0..60 {
+            s.begin(stamp(tick)).unwrap();
+            let out = s.advance(&[(2, OFF)]).unwrap();
+            assert_eq!(out.limits.len(), 1);
+            near(out.limits[0].impulse, side * 6. * DT);
+            near(out.axes[0].state.angle, 0.);
+            near(out.axes[0].state.speed, 0.);
+            near(out.impact_j, 0.);
+            near(s.hull().angular.z, 1.);
+        }
+    }
+}

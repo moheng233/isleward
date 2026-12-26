@@ -7,6 +7,7 @@ use crate::{
     precision::CONTACT_ARC_M,
     solver::{
         PENETRATION_M, RIGID_CONTACT_M, SOLVER_DELTA_MPS,
+        articulation::sweep::{Bend, Segment},
         contact::{Shape, separation},
     },
 };
@@ -15,6 +16,7 @@ struct Flight<'a> {
     system: System<'a>,
     start: Motion,
     end: Motion,
+    bend: Bend,
     support: Vec<Row>,
     base: Pose,
     velocity: DVec3,
@@ -40,11 +42,17 @@ impl<'a> Flight<'a> {
             &dynamics::inverse(system.mass(&f))?,
         )?;
         held.retain(|r| r.velocity(&unit.motion.rates).length() <= SOLVER_DELTA_MPS);
-        let (dt, end, support) = system.segment(&start, &held, dt)?;
+        let Segment {
+            dt,
+            end,
+            support,
+            bend,
+        } = system.segment(&start, &held, dt)?;
         Ok(Self {
             system,
             start,
             end,
+            bend,
             support,
             base: unit.hull.pose,
             velocity,
@@ -59,7 +67,8 @@ impl<'a> Flight<'a> {
             .angles
             .iter()
             .zip(&self.end.angles)
-            .map(|(a, b)| a + t * (b - a))
+            .enumerate()
+            .map(|(i, (a, b))| a + t * (b - a) + t * (1. - t) * self.bend.at(i))
             .collect();
         let frame = self.system.rig.frame(&angles);
         let root = self.system.origin(&frame, self.dt * t);
@@ -90,6 +99,7 @@ impl<'a> Flight<'a> {
         };
         let arm = |index: usize, b: Aabb| {
             let mut speed = root.length();
+            let mut acceleration = 0.;
             let mut factor = local.map_or(1., |n| project(n, root));
             let mut direction = local;
             let mut previous = DVec3::ZERO;
@@ -98,10 +108,12 @@ impl<'a> Flight<'a> {
                 for &i in &rig.nodes[index - 1].path {
                     let node = &rig.nodes[i];
                     let mount = node.joint.mount;
-                    bound += factor * speed * speed * previous.distance(mount.pivot);
+                    bound +=
+                        (factor * speed * speed + acceleration) * previous.distance(mount.pivot);
                     let delta = self.end.angles[i] - self.start.angles[i];
+                    let bend = self.bend.at(i).abs();
                     if let Some(n) = direction {
-                        if delta != 0. {
+                        if delta != 0. || bend != 0. {
                             factor = if factor * speed == 0. {
                                 n.cross(mount.axis).length()
                             } else {
@@ -112,11 +124,12 @@ impl<'a> Flight<'a> {
                             glam::DQuat::from_axis_angle(mount.axis, -self.start.angles[i]);
                         direction = Some(node.joint.link.rest.rotation.conjugate() * (initial * n));
                     }
-                    speed += delta.abs();
+                    speed += delta.abs() + bend;
+                    acceleration += 2. * bend;
                     previous = node.pivot;
                 }
             }
-            bound + factor * speed * speed * b.radius(previous)
+            bound + (factor * speed * speed + acceleration) * b.radius(previous)
         };
         let mut bound = arm(slot, shape);
         if let Some(c) = &self.system.carrier {

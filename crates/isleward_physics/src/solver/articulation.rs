@@ -12,7 +12,7 @@ mod impact;
 mod ship;
 mod sweep;
 
-pub use ship::{GroupStep, Receipt, RootStep, Ship, Stamp, advance_group};
+pub use ship::{GroupStep, Receipt, RootStep, Ship, Stamp, advance_group, advance_mixed};
 
 pub struct Joint {
     pub mount: Mount,

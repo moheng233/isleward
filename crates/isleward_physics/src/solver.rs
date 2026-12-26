@@ -1012,7 +1012,17 @@ fn advance(
     broad: &mut BroadPhase,
     bodies: &mut [Body],
     dt: f64,
+    report: Report<'_>,
+) -> Result<(), String> {
+    advance_tracking(broad, bodies, dt, report, &mut events::Events::default())
+}
+
+fn advance_tracking(
+    broad: &mut BroadPhase,
+    bodies: &mut [Body],
+    dt: f64,
     mut report: Report<'_>,
+    events: &mut events::Events,
 ) -> Result<(), String> {
     broad.step_stats = Default::default();
     broad.islands = Default::default();
@@ -1067,7 +1077,6 @@ fn advance(
         body.linear = body.linear_after_gravity(dt);
     }
     let mut loads = settling::Loads::default();
-    let mut events = events::Events::default();
     let mut time = 0.;
     loop {
         if let Report::Audit(log) = &mut report {
@@ -1077,19 +1086,12 @@ fn advance(
             });
         }
         broad.step_stats.contact_queries += 1;
-        solve_active(
-            broad,
-            bodies,
-            time,
-            &mut report,
-            None,
-            &mut loads,
-            &mut events,
-        );
+        solve_active(broad, bodies, time, &mut report, None, &mut loads, events);
         if let Report::Audit(log) = &mut report {
             log.substeps.last_mut().unwrap().after = audit::Motion::snapshot(bodies);
         }
         if time >= dt {
+            events.record(broad, bodies, 0.);
             return Ok(());
         }
         broad.step_stats.sweep_queries += 1;

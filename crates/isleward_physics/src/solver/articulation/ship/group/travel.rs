@@ -127,6 +127,18 @@ impl<'a> Flight<'a> {
     }
 
     fn commit(&self, unit: &mut Unit<'a>, time: f64, out: &mut GroupStep) -> Result<(), Error> {
+        for (slot, swept) in unit.paths.iter_mut().enumerate() {
+            if slot == 0 && unit.hull.prescribed {
+                continue;
+            }
+            if let Some(bounds) = self.system.rig.tree(slot).bounds() {
+                let segment = bounds
+                    .world(self.pose(slot, 0.))
+                    .union(bounds.world(self.pose(slot, 1.)))
+                    .expanded(RIGID_CONTACT_M + self.curvature(slot, bounds, None) / 8.);
+                *swept = Some(swept.map_or(segment, |old| old.union(segment)));
+            }
+        }
         let mut events = Events::new(unit.commands.len());
         self.system
             .record(&self.start.angles, &self.support, 0., &mut events)?;

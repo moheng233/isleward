@@ -247,6 +247,10 @@ impl Events {
             times.append(&mut group.times);
             for (k, &i) in group.indices.iter().enumerate() {
                 if !bodies[i].prescribed {
+                    if let Some(path) = self.paths.get_mut(i) {
+                        let limit = broad.sweep_bounds(i).expanded(group.margin);
+                        *path = Some(path.map_or(limit, |old| old.union(limit)));
+                    }
                     bodies[i].clone_from(&group.bodies[k]);
                     self.origins[i] = group.events.origins[k];
                 }

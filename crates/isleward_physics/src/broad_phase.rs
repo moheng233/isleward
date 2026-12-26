@@ -175,6 +175,11 @@ impl BroadPhase {
         self.proxies[i].bounds.unwrap()
     }
 
+    pub(crate) fn segment_bounds(&self, i: usize, body: &Body, dt: f64) -> Option<Aabb> {
+        let bounds = self.local(i).surface().bounds()?;
+        Some(Sweep::new(body, body.linear, dt).node(bounds))
+    }
+
     pub(crate) fn restricted(&self, indices: &[usize], margin: f64) -> Self {
         let mut local = Self {
             spatial_only: self.spatial_only,

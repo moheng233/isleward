@@ -57,7 +57,7 @@ impl Partition {
             .project(&entity.config, serial, |cell, symbol| {
                 weld.is_none() && cell_colliders(cell, symbol).iter().any(blocked)
             })?;
-        Self::partition(id, entity, Some(serial), last_id, config, count)
+        Self::from_config(id, entity, Some(serial), last_id, config, count)
     }
 
     fn release(id: SpatialId, entity: &SpatialEntity, last_id: u64) -> Result<Self, String> {
@@ -72,10 +72,10 @@ impl Partition {
             .revision
             .checked_add(1)
             .ok_or("structure revision overflow")?;
-        Self::partition(id, entity, None, last_id, config, 0)
+        Self::from_config(id, entity, None, last_id, config, 0)
     }
 
-    fn partition(
+    fn from_config(
         id: SpatialId,
         entity: &SpatialEntity,
         serial: Option<u64>,

@@ -4,7 +4,7 @@ use super::{
 };
 
 mod group;
-pub use group::{GroupStep, RootStep, advance_group};
+pub use group::{GroupStep, RootStep, advance_group, advance_mixed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {

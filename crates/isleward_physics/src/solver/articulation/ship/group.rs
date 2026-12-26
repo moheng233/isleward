@@ -1,6 +1,7 @@
 use super::{Phase, Receipt, Ship, Stamp, angular, spin};
 use crate::{
     Body, DT, Pose,
+    broad_phase::Aabb,
     solver::{
         ContactDiagnostic, SOLVER_DELTA_MPS,
         articulation::{
@@ -16,8 +17,10 @@ use glam::{DMat3, DVec3};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod collision;
+mod mixed;
 mod travel;
 pub(super) use collision::project;
+pub use mixed::advance_mixed;
 
 #[derive(Debug)]
 pub struct RootStep {
@@ -48,6 +51,7 @@ struct Unit<'a> {
     external: Load,
     deferred: Load,
     baseline: DVec3,
+    paths: Vec<Option<Aabb>>,
 }
 
 struct Commit {
@@ -113,6 +117,7 @@ impl<'a> Unit<'a> {
             motion,
             loads,
             baseline,
+            paths: Vec::new(),
             drive: DriveStep {
                 rates: Vec::new(),
                 motors: Vec::new(),
@@ -380,22 +385,37 @@ fn launch(units: &mut [Unit<'_>], out: &mut GroupStep) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn advance_group(ships: &mut [Ship], drives: &[(u64, Drive)]) -> Result<GroupStep, Error> {
-    let tick = ships.first().ok_or(Error::Input)?.stamp.tick;
+struct Plan {
+    out: GroupStep,
+    commits: Vec<Commit>,
+    bounds: Vec<Aabb>,
+}
+
+fn plan<'a>(
+    ships: impl Iterator<Item = &'a Ship>,
+    drives: &[(u64, Drive)],
+    trace: bool,
+) -> Result<Plan, Error> {
+    let mut ships = ships.peekable();
+    let tick = ships.peek().ok_or(Error::Input)?.stamp.tick;
     let mut ids = BTreeSet::new();
     let mut inputs: BTreeMap<_, _> = drives.iter().copied().collect();
     if inputs.len() != drives.len() {
         return Err(Error::Input);
     }
-    let mut units = Vec::with_capacity(ships.len());
-    for (index, ship) in ships.iter().enumerate() {
+    let mut units = Vec::with_capacity(ships.size_hint().0);
+    for (index, ship) in ships.enumerate() {
         if !matches!(ship.phase, Phase::Ready(_))
             || ship.stamp.tick != tick
             || ship.rig.slots.keys().any(|&id| !ids.insert(id))
         {
             return Err(Error::Input);
         }
-        units.push(Unit::new(index, ship, &mut inputs)?);
+        let mut unit = Unit::new(index, ship, &mut inputs)?;
+        if trace {
+            unit.paths.resize(ship.members.len() + 1, None);
+        }
+        units.push(unit);
     }
     if !inputs.is_empty() {
         return Err(Error::Input);
@@ -403,19 +423,40 @@ pub fn advance_group(ships: &mut [Ship], drives: &[(u64, Drive)]) -> Result<Grou
     units.sort_by_key(|u| u.hull.id);
     let mut out = GroupStep::default();
     travel::advance(&mut units, &mut out)?;
+    let bounds = units
+        .iter()
+        .flat_map(|u| u.paths.iter().flatten().copied())
+        .collect();
     let commits = units
         .into_iter()
         .map(|u| u.finish(&mut out))
         .collect::<Result<Vec<_>, _>>()?;
-    // 多船共享一个确认边界。任一输入、余程或回执失败，所有权威对象仍可从原刻重试。
-    for commit in commits {
-        let ship = &mut ships[commit.index];
-        ship.hull = commit.hull;
-        ship.publish(
-            commit.due,
-            &out.axes[commit.start..commit.end],
-            commit.receipt,
-        );
+    Ok(Plan {
+        out,
+        commits,
+        bounds,
+    })
+}
+
+impl Plan {
+    fn publish(self, ships: &mut [Ship], extras: &mut [Ship]) -> GroupStep {
+        for commit in self.commits {
+            let ship = if commit.index < ships.len() {
+                &mut ships[commit.index]
+            } else {
+                &mut extras[commit.index - ships.len()]
+            };
+            ship.hull = commit.hull;
+            ship.publish(
+                commit.due,
+                &self.out.axes[commit.start..commit.end],
+                commit.receipt,
+            );
+        }
+        self.out
     }
-    Ok(out)
+}
+
+pub fn advance_group(ships: &mut [Ship], drives: &[(u64, Drive)]) -> Result<GroupStep, Error> {
+    Ok(plan(ships.iter(), drives, false)?.publish(ships, &mut []))
 }

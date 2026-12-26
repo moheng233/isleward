@@ -147,11 +147,13 @@ impl Chains {
     }
 }
 
+#[derive(Clone)]
 struct Patch {
     shapes: [Arc<[Collider]>; 2],
     range: Range<usize>,
 }
 
+#[derive(Clone)]
 struct Anchor {
     local: [DVec3; 2],
     normal: DVec3,
@@ -159,7 +161,7 @@ struct Anchor {
     friction: DVec3,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SupportCache {
     pub(super) duration: f64,
     patches: HashMap<Key, Patch>,

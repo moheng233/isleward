@@ -3,7 +3,7 @@ use crate::material::STEEL_PANEL;
 use glam::{DMat3, DQuat};
 use isleward_defs::ROTOR_WIDTH;
 use isleward_physics::solver::{
-    articulation::{Articulation, Joint, Ship, Stamp, advance_group},
+    articulation::{Articulation, Joint, Ship, Stamp, advance_mixed},
     revolute::{Drive, Error, Link, Mount, State},
 };
 use std::f64::consts::TAU;
@@ -309,6 +309,9 @@ impl LogicWorld {
                 }
             }
             let mut ship = if joints.is_empty() {
+                if !b.prescribed {
+                    continue;
+                }
                 Ship::rigid(b.clone(), stamp)
             } else {
                 let rig = Articulation::new(b.id, joints).map_err(fail)?;
@@ -378,7 +381,30 @@ impl Physics {
             })
             .collect();
         self.shafts.project(bodies, true)?;
-        let step = advance_group(&mut self.shafts.ships, &drives).map_err(fail)?;
+        let attached: BTreeSet<_> = self
+            .shafts
+            .ships
+            .iter()
+            .flat_map(assembly)
+            .map(|b| b.id)
+            .collect();
+        let mut loose: Vec<_> = bodies
+            .iter()
+            .filter(|b| !attached.contains(&b.id))
+            .cloned()
+            .collect();
+        let (step, mut result) = advance_mixed(
+            &mut self.shafts.ships,
+            &drives,
+            &mut loose,
+            &mut self.broad,
+            self.contact_debug,
+        )
+        .map_err(fail)?;
+        for b in loose {
+            let i = slot(bodies, b.id);
+            bodies[i] = b;
+        }
         self.shafts.copy_motion(bodies);
         let rotors = Arc::make_mut(&mut self.rotors);
         for a in step.axes {
@@ -394,7 +420,6 @@ impl Physics {
             axis.energy_j += a.consumed_j;
         }
         let contacts = self.contact_debug.then(|| {
-            let mut result = solver::ContactStep::default();
             for c in step.contacts {
                 result.events.push(solver::ContactSample {
                     first: c.first,
@@ -408,6 +433,7 @@ impl Physics {
                     supporting: false,
                 });
             }
+            result.events.sort_by(|a, b| a.time.total_cmp(&b.time));
             (result, false)
         });
         Ok(AdvanceResult {

@@ -244,7 +244,7 @@ impl Replay<'_> {
         let (id, action, count) = match &command {
             Command::Brush(c) => (c.target, c.action, c.cells.len()),
             Command::Structure(c) => (c.target, c.action, c.install.len()),
-            Command::Object(_) | Command::Weld(_) | Command::Cancel(_) => {
+            Command::Object(_) | Command::Weld(_) | Command::Rotor(_) | Command::Cancel(_) => {
                 return Err(format!("{name} 回放编辑步骤仅支持体素笔刷和部件安装"));
             }
         };

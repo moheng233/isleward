@@ -1,7 +1,7 @@
 use super::{Body, Constraint, DVec3, Pair, SupportCache, block, settling::Loads};
 use std::sync::Arc;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Group {
     pairs: Vec<Pair>,
     rows: Vec<Constraint>,
@@ -12,7 +12,7 @@ struct Group {
     changed: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Equilibrium {
     dt: f64,
     before: Vec<Body>,

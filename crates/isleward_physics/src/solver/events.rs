@@ -1,5 +1,6 @@
 use super::{
-    Body, BroadPhase, LocalTree, Pair, Pose, Report, Shape, integrate, safe_interval, separation,
+    Aabb, Body, BroadPhase, LocalTree, Pair, Pose, Report, Shape, integrate, safe_interval,
+    separation,
 };
 use glam::DVec3;
 
@@ -8,6 +9,7 @@ mod islands;
 #[derive(Default)]
 pub(super) struct Events {
     pub active: Vec<bool>,
+    pub paths: Vec<Option<Aabb>>,
     pending: Vec<(Pair, f64)>,
     origins: Vec<(Pose, f64)>,
     arrivals: Vec<(usize, f64, usize)>,
@@ -50,6 +52,19 @@ fn separated_until(broad: &BroadPhase, bodies: &[Body], p: Pair, start: f64, rea
 }
 
 impl Events {
+    pub(super) fn record(&mut self, broad: &BroadPhase, bodies: &[Body], dt: f64) {
+        if self.paths.is_empty() {
+            return;
+        }
+        for (i, (path, b)) in self.paths.iter_mut().zip(bodies).enumerate() {
+            if !b.prescribed
+                && let Some(next) = broad.segment_bounds(i, b, dt)
+            {
+                *path = Some(path.map_or(next, |old| old.union(next)));
+            }
+        }
+    }
+
     // 固定距离预留会令异速来件分批给同一刚体施力。只延后到另一份已有的安全期限，
     // 且不得跨过任何真实相交。按端点查找，不跨只读基座、不改变叶对顺序。
     fn align_arrivals(&mut self, broad: &BroadPhase, bodies: &[Body], start: f64, retained: usize) {
@@ -104,6 +119,7 @@ impl Events {
                 .iter()
                 .all(|b| b.angular == DVec3::ZERO && b.linear == bodies[0].linear)
         {
+            self.record(broad, bodies, end);
             broad.translate_index(bodies[0].linear * end);
             self.project(bodies, time, end, end, report);
             return Ok(end);
@@ -145,6 +161,7 @@ impl Events {
         if !valid || next <= time {
             return Err("invalid continuous collision step".into());
         }
+        self.record(broad, bodies, next - time);
         self.project(bodies, time, next, end, report);
         Ok(next)
     }

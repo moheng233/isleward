@@ -14,19 +14,33 @@ edition = "2024"
 
 [workspace.dependencies]
 glam = "0.34.3"
+iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "thread-pool", "x11", "advanced"] }
+iced_nodegraph = "=0.5.0"
+iced_wgpu = { version = "=0.14.0", features = ["image", "geometry"] }
+iced_winit = { version = "0.14.1", default-features = false, features = ["x11"] }
 rayon = "1.12"
 wgpu = "31.0.1"
 simba = { version = "0.10.2", features = ["portable_simd"] }
 tracy-client = { version = "=0.19.1", default-features = false, features = ["enable", "ondemand", "only-localhost", "only-ipv4"] }
 
+[patch.crates-io]
+cryoglyph = { git = "https://github.com/moheng233/cryoglyph.git", rev = "e3b136ff04da087c26626ff4e6f59770f0a9ea9f" }
+iced_nodegraph = { git = "https://github.com/moheng233/iced_nodegraph.git", rev = "b368e260957740dbe1a3da09f709ebf9cc117c5d" }
+iced_wgpu = { git = "https://github.com/moheng233/iced.git", rev = "b1d893cc0f01ce505b86b8531df4e5fd20a23793" }
+
 [features]
 default = ["workshop"]
 scenes = ["dep:isleward_render", "dep:glam"]
 workshop = ["scenes", "dep:bootstarp_render", "dep:wgpu"]
+iced = ["dep:bootstarp_render", "dep:iced", "dep:iced_nodegraph", "dep:iced_wgpu", "dep:iced_winit"]
 tracy = ["bootstarp_render/tracy"]
 
 [dependencies]
 bootstarp_render = { path = "crates/bootstarp_render", default-features = false, optional = true }
+iced = { workspace = true, optional = true }
+iced_nodegraph = { workspace = true, optional = true }
+iced_wgpu = { workspace = true, optional = true }
+iced_winit = { workspace = true, optional = true }
 isleward_logic = { path = "crates/isleward_logic" }
 isleward_render = { path = "crates/isleward_render", optional = true }
 voxel = { path = "crates/voxel" }
@@ -35,6 +49,10 @@ wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 isleward_logic = { path = "crates/isleward_logic", features = ["test-support"] }
+
+[[test]]
+name = "iced_overlay"
+required-features = ["iced"]
 
 [[bin]]
 name = "isleward"

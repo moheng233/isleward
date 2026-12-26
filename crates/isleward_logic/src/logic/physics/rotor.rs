@@ -2,6 +2,11 @@ use super::*;
 use crate::material::STEEL_PANEL;
 use glam::{DMat3, DQuat};
 use isleward_defs::ROTOR_WIDTH;
+use isleward_physics::solver::{
+    articulation::{Articulation, Joint, Ship, Stamp, advance_group},
+    revolute::{Drive, Error, Link, Mount, State},
+};
+use std::f64::consts::TAU;
 use std::sync::LazyLock;
 use voxel::Shape;
 
@@ -148,5 +153,284 @@ pub(super) fn mounted_pose(base: Pose, p: &ResolvedPlacement) -> Pose {
     Pose {
         translation: base.point(rest.translation),
         rotation: (base.rotation * rest.rotation).normalize(),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Shafts {
+    pub(super) changed: bool,
+    ships: Vec<Ship>,
+}
+
+fn slot(bodies: &[Body], id: u64) -> usize {
+    bodies
+        .binary_search_by_key(&id, |b| b.id)
+        .expect("live shaft member")
+}
+
+fn fail(e: Error) -> String {
+    format!("旋转轴求解失败 {e:?}")
+}
+
+fn assembly(ship: &Ship) -> impl Iterator<Item = &Body> {
+    std::iter::once(ship.hull()).chain(ship.members())
+}
+
+impl Shafts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.ships.is_empty()
+    }
+
+    pub(super) fn pending(&self, id: SpatialId) -> bool {
+        self.ships
+            .iter()
+            .any(|s| s.hull().id == id.local && s.pending().is_some())
+    }
+
+    fn receive(&mut self, bodies: &mut [Body], tick: u64) -> Result<(), String> {
+        for s in &mut self.ships {
+            let stamp = s.stamp();
+            if stamp.tick != tick {
+                return Err("stale rotor assembly".into());
+            }
+            let Some(r) = s.begin(stamp).map_err(fail)? else {
+                continue;
+            };
+            let i = slot(bodies, stamp.id);
+            let b = &mut bodies[i];
+            if b.mass == s.hull().mass {
+                b.linear = s.hull().linear;
+                b.angular = s.hull().angular;
+            } else {
+                // 拆合可改变质心。只有保留旧根身份的一支接收余量。
+                let j = r.impulse;
+                let k = j.angular + (r.point - b.center()).cross(j.linear);
+                let q = b.pose.rotation;
+                b.linear += j.linear / b.mass.kg;
+                b.angular += q * (b.mass.inertia.inverse() * (q.conjugate() * k));
+            }
+        }
+        Ok(())
+    }
+
+    fn project(&mut self, bodies: &mut [Body], sample_gravity: bool) -> Result<(), String> {
+        let mut kicks = Vec::new();
+        for ship in &mut self.ships {
+            kicks.clear();
+            for old in assembly(ship) {
+                let new = &bodies[slot(bodies, old.id)];
+                let mut dv = new.linear - old.linear;
+                if sample_gravity {
+                    dv += (new.gravity - ship.hull().gravity) * DT;
+                }
+                let dw = new.angular - old.angular;
+                if dv != DVec3::ZERO || dw != DVec3::ZERO {
+                    kicks.push((new.id, dv, dw));
+                }
+            }
+            ship.apply_kicks(&kicks).map_err(fail)?;
+        }
+        Ok(())
+    }
+
+    fn copy_motion(&self, bodies: &mut [Body]) {
+        for member in self.ships.iter().flat_map(assembly) {
+            let b = &mut bodies[slot(bodies, member.id)];
+            b.pose = member.pose;
+            b.linear = member.linear;
+            b.angular = member.angular;
+            b.sleeping = member.sleeping;
+        }
+    }
+}
+
+impl LogicWorld {
+    fn assemblies(&self, bodies: &[Body]) -> Result<Vec<Ship>, String> {
+        let rotors = &self.physics.rotors;
+        let mut links = BTreeMap::new();
+        for r in rotors.axes.values() {
+            let base = &self.entities[&r.base];
+            let part = base
+                .config
+                .parts
+                .current
+                .get(r.key)
+                .ok_or("missing rotor base")?;
+            let home = rest(part.resolved());
+            let head = &bodies[slot(bodies, r.head.local)];
+            let axis = part.resolved().orientation().axes()[2];
+            let joint = Joint {
+                mount: Mount {
+                    base_id: r.base.local,
+                    axis: DVec3::from_array(axis.map(f64::from)),
+                    pivot: home
+                        .point(DVec3::new(1., 1., 0.) * (0.5 * f64::from(ROTOR_WIDTH) * CELL)),
+                    limits: None,
+                },
+                motor: mechanisms::MOTOR,
+                link: Link {
+                    id: head.id,
+                    mass: head.mass,
+                    colliders: head.colliders.clone(),
+                    rest: home,
+                },
+            };
+            let state = State {
+                angle: r.angle,
+                speed: r.rpm * TAU / 60.,
+            };
+            links
+                .entry(r.base.local)
+                .or_insert_with(Vec::new)
+                .push((joint, state));
+        }
+        let mut result = Vec::new();
+        for b in bodies {
+            let id = SpatialId {
+                scope: self.ids.scope(),
+                local: b.id,
+            };
+            if rotors.is_head(id) {
+                continue;
+            }
+            let stamp = Stamp {
+                id: b.id,
+                tick: self.next_tick,
+                generation: self.entities[&id].config.revision,
+            };
+            let mut joints = Vec::new();
+            let mut states = Vec::new();
+            let mut parents = vec![b.id];
+            while let Some(parent) = parents.pop() {
+                for (joint, state) in links.remove(&parent).into_iter().flatten() {
+                    parents.push(joint.link.id);
+                    states.push((joint.link.id, state));
+                    joints.push(joint);
+                }
+            }
+            let mut ship = if joints.is_empty() {
+                Ship::rigid(b.clone(), stamp)
+            } else {
+                let rig = Articulation::new(b.id, joints).map_err(fail)?;
+                if b.prescribed {
+                    Ship::mounted(b.clone(), rig, stamp, &states)
+                } else {
+                    Ship::new(b.clone(), rig, stamp, &states)
+                }
+            }
+            .map_err(fail)?;
+            ship.begin(stamp).map_err(fail)?;
+            result.push(ship);
+        }
+        if !links.is_empty() {
+            return Err("orphaned or cyclic rotor assembly".into());
+        }
+        Ok(result)
+    }
+
+    pub(super) fn prepare_shafts(&mut self, bodies: &mut [Body]) -> Result<(), String> {
+        let shafts = &mut self.physics.shafts;
+        shafts.receive(bodies, self.next_tick)?;
+        if self.physics.rotors.axes.is_empty() {
+            shafts.ships.clear();
+            return Ok(());
+        }
+        if shafts.changed
+            || shafts
+                .ships
+                .iter()
+                .any(|s| s.hull().gravity != bodies[slot(bodies, s.hull().id)].gravity)
+        {
+            let ships = self.assemblies(bodies)?;
+            self.physics.shafts = Shafts {
+                ships,
+                changed: false,
+            };
+            self.physics.shafts.copy_motion(bodies);
+        }
+        Ok(())
+    }
+}
+
+impl Physics {
+    pub(super) fn advance_shafts(
+        &mut self,
+        bodies: &mut [Body],
+        scope: WorldId,
+    ) -> Result<AdvanceResult, String> {
+        self.balanced = false;
+        let drives: Vec<_> = self
+            .rotors
+            .axes
+            .values()
+            .map(|r| {
+                (
+                    r.head.local,
+                    Drive {
+                        target_speed: f64::from(r.target_rpm) * TAU / 60.,
+                        available_j: if r.powered {
+                            mechanisms::SUPPLY_W * DT
+                        } else {
+                            0.
+                        },
+                    },
+                )
+            })
+            .collect();
+        self.shafts.project(bodies, true)?;
+        let step = advance_group(&mut self.shafts.ships, &drives).map_err(fail)?;
+        self.shafts.copy_motion(bodies);
+        let rotors = Arc::make_mut(&mut self.rotors);
+        for a in step.axes {
+            let key = rotors.heads[&SpatialId {
+                scope,
+                local: a.member.id,
+            }];
+            let axis = rotors.axes.get_mut(&key).unwrap();
+            axis.angle = a.state.angle;
+            axis.rpm = a.state.speed * 60. / TAU;
+            axis.load_n = a.bearing.linear.length() / DT;
+            axis.power_w = a.consumed_j / DT;
+            axis.energy_j += a.consumed_j;
+        }
+        let contacts = self.contact_debug.then(|| {
+            let mut result = solver::ContactStep::default();
+            for c in step.contacts {
+                result.events.push(solver::ContactSample {
+                    first: c.first,
+                    second: c.second,
+                    time: c.time,
+                    point: c.point,
+                    normal: c.normal,
+                    normal_impulse: c.normal_impulse,
+                    friction_impulse: c.friction_impulse,
+                    penetration: c.penetration,
+                    supporting: false,
+                });
+            }
+            (result, false)
+        });
+        Ok(AdvanceResult {
+            contacts,
+            skipped_motion: None,
+        })
+    }
+
+    pub(super) fn finish_shafts(
+        &mut self,
+        bodies: &mut [Body],
+        scope: WorldId,
+    ) -> Result<(), String> {
+        if self.shafts.is_empty() {
+            return Ok(());
+        }
+        self.shafts.project(bodies, false)?;
+        self.shafts.copy_motion(bodies);
+        let rotors = Arc::make_mut(&mut self.rotors);
+        for (local, state) in self.shafts.ships.iter().flat_map(Ship::states) {
+            let key = rotors.heads[&SpatialId { scope, local }];
+            rotors.axes.get_mut(&key).unwrap().rpm = state.speed * 60. / TAU;
+        }
+        Ok(())
     }
 }

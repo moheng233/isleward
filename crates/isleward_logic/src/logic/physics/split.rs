@@ -399,6 +399,9 @@ impl LogicWorld {
             let (plan, rotors) = match checked.and_then(|()| {
                 let e = self.entities.get_mut(&id).unwrap();
                 let plan = Partition::build(id, e, serial, self.last_id, &self.physics)?;
+                if plan.parent.is_none() && self.physics.shafts.pending(id) {
+                    return Err("旋转轴仍有待结算的根体反作用".into());
+                }
                 let rotors = RotorChanges::prepare(self, id, serial, &plan)?;
                 Ok((plan, rotors))
             }) {

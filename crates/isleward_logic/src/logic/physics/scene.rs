@@ -276,6 +276,7 @@ impl Physics {
     }
 
     pub(in crate::logic) fn publish(&mut self, id: SpatialId, entity: Option<&SpatialEntity>) {
+        self.shafts.changed = true;
         let scene = Arc::make_mut(&mut self.projection);
         let leaf = scene.objects.remove(&id).and_then(|o| o.leaf);
         if let Some(old) = scene.bodies.remove(&id) {

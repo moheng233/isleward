@@ -28,6 +28,7 @@ pub(super) struct Physics {
     pub(super) family_sizes: BTreeMap<SpatialId, usize>,
     pub(super) tractor: tractor::Tractor,
     pub(super) rotors: Arc<rotor::Rotors>,
+    shafts: rotor::Shafts,
     broad: BroadPhase,
     input: WorkshopControl,
     workshop: Option<movement::Movement>,
@@ -483,12 +484,15 @@ impl LogicWorld {
             .iter()
             .map(|b| {
                 let mut body = b.body.clone();
-                if !body.prescribed {
+                if !body.prescribed || !self.physics.rotors.axes.is_empty() {
                     body.gravity = self.gravity(body.center());
+                } else {
+                    body.gravity = DVec3::ZERO;
                 }
                 body
             })
             .collect();
+        self.prepare_shafts(&mut bodies)?;
         let mut actor = self.physics.player;
         let grip = self.physics.tractor.apply(self, &mut bodies);
         let walk = if let Some(player) = actor.as_mut() {
@@ -499,12 +503,17 @@ impl LogicWorld {
         let AdvanceResult {
             contacts: contact_step,
             skipped_motion,
-        } = self.physics.advance_bodies(&mut bodies)?;
+        } = if self.physics.shafts.is_empty() {
+            self.physics.advance_bodies(&mut bodies)?
+        } else {
+            self.physics.advance_shafts(&mut bodies, self.ids.scope())?
+        };
         if skipped_motion.is_none() {
             self.physics.contact_source_tick = Some(self.next_tick);
         }
         if let Some(player) = actor.as_mut().filter(|p| !p.flying()) {
             player.finish_indexed(&mut self.physics.broad, &mut bodies)?;
+            self.physics.finish_shafts(&mut bodies, self.ids.scope())?;
             self.record_footing(player, walk, &bodies);
             if player
                 .support

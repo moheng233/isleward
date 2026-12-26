@@ -288,7 +288,7 @@ fn first(flights: &[Flight<'_>]) -> Result<f64, Error> {
 
 pub(super) fn advance(units: &mut [Unit<'_>], out: &mut GroupStep) -> Result<(), Error> {
     let mut time = 0.;
-    collision::resolve(units, time, out)?;
+    super::launch(units, out)?;
     for _ in 0..1024 {
         if time >= DT {
             return Ok(());

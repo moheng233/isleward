@@ -100,7 +100,7 @@ impl<'a> Unit<'a> {
         if !hull.prescribed {
             hull.linear += DT * hull.gravity;
         }
-        let mut unit = Self {
+        Ok(Self {
             index,
             ship,
             hull,
@@ -114,9 +114,7 @@ impl<'a> Unit<'a> {
             },
             external: Load::ZERO,
             deferred: Load::ZERO,
-        };
-        unit.start(&vec![false; unit.commands.len()])?;
-        Ok(unit)
+        })
     }
 
     fn system(&self, dt: f64) -> Result<System<'a>, Error> {
@@ -271,6 +269,62 @@ impl<'a> Unit<'a> {
             receipt,
         })
     }
+}
+
+fn launch(units: &mut [Unit<'_>], out: &mut GroupStep) -> Result<(), Error> {
+    let powered = units.iter().any(|u| {
+        u.commands
+            .iter()
+            .any(|c| c.state.speed == 0. && c.drive.available_j > 0.)
+    });
+    let retry = powered.then(|| units.to_vec());
+    for u in units.iter_mut() {
+        u.start(&vec![false; u.commands.len()])?;
+    }
+    collision::resolve(units, 0., out)?;
+    let Some(mut trial) = retry else {
+        return Ok(());
+    };
+    let held = |u: &Unit<'_>, i: usize| {
+        u.commands[i].state.speed == 0.
+            && u.drive.motors[i].impulse != 0.
+            && u.drive.rates[i] != 0.
+            && u.motion.rates[i] == 0.
+    };
+    if !units
+        .iter()
+        .any(|u| (0..u.commands.len()).any(|i| held(u, i)))
+    {
+        return Ok(());
+    }
+    // 先证实静止轴被约束，再以零轴功重算可用扭矩；外物也要从同一未驱动状态参与回代。
+    let mut candidate = GroupStep::default();
+    for (old, u) in units.iter().zip(&mut trial) {
+        let mask: Vec<_> = (0..u.commands.len()).map(|i| held(old, i)).collect();
+        u.start(&mask)?;
+    }
+    collision::resolve(&mut trial, 0., &mut candidate)?;
+    let mut work = 0.;
+    for (old, u) in units.iter().zip(&trial) {
+        for (i, m) in u.drive.motors.iter().enumerate() {
+            if held(old, i) {
+                if u.motion.rates[i] != 0. {
+                    return Ok(());
+                }
+                work += 0.5 * m.impulse * u.drive.rates[i];
+            }
+        }
+    }
+    // 联立持载时，虚拟自由加速的功不进入真实撞击耗散。
+    let loss = candidate.impact_j - work;
+    if loss.is_finite() && loss >= -64. * f64::EPSILON * work.abs() {
+        candidate.impact_j = loss.max(0.);
+        for (dst, src) in units.iter_mut().zip(trial) {
+            *dst = src;
+        }
+        *out = candidate;
+    }
+    Ok(())
 }
 
 pub fn advance_group(ships: &mut [Ship], drives: &[(u64, Drive)]) -> Result<GroupStep, Error> {

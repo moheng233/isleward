@@ -149,6 +149,7 @@ impl System<'_> {
             .collect();
         let mut impulses = apply(&mass, &desired);
         let mut motors = Vec::with_capacity(n);
+        let speed = |i: usize, j: &[f64]| free[i] + dot(&inv[i], j);
         let cost = |i: usize, j: f64, w: f64| {
             let loss = self.rig.nodes[i].joint.motor.loss_w_per_nm2 * j.powi(2) / DT;
             MotorResult {
@@ -185,7 +186,10 @@ impl System<'_> {
                 if input.available_j == 0. {
                     j = 0.;
                 }
-                if cost(i, j, other + j * response).consumed > input.available_j {
+                // 试算必须与最终核销按同一顺序求和，临界电量下不能先合并其他轴的响应。
+                let previous = impulses[i];
+                impulses[i] = j;
+                if cost(i, j, speed(i, &impulses)).consumed > input.available_j {
                     let mut low = 0.;
                     let mut high = j;
                     loop {
@@ -193,7 +197,8 @@ impl System<'_> {
                         if mid == low || mid == high {
                             break;
                         }
-                        if cost(i, mid, other + mid * response).consumed <= input.available_j {
+                        impulses[i] = mid;
+                        if cost(i, mid, speed(i, &impulses)).consumed <= input.available_j {
                             low = mid;
                         } else {
                             high = mid;
@@ -201,17 +206,13 @@ impl System<'_> {
                     }
                     j = low;
                 }
-                change = change.max(response * (j - impulses[i]).abs());
+                change = change.max(response * (j - previous).abs());
                 impulses[i] = j;
             }
             if change > SOLVER_DELTA_MPS {
                 continue;
             }
-            let rates: Vec<_> = free
-                .iter()
-                .zip(&inv)
-                .map(|(v, r)| v + dot(r, &impulses))
-                .collect();
+            let rates: Vec<_> = (0..n).map(|i| speed(i, &impulses)).collect();
             motors.clear();
             for i in 0..n {
                 motors.push(cost(i, impulses[i], rates[i]));

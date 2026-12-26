@@ -734,13 +734,20 @@ fn a_blade_leaving_one_corner_then_hitting_the_other_has_a_new_time_of_impact() 
         ];
         begin(&mut pair);
         let s = advance_group(&mut pair, &[(2, OFF)]).unwrap();
-        let j = omega * arm / (0.5 + arm * arm / 4.);
-        impulse(&s, 2, 3, time, j * X);
-        near(s.axes[0].state.speed, omega - arm * j / 4.);
-        vector(pair[1].hull().linear, drift + 0.5 * j * X);
+        // 法向冲量也会降低桨端切向速度，粘着时两方向的碰后相对点速均为零。
+        let i_box = 2. * (0.5 * 0.5 + 0.5 * 0.5) / 12.;
+        let xx = 0.5 + arm * arm / 4.;
+        let yy = 0.5 + 0.25 * 0.25 / i_box + face * face / 4.;
+        let xy = arm * face / 4.;
+        let j = omega * arm * (yy * X - xy * Y) / (xx * yy - xy * xy);
+        assert!(j.y.abs() < 0.65 * j.x);
+        impulse(&s, 2, 3, time, j);
+        near(s.axes[0].state.speed, omega - (arm * j.x + face * j.y) / 4.);
+        vector(pair[1].hull().linear, drift + 0.5 * j);
+        vector(pair[1].hull().angular, -0.25 * j.y / i_box * Z);
         vector(
             pair[1].hull().center(),
-            start + drift * DT + 0.5 * j * (DT - time) * X,
+            start + drift * DT + 0.5 * j * (DT - time),
         );
     }
 }

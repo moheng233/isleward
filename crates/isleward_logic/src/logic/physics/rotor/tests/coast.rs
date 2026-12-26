@@ -59,6 +59,10 @@ fn arm(
 }
 
 fn rig(deck: Collider) -> Ship {
+    rig_on(vec![deck])
+}
+
+fn rig_on(deck: Vec<Collider>) -> Ship {
     let hull = Body {
         id: 1,
         pose: Pose::IDENTITY,
@@ -73,7 +77,7 @@ fn rig(deck: Collider) -> Ship {
             ),
             inertia: DMat3::ZERO,
         },
-        colliders: vec![deck].into(),
+        colliders: deck.into(),
         prescribed: true,
         sleeping: false,
         gravity: -9.81 * DVec3::Z,
@@ -283,4 +287,121 @@ fn tick_6058_slides_then_supports_both_unpowered_arms() {
             }
         }
     }
+}
+
+fn plate(left: f64, right: f64, depth: f64) -> Collider {
+    Collider::cuboid(DVec3::new(left, -4., -depth), DVec3::new(right, 0., 0.))
+}
+
+#[test]
+fn tick_6058_a_deck_seam_keeps_support_but_a_real_edge_does_not() {
+    let edge = -5.3227485926344595 - 0.000155;
+    for seam in [false, true] {
+        let mut deck = vec![plate(edge, -4., 0.5)];
+        if seam {
+            deck.push(plate(-8., edge, 0.25));
+        }
+        let mut ship = rig_on(deck);
+        recorded_state(&ship);
+        ship.begin(ship.stamp()).unwrap();
+        let (step, _) = advance_mixed(
+            std::slice::from_mut(&mut ship),
+            &[(10, UNPOWERED), (11, UNPOWERED)],
+            &mut [],
+            &mut BroadPhase::default(),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("seam={seam} {e:?}"));
+        let tip = ship.members()[1].pose.point(TIP);
+        assert!(tip.x < edge - 0.0001, "{tip:?}");
+        assert!(
+            step.contacts
+                .iter()
+                .any(|c| c.time == 0. && c.normal_impulse > 0.)
+        );
+        for c in &step.contacts {
+            assert!(
+                c.normal.abs_diff_eq(DVec3::Z, 1e-12) && c.penetration <= 1e-10,
+                "{c:?}"
+            );
+            assert!(seam || c.point.x >= edge - 1e-10, "{c:?}");
+        }
+        if seam {
+            assert!(tip.z.abs() <= 1e-10, "{tip:?}");
+            assert!(
+                step.contacts
+                    .iter()
+                    .any(|c| c.point.x < edge && c.normal_impulse > 0.)
+            );
+        } else {
+            assert!(tip.z < -1e-10, "{tip:?}");
+            assert!(step.contacts.iter().all(|c| c.time < 0.6 * DT));
+        }
+    }
+}
+
+#[test]
+fn tick_6058_another_block_stops_the_sliding_forearm_inside_the_tick() {
+    let edge = -5.410552078540165 - 0.00012;
+    let upper = DVec3::new(0.125, -1.625, 0.125);
+    let wall = Collider::cuboid(
+        DVec3::new(edge - 0.02, -1.25, 0.16),
+        DVec3::new(edge, -0.875, 0.3),
+    );
+    let deck = plate(-8., -4., 0.5);
+    let mut times = Vec::new();
+    for separate in [false, true] {
+        let mut ships = if separate {
+            let arm = rig(deck.clone());
+            let wall_body = Body {
+                id: 12,
+                colliders: vec![wall.clone()].into(),
+                ..arm.hull().clone()
+            };
+            let wall = Ship::rigid(
+                wall_body,
+                Stamp {
+                    id: 12,
+                    ..arm.stamp()
+                },
+            )
+            .unwrap();
+            vec![arm, wall]
+        } else {
+            vec![rig_on(vec![deck.clone(), wall.clone()])]
+        };
+        recorded_state(&ships[0]);
+        for s in &mut ships {
+            s.begin(s.stamp()).unwrap();
+        }
+        let (step, _) = advance_mixed(
+            &mut ships,
+            &[(10, UNPOWERED), (11, UNPOWERED)],
+            &mut [],
+            &mut BroadPhase::default(),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("separate={separate} {e:?}"));
+        let hit = step
+            .contacts
+            .iter()
+            .find(|c| c.normal.x.abs() > 0.99 && c.normal_impulse > 0.)
+            .unwrap();
+        assert!((0.006..0.0075).contains(&hit.time), "{hit:?}");
+        assert!(
+            (hit.point.x - edge).abs() < 1e-10 && hit.penetration <= 1e-10,
+            "{hit:?}"
+        );
+        assert!(
+            step.contacts
+                .iter()
+                .any(|c| c.time == 0. && c.normal == DVec3::Z)
+        );
+        assert!(step.contacts.iter().all(|c| c.penetration <= 1e-10));
+        let beam = &ships[0].members()[1];
+        assert!(beam.pose.point(upper).x >= edge - 1e-10);
+        assert!(beam.pose.point(TIP).z >= -1e-10);
+        times.push(hit.time);
+    }
+    assert!((times[0] - times[1]).abs() < 1e-8, "{times:?}");
 }

@@ -41,6 +41,7 @@ pub struct IslandStats {
     pub retries: usize,
     pub tasks: usize,
     pub restored_rows: usize,
+    pub fixed_rows: usize,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +135,7 @@ pub struct BroadPhase {
     limits: Vec<Aabb>,
     pub(crate) escaped: bool,
     pub(crate) supports: crate::solver::SupportCache,
+    pub(crate) equilibrium: crate::solver::Equilibrium,
 }
 
 impl BroadPhase {
@@ -338,15 +340,19 @@ impl BroadPhase {
         self.expand(|tree| tree, !self.spatial_only)
     }
 
+    pub(crate) fn contact_pairs(&mut self, bodies: &[Body], dt: f64) -> &[Pair] {
+        self.sync(bodies, dt);
+        self.find_roots();
+        self.expand(LocalTree::surface, !self.spatial_only)
+    }
+
     pub(crate) fn for_each_contact_pair(
         &mut self,
         bodies: &[Body],
         dt: f64,
         mut visit: impl FnMut(Pair, &LocalTree, &LocalTree),
     ) {
-        self.sync(bodies, dt);
-        self.find_roots();
-        self.expand(LocalTree::surface, !self.spatial_only);
+        self.contact_pairs(bodies, dt);
         for &pair in &self.pairs {
             visit(
                 pair,

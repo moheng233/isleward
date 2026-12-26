@@ -15,6 +15,7 @@ pub mod audit;
 mod block;
 mod contact;
 mod debug;
+mod equilibrium;
 mod events;
 mod friction;
 mod settling;
@@ -23,6 +24,7 @@ mod support;
 mod tests;
 
 use contact::{AxisSource, Shape, manifold, separation};
+pub(crate) use equilibrium::Equilibrium;
 pub(crate) use support::SupportCache;
 
 const FRICTION: f64 = 0.65;
@@ -270,6 +272,9 @@ fn refine_arrival(
 }
 
 fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64) -> f64 {
+    if a.angular == DVec3::ZERO && b.angular == DVec3::ZERO && a.linear == b.linear {
+        return horizon;
+    }
     // 先消去共同位移和航速，再预测间隙；先推两个世界坐标再相减会把舍入误差带进碰撞时钟。
     let left = Sweep {
         body: a,
@@ -429,6 +434,7 @@ impl SolverBody {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct Constraint {
     pair: Pair,
     point: DVec3,
@@ -656,9 +662,20 @@ fn collect_contacts(
 ) {
     let initial_dt = initial.then_some(broad.supports.duration);
     contacts.clear();
-    broad.for_each_contact_pair(bodies, 0., |pair, left, right| {
-        pair_contacts(bodies, pair, left, right, initial_dt, contacts);
-    });
+    if initial && broad.equilibrium.enabled() {
+        let mut cache = std::mem::take(&mut broad.equilibrium);
+        cache.select(broad.contact_pairs(bodies, 0.), bodies);
+        for &pair in &cache.active {
+            let left = broad.local(pair.a).surface();
+            let right = broad.local(pair.b).surface();
+            pair_contacts(bodies, pair, left, right, initial_dt, contacts);
+        }
+        broad.equilibrium = cache;
+    } else {
+        broad.for_each_contact_pair(bodies, 0., |pair, left, right| {
+            pair_contacts(bodies, pair, left, right, initial_dt, contacts);
+        });
+    }
     contact::merge_supports(
         contacts,
         bodies,
@@ -721,10 +738,15 @@ fn solve_active(
     let mut contacts = Vec::new();
     if events.active.is_empty() {
         collect_contacts(broad, bodies, &mut contacts, initial);
+        if initial && broad.equilibrium.enabled() {
+            broad.islands.restored_rows = broad.equilibrium.restore(bodies, loads, &mut contacts);
+            broad.islands.fixed_rows = broad.equilibrium.restored.len();
+        }
     } else {
         broad.sync(bodies, 0.);
     }
     let last = time >= broad.supports.duration;
+    let plain_end = last && actor.is_none() && matches!(report, Report::Off);
     let mut sample = match report {
         Report::Audit(log) => Some(log.substeps.last_mut().unwrap()),
         _ => None,
@@ -765,12 +787,30 @@ fn solve_active(
     if let Some(s) = &mut sample {
         s.before = audit::Motion::snapshot(bodies);
     }
+    // 末次纠位已完成，同速且无角运动的接触行从零冲量起步，整组没有驱动项。
+    if plain_end
+        && contacts.iter().all(|c| {
+            let a = &bodies[c.pair.a];
+            let b = &bodies[c.pair.b];
+            c.depth <= PENETRATION_M
+                && a.linear == b.linear
+                && a.angular == DVec3::ZERO
+                && b.angular == DVec3::ZERO
+        })
+    {
+        return;
+    }
     if contacts.is_empty() && actor.is_none() {
         if let Some(s) = sample {
             s.solved.clone_from(&s.before);
         }
         if initial {
-            broad.supports.clear();
+            broad.supports.capture(&broad.equilibrium.restored, bodies);
+            if broad.equilibrium.enabled() {
+                broad
+                    .equilibrium
+                    .confirm(&contacts, bodies, &broad.supports);
+            }
         }
         return;
     }
@@ -831,6 +871,7 @@ fn solve_active(
         }
         if initial {
             broad.supports.capture(&contacts, bodies);
+            broad.supports.extend(&broad.equilibrium.restored, bodies);
         }
         if !stopped_by_delta {
             chains.discard_unconverged(&groups);
@@ -871,6 +912,11 @@ fn solve_active(
             body.sleeping = true;
             body.angular = DVec3::ZERO;
         }
+    }
+    if initial && broad.equilibrium.enabled() {
+        broad
+            .equilibrium
+            .confirm(&contacts, bodies, &broad.supports);
     }
     for _ in 0..SOLVER_ITERATIONS {
         if !contacts.iter().any(|c| c.depth > PENETRATION_M) {
@@ -921,12 +967,18 @@ fn advance(
     }
     if bodies.iter().all(|b| b.prescribed) {
         broad.supports.clear();
+        broad.equilibrium = Equilibrium::default();
         for b in bodies {
             integrate(b, dt);
         }
         return Ok(());
     }
     broad.supports.begin(dt);
+    if matches!(report, Report::Off) && bodies.iter().any(|b| b.sleeping && !b.prescribed) {
+        broad.equilibrium.begin(bodies, dt);
+    } else {
+        broad.equilibrium = Equilibrium::default();
+    }
     for body in bodies.iter_mut() {
         if let Report::Audit(log) = &mut report {
             let j = if body.prescribed {

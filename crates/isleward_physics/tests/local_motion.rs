@@ -113,6 +113,91 @@ fn impulse(log: &StepAudit, a: u64, b: u64) -> f64 {
     contacts(log, a, b).map(|c| c.normal_impulse).sum()
 }
 
+fn four_layers() -> Vec<Body> {
+    let mut initial = stacks(&[-2., 2.]);
+    for b in &mut initial[1..] {
+        b.mass = Mass::cuboid(-DVec3::splat(0.5), DVec3::splat(0.5), 1000.);
+    }
+    for x in [-2., 2.] {
+        for z in [2.5, 3.5] {
+            initial.push(block(
+                initial.len() as u64,
+                DVec3::new(x, 0., z),
+                DVec3::ONE,
+                1000.,
+            ));
+        }
+    }
+    initial
+}
+
+#[test]
+fn moving_stack_rechecks_levers_before_reusing_the_solution() {
+    for velocity in [DVec3::new(3.75, -1.875, 0.), DVec3::new(2.3, -0.8, 0.)] {
+        let mut bodies = four_layers();
+        for b in &mut bodies {
+            b.linear = velocity;
+        }
+        let mut replay = Replay::settled(&mut bodies);
+        let mut remote = block(98, 40. * DVec3::X, DVec3::ONE, 1.);
+        remote.linear = DVec3::Y;
+        bodies.push(remote);
+        for _ in 0..12 {
+            replay.step(&mut bodies);
+            if velocity.x == 3.75 {
+                assert_eq!(replay.live.island_stats().fixed_rows, 32);
+            }
+        }
+        bodies[0].linear -= 0.5 * DVec3::Z;
+        replay.step(&mut bodies);
+        assert_eq!(replay.live.island_stats().restored_rows, 0);
+        assert!(bodies[1..9].iter().all(|b| !b.sleeping));
+    }
+}
+
+#[test]
+fn fixed_stack_skips_the_solver_but_preserves_warm_start_and_wakes_on_any_change() {
+    let initial = four_layers();
+    for change in 0..10 {
+        let mut bodies = initial.clone();
+        let mut replay = Replay::settled(&mut bodies);
+        replay.step(&mut bodies);
+        assert_eq!(replay.live.island_stats().fixed_rows, 32);
+        let mut dt = DT;
+        match change {
+            0 => bodies[6].gravity.z = -11.,
+            1 => bodies[6].mass.kg *= 2.,
+            2 => bodies[6].colliders = bodies[6].colliders.to_vec().into(),
+            3 => bodies[6].id += 100,
+            4 => bodies[6].sleeping = false,
+            5 => bodies[6].linear.x = 1.,
+            6 => dt *= 0.5,
+            7 => bodies[0].colliders = planks(-4.),
+            8 => bodies[6].mass.inertia *= 1.25,
+            _ => bodies.swap(1, 2),
+        }
+        let mut reference = bodies.clone();
+        replay.audited.step_with_audit(&mut reference, dt).unwrap();
+        replay.live.step(&mut bodies, dt).unwrap();
+        same_motion(&bodies, &reference);
+        assert_eq!(
+            replay.live.island_stats().fixed_rows,
+            if matches!(change, 6 | 7) { 0 } else { 16 },
+            "change={change}"
+        );
+        let audited = replay.audited.step_with_audit(&mut reference, dt).unwrap();
+        let observed = replay.live.step_with_audit(&mut bodies, dt).unwrap();
+        same_motion(&bodies, &reference);
+        let rows = |log: &StepAudit| {
+            log.substeps
+                .iter()
+                .flat_map(|s| s.rows.iter().map(|r| r.net))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&audited), rows(&observed), "change={change}");
+    }
+}
+
 #[test]
 fn resting_rows_require_a_fixed_point_and_rejoin_the_active_set_before_impact() {
     let mut bodies = stacks(&[-4., -2., 2., 4.]);

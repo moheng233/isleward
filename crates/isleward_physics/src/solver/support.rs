@@ -237,6 +237,14 @@ impl SupportCache {
 
     pub(super) fn capture(&mut self, contacts: &[Constraint], bodies: &[Body]) {
         self.clear();
+        self.extend(contacts, bodies);
+    }
+
+    pub(super) fn contains(&self, c: &Constraint, bodies: &[Body]) -> bool {
+        self.patches.contains_key(&sides(c, bodies).0)
+    }
+
+    pub(super) fn extend(&mut self, contacts: &[Constraint], bodies: &[Body]) {
         for patch in contacts.chunk_by(|a, b| a.pair == b.pair) {
             let (key, sides, sign) = sides(&patch[0], bodies);
             if !patch.iter().all(|c| {

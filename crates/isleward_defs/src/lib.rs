@@ -171,11 +171,12 @@ mod tests {
 
     #[test]
     fn declarations_can_move_without_renaming_or_rebinding_parts() {
-        const PERMUTED: [PartSpec; 3] = checked_table([PARTS[2], PARTS[0], PARTS[1]]);
+        const PERMUTED: [PartSpec; 4] = checked_table([PARTS[2], PARTS[3], PARTS[0], PARTS[1]]);
         for (id, name) in [
             (PartId::Oak, "isleward:part/OakTree"),
             (PartId::Cargo, "workshop:part/cargo"),
             (PartId::Beacon, "workshop:part/beacon"),
+            (PartId::Rotor, "workshop:part/rotor"),
         ] {
             let spec = PERMUTED[id as usize];
             assert_eq!((spec.id, spec.name), (id, name));

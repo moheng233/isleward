@@ -16,6 +16,34 @@ fn cells_in(size: IVec3) -> impl Iterator<Item = IVec3> {
 }
 
 #[test]
+fn rotor_reserves_both_layers_but_only_picks_and_collides_with_the_stator_on_the_host() {
+    let table = PartDefinitions::native();
+    let kind = table
+        .get("workshop:part/rotor")
+        .expect("missing rotary fitting");
+    let target = IVec3::new(-32, 31, 7);
+    let mut ids = isleward_ecs::IdSource::default();
+    for orientation in orientations() {
+        let placement = Placement::new(kind, target, orientation);
+        let part = table.instantiate(&mut ids, placement).unwrap();
+        let [x, y, z] = orientation
+            .axes()
+            .map(|a| IVec3::from_array(a.map(i32::from)));
+        assert_eq!(part.occupancy().count(), 1);
+        assert_eq!(part.occupancy().next(), Some(part.extent()));
+        assert_eq!(part.collision().count(), 1);
+        assert!(part.pickup().eq(part.collision()));
+        let base = part.collision().next().unwrap();
+        for c in cells_in(IVec3::new(4, 4, 2)) {
+            let cell = target + (c.x - 1) * x + (c.y - 1) * y + c.z * z;
+            assert!(part.extent().contains(cell));
+            let p = (cell.as_dvec3() + 0.5) / 8.;
+            assert_eq!(p.cmpgt(base.min).all() && p.cmplt(base.max).all(), c.z == 0);
+        }
+    }
+}
+
+#[test]
 fn native_fittings_preserve_grip_occupied_cells_and_metric_proxies() {
     let table = PartDefinitions::native();
     let target = IVec3::new(-32, 33, -1);

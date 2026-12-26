@@ -1,8 +1,9 @@
 use glam::{DQuat, DVec3};
 use isleward_physics::{
     Body, Collider, DT, Mass, Pose,
+    broad_phase::BroadPhase,
     solver::{
-        articulation::{Articulation, GroupStep, Joint, Ship, Stamp, advance_group},
+        articulation::{Articulation, GroupStep, Joint, Ship, Stamp, advance_group, advance_mixed},
         revolute::{Drive, Link, Motor, Mount, State},
     },
 };
@@ -257,6 +258,59 @@ fn a_second_impact_reopens_the_first_contact_and_each_exchange_is_counted_once()
     );
     near(result.impact_j, 144.);
     begin(&mut ships);
+}
+
+#[test]
+fn a_mixed_step_replays_from_the_same_boundary_when_the_first_crate_reaches_a_second_one() {
+    let mut b = hub(1, O, false);
+    b.linear = 6. * X;
+    let tube = Collider::cuboid(0.5 * X - 0.25 * (Y + Z), 2. * X + 0.25 * (Y + Z));
+    let mut ships = [rotor(b, X, vec![tube], 0., 0.)];
+    let t1 = DT / 4.;
+    let t2 = 3. * DT / 4.;
+    let p = 2.25 + 6. * t1;
+    let q = p + 0.5 + 3. * (t2 - t1);
+    let mut crates = [p, q, 50.].map(|x| body(3, x * X, DVec3::splat(0.25), 12., false));
+    crates[1].id = 4;
+    crates[2].id = 5;
+    let mut broad = BroadPhase::default();
+    begin(&mut ships);
+    let (step, trace) =
+        advance_mixed(&mut ships, &[(2, OFF)], &mut crates, &mut broad, true).unwrap();
+    assert!(trace.events.is_empty());
+    let mut sums = [0.; 3];
+    for r in &step.contacts {
+        let i = match (r.first, r.second) {
+            (2, 3) if r.time < DT / 2. => 0,
+            (2, 3) => 1,
+            (3, 4) => 2,
+            _ => panic!("{r:?}"),
+        };
+        near(r.time, if i == 0 { t1 } else { t2 });
+        sums[i] += r.normal_impulse;
+    }
+    for (actual, expected) in sums.into_iter().zip([36., 12., 24.]) {
+        near(actual, expected);
+    }
+    near(step.impact_j, 144.);
+    for tick in 1..=3 {
+        let x = 6. * t1 + 3. * (t2 - t1) + 2. * (f64::from(tick) * DT - t2);
+        for (b, offset) in [
+            (ships[0].hull(), 0.),
+            (&crates[0], 2.25),
+            (&crates[1], 2.75),
+        ] {
+            vector(b.center(), (x + offset) * X);
+            vector(b.linear, 2. * X);
+            vector(b.angular, O);
+        }
+        vector(crates[2].center(), 50. * X);
+        begin(&mut ships);
+        let (step, _) =
+            advance_mixed(&mut ships, &[(2, OFF)], &mut crates, &mut broad, false).unwrap();
+        assert!(step.contacts.is_empty());
+        near(step.impact_j, 0.);
+    }
 }
 
 #[test]

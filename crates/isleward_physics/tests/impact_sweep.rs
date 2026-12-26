@@ -580,6 +580,56 @@ fn opposed_fronts_in_long_trains() {
     stats.finish("opposed");
 }
 
+#[test]
+fn tilted_train_does_not_concentrate_moment_at_the_middle() {
+    let q = DQuat::from_scaled_axis(DVec3::new(0.37, -0.91, 0.54));
+    let axis = q * X;
+    for n in [65, 66, 128, 256] {
+        let mut speed = vec![0.; n];
+        speed[0] = 3.;
+        let train = Train::new(&vec![100.; n], &speed, &vec![0; n - 1]);
+        for drift in [DVec3::new(13., -7., 30.), DVec3::ZERO] {
+            for reverse in [false, true] {
+                let mut bodies = train.bodies(DVec3::ZERO);
+                for b in &mut bodies {
+                    b.pose.rotation = q;
+                    b.pose.translation = axis * b.pose.translation.x;
+                    b.linear = drift + axis * b.linear.x;
+                }
+                if reverse {
+                    bodies.reverse();
+                }
+                let log = BroadPhase::default()
+                    .step_with_audit(&mut bodies, DT)
+                    .unwrap();
+                let mut loads = vec![0.; n - 1];
+                for c in log.substeps.iter().flat_map(|s| &s.rows).map(|r| r.net) {
+                    assert_eq!(c.first.abs_diff(c.second), 1);
+                    loads[c.first.min(c.second) as usize - 1] += c.normal_impulse;
+                }
+                for b in &bodies {
+                    let v = axis * (3. / n as f64);
+                    assert!(
+                        b.linear.distance(drift + v) <= 1e-6,
+                        "n={n}, id={} v={:?}",
+                        b.id,
+                        b.linear
+                    );
+                    assert!(b.angular.length() <= 1e-8);
+                    assert!(
+                        b.center()
+                            .distance(axis * (b.id - 1) as f64 + DT * (drift + v))
+                            <= 1e-5
+                    );
+                }
+                for (i, j) in loads.into_iter().enumerate() {
+                    assert!((j - 300. * (n - 1 - i) as f64 / n as f64).abs() <= 1e-6);
+                }
+            }
+        }
+    }
+}
+
 fn random_sweep(seed: u64, count: usize, name: &str) {
     let mut state = seed;
     let mut draw = |n: u64| {

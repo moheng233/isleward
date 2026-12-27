@@ -1,7 +1,7 @@
 use super::{Body, DT, Drive, Error, GroupStep, Ship, Stamp, advance_group, plan};
 use crate::{
     broad_phase::BroadPhase,
-    solver::{ContactStep, Report, advance_tracking, debug, events},
+    solver::{ContactStep, Report, events},
 };
 
 pub fn advance_mixed(
@@ -11,26 +11,11 @@ pub fn advance_mixed(
     broad: &mut BroadPhase,
     debug_contacts: bool,
 ) -> Result<(GroupStep, ContactStep), Error> {
-    advance_with(
-        ships,
-        drives,
-        loose,
-        broad,
-        |_, _| false,
-        |broad, plain, events| {
-            let mut trace = debug::Trace::default();
-            let report = if debug_contacts {
-                Report::ContactDebug(&mut trace)
-            } else {
-                Report::Off
-            };
-            advance_tracking(broad, plain, DT, report, events)?;
-            Ok(trace.finish())
-        },
-    )
+    broad.with_solver(|solver, broad| {
+        solver.advance_mixed(ships, drives, loose, broad, debug_contacts)
+    })
 }
 
-#[cfg(any(test, feature = "small-steps"))]
 impl crate::solver::small_steps::SmallSteps {
     pub fn advance_mixed(
         &mut self,
@@ -62,7 +47,7 @@ impl crate::solver::small_steps::SmallSteps {
             },
             |broad, plain, events| {
                 let mut trial = self.trial();
-                trial.step_tracking(broad, plain, DT, events)?;
+                trial.step_tracking(broad, plain, DT, events, &mut Report::Off)?;
                 let frame = if debug_contacts {
                     trial.contact_frame(broad, plain, DT)
                 } else {
@@ -111,7 +96,6 @@ fn advance_with(
     {
         return Err(Error::Input);
     }
-    let original = (broad.supports.clone(), broad.equilibrium.clone());
     let mut extras = Vec::<Ship>::new();
     let mut joined = vec![false; loose.len()];
     // 规定基座在两种求解中均为只读边界。只重算可写轨迹相交的组，试算不消费回执和支撑历史。
@@ -142,7 +126,6 @@ fn advance_with(
         broad.sync(&plain, 0.);
         events.record(broad, &plain, 0.);
         let Ok(frame) = solve(broad, &mut plain, &mut events) else {
-            (broad.supports, broad.equilibrium) = original;
             return Err(Error::UnsafeStep);
         };
         let before = extras.len();
@@ -163,7 +146,6 @@ fn advance_with(
             }
         }
         if extras.len() != before {
-            (broad.supports, broad.equilibrium) = original.clone();
             continue;
         }
         let step = attempt.publish(ships, &mut extras);

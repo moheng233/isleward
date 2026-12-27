@@ -84,7 +84,7 @@ fn state(states: &[Motion], id: u64) -> Motion {
 }
 
 fn first_impact(c: &mut Checks, prev: &Substep, hit: &Substep) {
-    let (a, b) = (state(&prev.after, 2), state(&prev.after, 3));
+    let (a, b) = (state(&prev.path, 2), state(&prev.path, 3));
     let gap = |t: f64| {
         (b.center.x - a.center.x) + (b.linear.x - a.linear.x) * t + front(b, -1., t).x
             - front(a, 1., t).x

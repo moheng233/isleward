@@ -5,6 +5,7 @@ const N: DVec3 = DVec3::new(S, 0., S);
 const DOWN: DVec3 = DVec3::new(S, 0., -S);
 const MASS: f64 = 3.5 * CELL * CELL * CELL * 1000.;
 const CROSS: usize = 3;
+const ARRIVAL_STEP: usize = (CROSS - 1) * SUBSTEPS + SUBSTEPS / 2;
 const ARRIVAL: f64 = DT * 0.5;
 const BAND: f64 = 1e-8;
 const OPEN_TICKS: usize = 4;
@@ -39,13 +40,16 @@ pub(super) fn register(out: &mut Vec<Case>) {
     }
 }
 
-fn speed(k: usize) -> f64 {
-    0.5 + k as f64 * G * DT * S * (1. - MU)
+fn speed(slice: usize) -> f64 {
+    0.5 + slice as f64 * G * SUBSTEP_DT * S * (1. - MU)
+}
+
+fn distance(slices: usize) -> f64 {
+    (1..=slices).map(speed).sum::<f64>() * SUBSTEP_DT
 }
 
 fn start() -> DVec3 {
-    let approach = (1..CROSS).map(speed).sum::<f64>() * DT + speed(CROSS) * ARRIVAL;
-    -approach * DOWN - 0.5 * CELL * Y
+    -distance(ARRIVAL_STEP) * DOWN - 0.5 * CELL * Y
 }
 
 fn scene(deck: Deck, u: DVec3) -> Vec<Body> {
@@ -136,7 +140,7 @@ fn reactions(c: &mut Checks, frame: &Frame, deck: Deck, u: DVec3, expected: [DVe
     let mut first = [f64::INFINITY; 2];
     for s in &frame.audit.substeps {
         let t = (k - 1) as f64 * DT + s.time;
-        for states in [&s.fit_from, &s.before, &s.after] {
+        for states in [&s.fit_from, &s.before, &s.after, &s.path] {
             if let Some(m) = states.get(i) {
                 clearance(c, m.pose, u * t, deck != Deck::Missing, s.time);
             }
@@ -176,11 +180,11 @@ fn reactions(c: &mut Checks, frame: &Frame, deck: Deck, u: DVec3, expected: [DVe
             );
             c.require("toe-active", t, expected[j] != O && r.normal_impulse > 0.);
             if flat && k == CROSS && !first[j].is_finite() {
-                let incoming = speed(k) * DOWN;
+                let incoming = speed(ARRIVAL_STEP) * DOWN;
                 c.scalar(
                     "toe-arrival-gap[m]",
                     t,
-                    (ARRIVAL - s.time) * speed(k) * S,
+                    (s.time - ARRIVAL) * incoming.z,
                     0.,
                     BAND,
                 );
@@ -195,7 +199,7 @@ fn reactions(c: &mut Checks, frame: &Frame, deck: Deck, u: DVec3, expected: [DVe
                     "toe-outgoing[m/s]",
                     t,
                     s.solved[i].linear - u,
-                    incoming + expected[1] / MASS,
+                    incoming.x * (1. - MU) * X,
                     1e-8,
                 );
             }
@@ -233,7 +237,7 @@ fn run(c: &mut Checks, deck: Deck, u: DVec3) {
     let missing = deck == Deck::Missing;
     let ramp_cop = center.x - center.dot(N) * (N - MU * DOWN).x;
     let floor_cop = center.x + MU * center.z;
-    let open_end = p.x + S * DT * (1..=OPEN_TICKS).map(speed).sum::<f64>();
+    let open_end = p.x + S * distance(OPEN_TICKS * SUBSTEPS);
     c.require(
         "toe-ramp-support",
         ramp_cop,
@@ -246,22 +250,20 @@ fn run(c: &mut Checks, deck: Deck, u: DVec3) {
     );
     for k in 1..=if missing { OPEN_TICKS } else { 9 } {
         let mut expected = [O; 2];
-        if k <= CROSS || missing {
-            expected[0] = MASS * G * DT * S * (N - MU * DOWN);
-            v = speed(k) * DOWN;
-            if k == CROSS && !missing {
-                p += v * ARRIVAL;
-                expected[1] = MASS * -v.z * (Z - MU * X);
-                v = v.x * (1. - MU) * X;
-                p += v * (DT - ARRIVAL);
+        for slice in (k - 1) * SUBSTEPS + 1..=k * SUBSTEPS {
+            if slice <= ARRIVAL_STEP || missing {
+                expected[0] += MASS * G * SUBSTEP_DT * S * (N - MU * DOWN);
+                v = speed(slice) * DOWN;
             } else {
-                p += v * DT;
+                let brake = v.x.min(MU * G * SUBSTEP_DT);
+                expected[1] += MASS * (G * SUBSTEP_DT * Z - brake * X);
+                v -= brake * X;
             }
-        } else {
-            let brake = v.x.min(MU * G * DT);
-            expected[1] = MASS * (G * DT * Z - brake * X);
-            v -= brake * X;
-            p += v * DT;
+            p += v * SUBSTEP_DT;
+            if slice == ARRIVAL_STEP && !missing {
+                expected[1] += MASS * -v.z * (Z - MU * X);
+                v = v.x * (1. - MU) * X;
+            }
         }
         let f = step(c, &mut world, &mut bodies);
         reactions(c, &f, deck, u, expected);

@@ -2,8 +2,9 @@ use super::{G, SEED, Z, cargo, floor, kg};
 use crate::{
     Case, Checks, Tier,
     generated::Sequence,
+    metamorphic::check_warm,
     traverse,
-    world::{Frame, World},
+    world::{Frame, SUBSTEP_DT, SUBSTEPS, World},
 };
 use glam::DVec3;
 use isleward_physics::{Collider, DT};
@@ -27,7 +28,7 @@ pub(super) fn register(out: &mut Vec<Case>) {
     }
 }
 
-// 半隐式重力下，前 n−1 刻走过 g·DT²·n(n−1)/2，余隙恰在第 n 刻中点闭合。
+// 取连续落高，半隐式积分恰在第 n 刻最后一个子步的中点触地。
 fn height(n: usize) -> f64 {
     0.5 * G * (n as f64 * DT).powi(2)
 }
@@ -44,7 +45,7 @@ impl Fall {
         let speed = t as f64 * G * DT;
         match t.cmp(&n) {
             std::cmp::Ordering::Less => Self {
-                gap: height(n) - 0.5 * (t + 1) as f64 * DT * speed,
+                gap: height(n) - 0.5 * (t as f64 * DT + SUBSTEP_DT) * speed,
                 down: speed,
                 impact: 0.,
             },
@@ -63,13 +64,8 @@ impl Fall {
 
 fn reactions(c: &mut Checks, f: &Frame, initial: [f64; 2], hit: [f64; 2], speed: f64, warm: bool) {
     c.require("hud-complete", 1, !f.hud_truncated);
-    c.require(
-        "warm-at-start",
-        1,
-        f.solves.iter().any(|s| s.time == 0. && s.warm_rows > 0) == warm,
-    );
+    check_warm(c, f, |k| if k == 0 { warm } else { initial[0] > 0. });
     for s in &f.solves {
-        c.require("no-late-warm", s.time, s.time == 0. || s.warm_rows == 0);
         c.scalar(
             "normal-residual[m/s]",
             s.time,
@@ -84,20 +80,26 @@ fn reactions(c: &mut Checks, f: &Frame, initial: [f64; 2], hit: [f64; 2], speed:
         (2, id) if f.after.get(2).is_some_and(|b| b.id == id) => 1,
         pair => panic!("unexpected support {pair:?}"),
     };
-    let mut steady = [DVec3::ZERO; 2];
+    let mut steady = [[DVec3::ZERO; 2]; SUBSTEPS];
     let mut collision = [DVec3::ZERO; 2];
     for r in &f.contacts {
         let k = level(r.first, r.second);
         let j = r.normal * r.normal_impulse + r.friction_impulse;
         let up = if r.first < r.second { j } else { -j };
         c.scalar("penetration[m]", k, r.penetration.max(0.), 0., 1e-8);
-        if r.time == 0. {
+        if let Some(substep) = (0..SUBSTEPS).find(|&i| r.time == i as f64 * SUBSTEP_DT) {
             c.require("initial-load-source", k, initial[k] > 0.);
-            steady[k] += up;
+            steady[substep][k] += up;
         } else {
             c.require("impact-source", k, hit[k] > 0.);
             if speed > 0. {
-                c.scalar("impact-time[s]", k, r.time, 0.5 * DT, 1e-8 / speed + 1e-13);
+                c.scalar(
+                    "impact-time[s]",
+                    k,
+                    r.time,
+                    DT - 0.5 * SUBSTEP_DT,
+                    1e-8 / speed + 1e-13,
+                );
             }
             collision[k] += up;
         }
@@ -107,7 +109,22 @@ fn reactions(c: &mut Checks, f: &Frame, initial: [f64; 2], hit: [f64; 2], speed:
         present[level(r.first, r.second)] = true;
     }
     for k in 0..2 {
-        c.vector("steady-J[Ns]", k, steady[k], initial[k] * Z, 1e-6);
+        for (i, row) in steady.iter().enumerate() {
+            c.vector(
+                "substep-J[Ns]",
+                format_args!("{i}/{k}"),
+                row[k],
+                initial[k] / SUBSTEPS as f64 * Z,
+                1e-6,
+            );
+        }
+        c.vector(
+            "steady-J[Ns]",
+            k,
+            steady.iter().map(|row| row[k]).sum(),
+            initial[k] * Z,
+            1e-6,
+        );
         c.vector("impact-J[Ns]", k, collision[k], hit[k] * Z, 1e-6);
         c.require("support-set", k, present[k] == (initial[k] + hit[k] > 0.));
     }
@@ -149,7 +166,7 @@ fn run(c: &mut Checks, ticks: usize) {
             let base = if tray.resting() { TRAY * G * DT } else { 0. };
             let initial = [base + top, top];
             let hit = [TRAY * tray.impact + mass * load.impact, mass * load.impact];
-            // 缓存只保存刻首的解，扫掠途中压上的新层要到下一刻才入缓存。
+            // 撞击晚于最后一次子步起始，新增载荷下一刻才参与稳态初猜。
             let warm = t != REISSUE && base > 0. && initial == previous;
             previous = initial;
             let f = traverse::step(c, &mut world, &mut bodies);

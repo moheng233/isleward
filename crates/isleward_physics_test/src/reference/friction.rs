@@ -151,7 +151,7 @@ impl<'a> Problem<'a> {
     fn solve(&self, scale: f64) -> Result<Solution> {
         self.split(scale, None).or_else(|_| {
             self.single()
-                .or_else(|| self.alternative(scale, None))
+                .or_else(|| self.alternative(&[scale], None))
                 .ok_or("friction reference unresolved")
         })
     }
@@ -177,7 +177,8 @@ impl<'a> Problem<'a> {
         }
         let (blocks, rest) = inv.as_chunks::<3>();
         assert!(rest.is_empty());
-        for _ in 0..4096 {
+        const BATCH: usize = 4096;
+        for iteration in 1..=2 * BATCH {
             for (i, values) in rhs.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 values.copy_from_slice(&(rho * (z[i] - dual[i]) - free[i]).to_array());
             }
@@ -196,8 +197,14 @@ impl<'a> Problem<'a> {
             if let Some(s) = self.certify(&z) {
                 return Ok(s);
             }
+            // 近共线接触的牛顿系统可能病态，保留当前分裂状态继续消除残差。
+            if iteration % BATCH == 0
+                && let Some(s) = self.refine_slip(&z)
+            {
+                return Ok(s);
+            }
         }
-        self.refine_slip(&z).ok_or("friction reference unresolved")
+        Err("friction reference unresolved")
     }
 
     // 微滑是两个大点速之差。联立精化 v + λ P_t J = 0 和 |P_t J| = μ Jn，
@@ -212,9 +219,6 @@ impl<'a> Problem<'a> {
             if let Some(&k) = active.iter().find(|&&k| self.rows[k] == self.rows[i]) {
                 loads[k] += load;
             } else {
-                if active.len() == 2 {
-                    return None;
-                }
                 active.push(i);
                 loads[i] = load;
             }
@@ -321,15 +325,17 @@ impl<'a> Problem<'a> {
         None
     }
 
-    fn alternative(&self, scale: f64, first: Option<&Solution>) -> Option<Solution> {
+    fn alternative(&self, scales: &[f64], first: Option<&Solution>) -> Option<Solution> {
         if self.rows.len() >= 2
             && let Some(s) = self.pivot(first)
         {
             return Some(s);
         }
-        (0..self.rows.len())
-            .filter_map(|i| self.split(scale, Some(i)).ok())
-            .find(|s| first.is_none_or(|a| distinct(&a.after, &s.after)))
+        scales.iter().find_map(|&scale| {
+            (0..self.rows.len())
+                .filter_map(|i| self.split(scale, Some(i)).ok())
+                .find(|s| first.is_none_or(|a| distinct(&a.after, &s.after)))
+        })
     }
 
     fn pivot(&self, first: Option<&Solution>) -> Option<Solution> {
@@ -444,15 +450,16 @@ impl<'a> Problem<'a> {
             c.scalar("ref-normal[m/s]", step.time, s.residual, 0., REF_MPS);
             c.require("ref-rows", step.time, s.impulses.len() == step.rows.len());
         }
-        // 冗余载荷下可能存在不同的滑动响应。两组可行解分歧时只比较可行性，不能指定其中一条轨迹。
+        // 共线支点可同时有粘着解与滑动解。重建速度的分歧只触发独立枚举，不给参考求解提供初值。
         let other = if distinct(&a.after, &b.after) {
             Some(b)
         } else if self.rows.len() > 1
-            && self.rows.iter().zip(&a.impulses).any(|(r, j)| {
-                j.dot(r.n) > 0. && tangent(r.relative(&a.after), r.n).length() > REF_MPS
-            })
+            && (distinct(&a.after, &rebuilt)
+                || self.rows.iter().zip(&a.impulses).any(|(r, j)| {
+                    j.dot(r.n) > 0. && tangent(r.relative(&a.after), r.n).length() > REF_MPS
+                }))
         {
-            self.alternative(0.25, Some(&a))
+            self.alternative(&[0.25, 0.5], Some(&a))
         } else {
             None
         };
@@ -570,6 +577,75 @@ mod tests {
     const Y: DVec3 = DVec3::Y;
     const Z: DVec3 = DVec3::Z;
     const O: DVec3 = DVec3::ZERO;
+
+    fn narrow_slide<const N: usize>(points: [DVec3; N], pressure: [f64; N]) -> [Solution; 2] {
+        let mut bodies = [cube(1, 0., -Z, O), cube(2, 6., O, O)];
+        bodies[0].prescribed = true;
+        let rows = points.map(|p| Contact {
+            a: 0,
+            b: 1,
+            p: p - 0.5 * Z,
+            n: Z,
+        });
+        let loads = pressure.map(|j| j * (Z - MU * X));
+        let moment = |j: &[DVec3]| {
+            rows.iter()
+                .zip(j)
+                .map(|(r, j)| r.p.cross(*j))
+                .sum::<DVec3>()
+        };
+        bodies[1].linear = X - loads.iter().sum::<DVec3>() / 6.;
+        bodies[1].angular = -moment(&loads);
+        let before = bodies.each_ref().map(|b| Motion {
+            id: b.id,
+            center: b.center(),
+            pose: b.pose,
+            linear: b.linear,
+            angular: b.angular,
+            sleeping: false,
+        });
+        let p = Problem::new(&bodies, &before, rows.to_vec()).unwrap();
+        [0.25, 0.5].map(|scale| {
+            let s = p.split(scale, None).unwrap();
+            assert!(s.residual <= REF_MPS);
+            assert!(
+                s.impulses
+                    .iter()
+                    .sum::<DVec3>()
+                    .distance(loads.iter().sum())
+                    < 1e-9
+            );
+            assert!(moment(&s.impulses).distance(moment(&loads)) < 1e-9);
+            for row in &rows {
+                let v = row.relative(&s.after);
+                assert!(v.z.abs() <= REF_MPS);
+                assert!(v.distance(X) < POINT_MPS);
+            }
+            s
+        })
+    }
+
+    #[test]
+    fn narrow_sliding_triangle_balances_the_roll_moment() {
+        let pressure = [3., 2., 1.];
+        for s in narrow_slide([-0.5 * X, 0.5 * X - 0.02 * Y, 0.5 * X + 0.02 * Y], pressure) {
+            assert!(s.after[1].linear.distance(X) < REF_MPS);
+            assert!(s.after[1].angular.length() < REF_MPS);
+            for (actual, j) in s.impulses.iter().zip(pressure) {
+                assert!(actual.distance(j * (Z - MU * X)) < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn redundant_sliding_rectangle_balances_the_roll_moment() {
+        let a = 0.5 * X;
+        let b = 0.015 * Y;
+        // 四点分载不唯一，短臂两端的法向速度差约束滚转速度。
+        for s in narrow_slide([-a - b, -a + b, a - b, a + b], [2., 1., 2., 1.]) {
+            assert!(s.after[1].angular.x.abs() * b.y <= REF_MPS);
+        }
+    }
 
     #[test]
     fn two_sliding_contacts_recover_a_known_twist_even_with_a_repeated_row() {
@@ -696,11 +772,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn asymmetric_pressure_proves_nonunique_sliding_and_single_must_check_all_rows() {
-        let mut bodies = [cube(1, 0., -Z, O), cube(2, 6., O, 0.125 * X - Y - Z)];
+    fn sliding_branches(v: DVec3, w: DVec3) -> ([Contact; 4], [Solution; 2]) {
+        let mut bodies = [cube(1, 0., -Z, O), cube(2, 6., O, v)];
         bodies[0].prescribed = true;
-        bodies[1].angular = 0.5 * Z;
+        bodies[1].angular = w;
         let before = bodies.each_ref().map(|b| Motion {
             id: b.id,
             center: b.center(),
@@ -717,10 +792,30 @@ mod tests {
         });
         let p = Problem::new(&bodies, &before, rows.to_vec()).unwrap();
         let first = p.solve(0.25).unwrap();
-        let other = p.alternative(0.25, Some(&first)).unwrap();
+        let other = p.alternative(&[0.25, 0.5], Some(&first)).unwrap();
+        assert!(p.certify(&first.impulses).is_some());
         assert!(p.certify(&other.impulses).is_some());
         assert!(first.after[1].linear.distance(other.after[1].linear) > 1e-6);
         assert!(p.single().is_none());
+        (rows, [first, other])
+    }
+
+    #[test]
+    fn asymmetric_pressure_proves_nonunique_sliding_and_single_must_check_all_rows() {
+        sliding_branches(0.125 * X - Y - Z, 0.5 * Z);
+    }
+
+    #[test]
+    fn a_second_scale_exposes_distinct_four_corner_sliding_responses() {
+        let (rows, [a, b]) = sliding_branches(2.5 * X - 0.25 * Y - Z, 1.5 * X - Y - 2. * Z);
+        assert!(a.after[1].angular.distance(b.after[1].angular) > 1e-6);
+        for s in [a, b] {
+            for (r, j) in rows.iter().zip(s.impulses) {
+                let vt = tangent(r.relative(&s.after), Z);
+                assert!(vt.length() > POINT_MPS);
+                assert!((tangent(j, Z) + MU * j.z * vt.normalize()).length() <= 1e-10);
+            }
+        }
     }
 
     #[test]

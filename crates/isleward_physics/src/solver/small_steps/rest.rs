@@ -2,13 +2,19 @@ use super::{
     Body, BroadPhase, Constraint, ContactDiagnostic, DVec3, PENETRATION_M, REPORT_IMPULSE_NS,
     SmallSteps,
 };
-use crate::{Pose, solver::Pair};
+use crate::{
+    Pose,
+    solver::{
+        Pair, Report,
+        audit::{Attempt, AttemptKind, ContactRow},
+    },
+};
 
 #[derive(Clone, Default)]
 pub(super) struct Resting {
     before: Vec<Option<(Pose, DVec3)>>,
     pub(super) fixed: Vec<bool>,
-    reactions: Vec<(Pair, ContactDiagnostic)>,
+    pub(super) reactions: Vec<(Pair, ContactDiagnostic)>,
     queue: Vec<usize>,
 }
 
@@ -87,10 +93,7 @@ impl Resting {
                         self.before[i] = None;
                     }
                 }
-            } else if self.before[p.a].is_some()
-                && self.before[p.b].is_some()
-                && c.j > REPORT_IMPULSE_NS
-            {
+            } else if self.before[p.a].is_some() && self.before[p.b].is_some() && c.j > 0. {
                 self.reactions.push((p, c.diagnostic(bodies, 0.)));
             }
         }
@@ -98,12 +101,39 @@ impl Resting {
 }
 
 impl SmallSteps {
-    pub(super) fn restore(&mut self, broad: &mut BroadPhase, time: f64) {
+    pub(super) fn restore(
+        &mut self,
+        broad: &mut BroadPhase,
+        time: f64,
+        bodies: &[Body],
+        report: &mut Report<'_>,
+    ) {
         let count = self.rest.reactions.len();
-        broad.islands.fixed_rows += count;
+        if count == 0 {
+            return;
+        }
+        broad.islands.restored_rows += count;
+        if let Some(s) = report.sample() {
+            s.attempts.push(Attempt {
+                kind: AttemptKind::Warm,
+                accepted: true,
+                rows: (0..count).collect(),
+            });
+            s.rows
+                .extend(self.rest.reactions.iter().map(|&(p, c)| ContactRow {
+                    leaves: [p.ca, p.cb],
+                    centers: [bodies[p.a].center(), bodies[p.b].center()],
+                    seed_normal: c.normal_impulse,
+                    seed_friction: c.friction_impulse,
+                    net: ContactDiagnostic { time, ..c },
+                }));
+        }
         self.stats.cached_rows += count;
         self.stats.warm_rows += count;
         for &(pair, c) in &self.rest.reactions {
+            if c.normal_impulse <= REPORT_IMPULSE_NS {
+                continue;
+            }
             self.impulses.push(ContactDiagnostic { time, ..c });
             self.steady_pairs.push(Some(pair));
         }

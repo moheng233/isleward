@@ -73,7 +73,9 @@ fn sweep(base: &Body, start: DVec3, travel: DVec3, face_distance: Option<f64>) {
     );
     assert!(
         delta.distance(travel.normalize() * gap) < TOLERANCE_M,
-        "start={start:?}, delta={delta:?}, gap={gap}"
+        "start={start:?}, delta={delta:?}, gap={gap}, v={:?}, ω={:?}, first={first:?}",
+        bodies[1].linear,
+        bodies[1].angular
     );
 }
 

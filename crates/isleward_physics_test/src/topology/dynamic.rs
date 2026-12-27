@@ -71,18 +71,31 @@ fn crossing(c: &mut Checks, sign: f64) {
     for _ in 0..60 {
         let f = world.step(c, &mut bodies);
         friction::check(c, &f);
-        let drag = sign * (0.65 * G * DT).min(v.abs());
         let normal = 50. * G * DT;
-        let tangent = 50. * drag;
         let total = 250. * G * DT;
-        // 整个系统对梁底原点的角冲量包含滑箱减速项，不能用静力杠杆公式忽略摩擦。
-        let moment = normal * x + tangent * 0.75;
+        let mut tangent = 0.;
+        let mut moment = 0.;
+        // 每段先施加支撑与制动冲量，力臂取段首箱体位置。
+        let mut centers = [O; SUBSTEPS];
+        for center in &mut centers {
+            *center = x * X + 0.75 * Z;
+            let drag = sign * (0.65 * G * SUBSTEP_DT).min(v.abs());
+            tangent += 50. * drag;
+            moment += 50. * (G * SUBSTEP_DT * x + drag * 0.75);
+            v -= drag;
+            x += v * SUBSTEP_DT;
+        }
         let mut supports = Load::default();
         let mut load = Load::default();
         for row in &f.contacts {
             match pair(row) {
                 (1 | 2, 3) => supports.add(row, 3, O),
-                (3, 4) => load.add(row, 4, x * X + 0.75 * Z),
+                (3, 4) => {
+                    let k = (0..SUBSTEPS)
+                        .rfind(|&i| row.time >= i as f64 * SUBSTEP_DT)
+                        .unwrap();
+                    load.add(row, 4, centers[k]);
+                }
                 other => c.require("bridge-edge", format_args!("{other:?}"), false),
             }
         }
@@ -95,10 +108,8 @@ fn crossing(c: &mut Checks, sign: f64) {
             c.scalar("leg-J[Ns]", id, pressure(&f, id, 3), expected, J_NS);
         }
         seen[usize::from(moment > 0.)] = true;
-        v -= drag;
         translate(c, &bodies[0], 0.25 * Z, O);
-        translate(c, &bodies[1], x * X + 0.75 * Z, v * X);
-        x += v * DT;
+        motion(c, &bodies[1], x * X + 0.75 * Z, v * X);
     }
     c.require(
         "crossed-and-stopped",

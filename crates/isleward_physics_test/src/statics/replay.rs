@@ -1,4 +1,5 @@
 use super::*;
+use crate::world::SUBSTEP_DT;
 use glam::DQuat;
 use isleward_physics::CELL;
 use voxel::ShapeKind::{InnerCorner, OuterCorner, Ramp};
@@ -219,6 +220,30 @@ fn rest(c: &mut Checks, f: &Fixture) {
     );
 }
 
+pub(super) fn fall_distance(tick: usize, time: f64) -> f64 {
+    let elapsed = (tick - 1) as f64 * DT + time;
+    let full = (elapsed / SUBSTEP_DT).floor();
+    let remaining = elapsed - full * SUBSTEP_DT;
+    9.81 * SUBSTEP_DT * (full + 1.) * (0.5 * full * SUBSTEP_DT + remaining)
+}
+
+#[test]
+fn free_fall_uses_the_velocity_of_each_partial_step() {
+    let h = SUBSTEP_DT;
+    for (tick, time, units) in [
+        (1, 1.5 * h, 2.),
+        (1, DT, 10.),
+        (2, 0., 10.),
+        (2, 0.5 * h, 12.5),
+    ] {
+        let expected = units * 9.81 * h * h;
+        assert!((fall_distance(tick, time) - expected).abs() < 1e-15);
+    }
+    let gap = 3.75 * 9.81 * h * h;
+    let time = crate::world::landing_time(gap, 0., 9.81);
+    assert!((time - 2.25 * h).abs() < 1e-15);
+}
+
 fn land(c: &mut Checks, target: &[Body], gap: f64) {
     if !confirm(c, target, Verdict::Stable, None) {
         return;
@@ -233,9 +258,8 @@ fn land(c: &mut Checks, target: &[Body], gap: f64) {
         if initial.is_none()
             && let Some(r) = f.contacts.iter().find(|r| r.normal_impulse > 1e-10)
         {
-            let k = tick as f64;
             geometry::check_frame(c, &f);
-            let distance = 9.81 * DT * k * (0.5 * (k - 1.) * DT + r.time);
+            let distance = fall_distance(tick, r.time);
             c.scalar("first-fall[m]", r.time, distance, gap, 2e-8);
             initial = Some(tick);
         }
@@ -278,11 +302,10 @@ fn tilt(c: &mut Checks, mut bodies: [Body; 2], gap: f64) {
         let f = world.step(c, &mut bodies);
         crate::reference::friction::check(c, &f);
         if !hit && let Some(r) = f.contacts.iter().find(|r| r.normal_impulse > 1e-10) {
-            let k = tick as f64;
             c.scalar(
                 "first-fall[m]",
                 r.time,
-                9.81 * DT * k * (0.5 * (k - 1.) * DT + r.time),
+                fall_distance(tick, r.time),
                 gap,
                 2e-8,
             );

@@ -1,4 +1,7 @@
-use super::{Body, BroadPhase, Constraint, ContactDiagnostic, DVec3, Pose, Report, advance};
+use super::{
+    Body, BroadPhase, Constraint, ContactDiagnostic, DVec3, Pose, Report, SolveDiagnostic,
+    events::Events,
+};
 
 #[cfg(feature = "bench-narrow")]
 pub fn sweep_limit(bodies: &[Body], pairs: &[super::Pair], horizon: f64) -> f64 {
@@ -72,6 +75,7 @@ pub struct ContactRow {
 #[derive(Debug, Clone, Default)]
 pub struct Substep {
     pub time: f64,
+    pub external_dt: f64,
     pub fit_from: Vec<Motion>,
     pub pose_trials: Vec<PoseTrial>,
     pub before: Vec<Motion>,
@@ -79,31 +83,29 @@ pub struct Substep {
     pub rows: Vec<ContactRow>,
     pub solved: Vec<Motion>,
     pub after: Vec<Motion>,
+    pub path: Vec<Motion>,
     pub sweep_limit: Option<[u64; 2]>,
     pub sweep_pairs: Vec<[(u64, usize); 2]>,
 }
 
 impl Substep {
     pub(super) fn seeded(&mut self, contacts: &[Constraint], bodies: &[Body]) {
-        self.rows = contacts
-            .iter()
-            .map(|c| {
-                let p = c.pair;
-                ContactRow {
-                    leaves: [p.ca, p.cb],
-                    centers: [bodies[p.a].center(), bodies[p.b].center()],
-                    seed_normal: c.j,
-                    seed_friction: c.friction,
-                    net: c.diagnostic(bodies, self.time),
-                }
-            })
-            .collect();
+        self.rows.extend(contacts.iter().map(|c| {
+            let p = c.pair;
+            ContactRow {
+                leaves: [p.ca, p.cb],
+                centers: [bodies[p.a].center(), bodies[p.b].center()],
+                seed_normal: c.j,
+                seed_friction: c.friction,
+                net: c.diagnostic(bodies, self.time),
+            }
+        }));
     }
 
     pub(super) fn finish_solve(&mut self, contacts: &[Constraint], bodies: &[Body]) {
         self.solved = Motion::snapshot(bodies);
-        assert_eq!(self.rows.len(), contacts.len());
-        for (row, c) in self.rows.iter_mut().zip(contacts) {
+        let offset = self.rows.len() - contacts.len();
+        for (row, c) in self.rows[offset..].iter_mut().zip(contacts) {
             row.net = c.diagnostic(bodies, self.time);
         }
     }
@@ -115,10 +117,87 @@ pub struct StepAudit {
     pub substeps: Vec<Substep>,
 }
 
+impl SolveDiagnostic {
+    pub(super) fn cached(time: f64, rows: usize) -> Self {
+        Self {
+            time,
+            constraints: rows,
+            warm_rows: rows,
+            iterations: 0,
+            stopped_by_delta: true,
+            last_delta_mps: 0.,
+            max_normal_error_mps: 0.,
+        }
+    }
+}
+
+impl Report<'_> {
+    pub(super) fn arrival(&mut self) -> Option<&mut Substep> {
+        if let Self::Audit(log) = self {
+            log.substeps.push(Substep::default());
+            return log.substeps.last_mut();
+        }
+        None
+    }
+
+    pub(super) fn begin(&mut self, time: f64, external_dt: f64, bodies: &[Body]) {
+        if let Self::Audit(log) = self {
+            if log.substeps.last().is_none_or(|s| !s.before.is_empty()) {
+                log.substeps.push(Substep::default());
+            }
+            let sample = log.substeps.last_mut().unwrap();
+            sample.time = time;
+            sample.external_dt = external_dt;
+            sample.before = Motion::snapshot(bodies);
+        }
+    }
+
+    pub(super) fn sample(&mut self) -> Option<&mut Substep> {
+        match self {
+            Self::Audit(log) => log.substeps.last_mut(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn finish(&mut self, bodies: &[Body], paths: &[Body]) {
+        if let Some(s) = self.sample() {
+            if s.solved.is_empty() {
+                s.solved = Motion::snapshot(bodies);
+            }
+            s.after = Motion::snapshot(bodies);
+            s.path = Motion::snapshot(paths);
+        }
+    }
+
+    pub(super) fn idle(&mut self, time: f64, h: f64, bodies: &[Body]) {
+        self.begin(time, h, bodies);
+        if let Some(s) = self.sample() {
+            for (state, b) in s.before.iter_mut().zip(bodies) {
+                state.linear = b.linear_after_gravity(h);
+            }
+        }
+        self.finish(bodies, bodies);
+    }
+
+    pub(super) fn convergence(&mut self, values: SolveDiagnostic) {
+        if let Self::Convergence(log) = self {
+            log.push(values);
+        }
+    }
+}
+
 impl BroadPhase {
     pub fn step_with_audit(&mut self, bodies: &mut [Body], dt: f64) -> Result<StepAudit, String> {
         let mut audit = StepAudit::default();
-        advance(self, bodies, dt, Report::Audit(&mut audit))?;
+        self.with_solver(|solver, broad| {
+            solver.step_tracking(
+                broad,
+                bodies,
+                dt,
+                &mut Events::default(),
+                &mut Report::Audit(&mut audit),
+            )
+        })?;
         Ok(audit)
     }
 }

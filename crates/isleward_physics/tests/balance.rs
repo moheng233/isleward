@@ -3,6 +3,7 @@ use isleward_physics::{Body, Collider, DT, HZ, Mass, Pose, broad_phase::BroadPha
 use std::sync::Arc;
 
 const G: f64 = 9.81;
+const SUBSTEPS: usize = 4;
 const THICKNESS: f64 = 0.125;
 const ARM: f64 = 1.5;
 
@@ -144,6 +145,8 @@ fn tilted_edge_contact_corrects_the_intersection_inside_the_projected_patch() {
         BroadPhase::default().step(&mut bodies, DT).unwrap();
         let d = gap(&bodies[i], &bodies[1 - i]);
         assert!(d.abs() <= 1e-10, "order={i} gap={d:e}");
+        assert_eq!(bodies[0].linear, bodies[1].linear);
+        assert!(bodies.iter().all(|b| b.angular == DVec3::ZERO));
     }
 }
 
@@ -208,8 +211,9 @@ fn removing_support_releases_the_entire_stack() {
     let t = ticks as f64 * DT;
     let dv = (momentum(free) - initial) / mass;
     assert!((dv + G * t * DVec3::Z).length() < 1e-6, "dv={dv}");
+    let drop = 0.5 * G * t * (t + DT / SUBSTEPS as f64);
     for (body, z) in free.iter().zip(start) {
-        assert!(z - body.center().z > 0.25 * G * t * t, "id={}", body.id);
+        assert!((z - body.center().z - drop).abs() < 1e-12, "id={}", body.id);
     }
 }
 
@@ -222,33 +226,49 @@ fn translating_support_survives_reordering_without_double_loading() {
     }
     let mut broad = BroadPhase::default();
     let cold = broad.step_with_convergence(&mut bodies, DT).unwrap();
-    assert!(cold.iter().all(|s| s.warm_rows == 0));
     bodies.reverse();
-    let warm = broad.step_with_convergence(&mut bodies, DT).unwrap();
-    assert_eq!(warm[0].warm_rows, 12, "{warm:?}");
-    assert_eq!(warm[0].time, 0.);
-    assert!(warm[1..].iter().all(|s| s.warm_rows == 0));
+    let reordered = broad.step_with_convergence(&mut bodies, DT).unwrap();
+    let h = DT / SUBSTEPS as f64;
+    for reports in [cold, reordered] {
+        assert_eq!(reports.len(), SUBSTEPS, "{reports:?}");
+        for (i, s) in reports.iter().enumerate() {
+            assert_eq!(s.time, i as f64 * h);
+            assert_eq!(s.constraints, 12);
+            assert_eq!(s.warm_rows, if i == 0 { 0 } else { 12 }, "{reports:?}");
+        }
+    }
     let before = bodies.clone();
     let loads = broad.step_with_diagnostics(&mut bodies, DT).unwrap();
+    assert_eq!(loads.len(), SUBSTEPS * 12);
     for body in before.iter().filter(|b| !b.prescribed) {
-        let mut total = DVec3::ZERO;
-        let mut torque = DVec3::ZERO;
-        for c in &loads {
-            let j = c.normal * c.normal_impulse + c.friction_impulse;
-            let j = if c.first == body.id {
-                -j
-            } else if c.second == body.id {
-                j
-            } else {
-                continue;
-            };
-            assert_eq!(c.time, 0.);
-            assert!(c.friction_impulse.length() <= 0.65 * c.normal_impulse + 1e-12);
-            total += j;
-            torque += (c.point - body.center()).cross(j);
+        let mut impulse_sum = DVec3::ZERO;
+        let mut torque_sum = DVec3::ZERO;
+        for (i, rows) in loads.as_chunks::<12>().0.iter().enumerate() {
+            let t = i as f64 * h;
+            let center = body.center() + velocity * t;
+            let mut total = DVec3::ZERO;
+            let mut torque = DVec3::ZERO;
+            for c in rows {
+                let j = c.normal * c.normal_impulse + c.friction_impulse;
+                let j = if c.first == body.id {
+                    -j
+                } else if c.second == body.id {
+                    j
+                } else {
+                    continue;
+                };
+                assert_eq!(c.time, t);
+                assert!(c.friction_impulse.length() <= 0.65 * c.normal_impulse + 1e-12);
+                total += j;
+                torque += (c.point - center).cross(j);
+            }
+            assert!((total + body.gravity * body.mass.kg * h).length() < 1e-9);
+            assert!(torque.length() < 1e-9);
+            impulse_sum += total;
+            torque_sum += torque;
         }
-        assert!((total + body.gravity * body.mass.kg * DT).length() < 1e-9);
-        assert!(torque.length() < 1e-9);
+        assert!((impulse_sum + body.gravity * body.mass.kg * DT).length() < 1e-9);
+        assert!(torque_sum.length() < 1e-9);
     }
     assert!(bodies.iter().all(|b| b.linear.distance(velocity) < 1e-11));
 }
@@ -271,7 +291,14 @@ fn changed_contact_rejects_the_entire_stale_seed() {
         }
         let mut reference = bodies.clone();
         let warm = broad.step_with_convergence(&mut bodies, dt).unwrap();
-        assert!(warm.iter().all(|s| s.warm_rows == 0), "{change}: {warm:?}");
+        assert_eq!(warm[0].time, 0.);
+        assert_eq!(warm[0].warm_rows, 0, "{change}: {warm:?}");
+        for s in warm.iter().filter(|s| s.warm_rows != 0) {
+            assert!(
+                (1..SUBSTEPS).any(|i| s.time == i as f64 * dt / SUBSTEPS as f64),
+                "{change}: {s:?}"
+            );
+        }
         BroadPhase::default().step(&mut reference, dt).unwrap();
         for (body, cold) in bodies.iter().zip(reference) {
             assert_eq!(body.pose, cold.pose, "{change}");

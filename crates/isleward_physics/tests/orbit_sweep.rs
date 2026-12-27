@@ -103,7 +103,6 @@ fn tilted_counterweighted_rotors_keep_the_first_impact_on_parallel_clocks() {
     let mut audited = BroadPhase::bp2();
     let mut groups = 0;
     let mut retries = 0;
-    let mut tasks = 0;
     let mut peak = 0_f64;
     for run in 0..20 {
         let mut initial = Vec::new();
@@ -125,7 +124,6 @@ fn tilted_counterweighted_rotors_keep_the_first_impact_on_parallel_clocks() {
         live.step(&mut a, DT).unwrap();
         groups += live.island_stats().groups;
         retries += live.island_stats().retries;
-        tasks += live.island_stats().tasks;
         let audit = audited.step_with_audit(&mut b, DT).unwrap();
         let mut first = [None; LANES];
         for step in audit.substeps {
@@ -184,8 +182,53 @@ fn tilted_counterweighted_rotors_keep_the_first_impact_on_parallel_clocks() {
             }
         }
     }
-    eprintln!(
-        "rotating lanes: time_error={peak:e}s local_groups={groups} retries={retries} tasks={tasks}"
-    );
-    assert!(groups > 0 && tasks > 0 && retries > 0);
+    eprintln!("rotating lanes: time_error={peak:e}s local_groups={groups} retries={retries}");
+    assert!(groups > 0);
+    assert_eq!(retries, 0);
+}
+
+#[test]
+fn simultaneous_rotors_dispatch_and_closed_pool_replays_the_same_boundary() {
+    let mut initial = Vec::new();
+    for i in 0..LANES {
+        let mut pair = Vec::new();
+        let strike = lane(63, 1, true, &mut pair);
+        assert!(!strike.clear);
+        for mut b in pair {
+            b.id += 2 * i as u64;
+            b.pose.translation.z += i as f64 * 8.;
+            initial.push(b);
+        }
+    }
+    let mut reference = initial.clone();
+    let audit = BroadPhase::default()
+        .step_with_audit(&mut reference, DT)
+        .unwrap();
+    let scheduler = TaskScheduler::new(TaskLimits {
+        workers: 3,
+        ..TaskLimits::default()
+    })
+    .unwrap();
+    let executor = scheduler.executor();
+    let mut pool = Some(scheduler);
+    for closed in [false, true] {
+        if closed {
+            drop(pool.take());
+        }
+        let mut states = initial.clone();
+        let mut broad = BroadPhase::default();
+        broad.set_executor(Some(executor.clone()));
+        broad.step(&mut states, DT).unwrap();
+        let work = broad.island_stats();
+        assert!(work.groups >= LANES);
+        assert_eq!(work.retries, usize::from(closed));
+        assert_eq!(work.tasks > 0, !closed);
+        assert_eq!(broad.step_stats().sweep_queries + 1, audit.substeps.len());
+        for (a, b) in states.iter().zip(&reference) {
+            assert_eq!(
+                (a.pose, a.linear, a.angular, a.sleeping),
+                (b.pose, b.linear, b.angular, b.sleeping)
+            );
+        }
+    }
 }

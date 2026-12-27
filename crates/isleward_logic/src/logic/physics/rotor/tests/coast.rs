@@ -1,5 +1,6 @@
 use super::*;
 use glam::{DMat2, DVec2};
+use isleward_physics::solver::articulation::advance_mixed;
 
 const SHOULDER: State = State {
     angle: 0.19312794460285565,

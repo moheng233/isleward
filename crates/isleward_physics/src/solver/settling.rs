@@ -1,8 +1,7 @@
 use super::{
     Body, BroadPhase, Collider, Constraint, DVec3, PENETRATION_M, Pair, REST_SLIP_MPS,
-    RIGID_CONTACT_M, SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, Shape, SolverBody,
-    block, contact, friction, orbital_speed, pair_contacts, pose_at, safe_interval, separation,
-    support,
+    RIGID_CONTACT_M, SUPPORT_IMPULSE_NS, Shape, block, contact, orbital_speed, pair_contacts,
+    pose_at, safe_interval, separation,
 };
 use crate::{CELL, DT};
 use glam::DQuat;
@@ -113,16 +112,12 @@ impl Roll {
             return None;
         }
         let force = if i == b { -body.gravity } else { body.gravity };
-        // 单一支面不能持住重力时，瞬时零滑速不保证余程内持续承载。
         let n = patches.iter().find(|l| l.time == start)?.normal;
-        if force.cross(n).length() > super::FRICTION * force.dot(n)
-            && patches
-                .iter()
-                .filter(|l| l.time == start)
-                .all(|l| l.normal.dot(n) >= 1. - 8. * f64::EPSILON)
-        {
-            return None;
-        }
+        let parallel = patches
+            .iter()
+            .filter(|l| l.time == start)
+            .all(|l| l.normal.dot(n) >= 1. - 8. * f64::EPSILON);
+        let steep = parallel && force.cross(n).length() > super::FRICTION * force.dot(n);
         let mut pivots = patches
             .iter()
             .filter(|l| l.time == start && l.normal.dot(force) > 0.)
@@ -132,22 +127,51 @@ impl Roll {
                     .map(move |point| (l, point))
             })
             .filter(|(_, point)| {
-                body.velocity_at(*point + body.linear * dt)
-                    .distance(base.linear)
-                    <= REST_SLIP_MPS
+                let v = body.velocity_at(*point + body.linear * dt) - base.linear;
+                if steep {
+                    v.dot(n).abs() <= super::REST_SURFACE_MPS
+                } else {
+                    v.length() <= REST_SLIP_MPS
+                }
             });
         let (first, point) = pivots.next()?;
-        let (second, end) = pivots.find(|(_, p)| p.distance(point) > RIGID_CONTACT_M)?;
+        // 单支点不能确定转轴，只能在子步末补偿法向圆弧误差，以免改写中途换棱的时刻。
+        let mut pivots = pivots.peekable();
+        let single = pivots.peek().is_none();
+        let (second, end) = if single && tick_end && parallel {
+            (first, point)
+        } else {
+            pivots.find(|(_, p)| p.distance(point) > RIGID_CONTACT_M)?
+        };
         let across = tick_end
             && (first.normal.dot(second.normal) < 1. - 8. * f64::EPSILON
                 || (end - point).dot(first.normal).abs() > RIGID_CONTACT_M);
         // 双粘着支点确定瞬时转轴。质心沿切线而非圆弧走到换棱事件会让旧支点虚假离地。
-        let r = point + body.linear * dt - body.center();
-        let shift =
-            r - DQuat::from_scaled_axis(body.angular * dt) * r + (base.linear - body.linear) * dt;
+        let rotation = DQuat::from_scaled_axis(body.angular * dt);
+        let shift_at = |p| {
+            let r = p + body.linear * dt - body.center();
+            r - rotation * r + (base.linear - body.linear) * dt
+        };
+        let shift = shift_at(point);
+        // 陡坡可持续滚动但不能静止。只补偿法向的圆弧误差，保留滑动距离。
+        let normal_only = steep || single;
+        let shift = if normal_only {
+            let up = if i == b { n } else { -n };
+            up * shift.dot(up).max(shift_at(end).dot(up))
+        } else {
+            shift
+        };
         let distance = shift.length();
         if distance < PENETRATION_M
-            || distance > 0.5 * body.gravity.length() * dt * dt
+            || distance
+                > 0.5
+                    * (if normal_only {
+                        force.dot(n)
+                    } else {
+                        body.gravity.length()
+                    })
+                    * dt
+                    * dt
             || shift.dot(body.gravity) <= 0.
         {
             return None;
@@ -188,38 +212,6 @@ impl Roll {
 }
 
 impl Loads {
-    pub(super) fn distribute<T>(
-        &self,
-        owner: &[usize],
-        groups: &mut [T],
-        group: impl Fn(&mut T) -> (&[usize], &mut Self),
-    ) -> bool {
-        for mut load in self.0.iter().copied() {
-            let p = &mut load.pair;
-            let index = owner[p.a].min(owner[p.b]);
-            if index == usize::MAX {
-                continue;
-            }
-            let (indices, local) = group(&mut groups[index]);
-            let (Ok(a), Ok(b)) = (indices.binary_search(&p.a), indices.binary_search(&p.b)) else {
-                return false;
-            };
-            p.a = a;
-            p.b = b;
-            local.0.push(load);
-        }
-        true
-    }
-
-    pub(super) fn append_local(&mut self, indices: &[usize], loads: Self) {
-        self.0
-            .extend(loads.0.into_iter().filter(|l| l.time > 0.).map(|mut l| {
-                l.pair.a = indices[l.pair.a];
-                l.pair.b = indices[l.pair.b];
-                l
-            }));
-    }
-
     pub(super) fn merge(&mut self) {
         self.0
             .sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| b.time.total_cmp(&a.time)));
@@ -248,6 +240,11 @@ impl Loads {
         }
     }
 
+    pub(super) fn needs_alignment(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
+        self.0.iter().any(|load| load.needs_fit(broad, bodies))
+    }
+
+    #[cfg(test)]
     pub(super) fn fit(&self, broad: &BroadPhase, bodies: &mut [Body]) -> bool {
         self.fit_observed(broad, bodies, None)
     }
@@ -263,13 +260,12 @@ impl Loads {
         let mut rolls: Vec<_> = self
             .0
             .chunk_by(|l, r| (l.pair.a, l.pair.b) == (r.pair.a, r.pair.b))
-            .filter(|patches| patches.len() >= 2 || patches[0].other.is_some())
             .filter_map(|patches| {
                 Roll::from_pivots(
                     patches,
                     bodies,
                     time,
-                    time >= broad.supports.duration,
+                    time >= broad.substep_dt,
                     &active_since,
                 )
             })
@@ -319,7 +315,7 @@ impl Loads {
             }
             if accepted {
                 // 质心移到圆弧上后不能再按直线回推力臂。只保留本次确证的末刻粘着轴点。
-                if time >= broad.supports.duration {
+                if time >= broad.substep_dt {
                     let (pair, point) = r.anchor;
                     let k = self.0.binary_search_by_key(&pair, |l| l.pair).unwrap();
                     self.0[k].point = point;
@@ -338,7 +334,7 @@ impl Loads {
         bodies: &mut [Body],
         mut sample: Option<&mut super::audit::Substep>,
     ) -> bool {
-        if !self.0.iter().any(|load| load.needs_fit(broad, bodies)) {
+        if !self.needs_alignment(broad, bodies) {
             return false;
         }
         let mut prior_motion = 0_f64;
@@ -359,8 +355,17 @@ impl Loads {
                 indices: &indices,
                 loads: &loads,
             };
+            let before = sample
+                .as_ref()
+                .filter(|s| s.fit_from.is_empty())
+                .map(|_| super::audit::Motion::snapshot(bodies));
             let fit = island.fit(bodies, prior_motion);
             if let Some(s) = &mut sample {
+                if fit.is_some()
+                    && let Some(before) = before
+                {
+                    s.fit_from = before;
+                }
                 s.pose_trials.push(super::audit::PoseTrial {
                     ids: indices.iter().map(|&i| bodies[i].id).collect(),
                     accepted: fit.is_some(),
@@ -450,15 +455,47 @@ impl Island<'_> {
         self.loads.binary_search_by_key(&pair, |l| l.pair).is_ok()
     }
 
+    fn sticking_axis(&self, bodies: &[Body]) -> bool {
+        let &[a, b] = self.indices else { return false };
+        let (a, b) = (&bodies[a], &bodies[b]);
+        let load = if a.prescribed { -b.gravity } else { a.gravity };
+        let last = self.loads.iter().map(|l| l.time).fold(0., f64::max);
+        let elapsed = self.broad.substep_dt - last;
+        let mut held = self.loads.iter().filter(|l| {
+            l.time == last
+                && l.normal.dot(load) > 0.
+                && l.slip(a, b, elapsed).length() <= REST_SLIP_MPS
+        });
+        let Some(pivot) = held.next() else {
+            return false;
+        };
+        held.any(|l| {
+            l.point.distance(pivot.point) > RIGID_CONTACT_M
+                && l.normal.dot(pivot.normal) < 1. - 8. * f64::EPSILON
+        })
+    }
+
     fn fit(&self, bodies: &mut [Body], prior_motion: f64) -> Option<f64> {
-        let dt = self.broad.supports.duration.min(DT);
+        let dt = self.broad.substep_dt.min(DT);
         let base = self
             .indices
             .iter()
             .map(|&i| &bodies[i])
             .find(|b| b.prescribed)?
             .linear;
-        // 只消解一刻重力可能引起的摇摆，按最远角点限制转动位移。
+        // 整列共摆或跨面转轴的速度按整刻重力限幅，位姿只允许走一个子步。
+        let stack = self.loads.iter().any(|l| {
+            !bodies[self.indices[l.pair.a]].prescribed && !bodies[self.indices[l.pair.b]].prescribed
+        });
+        let axis = self.sticking_axis(bodies);
+        let rocking = stack
+            || axis
+            || (self.indices.len() == 2
+                && self.loads.iter().find(|l| l.rolled).is_some_and(|pivot| {
+                    self.loads.iter().any(|l| {
+                        l.time == pivot.time && l.normal.dot(pivot.normal) < 1. - 8. * f64::EPSILON
+                    })
+                }));
         let mut limit = CELL / 32.;
         for &i in self.indices {
             let b = &bodies[i];
@@ -468,10 +505,21 @@ impl Island<'_> {
                 }
                 continue;
             }
-            let gravity_step = b.gravity.length() * dt;
+            let gravity_step = b.gravity.length() * if rocking { DT } else { dt };
             let spin = b.angular.length() * radius(self.broad, i, b);
-            if gravity_step == 0. || b.linear.distance(base) + spin > gravity_step {
+            let speed = b.linear.distance(base);
+            if gravity_step == 0. || speed > gravity_step {
                 return None;
+            }
+            if speed + spin > gravity_step {
+                // 绕两处粘着点共轴摆动时，质心速度与转速耦合，分别限制平动与转动的均方根速度。
+                let w = b.pose.rotation.conjugate() * b.angular;
+                if !axis
+                    || spin * dt > CELL / 32.
+                    || w.dot(b.mass.inertia * w) > b.mass.kg * gravity_step * gravity_step
+                {
+                    return None;
+                }
             }
             limit = limit.min(gravity_step * dt);
         }
@@ -480,13 +528,19 @@ impl Island<'_> {
             pivot: None,
             plane: None,
         };
-        if let Some(distance) = self.try_fit(bodies, prior_motion, dt, limit, &patches) {
+        if let Some(distance) = self.try_fit(
+            bodies,
+            prior_motion,
+            if stack { DT } else { dt },
+            limit,
+            &patches,
+        ) {
             return Some(distance);
         }
 
         let &[a, b] = self.indices else { return None };
         let last = self.loads.iter().map(|l| l.time).fold(0., f64::max);
-        let elapsed = self.broad.supports.duration - last;
+        let elapsed = self.broad.substep_dt - last;
         let left = self.broad.local(a).surface().colliders();
         let right = self.broad.local(b).surface().colliders();
         if let Some(flat) = self.plane_support(bodies, last, limit)
@@ -530,7 +584,7 @@ impl Island<'_> {
     // 滑动接触不固定切向坐标。只在末次承压时没有抬离、且下方确有同一支面时对齐。
     fn plane_support(&self, bodies: &[Body], last: f64, limit: f64) -> Option<Patches> {
         let &[a, b] = self.indices else { return None };
-        let elapsed = self.broad.supports.duration - last;
+        let elapsed = self.broad.substep_dt - last;
         let l = self.loads.iter().find(|l| {
             l.time == last
                 && (l.rolled
@@ -676,7 +730,7 @@ impl Island<'_> {
         if !support.clone().any(|l| l.pair != pair) {
             return false;
         }
-        let elapsed = self.broad.supports.duration - last;
+        let elapsed = self.broad.substep_dt - last;
         support.any(|l| {
             l.time == last
                 && (l.rolled || l.slip(&trial[a], &trial[b], elapsed).length() <= REST_SLIP_MPS)
@@ -709,7 +763,7 @@ impl Island<'_> {
                                     &trial[b],
                                     normal,
                                     c,
-                                    self.broad.supports.duration - last,
+                                    self.broad.substep_dt - last,
                                 ))
                     })
                     && !patches
@@ -785,28 +839,15 @@ impl Island<'_> {
             };
             b.angular = DVec3::ZERO;
         }
-        let state: Vec<_> = trial.iter().map(SolverBody::of).collect();
-        let (_, groups) = block::seed(
-            &mut rows,
-            trial,
-            &state,
-            None,
-            &mut support::Chains::default(),
-            None,
-        );
-        let responses: Vec<_> = rows
-            .iter()
-            .map(|c| super::ContactResponse::new(c, trial, &state))
-            .collect();
-        let mut work = friction::Iterations::new(groups);
-        for iteration in 1..=SOLVER_ITERATIONS {
-            let delta = friction::sweep(
-                &mut work, &mut rows, &responses, trial, &state, iteration, None,
-            );
-            if delta < SOLVER_DELTA_MPS {
-                break;
-            }
+        let mut local = BroadPhase::default();
+        local.substep_dt = dt;
+        for (b, &i) in trial.iter().zip(self.indices) {
+            local.set_local(b.id, Some(self.broad.local(i).clone()));
         }
+        local.sync(trial, 0.);
+        let mut solver = super::SmallSteps::default();
+        solver.rows = rows;
+        solver.solve(trial, 0., &mut local, false, &mut super::Report::Off);
         trial.iter().zip(self.indices).all(|(b, &i)| {
             b.linear.length()
                 + b.angular.length() * radius(self.broad, i, b).max(super::REST_MIN_ARM_M)

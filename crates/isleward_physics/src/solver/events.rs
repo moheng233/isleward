@@ -1,10 +1,7 @@
 use super::{
-    Aabb, Body, BroadPhase, Collider, LocalTree, Pair, Pose, Report, Shape, integrate,
-    safe_interval, separation,
+    Aabb, Body, BroadPhase, Collider, LocalTree, Pair, Pose, Report, Shape, integrate, separation,
 };
 use glam::DVec3;
-
-mod islands;
 
 #[derive(Default)]
 pub(super) struct Events {
@@ -52,7 +49,6 @@ fn separated_until(broad: &BroadPhase, bodies: &[Body], p: Pair, start: f64, rea
 }
 
 impl Events {
-    #[cfg(any(test, feature = "small-steps"))]
     pub(super) fn restart_substep(&mut self) {
         // 保留整刻扫掠范围供机构合组，子步内的改轨与到达时刻不能跨步复用。
         self.active.clear();
@@ -110,7 +106,6 @@ impl Events {
         }
     }
 
-    #[cfg(any(test, feature = "small-steps"))]
     pub(super) fn arrivals_at(&self, time: f64) -> impl Iterator<Item = Pair> {
         self.pending
             .iter()
@@ -119,24 +114,6 @@ impl Events {
 
     pub(super) fn active_since(&self, i: usize, last: bool) -> Option<f64> {
         (last || self.active[i]).then(|| self.origins.get(i).map_or(0., |origin| origin.1))
-    }
-
-    pub(super) fn advance(
-        &mut self,
-        broad: &mut BroadPhase,
-        bodies: &mut [Body],
-        time: f64,
-        end: f64,
-        report: &mut Report<'_>,
-    ) -> Result<f64, String> {
-        self.advance_with(
-            broad,
-            bodies,
-            time..end,
-            report,
-            None,
-            |_, a, ca, b, cb, h, _| safe_interval(a, ca, b, cb, h),
-        )
     }
 
     pub(super) fn advance_with(
@@ -150,7 +127,6 @@ impl Events {
     ) -> Result<f64, String> {
         let (time, end) = (span.start, span.end);
         if time == 0.
-            && matches!(report, Report::Off)
             && bodies
                 .iter()
                 .all(|b| b.angular == DVec3::ZERO && b.linear == bodies[0].linear)

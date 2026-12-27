@@ -161,11 +161,11 @@ isleward_physics_test  ──→  isleward_physics  ──→  voxel / glam
 
 | 数据 | 当前可用的入口与限制 |
 |---|---|
-| 权威末态 | [`BroadPhase::step`](../crates/isleward_physics/src/solver.rs#L740)；普通路径是诊断开关不干扰求解的对照 |
+| 权威末态 | [`BroadPhase::step`](../crates/isleward_physics/src/solver.rs)；普通路径是诊断开关不干扰求解的对照 |
 | 净冲量 | [审计出口](../crates/isleward_physics/src/solver/audit.rs)无上报阈值，保留每行初值与最终累计值；[逐体账本](../crates/isleward_physics_test/src/ledger.rs)只记最终值，分开核对外力、纠位与休眠 |
 | 已上报接触 | `step_with_diagnostics` 按 `REPORT_IMPULSE_NS` 筛选，不能证明所有小冲量都未发生 |
 | 收敛信息 | `step_with_convergence` 返回逐次 `SolveDiagnostic`，含最后修正、最大法向误差和 `stopped_by_delta`；不等于逐约束账本 |
-| 观察器 | `step_with_contact_debug` 的[事件与末态](../crates/isleward_physics/src/solver/debug.rs)存在锚点交接、归并和条数上限（当前 1,024），不相加当原始冲量 |
+| 观察器 | `step_with_contact_debug` 的[事件与末态](../crates/isleward_physics/src/solver/small_steps/frame.rs)存在锚点交接、归并和条数上限（当前 1,024），不相加当原始冲量 |
 | 宽相工作量 | [`step_stats`](../crates/isleward_physics/src/broad_phase.rs) 与[规模对照](BROAD_PHASE.md#validation)；不能从候选数推断碰撞正确 |
 
 <a id="roadmap"></a>

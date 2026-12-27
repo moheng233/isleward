@@ -5,7 +5,7 @@ mod support;
 
 use crate::{
     Case, Checks, Tier,
-    world::{Frame, World, cube, cuboid, once},
+    world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cube, cuboid, landing_time, once},
 };
 use glam::{DQuat, DVec3};
 use isleward_physics::{Body, DT, solver::ContactDiagnostic};
@@ -57,9 +57,18 @@ fn impulse(row: &ContactDiagnostic, on: u64) -> DVec3 {
 }
 
 fn translate(c: &mut Checks, b: &Body, start: DVec3, v: DVec3) {
+    motion(c, b, start + v * DT, v);
+}
+
+fn accelerate(c: &mut Checks, b: &Body, start: DVec3, acceleration: DVec3) {
+    let v = acceleration * DT;
+    motion(c, b, start + 0.5 * (DT + SUBSTEP_DT) * v, v);
+}
+
+fn motion(c: &mut Checks, b: &Body, end: DVec3, v: DVec3) {
     c.vector("v[m/s]", b.id, b.linear, v, 1e-6);
     c.vector("omega[rad/s]", b.id, b.angular, O, 1e-6);
-    c.vector("position[m]", b.id, b.center(), start + v * DT, 1e-5);
+    c.vector("position[m]", b.id, b.center(), end, 1e-5);
     c.scalar(
         "turn[rad]",
         b.id,

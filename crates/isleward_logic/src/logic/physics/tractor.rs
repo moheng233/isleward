@@ -230,12 +230,7 @@ impl Tractor {
             player.velocity,
             DT,
         );
-        if !world.physics.rotors.connected(lock.target)
-            && world
-                .physics
-                .small_steps
-                .as_ref()
-                .is_some_and(|s| s.substeps() > 1)
+        if !world.physics.rotors.connected(lock.target) && world.physics.small_steps.substeps() > 1
         {
             // 预付整刻的抗重力会在第一子步产生额外上升速度。
             body.linear -= compensation * DT;

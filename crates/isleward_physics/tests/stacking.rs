@@ -111,7 +111,8 @@ fn verify(mut bodies: [Body; 3]) -> f64 {
     let v = released[1].linear;
     let report = observed.step_with_contact_debug(&mut released, DT).unwrap();
     assert!(report.events.is_empty() && report.final_contacts.is_empty());
-    assert_eq!(released[1].linear, v + released[1].gravity * DT);
+    let free = (0..4).fold(v, |v, _| v + released[1].gravity * (DT / 4.));
+    assert_eq!(released[1].linear, free);
     drift
 }
 

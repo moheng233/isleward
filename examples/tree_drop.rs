@@ -14,7 +14,7 @@ use voxel::Symbol;
 
 fn setup(
     high: bool,
-    solver: Option<SmallStepConfig>,
+    solver: SmallStepConfig,
 ) -> Result<(LogicWorld, ObjectCopy, DVec3, DVec3), String> {
     let mut world = LogicWorld::default();
     world.set_small_steps(solver)?;
@@ -260,29 +260,23 @@ fn impulses(t: usize, states: &[SpatialSnapshot], world: &LogicWorld, site: DVec
     }
 }
 
-fn arguments() -> Result<(Vec<String>, Option<SmallStepConfig>), String> {
+fn arguments() -> Result<(Vec<String>, SmallStepConfig), String> {
     let mut input = std::env::args().skip(1);
     let mut args = Vec::new();
-    let mut legacy = false;
-    let mut config: Option<SmallStepConfig> = None;
+    let mut config = SmallStepConfig::default();
     while let Some(arg) = input.next() {
         match arg.as_str() {
-            "--legacy" => legacy = true,
-            "--small-steps" => {
-                config.get_or_insert_default();
-            }
-            "--cold" => config.get_or_insert_default().warm_start = false,
+            "--cold" => config.warm_start = false,
             "--prediction-mm" | "--retention-mm" | "--arc-mm" => {
                 let mm = input
                     .next()
                     .and_then(|s| s.parse::<f64>().ok())
                     .filter(|v| v.is_finite() && *v > 0.)
                     .ok_or_else(|| format!("{arg} 需要正数"))?;
-                let cfg = config.get_or_insert_default();
                 let setting = match arg.as_str() {
-                    "--prediction-mm" => &mut cfg.prediction_m,
-                    "--retention-mm" => &mut cfg.retention_m,
-                    _ => &mut cfg.contact_arc_m,
+                    "--prediction-mm" => &mut config.prediction_m,
+                    "--retention-mm" => &mut config.retention_m,
+                    _ => &mut config.contact_arc_m,
                 };
                 *setting = mm * 0.001;
             }
@@ -292,21 +286,17 @@ fn arguments() -> Result<(Vec<String>, Option<SmallStepConfig>), String> {
                     .and_then(|s| s.parse::<usize>().ok())
                     .filter(|&n| n > 0)
                     .ok_or_else(|| format!("{arg} 需要正整数"))?;
-                let cfg = config.get_or_insert_default();
                 if arg == "--substeps" {
-                    cfg.substeps = n;
+                    config.substeps = n;
                 } else {
-                    cfg.iterations = n;
+                    config.iterations = n;
                 }
             }
             _ if arg.starts_with("--") => return Err(format!("未知选项 {arg}")),
             _ => args.push(arg),
         }
     }
-    if legacy && config.is_some() {
-        return Err("--legacy 与子步参数不能同时使用".into());
-    }
-    Ok((args, (!legacy).then(|| config.unwrap_or_default())))
+    Ok((args, config))
 }
 
 fn summary(times: &mut [u128]) {
@@ -345,11 +335,7 @@ fn main() -> Result<(), String> {
         || !matches!(output, None | Some("states" | "audit" | "impulses"))
         || args.len() > 5
     {
-        return Err("tree_drop fixed|tower|flat|cross|high N period tail [states|audit|impulses] [--legacy | [--substeps N] [--iterations N] [--prediction-mm D] [--retention-mm D] [--arc-mm D] [--cold]]".into());
-    }
-    let small_steps = solver.is_some();
-    if !small_steps && output == Some("impulses") {
-        return Err("--legacy 仅支持 states 或 audit 记录".into());
+        return Err("tree_drop fixed|tower|flat|cross|high N period tail [states|audit|impulses] [--substeps N] [--iterations N] [--prediction-mm D] [--retention-mm D] [--arc-mm D] [--cold]".into());
     }
     let last = (count - 1).checked_mul(period).ok_or("投放时长溢出")?;
     let end = last.checked_add(tail).ok_or("统计时长溢出")?;
@@ -364,19 +350,15 @@ fn main() -> Result<(), String> {
     let config = source.parts.iter().next().unwrap().tree_config().unwrap();
     drop(source);
     world.set_contact_debug(capture);
-    if let Some(cfg) = solver {
-        println!(
-            "solver small_steps substeps={} iterations={} warm_start={} prediction_m={} retention_m={} contact_arc_m={}",
-            cfg.substeps,
-            cfg.iterations,
-            cfg.warm_start,
-            cfg.prediction_m,
-            cfg.retention_m,
-            cfg.contact_arc_m
-        );
-    } else {
-        println!("solver legacy");
-    }
+    println!(
+        "solver small_steps substeps={} iterations={} warm_start={} prediction_m={} retention_m={} contact_arc_m={}",
+        solver.substeps,
+        solver.iterations,
+        solver.warm_start,
+        solver.prediction_m,
+        solver.retention_m,
+        solver.contact_arc_m
+    );
     let mut times = Vec::new();
     let mut peak_height = 0_f64;
     let mut top = site.z;
@@ -436,26 +418,24 @@ fn main() -> Result<(), String> {
         if t >= last {
             times.push(ns);
         }
-        if small_steps {
-            let stats = world.small_step_stats().ok_or("缺少小步求解统计")?;
-            println!(
-                "small_steps {t} reused_balance={} contacts={} solves={} warm_rows={} cached_rows={} impacts={} boundaries={} repeat_boundaries={} deferred={} sweeps={} refined_groups={} residual_groups={} max_penetration_m={} max_normal_error_mps={}",
-                stats.reused_balance as u8,
-                stats.contacts,
-                stats.solves,
-                stats.warm_rows,
-                stats.cached_rows,
-                stats.impacts,
-                stats.boundaries,
-                stats.repeat_boundaries,
-                stats.deferred,
-                stats.sweeps,
-                stats.refined_groups,
-                stats.residual_groups,
-                stats.max_penetration_m,
-                stats.max_normal_error_mps
-            );
-        }
+        let stats = world.small_step_stats().ok_or("缺少小步求解统计")?;
+        println!(
+            "small_steps {t} reused_balance={} contacts={} solves={} warm_rows={} cached_rows={} impacts={} boundaries={} repeat_boundaries={} deferred={} sweeps={} refined_groups={} residual_groups={} max_penetration_m={} max_normal_error_mps={}",
+            stats.reused_balance as u8,
+            stats.contacts,
+            stats.solves,
+            stats.warm_rows,
+            stats.cached_rows,
+            stats.impacts,
+            stats.boundaries,
+            stats.repeat_boundaries,
+            stats.deferred,
+            stats.sweeps,
+            stats.refined_groups,
+            stats.residual_groups,
+            stats.max_penetration_m,
+            stats.max_normal_error_mps
+        );
         if placing {
             match &report.accepted[0] {
                 Ok(a) => {

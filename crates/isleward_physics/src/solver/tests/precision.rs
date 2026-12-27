@@ -44,7 +44,6 @@ fn coincident_ridge_rows_preserve_motion_and_resultant_impulse() {
             -0.06263982373237133,
         );
         let mut bodies = [body(1, DVec3::ZERO, 0., DVec3::ZERO), load];
-        let state = bodies.each_ref().map(SolverBody::of);
         let ridge = (
             DVec3::new(0.6524045247405219, 3.499999999075431, 0.25000000194640326),
             DVec3::new(0., -0.4290670935010132, 0.903272621789564),
@@ -79,33 +78,12 @@ fn coincident_ridge_rows_preserve_motion_and_resultant_impulse() {
         if reverse {
             rows.reverse();
         }
-        let (_, groups) = block::seed(
-            &mut rows,
-            &mut bodies,
-            &state,
-            None,
-            &mut support::Chains::default(),
-            None,
-        );
-        let responses: Vec<_> = rows
-            .iter()
-            .map(|c| ContactResponse::new(c, &bodies, &state))
-            .collect();
-        let mut work = friction::Iterations::new(groups);
-        for iteration in 1..=SOLVER_ITERATIONS {
-            if friction::sweep(
-                &mut work,
-                &mut rows,
-                &responses,
-                &mut bodies,
-                &state,
-                iteration,
-                None,
-            ) < SOLVER_DELTA_MPS
-            {
-                break;
-            }
-        }
+        let mut broad = BroadPhase::default();
+        broad.sync(&bodies, 0.);
+        let mut solver = SmallSteps::default();
+        solver.rows = rows;
+        solver.solve(&mut bodies, 0., &mut broad, false, &mut Report::Off);
+        let rows = solver.rows;
         let mut impulses = [DVec3::ZERO; 2];
         for row in rows {
             let v = bodies[1].velocity_at(row.point);
@@ -439,6 +417,39 @@ fn shallow_penetration_is_corrected_without_velocity_or_load() {
 }
 
 #[test]
+fn a_distant_impact_or_blocked_correction_cannot_cancel_a_local_repair() {
+    let mut bodies = [
+        body(1, DVec3::ZERO, 0., DVec3::ZERO),
+        body(2, DVec3::Z * (1. - 5e-7), 100., DVec3::ZERO),
+        body(3, DVec3::X * 8., 0., DVec3::ZERO),
+        body(4, DVec3::X * 8. + DVec3::Z * (1. - 5e-7), 100., DVec3::ZERO),
+        body(5, DVec3::X * 8. + DVec3::Z * (2. - 2e-7), 0., DVec3::ZERO),
+        body(6, DVec3::X * 16., 0., DVec3::ZERO),
+        body(
+            7,
+            DVec3::X * 16. + DVec3::Z * (1. + DT * 0.875),
+            100.,
+            DVec3::ZERO,
+        ),
+    ];
+    bodies[6].linear = -DVec3::Z;
+    let audit = BroadPhase::default()
+        .step_with_audit(&mut bodies, DT)
+        .unwrap();
+    assert!(audit.substeps.iter().any(|s| {
+        s.time > 0.75 * DT
+            && s.time < DT
+            && s.sweep_pairs.is_empty()
+            && s.rows
+                .iter()
+                .any(|r| r.net.second == 7 && r.net.normal_impulse > 0.)
+    }));
+    assert_eq!(bodies[1].pose.translation.z, 1.);
+    assert_eq!(bodies[3].pose.translation.z, 1. - 5e-7);
+    assert!(bodies[4].center().z - bodies[3].center().z > 1.);
+}
+
+#[test]
 fn tilted_patch_reports_local_depth_in_both_orders() {
     let mut floor = body(1, DVec3::ZERO, 0., DVec3::ZERO);
     floor.colliders = Arc::from([Collider::cuboid(DVec3::splat(-2.), DVec3::new(2., 2., 0.5))]);
@@ -537,16 +548,14 @@ fn loaded_rest_tracks_the_moving_base_until_removal() {
 }
 
 fn settle(bodies: &mut [Body]) -> Vec<ContactDiagnostic> {
-    let mut events = Vec::new();
-    solve_contacts(
-        &mut BroadPhase::default(),
-        bodies,
-        0.,
-        &mut Report::Contacts(&mut events),
-        None,
-        &mut settling::Loads::default(),
-    );
-    events
+    let mut broad = BroadPhase::default();
+    broad.substep_dt = DT;
+    let mut solver = SmallSteps::default();
+    collect_contacts(&mut broad, bodies, &mut solver.rows);
+    solver.solve(bodies, 0., &mut broad, true, &mut Report::Off);
+    let state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
+    block::correct_pose(&solver.rows, bodies, &state);
+    solver.impulses().to_vec()
 }
 
 #[test]
@@ -653,7 +662,7 @@ fn reverse_pressure_chain_needs_a_loaded_path_and_balanced_tip_speed() {
     }
     let mut broad = BroadPhase::default();
     broad.sync(&bodies, DT);
-    broad.supports.begin(DT);
+    broad.substep_dt = DT;
     let mut incoming = bodies.clone();
     for b in &mut incoming {
         b.linear = b.linear_after_gravity(DT);
@@ -762,7 +771,7 @@ fn convergence_samples_are_local_to_each_solve_and_do_not_affect_motion() {
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].time, 0.);
     assert_eq!(reports[0].max_normal_error_mps, 0.);
-    assert_eq!(reports[0].iterations, 1);
+    assert_eq!(reports[0].iterations, 0);
     assert!(reports[0].stopped_by_delta);
 
     original[1].linear = -DVec3::Z * 2.;
@@ -770,10 +779,11 @@ fn convergence_samples_are_local_to_each_solve_and_do_not_affect_motion() {
     let reports = broad.step_with_convergence(&mut measured, DT).unwrap();
     let events = step_with_diagnostics(&mut original, DT).unwrap();
     assert!(!events.is_empty());
-    assert_eq!(reports.len(), 2);
     assert_eq!(reports[0].time, events[0].time);
-    assert!(reports[0].time > 0. && reports[0].time < DT);
-    assert_eq!(reports[1].time, DT);
+    assert!((reports[0].time - DT * 0.5).abs() <= RIGID_CONTACT_M / 2.);
+    assert_eq!(reports.len(), 3, "{reports:?}");
+    assert_eq!(reports[1].time, DT * 0.5);
+    assert_eq!(reports[2].time, DT * 0.75);
     for s in reports {
         assert_eq!(s.constraints, 4);
         assert!(s.stopped_by_delta && s.last_delta_mps < SOLVER_DELTA_MPS);

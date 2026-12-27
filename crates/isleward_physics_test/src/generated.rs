@@ -1,4 +1,7 @@
-use crate::{Case, Checks, Tier, cube, once, world::Frame};
+use crate::{
+    Case, Checks, Tier, cube, once,
+    world::{Frame, SUBSTEPS, World},
+};
 use glam::DVec3;
 use isleward_physics::{Body, DT, broad_phase::BroadPhase};
 
@@ -253,15 +256,33 @@ pub fn register(out: &mut Vec<Case>) {
         Tier::Full,
         |c| {
             let d = 1. / 1024.;
-            let f = once(
-                c,
-                vec![
-                    cube(1, 100., DVec3::ZERO, DVec3::ZERO),
-                    cube(2, 100., DVec3::X * (1. - d), DVec3::ZERO),
-                ],
-            );
-            c.require("pose-only", 1, f.contacts.is_empty());
-            for (i, b) in f.after.iter().enumerate() {
+            let mut world = World::default();
+            let mut bodies = [
+                cube(1, 100., DVec3::ZERO, DVec3::ZERO),
+                cube(2, 100., DVec3::X * (1. - d), DVec3::ZERO),
+            ];
+            for tick in 1..=5 {
+                let f = world.step(c, &mut bodies);
+                c.require("pose-only", tick, f.contacts.is_empty());
+                if tick == 1 {
+                    assert_eq!(f.audit.substeps.len(), SUBSTEPS + 1);
+                    for (step, s) in f.audit.substeps.iter().enumerate() {
+                        let depth = d * 0.75_f64.powi(step as i32);
+                        c.vector(
+                            "remaining-overlap[m]",
+                            step,
+                            s.before[1].center - s.before[0].center,
+                            DVec3::X * (1. - depth),
+                            1e-10,
+                        );
+                    }
+                }
+                for b in &bodies {
+                    c.vector("no-injection[m/s]", b.id, b.linear, DVec3::ZERO, 0.);
+                    c.vector("no-spin[rad/s]", b.id, b.angular, DVec3::ZERO, 0.);
+                }
+            }
+            for (i, b) in bodies.iter().enumerate() {
                 c.vector(
                     "corrected[m]",
                     b.id,
@@ -269,7 +290,6 @@ pub fn register(out: &mut Vec<Case>) {
                     DVec3::X * (i as f64 - 0.5 * d),
                     1e-10,
                 );
-                c.vector("no-injection[m/s]", b.id, b.linear, DVec3::ZERO, 0.);
             }
         },
     ));

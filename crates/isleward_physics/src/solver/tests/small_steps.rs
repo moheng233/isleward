@@ -21,6 +21,77 @@ fn load() -> [Body; 2] {
 }
 
 #[test]
+fn sliding_exit_requires_consistent_motion_at_every_contact() {
+    let mut pair = load();
+    let mut engine = SmallSteps::default();
+    let mut broad = BroadPhase::default();
+    broad.substep_dt = DT / engine.substeps() as f64;
+    super::collect_contacts(&mut broad, &pair, &mut engine.rows);
+    engine.solve(&mut pair, 0., &mut broad, true, &mut super::Report::Off);
+    let group = [0, 1];
+    let friction = -DVec3::X * super::FRICTION;
+    for i in group {
+        engine.rows[i].j = 1.;
+        engine.rows[i].friction = friction;
+    }
+    assert!(!engine.sliding_converged(&group, &pair));
+    pair[1].linear = DVec3::X;
+    assert!(engine.sliding_converged(&group, &pair));
+    let mobile = [cube(1, -DVec3::Z, 100., DVec3::ZERO), pair[1].clone()];
+    assert!(!engine.sliding_converged(&group, &mobile));
+    for invalid in [-friction, 0.5 * friction, DVec3::Y * super::FRICTION] {
+        engine.rows[1].friction = invalid;
+        assert!(!engine.sliding_converged(&group, &pair));
+    }
+    engine.rows[1].friction = friction;
+    let pivot = engine.rows[0].point;
+    let arm = engine.rows[1].point - pivot;
+    let spin = arm.cross(DVec3::Z);
+    let moving = &mut pair[1];
+    moving.angular = spin;
+    moving.linear = DVec3::X - spin.cross(pivot - moving.center());
+    assert!(!engine.sliding_converged(&group, &pair));
+    engine.rows[1].j = 0.;
+    engine.rows[1].friction = DVec3::ZERO;
+    assert!(engine.sliding_converged(&group, &pair));
+    pair[1].angular = -spin;
+    pair[1].linear = DVec3::X + spin.cross(pivot - pair[1].center());
+    assert!(!engine.sliding_converged(&group, &pair));
+}
+
+#[test]
+fn sliding_base_does_not_relax_a_coupled_support() {
+    let [base, lower] = load();
+    let mut bodies = [base, lower, cube(3, DVec3::Z, 100., -9.81 * DVec3::Z)];
+    let mut engine = SmallSteps::default();
+    let mut broad = BroadPhase::default();
+    broad.substep_dt = DT / engine.substeps() as f64;
+    super::collect_contacts(&mut broad, &bodies, &mut engine.rows);
+    engine.solve(&mut bodies, 0., &mut broad, true, &mut super::Report::Off);
+    let group: Vec<_> = (0..engine.rows.len()).collect();
+    for c in &mut engine.rows {
+        c.j = 1.;
+        c.friction = -DVec3::X * super::FRICTION;
+    }
+    bodies[1].linear = DVec3::X;
+    bodies[2].linear = 2. * DVec3::X;
+    assert!(!engine.sliding_converged(&group, &bodies));
+    bodies[2].linear = bodies[1].linear;
+    for c in &mut engine.rows {
+        if c.pair.b == 2 {
+            c.friction = DVec3::ZERO;
+        }
+    }
+    assert!(!engine.sliding_converged(&group, &bodies));
+    for c in &mut engine.rows {
+        if c.pair.b == 2 {
+            c.j = 0.;
+        }
+    }
+    assert!(engine.sliding_converged(&group, &bodies));
+}
+
+#[test]
 fn empty_and_prescribed_scenes_expire_old_supports() {
     let mut bp = BroadPhase::default();
     let mut engine = SmallSteps::new(SmallStepConfig::default()).unwrap();
@@ -300,6 +371,42 @@ fn a_cached_support_can_retract_all_of_its_impulse() {
 }
 
 #[test]
+fn sleeping_audit_preserves_impulses_below_the_display_threshold() {
+    let mut pair = load();
+    pair[1] = cube(2, DVec3::ZERO, 1e-8, -9.81 * DVec3::Z);
+    pair[1].mass.center.x = 0.25;
+    let mut bp = BroadPhase::default();
+    bp.step(&mut pair, DT).unwrap();
+    let audit = bp.step_with_audit(&mut pair, DT).unwrap();
+    assert!(bp.island_stats().fixed_rows > 0);
+    let mut visible = Vec::new();
+    for step in audit.substeps.iter().filter(|s| s.external_dt > 0.) {
+        let mut impulse = DVec3::ZERO;
+        let mut torque = DVec3::ZERO;
+        for row in &step.rows {
+            let c = row.net;
+            let j = c.normal * c.normal_impulse + c.friction_impulse;
+            impulse += j;
+            torque += (c.point - pair[1].center()).cross(j);
+            if c.normal_impulse > super::REPORT_IMPULSE_NS {
+                visible.push(c.normal_impulse);
+            }
+        }
+        assert!(
+            step.rows
+                .iter()
+                .any(|r| r.net.normal_impulse > 0.
+                    && r.net.normal_impulse <= super::REPORT_IMPULSE_NS)
+        );
+        assert!((impulse + pair[1].gravity * pair[1].mass.kg * step.external_dt).length() < 1e-20);
+        assert!(torque.length() < 1e-20);
+    }
+    let shown = bp.step_with_diagnostics(&mut pair, DT).unwrap();
+    assert!(!visible.is_empty());
+    assert!(shown.iter().map(|r| r.normal_impulse).eq(visible));
+}
+
+#[test]
 fn sleeping_reactions_expire_through_changed_supports_but_not_through_the_floor() {
     let mut floor = load()[0].clone();
     let half = DVec3::new(8., 1., 0.5);
@@ -331,7 +438,7 @@ fn sleeping_reactions_expire_through_changed_supports_but_not_through_the_floor(
     assert_eq!(solver.stats().solves, 0);
     stack[1].pose.translation.x = -3.;
     solver.step(&mut bp, &mut stack, DT).unwrap();
-    assert!(bp.island_stats().fixed_rows > 0);
+    assert!(bp.island_stats().restored_rows > 0);
     assert!((force(&solver, 2) - 981.).abs() < 1e-9);
     assert!(stack[2].linear.abs_diff_eq(g * DT, 1e-12));
     assert!((force(&solver, 4) - 1962.).abs() < 1e-9);

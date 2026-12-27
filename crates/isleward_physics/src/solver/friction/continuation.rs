@@ -89,7 +89,7 @@ fn transfer(points: &[Point], active: &[usize], load: &mut [DVec3]) -> Rows {
     released
 }
 
-fn unload(points: &[Point], load: &mut [DVec3]) -> Rows {
+pub(super) fn unload(points: &[Point], load: &mut [DVec3]) -> Rows {
     let mut selected = 0;
     let mut visited: Rows = 0;
     let mut active = Vec::new();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::world::SUBSTEP_DT;
 use isleward_physics::{Collider, geometry::Geometry};
 use voxel::{MaterialId, VoxelModel};
 
@@ -144,7 +145,7 @@ fn stable(c: &mut Checks, world: &mut World, bodies: &mut [Body]) {
             "release-x[m]",
             b.id,
             b.center(),
-            before.center() - G * DT * DT * Z,
+            before.center() - 0.5 * G * DT * (DT + SUBSTEP_DT) * Z,
             1e-8,
         );
     }

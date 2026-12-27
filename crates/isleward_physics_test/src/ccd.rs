@@ -1,11 +1,12 @@
 use crate::{
     Case, Checks, Tier,
-    world::{Frame, World, cube, cuboid, once},
+    world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cube, cuboid, once},
 };
 use glam::{DQuat, DVec3};
 use isleward_physics::{
     Body, DT,
     broad_phase::{BroadPhase, Pair},
+    solver::ContactDiagnostic,
 };
 use std::f64::consts::PI;
 
@@ -59,11 +60,22 @@ fn axial(a: u64, time: f64, impulse: f64) -> Hit {
 }
 
 fn events(c: &mut Checks, f: &Frame, expected: &[Hit], time_error: f64, j_error: f64) {
+    event_rows(c, f, &f.contacts, expected, time_error, j_error);
+}
+
+fn event_rows(
+    c: &mut Checks,
+    f: &Frame,
+    rows: &[ContactDiagnostic],
+    expected: &[Hit],
+    time_error: f64,
+    j_error: f64,
+) {
     let mut sums = vec![ZERO; expected.len()];
     let mut first = vec![None; expected.len()];
     let mut previous = 0.;
     let mut extra = 0.;
-    for row in &f.contacts {
+    for row in rows {
         let pair = [row.first.min(row.second), row.first.max(row.second)];
         let at = format_args!("{}:{}@{}", pair[0], pair[1], row.time);
         c.require("event-order", at, (previous..=DT).contains(&row.time));
@@ -142,7 +154,7 @@ fn linear(c: &mut Checks, f: &Frame, hits: &[Hit], clock: f64) {
     events(c, f, hits, clock, impulse_ns);
     for (start, end) in f.before.iter().zip(&f.after) {
         let mut v = start.linear + start.gravity * DT;
-        let mut p = start.center() + v * DT;
+        let mut p = start.center() + (start.linear + 0.5 * (DT + SUBSTEP_DT) * start.gravity) * DT;
         let mut dx = 1e-12 + dv * DT;
         for h in hits {
             if start.prescribed || !h.pair.contains(&start.id) {
@@ -534,6 +546,97 @@ fn regroup(c: &mut Checks) {
     );
 }
 
+fn wake_slide(c: &mut Checks, f: &Frame, rows: &[ContactDiagnostic]) {
+    let weight = 9.81 * SUBSTEP_DT;
+    let mu = 0.65;
+    // 三个等质量箱同速，只有两个受重力；箱间静摩擦可重新分配地面载荷。
+    let slowdown = 2. * mu * weight / 3.;
+    let mut speed = 15. / 3.;
+    let mut distance = 0.;
+    let mut remaining = rows;
+    for k in SUBSTEPS / 2..SUBSTEPS {
+        let t = k as f64 * SUBSTEP_DT;
+        let stage = f.audit.substeps.iter().find(|s| s.time == t).unwrap();
+        let count = remaining.partition_point(|r| r.time == t);
+        let (contacts, next) = remaining.split_at(count);
+        remaining = next;
+        let mut supports = [0.; 2];
+        let mut floor = ZERO;
+        let mut torque = (stage.before[1].center + stage.before[2].center).cross(-weight * Y);
+        for row in contacts {
+            let pair = (row.first.min(row.second), row.first.max(row.second));
+            c.require("event-order", t, row.time == t);
+            c.require("positive-Jn", t, row.normal_impulse > 0.);
+            c.require(
+                "slide-pair",
+                t,
+                matches!(pair, (1, 2) | (2, 3) | (2, 4) | (3, 4)),
+            );
+            if pair.1 != 4 || !matches!(pair.0, 2 | 3) {
+                continue;
+            }
+            let sign = if row.first == 4 { 1. } else { -1. };
+            let j = sign * (row.normal * row.normal_impulse + row.friction_impulse);
+            c.vector(
+                "sliding-J[Ns]",
+                t,
+                j,
+                row.normal_impulse * (Y - mu * X),
+                1e-6,
+            );
+            supports[pair.0 as usize - 2] += row.normal_impulse;
+            floor += j;
+            torque += row.point.cross(j);
+        }
+        c.require("both-supported", t, supports.iter().all(|&load| load > 0.));
+        c.vector("floor-J[Ns]", t, floor, 2. * weight * (Y - mu * X), 1e-6);
+        c.vector("external-moment[Nms]", t, torque, ZERO, 1e-6);
+        speed -= slowdown;
+        distance += speed * SUBSTEP_DT;
+        let end = (k + 1) as f64 * SUBSTEP_DT;
+        let arrival = f.audit.substeps.iter().find(|s| s.time == end).unwrap();
+        let mut angular_momentum = ZERO;
+        for (i, b) in stage.after[..3].iter().enumerate() {
+            c.vector("v[m/s]", b.id, b.linear, speed * X, 1e-6);
+            c.vector("omega[rad/s]", b.id, b.angular, ZERO, 1e-6);
+            c.vector(
+                "remaining-x[m]",
+                b.id,
+                arrival.before[i].center,
+                (i as f64 - 1. + distance) * X,
+                1e-12 + 1e-6 * DT,
+            );
+            c.scalar(
+                "turn[rad]",
+                b.id,
+                arrival.before[i]
+                    .pose
+                    .rotation
+                    .angle_between(DQuat::IDENTITY),
+                0.,
+                1e-7,
+            );
+            angular_momentum += b.center.cross(b.linear) + b.angular / 6.;
+        }
+        c.vector("angular-momentum[Nms]", t, angular_momentum, ZERO, 1e-6);
+    }
+    for b in &f.after[..3] {
+        c.vector("final-v[m/s]", b.id, b.linear, speed * X, 1e-6);
+        c.vector("final-omega[rad/s]", b.id, b.angular, ZERO, 1e-6);
+    }
+    let floor = &f.after[3];
+    c.require(
+        "fixed-floor",
+        floor.id,
+        floor.pose == f.before[3].pose && floor.linear == ZERO && floor.angular == ZERO,
+    );
+    c.require(
+        "no-extra-slide-impulses",
+        remaining.len(),
+        remaining.is_empty(),
+    );
+}
+
 fn wake(c: &mut Checks) {
     let mut world = World::default();
     let mut floor = cuboid(4, DVec3::new(0.75, 0.5, 1.), 1., 0.5 * X - Y, ZERO);
@@ -544,13 +647,15 @@ fn wake(c: &mut Checks) {
     }
     let pairs = [[0, 1], [0, 2], [1, 2]];
     broad(c, &bodies, &pairs, &pairs);
-    let mut hits = [2, 3]
-        .map(|id| Hit {
-            pair: [id, 4],
-            time: 0.,
-            impulse: -9.81 * DT * Y,
+    let mut hits: Vec<_> = (0..SUBSTEPS)
+        .flat_map(|k| {
+            [2, 3].map(|id| Hit {
+                pair: [id, 4],
+                time: k as f64 * SUBSTEP_DT,
+                impulse: -9.81 * SUBSTEP_DT * Y,
+            })
         })
-        .to_vec();
+        .collect();
     let rest = world.step(c, &mut bodies);
     linear(c, &rest, &hits, CLOCK_S);
     for b in &bodies[..2] {
@@ -558,26 +663,36 @@ fn wake(c: &mut Checks) {
     }
     bodies.insert(0, cube(1, 1., -1.125 * X, 15. * X));
     let impact = world.step(c, &mut bodies);
+    hits.retain(|h| h.time < DT / 2.);
     hits.extend([axial(1, DT / 2., 10.), axial(2, DT / 2., 5.)]);
     let clock = BAND_M / 15. + CLOCK_S;
-    linear(c, &impact, &hits, clock);
+    let first_slide = impact.contacts.partition_point(|row| row.time < DT / 2.);
+    let (collision, slide) = impact.contacts.split_at(first_slide);
+    event_rows(c, &impact, collision, &hits, clock, 1e-6);
+    wake_slide(c, &impact, slide);
     let arrival = impact
         .audit
         .substeps
         .iter()
-        .find(|s| (s.time - DT / 2.).abs() <= clock);
+        .find(|s| (s.time - DT / 2.).abs() <= clock)
+        .unwrap();
+    for b in &arrival.after[..3] {
+        c.vector("impact-v[m/s]", b.id, b.linear, 5. * X, 1e-6);
+        c.vector("impact-omega[rad/s]", b.id, b.angular, ZERO, 1e-6);
+    }
     for k in 1..3 {
         c.require(
             "asleep-until-impact",
             bodies[k].id,
-            impact.audit.substeps[0].after[k].sleeping
-                && arrival.is_some_and(|s| s.before[k].sleeping),
+            impact
+                .audit
+                .substeps
+                .iter()
+                .take_while(|s| s.time < arrival.time)
+                .all(|s| s.after[k].sleeping)
+                && arrival.before[k].sleeping,
         );
-        c.require(
-            "awake-on-impact",
-            bodies[k].id,
-            arrival.is_some_and(|s| !s.after[k].sleeping),
-        );
+        c.require("awake-on-impact", bodies[k].id, !arrival.after[k].sleeping);
         c.require("awake-after-impact", bodies[k].id, !bodies[k].sleeping);
     }
 }

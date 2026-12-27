@@ -61,11 +61,17 @@ impl Cache {
     }
 
     pub(super) fn candidates(&self, bodies: &[Body], dt: f64) -> Option<&[(Pair, DVec3)]> {
-        self.coverage
-            .iter()
-            .zip(bodies)
-            .all(|(c, b)| c.covers(b, dt))
-            .then_some(&self.axes)
+        (self.coverage.len() == bodies.len()
+            && self
+                .coverage
+                .iter()
+                .zip(bodies)
+                .all(|(c, b)| c.covers(b, dt)))
+        .then_some(&self.axes)
+    }
+
+    pub(super) fn invalidate_sweep(&mut self) {
+        self.coverage.clear();
     }
 
     pub(super) fn advance(&mut self, paths: &[Body], dt: f64) {

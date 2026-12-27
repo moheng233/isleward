@@ -77,7 +77,7 @@ fn chase(c: &mut Checks, mode: &str, ratio: f64, reverse: bool) {
             let b = bodies.iter().find(|b| b.id == id).unwrap();
             let distance = speed[i] * time.min(hit)
                 + common * (time - hit).max(0.)
-                + 0.5 * dv * DT * k * (k + 1.);
+                + 0.5 * dv * k * (time + SUBSTEP_DT);
             let v = if time < hit { speed[i] } else { common } + dv * k;
             c.require("on-incline", id, (s[i] + distance).abs() + CELL < 0.5 / n.z);
             c.vector(

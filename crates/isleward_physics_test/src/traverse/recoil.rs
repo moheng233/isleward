@@ -40,14 +40,10 @@ fn slide(c: &mut Checks, arm: f64, fixed: bool, reverse: bool) {
     let hit = DT / 2.;
     let relative = SPEED * t - CLOSING * n;
     let x = arm - MU * (H + D);
-    let start = x * t + H * n - relative * hit;
-    let mut load = cuboid(
-        2,
-        DVec3::new(A, 2. * CELL, H),
-        CARGO,
-        start,
-        u + relative + G * DT * Z,
-    );
+    // 从半刻的指定力臂与入射速度反推，确保前两个重力子步不改变碰撞条件。
+    let initial = relative + G * hit * Z;
+    let start = x * t + H * n - relative * hit - 0.5 * G * hit * (hit - SUBSTEP_DT) * Z;
+    let mut load = cuboid(2, DVec3::new(A, 2. * CELL, H), CARGO, start, u + initial);
     load.gravity = -G * Z;
     load.pose.rotation = q;
     let mut bodies = [ramp, load];
@@ -72,7 +68,7 @@ fn slide(c: &mut Checks, arm: f64, fixed: bool, reverse: bool) {
         SPEED - MU * normal * compliance - (H + D) * spin > 0.,
     );
     let mut world = World::default();
-    let mut p = CARGO * (relative + G * DT * Z);
+    let mut p = CARGO * initial;
     for tick in 1..=10 {
         let f = step(c, &mut world, &mut bodies);
         let base = &bodies[usize::from(reverse)];

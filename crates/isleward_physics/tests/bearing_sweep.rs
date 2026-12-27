@@ -4,6 +4,8 @@ use isleward_physics::{
 };
 
 const G: f64 = 9.81;
+const SUBSTEPS: usize = 4;
+const H: f64 = DT / SUBSTEPS as f64;
 const FOOT: f64 = 0.125;
 
 fn block(id: u64, center: DVec3, size: DVec3, kg: f64) -> Body {
@@ -139,6 +141,17 @@ fn vertical(rows: &[ContactDiagnostic], lower: u64, upper: u64) -> f64 {
             }
         })
         .sum()
+}
+
+fn support_steps(rows: &[ContactDiagnostic]) -> [&[ContactDiagnostic]; SUBSTEPS] {
+    let mut groups = rows.chunk_by(|a, b| a.time == b.time);
+    let steps = std::array::from_fn(|i| {
+        let group = groups.next().expect("missing support impulse");
+        assert_eq!(group[0].time, i as f64 * H);
+        group
+    });
+    assert!(groups.next().is_none());
+    steps
 }
 
 fn tripod(rows: &[ContactDiagnostic], top: f64, case: &str) {
@@ -335,19 +348,27 @@ fn split_piers_carry_a_dropped_rotated_crate_across_the_gap() {
                     if tick <= 30 * HZ {
                         continue;
                     }
-                    let mut count = 0;
+                    let mut count = [0; SUBSTEPS];
                     let mut peaks = DVec2::ZERO;
-                    for c in rows.iter().filter(|c| c.first == 4 || c.second == 4) {
-                        assert!(c.first == 3 || c.second == 3, "{case} tick={tick} {c:?}");
-                        count += usize::from(c.normal_impulse > 0.);
-                        peaks.x = peaks.x.max(c.normal_impulse);
-                        peaks.y = peaks.y.max(c.friction_impulse.length());
+                    for (i, step) in support_steps(&rows).into_iter().enumerate() {
+                        for c in step.iter().filter(|c| c.first == 4 || c.second == 4) {
+                            assert!(c.first == 3 || c.second == 3, "{case} tick={tick} {c:?}");
+                            count[i] += usize::from(c.normal_impulse > 0.);
+                            peaks.x = peaks.x.max(c.normal_impulse);
+                            peaks.y = peaks.y.max(c.friction_impulse.length());
+                        }
+                        assert!(
+                            (vertical(step, 3, 4) - kg * G * H).abs() < 1e-7,
+                            "{case} tick={tick} substep={i}"
+                        );
                     }
                     let (start, points, expected) =
                         rest.get_or_insert_with(|| (bodies.clone(), count, peaks));
                     assert!(
-                        count >= 3 && count == *points && peaks.abs_diff_eq(*expected, 1e-6),
-                        "{case} tick={tick} points={count} peaks={peaks} expected={expected}"
+                        count.iter().all(|&n| n >= 3)
+                            && count == *points
+                            && peaks.abs_diff_eq(*expected, 1e-6),
+                        "{case} tick={tick} points={count:?} peaks={peaks} expected={expected}"
                     );
                     sweep.balanced(&bodies, start, &rows, DVec3::ZERO, &case, (1e-7, 1e-7));
                     for id in [1, 2] {
@@ -431,19 +452,38 @@ fn recut_with_unchanged_bounds_releases_only_the_unsupported_branch() {
                     "{case} fixed={} restored={}",
                     stats.fixed_rows, stats.restored_rows
                 );
-                if velocity == DVec3::ZERO {
-                    assert_eq!(stats.restored_rows, 16, "{case}");
-                }
-                if uniform && velocity.x != 2.3 {
-                    assert_eq!(stats.fixed_rows, 16, "{case}");
-                }
+                let stationary = velocity == DVec3::ZERO;
+                assert_eq!(
+                    stats.restored_rows,
+                    if stationary { 16 * SUBSTEPS } else { 0 },
+                    "{case}"
+                );
+                assert!(
+                    stats.fixed_rows <= stats.restored_rows && stats.fixed_rows.is_multiple_of(16),
+                    "{case}"
+                );
                 bodies[0].colliders = deck(&[-5., -side * 2., 0., 5.]);
                 for tick in 1..=HZ / 4 {
                     let rows = sweep.step(&mut bodies, &case);
-                    if tick == 1 {
-                        assert_eq!(sweep.live.island_stats().restored_rows, 0, "{case}");
+                    let stats = sweep.live.island_stats();
+                    assert_eq!(stats.fixed_rows, 0, "{case}");
+                    let reusable_steps = if stationary {
+                        SUBSTEPS - usize::from(tick == 1)
+                    } else {
+                        0
+                    };
+                    assert!(
+                        stats.restored_rows <= reusable_steps * 8,
+                        "{case} {stats:?}"
+                    );
+                    for step in support_steps(&rows) {
+                        assert_eq!(vertical(step, 0, 1), 0., "{case} tick={tick}");
+                        assert!(
+                            (vertical(step, 0, 3) - (base_kg + mass) * G * H).abs() < 1e-9,
+                            "{case} tick={tick} t={}",
+                            step[0].time
+                        );
                     }
-                    assert_eq!(vertical(&rows, 0, 1), 0., "{case} tick={tick}");
                     assert!(
                         (vertical(&rows, 0, 3) - (base_kg + mass) * G * DT).abs() < 1e-9,
                         "{case} tick={tick}"
@@ -469,7 +509,7 @@ fn recut_with_unchanged_bounds_releases_only_the_unsupported_branch() {
                         );
                         assert!(
                             if falling {
-                                drop > 0.25 * G * t * t
+                                (drop - 0.5 * G * t * (t + H)).abs() < 1e-12
                             } else {
                                 drop.abs() < 1e-12
                             },

@@ -21,6 +21,7 @@ mod tests;
 pub(super) mod tractor;
 pub(super) use scene::Projection;
 
+#[derive(Default)]
 pub(super) struct Physics {
     pub(super) player: Option<Character>,
     pub(super) projection: Arc<Projection>,
@@ -29,34 +30,13 @@ pub(super) struct Physics {
     pub(super) rotors: Arc<rotor::Rotors>,
     shafts: rotor::Shafts,
     broad: BroadPhase,
-    small_steps: Option<Box<SmallSteps>>,
+    small_steps: Box<SmallSteps>,
     input: WorkshopControl,
     workshop: Option<movement::Movement>,
     balanced: bool,
     pub(super) contact_debug: bool,
     pub(super) contact_frame: Option<Arc<super::debug::ContactFrame>>,
     pub(super) contact_source_tick: Option<u64>,
-}
-
-impl Default for Physics {
-    fn default() -> Self {
-        Self {
-            player: None,
-            projection: Arc::default(),
-            family_sizes: BTreeMap::new(),
-            tractor: tractor::Tractor::default(),
-            rotors: Arc::default(),
-            shafts: rotor::Shafts::default(),
-            broad: BroadPhase::default(),
-            small_steps: Some(Box::default()),
-            input: WorkshopControl::default(),
-            workshop: None,
-            balanced: false,
-            contact_debug: false,
-            contact_frame: None,
-            contact_source_tick: None,
-        }
-    }
 }
 
 struct AdvanceResult {
@@ -242,26 +222,24 @@ impl Physics {
     fn advance_bodies(&mut self, bodies: &mut [Body]) -> Result<AdvanceResult, String> {
         // 先由完整解证明整组处于相对平衡；结构换版、不同速基座和角色冲量都会使证明失效。
         let motion = self.common_motion(bodies);
+        // 复用和认证都遵循完整求解的子步加法顺序，不用容差掩盖纠偏或相对运动。
+        let steps = self.small_steps.substeps();
+        let translate = |position: DVec3, velocity: DVec3| {
+            let delta = velocity * (DT / steps as f64);
+            (0..steps).fold(position, |x, _| x + delta)
+        };
         if self.balanced
             && let Some(velocity) = motion
         {
-            let delta = velocity * DT;
-            for b in bodies.iter_mut() {
-                b.pose.translation += delta;
-            }
-            if delta != DVec3::ZERO
-                && let Some(solver) = &mut self.small_steps
-            {
-                solver.translate_impulses(delta);
+            if velocity != DVec3::ZERO {
+                for b in bodies.iter_mut() {
+                    b.pose.translation = translate(b.pose.translation, velocity);
+                }
+                self.small_steps.translate_impulses(velocity * DT);
             }
             let contacts = (self.contact_debug && self.contact_frame.is_none()).then(|| {
-                if let Some(solver) = &self.small_steps {
-                    let mut step = solver.contact_frame(&mut self.broad, bodies, DT);
-                    step.events.clear();
-                    return (step, true);
-                }
-                let mut step = solver::ContactStep::default();
-                (step.final_contacts, step.truncated) = self.broad.debug_cached_contacts(bodies);
+                let mut step = self.small_steps.contact_frame(&mut self.broad, bodies, DT);
+                step.events.clear();
                 (step, true)
             });
             return Ok(AdvanceResult {
@@ -270,42 +248,25 @@ impl Physics {
             });
         }
         self.balanced = false;
-        let contacts = self.solve_bodies(bodies)?;
+        self.small_steps.step(&mut self.broad, bodies, DT)?;
+        let contacts = self.contact_debug.then(|| {
+            (
+                self.small_steps.contact_frame(&mut self.broad, bodies, DT),
+                false,
+            )
+        });
         if let Some(velocity) = motion {
-            // 按求解器的加法顺序验证匀速位移，不用容差掩盖纠偏或相对运动。
-            let steps = self.small_steps.as_deref().map_or(1, SmallSteps::substeps);
-            let delta = velocity * (DT / steps as f64);
             self.balanced = self.common_motion(bodies) == motion
                 && self.projection.iter().zip(bodies).all(|(before, b)| {
                     let pose = before.body.pose;
                     b.pose.rotation == pose.rotation
-                        && b.pose.translation == (0..steps).fold(pose.translation, |x, _| x + delta)
+                        && b.pose.translation == translate(pose.translation, velocity)
                 });
         }
         Ok(AdvanceResult {
             contacts,
             skipped_motion: None,
         })
-    }
-
-    fn solve_bodies(
-        &mut self,
-        bodies: &mut [Body],
-    ) -> Result<Option<(solver::ContactStep, bool)>, String> {
-        if let Some(solver) = &mut self.small_steps {
-            solver.step(&mut self.broad, bodies, DT)?;
-            return Ok(self
-                .contact_debug
-                .then(|| (solver.contact_frame(&mut self.broad, bodies, DT), false)));
-        }
-        if self.contact_debug {
-            return Ok(Some((
-                self.broad.step_with_contact_debug(bodies, DT)?,
-                false,
-            )));
-        }
-        self.broad.step(bodies, DT)?;
-        Ok(None)
     }
 
     pub(super) fn check_input(
@@ -364,8 +325,8 @@ impl Physics {
 
 impl LogicWorld {
     #[cfg(feature = "test-support")]
-    pub fn set_small_steps(&mut self, config: Option<SmallStepConfig>) -> Result<(), String> {
-        self.physics.small_steps = config.map(SmallSteps::new).transpose()?.map(Box::new);
+    pub fn set_small_steps(&mut self, config: SmallStepConfig) -> Result<(), String> {
+        *self.physics.small_steps = SmallSteps::new(config)?;
         self.physics.balanced = false;
         self.physics.contact_frame = None;
         self.physics.contact_source_tick = None;
@@ -374,7 +335,9 @@ impl LogicWorld {
 
     #[cfg(feature = "test-support")]
     pub fn small_step_stats(&self) -> Option<SmallStepStats> {
-        let solver = self.active_small_steps()?;
+        if !self.physics.shafts.is_empty() {
+            return None;
+        }
         if self
             .physics
             .contact_source_tick
@@ -385,20 +348,15 @@ impl LogicWorld {
                 ..Default::default()
             });
         }
-        Some(solver.stats())
+        Some(self.physics.small_steps.stats())
     }
 
     #[cfg(feature = "test-support")]
     pub fn small_step_impulses(&self) -> Option<&[solver::ContactDiagnostic]> {
-        self.active_small_steps().map(SmallSteps::impulses)
-    }
-
-    #[cfg(feature = "test-support")]
-    fn active_small_steps(&self) -> Option<&SmallSteps> {
         self.physics
-            .small_steps
-            .as_deref()
-            .filter(|_| self.physics.shafts.is_empty())
+            .shafts
+            .is_empty()
+            .then(|| self.physics.small_steps.impulses())
     }
 
     pub fn set_task_executor(&mut self, executor: bootstarp_tasks::TaskExecutor) {

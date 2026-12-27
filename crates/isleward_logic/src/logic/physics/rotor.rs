@@ -3,7 +3,7 @@ use crate::material::STEEL_PANEL;
 use glam::{DMat3, DQuat};
 use isleward_defs::ROTOR_WIDTH;
 use isleward_physics::solver::{
-    articulation::{Articulation, Joint, Ship, Stamp, advance_mixed},
+    articulation::{Articulation, Joint, Ship, Stamp},
     revolute::{Drive, Error, Link, Mount, State},
 };
 use std::f64::consts::TAU;
@@ -414,25 +414,17 @@ impl Physics {
             .filter(|b| !attached.contains(&b.id))
             .cloned()
             .collect();
-        let (step, mut result) = if let Some(solver) = &mut self.small_steps {
-            solver.advance_mixed(
+        let (step, mut result) = self
+            .small_steps
+            .advance_mixed(
                 &mut self.shafts.ships,
                 &drives,
                 &mut loose,
                 &mut self.broad,
                 self.contact_debug,
             )
-        } else {
-            advance_mixed(
-                &mut self.shafts.ships,
-                &drives,
-                &mut loose,
-                &mut self.broad,
-                self.contact_debug,
-            )
-        }
-        .map_err(fail)
-        .inspect_err(|e| self.log_failure(Stage::Advance, bodies, e))?;
+            .map_err(fail)
+            .inspect_err(|e| self.log_failure(Stage::Advance, bodies, e))?;
         for b in loose {
             let i = slot(bodies, b.id);
             bodies[i] = b;

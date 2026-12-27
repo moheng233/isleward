@@ -1,6 +1,6 @@
 use crate::{
     Case, Checks, Tier,
-    world::{Frame, World, cuboid},
+    world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cuboid},
 };
 use glam::{DQuat, DVec3, IVec3};
 use isleward_physics::{
@@ -262,7 +262,7 @@ fn opening(c: &mut Checks, wide: bool) {
         motion(
             c,
             &bodies[1],
-            U * (tick as f64 * DT) + (H - 0.5 * G * DT * DT * k * (k + 1.)) * Z,
+            U * (tick as f64 * DT) + (H - 0.5 * G * DT * k * (k * DT + SUBSTEP_DT)) * Z,
             U - G * DT * k * Z,
             DQuat::IDENTITY,
         );
@@ -301,10 +301,15 @@ fn loaded_slide(c: &mut Checks, lateral: f64) {
     let mut p = start;
     for _ in 1..=12 {
         let f = world.step(c, &mut bodies);
-        let free = v + downhill * (G * DT * n.z);
-        let dv = G * DT * n.z * (n - 0.65 * free.normalize());
-        v = free - 0.65 * G * DT * n.z * free.normalize();
-        p += (U + v) * DT;
+        let mut dv = O;
+        let normal = G * SUBSTEP_DT * n.z;
+        for _ in 0..SUBSTEPS {
+            let free = v + downhill * normal;
+            let drag = 0.65 * normal * free.normalize();
+            dv += normal * n - drag;
+            v = free - drag;
+            p += (U + v) * SUBSTEP_DT;
+        }
         reaction(c, &f, 2, n, 100. * dv, 0.);
         reaction(c, &f, 3, n, 50. * dv, 0.);
         for b in &bodies[1..] {

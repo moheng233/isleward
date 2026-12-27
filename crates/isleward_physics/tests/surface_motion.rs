@@ -16,6 +16,7 @@ const WIDTH: i32 = 12;
 const TOE: f64 = LENGTH as f64 * CELL;
 const SPAN: f64 = WIDTH as f64 * CELL;
 const G: f64 = 9.81;
+const H: f64 = DT / 4.;
 const DENSITY: f64 = 1000.;
 const RING: [(i32, i32); 8] = [
     (2, 0),
@@ -311,7 +312,7 @@ fn ramps_share_surface_but_only_thin_allows_passage() {
                 .is_empty();
             if kind == Ramp::Thin {
                 let t = tick as f64 * DT;
-                let free = start + velocity * t + bodies[1].gravity * t * (t + DT) / 2.;
+                let free = start + velocity * t + bodies[1].gravity * t * (t + H) / 2.;
                 assert!(bodies[1].center().distance(free) < 1e-12);
             }
         }
@@ -331,7 +332,7 @@ struct Frame {
     velocity: DVec3,
     angular: DVec3,
     on_slope: bool,
-    floor: bool,
+    floor: Option<f64>,
     clear: bool,
 }
 
@@ -360,12 +361,14 @@ fn relative_trajectory(track: Ramp, kind: Load, vy: f64, base: DVec3) -> Vec<Fra
                     c.normal.distance((DVec3::X + DVec3::Z).normalize()) < 1e-7
                         && c.normal_impulse > 0.
                 }),
-                floor: contacts.iter().any(|c| {
-                    let point = c.point - base * ((tick - 1) as f64 * DT + c.time);
-                    c.normal.distance(DVec3::Z) < 1e-7
+                floor: contacts.iter().find_map(|c| {
+                    let time = (tick - 1) as f64 * DT + c.time;
+                    let point = c.point - base * time;
+                    (c.normal.distance(DVec3::Z) < 1e-7
                         && point.x >= TOE - 1e-6
                         && point.z.abs() < 1e-5
-                        && c.normal_impulse > 0.
+                        && c.normal_impulse > 0.)
+                        .then_some(time)
                 }),
                 clear: points.iter().all(|&p| b.pose.point(p).x > TOE + offset.x),
             }
@@ -375,7 +378,11 @@ fn relative_trajectory(track: Ramp, kind: Load, vy: f64, base: DVec3) -> Vec<Fra
 
 fn events(frames: &[Frame]) -> (usize, usize) {
     (
-        frames.iter().position(|f| f.floor).expect("未触地") + 1,
+        frames
+            .iter()
+            .position(|f| f.floor.is_some())
+            .expect("未触地")
+            + 1,
         frames.iter().position(|f| f.clear).expect("未越坡") + 1,
     )
 }
@@ -411,12 +418,10 @@ fn assert_partition(reference: &[Frame], track: Ramp, kind: Load, vy: f64) {
     assert_motion(reference, &frames, &case);
     assert_eq!(events(&frames), events(reference), "{case}");
     if vy == 0. {
-        assert!(
-            frames
-                .iter()
-                .all(|f| (f.center.y - SPAN / 2.).abs() <= 1e-5),
-            "{case}"
-        );
+        for (i, f) in frames.iter().enumerate() {
+            let drift = f.center.y - SPAN / 2.;
+            assert!(drift.abs() <= 1e-5, "{case} tick {}: Δy={drift:e}", i + 1);
+        }
     }
 }
 
@@ -508,8 +513,26 @@ fn partitioned_roll_mirrors_lateral_push() {
 fn slider_follows_coulomb_acceleration_then_clears_toe() {
     let frames = trajectory(Ramp::Wedge, Load::Slider, 0.);
     let downhill = (DVec3::X - DVec3::Z).normalize();
-    for (i, f) in frames[..90].iter().enumerate() {
-        let speed = G * (1. - 0.65) / SQRT_2 * (i + 1) as f64 * DT;
+    let start = load(Load::Slider, 0.).center();
+    let acceleration = G * (1. - 0.65) / SQRT_2;
+    let distance = (TOE - 3. * CELL) * SQRT_2 - 3. * CELL;
+    let n = ((0.25 + 2. * distance / (acceleration * H * H)).sqrt() - 0.5).floor();
+    let covered = 0.5 * acceleration * H * H * n * (n + 1.);
+    let impact = n * H + (distance - covered) / (acceleration * (n + 1.) * H);
+    let (touch, clear) = events(&frames);
+    assert_eq!(touch, (impact / DT).ceil() as usize);
+    let actual = frames[touch - 1].floor.unwrap();
+    assert!((actual - impact).abs() < 1e-8, "{actual} vs {impact}");
+    for (i, f) in frames[..touch - 1].iter().enumerate() {
+        let t = (i + 1) as f64 * DT;
+        let speed = acceleration * t;
+        let center = start + downhill * speed * (t + H) / 2.;
+        assert!(
+            f.center.distance(center) < 1e-9,
+            "tick {}: {:?}",
+            i + 1,
+            f.center
+        );
         assert!(
             f.velocity.distance(downhill * speed) < 1e-9,
             "tick {}: {:?}",
@@ -517,13 +540,26 @@ fn slider_follows_coulomb_acceleration_then_clears_toe() {
             f.velocity
         );
     }
-    assert_eq!(events(&frames), (99, 131));
+    assert_eq!(clear, 128);
 }
 
 #[test]
 fn prism_rolls_over_successive_edges_then_clears_toe() {
     let frames = trajectory(Ramp::Wedge, Load::Prism, 0.);
-    assert_eq!(events(&frames), (86, 94));
+    let (touch, clear) = events(&frames);
+    assert_eq!((touch, clear), (86, 92));
+    let airborne = frames[touch - 2];
+    let flight = frames[touch - 1].floor.unwrap() - (touch - 1) as f64 * DT;
+    let n = (flight / H).floor();
+    let drop = G * (0.5 * n * (n + 1.) * H * H + (n + 1.) * H * (flight - n * H));
+    let height = airborne.center.z + airborne.velocity.z * flight - drop;
+    let rotation = DQuat::from_scaled_axis(airborne.angular * flight) * airborne.rotation;
+    let body = load(Load::Prism, 0.);
+    let gap = vertices(&body.colliders)
+        .iter()
+        .map(|&p| height + (rotation * (p - body.mass.center)).z)
+        .fold(f64::INFINITY, f64::min);
+    assert!(gap.abs() < 1e-8, "gap={gap}");
     let normal = (DVec3::X + DVec3::Z).normalize();
     let mut supported = [false; RING.len()];
     let mut previous = DQuat::from_rotation_y(FRAC_PI_4);
@@ -540,7 +576,7 @@ fn prism_rolls_over_successive_edges_then_clears_toe() {
             supported[nearest] = true;
         }
     }
-    assert!((360.0..361.0).contains(&angle.to_degrees()), "{angle}");
+    assert!((358.0..359.0).contains(&angle.to_degrees()), "{angle}");
     assert!(
         frames[..85]
             .iter()

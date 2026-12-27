@@ -1,16 +1,24 @@
 use super::{
-    Body, BroadPhase, Collider, Constraint, ContactDiagnostic, ContactResponse, DVec3, Equilibrium,
+    Body, BroadPhase, Collider, Constraint, ContactDiagnostic, ContactResponse, DVec3,
     PENETRATION_M, REPORT_IMPULSE_NS, RIGID_CONTACT_M, Report, Rest, SOLVER_DELTA_MPS,
-    SOLVER_ITERATIONS, SolverBody, Sweep, block, collect_connected_with, events::Events,
+    SOLVER_ITERATIONS, SolveDiagnostic, SolverBody, Sweep,
+    audit::{Attempt, AttemptKind},
+    block, collect_connected_with,
+    events::Events,
     feature_transition, friction, orbital_speed, patch_transition, safe_interval, separation,
+    settling::Loads,
     support, validate_step,
 };
+use crate::precision::{REST_SLIP_MPS, REST_SURFACE_MPS, SUPPORT_IMPULSE_NS};
 
 mod cache;
 mod frame;
 mod handoff;
+mod islands;
 mod rest;
 mod seams;
+
+pub(super) const REFINEMENT_ROUNDS: usize = 4 * SOLVER_ITERATIONS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SmallStepConfig {
@@ -59,15 +67,15 @@ pub struct SmallSteps {
     rest: rest::Resting,
     released: std::collections::BTreeSet<u64>,
     stats: SmallStepStats,
-    rows: Vec<Constraint>,
+    pub(super) rows: Vec<Constraint>,
     inv: Vec<SolverBody>,
     responses: Vec<ContactResponse>,
     axial: block::Axial,
     paths: Vec<Body>,
     corrections: Vec<f64>,
+    dense: Vec<bool>,
     impulses: Vec<ContactDiagnostic>,
     steady_pairs: Vec<Option<super::Pair>>,
-    connected: Vec<bool>,
 }
 
 impl Default for SmallSteps {
@@ -108,9 +116,9 @@ impl SmallSteps {
             axial: block::Axial::default(),
             paths: Vec::new(),
             corrections: Vec::new(),
+            dense: Vec::new(),
             impulses: Vec::new(),
             steady_pairs: Vec::new(),
-            connected: Vec::new(),
         })
     }
 
@@ -142,7 +150,7 @@ impl SmallSteps {
         bodies: &mut [Body],
         dt: f64,
     ) -> Result<(), String> {
-        self.step_tracking(broad, bodies, dt, &mut Events::default())
+        self.step_tracking(broad, bodies, dt, &mut Events::default(), &mut Report::Off)
     }
 
     pub(super) fn step_tracking(
@@ -151,8 +159,11 @@ impl SmallSteps {
         bodies: &mut [Body],
         dt: f64,
         events: &mut Events,
+        report: &mut Report<'_>,
     ) -> Result<(), String> {
         validate_step(bodies, dt)?;
+        broad.step_stats = Default::default();
+        broad.islands = Default::default();
         self.impulses.clear();
         self.steady_pairs.clear();
         self.stats = SmallStepStats::default();
@@ -163,11 +174,7 @@ impl SmallSteps {
         if h == 0. {
             return Err("small step duration underflow".into());
         }
-        broad.supports.clear();
-        broad.supports.begin(h);
-        broad.equilibrium = Equilibrium::default();
-        broad.step_stats = Default::default();
-        broad.islands = Default::default();
+        broad.substep_dt = h;
         self.paths.clear();
         if bodies.iter().all(|b| b.prescribed) {
             self.reset();
@@ -176,6 +183,16 @@ impl SmallSteps {
             }
             broad.sync(bodies, 0.);
             return validate_step(bodies, dt);
+        }
+        if let Report::Audit(log) = report {
+            log.external.extend(bodies.iter().map(|b| {
+                let impulse = if b.prescribed {
+                    DVec3::ZERO
+                } else {
+                    b.mass.kg * b.gravity * dt
+                };
+                (b.id, impulse)
+            }));
         }
         if self.cache.empty()
             && bodies.iter().all(|b| {
@@ -189,12 +206,17 @@ impl SmallSteps {
             self.rest = rest::Resting::default();
             self.released.clear();
             let delta = bodies[0].linear * h;
-            for b in bodies.iter_mut() {
+            for b in &mut *bodies {
                 b.sleeping = false;
-                for _ in 0..self.config.substeps {
+            }
+            for i in 0..self.config.substeps {
+                report.idle(i as f64 * h, h, bodies);
+                for b in &mut *bodies {
                     b.pose.translation += delta;
                 }
             }
+            broad.step_stats.sweep_queries = self.config.substeps;
+            report.idle(dt, 0., bodies);
             broad.translate_index(bodies[0].linear * dt);
             if delta != DVec3::ZERO {
                 broad.sync(bodies, 0.);
@@ -205,10 +227,16 @@ impl SmallSteps {
         self.paths.extend_from_slice(bodies);
         for i in 0..self.config.substeps {
             events.restart_substep();
-            self.substep(broad, bodies, i, h, events)?;
+            self.substep(broad, bodies, i, h, events, report)?;
         }
         if !self.released.is_empty() {
             self.finish_handoff(broad, bodies, events);
+        }
+        if report
+            .sample()
+            .is_some_and(|s| s.after.is_empty() || s.time < dt)
+        {
+            report.idle(dt, 0., bodies);
         }
         broad.sync(bodies, 0.);
         validate_step(bodies, dt)
@@ -221,18 +249,26 @@ impl SmallSteps {
         index: usize,
         h: f64,
         events: &mut Events,
+        report: &mut Report<'_>,
     ) -> Result<(), String> {
         let start = index as f64 * h;
         if self.rest.begin(bodies, self.config.warm_start) {
-            self.restore(broad, start);
+            report.idle(start, h, bodies);
+            self.restore(broad, start, bodies, report);
+            let n = self.rest.reactions.len();
+            broad.islands.fixed_rows += n;
+            broad.step_stats.sweep_queries += 1;
+            if n != 0 {
+                report.convergence(SolveDiagnostic::cached(start, n));
+            }
             return Ok(());
         }
-        self.connected.clear();
-        self.connected.resize(bodies.len(), false);
         for b in bodies.iter_mut() {
             b.sleeping = false;
             b.linear = b.linear_after_gravity(h);
         }
+        report.begin(start, h, bodies);
+        broad.step_stats.contact_queries += 1;
         self.cache.refresh(
             self.config,
             bodies,
@@ -245,16 +281,27 @@ impl SmallSteps {
             if !b.prescribed && self.rest.fixed[i] {
                 b.linear = DVec3::ZERO;
                 b.sleeping = true;
-                self.connected[i] = true;
             }
         }
-        self.restore(broad, start);
+        self.restore(broad, start, bodies, report);
         let mut time = 0.;
         let mut boundaries = 0;
+        let mut loads = Loads::default();
+        self.dense.clear();
+        self.dense.resize(bodies.len(), false);
+        let last = index + 1 == self.config.substeps;
+        let mut repair = if last {
+            vec![false; bodies.len()]
+        } else {
+            Vec::new()
+        };
         let mut deferred = std::collections::BTreeSet::<super::Pair>::new();
         loop {
             let count = self.impulses.len();
-            self.solve(bodies, start + time, broad, time == 0.);
+            if time != 0. {
+                report.begin(start + time, 0., bodies);
+            }
+            self.solve(bodies, start + time, broad, time == 0., report);
             if time == 0. {
                 // 只有等长子步的外力需要重复平衡。中途撞击的增量已在速度中。
                 self.cache.store(&self.rows, bodies);
@@ -263,13 +310,22 @@ impl SmallSteps {
                 self.stats.impacts += 1;
             }
             self.cache.record(&self.rows, bodies);
-            for c in &self.rows {
-                for i in [c.pair.a, c.pair.b] {
-                    self.connected[i] = !bodies[i].prescribed;
+            loads.record(&self.rows, time);
+            if last {
+                for c in &self.rows {
+                    for i in [c.pair.a, c.pair.b] {
+                        if !bodies[i].prescribed
+                            && (c.depth > PENETRATION_M || bodies[i].angular != DVec3::ZERO)
+                        {
+                            repair[i] = true;
+                        }
+                    }
                 }
             }
             deferred.retain(|p| !events.active[p.a] && !events.active[p.b]);
             self.correct_paths(bodies, &events.active, h);
+            report.finish(bodies, &self.paths);
+            broad.step_stats.sweep_queries += 1;
             let arc = self.config.contact_arc_m;
             let previous = time;
             let candidates = self.cache.candidates(&self.paths, h - time);
@@ -277,7 +333,7 @@ impl SmallSteps {
                 broad,
                 &mut self.paths,
                 time..h,
-                &mut Report::Off,
+                report,
                 candidates,
                 |p, a, ca, b, cb, limit, axis| {
                     if a.linear == b.linear && a.angular == DVec3::ZERO && b.angular == DVec3::ZERO
@@ -296,9 +352,9 @@ impl SmallSteps {
                         }
                     }
                     let loaded = self.cache.loaded_normal(p, a, b, self.config.retention_m);
-                    let connected = self.connected[p.a] || self.connected[p.b];
+                    let dense = self.dense[p.a] || self.dense[p.b];
                     let (safe, postpone) =
-                        interval((a, ca), (b, cb), limit, arc, loaded, connected);
+                        interval((a, ca), (b, cb), limit, arc, loaded, dense, last);
                     if postpone {
                         deferred.insert(p);
                     }
@@ -309,11 +365,52 @@ impl SmallSteps {
             for (b, path) in bodies.iter_mut().zip(&self.paths) {
                 b.pose = path.pose;
             }
+            let finish = time >= h && last;
+            let align = loads.needs_alignment(broad, bodies);
+            let project = finish
+                && repair
+                    .iter()
+                    .zip(&self.dense)
+                    .any(|(&candidate, &dense)| candidate && !dense);
+            if align || project {
+                broad.sync(bodies, 0.);
+                let mut sample = report.arrival();
+                let rolled = align
+                    && loads.roll(
+                        broad,
+                        bodies,
+                        time,
+                        |i| events.active_since(i, time >= h),
+                        sample.as_deref_mut(),
+                    );
+                if rolled {
+                    broad.sync(bodies, 0.);
+                }
+                let fitted =
+                    time >= h && align && loads.fit_observed(broad, bodies, sample.as_deref_mut());
+                if fitted && project {
+                    broad.sync(bodies, 0.);
+                }
+                let repaired = project && self.repair(broad, bodies, &mut repair, sample);
+                if rolled || fitted || repaired {
+                    for (i, (path, b)) in self.paths.iter_mut().zip(&*bodies).enumerate() {
+                        if path.pose != b.pose {
+                            if last && time >= h {
+                                events.active.resize(bodies.len(), false);
+                                events.active[i] = true;
+                            }
+                            path.pose = b.pose;
+                        }
+                    }
+                    self.cache.invalidate_sweep();
+                    events.record(broad, bodies, 0.);
+                }
+            }
             if time >= h {
-                if !deferred.is_empty() {
+                if !deferred.is_empty() || !events.active.is_empty() {
                     self.stats.deferred += deferred.len();
                     // 下一子步在同一姿态重建全部接触。刻末没有下一子步，须立即结算。
-                    if index + 1 < self.config.substeps {
+                    if !last {
                         return Ok(());
                     }
                     events.active.resize(bodies.len(), false);
@@ -321,9 +418,12 @@ impl SmallSteps {
                         events.active[p.a] = !bodies[p.a].prescribed;
                         events.active[p.b] = !bodies[p.b].prescribed;
                     }
+                    broad.step_stats.contact_queries += 1;
                     self.cache
                         .recollect(broad, bodies, &mut events.active, &mut self.rows);
-                    self.solve(bodies, start + h, broad, false);
+                    report.begin(start + h, 0., bodies);
+                    self.solve(bodies, start + h, broad, false, report);
+                    report.finish(bodies, bodies);
                     self.cache.record(&self.rows, bodies);
                 }
                 return Ok(());
@@ -335,15 +435,53 @@ impl SmallSteps {
             if boundaries > 4096 {
                 return Err(format!("small step failed to complete CCD at {time}/{h}"));
             }
+            broad.step_stats.contact_queries += 1;
             self.cache
                 .recollect(broad, bodies, &mut events.active, &mut self.rows);
         }
     }
 
-    fn solve(&mut self, bodies: &mut [Body], time: f64, broad: &BroadPhase, initial: bool) {
+    pub(super) fn solve(
+        &mut self,
+        bodies: &mut [Body],
+        time: f64,
+        broad: &mut BroadPhase,
+        initial: bool,
+        report: &mut Report<'_>,
+    ) {
+        let cached = if initial {
+            self.rest.reactions.len()
+        } else {
+            0
+        };
+        let mut diagnostic = SolveDiagnostic::cached(time, cached);
         if self.rows.is_empty() {
+            if cached != 0 {
+                report.convergence(diagnostic);
+            }
             return;
         }
+        let groups = block::groups(self.rows.iter().map(|c| c.pair), bodies);
+        self.dense.resize(bodies.len(), false);
+        for group in &groups {
+            if self.refine(group, bodies, broad)
+                && group
+                    .iter()
+                    .all(|&i| self.rows[i].depth <= crate::precision::CONTACT_ARC_M)
+            {
+                continue;
+            }
+            for &i in group {
+                let p = self.rows[i].pair;
+                self.dense[p.a] = !bodies[p.a].prescribed;
+                self.dense[p.b] = !bodies[p.b].prescribed;
+            }
+        }
+        if let Some(s) = report.sample() {
+            s.seeded(&self.rows, bodies);
+        }
+        let prior = self.stats.warm_rows;
+        diagnostic.constraints += self.rows.len();
         self.stats.solves += 1;
         self.stats.contacts += self.rows.len();
         self.inv.clear();
@@ -354,8 +492,12 @@ impl SmallSteps {
                 .iter()
                 .map(|c| ContactResponse::new(c, bodies, &self.inv)),
         );
+        if matches!(report, Report::Off) && self.try_parallel(bodies, time, broad, initial, &groups)
+        {
+            return;
+        }
         let mut chains = support::Chains::default();
-        for group in block::groups(self.rows.iter().map(|c| c.pair), bodies) {
+        for group in groups {
             let closing = |i: usize| {
                 let c = &self.rows[i];
                 let p = c.pair;
@@ -370,53 +512,110 @@ impl SmallSteps {
                 }
                 continue;
             }
-            if let Some(warm) = self.axial.solve(
+            let axial = self.axial.solve(
                 &group,
                 &mut self.rows,
                 bodies,
                 &self.inv,
                 initial.then_some(broad),
                 &mut chains,
-            ) {
+            );
+            if let Some(s) = report.sample() {
+                let kind = if axial.is_some_and(|n| n > 0) {
+                    AttemptKind::Warm
+                } else {
+                    AttemptKind::Transfer
+                };
+                let rows = group
+                    .iter()
+                    .map(|i| cached + i)
+                    .filter(|&i| kind != AttemptKind::Warm || s.rows[i].seed_normal > 0.)
+                    .collect();
+                s.attempts.push(Attempt {
+                    kind,
+                    accepted: axial.is_some(),
+                    rows,
+                });
+            }
+            if let Some(warm) = axial {
                 self.stats.warm_rows += warm;
                 continue;
             }
-            // 仅筛选初猜。碰撞和夹持的内力可能远超本子步外力，不应反复施加。
-            if initial {
+            let refine = self.refine(&group, bodies, broad);
+            if refine {
                 for &i in &group {
-                    let c = &mut self.rows[i];
+                    self.rows[i].j = 0.;
+                    self.rows[i].friction = DVec3::ZERO;
+                }
+                block::seed(
+                    &group,
+                    &mut self.rows,
+                    bodies,
+                    &self.inv,
+                    initial.then_some(broad),
+                    &mut chains,
+                    report.sample(),
+                );
+            } else {
+                // 仅筛选初猜。碰撞和夹持的内力可能远超本子步外力，不应反复施加。
+                if initial {
+                    for &i in &group {
+                        let c = &mut self.rows[i];
+                        if c.j == 0. {
+                            continue;
+                        }
+                        let (a, b) = (&bodies[c.pair.a], &bodies[c.pair.b]);
+                        let response = &self.responses[i];
+                        let dv = a.gravity.length().max(b.gravity.length()) * broad.substep_dt;
+                        let approach = -response.relative(a, b).dot(c.normal);
+                        if approach > 2. * dv || c.j * response.normal > 64. * dv {
+                            c.j = 0.;
+                            c.friction = DVec3::ZERO;
+                        }
+                    }
+                }
+                if let Some(s) = report.sample() {
+                    let rows: Vec<_> = group
+                        .iter()
+                        .copied()
+                        .filter(|&i| self.rows[i].j > 0.)
+                        .map(|i| i + cached)
+                        .collect();
+                    if !rows.is_empty() {
+                        s.attempts.push(Attempt {
+                            kind: AttemptKind::Warm,
+                            accepted: true,
+                            rows,
+                        });
+                    }
+                }
+                for &i in &group {
+                    let c = &self.rows[i];
                     if c.j == 0. {
                         continue;
                     }
-                    let (a, b) = (&bodies[c.pair.a], &bodies[c.pair.b]);
-                    let response = &self.responses[i];
-                    let dv = a.gravity.length().max(b.gravity.length()) * broad.supports.duration;
-                    let approach = -response.relative(a, b).dot(c.normal);
-                    if approach > 2. * dv || c.j * response.normal > 64. * dv {
-                        c.j = 0.;
-                        c.friction = DVec3::ZERO;
-                    }
+                    self.stats.warm_rows += 1;
+                    let row = &self.responses[i];
+                    let j = c.normal * c.j + c.friction;
+                    let p = c.pair;
+                    self.inv[p.a].apply(&mut bodies[p.a], row.ra, -j);
+                    self.inv[p.b].apply(&mut bodies[p.b], row.rb, j);
                 }
             }
-            for &i in &group {
-                let c = &self.rows[i];
-                if c.j == 0. {
-                    continue;
-                }
-                self.stats.warm_rows += 1;
-                let row = &self.responses[i];
-                let j = c.normal * c.j + c.friction;
-                let p = c.pair;
-                self.inv[p.a].apply(&mut bodies[p.a], row.ra, -j);
-                self.inv[p.b].apply(&mut bodies[p.b], row.rb, j);
-            }
-            self.iterate(group, bodies, broad.supports.duration);
+            let (iterations, delta) =
+                self.iterate(&group, bodies, broad.substep_dt, refine, report);
+            diagnostic.iterations = diagnostic.iterations.max(iterations);
+            diagnostic.last_delta_mps = diagnostic.last_delta_mps.max(delta);
+            diagnostic.stopped_by_delta &= delta <= SOLVER_DELTA_MPS;
+        }
+        diagnostic.warm_rows += self.stats.warm_rows - prior;
+        if let Some(s) = report.sample() {
+            s.finish_solve(&self.rows, bodies);
         }
         for c in &self.rows {
             c.collect_rest(bodies, &mut self.inv);
             self.stats.max_penetration_m = self.stats.max_penetration_m.max(c.depth);
-            self.stats.max_normal_error_mps = self
-                .stats
+            diagnostic.max_normal_error_mps = diagnostic
                 .max_normal_error_mps
                 .max(c.normal_error_mps(bodies));
             if c.j > REPORT_IMPULSE_NS {
@@ -425,18 +624,73 @@ impl SmallSteps {
                     .push((initial && c.steady).then_some(c.pair));
             }
         }
+        self.stats.max_normal_error_mps = self
+            .stats
+            .max_normal_error_mps
+            .max(diagnostic.max_normal_error_mps);
+        report.convergence(diagnostic);
         chains.certify(&self.rows, bodies, &mut self.inv, broad);
         for (i, state) in self.inv.iter().enumerate() {
-            let (Rest::Supported(k) | Rest::Chain(k)) = state.rest else {
-                continue;
+            let (k, threshold) = match state.rest {
+                Rest::Supported(k) => (k, crate::precision::REST_SURFACE_MPS),
+                Rest::Chain(k) => (k, SOLVER_DELTA_MPS),
+                _ => continue,
             };
             let base = bodies[k].linear;
-            if support::still_relative_to(&bodies[i], broad, i, base, SOLVER_DELTA_MPS) {
+            if support::still_relative_to(&bodies[i], broad, i, base, threshold) {
                 bodies[i].linear = base;
                 bodies[i].angular = DVec3::ZERO;
                 bodies[i].sleeping = true;
             }
         }
+    }
+
+    fn refine(&self, group: &[usize], bodies: &[Body], broad: &BroadPhase) -> bool {
+        let anchored = |&i: &usize| {
+            let p = self.rows[i].pair;
+            bodies[p.a].prescribed || bodies[p.b].prescribed
+        };
+        if group.iter().all(|&i| self.rows[i].steady)
+            || group.iter().all(anchored)
+            || group.len() <= 8 && group.iter().any(anchored)
+        {
+            return true;
+        }
+        // 深重叠仍在按子步释放，在旧接触面上求高精度静力解会随下一次改轨立即失效。
+        if group
+            .iter()
+            .any(|&i| self.rows[i].depth > crate::precision::CONTACT_ARC_M)
+        {
+            return false;
+        }
+        let first = self.rows[group[0]];
+        let sliding_support = |&i: &usize| {
+            let c = self.rows[i];
+            let p = c.pair;
+            let (base, leaf, normal, gravity) = if bodies[p.a].prescribed {
+                (p.a, p.ca, c.normal, bodies[p.b].gravity)
+            } else if bodies[p.b].prescribed {
+                (p.b, p.cb, -c.normal, bodies[p.a].gravity)
+            } else {
+                return false;
+            };
+            let load = -normal.dot(gravity);
+            load > 0.
+                && gravity.cross(normal).length() > super::FRICTION * load
+                && super::Shape::new(
+                    bodies[base].pose,
+                    &broad.local(base).surface().colliders()[leaf],
+                )
+                .has_face(normal)
+        };
+        group
+            .iter()
+            .all(|&i| self.rows[i].normal.dot(first.normal).abs() >= 0.99)
+            || group.len() <= friction::DIRECT_LIMIT
+                && (group.iter().all(|&i| {
+                    let cosine = self.rows[i].normal.dot(first.normal).abs();
+                    cosine >= 0.99 || cosine <= 0.01
+                }) || group.iter().any(sliding_support))
     }
 
     fn sweep(&mut self, group: &[usize], bodies: &mut [Body]) -> f64 {
@@ -446,69 +700,149 @@ impl SmallSteps {
         })
     }
 
-    fn iterate(&mut self, group: Vec<usize>, bodies: &mut [Body], h: f64) {
-        for _ in 0..self.config.iterations {
-            if self.sweep(&group, bodies) <= SOLVER_DELTA_MPS {
-                return;
+    pub(super) fn sliding_converged(&self, group: &[usize], bodies: &[Body]) -> bool {
+        let mut sliding = false;
+        for &i in group {
+            let c = &self.rows[i];
+            let p = c.pair;
+            // 动态体间的压力会沿支撑链传递，局部滑动容差不足以认证整条链。
+            if c.j > 0. && !bodies[p.a].prescribed && !bodies[p.b].prescribed {
+                return false;
+            }
+            let v = self.responses[i].relative(&bodies[p.a], &bodies[p.b]);
+            let vn = v.dot(c.normal);
+            if vn < -REST_SURFACE_MPS || c.j > 0. && vn > REST_SURFACE_MPS {
+                return false;
+            }
+            let tangent = v - c.normal * vn;
+            if c.j == 0. || tangent.length() <= REST_SURFACE_MPS {
+                continue;
+            }
+            let friction = c.friction.length();
+            if friction < super::REST_FRICTION_LIMIT * c.j || friction == 0. {
+                return false;
+            }
+            let direction = -c.friction / friction;
+            if tangent.distance(direction * tangent.dot(direction).max(0.)) > REST_SURFACE_MPS {
+                return false;
+            }
+            sliding |= c.j > SUPPORT_IMPULSE_NS;
+        }
+        sliding
+    }
+
+    fn iterate(
+        &mut self,
+        group: &[usize],
+        bodies: &mut [Body],
+        h: f64,
+        refine: bool,
+        report: &mut Report<'_>,
+    ) -> (usize, f64) {
+        let mut delta = 0.;
+        for round in 1..=self.config.iterations {
+            delta = self.sweep(group, bodies);
+            if delta <= SOLVER_DELTA_MPS {
+                return (round, delta);
             }
         }
-        let first = &self.rows[group[0]];
-        // 凹槽对侧的法向约束可能线性相关，稠密摩擦修正只用于单支面。
-        let single = group.len() <= 4
-            && group.iter().all(|&i| {
-                let c = &self.rows[i];
-                c.pair == first.pair && c.normal.dot(first.normal) > 0.999
-            });
-        // 按一个子步内可能累积的法向偏差筛选精修组，单对保留斜碰的摩擦精度。
+        // 大接触组按一个子步内可能累积的法向偏差筛选后续迭代。
         let arc = 0.5 * self.config.contact_arc_m;
-        let over_budget = |rows: &[Constraint], group: &[usize], bodies: &[Body]| {
+        let over_budget = |rows: &[Constraint], bodies: &[Body]| {
             group
                 .iter()
                 .any(|&i| rows[i].normal_error_mps(bodies) * h > arc)
         };
-        if !single && !over_budget(&self.rows, &group, bodies) {
-            return;
+        if !refine && !over_budget(&self.rows, bodies) {
+            return (self.config.iterations, delta);
         }
         let mut rounds = self.config.iterations;
         self.stats.refined_groups += usize::from(rounds < SOLVER_ITERATIONS);
-        if !single {
+        if !refine {
             let limit = SOLVER_ITERATIONS * 2;
             while rounds < limit {
                 for _ in 0..(limit - rounds).min(8) {
                     rounds += 1;
-                    if self.sweep(&group, bodies) <= SOLVER_DELTA_MPS {
-                        return;
+                    delta = self.sweep(group, bodies);
+                    if delta <= SOLVER_DELTA_MPS {
+                        return (rounds, delta);
                     }
                 }
-                if !over_budget(&self.rows, &group, bodies) {
-                    return;
+                if !over_budget(&self.rows, bodies) {
+                    return (rounds, delta);
                 }
             }
             self.stats.residual_groups += 1;
-            return;
+            return (rounds, delta);
         }
-        let mut work = friction::Iterations::new(vec![group]);
-        while rounds < SOLVER_ITERATIONS {
+        // 持续滑动时冗余接触间的冲量仍可能交换，逐行复核实际速度和摩擦方向。
+        let converged = |solver: &Self, bodies: &[Body], rounds: usize, delta: f64| {
+            delta <= SOLVER_DELTA_MPS
+                || rounds.is_multiple_of(SOLVER_ITERATIONS)
+                    && delta <= REST_SURFACE_MPS
+                    && solver.sliding_converged(group, bodies)
+        };
+        let mut work = friction::Iterations::new(group);
+        while rounds < REFINEMENT_ROUNDS {
             rounds += 1;
             self.stats.sweeps += 1;
-            if friction::sweep(
+            delta = friction::sweep(
                 &mut work,
                 &mut self.rows,
                 &self.responses,
                 bodies,
                 &self.inv,
                 rounds,
-                None,
-            ) <= SOLVER_DELTA_MPS
+                report.sample(),
+            );
+            if converged(self, bodies, rounds, delta)
+                || rounds.is_multiple_of(SOLVER_ITERATIONS) && delta <= REST_SLIP_MPS
             {
-                return;
+                return (rounds, delta);
             }
         }
-        self.stats.residual_groups += usize::from(
-            work.groups
-                .iter()
-                .any(|g| over_budget(&self.rows, g, bodies)),
-        );
+        // 近共线的支点间交换压力时，微小速度误差可能锁住大冲量。重分配只用作初值，所有行仍参与投影。
+        if delta > REST_SLIP_MPS {
+            let accepted = work.redistribute(&mut self.rows, &self.responses, bodies, &self.inv);
+            if let Some(s) = report.sample() {
+                let offset = s.rows.len() - self.rows.len();
+                s.attempts.push(Attempt {
+                    kind: AttemptKind::Friction {
+                        iteration: rounds + 1,
+                    },
+                    accepted,
+                    rows: group.iter().map(|i| i + offset).collect(),
+                });
+            }
+            for _ in 0..16 * SOLVER_ITERATIONS {
+                rounds += 1;
+                delta = self.sweep(group, bodies);
+                if converged(self, bodies, rounds, delta) {
+                    return (rounds, delta);
+                }
+            }
+        }
+        if delta > REST_SLIP_MPS {
+            work = friction::Iterations::new(group);
+            for _ in 0..REFINEMENT_ROUNDS {
+                rounds += 1;
+                self.stats.sweeps += 1;
+                delta = friction::sweep(
+                    &mut work,
+                    &mut self.rows,
+                    &self.responses,
+                    bodies,
+                    &self.inv,
+                    rounds,
+                    report.sample(),
+                );
+                if converged(self, bodies, rounds, delta) {
+                    break;
+                }
+            }
+        }
+        self.stats.residual_groups += usize::from(over_budget(&self.rows, bodies));
+        (rounds, delta)
     }
 
     fn correct_paths(&mut self, bodies: &[Body], active: &[bool], h: f64) {
@@ -536,7 +870,24 @@ impl SmallSteps {
                 let speed = response
                     .relative(&self.paths[p.a], &self.paths[p.b])
                     .dot(c.normal);
-                let target = 0.25 * c.depth / h;
+                let target = if c.depth <= crate::precision::CONTACT_ARC_M
+                    && !self.dense[p.a]
+                    && !self.dense[p.b]
+                {
+                    let a = bodies[p.a].angular;
+                    let b = bodies[p.b].angular;
+                    if a == DVec3::ZERO && b == DVec3::ZERO {
+                        0.
+                    } else {
+                        let acceleration = a.length_squared() * response.ra.length()
+                            + b.length_squared() * response.rb.length();
+                        c.depth
+                            * (1. / h)
+                                .max((acceleration / (2. * crate::precision::CONTACT_ARC_M)).sqrt())
+                    }
+                } else {
+                    0.25 * c.depth / h
+                };
                 let next = (*j + (target - speed) / response.normal).max(0.);
                 let dj = next - *j;
                 if dj == 0. {
@@ -560,7 +911,8 @@ fn interval(
     end: f64,
     arc: f64,
     loaded: Option<DVec3>,
-    connected: bool,
+    dense: bool,
+    last: bool,
 ) -> (f64, bool) {
     let left = Sweep {
         body: a,
@@ -575,10 +927,16 @@ fn interval(
         linear: b.linear - a.linear,
     };
     let plane = separation(&left.at(0.), &right.at(0.));
+    let arrival = || {
+        let safe = safe_interval(a, ca, b, cb, end);
+        let at_end =
+            last && safe == end && separation(&left.at(end), &right.at(end)).gap <= RIGID_CONTACT_M;
+        (safe, at_end)
+    };
     if plane.gap > RIGID_CONTACT_M
-        && ((!connected && loaded.is_none_or(|n| n.dot(plane.normal) < 0.999)) || plane.gap > arc)
+        && ((!dense && loaded.is_none_or(|n| n.dot(plane.normal) < 0.999)) || plane.gap > arc)
     {
-        return (safe_interval(a, ca, b, cb, end), false);
+        return arrival();
     }
     let x = orbital_speed(a, ca);
     let y = orbital_speed(b, cb);
@@ -587,19 +945,33 @@ fn interval(
     let slack = arc.min(feature * 0.01);
     let slow = (right.linear.length() + x + y) * end <= 0.125 * feature;
     if plane.gap > RIGID_CONTACT_M {
-        // 对已接触组只合并全程深度有界、终点也确实闭合的慢速碰撞。
-        if slow {
+        let rotating = x + y > 0.;
+        let budget = if rotating && !dense {
+            slack.min(crate::precision::CONTACT_ARC_M)
+        } else {
+            slack
+        };
+        if slow && plane.gap <= budget && (dense || !rotating || !a.prescribed && !b.prescribed) {
             let normal = plane.normal;
-            let until = patch_transition(&left, &right, plane, end, x + y, curvature, slack);
+            let until = patch_transition(&left, &right, plane, end, x + y, curvature, budget);
             let next = separation(&left.at(until), &right.at(until));
             if next.gap <= RIGID_CONTACT_M && next.normal.dot(normal) >= 0.999 {
                 return (until, until == end);
             }
         }
-        return (safe_interval(a, ca, b, cb, end), false);
+        return arrival();
     }
-    let limit = slack.max(-plane.gap + 0.25 * slack);
-    let end = if slow {
+    let slack = if dense {
+        slack
+    } else {
+        slack.min(crate::precision::CONTACT_ARC_M)
+    };
+    let limit = if dense || -plane.gap >= slack {
+        slack.max(-plane.gap + 0.25 * slack)
+    } else {
+        slack.max(-plane.gap + RIGID_CONTACT_M)
+    };
+    let end = if slow && (dense || !a.prescribed && !b.prescribed) {
         end
     } else {
         feature_transition(&left, &right, &plane, x + y, end)

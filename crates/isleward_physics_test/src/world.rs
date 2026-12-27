@@ -6,6 +6,20 @@ use isleward_physics::{
     solver::{ContactDiagnostic, ContactSample, SolveDiagnostic, audit::StepAudit},
 };
 
+pub(crate) const SUBSTEPS: usize = 4;
+pub(crate) const SUBSTEP_DT: f64 = DT / SUBSTEPS as f64;
+
+pub(crate) fn landing_time(mut gap: f64, mut speed: f64, g: f64) -> f64 {
+    for slice in 0..SUBSTEPS {
+        speed += g * SUBSTEP_DT;
+        if speed > 0. && gap <= speed * SUBSTEP_DT {
+            return slice as f64 * SUBSTEP_DT + gap / speed;
+        }
+        gap -= speed * SUBSTEP_DT;
+    }
+    panic!("expected impact within one tick, remaining gap={gap}")
+}
+
 pub(crate) fn cuboid(id: u64, half: DVec3, kg: f64, position: DVec3, velocity: DVec3) -> Body {
     Body {
         id,

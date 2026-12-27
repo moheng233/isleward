@@ -182,19 +182,15 @@ fn leaning_stack() -> (BroadPhase, Vec<Body>, settling::Loads) {
         body(2, DVec3::Z, 100., -9.81 * DVec3::Z),
         body(3, 2. * DVec3::Z, 100., -9.81 * DVec3::Z),
     ];
-    broad.supports.begin(DT);
+    broad.substep_dt = DT;
     let mut loads = settling::Loads::default();
     for b in &mut bodies {
         b.linear = b.linear_after_gravity(DT);
     }
-    solve_contacts(
-        &mut broad,
-        &mut bodies,
-        0.,
-        &mut Report::Off,
-        None,
-        &mut loads,
-    );
+    let mut solver = SmallSteps::default();
+    collect_contacts(&mut broad, &bodies, &mut solver.rows);
+    solver.solve(&mut bodies, 0., &mut broad, true, &mut Report::Off);
+    loads.record(&solver.rows, 0.);
     let load = &mut bodies[2];
     load.pose.rotation = DQuat::from_rotation_y(0.001);
     load.pose.translation.z += 0.0006;
@@ -233,7 +229,7 @@ fn old_pressure_cannot_pull_a_departing_or_fast_spinning_load_back() {
 #[test]
 fn rocking_pivot_requires_zero_separation_speed_at_the_last_load() {
     let mut broad = BroadPhase::default();
-    broad.supports.begin(DT);
+    broad.substep_dt = DT;
     let mut deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
     deck.colliders = [Collider::cuboid(-DVec3::splat(4.), DVec3::new(4., 4., 0.))].into();
     let mut box_ = body(2, DVec3::ZERO, 100., -9.81 * DVec3::Z);
@@ -279,7 +275,7 @@ fn rocking_pivot_requires_zero_separation_speed_at_the_last_load() {
 #[test]
 fn split_support_needs_a_sticking_pivot_on_the_last_loaded_leaf() {
     let mut broad = BroadPhase::default();
-    broad.supports.begin(DT);
+    broad.substep_dt = DT;
     for right in [0, 1] {
         let mut deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
         let pad = |x: f64| Collider::cuboid(DVec3::new(x, -1., -0.5), DVec3::new(x + 0.5, 1., 0.));
@@ -348,7 +344,7 @@ fn sticking_edge_follows_its_arc_through_tick_end_on_one_or_two_leaves() {
                 .step_with_audit(&mut bodies, DT)
                 .unwrap();
             let first = &audit.substeps[0];
-            assert_eq!(audit.substeps.len(), 2);
+            assert_eq!(audit.substeps.len(), SmallSteps::default().substeps() + 1);
             for x in [-0.5, 0.5] {
                 let p = x * DVec3::X;
                 assert!(first.rows.iter().any(|r| {
@@ -398,7 +394,7 @@ fn a_supported_free_plate_bears_the_sticking_edge_without_reimpact() {
             .filter(|r| r.net.first == 1)
             .map(|r| r.net.normal_impulse)
             .sum();
-        assert!(support > 500. * 9.81 * DT);
+        assert!(support > 500. * 9.81 * first.external_dt);
         for x in [-0.5, 0.5] {
             let p = x * DVec3::X;
             assert!(first.rows.iter().any(|r| r.net.second == 3

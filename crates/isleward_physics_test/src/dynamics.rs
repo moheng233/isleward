@@ -1,6 +1,6 @@
 use crate::{
     Case, Checks, Tier,
-    world::{Frame, World, cube, cuboid, once},
+    world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cube, cuboid, once},
 };
 use glam::{DMat3, DQuat, DVec3};
 use isleward_physics::{Body, Collider, DT, solver::audit::Motion};
@@ -46,7 +46,7 @@ fn translation(c: &mut Checks, start: DVec3, v: DVec3, force: DVec3, ticks: usiz
         let t = k as f64 * DT;
         let expected = v + t * a;
         let continuous = start + t * v + 0.5 * t * t * a;
-        let bias = 0.5 * t * DT * a;
+        let bias = 0.5 * t * SUBSTEP_DT * a;
         let roundoff = (k + 4) as f64 * 8. * f64::EPSILON;
         let speed_scale = v.length() + t * a.length();
         let x_tol = roundoff * (start.length() + t * speed_scale);
@@ -446,50 +446,66 @@ fn friction_cycle(c: &mut Checks) {
     let mut bodies = [ground, cube(2, 100., Y, ZERO)];
     let mut world = World::default();
     let g = 9.81;
-    let limit = MU * g * DT;
+    let limit = MU * g * SUBSTEP_DT;
     let mut v = 0.;
     let mut x = 0.;
     for ratio in [0., 0.5, 1.5, 1.5, 1.5, 0., 0., -1.5, -1.5, -1.5, 0., 0.] {
         bodies[1].gravity = ratio * MU * g * X - g * Y;
-        let free = v + ratio * limit;
-        let dv = -free.clamp(-limit, limit);
-        v = free + dv;
-        x += v * DT;
         let f = world.step(c, &mut bodies);
         let (j, first) = transfer(c, &f, 1, 2, Y, true);
         c.scalar("first-pressure[s]", 2, first, 0., 1e-13);
-        let s = &f.audit.substeps[0];
-        let mut load_moment = 0.;
-        for row in &s.rows {
-            let p = row.net.point;
-            c.vector(
-                "point-before[m/s]",
-                2,
-                point_speed(s.before[1], p),
-                free * X - g * DT * Y,
-                SPEED_MPS,
+        let mut total_dv = 0.;
+        for k in 0..SUBSTEPS {
+            let time = k as f64 * SUBSTEP_DT;
+            let s = f.audit.substeps.iter().find(|s| s.time == time).unwrap();
+            let free = v + ratio * limit;
+            let dv = -free.clamp(-limit, limit);
+            v = free + dv;
+            x += v * SUBSTEP_DT;
+            total_dv += dv;
+            let mut load_moment = 0.;
+            let mut impulse = ZERO;
+            for row in &s.rows {
+                let p = row.net.point;
+                c.vector(
+                    "point-before[m/s]",
+                    time,
+                    point_speed(s.before[1], p),
+                    free * X - g * SUBSTEP_DT * Y,
+                    SPEED_MPS,
+                );
+                c.vector(
+                    "point-post-impact[m/s]",
+                    time,
+                    point_speed(s.solved[1], p),
+                    v * X,
+                    SPEED_MPS,
+                );
+                load_moment += (p.x - s.before[1].center.x) * row.net.normal_impulse;
+                let sign = if row.net.second == 2 { 1. } else { -1. };
+                impulse +=
+                    sign * (row.net.normal * row.net.normal_impulse + row.net.friction_impulse);
+            }
+            c.scalar(
+                "pressure-moment[Nms]",
+                time,
+                load_moment,
+                -0.5 * 100. * dv,
+                1e-8,
             );
             c.vector(
-                "point-post-impact[m/s]",
-                2,
-                point_speed(s.solved[1], p),
-                v * X,
-                SPEED_MPS,
+                "slice-J[Ns]",
+                time,
+                impulse,
+                100. * (g * SUBSTEP_DT * Y + dv * X),
+                IMPULSE_NS,
             );
-            load_moment += (p.x - s.before[1].center.x) * row.net.normal_impulse;
         }
-        c.scalar(
-            "pressure-moment[Nms]",
-            2,
-            load_moment,
-            -0.5 * 100. * dv,
-            1e-8,
-        );
         c.vector(
             "resultant-J[Ns]",
             2,
             j,
-            100. * (g * DT * Y + dv * X),
+            100. * (g * DT * Y + total_dv * X),
             IMPULSE_NS,
         );
         let b = &f.after[1];

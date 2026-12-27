@@ -8,7 +8,7 @@ use crate::{
     world::{World, cuboid},
 };
 use glam::{DQuat, DVec3, IVec3};
-use isleward_physics::{Body, CELL, DT, topology::connected};
+use isleward_physics::{Body, CELL, topology::connected};
 use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId, Symbol};
 
 pub(crate) const ID: &str = "PVS-GEN-002";
@@ -198,11 +198,10 @@ impl Sample {
                 }
             }
             if !landed && let Some(r) = f.contacts.iter().find(|r| r.normal_impulse > 1e-10) {
-                let k = tick as f64;
                 c.scalar(
                     "first-fall[m]",
                     2,
-                    9.81 * DT * k * (0.5 * (k - 1.) * DT + r.time),
+                    replay::fall_distance(tick, r.time),
                     gap,
                     2e-8,
                 );
@@ -368,11 +367,10 @@ fn reduction_preserves_impact_and_rejects_other_failures() {
             let f = world.step(&mut c, &mut bodies);
             if let Some(r) = f.contacts.first() {
                 let time = r.time + 1e-4;
-                let k = k as f64;
                 c.scalar(
                     "first-fall[m]",
                     id,
-                    9.81 * DT * k * (0.5 * (k - 1.) * DT + time),
+                    replay::fall_distance(k, time),
                     gap,
                     2e-8,
                 );

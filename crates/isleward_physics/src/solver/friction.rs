@@ -3,13 +3,12 @@ use super::{
     SolverBody,
     audit::{Attempt, AttemptKind, Substep},
 };
-use std::collections::BTreeMap;
 
 mod continuation;
 mod normal_map;
 
 type Rows = u128;
-const DIRECT_LIMIT: usize = 32;
+pub(super) const DIRECT_LIMIT: usize = 32;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Method {
@@ -19,6 +18,8 @@ enum Method {
 }
 
 fn method(group: &[usize], contacts: &[Constraint], bodies: &[Body], iteration: usize) -> Method {
+    let direct = iteration > super::small_steps::REFINEMENT_ROUNDS || group.len() <= DIRECT_LIMIT;
+    let iteration = (iteration - 1) % SOLVER_ITERATIONS + 1;
     // 稠密修正有固定的空间上界；超出时仍逐行解完整接触组。末尾保留四轮原约束复核。
     if iteration <= SOLVER_ITERATIONS / 4
         || iteration > SOLVER_ITERATIONS - 4
@@ -36,137 +37,137 @@ fn method(group: &[usize], contacts: &[Constraint], bodies: &[Body], iteration: 
     if (coupled && iteration > SOLVER_ITERATIONS * 3 / 8) || iteration > SOLVER_ITERATIONS * 5 / 8 {
         return Method::Continuation;
     }
-    if group.len() <= DIRECT_LIMIT && (coupled || iteration > SOLVER_ITERATIONS / 2) {
+    if direct && (coupled || iteration > SOLVER_ITERATIONS / 2) {
         return Method::Direct;
     }
     Method::Sweep
 }
 
 #[derive(Default)]
-pub(super) struct Iterations {
-    pub groups: Vec<Vec<usize>>,
+pub(super) struct Iterations<'a> {
+    group: &'a [usize],
     points: Vec<Point>,
     coupling: Coupling,
-    first: Option<usize>,
     system: Vec<Vec<f64>>,
-    paths: BTreeMap<usize, continuation::Path>,
+    path: Option<continuation::Path>,
 }
 
-impl Iterations {
-    pub(super) fn new(groups: Vec<Vec<usize>>) -> Self {
+impl<'a> Iterations<'a> {
+    pub(super) fn new(group: &'a [usize]) -> Self {
         Self {
-            groups,
+            group,
             ..Self::default()
         }
+    }
+
+    pub(super) fn redistribute(
+        &mut self,
+        contacts: &mut [Constraint],
+        responses: &[ContactResponse],
+        bodies: &mut [Body],
+        state: &[SolverBody],
+    ) -> bool {
+        for p in &mut self.points {
+            p.refresh(self.group, contacts, responses, bodies);
+        }
+        let mut load: Vec<_> = self.points.iter().map(|p| p.load).collect();
+        if continuation::unload(&self.points, &mut load) == 0 {
+            return false;
+        }
+        for (p, j) in self.points.iter().zip(load) {
+            if j != p.load {
+                p.commit(project(j, p.n).0, self.group, contacts, bodies, state);
+            }
+        }
+        true
     }
 }
 
 pub(super) fn sweep(
-    work: &mut Iterations,
+    work: &mut Iterations<'_>,
     contacts: &mut [Constraint],
     responses: &[ContactResponse],
     bodies: &mut [Body],
     state: &[SolverBody],
     iteration: usize,
-    mut sample: Option<&mut Substep>,
+    sample: Option<&mut Substep>,
 ) -> f64 {
     let Iterations {
-        groups,
+        group,
         points,
         coupling,
-        first,
         system,
-        paths,
+        path,
     } = work;
-    let mut max_delta: f64 = 0.;
-    if groups.len() == 1
-        && groups[0].len() == contacts.len()
-        && method(&groups[0], contacts, bodies, iteration) == Method::Sweep
-    {
-        for (c, row) in contacts.iter_mut().zip(responses) {
-            max_delta = max_delta.max(c.solve(bodies, state, row));
+    let group = *group;
+    let mode = method(group, contacts, bodies, iteration);
+    if mode != Method::Sweep && points.is_empty() {
+        // 同一刚体对的拼缝可能重复给出同一条摩擦锥。相同力臂上只有总冲量影响速度。
+        let mut used: Rows = 0;
+        for (k, &i) in group.iter().enumerate() {
+            if used & (1 << k) != 0 {
+                continue;
+            }
+            let c = &contacts[i];
+            let mut rows: Rows = 1 << k;
+            let mut load = c.j * c.normal + c.friction;
+            for (l, &j) in group.iter().enumerate().skip(k + 1) {
+                let other = &contacts[j];
+                if c.pair.a == other.pair.a
+                    && c.pair.b == other.pair.b
+                    && c.point == other.point
+                    && c.normal == other.normal
+                {
+                    rows |= 1 << l;
+                    load += other.j * other.normal + other.friction;
+                }
+            }
+            used |= rows;
+            points.push(Point::new(c, bodies, &responses[i], load, rows));
         }
-        return max_delta;
+    } else if mode != Method::Sweep {
+        for p in points.iter_mut() {
+            p.refresh(group, contacts, responses, bodies);
+        }
     }
-    // 每组只共享只读基座，保留组内行序和与单独运行时相同的退出点。
-    groups.retain(|group| {
-        let mode = method(group, contacts, bodies, iteration);
-        if mode != Method::Sweep && *first != Some(group[0]) {
-            points.clear();
-            // 同一刚体对的拼缝可能重复给出同一条摩擦锥。相同力臂上只有总冲量影响速度。
-            let mut used: Rows = 0;
-            for (k, &i) in group.iter().enumerate() {
-                if used & (1 << k) != 0 {
-                    continue;
-                }
-                let c = &contacts[i];
-                let mut rows: Rows = 1 << k;
-                let mut load = c.j * c.normal + c.friction;
-                for (l, &j) in group.iter().enumerate().skip(k + 1) {
-                    let other = &contacts[j];
-                    if c.pair.a == other.pair.a
-                        && c.pair.b == other.pair.b
-                        && c.point == other.point
-                        && c.normal == other.normal
-                    {
-                        rows |= 1 << l;
-                        load += other.j * other.normal + other.friction;
-                    }
-                }
-                used |= rows;
-                points.push(Point::new(c, bodies, &responses[i], load, rows));
+    let needs_refinement = mode != Method::Sweep
+        && points
+            .iter()
+            .any(|p| p.rhs.length_squared() > SOLVER_DELTA_MPS.powi(2));
+    let correction = needs_refinement
+        .then(|| {
+            if coupling.rows.is_empty() {
+                coupling.build(points, state);
             }
-            // 单次定姿求解中只删整组，组首行唯一，力臂与世界逆惯量不随冲量改变。
-            *first = Some(group[0]);
-            coupling.rows.clear();
-        } else if mode != Method::Sweep {
-            for p in points.iter_mut() {
-                p.refresh(group, contacts, responses, bodies);
+            prepare(system, 3 * points.len());
+            if mode == Method::Continuation {
+                path.get_or_insert_with(|| continuation::Path::new(points))
+                    .next(points, coupling, system)
+            } else {
+                refine(points, coupling, system)
             }
+        })
+        .flatten();
+    if needs_refinement && let Some(s) = sample {
+        let offset = s.rows.len() - contacts.len();
+        s.attempts.push(Attempt {
+            kind: AttemptKind::Friction { iteration },
+            rows: group.iter().map(|i| i + offset).collect(),
+            accepted: correction.is_some(),
+        });
+    }
+    if let Some((delta, impulses)) = correction {
+        for (p, impulse) in points.iter().zip(impulses) {
+            p.commit(impulse, group, contacts, bodies, state);
         }
-        let needs_refinement = mode != Method::Sweep
-            && points
-                .iter()
-                .any(|p| p.rhs.length_squared() > SOLVER_DELTA_MPS.powi(2));
-        let correction = needs_refinement
-            .then(|| {
-                if coupling.rows.is_empty() {
-                    coupling.build(points, state);
-                }
-                prepare(system, 3 * points.len());
-                if mode == Method::Continuation {
-                    paths
-                        .entry(group[0])
-                        .or_insert_with(|| continuation::Path::new(points))
-                        .next(points, coupling, system)
-                } else {
-                    refine(points, coupling, system)
-                }
-            })
-            .flatten();
-        if needs_refinement && let Some(s) = &mut sample {
-            s.attempts.push(Attempt {
-                kind: AttemptKind::Friction { iteration },
-                rows: group.clone(),
-                accepted: correction.is_some(),
-            });
+        delta
+    } else {
+        let mut delta = 0_f64;
+        for &i in group {
+            delta = delta.max(contacts[i].solve(bodies, state, &responses[i]));
         }
-        let delta = if let Some((delta, impulses)) = correction {
-            for (p, impulse) in points.iter().zip(impulses) {
-                p.commit(impulse, group, contacts, bodies, state);
-            }
-            delta
-        } else {
-            let mut delta = 0_f64;
-            for &i in group {
-                delta = delta.max(contacts[i].solve(bodies, state, &responses[i]));
-            }
-            delta
-        };
-        max_delta = max_delta.max(delta);
-        delta >= SOLVER_DELTA_MPS
-    });
-    max_delta
+        delta
+    }
 }
 
 fn outer(a: DVec3, b: DVec3) -> DMat3 {

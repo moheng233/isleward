@@ -436,5 +436,5 @@ fn contact_feedback_can_create_a_new_pair_during_the_remainder() {
     assert!(contacts.iter().any(|c| c.first == 2 && c.second == 3));
     let step = phase.step_stats();
     assert!(step.sweep_queries >= 3);
-    assert_eq!(step.contact_queries, step.sweep_queries + 1);
+    assert_eq!(step.contact_queries, step.sweep_queries);
 }

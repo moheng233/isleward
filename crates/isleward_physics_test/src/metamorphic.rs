@@ -1,6 +1,6 @@
 use crate::{
     Case, Checks, Tier,
-    world::{Frame, World, cube, cuboid, once},
+    world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cube, cuboid, landing_time, once},
 };
 use glam::{DMat3, DQuat, DVec3};
 use isleward_physics::{Body, Collider, DT, Mass};
@@ -158,12 +158,16 @@ fn translation(c: &mut Checks, b: &Body, start: DVec3, v: DVec3) {
 }
 
 fn axial(c: &mut Checks, s: &State, key: Pair, j: DVec3, time: f64) {
+    reaction(c, s, key, j, ZERO, time);
+}
+
+fn reaction(c: &mut Checks, s: &State, key: Pair, j: DVec3, moment: DVec3, time: f64) {
     let Some(hit) = s.hits.get(&key) else { return };
     let at = format!("{key:?}");
     c.scalar("abs-first[s]", &at, hit.first, time, TIME_S);
     c.vector("abs-J[Ns]", &at, hit.impulse, j, NS);
     c.vector("abs-Jt[Ns]", &at, hit.friction, ZERO, NS);
-    c.vector("abs-moment[Nms]", &at, hit.moment, ZERO, NMS);
+    c.vector("abs-moment[Nms]", &at, hit.moment, moment, NMS);
 }
 
 fn remote(c: &mut Checks, n: u64, structure: bool) {
@@ -354,6 +358,21 @@ fn permutation(c: &mut Checks, kind: &str) {
     }
 }
 
+pub(crate) fn check_warm(c: &mut Checks, f: &Frame, expected: impl Fn(usize) -> bool) {
+    for k in 0..SUBSTEPS {
+        let t = k as f64 * SUBSTEP_DT;
+        let warm = f.solves.iter().any(|s| s.time == t && s.warm_rows > 0);
+        c.require("warm-at-substep", k, warm == expected(k));
+    }
+    for s in &f.solves {
+        c.require(
+            "no-late-warm",
+            s.time,
+            s.warm_rows == 0 || (0..SUBSTEPS).any(|k| s.time == k as f64 * SUBSTEP_DT),
+        );
+    }
+}
+
 fn cache(c: &mut Checks, kind: &str) {
     let half = DVec3::new(4., 2., 0.5);
     let mut base = cuboid(1, half, 1000., -0.5 * Z, DRIFT);
@@ -399,29 +418,10 @@ fn cache(c: &mut Checks, kind: &str) {
         };
         let rebuilt = once(c, bodies.clone());
         let updated = world.step(c, &mut bodies);
-        let warm = tick == 2 || (tick == 3 && kind == "incremental") || (tick == 4 && !removed);
-        c.require(
-            "cold-start",
-            kind,
-            rebuilt.solves.iter().all(|s| s.warm_rows == 0),
-        );
-        c.require(
-            "warm-at-start",
-            kind,
-            updated
-                .solves
-                .iter()
-                .any(|s| s.time == 0. && s.warm_rows > 0)
-                == warm,
-        );
-        c.require(
-            "no-late-warm",
-            kind,
-            updated
-                .solves
-                .iter()
-                .all(|s| s.time == 0. || s.warm_rows == 0),
-        );
+        check_warm(c, &rebuilt, |k| !removed && k > 0);
+        check_warm(c, &updated, |k| {
+            !removed && (k > 0 || tick == 2 || tick == 4)
+        });
         let a = observe(c, &updated, &expected, Map::IDENTITY);
         let b = observe(c, &rebuilt, &expected, Map::IDENTITY);
         compare(c, &a, &b, |_| true);
@@ -430,22 +430,19 @@ fn cache(c: &mut Checks, kind: &str) {
             compare(c, &a, &unchanged, |_| true);
         }
         let t = tick as f64 * DT;
-        let fall = if removed { (tick - 2) as f64 } else { 0. };
-        let position = 0.5 * Z + DRIFT * t + 0.5 * fall * (fall + 1.) * g * DT * DT;
+        let fall = if removed { (tick - 2) as f64 * DT } else { 0. };
+        let position = 0.5 * Z + DRIFT * t + 0.5 * fall * (fall + SUBSTEP_DT) * g;
         for s in [&a, &b] {
             let load = &s.bodies[&id];
             c.require("support-sleep", id, load.sleeping != removed);
-            c.vector(
-                "abs-load-v[m/s]",
-                id,
-                load.linear,
-                DRIFT + fall * g * DT,
-                1e-8,
-            );
+            c.vector("abs-load-v[m/s]", id, load.linear, DRIFT + fall * g, 1e-8);
             c.vector("abs-load-position[m]", id, load.center(), position, M);
             c.vector("abs-load-omega[rad/s]", id, load.angular, ZERO, RAD_S);
             if !removed {
-                axial(c, s, (1, id), -100. * g * DT, 0.);
+                // 矩心固定在刻初，四段等大支撑冲量的平均作用时刻为首末段起点的中点。
+                let j = -100. * g * DT;
+                let moment = 0.5 * (DT - SUBSTEP_DT) * DRIFT.cross(j);
+                reaction(c, s, (1, id), j, moment, 0.);
             }
         }
     }
@@ -603,8 +600,8 @@ fn transformed(c: &mut Checks, map: Map) {
     let mut base = cuboid(1, DVec3::new(4., 3., 0.5), 1000., -0.5 * Z, DRIFT);
     base.prescribed = true;
     let g = -9.81 * Z;
-    let time = 0.5 * DT;
-    let gap = (3. - g.z * DT) * time;
+    let gap = (3. - g.z * DT) * (0.5 * DT);
+    let time = landing_time(gap, 3., -g.z);
     let start = DVec3::new(0.5, -0.25, gap);
     let mut load = cube(2, 100., start, DRIFT + 2.5 * X - 3. * Z);
     let lower = Collider::cuboid(DVec3::new(-0.75, -0.5, 0.), DVec3::new(0.75, 0.5, 0.75));

@@ -370,7 +370,7 @@ pub(super) fn check_frame(c: &mut Checks, f: &Frame) {
 pub(crate) fn check_advance(c: &mut Checks, f: &Frame) {
     for (prev, next) in f.audit.substeps.iter().zip(f.audit.substeps.iter().skip(1)) {
         // 不能拿校正后的高度证明推进没有越过接触。若发生滚动或贴面，还要复核其落点。
-        let mut start = &prev.after;
+        let mut start = &prev.path;
         for end in [&next.fit_from, &next.before] {
             if end.is_empty() || start.iter().zip(end).all(|(a, b)| a.pose == b.pose) {
                 continue;

@@ -1,4 +1,4 @@
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use isleward_physics::{
     Body, Collider, DT, Mass, Pose,
     broad_phase::BroadPhase,
@@ -7,6 +7,7 @@ use isleward_physics::{
 use std::sync::Arc;
 
 const G: f64 = 9.81;
+const SUBSTEPS: usize = 4;
 
 fn block(id: u64, center: DVec3, size: DVec3, kg: f64) -> Body {
     let h = size * 0.5;
@@ -129,7 +130,8 @@ fn convoy_translates_the_index_until_relative_motion_requires_a_sweep() {
             .collect();
         for _ in 0..8 {
             let log = replay.step(&mut bodies);
-            assert_eq!(log.substeps.len(), 2);
+            assert_eq!(log.substeps.len(), SUBSTEPS + 1);
+            assert!(log.substeps.iter().all(|s| s.rows.is_empty()));
             assert!(replay.live.island_stats().common_translation);
             assert_eq!(replay.live.stats().reinserts, 0);
             assert!(replay.live.query_pairs().is_empty());
@@ -178,9 +180,15 @@ fn moving_stack_rechecks_levers_before_reusing_the_solution() {
         remote.linear = DVec3::Y;
         bodies.push(remote);
         for _ in 0..12 {
-            replay.step(&mut bodies);
-            if velocity.x == 3.75 {
-                assert_eq!(replay.live.island_stats().fixed_rows, 32);
+            let log = replay.step(&mut bodies);
+            assert_eq!(replay.live.island_stats().fixed_rows, 0);
+            assert_eq!(log.substeps.len(), SUBSTEPS + 1);
+            for s in &log.substeps[..SUBSTEPS] {
+                assert_eq!(s.rows.len(), 32);
+                assert!(s.rows.iter().all(|r| r.net.normal_impulse > 0.));
+            }
+            for base in [1, 3] {
+                assert!((impulse(&log, 0, base) - 4000. * G * DT).abs() < 1e-9);
             }
         }
         bodies[0].linear -= 0.5 * DVec3::Z;
@@ -197,7 +205,7 @@ fn fixed_stack_skips_the_solver_but_preserves_warm_start_and_wakes_on_any_change
         let mut bodies = initial.clone();
         let mut replay = Replay::settled(&mut bodies);
         replay.step(&mut bodies);
-        assert_eq!(replay.live.island_stats().fixed_rows, 32);
+        assert_eq!(replay.live.island_stats().fixed_rows, 32 * SUBSTEPS);
         let mut dt = DT;
         match change {
             0 => bodies[6].gravity.z = -11.,
@@ -215,9 +223,18 @@ fn fixed_stack_skips_the_solver_but_preserves_warm_start_and_wakes_on_any_change
         replay.audited.step_with_audit(&mut reference, dt).unwrap();
         replay.live.step(&mut bodies, dt).unwrap();
         same_motion(&bodies, &reference);
+        let stats = replay.live.island_stats();
+        // 每座四层堆每步 16 行。显式唤醒要先恢复静止，随后一步才能再次认证。
+        let (partial, fixed) = match change {
+            4 => (2, SUBSTEPS - 2),
+            5 => (SUBSTEPS, 0),
+            6 => (0, SUBSTEPS - 1),
+            7 => (SUBSTEPS - 1, 0),
+            _ => (1, SUBSTEPS - 1),
+        };
         assert_eq!(
-            replay.live.island_stats().fixed_rows,
-            if matches!(change, 6 | 7) { 0 } else { 16 },
+            (stats.restored_rows, stats.fixed_rows),
+            (16 * partial + 32 * fixed, 32 * fixed),
             "change={change}"
         );
         let audited = replay.audited.step_with_audit(&mut reference, dt).unwrap();
@@ -242,12 +259,20 @@ fn last_instant_impact_rechecks_the_whole_stack_but_not_the_other_stack() {
     striker.gravity = DVec3::ZERO;
     bodies.push(striker);
     let log = replay.step(&mut bodies);
-    assert_eq!(log.substeps.len(), 2);
+    assert_eq!(
+        replay.live.step_stats().sweep_queries + 1,
+        log.substeps.len()
+    );
     assert_eq!(contacts(&log, 6, 81).next().unwrap().time, DT);
     assert!(contacts(&log, 0, 1).any(|c| c.time == DT && c.normal_impulse > 0.));
     let work = replay.live.island_stats();
-    assert_eq!(work.fixed_rows, 32);
-    assert_eq!(work.cached_end_pairs, 4);
+    assert_eq!(work.local_body_steps, 5);
+    for (a, b) in [(0, 1), (1, 2), (2, 5), (5, 6)] {
+        assert!(contacts(&log, a, b).any(|c| c.time == DT && c.normal_impulse > 0.));
+    }
+    for (a, b) in [(0, 3), (3, 4), (4, 7), (7, 8)] {
+        assert!(contacts(&log, a, b).all(|c| c.time < DT));
+    }
 }
 
 #[test]
@@ -255,7 +280,7 @@ fn resting_rows_require_a_fixed_point_and_rejoin_the_active_set_before_impact() 
     let mut bodies = stacks(&[-4., -2., 2., 4.]);
     let mut replay = Replay::settled(&mut bodies);
     let log = replay.step(&mut bodies);
-    assert_eq!(replay.live.island_stats().restored_rows, 32);
+    assert_eq!(replay.live.island_stats().restored_rows, 32 * SUBSTEPS);
     assert_eq!(log.substeps[0].rows.len(), 32);
     let mut striker = block(81, DVec3::new(-4., 0., 3.), DVec3::ONE, 1.);
     striker.linear = -80. * DVec3::Z;
@@ -263,10 +288,18 @@ fn resting_rows_require_a_fixed_point_and_rejoin_the_active_set_before_impact() 
     let hit = replay.step(&mut bodies);
     assert!(contacts(&hit, 2, 81).any(|j| j.time > 0.));
     assert!(impulse(&hit, 0, 1) > 70.);
-    assert_eq!(replay.live.island_stats().restored_rows, 32);
+    assert_eq!(
+        replay.live.island_stats().restored_rows,
+        32 + 24 * (SUBSTEPS - 1)
+    );
     bodies[8].gravity *= 1.5;
-    replay.step(&mut bodies);
-    assert_eq!(replay.live.island_stats().restored_rows, 16);
+    let settled = replay.step(&mut bodies);
+    for (base, weight) in [(1, 3.), (3, 2.), (5, 2.), (7, 2.5)] {
+        assert!((impulse(&settled, 0, base) - weight * G * DT).abs() < 1e-10);
+    }
+    let stats = replay.live.island_stats();
+    assert_eq!(stats.fixed_rows, 36 * (SUBSTEPS - 1));
+    assert_eq!(stats.restored_rows, 28 + stats.fixed_rows);
 }
 
 #[test]
@@ -350,15 +383,84 @@ fn changed_support_or_external_impulse_wakes_the_affected_cargo_immediately() {
     }
 }
 
-#[test]
-fn inserted_projectile_reaches_two_sleeping_targets_in_one_tick() {
+fn projectile_scene() -> (Replay, Vec<Body>) {
     let mut bodies = stacks(&[-1., 0.25, 4.]);
     bodies.retain(|b| !matches!(b.id, 2 | 4));
-    let mut replay = Replay::settled(&mut bodies);
+    let replay = Replay::settled(&mut bodies);
     let mut projectile = block(7, DVec3::new(-2.25, 0., 0.5), DVec3::ONE, 1.);
     projectile.gravity = DVec3::ZERO;
     projectile.linear.x = 80.;
     bodies.insert(0, projectile);
+    (replay, bodies)
+}
+
+#[test]
+fn inserted_projectile_reaches_two_sleeping_targets_in_one_tick() {
+    let (mut replay, mut bodies) = projectile_scene();
+    let initial = bodies.clone();
+    let log = replay.step(&mut bodies);
+    let first = contacts(&log, 7, 1).next().unwrap().time;
+    let second = contacts(&log, 1, 3).next().unwrap();
+    assert!((first - 0.25 / 80.).abs() < 1e-9);
+    let first_j: f64 = contacts(&log, 7, 1)
+        .filter(|c| c.time == first)
+        .map(|c| c.normal_impulse)
+        .sum();
+    assert!((first_j - 40.).abs() < 1e-9);
+    assert!(first < second.time && second.time < DT);
+    assert_eq!(impulse(&log, 7, 3), 0.);
+
+    // 子步重力在两击之间引入地面摩擦与转动。沿第二击的接触法向独立投影两只单位箱。
+    let before = log
+        .substeps
+        .iter()
+        .rev()
+        .find(|s| s.time < second.time)
+        .unwrap();
+    let separation = |t: f64| {
+        let support = |id, n: DVec3| {
+            let b = before.after.iter().find(|b| b.id == id).unwrap();
+            let dt = t - before.time;
+            let q = DQuat::from_scaled_axis(b.angular * dt) * b.pose.rotation;
+            (b.center + b.linear * dt).dot(n) + 0.5 * (q.conjugate() * n).abs().element_sum()
+        };
+        -support(second.first, second.normal) - support(second.second, -second.normal)
+    };
+    assert!(separation(second.time - 1e-9) > 0.);
+    assert!(separation(second.time + 1e-9) < 0.);
+    assert!(
+        contacts(&log, 0, 1)
+            .any(|c| c.time > first && c.time < second.time && c.friction_impulse.x < 0.)
+    );
+    for (start, end) in initial.iter().zip(&bodies).filter(|(b, _)| !b.prescribed) {
+        let mut j = start.gravity * (DT * start.mass.kg);
+        for row in log.substeps.iter().flat_map(|s| &s.rows) {
+            let c = row.net;
+            let impulse = c.normal * c.normal_impulse + c.friction_impulse;
+            if start.id == c.first {
+                j -= impulse;
+            }
+            if start.id == c.second {
+                j += impulse;
+            }
+        }
+        assert!(j.distance((end.linear - start.linear) * start.mass.kg) < 1e-10);
+        if matches!(end.id, 5 | 6) {
+            assert!(end.sleeping && end.linear == DVec3::ZERO);
+        } else {
+            assert!(!end.sleeping && end.linear.x > 0.);
+        }
+    }
+}
+
+#[test]
+fn projectile_and_two_targets_preserve_the_analytic_solution_without_floor_friction() {
+    let (mut replay, mut bodies) = projectile_scene();
+    for body in &mut bodies {
+        if matches!(body.id, 1 | 3) {
+            body.gravity = DVec3::ZERO;
+        }
+    }
     let log = replay.step(&mut bodies);
     for (a, b, time, j) in [(7, 1, 0.25 / 80., 160. / 3.), (1, 3, 0.75 / 80., 80. / 3.)] {
         let hit = contacts(&log, a, b).next().unwrap();
@@ -479,8 +581,8 @@ fn impact_exiting_the_original_sweep_joins_a_previously_unreachable_third_body()
         .step_with_audit(&mut control, DT)
         .unwrap();
     live.step(&mut bodies, DT).unwrap();
-    assert_eq!(live.island_stats().retries, 1);
-    assert_eq!(live.island_stats().groups, 0);
+    assert_eq!(live.island_stats().retries, 0);
+    assert_eq!(live.island_stats().groups, 4);
     same_motion(&bodies, &control);
     let second = contacts(&log, 10, 11).next().unwrap();
     assert!(0. < second.time && second.time < DT);
@@ -512,7 +614,7 @@ fn isolated_fast_impacts_include_distant_prescribed_stops_without_a_global_retry
             replay.live.step_stats().sweep_queries + 1,
             log.substeps.len()
         );
-        assert_eq!((stats.groups, stats.retries), (2, 0));
+        assert_eq!((stats.groups, stats.retries), (4, 0));
     }
 }
 
@@ -606,7 +708,7 @@ fn parallel_islands_commit_in_order_or_retry_from_the_shared_boundary() {
             if tick == 0 {
                 let work = live.island_stats();
                 if capacity == 1 || closed {
-                    assert_eq!((work.groups, work.retries), (0, 1));
+                    assert_eq!((work.groups, work.retries, work.tasks), (18, 1, 0));
                 } else {
                     assert_eq!((work.groups, work.retries), (18, 0));
                     assert!(work.tasks >= 2 && work.tasks <= 3 * workers);

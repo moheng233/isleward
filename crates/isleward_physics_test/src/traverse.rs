@@ -9,7 +9,7 @@ use crate::{
     Case, Checks, Tier,
     reference::friction,
     surfaces::{geometry, wedge},
-    world::{Frame, World, cuboid},
+    world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cuboid},
 };
 use glam::{DQuat, DVec3, IVec3};
 use isleward_physics::{Body, CELL, DT, Pose, solver::audit::Motion};

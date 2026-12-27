@@ -43,7 +43,6 @@ pub struct IslandStats {
     pub tasks: usize,
     pub restored_rows: usize,
     pub fixed_rows: usize,
-    pub cached_end_pairs: usize,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,20 +67,14 @@ pub struct Stats {
 enum Motion {
     Segment(f64),
     CharacterPrediction(f64),
-    #[cfg(any(test, feature = "small-steps"))]
-    Neighbourhood {
-        margin: f64,
-        duration: f64,
-    },
+    Neighbourhood { margin: f64, duration: f64 },
 }
 
-#[cfg(any(test, feature = "small-steps"))]
 pub(crate) struct Coverage {
     radius: f64,
     remaining: f64,
 }
 
-#[cfg(any(test, feature = "small-steps"))]
 impl Coverage {
     fn new(body: &Body, local: &LocalTree, margin: f64, duration: f64) -> Self {
         let radius = local.bounds().map_or(0., |bb| bb.radius(body.mass.center));
@@ -129,7 +122,6 @@ impl Proxy {
         self.sweep = match motion {
             Motion::Segment(dt) => Sweep::new(body, body.linear, dt),
             Motion::CharacterPrediction(dt) => Sweep::prediction(body, dt),
-            #[cfg(any(test, feature = "small-steps"))]
             Motion::Neighbourhood { margin, duration } => Sweep::neighbourhood(
                 body,
                 Coverage::new(body, &self.local, margin, duration).remaining,
@@ -175,10 +167,8 @@ pub struct BroadPhase {
     pub(crate) step_stats: StepStats,
     pub(crate) islands: IslandStats,
     pub(crate) executor: Option<bootstarp_tasks::TaskExecutor>,
-    limits: Vec<Aabb>,
-    pub(crate) escaped: bool,
-    pub(crate) supports: crate::solver::SupportCache,
-    pub(crate) equilibrium: crate::solver::Equilibrium,
+    pub(crate) substep_dt: f64,
+    pub(crate) solver: Option<Box<crate::solver::small_steps::SmallSteps>>,
 }
 
 impl BroadPhase {
@@ -187,13 +177,6 @@ impl BroadPhase {
             spatial_only: true,
             ..Self::default()
         }
-    }
-
-    pub fn debug_cached_contacts(
-        &self,
-        bodies: &[Body],
-    ) -> (Vec<crate::solver::ContactSample>, bool) {
-        self.supports.debug_contacts(bodies)
     }
 
     pub fn step_stats(&self) -> StepStats {
@@ -212,26 +195,9 @@ impl BroadPhase {
         self.executor.as_ref()
     }
 
-    pub(crate) fn sweep_bounds(&self, i: usize) -> Aabb {
-        self.proxies[i].bounds.unwrap()
-    }
-
     pub(crate) fn segment_bounds(&self, i: usize, body: &Body, dt: f64) -> Option<Aabb> {
         let bounds = self.local(i).surface().bounds()?;
         Some(Sweep::new(body, body.linear, dt).node(bounds))
-    }
-
-    pub(crate) fn restricted(&self, indices: &[usize], margin: f64) -> Self {
-        let mut local = Self {
-            spatial_only: self.spatial_only,
-            ..Self::default()
-        };
-        for &i in indices {
-            let p = &self.proxies[i];
-            local.limits.push(self.sweep_bounds(i).expanded(margin));
-            local.set_local(p.id, Some(p.local.clone()));
-        }
-        local
     }
 
     pub fn stats(&self) -> Stats {
@@ -318,13 +284,6 @@ impl BroadPhase {
             self.stats.proxies += usize::from(p.bounds.is_some());
             self.stats.leaves += b.colliders.len();
         }
-        if !self.limits.is_empty() {
-            self.escaped |= self
-                .proxies
-                .iter()
-                .zip(&self.limits)
-                .any(|(p, limit)| !limit.contains(p.bounds.unwrap()));
-        }
     }
 
     fn publish(&mut self) {
@@ -403,7 +362,6 @@ impl BroadPhase {
         self.expand(LocalTree::surface, !self.spatial_only)
     }
 
-    #[cfg(any(test, feature = "small-steps"))]
     pub(crate) fn nearby_pairs(
         &mut self,
         bodies: &[Body],

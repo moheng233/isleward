@@ -15,21 +15,17 @@ pub mod articulation;
 pub mod audit;
 mod block;
 mod contact;
-mod debug;
-mod equilibrium;
 mod events;
 mod friction;
 pub mod revolute;
 mod settling;
-#[cfg(any(test, feature = "small-steps"))]
 pub mod small_steps;
 mod support;
 #[cfg(test)]
 mod tests;
 
 use contact::{AxisSource, Shape, manifold, separation};
-pub(crate) use equilibrium::Equilibrium;
-pub(crate) use support::SupportCache;
+use small_steps::SmallSteps;
 
 const FRICTION: f64 = 0.65;
 const REST_FRICTION_LIMIT: f64 = FRICTION * (1. - 4. * f64::EPSILON);
@@ -83,8 +79,6 @@ pub struct SolveDiagnostic {
 enum Report<'a> {
     Off,
     Audit(&'a mut audit::StepAudit),
-    Contacts(&'a mut Vec<ContactDiagnostic>),
-    ContactDebug(&'a mut debug::Trace),
     Convergence(&'a mut Vec<SolveDiagnostic>),
 }
 
@@ -691,14 +685,46 @@ pub(crate) fn settle_character(
     player: &mut Character,
     landings: &mut [Landing],
 ) {
-    solve_contacts(
-        broad,
-        bodies,
-        0.,
-        &mut Report::Off,
-        Some((player, landings)),
-        &mut settling::Loads::default(),
-    );
+    let mut contacts = Vec::new();
+    collect_contacts(broad, bodies, &mut contacts);
+    let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
+    let responses: Vec<_> = contacts
+        .iter()
+        .map(|c| ContactResponse::new(c, bodies, &state))
+        .collect();
+    for _ in 0..SOLVER_ITERATIONS {
+        let mut delta = 0_f64;
+        for c in landings.iter_mut() {
+            delta = delta.max(c.solve(player, bodies));
+        }
+        for (c, row) in contacts.iter_mut().zip(&responses) {
+            delta = delta.max(c.solve(bodies, &state, row));
+        }
+        if delta < SOLVER_DELTA_MPS {
+            break;
+        }
+    }
+    for c in &contacts {
+        c.collect_rest(bodies, &mut state);
+    }
+    for (i, solved) in state.iter().enumerate() {
+        let Rest::Supported(k) = solved.rest else {
+            continue;
+        };
+        let base = bodies[k].linear;
+        if support::still_relative_to(&bodies[i], broad, i, base, REST_SURFACE_MPS) {
+            bodies[i].linear = base;
+            bodies[i].sleeping = true;
+            bodies[i].angular = DVec3::ZERO;
+        }
+    }
+    for _ in 0..SOLVER_ITERATIONS {
+        if !contacts.iter().any(|c| c.depth > PENETRATION_M) {
+            break;
+        }
+        block::correct_pose(&contacts, bodies, &state);
+        collect_contacts(broad, bodies, &mut contacts);
+    }
 }
 
 fn pair_contacts(
@@ -761,46 +787,15 @@ fn collect_patch(
     None
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ContactPass {
-    Initial,
-    End,
-    Refresh,
-}
-
-fn collect_contacts(
-    broad: &mut BroadPhase,
-    bodies: &[Body],
-    contacts: &mut Vec<Constraint>,
-    pass: ContactPass,
-) {
-    let initial_dt = (pass == ContactPass::Initial).then_some(broad.supports.duration);
+fn collect_contacts(broad: &mut BroadPhase, bodies: &[Body], contacts: &mut Vec<Constraint>) {
     contacts.clear();
-    if pass != ContactPass::Refresh && broad.equilibrium.enabled() {
-        let mut cache = std::mem::take(&mut broad.equilibrium);
-        let pairs = broad.contact_pairs(bodies, 0.);
-        if pass == ContactPass::Initial {
-            cache.select(pairs, bodies);
-        } else {
-            broad.islands.cached_end_pairs = cache.select_end(pairs, bodies);
-        }
-        for &pair in &cache.active {
-            let left = broad.local(pair.a).surface();
-            let right = broad.local(pair.b).surface();
-            pair_contacts(bodies, pair, left, right, initial_dt, contacts);
-        }
-        broad.equilibrium = cache;
-    } else {
-        broad.for_each_contact_pair(bodies, 0., |pair, left, right| {
-            pair_contacts(bodies, pair, left, right, initial_dt, contacts);
-        });
-    }
-    contact::merge_supports(contacts, bodies, |i| broad.local(i).surface(), initial_dt);
-    if pass == ContactPass::End && broad.equilibrium.enabled() {
-        broad.equilibrium.check_end(contacts);
-    }
+    broad.for_each_contact_pair(bodies, 0., |pair, left, right| {
+        pair_contacts(bodies, pair, left, right, None, contacts);
+    });
+    contact::merge_supports(contacts, bodies, |i| broad.local(i).surface(), None);
 }
 
+#[cfg(test)]
 fn collect_connected(
     broad: &mut BroadPhase,
     bodies: &[Body],
@@ -828,248 +823,6 @@ fn collect_connected_with(
     contact::merge_supports(contacts, bodies, |i| broad.local(i).surface(), None);
 }
 
-fn solve_contacts(
-    broad: &mut BroadPhase,
-    bodies: &mut [Body],
-    time: f64,
-    report: &mut Report<'_>,
-    actor: Option<(&mut Character, &mut [Landing])>,
-    loads: &mut settling::Loads,
-) {
-    solve_active(
-        broad,
-        bodies,
-        time,
-        report,
-        actor,
-        loads,
-        &mut events::Events::default(),
-    );
-}
-
-fn solve_active(
-    broad: &mut BroadPhase,
-    bodies: &mut [Body],
-    time: f64,
-    report: &mut Report<'_>,
-    mut actor: Option<(&mut Character, &mut [Landing])>,
-    loads: &mut settling::Loads,
-    events: &mut events::Events,
-) {
-    let initial = actor.is_none() && time == 0.;
-    let last = time >= broad.supports.duration;
-    let plain_end = last && actor.is_none() && matches!(report, Report::Off);
-    let mut contacts = Vec::new();
-    if events.active.is_empty() {
-        let pass = match (initial, plain_end) {
-            (true, _) => ContactPass::Initial,
-            (_, true) => ContactPass::End,
-            _ => ContactPass::Refresh,
-        };
-        collect_contacts(broad, bodies, &mut contacts, pass);
-        if initial && broad.equilibrium.enabled() {
-            broad.islands.restored_rows = broad.equilibrium.restore(bodies, loads, &mut contacts);
-            broad.islands.fixed_rows = broad.equilibrium.restored.len();
-        }
-    } else {
-        broad.sync(bodies, 0.);
-    }
-    let mut sample = match report {
-        Report::Audit(log) => Some(log.substeps.last_mut().unwrap()),
-        _ => None,
-    };
-    let mut fitted = (last || !events.active.is_empty())
-        && loads.roll(
-            broad,
-            bodies,
-            time,
-            |i| events.active_since(i, last),
-            sample.as_deref_mut(),
-        );
-    if last {
-        if fitted {
-            broad.sync(bodies, 0.);
-        }
-        fitted |= if let Some(s) = &mut sample {
-            if !fitted {
-                s.fit_from = audit::Motion::snapshot(bodies);
-            }
-            loads.fit_observed(broad, bodies, Some(s))
-        } else {
-            loads.fit(broad, bodies)
-        };
-    }
-    if fitted {
-        broad.step_stats.contact_queries += 1;
-        if events.active.is_empty() {
-            collect_contacts(broad, bodies, &mut contacts, ContactPass::Refresh);
-        } else {
-            broad.sync(bodies, 0.);
-        }
-    }
-    let active = &mut events.active;
-    if !active.is_empty() {
-        collect_connected(broad, bodies, active, &mut contacts);
-    }
-    if let Some(s) = &mut sample {
-        s.before = audit::Motion::snapshot(bodies);
-    }
-    // 末次纠位已完成，同速且无角运动的接触行从零冲量起步，整组没有驱动项。
-    if plain_end
-        && contacts.iter().all(|c| {
-            let a = &bodies[c.pair.a];
-            let b = &bodies[c.pair.b];
-            c.depth <= PENETRATION_M
-                && a.linear == b.linear
-                && a.angular == DVec3::ZERO
-                && b.angular == DVec3::ZERO
-        })
-    {
-        return;
-    }
-    if contacts.is_empty() && actor.is_none() {
-        if let Some(s) = sample {
-            s.solved.clone_from(&s.before);
-        }
-        if initial {
-            broad.supports.capture(&broad.equilibrium.restored, bodies);
-            if broad.equilibrium.enabled() {
-                broad
-                    .equilibrium
-                    .confirm(&contacts, bodies, &broad.supports);
-            }
-        }
-        return;
-    }
-    let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
-    let mut chains = support::Chains::default();
-    let (warm_rows, groups) = block::seed(
-        &mut contacts,
-        bodies,
-        &state,
-        initial.then_some(&mut *broad),
-        &mut chains,
-        sample.as_deref_mut(),
-    );
-    if let Some(s) = &mut sample {
-        s.seeded(&contacts, bodies);
-    }
-    let responses: Vec<_> = contacts
-        .iter()
-        .map(|c| ContactResponse::new(c, bodies, &state))
-        .collect();
-    let mut work = friction::Iterations::new(groups);
-    for iteration in 1..=SOLVER_ITERATIONS {
-        let mut max_delta_mps: f64 = 0.;
-        if let Some((player, landings)) = &mut actor {
-            for c in landings.iter_mut() {
-                max_delta_mps = max_delta_mps.max(c.solve(player, bodies));
-            }
-            for (c, row) in contacts.iter_mut().zip(&responses) {
-                max_delta_mps = max_delta_mps.max(c.solve(bodies, &state, row));
-            }
-        } else {
-            max_delta_mps = friction::sweep(
-                &mut work,
-                &mut contacts,
-                &responses,
-                bodies,
-                &state,
-                iteration,
-                sample.as_deref_mut(),
-            );
-        }
-        let stopped_by_delta = max_delta_mps < SOLVER_DELTA_MPS;
-        if !stopped_by_delta && iteration != SOLVER_ITERATIONS {
-            continue;
-        }
-        if let Report::Convergence(buffer) = report {
-            buffer.push(SolveDiagnostic {
-                time,
-                constraints: contacts.len(),
-                warm_rows,
-                iterations: iteration,
-                stopped_by_delta,
-                last_delta_mps: max_delta_mps,
-                max_normal_error_mps: contacts
-                    .iter()
-                    .map(|c| c.normal_error_mps(bodies))
-                    .fold(0., f64::max),
-            });
-        }
-        if initial {
-            broad.supports.capture(&contacts, bodies);
-            broad.supports.extend(&broad.equilibrium.restored, bodies);
-        }
-        if !stopped_by_delta {
-            chains.discard_unconverged(&work.groups);
-        }
-        break;
-    }
-    if let Report::Audit(log) = report {
-        log.substeps
-            .last_mut()
-            .unwrap()
-            .finish_solve(&contacts, bodies);
-    }
-    if !last && actor.is_none() {
-        loads.record(&contacts, time);
-    }
-    for c in &contacts {
-        if c.j > REPORT_IMPULSE_NS
-            && let Report::Contacts(buffer) = report
-        {
-            buffer.push(c.diagnostic(bodies, time));
-        }
-        c.collect_rest(bodies, &mut state);
-    }
-    if let Report::ContactDebug(trace) = report {
-        trace.capture(&contacts, bodies, time, broad.supports.duration);
-    }
-    chains.certify(&contacts, bodies, &mut state, broad);
-    for (i, solved) in state.iter().enumerate() {
-        let (k, threshold) = match solved.rest {
-            Rest::Supported(k) => (k, REST_SURFACE_MPS),
-            Rest::Chain(k) => (k, SOLVER_DELTA_MPS),
-            _ => continue,
-        };
-        let base = bodies[k].linear;
-        let body = &mut bodies[i];
-        if support::still_relative_to(body, broad, i, base, threshold) {
-            body.linear = base;
-            body.sleeping = true;
-            body.angular = DVec3::ZERO;
-        }
-    }
-    if initial && broad.equilibrium.enabled() {
-        broad
-            .equilibrium
-            .confirm(&contacts, bodies, &broad.supports);
-    }
-    for _ in 0..SOLVER_ITERATIONS {
-        if !contacts.iter().any(|c| c.depth > PENETRATION_M) {
-            break;
-        }
-        block::correct_pose(&contacts, bodies, &state);
-        broad.step_stats.contact_queries += 1;
-        if active.is_empty() {
-            collect_contacts(broad, bodies, &mut contacts, ContactPass::Refresh);
-        } else {
-            broad.sync(bodies, 0.);
-            collect_connected(broad, bodies, active, &mut contacts);
-        }
-    }
-}
-
-fn advance(
-    broad: &mut BroadPhase,
-    bodies: &mut [Body],
-    dt: f64,
-    report: Report<'_>,
-) -> Result<(), String> {
-    advance_tracking(broad, bodies, dt, report, &mut events::Events::default())
-}
-
 fn validate_step(bodies: &[Body], dt: f64) -> Result<(), String> {
     if !dt.is_finite() || dt < 0. {
         return Err("invalid physics step duration".into());
@@ -1095,77 +848,6 @@ fn validate_step(bodies: &[Body], dt: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn advance_tracking(
-    broad: &mut BroadPhase,
-    bodies: &mut [Body],
-    dt: f64,
-    mut report: Report<'_>,
-    events: &mut events::Events,
-) -> Result<(), String> {
-    broad.step_stats = Default::default();
-    broad.islands = Default::default();
-    validate_step(bodies, dt)?;
-    if dt == 0. {
-        return Ok(());
-    }
-    if bodies.iter().all(|b| b.prescribed) {
-        broad.supports.clear();
-        broad.equilibrium = Equilibrium::default();
-        for b in bodies {
-            integrate(b, dt);
-        }
-        return Ok(());
-    }
-    broad.supports.begin(dt);
-    if matches!(report, Report::Off) && bodies.iter().any(|b| b.sleeping && !b.prescribed) {
-        broad.equilibrium.begin(bodies, dt);
-    } else {
-        broad.equilibrium = Equilibrium::default();
-    }
-    for body in bodies.iter_mut() {
-        if let Report::Audit(log) = &mut report {
-            let j = if body.prescribed {
-                DVec3::ZERO
-            } else {
-                body.mass.kg * body.gravity * dt
-            };
-            log.external.push((body.id, j));
-        }
-        body.sleeping = false;
-        body.linear = body.linear_after_gravity(dt);
-    }
-    let mut loads = settling::Loads::default();
-    let mut time = 0.;
-    loop {
-        if let Report::Audit(log) = &mut report {
-            log.substeps.push(audit::Substep {
-                time,
-                ..Default::default()
-            });
-        }
-        broad.step_stats.contact_queries += 1;
-        solve_active(broad, bodies, time, &mut report, None, &mut loads, events);
-        if let Report::Audit(log) = &mut report {
-            log.substeps.last_mut().unwrap().after = audit::Motion::snapshot(bodies);
-        }
-        if time >= dt {
-            events.record(broad, bodies, 0.);
-            return Ok(());
-        }
-        broad.step_stats.sweep_queries += 1;
-        let next = events.advance(broad, bodies, time, dt, &mut report)?;
-        time = if time == 0.
-            && next < dt
-            && matches!(report, Report::Off)
-            && events.try_local(broad, bodies, &mut loads, dt)
-        {
-            dt
-        } else {
-            next
-        };
-    }
-}
-
 pub fn step_with_diagnostics(
     bodies: &mut [Body],
     dt: f64,
@@ -1178,8 +860,15 @@ pub fn step(bodies: &mut [Body], dt: f64) -> Result<(), String> {
 }
 
 impl BroadPhase {
+    fn with_solver<T>(&mut self, run: impl FnOnce(&mut SmallSteps, &mut Self) -> T) -> T {
+        let mut solver = self.solver.take().unwrap_or_default();
+        let result = run(&mut solver, self);
+        self.solver = Some(solver);
+        result
+    }
+
     pub fn step(&mut self, bodies: &mut [Body], dt: f64) -> Result<(), String> {
-        advance(self, bodies, dt, Report::Off)
+        self.with_solver(|solver, broad| solver.step(broad, bodies, dt))
     }
 
     pub fn step_with_diagnostics(
@@ -1187,9 +876,10 @@ impl BroadPhase {
         bodies: &mut [Body],
         dt: f64,
     ) -> Result<Vec<ContactDiagnostic>, String> {
-        let mut report = Vec::new();
-        advance(self, bodies, dt, Report::Contacts(&mut report))?;
-        Ok(report)
+        self.with_solver(|solver, broad| {
+            solver.step(broad, bodies, dt)?;
+            Ok(solver.impulses().to_vec())
+        })
     }
 
     pub fn step_with_contact_debug(
@@ -1197,9 +887,10 @@ impl BroadPhase {
         bodies: &mut [Body],
         dt: f64,
     ) -> Result<ContactStep, String> {
-        let mut report = debug::Trace::default();
-        advance(self, bodies, dt, Report::ContactDebug(&mut report))?;
-        Ok(report.finish())
+        self.with_solver(|solver, broad| {
+            solver.step(broad, bodies, dt)?;
+            Ok(solver.contact_frame(broad, bodies, dt))
+        })
     }
 
     pub fn step_with_convergence(
@@ -1208,7 +899,15 @@ impl BroadPhase {
         dt: f64,
     ) -> Result<Vec<SolveDiagnostic>, String> {
         let mut report = Vec::new();
-        advance(self, bodies, dt, Report::Convergence(&mut report))?;
+        self.with_solver(|solver, broad| {
+            solver.step_tracking(
+                broad,
+                bodies,
+                dt,
+                &mut events::Events::default(),
+                &mut Report::Convergence(&mut report),
+            )
+        })?;
         Ok(report)
     }
 }

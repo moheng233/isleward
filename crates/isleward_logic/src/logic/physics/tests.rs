@@ -532,7 +532,7 @@ fn observing_before_landing_and_reopening_after_balance_show_the_same_load() {
 }
 
 fn impulses(world: &LogicWorld) -> &[solver::ContactDiagnostic] {
-    world.physics.small_steps.as_ref().unwrap().impulses()
+    world.physics.small_steps.impulses()
 }
 
 #[test]
@@ -678,7 +678,7 @@ fn remote_shaft_keeps_the_fragments_four_support_impulses_until_the_floor_is_rem
 
 #[test]
 #[cfg(feature = "test-support")]
-fn solver_selection_changes_the_integrator_and_recertifies_moving_balance() {
+fn substep_changes_update_integration_and_recertify_moving_balance() {
     let velocity = DVec3::new(0.75, 0.25, 0.);
     let (mut world, base) = island([BASE, IVec3::X, IVec3::X + STRUT, IVec3::X + TOP], velocity);
     let (due, _) = accept(
@@ -689,15 +689,13 @@ fn solver_selection_changes_the_integrator_and_recertifies_moving_balance() {
     world.set_contact_debug(true);
     let mut fall = 0.;
     for (tick, steps) in [4, 1, 3].into_iter().enumerate() {
-        match steps {
-            1 => world.set_small_steps(None).unwrap(),
-            3 => world
-                .set_small_steps(Some(SmallStepConfig {
+        if tick != 0 {
+            world
+                .set_small_steps(SmallStepConfig {
                     substeps: steps,
                     ..Default::default()
-                }))
-                .unwrap(),
-            _ => (),
+                })
+                .unwrap();
         }
         world.step([]).unwrap();
         fall += 9.81 * DT.powi(2) * (tick as f64 + (steps + 1) as f64 / (2 * steps) as f64);
@@ -706,6 +704,39 @@ fn solver_selection_changes_the_integrator_and_recertifies_moving_balance() {
         assert_eq!(body.debug_contacts().unwrap().source_tick, body.tick);
     }
     world.advance_before(due + 60).unwrap();
+    assert!(world.small_step_stats().unwrap().reused_balance);
+    assert_eq!(child(&world, base).linear, velocity);
+    let reactions = world.small_step_impulses().unwrap().to_vec();
+    assert!(!reactions.is_empty());
+    let source = world.physics.contact_source_tick.unwrap();
+    assert!(
+        world
+            .set_small_steps(SmallStepConfig {
+                substeps: 0,
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert_eq!(world.physics.small_steps.substeps(), 3);
+    assert!(world.physics.balanced && world.small_step_stats().unwrap().reused_balance);
+    assert_eq!(world.small_step_impulses().unwrap(), reactions);
+    assert_eq!(
+        world.physics.contact_frame.as_ref().unwrap().source_tick,
+        source
+    );
+
+    world.set_small_steps(SmallStepConfig::default()).unwrap();
+    assert!(!world.physics.balanced);
+    assert!(world.physics.contact_frame.is_none() && world.physics.contact_source_tick.is_none());
+    let stats = world.small_step_stats().unwrap();
+    assert!(!stats.reused_balance && stats.solves == 0 && stats.cached_rows == 0);
+    assert!(world.small_step_impulses().unwrap().is_empty());
+    world.step([]).unwrap();
+    let body = child(&world, base);
+    assert_eq!(body.debug_contacts().unwrap().source_tick, body.tick);
+    assert!(!world.small_step_stats().unwrap().reused_balance);
+    assert!(!world.small_step_impulses().unwrap().is_empty());
+    world.step([]).unwrap();
     assert!(world.small_step_stats().unwrap().reused_balance);
     assert_eq!(child(&world, base).linear, velocity);
 }
@@ -717,9 +748,7 @@ fn small_steps_reuses_stationary_reactions_only_until_the_floor_changes() {
         [BASE, IVec3::X, IVec3::X + STRUT, IVec3::X + TOP],
         DVec3::ZERO,
     );
-    world
-        .set_small_steps(Some(SmallStepConfig::default()))
-        .unwrap();
+    world.set_small_steps(SmallStepConfig::default()).unwrap();
     let (due, _) = accept(&mut world, [brush(id, Action::Dismantle, IVec3::X + STRUT)]);
     world.advance_before(due + 60).unwrap();
     let fragment = child(&world, id);
@@ -742,8 +771,14 @@ fn small_steps_reuses_stationary_reactions_only_until_the_floor_changes() {
     assert!(!world.small_step_stats().unwrap().reused_balance);
     assert!(!released.sleeping && world.small_step_impulses().unwrap().is_empty());
     assert!((released.linear.z + 9.81 * DT).abs() < 1e-12);
-    world.set_small_steps(None).unwrap();
-    assert!(world.small_step_stats().is_none() && world.small_step_impulses().is_none());
+    world
+        .set_small_steps(SmallStepConfig {
+            substeps: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(world.small_step_stats().unwrap().solves, 0);
+    assert!(world.small_step_impulses().unwrap().is_empty());
     world.step([]).unwrap();
     assert!((world.snapshot(fragment.id).unwrap().linear.z + 2. * 9.81 * DT).abs() < 1e-12);
 }
@@ -804,8 +839,10 @@ fn balanced_motion_matches_full_solves_until_the_floor_changes() {
             .iter()
             .map(|b| b.body.clone())
             .collect();
+        let mut solver = SmallSteps::default();
+        let mut broad = BroadPhase::default();
         for _ in 0..120 {
-            solver::step(&mut reference, DT).unwrap();
+            solver.step(&mut broad, &mut reference, DT).unwrap();
             world.step([]).unwrap();
             assert!(world.physics.balanced);
             for (b, expected) in world.physics.projection.iter().zip(&reference) {

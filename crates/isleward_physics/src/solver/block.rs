@@ -551,14 +551,12 @@ fn gravity_seed(
     true
 }
 
-#[cfg(any(test, feature = "small-steps"))]
 #[derive(Default)]
 pub(super) struct Axial {
     delta: Vec<Change>,
     rows: Vec<Row>,
 }
 
-#[cfg(any(test, feature = "small-steps"))]
 impl Axial {
     pub(super) fn solve(
         &mut self,
@@ -621,117 +619,53 @@ impl Axial {
 }
 
 pub(super) fn seed(
+    group: &[usize],
     contacts: &mut [Constraint],
     bodies: &mut [Body],
     state: &[SolverBody],
-    mut initial: Option<&mut BroadPhase>,
+    initial: Option<&BroadPhase>,
     chains: &mut Chains,
     mut sample: Option<&mut Substep>,
-) -> (usize, Vec<Vec<usize>>) {
-    let mut warm = 0;
-    if contacts.is_empty() {
-        return (0, Vec::new());
-    }
-    let mut delta = Vec::new();
-    let mut rows = Vec::new();
-    let islands = groups(contacts.iter().map(|c| c.pair), bodies);
-    for group in &islands {
-        let mut attempted = |kind, accepted| {
-            if let Some(s) = &mut sample {
-                s.attempts.push(Attempt {
-                    kind,
-                    accepted,
-                    rows: group.clone(),
-                });
-            }
-            accepted
-        };
-        if contacts[group[0]].steady
-            && let Some(broad) = initial.as_deref_mut()
-            && !broad.supports.is_empty()
-        {
-            delta.resize(bodies.len(), Change::default());
-            for &i in group {
-                let p = contacts[i].pair;
-                delta[p.a] = Change::default();
-                delta[p.b] = Change::default();
-            }
-            if attempted(
-                AttemptKind::Warm,
-                restore(group, contacts, bodies, state, &mut delta, |c| {
-                    broad.supports.take(c, bodies)
-                }),
-            ) {
-                warm += group.len();
-                commit(
-                    group,
-                    contacts,
-                    bodies,
-                    Update::Delta(&mut delta),
-                    Some(broad),
-                    chains,
-                );
-                continue;
-            }
-            for &i in group {
-                contacts[i].j = 0.;
-                contacts[i].friction = DVec3::ZERO;
-            }
+) {
+    let offset = sample.as_ref().map_or(0, |s| s.rows.len() - contacts.len());
+    let mut attempted = |kind, accepted| {
+        if let Some(s) = &mut sample {
+            s.attempts.push(Attempt {
+                kind,
+                accepted,
+                rows: group.iter().map(|i| i + offset).collect(),
+            });
         }
-        if group.len() == 1 {
-            continue;
-        }
-        rows.clear();
-        rows.extend(group.iter().map(|&i| {
+        accepted
+    };
+    let mut rows: Vec<_> = group
+        .iter()
+        .map(|&i| {
             let c = &contacts[i];
             let v = bodies[c.pair.a].velocity_at(c.point) - bodies[c.pair.b].velocity_at(c.point);
             Row::new(c, bodies, v.dot(c.normal))
-        }));
-        if !rows.iter().any(|r| r.target > SOLVER_DELTA_MPS) {
-            continue;
-        }
-        delta.resize(bodies.len(), Change::default());
-        let motion = transfer::solve(&mut rows, bodies, state, &mut delta);
-        attempted(AttemptKind::Transfer, motion.is_some());
-        if let Some(motion) = motion {
-            for (&i, row) in group.iter().zip(&rows) {
-                contacts[i].j = row.impulse;
-            }
-            commit(
-                group,
-                contacts,
-                bodies,
-                Update::Transfer(motion),
-                initial.as_deref(),
-                chains,
-            );
-            continue;
-        }
-        if contacts[group[0]].pair != contacts[*group.last().unwrap()].pair
-            && (initial.is_some()
-                || rows.iter().all(|r| {
-                    bodies[r.a].angular == DVec3::ZERO && bodies[r.b].angular == DVec3::ZERO
-                }))
-            && attempted(
-                AttemptKind::Gravity,
-                gravity_seed(group, contacts, bodies, state, &mut delta, &rows),
-            )
-        {
-            commit(
-                group,
-                contacts,
-                bodies,
-                Update::Delta(&mut delta),
-                initial.as_deref(),
-                chains,
-            );
-            continue;
-        }
+        })
+        .collect();
+    if group.len() == 1 || !rows.iter().any(|r| r.target > SOLVER_DELTA_MPS) {
+        return;
+    }
+    let mut delta = vec![Change::default(); bodies.len()];
+    let distributed = contacts[group[0]].pair != contacts[*group.last().unwrap()].pair;
+    if !(distributed
+        && (initial.is_some()
+            || rows
+                .iter()
+                .all(|r| bodies[r.a].angular == DVec3::ZERO && bodies[r.b].angular == DVec3::ZERO))
+        && attempted(
+            AttemptKind::Gravity,
+            gravity_seed(group, contacts, bodies, state, &mut delta, &rows),
+        ))
+    {
         if !attempted(
             AttemptKind::Normal,
             solve(&mut rows, state, &mut delta, SOLVER_DELTA_MPS),
         ) {
-            continue;
+            return;
         }
         let mut tangents = None;
         for (row, &index) in rows.iter().zip(group) {
@@ -750,66 +684,56 @@ pub(super) fn seed(
             project(&mut rows, state, &mut delta, |r| r.impulse);
         }
         for (row, &index) in rows.iter().zip(group) {
-            contacts[index].j = row.impulse;
+            let c = &mut contacts[index];
+            c.j = row.impulse;
             if row.active
                 && let Some(t) = &mut tangents
             {
                 let [u, v] = t.next().unwrap();
-                contacts[index].friction = u.impulse * u.normal + v.impulse * v.normal;
+                c.friction = u.impulse * u.normal + v.impulse * v.normal;
             }
         }
+    }
+    commit(
+        group,
+        contacts,
+        bodies,
+        Update::Delta(&mut delta),
+        initial,
+        chains,
+    );
+    let Some(broad) = initial else { return };
+    if !distributed || !contacts[group[0]].steady {
+        return;
+    }
+    let indices = || {
+        group.iter().flat_map(|&i| {
+            let p = contacts[i].pair;
+            [p.a, p.b]
+        })
+    };
+    let Some(base) = indices().find(|&k| bodies[k].prescribed) else {
+        return;
+    };
+    let still = |budget| {
+        indices().all(|k| still_relative_to(&bodies[k], broad, k, bodies[base].linear, budget))
+    };
+    if still(SOLVER_DELTA_MPS) || !still(super::REST_SLIP_MPS) {
+        return;
+    }
+    if attempted(
+        AttemptKind::Stick,
+        refine_support(group, contacts, bodies, state, &mut rows, &mut delta),
+    ) {
         commit(
             group,
             contacts,
             bodies,
             Update::Delta(&mut delta),
-            initial.as_deref(),
+            None,
             chains,
         );
     }
-    if let Some(broad) = initial {
-        for group in &islands {
-            if group.len() < 2 || !contacts[group[0]].steady {
-                continue;
-            }
-            let indices = || {
-                group.iter().flat_map(|&i| {
-                    let p = contacts[i].pair;
-                    [p.a, p.b]
-                })
-            };
-            let Some(base) = indices().find(|&k| bodies[k].prescribed) else {
-                continue;
-            };
-            let still = |budget| {
-                indices()
-                    .all(|k| still_relative_to(&bodies[k], broad, k, bodies[base].linear, budget))
-            };
-            if still(SOLVER_DELTA_MPS) || !still(super::REST_SLIP_MPS) {
-                continue;
-            }
-            delta.resize(bodies.len(), Change::default());
-            let accepted = refine_support(group, contacts, bodies, state, &mut rows, &mut delta);
-            if accepted {
-                commit(
-                    group,
-                    contacts,
-                    bodies,
-                    Update::Delta(&mut delta),
-                    None,
-                    chains,
-                );
-            }
-            if let Some(s) = &mut sample {
-                s.attempts.push(Attempt {
-                    kind: AttemptKind::Stick,
-                    accepted,
-                    rows: group.clone(),
-                });
-            }
-        }
-    }
-    (warm, islands)
 }
 
 // 逐点切向速度可能都小于舍入预算，但沿承载链累计后整组仍在运动。

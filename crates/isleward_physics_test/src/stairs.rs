@@ -148,7 +148,10 @@ fn practice() -> Body {
 }
 
 fn height(p: DVec3) -> f64 {
-    if p.x.abs() > 13. * CELL {
+    if p.x.abs() > 16. * CELL || !(8. * CELL..=48. * CELL).contains(&p.y) {
+        return f64::NEG_INFINITY;
+    }
+    if p.x.abs() > 13. * CELL || p.y > 38. * CELL {
         return 0.;
     }
     (0..6)
@@ -156,7 +159,45 @@ fn height(p: DVec3) -> f64 {
         .sum()
 }
 
-// 分段线性的高度差只需在箱角与棱穿越坡折线处取极值。
+fn clipped_gap(face: [DVec3; 4], width: f64) -> f64 {
+    let mut polygon = [O; 8];
+    let mut count = 0;
+    for i in 0..4 {
+        let a = face[i];
+        let b = face[(i + 1) % 4];
+        if a.x.abs() <= width {
+            polygon[count] = a;
+            count += 1;
+        }
+        let end = width.copysign(b.x - a.x);
+        for x in [-end, end] {
+            if a.x.min(b.x) < x && x < a.x.max(b.x) {
+                let mut p = a.lerp(b, (x - a.x) / (b.x - a.x));
+                p.x = x;
+                polygon[count] = p;
+                count += 1;
+            }
+        }
+    }
+    let mut gap = f64::INFINITY;
+    for i in 0..count {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % count];
+        gap = gap.min(a.z - height(a));
+        for level in (25..=36).chain([8, 38, 48]) {
+            let y = f64::from(level) * CELL;
+            if a.y.min(b.y) < y && y < a.y.max(b.y) {
+                let mut p = a.lerp(b, (y - a.y) / (b.y - a.y));
+                p.x = p.x.clamp(-width, width);
+                p.y = y;
+                gap = gap.min(p.z - height(p));
+            }
+        }
+    }
+    gap
+}
+
+// 甲板与楼梯的宽度有限。裁剪箱面产生的新棱也可能在坡折线处达到最小间隙。
 fn clearance(pose: Pose) -> f64 {
     let corners: [_; 8] = std::array::from_fn(|i| {
         pose.point(
@@ -168,21 +209,17 @@ fn clearance(pose: Pose) -> f64 {
         )
     });
     let mut gap = f64::INFINITY;
-    for (i, &a) in corners.iter().enumerate() {
-        gap = gap.min(a.z - height(a));
-        for bit in [1, 2, 4] {
-            if i & bit != 0 {
-                continue;
-            }
-            let b = corners[i | bit];
-            for level in 25..=36 {
-                let y = f64::from(level) * CELL;
-                if (a.y < y) != (b.y < y) {
-                    let p = a.lerp(b, (y - a.y) / (b.y - a.y));
-                    gap = gap.min(p.z - height(p));
-                }
-            }
-        }
+    for face in [
+        [0, 1, 3, 2],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 3, 7, 6],
+        [0, 2, 6, 4],
+        [1, 3, 7, 5],
+    ] {
+        let points = face.map(|i| corners[i]);
+        gap = gap.min(clipped_gap(points, 16. * CELL));
+        gap = gap.min(clipped_gap(points, 13. * CELL));
     }
     gap
 }
@@ -369,4 +406,20 @@ fn remove(c: &mut Checks, feature: Feature, reverse: bool) {
     let b = &bodies[i];
     c.require("landed", 2, b.sleeping);
     c.scalar("flat-z[m]", 2, b.center().z, b.mass.center.z, 1e-8);
+}
+
+#[test]
+fn clearance_includes_deck_edges_and_the_last_tread_corner() {
+    for (point, axis) in [
+        (DVec3::new(16., 16., 0.), DVec3::Y),
+        (DVec3::new(13., 38., 6.), (DVec3::Y - DVec3::X).normalize()),
+    ] {
+        for z in [0., -1e-4] {
+            let pose = Pose {
+                translation: point * CELL + DVec3::Z * z,
+                rotation: DQuat::from_axis_angle(axis, 0.2),
+            };
+            assert!((clearance(pose) - z).abs() < 1e-12);
+        }
+    }
 }

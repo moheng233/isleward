@@ -190,7 +190,7 @@ fn clamp(c: &mut Checks, squeeze: f64) {
         } else {
             0.5 - transfer
         };
-        translate(c, b, old.center(), dv * G * DT * Z);
+        accelerate(c, b, old.center(), dv * G * Z);
         if b.id != 1 {
             c.scalar(
                 "jaw-J[Ns]",
@@ -209,7 +209,7 @@ fn clamp(c: &mut Checks, squeeze: f64) {
     }
     let released = world.step(c, &mut bodies);
     for (old, b) in released.before.iter().zip(&released.after) {
-        translate(c, b, old.center(), b.gravity * DT);
+        accelerate(c, b, old.center(), b.gravity);
     }
     c.scalar(
         "released-J[Ns]",

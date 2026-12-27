@@ -1,10 +1,10 @@
 use crate::{
     Case, Checks, Tier,
-    world::{Frame, World, cube, once},
+    world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cube, once},
 };
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 use isleward_physics::{
-    DT,
+    Body, DT,
     solver::audit::{AttemptKind, Substep},
 };
 use std::collections::BTreeMap;
@@ -64,6 +64,73 @@ fn contact_totals(c: &mut Checks, s: &Substep, ids: &BTreeMap<u64, usize>) -> Ve
     sums
 }
 
+fn arrival(c: &mut Checks, body: &Body, i: usize, previous: Option<&Substep>, s: &Substep, h: f64) {
+    let id = body.id;
+    let at = format_args!("t={}:id={id}", s.time);
+    let before = s.before[i];
+    let incoming = s.fit_from.get(i).copied().unwrap_or(before);
+    let (linear, angular) = if let Some(prev) = previous {
+        let old = prev.after[i];
+        let path = prev.path[i];
+        let elapsed = s.time - prev.time;
+        c.require(
+            "path-origin",
+            at,
+            path.id == id && path.center == old.center && path.pose == old.pose,
+        );
+        c.vector(
+            "remaining[m]",
+            at,
+            incoming.center,
+            old.center + path.linear * elapsed,
+            1e-10 + 16. * f64::EPSILON * (1. + old.center.length() + body.mass.center.length()),
+        );
+        let rotation = DQuat::from_scaled_axis(path.angular * elapsed) * old.pose.rotation;
+        let error = incoming.pose.rotation * rotation.conjugate();
+        c.scalar(
+            "remaining[rad]",
+            at,
+            2. * error.xyz().length().atan2(error.w.abs()),
+            0.,
+            1e-10,
+        );
+        // 纠偏只影响飞行轨迹，不给下一边界引入额外动量。
+        (old.linear, old.angular)
+    } else {
+        c.require(
+            "initial-pose",
+            at,
+            incoming.pose == body.pose && incoming.center == body.center(),
+        );
+        (body.linear, body.angular)
+    };
+    let dv = if body.prescribed {
+        DVec3::ZERO
+    } else {
+        body.gravity * h
+    };
+    let impulse = body.mass.kg * dv;
+    c.require(
+        "free-flight",
+        at,
+        before.linear == linear + dv && before.angular == angular,
+    );
+    c.vector(
+        "gravity[Ns]",
+        at,
+        body.mass.kg * (before.linear - linear),
+        impulse,
+        ABS_NS + REL * impulse.length(),
+    );
+    c.require(
+        "pose-only-fit",
+        at,
+        incoming.id == id
+            && (incoming.linear == linear || incoming.linear == before.linear)
+            && incoming.angular == angular,
+    );
+}
+
 pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
     let audit = &frame.audit;
     let ids: BTreeMap<_, _> = frame
@@ -85,22 +152,65 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
     assert_eq!(audit.substeps.len(), frame.stats.sweep_queries + 1);
     assert_eq!(audit.substeps[0].time, 0.);
     assert_eq!(audit.substeps.last().unwrap().time, DT);
+    for (body, &(id, external)) in frame.before.iter().zip(&audit.external) {
+        let expected = if body.prescribed {
+            DVec3::ZERO
+        } else {
+            body.gravity * (body.mass.kg * DT)
+        };
+        c.require("force-id", body.id, id == body.id);
+        c.vector(
+            "external[Ns]",
+            id,
+            external,
+            expected,
+            ABS_NS + REL * expected.length(),
+        );
+    }
+    let mut kicks = 0;
     let mut solves = frame.solves.iter();
     for (step, s) in audit.substeps.iter().enumerate() {
         assert_eq!(s.before.len(), ids.len());
         assert_eq!(s.solved.len(), ids.len());
         assert_eq!(s.after.len(), ids.len());
+        assert!(s.fit_from.is_empty() || s.fit_from.len() == ids.len());
+        if s.time < DT {
+            assert_eq!(s.path.len(), ids.len());
+        }
+        let previous = step.checked_sub(1).map(|i| &audit.substeps[i]);
+        if let Some(prev) = previous {
+            c.require("time-order", s.time, s.time > prev.time);
+        }
+        let slice_start = kicks < SUBSTEPS && s.time == kicks as f64 * SUBSTEP_DT;
+        let h = if slice_start { SUBSTEP_DT } else { 0. };
+        c.require("external-dt[s]", s.time, s.external_dt == h);
+        kicks += usize::from(slice_start);
         if !s.rows.is_empty() {
             let solve = solves.next().expect("missing solve diagnostic");
             c.require("solve-time", s.time, solve.time == s.time);
             c.require("row-count", s.time, solve.constraints == s.rows.len());
-            let warm_count = s
+            let mut warm_count = 0;
+            for attempt in s
                 .attempts
                 .iter()
                 .filter(|a| a.kind == AttemptKind::Warm && a.accepted)
-                .map(|a| a.rows.len())
-                .sum::<usize>();
+            {
+                warm_count += attempt.rows.len();
+                c.require(
+                    "warm-seed",
+                    s.time,
+                    attempt
+                        .rows
+                        .iter()
+                        .all(|&i| s.rows.get(i).is_some_and(|r| r.seed_normal > 0.)),
+                );
+            }
             c.require("warm-count", s.time, solve.warm_rows == warm_count);
+            c.require(
+                "warm-at-slice-start",
+                s.time,
+                slice_start || warm_count == 0,
+            );
         }
         let sums = contact_totals(c, s, &ids);
         for (i, body) in frame.before.iter().enumerate() {
@@ -111,62 +221,12 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
             c.require(
                 "fixed-contact-frame",
                 at,
-                a.pose == b.pose && a.center == b.center,
+                a.pose == b.pose
+                    && a.center == b.center
+                    && b.pose == end.pose
+                    && b.center == end.center,
             );
-            let m = body.mass.kg;
-            if step == 0 {
-                let (target, external) = audit.external[i];
-                let expected = if body.prescribed {
-                    DVec3::ZERO
-                } else {
-                    body.gravity * (m * DT)
-                };
-                c.require("force-id", at, target == id);
-                c.vector(
-                    "external[Ns]",
-                    at,
-                    external,
-                    expected,
-                    ABS_NS + REL * expected.length(),
-                );
-                c.vector(
-                    "gravity[Ns]",
-                    at,
-                    m * (a.linear - body.linear),
-                    expected,
-                    ABS_NS + REL * expected.length(),
-                );
-                c.require("initial-spin", at, a.angular == body.angular);
-            } else {
-                let prev = &audit.substeps[step - 1];
-                let old = prev.after[i];
-                c.require("time-order", at, s.time > prev.time);
-                c.require(
-                    "free-flight",
-                    at,
-                    a.linear == old.linear && a.angular == old.angular,
-                );
-                let arrival = if s.fit_from.is_empty() {
-                    a
-                } else {
-                    s.fit_from[i]
-                };
-                c.require(
-                    "pose-only-fit",
-                    at,
-                    arrival.linear == a.linear && arrival.angular == a.angular,
-                );
-                c.vector(
-                    "remaining[m]",
-                    at,
-                    arrival.center,
-                    old.center + old.linear * (s.time - prev.time),
-                    1e-10
-                        + 16.
-                            * f64::EPSILON
-                            * (1. + old.center.length() + body.mass.center.length()),
-                );
-            }
+            arrival(c, body, i, previous, s, h);
             if body.prescribed {
                 c.require(
                     "prescribed",
@@ -181,7 +241,7 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
             c.vector(
                 "balance[Ns]",
                 at,
-                m * (b.linear - a.linear),
+                body.mass.kg * (b.linear - a.linear),
                 load.impulse,
                 ABS_NS + REL * load.impulse_scale,
             );
@@ -197,6 +257,7 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
             c.vector("sleep-w[rad/s]", at, end.angular, b.angular, projection);
         }
     }
+    c.require("external-slices", kicks, kicks == SUBSTEPS);
     assert!(solves.next().is_none(), "missing audited substep");
     for (end, b) in audit
         .substeps
@@ -259,6 +320,30 @@ pub(crate) fn register(out: &mut Vec<Case>) {
             1e-8,
         );
     }));
+}
+
+#[test]
+fn rejected_slice_mutations() {
+    let mut body = cube(11, 100., DVec3::ZERO, DVec3::X);
+    body.gravity = -9.81 * DVec3::Y;
+    let mut c = Checks::default();
+    let mut frame = once(&mut c, vec![body]);
+    assert!(!c.failed());
+    let original = frame.audit.clone();
+    for mutation in 0..5 {
+        frame.audit.clone_from(&original);
+        let s = &mut frame.audit.substeps[1];
+        match mutation {
+            0 => s.external_dt = 0.,
+            1 => s.before[0].linear.y -= 9.81 * SUBSTEP_DT,
+            2 => s.path[0].linear.x += 0.125,
+            3 => s.path[0].angular.z += 0.125,
+            _ => frame.audit.external[0].1 *= 0.25,
+        }
+        let mut checks = Checks::default();
+        reconcile(&mut checks, &frame);
+        assert!(checks.failed(), "undetected slice mutation {mutation}");
+    }
 }
 
 #[test]

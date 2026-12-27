@@ -358,12 +358,12 @@ fn splitting_a_captured_structure_invalidates_the_old_grip_before_launch() {
 #[cfg(feature = "test-support")]
 #[test]
 fn a_saturated_grip_spreads_only_available_lift_over_gravity_substeps() {
-    for substeps in [None, Some(1), Some(4), Some(7)] {
+    for substeps in [1, 2, 4, 7] {
         let (mut w, _, _) = fixture(DVec3::ZERO, DVec3::ZERO);
-        w.set_small_steps(substeps.map(|substeps| SmallStepConfig {
+        w.set_small_steps(SmallStepConfig {
             substeps,
             ..SmallStepConfig::default()
-        }))
+        })
         .unwrap();
         let start = BOX + 3. * DVec3::Z;
         let id = w
@@ -383,7 +383,7 @@ fn a_saturated_grip_spreads_only_available_lift_over_gravity_substeps() {
         let gravity = DVec3::NEG_Z * 9.81;
         let acceleration = gravity + DVec3::Z * (DRIVE.max_force / held.free_mass.unwrap());
         assert!(acceleration.z < 0.);
-        let n = substeps.unwrap_or(1) as f64;
+        let n = substeps as f64;
         let end = start + acceleration * DT * DT * (n + 1.) / (2. * n);
         assert!(held.pose.translation.abs_diff_eq(end, 1e-10));
         assert!(held.linear.abs_diff_eq(acceleration * DT, 1e-10));

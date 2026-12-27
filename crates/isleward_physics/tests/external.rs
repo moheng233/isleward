@@ -438,7 +438,6 @@ fn spinning_cargo_in_the_gap_between_blades_keeps_its_ordinary_free_flight() {
 }
 
 #[test]
-#[cfg(feature = "small-steps")]
 fn joining_two_crates_does_not_reapply_gravity_to_remote_cargo() {
     let mut b = hub(1, O, false);
     b.linear = 6. * X;
@@ -478,7 +477,6 @@ fn joining_two_crates_does_not_reapply_gravity_to_remote_cargo() {
 }
 
 #[test]
-#[cfg(feature = "small-steps")]
 fn joining_the_rotor_only_corrects_overlap_left_by_the_previous_step() {
     use isleward_physics::solver::{revolute::Error, small_steps::SmallSteps};
     let deck = body(1, -0.25 * Z, DVec3::new(3., 3., 0.25), 1000., true);

@@ -71,8 +71,8 @@ fn tree(c: &mut Checks, withdrawal: bool) {
         let f = world.step(c, &mut bodies);
         let falling = |id| stage == 1 && withdrawal && id == 6;
         for (old, b) in f.before.iter().zip(&f.after) {
-            let v = if falling(b.id) { -G * DT * Z } else { O };
-            translate(c, b, old.center(), v);
+            let g = if falling(b.id) { -G * Z } else { O };
+            accelerate(c, b, old.center(), g);
             if falling(b.id) {
                 c.require("released-awake", b.id, !b.sleeping);
             }

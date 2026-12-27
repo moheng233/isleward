@@ -117,7 +117,7 @@ fn stack(c: &mut Checks, shape: &str, n: usize, top: f64, mode: &str) {
             "floor-first-J[s]",
             1,
             floor_time.unwrap_or(f64::NAN),
-            gap / dv,
+            landing_time(gap, speed, G),
             1e-8 / dv + 1e-13,
         );
         let mut supported = 0.;
@@ -133,7 +133,7 @@ fn stack(c: &mut Checks, shape: &str, n: usize, top: f64, mode: &str) {
     let released = world.step(c, &mut bodies);
     c.require("no-inherited-load", "column", released.contacts.is_empty());
     for b in &released.after {
-        translate(c, b, start[b.id as usize - 1], -G * DT * Z);
+        accelerate(c, b, start[b.id as usize - 1], -G * Z);
         c.require("awake", b.id, !b.sleeping);
     }
 }

@@ -6,6 +6,11 @@ use isleward_logic::{
 use isleward_physics::{CELL, DT, Pose};
 use voxel::{Symbol, VoxelModel};
 
+#[path = "../../../src/scenes/forest.rs"]
+pub mod forest;
+#[path = "../../../src/scenes/yard.rs"]
+pub mod yard;
+
 const G: f64 = 9.81;
 const JUMP: f64 = 4.7;
 const THROW: f64 = 16.;
@@ -96,6 +101,58 @@ fn idle_jump_and_landing_remain_in_the_translating_deck_frame() {
             max_speed = max_speed.max(speed);
         }
         println!("jump v={v:?} max_position={max_position:e} max_speed={max_speed:e}");
+    }
+}
+
+#[test]
+fn jump_from_supported_crates_matches_the_deck_trajectory() {
+    for (pose, v) in frames() {
+        for (layers, x) in [(0, 0.), (1, 0.), (1, 0.375), (2, 0.)] {
+            let feet = DVec3::new(x, 0., 0.75 * f64::from(layers));
+            let (mut w, base) = scene(deck(), pose, v, feet);
+            let mut top = base;
+            for layer in 0..layers {
+                let translation = pose.point(DVec3::Z * (0.75 * f64::from(layer)));
+                top = w
+                    .spawn_rigid(
+                        yard::practice_crate().unwrap(),
+                        Pose {
+                            translation,
+                            ..pose
+                        },
+                        v,
+                    )
+                    .unwrap();
+            }
+            jump(&mut w, false);
+            step(&mut w, 60);
+            assert_eq!(w.player().unwrap().support.map(|s| s.body), Some(top.get()));
+            let start = w
+                .snapshot(base)
+                .unwrap()
+                .pose
+                .local(w.player().unwrap().feet);
+            assert!(start.distance(feet) < 1e-5);
+            for tick in 1..=57 {
+                jump(&mut w, tick == 1);
+                w.step([]).unwrap();
+                let player = w.player().unwrap();
+                let t = f64::from(tick) * DT;
+                let z = t * (JUMP - 0.5 * G * (t + DT));
+                let expected = w.snapshot(base).unwrap().pose.point(start) + z.max(0.) * DVec3::Z;
+                let vz = if z > 0. { JUMP - G * t } else { 0. };
+                assert_eq!(
+                    player.support.map(|s| s.body),
+                    (z <= 0.).then_some(top.get()),
+                    "layers={layers} x={x} v={v:?} tick={tick}"
+                );
+                assert!(
+                    player.feet.distance(expected) < 1e-8
+                        && player.velocity.distance(v + vz * DVec3::Z) < 1e-8,
+                    "layers={layers} x={x} v={v:?} tick={tick} {player:?}"
+                );
+            }
+        }
     }
 }
 

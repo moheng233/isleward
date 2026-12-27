@@ -601,6 +601,140 @@ fn support_point_and_normal_are_stored_in_rotated_base_local_frame() {
     assert!(support.point.z.abs() < 0.01, "{support:?}");
 }
 
+fn jump_platform(id: u64, kg: f64) -> Body {
+    let lo = DVec3::new(-0.5, -0.5, 0.);
+    let hi = DVec3::new(0.5, 0.5, 1.);
+    let mut platform = box_body(id, lo, hi, kg, false);
+    platform.mass = Mass::cuboid(lo, hi, kg);
+    platform
+}
+
+fn jump_from_top(bodies: &mut [Body], x: f64, direction: DVec3) -> Character {
+    let top = bodies.last().unwrap();
+    let point = DVec3::new(x, 0., 1.);
+    let mut c = Character::new(top.pose.point(point));
+    c.support = Some(Support {
+        body: top.id,
+        point,
+        normal: DVec3::Z,
+    });
+    c.support_load = 1.;
+    c.step(
+        bodies,
+        Control {
+            direction,
+            jump: true,
+            run: false,
+        },
+        DVec3::ZERO,
+        crate::DT,
+    )
+    .unwrap();
+    assert!(c.support.is_none());
+    c
+}
+
+#[test]
+fn jumping_from_a_stack_transfers_the_launch_impulse_once() {
+    for (count, kg, x, direction) in [
+        (1, 1., 0., DVec3::ZERO),
+        (1, 1., 0.375, DVec3::ZERO),
+        (8, 200., 0., DVec3::ZERO),
+        (4, 20., 0.25, DVec3::ZERO),
+        (1, 200., 0.25, DVec3::X),
+        (1, 200., 0.25, -DVec3::X),
+    ] {
+        let mut bodies = vec![floor()];
+        for i in 0..count {
+            let mut b = jump_platform(2 + i as u64, kg);
+            b.pose.translation.z = i as f64;
+            b.sleeping = true;
+            bodies.push(b);
+        }
+        let c = jump_from_top(&mut bodies, x, direction);
+        let impulse = c.mass * c.velocity;
+        assert!(
+            (c.velocity.z - JUMP_SPEED).abs() < 1e-8,
+            "{count} {kg} {x} {direction:?} {:?}",
+            c.velocity
+        );
+        assert!(
+            (c.feet.z - count as f64 - JUMP_SPEED * crate::DT).abs() < 1e-8,
+            "{count} {kg} {x} {direction:?} {:?}",
+            c.feet
+        );
+        assert!(
+            bodies[1..count]
+                .iter()
+                .all(|b| b.sleeping && b.linear == DVec3::ZERO && b.angular == DVec3::ZERO)
+        );
+        let top = &bodies[count];
+        assert!(!top.sleeping);
+        assert!((kg * top.linear + impulse).length() < 1e-9);
+        assert!(
+            (top.mass.inertia * top.angular + DVec3::new(x, 0., 0.5).cross(impulse)).length()
+                < 1e-9
+        );
+        let rows = crate::solver::step_with_diagnostics(&mut bodies, crate::DT).unwrap();
+        let load: f64 = rows
+            .iter()
+            .filter(|r| r.first == 1)
+            .map(|r| r.normal_impulse)
+            .sum();
+        assert!(
+            (load - impulse.z).abs() < 1e-7,
+            "{count} {kg} {x} {direction:?} {load} {impulse:?}"
+        );
+    }
+}
+
+#[test]
+fn jump_recoil_accounts_for_free_translation_and_rotation() {
+    for x in [0., 0.25] {
+        let mut deck = floor();
+        deck.pose.translation.z = -0.001;
+        let mut bodies = [deck, jump_platform(2, 120.)];
+        let c = jump_from_top(&mut bodies, x, DVec3::ZERO);
+        let impulse = JUMP_SPEED / (1. / c.mass + 1. / 120. + x * x / 20.);
+        assert!((c.velocity.z - impulse / c.mass).abs() < 1e-10);
+        assert!((bodies[1].linear.z + impulse / 120.).abs() < 1e-10);
+        assert!((bodies[1].angular.y - x * impulse / 20.).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn a_free_stack_recoils_with_its_combined_mass() {
+    for (bottom, top) in [(120., 120.), (200., 1.), (1., 200.)] {
+        let mut bodies = [jump_platform(1, bottom), jump_platform(2, top)];
+        bodies[1].pose.translation.z = 1.;
+        let c = jump_from_top(&mut bodies, 0., DVec3::ZERO);
+        let impulse = JUMP_SPEED / (1. / c.mass + 1. / (bottom + top));
+        assert!(
+            (c.mass * c.velocity.z - impulse).abs() < 1e-8,
+            "{bottom} {top} {c:?}"
+        );
+        assert_eq!(bodies[0].linear, DVec3::ZERO);
+        crate::solver::step(&mut bodies, crate::DT).unwrap();
+        for body in &bodies {
+            assert!((body.linear.z + impulse / (bottom + top)).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn jumping_on_an_overhang_allows_rotation_about_the_deck_edge() {
+    let mut deck = floor();
+    deck.pose.translation.x = -10.;
+    let mut bodies = [deck, jump_platform(2, 120.)];
+    let x = 0.375;
+    let c = jump_from_top(&mut bodies, x, DVec3::ZERO);
+    let pivot_inertia = 20. + 120. * 0.5_f64.powi(2);
+    let impulse = JUMP_SPEED / (1. / c.mass + x * x / pivot_inertia);
+    assert!((c.mass * c.velocity.z - impulse).abs() < 1e-8, "{c:?}");
+    crate::solver::step(&mut bodies, crate::DT).unwrap();
+    assert!(bodies[1].angular.y > 0.);
+}
+
 #[test]
 fn jumping_off_rotating_platform_inherits_tangential_velocity_once() {
     let mut c = Character::new(DVec3::new(0.8, 0.0, 0.0));

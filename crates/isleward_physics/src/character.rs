@@ -75,6 +75,24 @@ pub(crate) struct Landing {
     impulse: f64,
 }
 
+pub(crate) struct Jump {
+    pub point: DVec3,
+    pub limit: f64,
+    pub inverse_mass: f64,
+    player_mass: f64,
+    speed: f64,
+}
+
+impl Jump {
+    pub(crate) fn deficit(&self, platform: &Body, impulse: f64) -> f64 {
+        self.speed + platform.velocity_at(self.point).z - impulse / self.player_mass
+    }
+
+    pub(crate) fn project(&self, platform: &Body, impulse: f64) -> f64 {
+        (impulse + self.deficit(platform, impulse) / self.inverse_mass).clamp(0., self.limit)
+    }
+}
+
 impl Landing {
     pub(crate) fn solve(&mut self, player: &mut Character, bodies: &mut [Body]) -> f64 {
         let body = &mut bodies[self.body];
@@ -199,9 +217,16 @@ impl Character {
                 .position(|body| body.id == support.body)
                 .unwrap();
             let point = bodies[index].pose.point(support.point);
-            let relative = (self.velocity - bodies[index].velocity_at(point)).z;
-            let impulse = (drive.jump_speed - relative).max(0.0)
-                / effective_inverse_mass(&bodies[index], point, DVec3::Z, self.mass);
+            // 横向蹬力会暂时转动脚下刚体。以施力前的支撑点速度限制起跳冲量。
+            let relative = self.velocity.z - self.takeoff_velocity.z;
+            let jump = Jump {
+                point,
+                limit: self.mass * (drive.jump_speed - relative).max(0.),
+                inverse_mass: effective_inverse_mass(&bodies[index], point, DVec3::Z, self.mass),
+                player_mass: self.mass,
+                speed: drive.jump_speed - self.velocity.z,
+            };
+            let impulse = crate::solver::jump_impulse(broad, bodies, index, jump, dt);
             self.apply_impulse(&mut bodies[index], point, DVec3::Z * impulse);
             self.support = None;
             self.support_load = 0.0;

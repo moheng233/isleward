@@ -1,7 +1,7 @@
 use crate::{
     Body, Collider, Pose,
     broad_phase::{Aabb, BroadPhase, LocalTree, Pair},
-    character::{Character, Landing},
+    character::{Character, Jump, Landing},
     precision::{
         CCD_ORBITAL_MPS, CCD_RESERVE_M, CORRECTION_RESIDUAL_M, MANIFOLD_MARGIN_M, OVERLAP_M,
         PENETRATION_M, REPORT_IMPULSE_NS, REST_MIN_ARM_M, REST_SLIP_MPS, REST_SURFACE_MPS,
@@ -679,6 +679,99 @@ fn internal_face(tree: &LocalTree, leaf: usize, point: DVec3, normal: DVec3) -> 
     })
 }
 
+fn solve_character_contacts(
+    bodies: &mut [Body],
+    contacts: &mut [Constraint],
+    mut solve_player: impl FnMut(&mut [Body], &[SolverBody]) -> f64,
+) -> Vec<SolverBody> {
+    let state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
+    let responses: Vec<_> = contacts
+        .iter()
+        .map(|c| ContactResponse::new(c, bodies, &state))
+        .collect();
+    for _ in 0..SOLVER_ITERATIONS {
+        let mut delta = solve_player(bodies, &state);
+        for (c, row) in contacts.iter_mut().zip(&responses) {
+            delta = delta.max(c.solve(bodies, &state, row));
+        }
+        if delta < SOLVER_DELTA_MPS {
+            break;
+        }
+    }
+    state
+}
+
+pub(crate) fn jump_impulse(
+    broad: &mut BroadPhase,
+    bodies: &[Body],
+    foot: usize,
+    jump: Jump,
+    dt: f64,
+) -> f64 {
+    let base = &bodies[foot];
+    if base.prescribed || base.mass.kg <= 0. || jump.limit == 0. {
+        return jump.limit;
+    }
+    let mut active = vec![false; bodies.len()];
+    active[foot] = true;
+    let mut solver = SmallSteps::default();
+    collect_connected(broad, bodies, &mut active, &mut solver.rows);
+    if solver.rows.is_empty() {
+        return jump.project(base, 0.);
+    }
+
+    // 只试算脚下接触组的反冲。实际接触冲量仍由当刻刚体求解器结算并记录。
+    let mut slots: Vec<_> = solver
+        .rows
+        .iter()
+        .flat_map(|c| [c.pair.a, c.pair.b])
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let local = |i| slots.binary_search(&i).unwrap();
+    let foot = local(foot);
+    for c in &mut solver.rows {
+        c.pair.a = local(c.pair.a);
+        c.pair.b = local(c.pair.b);
+    }
+    let mut trial: Vec<_> = slots.iter().map(|&i| bodies[i].clone()).collect();
+    let arm = jump.point - base.center();
+    let mut impulse = jump.limit;
+    SolverBody::of(base).apply(&mut trial[foot], arm, -DVec3::Z * impulse);
+    let mut local_broad = BroadPhase::default();
+    local_broad.substep_dt = dt / solver.substeps() as f64;
+    for &i in &slots {
+        local_broad.set_local(bodies[i].id, Some(broad.local(i).clone()));
+    }
+    local_broad.sync(&trial, 0.);
+    solver.solve(&mut trial, 0., &mut local_broad, false, &mut Report::Off);
+    let error = jump.deficit(&trial[foot], impulse);
+    if error >= -SOLVER_DELTA_MPS {
+        return impulse;
+    }
+
+    // 轻物体压在重物上时，单点逆质量会严重高估退让。按整组响应估算初值，再校正滑移与分离。
+    let initial = jump.deficit(base, 0.).max(0.);
+    let scale = initial / (initial - error);
+    impulse *= scale;
+    for (body, i) in trial.iter_mut().zip(slots) {
+        body.linear = bodies[i].linear.lerp(body.linear, scale);
+        body.angular = bodies[i].angular.lerp(body.angular, scale);
+    }
+    for c in &mut solver.rows {
+        c.j *= scale;
+        c.friction *= scale;
+    }
+    solve_character_contacts(&mut trial, &mut solver.rows, |trial, state| {
+        let next = jump.project(&trial[foot], impulse);
+        let change = next - impulse;
+        state[foot].apply(&mut trial[foot], arm, -DVec3::Z * change);
+        impulse = next;
+        change.abs() * jump.inverse_mass
+    });
+    impulse
+}
+
 pub(crate) fn settle_character(
     broad: &mut BroadPhase,
     bodies: &mut [Body],
@@ -687,23 +780,13 @@ pub(crate) fn settle_character(
 ) {
     let mut contacts = Vec::new();
     collect_contacts(broad, bodies, &mut contacts);
-    let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
-    let responses: Vec<_> = contacts
-        .iter()
-        .map(|c| ContactResponse::new(c, bodies, &state))
-        .collect();
-    for _ in 0..SOLVER_ITERATIONS {
+    let mut state = solve_character_contacts(bodies, &mut contacts, |bodies, _| {
         let mut delta = 0_f64;
         for c in landings.iter_mut() {
             delta = delta.max(c.solve(player, bodies));
         }
-        for (c, row) in contacts.iter_mut().zip(&responses) {
-            delta = delta.max(c.solve(bodies, &state, row));
-        }
-        if delta < SOLVER_DELTA_MPS {
-            break;
-        }
-    }
+        delta
+    });
     for c in &contacts {
         c.collect_rest(bodies, &mut state);
     }
@@ -795,7 +878,6 @@ fn collect_contacts(broad: &mut BroadPhase, bodies: &[Body], contacts: &mut Vec<
     contact::merge_supports(contacts, bodies, |i| broad.local(i).surface(), None);
 }
 
-#[cfg(test)]
 fn collect_connected(
     broad: &mut BroadPhase,
     bodies: &[Body],

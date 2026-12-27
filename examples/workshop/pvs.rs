@@ -326,6 +326,7 @@ impl EventHandler for Viewer {
 
 #[test]
 fn seeks_reuse_recorded_frames_and_keep_contact_focus() {
+    use crate::logic::{SmallStepConfig, mechanisms::STEP_SECONDS};
     use KeyCode::*;
     use bootstarp_ui::Program;
     use display::Message;
@@ -335,7 +336,15 @@ fn seeks_reuse_recorded_frames_and_keep_contact_focus() {
     let mut player = Player::new(replay(&input).unwrap());
     assert_eq!(player.data.failure, None);
     assert_eq!(player.tick, 1);
-    assert_eq!(player.data.frames[player.tick].contacts.len(), 1);
+    let contacts = &player.data.frames[player.tick].contacts;
+    let substeps = SmallStepConfig::default().substeps;
+    assert_eq!(contacts.len(), substeps);
+    let h = STEP_SECONDS / substeps as f64;
+    for (i, contact) in contacts.iter().enumerate() {
+        assert_eq!((contact.first, contact.second), (2, 1));
+        assert!((i as f64 * h..(i + 1) as f64 * h).contains(&contact.time));
+        assert!(contact.normal_impulse > 0.);
+    }
     player.press(End, false);
     player.press(ArrowRight, false);
     assert_eq!(player.tick, 4200);

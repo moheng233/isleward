@@ -12,12 +12,13 @@ const ELBOW: State = State {
 };
 const HUB: DVec3 = DVec3::new(0.25, 0.25, 0.);
 const TIP: DVec3 = DVec3::new(0.375, -1.625, 0.125);
-const UNPOWERED: Drive = Drive {
+pub(super) const UNPOWERED: Drive = Drive {
     target_speed: 15. * TAU / 60.,
     available_j: 0.,
 };
 
-fn arm(
+pub(super) fn arm(
+    base_id: u64,
     id: u64,
     pivot: DVec3,
     rotation: DQuat,
@@ -38,7 +39,7 @@ fn arm(
     }
     Joint {
         mount: Mount {
-            base_id: if id == 10 { 1 } else { 10 },
+            base_id,
             axis: rotation * DVec3::Z,
             pivot,
             limits: None,
@@ -84,6 +85,7 @@ fn rig_on(deck: Vec<Collider>) -> Ship {
         gravity: -9.81 * DVec3::Z,
     };
     let parent = arm(
+        1,
         10,
         DVec3::new(-31., -4., 17.) * CELL,
         DQuat::from_mat3(&DMat3::from_cols(DVec3::Z, -DVec3::X, -DVec3::Y)).normalize(),
@@ -94,6 +96,7 @@ fn rig_on(deck: Vec<Collider>) -> Ship {
         )),
     );
     let child = arm(
+        10,
         11,
         DVec3::new(-9., 2., 3.) * CELL,
         DQuat::IDENTITY,

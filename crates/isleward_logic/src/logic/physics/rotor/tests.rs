@@ -3,6 +3,7 @@ use crate::part::{PartId, PartType};
 use voxel::{Face, Orientation, Spin};
 
 mod coast;
+mod detached;
 
 fn install(
     world: &mut LogicWorld,

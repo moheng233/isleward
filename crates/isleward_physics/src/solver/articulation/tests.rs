@@ -1,92 +1,306 @@
-use super::{
-    constraints,
-    impact::{Row, Source},
+use super::*;
+use crate::{Collider, DT, Mass, Pose, broad_phase::BroadPhase};
+use glam::DQuat;
+use std::f64::consts::TAU;
+
+const O: DVec3 = DVec3::ZERO;
+const X: DVec3 = DVec3::X;
+const Y: DVec3 = DVec3::Y;
+const Z: DVec3 = DVec3::Z;
+const STAMP: Stamp = Stamp {
+    id: 1,
+    generation: 1,
+    tick: 0,
 };
-use crate::{
-    broad_phase::Pair,
-    solver::{Constraint, SOLVER_DELTA_MPS},
+const OFF: Drive = Drive {
+    target_speed: 0.,
+    available_j: 0.,
 };
-use glam::DVec3;
+
+fn base(prescribed: bool) -> Body {
+    Body {
+        id: 1,
+        pose: Pose::IDENTITY,
+        mass: Mass::cuboid(-DVec3::ONE, DVec3::ONE, 12.),
+        colliders: [].into(),
+        linear: O,
+        angular: O,
+        gravity: O,
+        prescribed,
+        sleeping: false,
+    }
+}
+
+fn joint(axis: DVec3) -> Joint {
+    let half = DVec3::new(1., 1., 0.125);
+    Joint {
+        mount: Mount {
+            base_id: 1,
+            axis,
+            pivot: O,
+            limits: None,
+        },
+        motor: Motor {
+            max_torque: 120.,
+            loss_w_per_nm2: 0.001,
+        },
+        link: Link {
+            id: 2,
+            rest: Pose::IDENTITY,
+            mass: Mass::cuboid(-half, half, 6.),
+            colliders: [Collider::cuboid(-half, half)].into(),
+        },
+    }
+}
+
+#[test]
+fn an_idle_assembly_sleeps_then_restarts_and_releases_its_joint() {
+    let rig = Articulation::new(1, vec![joint(Z)]).unwrap();
+    let initial = State {
+        angle: 0.,
+        speed: 0.,
+    };
+    let mut ship = Ship::mounted(base(true), rig, STAMP, &[(2, initial)]).unwrap();
+    let mut broad = BroadPhase::default();
+    for _ in 0..300 {
+        ship.begin(ship.stamp()).unwrap();
+        advance_mixed(
+            std::slice::from_mut(&mut ship),
+            &[(2, OFF)],
+            &mut [],
+            &mut broad,
+            false,
+        )
+        .unwrap();
+        if ship.members()[0].sleeping {
+            break;
+        }
+    }
+    assert!(ship.members()[0].sleeping);
+    let drive = Drive {
+        target_speed: 5.,
+        available_j: 20.,
+    };
+    ship.begin(ship.stamp()).unwrap();
+    let (out, _) = advance_mixed(
+        std::slice::from_mut(&mut ship),
+        &[(2, drive)],
+        &mut [],
+        &mut broad,
+        false,
+    )
+    .unwrap();
+    assert!(!ship.members()[0].sleeping);
+    assert!(out.axes[0].state.speed > 0. && out.axes[0].consumed_j > 0.);
+    let mut branch = ship.detach(ship.stamp(), 2).unwrap();
+    branch.apply_kicks(&[(2, X, O)]).unwrap();
+    let mut ships = [ship, branch];
+    for s in &mut ships {
+        s.begin(s.stamp()).unwrap();
+    }
+    advance_mixed(&mut ships, &[], &mut [], &mut broad, false).unwrap();
+    assert!((ships[1].hull().center().x - DT).abs() < 1e-10);
+}
+
+#[test]
+fn a_slow_motor_keeps_turning_beyond_the_sleep_timeout() {
+    let rig = Articulation::new(1, vec![joint(Z)]).unwrap();
+    let initial = State {
+        angle: 0.,
+        speed: 0.,
+    };
+    let mut ship = Ship::mounted(base(true), rig, STAMP, &[(2, initial)]).unwrap();
+    let mut broad = BroadPhase::default();
+    let drive = Drive {
+        target_speed: 0.01,
+        available_j: 20.,
+    };
+    for tick in 1..=120 {
+        ship.begin(ship.stamp()).unwrap();
+        let (out, _) = advance_mixed(
+            std::slice::from_mut(&mut ship),
+            &[(2, drive)],
+            &mut [],
+            &mut broad,
+            false,
+        )
+        .unwrap();
+        let state = out.axes[0].state;
+        assert!(!ship.members()[0].sleeping, "tick={tick}");
+        let target = tick as f64 * DT * drive.target_speed;
+        assert!(
+            (state.angle - target).abs() < drive.target_speed * DT,
+            "{state:?}"
+        );
+    }
+}
+
+#[test]
+fn continuous_angle_survives_reversal_and_stops_at_both_limits() {
+    let mut j = joint(-Y);
+    j.link.rest.rotation = DQuat::from_rotation_arc(Z, -Y);
+    let center = 7. * TAU;
+    j.mount.limits = Some([center - 0.04, center + 0.04]);
+    let mut rig = Revolute::new(j.mount, j.link, j.motor).unwrap();
+    let mut state = State {
+        angle: center,
+        speed: 0.,
+    };
+    let mut hull = base(true);
+    hull.pose.rotation = DQuat::from_rotation_x(0.35);
+    hull.linear = 2. * X;
+    for direction in [1., -1., 1.] {
+        let mut stopped = false;
+        let drive = Drive {
+            target_speed: direction * 4.,
+            available_j: 1.,
+        };
+        for _ in 0..30 {
+            let step = rig.step(&hull, state, O, drive).unwrap();
+            assert!((step.state.angle - center).abs() <= 0.04000001);
+            assert!(step.motor_impulse.abs() <= 120. * DT);
+            assert!((0.0..=drive.available_j).contains(&step.energy.consumed_j));
+            assert!(step.energy.loss_j <= step.energy.consumed_j);
+            assert!((step.member.center() - hull.linear * DT).length() < 1e-8);
+            state = step.state;
+            if let Some(crate::solver::revolute::Stop::Limit { .. }) = step.stop {
+                assert!((state.angle - center) * direction > 0.039, "{state:?}");
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "{direction} {state:?}");
+    }
+}
+
+#[test]
+fn per_member_gravity_and_projected_velocity_do_not_reapply_the_next_tick() {
+    let rig = Articulation::new(1, vec![joint(Z)]).unwrap();
+    let mut ship = Ship::mounted(
+        base(true),
+        rig,
+        STAMP,
+        &[(
+            2,
+            State {
+                angle: 0.,
+                speed: 0.,
+            },
+        )],
+    )
+    .unwrap();
+    ship.begin(STAMP).unwrap();
+    ship.set_gravity(2, -9.81 * Z).unwrap();
+    assert_eq!(ship.hull().gravity, O);
+    assert!(ship.set_gravity(7, O).is_err());
+    ship.apply_kicks(&[(2, O, Z)]).unwrap();
+    let first = ship.advance(&[(2, OFF)]).unwrap();
+    assert!((first.axes[0].bearing.linear + 6. * 9.81 * DT * Z).length() < 1e-8);
+    assert!((first.axes[0].state.speed - 1.).abs() < 1e-8);
+    ship.begin(ship.stamp()).unwrap();
+    ship.set_gravity(2, O).unwrap();
+    let second = ship.advance(&[(2, OFF)]).unwrap();
+    assert!((second.axes[0].state.speed - 1.).abs() < 1e-8);
+    assert!(second.axes[0].bearing.linear.length() < 1e-8);
+    assert_eq!(second.axes[0].consumed_j, 0.);
+}
+
+#[test]
+fn momentum_shift_matches_independent_endpoint_momenta_on_skew_axes() {
+    let axis = DVec3::new(2., 1., -3.).normalize();
+    let mut j = joint(axis);
+    j.link.rest.rotation = DQuat::from_rotation_arc(Z, axis);
+    let mut hull = base(false);
+    hull.pose.rotation = DQuat::from_rotation_y(0.35);
+    let axis = hull.pose.rotation * axis;
+    let rig = Articulation::new(1, vec![j]).unwrap();
+    let mut ship = Ship::new(
+        hull,
+        rig,
+        STAMP,
+        &[(
+            2,
+            State {
+                angle: 0.,
+                speed: 0.,
+            },
+        )],
+    )
+    .unwrap();
+    ship.begin(STAMP).unwrap();
+    let step = ship
+        .advance(&[(
+            2,
+            Drive {
+                target_speed: 15.,
+                available_j: 10.,
+            },
+        )])
+        .unwrap();
+    let momentum = |b: &Body| {
+        let q = b.pose.rotation;
+        q * (b.mass.inertia * (q.conjugate() * b.angular))
+    };
+    let p = momentum(ship.hull());
+    let q = momentum(&ship.members()[0]);
+    assert!((p + q).length() < 1e-10, "{p:?} {q:?}");
+    assert!((p + 120. * DT * axis).length() < 1e-9, "{p:?}");
+    assert!((p - step.on_root.angular).length() < 1e-10);
+    assert!(ship.pending().is_none());
+    let stamp = ship.stamp();
+    let branch = ship.detach(stamp, 2).unwrap();
+    assert!(ship.begin(ship.stamp()).unwrap().is_none());
+    assert_eq!(momentum(ship.hull()), p);
+    assert_eq!(momentum(branch.hull()), q);
+}
 
 #[test]
 fn a_sliding_crate_on_a_turning_plate_retains_the_microslip_direction() {
-    // 斜抛 2 格箱第 107 刻，盘轴、箱体平移和自旋三个分量几乎抵消。
-    let before = [
-        1.6162342312638054,
-        -0.09728242967303055,
-        0.07652579701205178,
-        -0.045826046487444067,
-        0.5077825495751354,
-        -0.06632038727094995,
-        1.5089556146978527,
-    ];
-    let center_to_edge = DVec3::new(
-        0.07065748885361378,
-        -0.1620198081795982,
-        -0.12502840087895106,
-    );
-    let point = DVec3::new(0.14345137906845107, -0.10614319849079185, 0.);
-    let jac = vec![
-        point.cross(DVec3::Z),
-        DVec3::X,
-        DVec3::Y,
-        DVec3::Z,
-        DVec3::X.cross(center_to_edge),
-        DVec3::Y.cross(center_to_edge),
-        DVec3::Z.cross(center_to_edge),
-    ];
-    let response = vec![
-        DVec3::new(-0.09250266830176242, -0.12501635077965437, 0.),
-        0.064 * DVec3::X,
-        0.064 * DVec3::Y,
-        0.064 * DVec3::Z,
-        DVec3::new(
-            1.0415054125729432e-17,
-            0.7681744950002748,
-            -0.9954497014554508,
-        ),
-        DVec3::new(
-            -0.7681744950002746,
-            -1.0410535660840552e-17,
-            -0.43411961151660267,
-        ),
-        DVec3::new(
-            0.9954497014554508,
-            0.4341196115166028,
-            -4.5184648888786895e-21,
-        ),
-    ];
-    let contact = Source::Face(Constraint {
-        pair: Pair {
-            a: 1,
-            b: 2,
-            ca: 0,
-            cb: 0,
-        },
-        point,
-        normal: DVec3::Z,
-        depth: 0.,
-        j: 0.,
-        friction: DVec3::ZERO,
-        steady: false,
-    });
-    let mut rows = [Row::coupled(contact, jac, DVec3::Z, response, DVec3::ZERO).unwrap()];
-    let mut after = before;
-    constraints::solve(&mut rows, &mut after, &before).unwrap();
-    let row = &rows[0];
-    let v = row.velocity(&after);
-    assert!(v.z.abs() <= SOLVER_DELTA_MPS && v.x > 0. && v.y < 0.);
-    let slip = v.truncate();
-    assert!(slip.length() > 1e-6 && row.pressure > 0.);
-    assert!(
-        (row.shear.truncate() + 0.65 * row.pressure * slip.normalize()).length()
-            <= SOLVER_DELTA_MPS
-    );
-    let impulse = row.shear + row.normal * row.pressure;
-    assert!(impulse.dot(row.velocity(&before) + v) < 0.);
-    let mut replay = before;
-    row.apply(&mut replay, impulse);
-    for (a, b) in after.into_iter().zip(replay) {
-        assert!((a - b).abs() <= SOLVER_DELTA_MPS);
+    let rig = Articulation::new(1, vec![joint(Z)]).unwrap();
+    let speed = 1.6162342312638054;
+    let mut table =
+        Ship::mounted(base(true), rig, STAMP, &[(2, State { angle: 0., speed })]).unwrap();
+    table.begin(STAMP).unwrap();
+    let half = DVec3::splat(0.125);
+    let mut cargo = base(false);
+    cargo.id = 3;
+    cargo.mass = Mass::cuboid(-half, half, 15.625);
+    cargo.colliders = [Collider::cuboid(-half, half)].into();
+    cargo.pose.translation = DVec3::new(0.14345137906845107, -0.10614319849079185, 0.25);
+    cargo.angular = speed * Z;
+    let slip = DVec3::new(1e-4, -1e-4, 0.);
+    cargo.linear = cargo.angular.cross(cargo.center()) + slip;
+    cargo.gravity = -9.81 * Z;
+    let before = cargo.linear;
+    let (step, events) = advance_mixed(
+        std::slice::from_mut(&mut table),
+        &[(2, OFF)],
+        std::slice::from_mut(&mut cargo),
+        &mut BroadPhase::default(),
+        true,
+    )
+    .unwrap();
+    assert!(!step.contacts.is_empty());
+    assert!(!events.truncated);
+    let observed: f64 = events
+        .events
+        .iter()
+        .chain(&events.final_contacts)
+        .map(|c| c.normal_impulse)
+        .sum();
+    let delivered: f64 = step.contacts.iter().map(|c| c.normal_impulse).sum();
+    assert!((observed - delivered).abs() < 1e-10);
+    let mut impulse = O;
+    for c in &step.contacts {
+        let sign = if c.second == cargo.id { 1. } else { -1. };
+        impulse += sign * (c.normal_impulse * c.normal + c.friction_impulse);
     }
+    assert!(impulse.z > 0. && impulse.dot(slip) < 0., "{impulse:?}");
+    assert!((impulse + step.roots[0].external.linear).length() < 1e-10);
+    let replay = before + DT * cargo.gravity + impulse / cargo.mass.kg;
+    assert!(
+        (cargo.linear - replay).length() < 1e-9,
+        "{:?} {replay:?}",
+        cargo.linear
+    );
 }

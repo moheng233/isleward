@@ -146,6 +146,47 @@ fn replay(
 }
 
 #[test]
+fn live_motors_publish_power_and_reverse_without_rebuilding_the_assembly() {
+    let (mut world, axes) = assemble(20, ARMS, [-48..48, -48..16], -IVec3::Z);
+    let mut energy = axes.map(|r| rotor(&world, r.base).energy_j);
+    for (powered, targets) in [(true, [15, -15]), (true, [-15, 15]), (false, [15, 15])] {
+        let mut moved = [false; 2];
+        let initial = energy;
+        for tick in 0..180 {
+            let orders = axes
+                .into_iter()
+                .zip(targets)
+                .filter(|_| tick == 0)
+                .map(|(axis, target)| drive(axis, powered, target));
+            let report = world.step_commands(orders).unwrap();
+            assert_eq!(report.accepted.len(), if tick == 0 { 2 } else { 0 });
+            assert!(report.accepted.iter().all(Result::is_ok));
+            for (i, axis) in axes.iter().enumerate() {
+                let state = rotor(&world, axis.base);
+                assert_eq!((state.key, state.head), (axis.key, axis.head));
+                assert_eq!((state.powered, state.target_rpm), (powered, targets[i]));
+                assert!((0.0..=1800.).contains(&state.power_w));
+                assert!(state.load_n.is_finite() && state.load_n >= 0.);
+                near(state.energy_j, energy[i] + DT * state.power_w);
+                energy[i] = state.energy_j;
+                moved[i] |= state.rpm * f64::from(targets[i]) > 0.;
+            }
+        }
+        if powered {
+            assert_eq!(moved, [true; 2]);
+            assert!(
+                energy
+                    .into_iter()
+                    .zip(initial)
+                    .all(|(end, start)| end > start)
+            );
+        } else {
+            assert_eq!(energy, initial);
+        }
+    }
+}
+
+#[test]
 fn two_horizontal_rotors_carry_offset_steel_arms_above_and_against_the_deck() {
     let mut failures = Vec::new();
     for height in [6, 8, 20] {

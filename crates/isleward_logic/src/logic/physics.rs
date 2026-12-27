@@ -339,9 +339,6 @@ impl LogicWorld {
 
     #[cfg(feature = "test-support")]
     pub fn small_step_stats(&self) -> Option<SmallStepStats> {
-        if !self.physics.shafts.is_empty() {
-            return None;
-        }
         if self
             .physics
             .contact_source_tick
@@ -357,10 +354,7 @@ impl LogicWorld {
 
     #[cfg(feature = "test-support")]
     pub fn small_step_impulses(&self) -> Option<&[solver::ContactDiagnostic]> {
-        self.physics
-            .shafts
-            .is_empty()
-            .then(|| self.physics.small_steps.impulses())
+        Some(self.physics.small_steps.impulses())
     }
 
     pub fn set_task_executor(&mut self, executor: bootstarp_tasks::TaskExecutor) {
@@ -540,7 +534,7 @@ impl LogicWorld {
                 body
             })
             .collect();
-        self.receive_shafts(&mut bodies)?;
+        self.receive_shafts(&bodies)?;
         let actions = self.physics.tractor.resolve(self, &mut bodies);
         if actions.lock_changed {
             self.physics.balanced = false;

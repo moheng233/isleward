@@ -351,7 +351,7 @@ fn main() -> Result<(), String> {
     drop(source);
     world.set_contact_debug(capture);
     println!(
-        "solver small_steps substeps={} iterations={} warm_start={} prediction_m={} retention_m={} contact_arc_m={}",
+        "solver rapier3d-f64 substeps={} iterations={} warm_start={} prediction_m={} debug_retention_m={} allowed_linear_error_m={}",
         solver.substeps,
         solver.iterations,
         solver.warm_start,
@@ -418,21 +418,15 @@ fn main() -> Result<(), String> {
         if t >= last {
             times.push(ns);
         }
-        let stats = world.small_step_stats().ok_or("缺少小步求解统计")?;
+        let stats = world.small_step_stats().ok_or("缺少 Rapier 求解统计")?;
         println!(
-            "small_steps {t} reused_balance={} contacts={} solves={} warm_rows={} cached_rows={} impacts={} boundaries={} repeat_boundaries={} deferred={} sweeps={} refined_groups={} residual_groups={} max_penetration_m={} max_normal_error_mps={}",
-            stats.reused_balance as u8,
+            "rapier {t} contacts={} solves={} impacts={} substeps={} active_body_steps={} ccd_passes={} max_penetration_m={} max_normal_error_mps={}",
             stats.contacts,
             stats.solves,
-            stats.warm_rows,
-            stats.cached_rows,
             stats.impacts,
             stats.boundaries,
-            stats.repeat_boundaries,
-            stats.deferred,
+            stats.active_body_steps,
             stats.sweeps,
-            stats.refined_groups,
-            stats.residual_groups,
             stats.max_penetration_m,
             stats.max_normal_error_mps
         );

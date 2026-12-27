@@ -341,12 +341,9 @@ impl Actions {
             player.velocity,
             DT,
         );
-        if !world.physics.rotors.connected(hold.target) && world.physics.small_steps.substeps() > 1
-        {
-            // 预付整刻的抗重力会在第一子步产生额外上升速度。
-            body.linear -= compensation * DT;
-            body.gravity += compensation;
-        }
+        // 抗重力随物理子步施加，避免抓取时预付整刻的上升速度。
+        body.linear -= compensation * DT;
+        body.gravity += compensation;
         Some(Applied {
             hold,
             slot,

@@ -1,16 +1,16 @@
-use super::{
-    Body, BroadPhase, Constraint, ContactDiagnostic, DVec3, Pose, Report, SolveDiagnostic,
-    events::Events,
-};
+use super::{Body, BroadPhase, ContactDiagnostic, DVec3, Pose, Report, SolveDiagnostic};
 
 #[cfg(feature = "bench-narrow")]
-pub fn sweep_limit(bodies: &[Body], pairs: &[super::Pair], horizon: f64) -> f64 {
+pub fn sweep_limit(bodies: &[Body], pairs: &[crate::broad_phase::Pair], horizon: f64) -> f64 {
     pairs.iter().fold(horizon, |limit, p| {
         let (a, b) = (&bodies[p.a], &bodies[p.b]);
-        // 每一对都扫完整时窗，不能用先前对的到期时刻截短后续工作。
-        let safe = super::safe_interval(a, &a.colliders[p.ca], b, &b.colliders[p.cb], horizon);
-        assert!(safe.is_finite() && safe > 0.);
-        limit.min(safe)
+        limit.min(super::rapier::safe_interval(
+            a,
+            &a.colliders[p.ca],
+            b,
+            &b.colliders[p.cb],
+            horizon,
+        ))
     })
 }
 
@@ -89,29 +89,6 @@ pub struct Substep {
     pub sweep_pairs: Vec<[(u64, usize); 2]>,
 }
 
-impl Substep {
-    pub(super) fn seeded(&mut self, contacts: &[Constraint], bodies: &[Body]) {
-        self.rows.extend(contacts.iter().map(|c| {
-            let p = c.pair;
-            ContactRow {
-                leaves: [p.ca, p.cb],
-                centers: [bodies[p.a].center(), bodies[p.b].center()],
-                seed_normal: c.j,
-                seed_friction: c.friction,
-                net: c.diagnostic(bodies, self.time),
-            }
-        }));
-    }
-
-    pub(super) fn finish_solve(&mut self, contacts: &[Constraint], bodies: &[Body]) {
-        self.solved = Motion::snapshot(bodies);
-        let offset = self.rows.len() - contacts.len();
-        for (row, c) in self.rows[offset..].iter_mut().zip(contacts) {
-            row.net = c.diagnostic(bodies, self.time);
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SleepProjection {
     pub id: u64,
@@ -127,38 +104,22 @@ pub struct StepAudit {
     pub substeps: Vec<Substep>,
 }
 
-impl SolveDiagnostic {
-    pub(super) fn cached(time: f64, rows: usize) -> Self {
-        Self {
-            time,
-            constraints: rows,
-            warm_rows: rows,
-            iterations: 0,
-            stopped_by_delta: true,
-            last_delta_mps: 0.,
-            max_normal_error_mps: 0.,
-        }
-    }
-}
-
 impl Report<'_> {
-    pub(super) fn arrival(&mut self) -> Option<&mut Substep> {
-        if let Self::Audit(log) = self {
-            log.substeps.push(Substep::default());
-            return log.substeps.last_mut();
-        }
-        None
-    }
-
     pub(super) fn begin(&mut self, time: f64, external_dt: f64, bodies: &[Body]) {
         if let Self::Audit(log) = self {
-            if log.substeps.last().is_none_or(|s| !s.before.is_empty()) {
-                log.substeps.push(Substep::default());
+            let mut before = Motion::snapshot(bodies);
+            // 对账采用子步起点的力臂，把 Rapier 在迭代中分摊的外力合成一个自由速度增量。
+            for (m, b) in before.iter_mut().zip(bodies) {
+                if !b.prescribed && !b.sleeping {
+                    m.linear += b.gravity * external_dt;
+                }
             }
-            let sample = log.substeps.last_mut().unwrap();
-            sample.time = time;
-            sample.external_dt = external_dt;
-            sample.before = Motion::snapshot(bodies);
+            log.substeps.push(Substep {
+                time,
+                external_dt,
+                before,
+                ..Default::default()
+            });
         }
     }
 
@@ -169,24 +130,35 @@ impl Report<'_> {
         }
     }
 
-    pub(super) fn finish(&mut self, bodies: &[Body], paths: &[Body]) {
+    pub(super) fn finish(&mut self, bodies: &[Body]) {
         if let Some(s) = self.sample() {
-            if s.solved.is_empty() {
-                s.solved = Motion::snapshot(bodies);
+            for (&start, b) in s.before.iter().zip(bodies) {
+                s.solved.push(Motion {
+                    linear: b.linear,
+                    angular: b.angular,
+                    sleeping: b.sleeping,
+                    ..start
+                });
+                if s.external_dt > 0. {
+                    let delta = b.pose.rotation * start.pose.rotation.conjugate();
+                    // glam 的 to_scaled_axis 会丢弃小于 1e-8 的向量部。
+                    let axis = delta.xyz() * delta.w.signum();
+                    let sin = axis.length();
+                    let angle_scale = if sin == 0. {
+                        2.
+                    } else {
+                        2. * sin.atan2(delta.w.abs()) / sin
+                    };
+                    s.path.push(Motion {
+                        linear: (b.center() - start.center) / s.external_dt,
+                        angular: axis * (angle_scale / s.external_dt),
+                        ..start
+                    });
+                }
+                s.balanced.push(b.sleeping);
             }
-            s.after = Motion::snapshot(bodies);
-            s.path = Motion::snapshot(paths);
+            s.after = s.solved.clone();
         }
-    }
-
-    pub(super) fn idle(&mut self, time: f64, h: f64, bodies: &[Body]) {
-        self.begin(time, h, bodies);
-        if let Some(s) = self.sample() {
-            for (state, b) in s.before.iter_mut().zip(bodies) {
-                state.linear = b.linear_after_gravity(h);
-            }
-        }
-        self.finish(bodies, bodies);
     }
 
     pub(super) fn convergence(&mut self, values: SolveDiagnostic) {
@@ -200,13 +172,7 @@ impl BroadPhase {
     pub fn step_with_audit(&mut self, bodies: &mut [Body], dt: f64) -> Result<StepAudit, String> {
         let mut audit = StepAudit::default();
         self.with_solver(|solver, broad| {
-            solver.step_tracking(
-                broad,
-                bodies,
-                dt,
-                &mut Events::default(),
-                &mut Report::Audit(&mut audit),
-            )
+            solver.step_tracking(broad, bodies, dt, &mut Report::Audit(&mut audit))
         })?;
         Ok(audit)
     }

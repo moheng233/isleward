@@ -736,6 +736,87 @@ fn jumping_on_an_overhang_allows_rotation_about_the_deck_edge() {
 }
 
 #[test]
+fn launch_uses_both_bearings_but_not_a_side_wall_or_a_gap() {
+    let left = box_body(
+        1,
+        DVec3::new(-0.5, -0.5, -1.),
+        DVec3::new(-0.25, 0.5, 0.),
+        0.,
+        true,
+    );
+    let mut right = left.clone();
+    right.id = 2;
+    right.pose.translation.x = 0.75;
+    let wall = box_body(
+        3,
+        DVec3::new(0.5, -0.5, 0.),
+        DVec3::new(1., 0.5, 1.),
+        0.,
+        true,
+    );
+    let mut bodies = [left, right, wall, jump_platform(4, 120.)];
+    let mut broad = BroadPhase::default();
+    broad.sync(&bodies, 0.);
+    let recoil = |broad: &BroadPhase, bodies: &[Body]| {
+        bearing::reaction(broad, bodies, 3, DVec3::Z)
+            .unwrap()
+            .inverse_mass()
+    };
+    assert_eq!(recoil(&broad, &bodies), 0.);
+    for leg in &mut bodies[..2] {
+        leg.pose.translation.z = -0.001;
+    }
+    broad.sync(&bodies, 0.);
+    assert!((recoil(&broad, &bodies) - 1. / 120.).abs() < 1e-12);
+}
+
+#[test]
+fn landing_reacts_only_on_the_body_touched_by_the_capsule() {
+    let mut bodies = [jump_platform(1, 40.), jump_platform(2, 120.)];
+    bodies[1].pose.translation.z = 1.;
+    let mut actor = Character::new(DVec3::Z * 2.);
+    actor.velocity.z = -2.;
+    let momentum = actor.mass * actor.velocity;
+    actor.finish(&mut bodies).unwrap();
+    assert_eq!(actor.support.unwrap().body, 2);
+    assert_eq!(bodies[0].linear, DVec3::ZERO);
+    assert_eq!(bodies[0].angular, DVec3::ZERO);
+    assert_eq!(bodies[1].pose.translation, DVec3::Z);
+    let after = actor.mass * actor.velocity + bodies[1].mass.kg * bodies[1].linear;
+    assert!(after.abs_diff_eq(momentum, 1e-10));
+    assert!(actor.velocity.abs_diff_eq(bodies[1].linear, 1e-10));
+}
+
+#[test]
+fn resting_load_reaches_rapier_before_the_step_and_stops_when_the_floor_is_removed() {
+    let gravity = DVec3::NEG_Z * 9.8;
+    let mut top = jump_platform(2, 120.);
+    top.gravity = gravity;
+    let mut bodies = [floor(), top];
+    let mut actor = Character::new(DVec3::Z);
+    actor.support = Some(Support {
+        body: 2,
+        point: DVec3::Z,
+        normal: DVec3::Z,
+    });
+    actor.support_load = 1.;
+    actor
+        .step(&mut bodies, Control::default(), gravity, crate::DT)
+        .unwrap();
+    assert!(actor.velocity.length() < 1e-10);
+    assert!(actor.support.is_some());
+    let load = actor.mass * gravity * crate::DT;
+    assert!((bodies[1].linear * bodies[1].mass.kg).abs_diff_eq(load, 1e-10));
+    assert_eq!(bodies[0].linear, DVec3::ZERO);
+    bodies[1].linear = DVec3::ZERO;
+    actor
+        .step(&mut bodies[1..], Control::default(), gravity, crate::DT)
+        .unwrap();
+    assert!(actor.support.is_none());
+    assert!(actor.velocity.abs_diff_eq(gravity * crate::DT, 1e-10));
+}
+
+#[test]
 fn jumping_off_rotating_platform_inherits_tangential_velocity_once() {
     let mut c = Character::new(DVec3::new(0.8, 0.0, 0.0));
     let mut platform = box_body(

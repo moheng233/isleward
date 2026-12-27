@@ -21,77 +21,6 @@ fn load() -> [Body; 2] {
 }
 
 #[test]
-fn sliding_exit_requires_consistent_motion_at_every_contact() {
-    let mut pair = load();
-    let mut engine = SmallSteps::default();
-    let mut broad = BroadPhase::default();
-    broad.substep_dt = DT / engine.substeps() as f64;
-    super::collect_contacts(&mut broad, &pair, &mut engine.rows);
-    engine.solve(&mut pair, 0., &mut broad, true, &mut super::Report::Off);
-    let group = [0, 1];
-    let friction = -DVec3::X * super::FRICTION;
-    for i in group {
-        engine.rows[i].j = 1.;
-        engine.rows[i].friction = friction;
-    }
-    assert!(!engine.sliding_converged(&group, &pair));
-    pair[1].linear = DVec3::X;
-    assert!(engine.sliding_converged(&group, &pair));
-    let mobile = [cube(1, -DVec3::Z, 100., DVec3::ZERO), pair[1].clone()];
-    assert!(!engine.sliding_converged(&group, &mobile));
-    for invalid in [-friction, 0.5 * friction, DVec3::Y * super::FRICTION] {
-        engine.rows[1].friction = invalid;
-        assert!(!engine.sliding_converged(&group, &pair));
-    }
-    engine.rows[1].friction = friction;
-    let pivot = engine.rows[0].point;
-    let arm = engine.rows[1].point - pivot;
-    let spin = arm.cross(DVec3::Z);
-    let moving = &mut pair[1];
-    moving.angular = spin;
-    moving.linear = DVec3::X - spin.cross(pivot - moving.center());
-    assert!(!engine.sliding_converged(&group, &pair));
-    engine.rows[1].j = 0.;
-    engine.rows[1].friction = DVec3::ZERO;
-    assert!(engine.sliding_converged(&group, &pair));
-    pair[1].angular = -spin;
-    pair[1].linear = DVec3::X + spin.cross(pivot - pair[1].center());
-    assert!(!engine.sliding_converged(&group, &pair));
-}
-
-#[test]
-fn sliding_base_does_not_relax_a_coupled_support() {
-    let [base, lower] = load();
-    let mut bodies = [base, lower, cube(3, DVec3::Z, 100., -9.81 * DVec3::Z)];
-    let mut engine = SmallSteps::default();
-    let mut broad = BroadPhase::default();
-    broad.substep_dt = DT / engine.substeps() as f64;
-    super::collect_contacts(&mut broad, &bodies, &mut engine.rows);
-    engine.solve(&mut bodies, 0., &mut broad, true, &mut super::Report::Off);
-    let group: Vec<_> = (0..engine.rows.len()).collect();
-    for c in &mut engine.rows {
-        c.j = 1.;
-        c.friction = -DVec3::X * super::FRICTION;
-    }
-    bodies[1].linear = DVec3::X;
-    bodies[2].linear = 2. * DVec3::X;
-    assert!(!engine.sliding_converged(&group, &bodies));
-    bodies[2].linear = bodies[1].linear;
-    for c in &mut engine.rows {
-        if c.pair.b == 2 {
-            c.friction = DVec3::ZERO;
-        }
-    }
-    assert!(!engine.sliding_converged(&group, &bodies));
-    for c in &mut engine.rows {
-        if c.pair.b == 2 {
-            c.j = 0.;
-        }
-    }
-    assert!(engine.sliding_converged(&group, &bodies));
-}
-
-#[test]
 fn empty_and_prescribed_scenes_expire_old_supports() {
     let mut bp = BroadPhase::default();
     let mut engine = SmallSteps::new(SmallStepConfig::default()).unwrap();
@@ -539,7 +468,11 @@ fn redirected_hit_reaches_a_sleeping_stack_outside_the_initial_neighbourhood() {
     );
     assert_eq!(broad.island_stats().isolated_substeps, 1);
     bodies[4].linear.z = -60.;
-    let mut reference = engine.trial();
+    let mut reference = SmallSteps::new(SmallStepConfig {
+        substeps: 1,
+        ..Default::default()
+    })
+    .unwrap();
     let mut full = BroadPhase::default();
     let mut expected = bodies.clone();
     reference.step(&mut full, &mut expected, DT).unwrap();
@@ -656,13 +589,7 @@ fn redirected_compound_reaches_a_wall_outside_the_initial_candidate_set() {
     bodies[0].linear.x = 80.;
     let mut engine = SmallSteps::default();
     let mut bp = BroadPhase::default();
-    let (pairs, _) = bp.nearby_pairs(
-        &bodies,
-        SmallStepConfig::default().prediction_m,
-        DT / 4.,
-        &mut Vec::new(),
-        false,
-    );
+    let pairs = bp.pairs(&bodies, DT / 4.);
     assert!(pairs.iter().all(|p| p.b != 2));
     engine.step(&mut bp, &mut bodies, DT).unwrap();
     let second = engine.impulses().iter().find(|c| c.second == 3).unwrap();

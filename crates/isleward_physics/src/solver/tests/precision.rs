@@ -2,113 +2,6 @@ use super::*;
 use crate::{DT, Mass};
 
 #[test]
-fn coincident_ridge_rows_preserve_motion_and_resultant_impulse() {
-    let solve = |split: bool, reverse: bool| {
-        let mut load = body(
-            2,
-            DVec3::new(0.22305863361951522, 3.086904864382327, 0.5074352801814296),
-            974.21875,
-            DVec3::ZERO,
-        );
-        load.mass.inertia = DMat3::from_cols(
-            DVec3::new(
-                99.96126608808802,
-                1.7763568394002505e-14,
-                3.257116798494053e-14,
-            ),
-            DVec3::new(
-                1.7763568394002505e-14,
-                149.9545336215761,
-                0.25586309486516634,
-            ),
-            DVec3::new(
-                3.257116798494053e-14,
-                0.25586309486516634,
-                142.67437569567633,
-            ),
-        );
-        load.pose.rotation = DQuat::from_xyzw(
-            0.21535176640522857,
-            0.012141673827139553,
-            0.10389236070362315,
-            0.970918417710907,
-        );
-        load.linear = DVec3::new(
-            -0.008618024728184221,
-            0.10666886866851168,
-            -0.05243001110897746,
-        );
-        load.angular = DVec3::new(
-            -0.266868210589603,
-            -0.04779885785674102,
-            -0.06263982373237133,
-        );
-        let mut bodies = [body(1, DVec3::ZERO, 0., DVec3::ZERO), load];
-        let ridge = (
-            DVec3::new(0.6524045247405219, 3.499999999075431, 0.25000000194640326),
-            DVec3::new(0., -0.4290670935010132, 0.903272621789564),
-        );
-        let floor = (
-            DVec3::new(
-                -0.21882500312608555,
-                2.8112945755479473,
-                1.250102119043639e-9,
-            ),
-            DVec3::Z,
-        );
-        let mut rows: Vec<_> = [ridge, floor, ridge]
-            .into_iter()
-            .take(2 + usize::from(split))
-            .enumerate()
-            .map(|(ca, (point, normal))| Constraint {
-                pair: Pair {
-                    a: 0,
-                    b: 1,
-                    ca,
-                    cb: 0,
-                },
-                point,
-                normal,
-                depth: 0.,
-                j: 0.,
-                friction: DVec3::ZERO,
-                steady: false,
-            })
-            .collect();
-        if reverse {
-            rows.reverse();
-        }
-        let mut broad = BroadPhase::default();
-        broad.sync(&bodies, 0.);
-        let mut solver = SmallSteps::default();
-        solver.rows = rows;
-        solver.solve(&mut bodies, 0., &mut broad, false, &mut Report::Off);
-        let rows = solver.rows;
-        let mut impulses = [DVec3::ZERO; 2];
-        for row in rows {
-            let v = bodies[1].velocity_at(row.point);
-            assert!(row.j >= 0. && row.friction.length() <= FRICTION * row.j + 1e-12);
-            assert!(
-                row.normal_error_mps(&bodies) < 1e-10,
-                "split={split} v={v:?}"
-            );
-            impulses[usize::from(row.normal == DVec3::Z)] += row.normal * row.j + row.friction;
-        }
-        (bodies[1].linear, bodies[1].angular, impulses)
-    };
-    let (v, w, j) = solve(false, false);
-    for reverse in [false, true] {
-        for split in [false, true] {
-            let (linear, angular, impulses) = solve(split, reverse);
-            assert!(v.distance(linear) < 1e-10 && w.distance(angular) < 1e-10);
-            for (expected, actual) in j.into_iter().zip(impulses) {
-                assert!(expected.distance(actual) < 1e-8);
-            }
-        }
-    }
-}
-
-#[test]
 fn spin_about_the_contact_normal_does_not_advance_the_impact() {
     let gap = 0.0263625;
     let speed = 3.1635;
@@ -223,81 +116,6 @@ fn rolling_edge_reaches_both_endpoints_before_the_inelastic_solve() {
                 assert!(
                     (0.0..=RIGID_CONTACT_M).contains(&z),
                     "{horizon} {t} {y} {z}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn approaching_parallel_edges_share_the_midpoint_of_their_witnesses() {
-    let cube = Collider::cuboid(DVec3::splat(-0.5), DVec3::splat(0.5));
-    let angle: f64 = 0.27;
-    let (sin, cos) = angle.sin_cos();
-    for gap in [0., 8e-9] {
-        let side = |sign: f64| {
-            Shape::new(
-                Pose {
-                    translation: -sign * 0.5 * (cos + sin + gap) * DVec3::X,
-                    rotation: DQuat::from_rotation_y(sign * angle),
-                },
-                &cube,
-            )
-        };
-        let (left, right) = (side(1.), side(-1.));
-        for (a, b) in [(&left, &right), (&right, &left)] {
-            let plane = contact::contact_plane(a, b, DVec3::ZERO);
-            let points = manifold(a, b, &plane);
-            assert_eq!(points.len(), 2, "{points:?}");
-            for y in [-0.5, 0.5] {
-                let expected = DVec3::new(0., y, 0.5 * (cos - sin));
-                assert!(
-                    points.iter().any(|p| p.point.abs_diff_eq(expected, 1e-12)),
-                    "{points:?}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn nearly_vertical_side_does_not_clip_the_deeper_support_endpoint() {
-    let base = Collider::cuboid(DVec3::new(-32., -32., -0.5), DVec3::new(32., 32., 0.));
-    let load = Collider::cuboid(DVec3::new(-0.75, -0.5, 0.), DVec3::new(0.75, 0.5, 0.625));
-    let rotation = DQuat::from_xyzw(
-        1.7086598323412775e-10,
-        -3.969938608212307e-6,
-        4.792682602168208e-9,
-        0.9999999999921199,
-    );
-    let offset = DVec3::new(-2.73766418708e-5, 3.724e-11, 5.9547309364e-6);
-    for t in [DVec3::ZERO, DVec3::new(1.05, -1.4, 0.525)] {
-        let a = Shape::new(
-            Pose {
-                translation: t,
-                ..Pose::IDENTITY
-            },
-            &base,
-        );
-        let pose = Pose {
-            rotation,
-            translation: t + offset,
-        };
-        let b = Shape::new(pose, &load);
-        for (a, b) in [(&a, &b), (&b, &a)] {
-            let plane = contact::contact_plane(a, b, DVec3::ZERO);
-            let points = manifold(a, b, &plane);
-            assert_eq!(points.len(), 2, "{points:?}");
-            for y in [-0.5, 0.5] {
-                let p = pose.point(DVec3::new(-0.75, y, 0.));
-                let depth = t.z - p.z;
-                assert!(depth > 0. && depth < 4e-10);
-                assert!(
-                    points
-                        .iter()
-                        .any(|x| x.point.abs_diff_eq(p + depth * 0.5 * DVec3::Z, 1e-12)
-                            && (x.depth - depth).abs() < 1e-12),
-                    "{points:?} {p:?}"
                 );
             }
         }
@@ -553,13 +371,8 @@ fn settle(bodies: &mut [Body]) -> Vec<ContactDiagnostic> {
 
 fn settle_observed(bodies: &mut [Body]) -> (Vec<ContactDiagnostic>, Vec<bool>) {
     let mut broad = BroadPhase::default();
-    broad.substep_dt = DT;
-    let mut solver = SmallSteps::default();
-    collect_contacts(&mut broad, bodies, &mut solver.rows);
-    solver.solve(bodies, 0., &mut broad, true, &mut Report::Off);
-    let state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
-    block::correct_pose(&solver.rows, bodies, &state);
-    (solver.impulses().to_vec(), solver.balanced)
+    let events = broad.step_with_diagnostics(bodies, DT).unwrap();
+    (events, bodies.iter().map(|b| b.sleeping).collect())
 }
 
 #[test]
@@ -635,69 +448,6 @@ fn weak_gravity_does_not_cancel_slow_separation() {
     assert!(!bodies[1].sleeping);
     assert_eq!(bodies[1].linear.z, 3e-9 - DT * 1e-8);
     assert!(bodies[1].center().z > 1.);
-}
-
-#[test]
-fn reverse_pressure_chain_needs_a_loaded_path_and_balanced_tip_speed() {
-    const TOP: usize = 256;
-    const MID: usize = TOP / 2;
-    let mut bodies = vec![body(1, DVec3::ZERO, 0., DVec3::ZERO)];
-    let mut contacts = Vec::new();
-    for k in 1..=TOP {
-        let mut cargo = body(k as u64 + 1, DVec3::Z * k as f64, 1., -DVec3::Z * 9.81);
-        if k == MID {
-            let h = DVec3::new(512., 0.5, 0.5);
-            cargo.colliders = Arc::from([Collider::cuboid(-h, h)]);
-            cargo.mass = Mass::cuboid(-h, h, 1.);
-        }
-        bodies.push(cargo);
-        contacts.push(Constraint {
-            pair: Pair {
-                a: k - 1,
-                b: k,
-                ca: 0,
-                cb: 0,
-            },
-            point: DVec3::Z * (k as f64 - 0.5),
-            normal: DVec3::Z,
-            depth: 0.,
-            j: (TOP + 1 - k) as f64 * DT * 9.81,
-            friction: DVec3::ZERO,
-            steady: true,
-        });
-    }
-    let mut broad = BroadPhase::default();
-    broad.sync(&bodies, DT);
-    broad.substep_dt = DT;
-    let mut incoming = bodies.clone();
-    for b in &mut incoming {
-        b.linear = b.linear_after_gravity(DT);
-    }
-    for (loaded, spin, supported) in [(true, 0., TOP), (false, 0., MID - 1), (true, 1e-14, 0)] {
-        let group: Vec<_> = (0..TOP).rev().collect();
-        incoming[MID].angular = spin * DVec3::Z;
-        assert_eq!(
-            support::Chains::base(&group, &contacts, &incoming, &broad),
-            (spin == 0.).then_some(0)
-        );
-        let mut state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
-        let mut chains = support::Chains::default();
-        chains.push(0, group);
-        contacts[MID - 1].j = if loaded {
-            (TOP + 1 - MID) as f64 * DT * 9.81
-        } else {
-            0.
-        };
-        bodies[MID].angular = spin * DVec3::Z;
-        chains.certify(&contacts, &bodies, &mut state, &broad);
-        for (k, s) in state.iter().enumerate().skip(1) {
-            assert_eq!(
-                matches!(s.rest, Rest::Chain(0)),
-                k <= supported,
-                "layer={k}"
-            );
-        }
-    }
 }
 
 #[test]

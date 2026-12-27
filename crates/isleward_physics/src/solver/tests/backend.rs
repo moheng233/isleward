@@ -1,0 +1,209 @@
+use super::*;
+use crate::{DT, Mass};
+
+#[test]
+fn local_gravity_survives_reordering_mass_changes_and_explicit_reset() {
+    let mut bodies = [
+        body(15, 4. * DVec3::X, 2., DVec3::NEG_Z * 9.),
+        body(3, -4. * DVec3::X, 7., DVec3::Y * 3.),
+    ];
+    let mut solver = SmallSteps::default();
+    let mut broad = BroadPhase::default();
+    for tick in 0..10 {
+        bodies.reverse();
+        if tick == 3 {
+            bodies[1].mass.kg *= 2.;
+        }
+        if tick == 5 {
+            solver.reset();
+        }
+        solver.step(&mut broad, &mut bodies, DT).unwrap();
+        for b in &bodies {
+            assert!(
+                b.linear
+                    .abs_diff_eq(b.gravity * (tick + 1) as f64 * DT, 1e-12)
+            );
+        }
+    }
+    bodies[0].gravity = DVec3::ZERO;
+    let v = bodies[0].linear;
+    solver.step(&mut broad, &mut bodies, DT).unwrap();
+    assert_eq!(bodies[0].linear, v);
+}
+
+#[test]
+fn asymmetric_compound_orbits_its_gameplay_center_of_mass() {
+    let mut b = body(4, DVec3::new(3., -9., 1.), 7., DVec3::ZERO);
+    b.mass.center = DVec3::new(0.5, -0.1, 0.125);
+    let basis = DMat3::from_rotation_y(0.7);
+    b.mass.inertia = basis * DMat3::from_diagonal(DVec3::new(1., 2., 2.5)) * basis.transpose();
+    b.colliders = [
+        Collider::cuboid(-DVec3::ONE, DVec3::ZERO),
+        Collider::cuboid(DVec3::X, 2. * DVec3::ONE),
+    ]
+    .into();
+    b.angular = DVec3::Z * 1.5;
+    let center = b.center();
+    let mut world = BroadPhase::default();
+    for _ in 0..60 {
+        world.step(std::slice::from_mut(&mut b), DT).unwrap();
+        assert!(b.center().abs_diff_eq(center, 1e-10));
+    }
+    assert!(b.pose.translation.distance(DVec3::new(3., -9., 1.)) > 0.1);
+}
+
+#[test]
+fn prescribed_motion_and_dynamic_gravity_can_switch_on_the_same_id() {
+    let mut b = body(1, DVec3::ZERO, 0., DVec3::NEG_Z);
+    let mut world = BroadPhase::default();
+    for (prescribed, velocity) in [
+        (true, DVec3::ZERO),
+        (true, DVec3::X),
+        (false, DVec3::Y),
+        (true, DVec3::ZERO),
+        (false, DVec3::ZERO),
+    ] {
+        b.prescribed = prescribed;
+        b.linear = velocity;
+        b.mass = if prescribed {
+            Mass::default()
+        } else {
+            Mass::cuboid(-DVec3::ONE, DVec3::ONE, 7.)
+        };
+        let start = b.center();
+        world.step(std::slice::from_mut(&mut b), DT).unwrap();
+        if prescribed {
+            assert!(b.center().abs_diff_eq(start + velocity * DT, 1e-12));
+            assert_eq!(b.linear, velocity);
+        } else {
+            assert!(b.linear.abs_diff_eq(velocity + b.gravity * DT, 1e-12));
+        }
+    }
+}
+
+#[test]
+fn sleeping_load_wakes_on_revision_or_removal_of_the_floor() {
+    for remove in [false, true] {
+        let mut bodies = vec![
+            body(1, DVec3::ZERO, 0., DVec3::ZERO),
+            body(2, DVec3::Z, 1., -9.81 * DVec3::Z),
+        ];
+        let mut world = BroadPhase::default();
+        for _ in 0..180 {
+            world.step(&mut bodies, DT).unwrap();
+        }
+        assert!(bodies[1].sleeping);
+        let z = bodies[1].center().z;
+        if remove {
+            bodies.remove(0);
+        } else {
+            bodies[0].colliders = [Collider::cuboid(3. * DVec3::X, 4. * DVec3::ONE)].into();
+        }
+        world.step(&mut bodies, DT).unwrap();
+        let b = bodies.last().unwrap();
+        assert!(!b.sleeping && b.center().z < z, "removed={remove}: {b:?}");
+    }
+}
+
+#[test]
+fn high_speed_bodies_stop_at_a_thin_wall_or_each_other() {
+    let bullet = |id, sign: f64| {
+        let mut b = body(id, sign * 1.5 * DVec3::X, 1., DVec3::ZERO);
+        b.linear = -sign * 100. * DVec3::X;
+        b.colliders = [Collider::cuboid(-DVec3::splat(0.1), DVec3::splat(0.1))].into();
+        b
+    };
+    let mut wall = body(2, DVec3::ZERO, 0., DVec3::ZERO);
+    let h = DVec3::new(0.01, 1., 1.);
+    wall.colliders = [Collider::cuboid(-h, h)].into();
+    for target in [wall, bullet(2, 1.)] {
+        let mut bodies = [bullet(1, -1.), target];
+        let mut world = BroadPhase::default();
+        let events = world.step_with_diagnostics(&mut bodies, 0.02).unwrap();
+        assert!(!events.is_empty(), "{bodies:?}");
+        assert!(bodies[0].center().x < bodies[1].center().x, "{bodies:?}");
+        assert!(bodies[0].linear.x < 1., "{bodies:?}");
+    }
+}
+
+#[test]
+fn reused_handles_switch_between_fast_translation_and_rotation() {
+    let mut rod = body(1, DVec3::ZERO, 1., DVec3::ZERO);
+    let half = DVec3::new(2., 0.08, 0.08);
+    rod.colliders = [Collider::cuboid(-half, half)].into();
+    rod.pose.rotation = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
+    let mut wall = body(2, DVec3::X * 1.5, 0., DVec3::ZERO);
+    let extent = DVec3::new(0.04, 2., 2.);
+    wall.colliders = [Collider::cuboid(-extent, extent)].into();
+    let mut bodies = [rod.clone(), wall];
+    let mut world = BroadPhase::default();
+    for (linear, spin) in [(-100., 0.), (0., -40.), (100., 0.)] {
+        bodies[0] = rod.clone();
+        bodies[0].linear = DVec3::X * linear;
+        bodies[0].angular = DVec3::Z * spin;
+        let events = world.step_with_diagnostics(&mut bodies, 0.04).unwrap();
+        let b = &bodies[0];
+        let reach = (b.pose.rotation.conjugate() * DVec3::X).abs().dot(half);
+        assert!(b.center().x + reach <= 1.5 - extent.x, "{b:?}");
+        assert_eq!(events.is_empty(), linear < 0.);
+        if spin != 0. {
+            assert!(b.angular.z.abs() < spin.abs());
+        }
+    }
+}
+
+#[test]
+fn invalid_bindings_fail_without_poisoning_the_next_step() {
+    let b = body(1, DVec3::ZERO, 1., -DVec3::Z);
+    let mut bodies = [b.clone(), b];
+    let mut world = BroadPhase::default();
+    assert!(
+        world
+            .step(&mut bodies, DT)
+            .unwrap_err()
+            .contains("duplicate")
+    );
+    bodies[1].id = 2;
+    bodies[1].pose.translation = 3. * DVec3::X;
+    world.step(&mut bodies, DT).unwrap();
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.linear.abs_diff_eq(-DVec3::Z * DT, 1e-12))
+    );
+}
+
+#[test]
+fn audit_tracks_subnanoradian_motion_without_changing_the_step() {
+    let mut b = body(1, DVec3::ZERO, 2., -9.81 * DVec3::Z);
+    b.angular = 1e-7 * DVec3::Y;
+    let mut plain = [b.clone()];
+    let mut observed = [b];
+    let mut broad = BroadPhase::default();
+    let audit = broad.step_with_audit(&mut observed, DT).unwrap();
+    BroadPhase::default().step(&mut plain, DT).unwrap();
+    assert_eq!(plain[0].pose, observed[0].pose);
+    assert_eq!(plain[0].linear, observed[0].linear);
+    assert_eq!(audit.substeps.len(), broad.step_stats().sweep_queries + 1);
+    for slices in audit.substeps.windows(2) {
+        let h = slices[1].time - slices[0].time;
+        let path = slices[0].path[0];
+        assert!(path.angular.abs_diff_eq(plain[0].angular, 1e-15));
+        let next = DQuat::from_scaled_axis(h * path.angular) * path.pose.rotation;
+        assert!(next.abs_diff_eq(slices[1].before[0].pose.rotation, 1e-15));
+    }
+    assert_eq!(audit.substeps.last().unwrap().after[0].pose, plain[0].pose);
+}
+
+#[test]
+fn a_positive_determinant_is_not_sufficient_for_physical_inertia() {
+    let mut b = body(1, DVec3::ZERO, 1., DVec3::ZERO);
+    for inertia in [
+        DMat3::from_diagonal(DVec3::new(-1., -1., 1.)),
+        DMat3::from_cols(DVec3::X + DVec3::Z, DVec3::Y, DVec3::Z),
+    ] {
+        assert!(inertia.determinant() > 0.);
+        b.mass.inertia = inertia;
+        assert!(step(std::slice::from_mut(&mut b), DT).is_err());
+    }
+}

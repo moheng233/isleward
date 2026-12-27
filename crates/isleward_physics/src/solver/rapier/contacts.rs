@@ -1,0 +1,531 @@
+use super::vec3;
+use crate::{
+    precision::{REPORT_IMPULSE_NS, RIGID_CONTACT_M, SUPPORT_IMPULSE_NS},
+    solver::{
+        CONTACT_DEBUG_LIMIT, ContactDiagnostic, ContactSample, ContactStep, Report,
+        SolveDiagnostic, audit::ContactRow, small_steps::SmallStepStats,
+    },
+};
+use glam::DVec3;
+use rapier3d_f64::{prelude as r, utils::OrthonormalBasis};
+use std::{collections::BTreeMap, ops::Range};
+
+#[derive(Clone, Copy, Default)]
+struct Start {
+    center: r::Vector,
+    linear: r::Vector,
+    angular: r::Vector,
+}
+
+impl Start {
+    fn velocity(self, point: r::Vector) -> r::Vector {
+        self.linear + self.angular.cross(point - self.center)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Patch {
+    bodies: [usize; 2],
+    leaves: [u32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct Source {
+    patch: Patch,
+    arm: DVec3,
+    impact: bool,
+}
+
+struct Row {
+    source: Source,
+    net: ContactDiagnostic,
+    end: DVec3,
+    gap: f64,
+    solved: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Contacts {
+    starts: Vec<Start>,
+    rows: Vec<Row>,
+    impulses: Vec<ContactDiagnostic>,
+    sources: Vec<Source>,
+    retention_m: f64,
+}
+
+impl Contacts {
+    pub(super) fn new(retention_m: f64) -> Self {
+        Self {
+            retention_m,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.rows.clear();
+        self.impulses.clear();
+        self.sources.clear();
+    }
+
+    pub(super) fn begin(&mut self, world: &r::PhysicsWorld) {
+        if world.colliders.len() < 2 {
+            return;
+        }
+        for (_, body) in world.bodies.iter() {
+            let index = slot(body);
+            if self.starts.len() <= index {
+                self.starts.resize(index + 1, Start::default());
+            }
+            self.starts[index] = Start {
+                center: body.center_of_mass(),
+                linear: body.linvel(),
+                angular: body.angvel(),
+            };
+        }
+    }
+
+    pub(super) fn collect(
+        &mut self,
+        world: &r::PhysicsWorld,
+        time: f64,
+        dt: f64,
+        stats: &mut SmallStepStats,
+        report: &mut Report<'_>,
+    ) {
+        self.rows.clear();
+        let tolerance = world
+            .integration_parameters
+            .allowed_linear_error()
+            .max(RIGID_CONTACT_M);
+        let mut error = 0_f64;
+        for pair in world.contact_pairs() {
+            let left = &world.colliders[pair.collider1];
+            let right = &world.colliders[pair.collider2];
+            let (Some(a), Some(b)) = (left.parent(), right.parent()) else {
+                continue;
+            };
+            let (a, b) = (&world.bodies[a], &world.bodies[b]);
+            let (i, j) = (slot(a), slot(b));
+            let (sa, sb) = (self.starts[i], self.starts[j]);
+            let (first, second, sign) = if i < j { (a, b, 1.) } else { (b, a, -1.) };
+            // 休眠岛保留了上次求解的流形和冲量，不能把它再次记账。
+            let solved = [a, b].iter().any(|rb| rb.is_dynamic() && !rb.is_sleeping());
+            for m in pair.solver_manifolds() {
+                let data = &m.data;
+                if data.solver_contacts.is_empty()
+                    || !data
+                        .solver_flags
+                        .contains(r::SolverFlags::COMPUTE_RIGID_IMPULSES)
+                {
+                    continue;
+                }
+                let patch = Patch {
+                    bodies: [slot(first), slot(second)],
+                    leaves: if i < j {
+                        [m.subshape1, m.subshape2]
+                    } else {
+                        [m.subshape2, m.subshape1]
+                    },
+                };
+                let pos1 = m
+                    .subshape_pos1()
+                    .map_or(*left.position(), |p| *left.position() * *p);
+                let pos2 = m
+                    .subshape_pos2()
+                    .map_or(*right.position(), |p| *right.position() * *p);
+                // Rapier 的两个切向系数作用于原始第一体，基底也由该侧受力方向生成。
+                let tangent = (-data.normal).orthonormal_vector();
+                let bitangent = (-data.normal).cross(tangent);
+                let mut impact = false;
+                for contact in &data.solver_contacts {
+                    let p = &m.points[contact.contact_indices()[0] as usize];
+                    let point = if data.relative_dominance > 0 {
+                        sb.center + p.data.solver_dp2
+                    } else {
+                        sa.center + p.data.solver_dp1
+                    };
+                    let (p1, p2) = (pos1 * p.local_p1, pos2 * p.local_p2);
+                    let end = (p1 + p2) * 0.5;
+                    let gap = (p2 - p1).dot(data.normal);
+                    let t = p.data.tangent_impulse;
+                    let net = ContactDiagnostic {
+                        first: first.user_data as u64,
+                        second: second.user_data as u64,
+                        time,
+                        point: vec3(point),
+                        normal: vec3(data.normal) * sign,
+                        penetration: (-contact.dist).max(0.),
+                        normal_impulse: if solved { p.data.impulse } else { 0. },
+                        friction_impulse: if solved {
+                            vec3(tangent * t.x + bitangent * t.y) * -sign
+                        } else {
+                            DVec3::ZERO
+                        },
+                    };
+                    let closing = (sa.velocity(point) - sb.velocity(point)).dot(data.normal);
+                    let source = Source {
+                        patch,
+                        arm: vec3(point - self.starts[patch.bodies[0]].center),
+                        impact: closing * dt > tolerance,
+                    };
+                    if solved {
+                        let speed =
+                            (b.velocity_at_point(end) - a.velocity_at_point(end)).dot(data.normal);
+                        let loaded = net.normal_impulse > REPORT_IMPULSE_NS;
+                        error = error.max(if loaded {
+                            speed.abs()
+                        } else {
+                            (-speed).max(0.)
+                        });
+                        impact |= loaded && source.impact;
+                        stats.max_penetration_m = stats.max_penetration_m.max(net.penetration);
+                    }
+                    self.rows.push(Row {
+                        source,
+                        net,
+                        end: vec3(end),
+                        gap,
+                        solved,
+                    });
+                }
+                stats.impacts += usize::from(impact);
+            }
+        }
+        self.rows.sort_by_key(|r| r.source.patch);
+        let mut constraints = 0;
+        let mut sample = report.sample();
+        for row in self.rows.iter().filter(|row| row.solved) {
+            constraints += 1;
+            if let Some(s) = &mut sample {
+                let patch = row.source.patch;
+                s.rows.push(ContactRow {
+                    leaves: patch.leaves.map(|leaf| leaf as usize),
+                    // 固定体在 Rapier 中没有质量矩，账本的力臂仍相对实体自身质心。
+                    centers: patch.bodies.map(|i| s.before[i].center),
+                    // 求解结束后只有供下次使用的种子，不能反填为本次的初值。
+                    seed_normal: 0.,
+                    seed_friction: DVec3::ZERO,
+                    net: row.net,
+                });
+            }
+            if row.net.normal_impulse > REPORT_IMPULSE_NS {
+                self.impulses.push(row.net);
+                self.sources.push(row.source);
+            }
+        }
+        self.rows.retain(|r| {
+            r.gap <= tolerance
+                || (r.net.normal_impulse > SUPPORT_IMPULSE_NS && r.gap <= self.retention_m)
+        });
+        if constraints > 0 {
+            stats.solves += 1;
+            stats.contacts += constraints;
+            stats.max_normal_error_mps = stats.max_normal_error_mps.max(error);
+            report.convergence(SolveDiagnostic {
+                time,
+                constraints,
+                warm_rows: 0,
+                iterations: world.integration_parameters.num_internal_pgs_iterations,
+                stopped_by_delta: false,
+                last_delta_mps: 0.,
+                max_normal_error_mps: error,
+            });
+        }
+    }
+
+    pub(super) fn impulses(&self) -> &[ContactDiagnostic] {
+        &self.impulses
+    }
+
+    pub(super) fn frame(&self, dt: f64) -> ContactStep {
+        if dt == 0. {
+            return ContactStep::default();
+        }
+        let mut frame = ContactStep {
+            truncated: self.rows.len() > CONTACT_DEBUG_LIMIT,
+            ..ContactStep::default()
+        };
+        let mut patches = BTreeMap::<Patch, Range<usize>>::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            patches.entry(row.source.patch).or_insert(i..i).end = i + 1;
+            if i < CONTACT_DEBUG_LIMIT {
+                frame.final_contacts.push(ContactSample {
+                    time: dt,
+                    point: row.end,
+                    penetration: (-row.gap).max(0.),
+                    normal_impulse: 0.,
+                    friction_impulse: DVec3::ZERO,
+                    ..sample(&row.net)
+                });
+            }
+        }
+        let mut steady = BTreeMap::new();
+        for (c, source) in self.impulses.iter().zip(&self.sources) {
+            let supported = steady.entry(source.patch).or_insert(c.time == 0.);
+            *supported &= !source.impact;
+        }
+        for (c, source) in self.impulses.iter().zip(&self.sources) {
+            if steady[&source.patch]
+                && let Some(indices) = patches.get(&source.patch)
+                && let Some(index) = indices.clone().min_by(|&a, &b| {
+                    let distance = |i: usize| self.rows[i].source.arm.distance_squared(source.arm);
+                    distance(a).total_cmp(&distance(b))
+                })
+            {
+                if let Some(end) = frame.final_contacts.get_mut(index) {
+                    end.normal_impulse += c.normal_impulse;
+                    end.friction_impulse += c.friction_impulse;
+                    end.supporting = end.normal_impulse > SUPPORT_IMPULSE_NS;
+                }
+                continue;
+            }
+            if frame.events.len() < CONTACT_DEBUG_LIMIT {
+                frame.events.push(sample(c));
+            } else {
+                frame.truncated = true;
+            }
+        }
+        frame
+    }
+
+    pub(super) fn translate(&mut self, delta: DVec3) {
+        for c in &mut self.impulses {
+            c.point += delta;
+        }
+        for row in &mut self.rows {
+            row.end += delta;
+        }
+    }
+}
+
+fn slot(body: &r::RigidBody) -> usize {
+    (body.user_data >> 64) as usize
+}
+
+fn sample(c: &ContactDiagnostic) -> ContactSample {
+    ContactSample {
+        first: c.first,
+        second: c.second,
+        time: c.time,
+        point: c.point,
+        normal: c.normal,
+        penetration: c.penetration,
+        normal_impulse: c.normal_impulse,
+        friction_impulse: c.friction_impulse,
+        supporting: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Body, Collider, DT, Mass, Pose, broad_phase::BroadPhase, solver::SmallSteps};
+
+    const H: f64 = 1. / 240.;
+
+    fn world() -> r::PhysicsWorld {
+        let mut w = super::super::Simulation::new(Default::default()).world;
+        w.integration_parameters.dt = H;
+        w
+    }
+
+    #[test]
+    fn sliding_pair_has_one_world_point_for_both_angular_impulses() {
+        let half = DVec3::splat(0.5);
+        let mut bodies = [-1., 1.].map(|sign| Body {
+            id: if sign < 0. { 5 } else { 2 },
+            pose: Pose {
+                translation: DVec3::Z * (0.5 * sign),
+                ..Pose::IDENTITY
+            },
+            linear: DVec3::X * (0.06 * sign),
+            angular: DVec3::ZERO,
+            mass: Mass::cuboid(-half, half, 1.),
+            colliders: [Collider::cuboid(-half, half)].into(),
+            prescribed: false,
+            sleeping: false,
+            gravity: DVec3::Z * (-9.81 * sign),
+        });
+        let mut broad = BroadPhase::default();
+        for _ in 0..2 {
+            let audit = broad.step_with_audit(&mut bodies, DT).unwrap();
+            let (boundary, steps) = audit.substeps.split_last().unwrap();
+            assert_eq!(boundary.time, DT);
+            assert_eq!(boundary.external_dt, 0.);
+            assert!(boundary.rows.is_empty());
+            assert_eq!(steps.len(), 4);
+            for s in steps {
+                assert_eq!(s.external_dt, H);
+                assert!(!s.rows.is_empty());
+                let mut moments = [DVec3::ZERO; 2];
+                for row in &s.rows {
+                    let c = row.net;
+                    assert_eq!((c.first, c.second), (5, 2));
+                    let j = c.normal * c.normal_impulse + c.friction_impulse;
+                    for (i, load) in [-j, j].into_iter().enumerate() {
+                        assert_eq!(row.centers[i], s.before[i].center);
+                        moments[i] += (c.point - row.centers[i]).cross(load);
+                    }
+                }
+                for (i, moment) in moments.into_iter().enumerate() {
+                    let measured = (s.solved[i].angular - s.before[i].angular) / 6.;
+                    assert!(
+                        moment.abs_diff_eq(measured, 1e-10),
+                        "{moment} vs {measured}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inclined_contact_recovers_the_impulse_and_moment_on_either_side() {
+        for reverse in [false, true] {
+            let mut w = world();
+            let axis = r::Vector::new(0.4, -0.25, 0.7);
+            let rotation = r::Rotation::from_scaled_axis(axis);
+            let normal = rotation * r::Vector::Z;
+            let v = rotation * r::Vector::new(1., -2., -3.);
+            let rb = r::RigidBodyBuilder::dynamic()
+                .translation(normal)
+                .rotation(axis)
+                .linvel(v)
+                .user_data((u128::from(!reverse) << 64) | 2);
+            let (cargo, _) = w.insert(rb, r::ColliderBuilder::cuboid(0.5, 0.5, 0.5));
+            w.insert(
+                r::RigidBodyBuilder::fixed()
+                    .rotation(axis)
+                    .user_data((u128::from(reverse) << 64) | 5),
+                r::ColliderBuilder::cuboid(3., 3., 0.5),
+            );
+            let mut contacts = Contacts::default();
+            contacts.begin(&w);
+            w.step();
+            contacts.collect(&w, 0., H, &mut SmallStepStats::default(), &mut Report::Off);
+            let mut load = DVec3::ZERO;
+            let mut torque = DVec3::ZERO;
+            for c in contacts.impulses() {
+                assert_eq!((c.first, c.second), if reverse { (2, 5) } else { (5, 2) });
+                let sign = if reverse { -1. } else { 1. };
+                assert!(c.normal.abs_diff_eq(vec3(normal) * sign, 1e-12));
+                assert!(c.normal.dot(c.friction_impulse).abs() < 1e-12);
+                let j = (c.normal * c.normal_impulse + c.friction_impulse) * sign;
+                load += j;
+                torque += (c.point - vec3(normal)).cross(j);
+            }
+            let b = &w.bodies[cargo];
+            assert!(load.length() > 1. && torque.length() > 0.01);
+            assert!(load.abs_diff_eq(vec3(b.linvel() - v) * b.mass(), 1e-10));
+            assert!(torque.abs_diff_eq(vec3(b.angvel()) * (b.mass() / 6.), 1e-10));
+            let frame = contacts.frame(H);
+            assert_eq!(frame.events.len(), contacts.impulses().len());
+            assert!(frame.final_contacts.iter().all(|c| !c.supporting));
+        }
+    }
+
+    #[test]
+    fn compound_support_keeps_leaf_order_and_counts_each_substep_once() {
+        let half = DVec3::new(2., 1., 0.5);
+        let cargo = Body {
+            id: 2,
+            pose: Pose {
+                translation: DVec3::Z,
+                ..Pose::IDENTITY
+            },
+            linear: DVec3::ZERO,
+            angular: DVec3::ZERO,
+            mass: Mass::cuboid(-half, half, 8.),
+            colliders: [Collider::cuboid(-half, half)].into(),
+            prescribed: false,
+            sleeping: false,
+            gravity: -9.81 * DVec3::Z,
+        };
+        let feet = [-1., 1.].map(|x| {
+            let center = DVec3::X * x;
+            Collider::cuboid(center - DVec3::splat(0.5), center + DVec3::splat(0.5))
+        });
+        let support = Body {
+            id: 5,
+            pose: Pose::IDENTITY,
+            prescribed: true,
+            mass: Mass::cuboid(-half, half + DVec3::X, 10.),
+            colliders: feet.into(),
+            ..cargo.clone()
+        };
+        let mut bodies = [support, cargo];
+        let mut solver = SmallSteps::default();
+        let mut broad = BroadPhase::default();
+        for _ in 0..2 {
+            let mut audit = Default::default();
+            let initial = bodies[1].linear;
+            solver
+                .step_tracking(&mut broad, &mut bodies, DT, &mut Report::Audit(&mut audit))
+                .unwrap();
+            assert_eq!(solver.stats().solves, 4);
+            assert_eq!(audit.substeps.len(), 5);
+            for s in &audit.substeps[..4] {
+                assert_eq!(s.rows.len(), 8);
+                for (i, r) in s.rows.iter().enumerate() {
+                    assert_eq!(r.centers, [bodies[0].center(), s.before[1].center]);
+                    assert_eq!(r.leaves, [i / 4, 0]);
+                    assert_eq!(r.net.point.x > 0., i >= 4);
+                }
+            }
+            let delta = DVec3::new(10., 20., 30.);
+            let impulse = solver.impulses()[0];
+            solver.translate_impulses(delta);
+            let frame = solver.contact_frame(&mut broad, &bodies, DT);
+            assert_eq!(solver.impulses()[0].point, impulse.point + delta);
+            assert!(frame.events.is_empty() && !frame.truncated);
+            assert_eq!(frame.final_contacts.len(), 8);
+            assert!(
+                frame
+                    .final_contacts
+                    .iter()
+                    .all(|c| c.point.z > 30. && c.time == 4. * H)
+            );
+            let load: f64 = frame.final_contacts.iter().map(|c| c.normal_impulse).sum();
+            let b = &bodies[1];
+            let measured = (b.linear.z - initial.z - b.gravity.z * DT) * b.mass.kg;
+            assert!((load - measured).abs() < 1e-10, "{load} vs {measured}");
+        }
+    }
+
+    #[test]
+    fn capped_hud_does_not_convert_support_to_impacts_or_rebill_sleeping_pairs() {
+        let mut w = world();
+        w.gravity = r::Vector::NEG_Z * 9.81;
+        w.insert(
+            r::RigidBodyBuilder::fixed(),
+            r::ColliderBuilder::cuboid(1024., 1., 0.5),
+        );
+        let mut cargo = Vec::new();
+        for i in 1..=CONTACT_DEBUG_LIMIT / 4 + 1 {
+            let (id, _) = w.insert(
+                r::RigidBodyBuilder::dynamic()
+                    .translation(r::Vector::new(i as f64 * 2., 0., 1.))
+                    .user_data(((i as u128) << 64) | i as u128),
+                r::ColliderBuilder::cuboid(0.5, 0.5, 0.5),
+            );
+            cargo.push(id);
+        }
+        let mut contacts = Contacts::default();
+        contacts.begin(&w);
+        w.step();
+        contacts.collect(&w, 0., H, &mut SmallStepStats::default(), &mut Report::Off);
+        let frame = contacts.frame(H);
+        assert!(frame.truncated && frame.events.is_empty());
+        assert_eq!(frame.final_contacts.len(), CONTACT_DEBUG_LIMIT);
+        assert!(contacts.impulses().len() > CONTACT_DEBUG_LIMIT);
+
+        for id in cargo {
+            w.bodies[id].sleep();
+        }
+        contacts.clear();
+        contacts.begin(&w);
+        w.step();
+        contacts.collect(&w, 0., H, &mut SmallStepStats::default(), &mut Report::Off);
+        assert!(contacts.impulses().is_empty());
+        assert!(contacts.frame(H).events.is_empty());
+    }
+}

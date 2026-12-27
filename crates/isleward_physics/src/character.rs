@@ -5,6 +5,7 @@ use crate::{
     broad_phase::{Aabb, BroadPhase},
 };
 
+mod bearing;
 mod collision;
 mod sweep;
 #[cfg(test)]
@@ -29,6 +30,7 @@ const OVERLAP_M: f64 = 1.0e-9;
 const LATERAL_GRAVITY_MPS2: f64 = 1.0e-9;
 const SUPPORT_IMPULSE_NS: f64 = 1.0e-8;
 const CLOSING_MPS: f64 = 1.0e-10;
+const LANDING_ITERATIONS: usize = 8;
 const DRIVE_DELTA_MPS_SQ: f64 = 1.0e-18;
 const DIRECTION_LENGTH_SQ: f64 = 1.0e-12;
 const STEP_DOWN_NORMAL_Z: f64 = -1.0e-6;
@@ -69,43 +71,27 @@ enum Stride {
     Crossing { body: u64, local: DVec3 },
 }
 
-pub(crate) struct Landing {
+struct Landing {
     body: usize,
     hit: Contact,
     impulse: f64,
 }
 
-pub(crate) struct Jump {
-    pub point: DVec3,
-    pub limit: f64,
-    pub inverse_mass: f64,
-    player_mass: f64,
-    speed: f64,
-}
-
-impl Jump {
-    pub(crate) fn deficit(&self, platform: &Body, impulse: f64) -> f64 {
-        self.speed + platform.velocity_at(self.point).z - impulse / self.player_mass
-    }
-
-    pub(crate) fn project(&self, platform: &Body, impulse: f64) -> f64 {
-        (impulse + self.deficit(platform, impulse) / self.inverse_mass).clamp(0., self.limit)
-    }
-}
-
 impl Landing {
-    pub(crate) fn solve(&mut self, player: &mut Character, bodies: &mut [Body]) -> f64 {
+    fn solve(&mut self, player: &mut Character, bodies: &mut [Body]) -> f64 {
         let body = &mut bodies[self.body];
         let Contact { point, normal, .. } = self.hit;
         let inverse = effective_inverse_mass(body, point, normal, player.mass);
         let closing = (player.velocity - body.velocity_at(point)).dot(normal);
         let next = (self.impulse - closing / inverse).max(0.);
         let change = next - self.impulse;
-        self.impulse = next;
-        if change != 0. {
-            player.apply_impulse(body, point, normal * change);
+        let delta = change.abs() * inverse;
+        if delta <= CLOSING_MPS {
+            return 0.;
         }
-        change.abs() * inverse
+        self.impulse = next;
+        player.apply_impulse(body, point, normal * change);
+        delta
     }
 }
 
@@ -219,14 +205,8 @@ impl Character {
             let point = bodies[index].pose.point(support.point);
             // 横向蹬力会暂时转动脚下刚体。以施力前的支撑点速度限制起跳冲量。
             let relative = self.velocity.z - self.takeoff_velocity.z;
-            let jump = Jump {
-                point,
-                limit: self.mass * (drive.jump_speed - relative).max(0.),
-                inverse_mass: effective_inverse_mass(&bodies[index], point, DVec3::Z, self.mass),
-                player_mass: self.mass,
-                speed: drive.jump_speed - self.velocity.z,
-            };
-            let impulse = crate::solver::jump_impulse(broad, bodies, index, jump, dt);
+            let recoil = bearing::reaction(broad, bodies, index, point)?.inverse_mass();
+            let impulse = (drive.jump_speed - relative).max(0.) / (self.mass.recip() + recoil);
             self.apply_impulse(&mut bodies[index], point, DVec3::Z * impulse);
             self.support = None;
             self.support_load = 0.0;
@@ -257,6 +237,13 @@ impl Character {
         } else {
             Stride::Idle
         };
+        let mut load = if grounded && !control.jump && self.stride == Stride::Idle && gravity.z < 0.
+        {
+            self.standing_load(broad, bodies, gravity * dt)?
+        } else {
+            0.
+        };
+        let mut loaded = self.support.filter(|_| load > SUPPORT_IMPULSE_NS);
         let mut max_speed = 0_f64;
         for (i, body) in bodies.iter().enumerate() {
             if base.is_some_and(|s| s.body == body.id) {
@@ -275,8 +262,6 @@ impl Character {
             return Err("character sweep exceeds 32768 substeps".into());
         }
         let h = dt / count as f64;
-        let mut loaded = None;
-        let mut load = 0.0;
         let mut sweep = Sweep::new(broad, dt);
         // 与刚体共用整刻重力冲量，改变扫掠密度不能让共同下落的两者分离。
         self.velocity += gravity * dt;
@@ -328,22 +313,24 @@ impl Character {
                 break;
             }
         }
-        if contacts.iter().any(|c| {
-            (self.velocity - bodies[c.body].velocity_at(c.hit.point)).dot(c.hit.normal)
-                < -CLOSING_MPS
-        }) {
-            // 脚下的自由平台也可能在承载；只结算速度约束，不再积分或重复施加重力。
-            crate::solver::settle_character(broad, bodies, self, &mut contacts);
-            for c in contacts {
-                if c.impulse > SUPPORT_IMPULSE_NS && c.hit.normal.z >= WALKABLE {
-                    let body = &bodies[c.body];
-                    self.support = Some(Support {
-                        body: body.id,
-                        point: body.pose.local(c.hit.point),
-                        normal: body.pose.rotation.conjugate() * c.hit.normal,
-                    });
-                    self.support_load += c.impulse;
-                }
+        for _ in 0..LANDING_ITERATIONS {
+            let mut delta = 0_f64;
+            for c in &mut contacts {
+                delta = delta.max(c.solve(self, bodies));
+            }
+            if delta <= CLOSING_MPS {
+                break;
+            }
+        }
+        for c in contacts {
+            if c.impulse > SUPPORT_IMPULSE_NS && c.hit.normal.z >= WALKABLE {
+                let body = &bodies[c.body];
+                self.support = Some(Support {
+                    body: body.id,
+                    point: body.pose.local(c.hit.point),
+                    normal: body.pose.rotation.conjugate() * c.hit.normal,
+                });
+                self.support_load += c.impulse;
             }
         }
         self.validate_support(broad, bodies);
@@ -458,6 +445,48 @@ impl Character {
         body.linear -= impulse * inverse_mass(body);
         body.angular -= inverse_inertia(body) * arm.cross(impulse);
         body.sleeping = false;
+    }
+
+    // 已在承重的动态平台必须在本刻刚体求解前收到站立载荷，否则末态会一直保留向下的反冲速度。
+    fn standing_load(
+        &mut self,
+        broad: &BroadPhase,
+        bodies: &mut [Body],
+        gravity_delta: DVec3,
+    ) -> Result<f64, String> {
+        let support = self.support.unwrap();
+        let index = bodies.iter().position(|b| b.id == support.body).unwrap();
+        let base = &bodies[index];
+        if base.prescribed {
+            return Ok(0.);
+        }
+        let tree = broad.local(index);
+        let mut contact = None;
+        tree.any(capsule(self.feet, base.pose, CONTACT_MARGIN), |i| {
+            contact = surface_contact(self.feet, base.pose, tree, i, CONTACT_MARGIN)
+                .filter(|hit| hit.normal.z >= WALKABLE);
+            contact.is_some()
+        });
+        let Some(Contact { point, normal, .. }) = contact else {
+            return Ok(0.);
+        };
+        let bearing::Reaction::Carried(speed) = bearing::reaction(broad, bodies, index, point)?
+        else {
+            return Ok(0.);
+        };
+        let carrier = base.velocity_at(point).with_z(speed);
+        let closing = (self.velocity + gravity_delta - carrier).dot(normal);
+        if closing >= -CLOSING_MPS {
+            return Ok(0.);
+        }
+        let load = -closing * self.mass;
+        self.support = Some(Support {
+            body: base.id,
+            point: base.pose.local(point),
+            normal: base.pose.rotation.conjugate() * normal,
+        });
+        self.apply_impulse(&mut bodies[index], point, normal * load);
+        Ok(load)
     }
 
     fn resolve(

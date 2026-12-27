@@ -191,52 +191,36 @@ impl Shafts {
         self.ships.is_empty()
     }
 
-    pub(super) fn pending(&self, id: SpatialId) -> bool {
-        self.ships
-            .iter()
-            .any(|s| s.hull().id == id.local && s.pending().is_some())
-    }
-
-    fn receive(&mut self, bodies: &mut [Body], tick: u64) -> Result<(), String> {
+    fn receive(&mut self, tick: u64) -> Result<(), String> {
         for s in &mut self.ships {
             let stamp = s.stamp();
             if stamp.tick != tick {
                 return Err("stale rotor assembly".into());
             }
-            let Some(r) = s.begin(stamp).map_err(fail)? else {
-                continue;
-            };
-            let i = slot(bodies, stamp.id);
-            let b = &mut bodies[i];
-            if b.mass == s.hull().mass {
-                b.linear = s.hull().linear;
-                b.angular = s.hull().angular;
-            } else {
-                // 拆合可改变质心。只有保留旧根身份的一支接收余量。
-                let j = r.impulse;
-                let k = j.angular + (r.point - b.center()).cross(j.linear);
-                let q = b.pose.rotation;
-                b.linear += j.linear / b.mass.kg;
-                b.angular += q * (b.mass.inertia.inverse() * (q.conjugate() * k));
-            }
+            s.begin(stamp).map_err(fail)?;
         }
         Ok(())
     }
 
     fn project(&mut self, bodies: &mut [Body], sample_gravity: bool) -> Result<(), String> {
         let mut kicks = Vec::new();
+        let mut gravity = Vec::new();
         for ship in &mut self.ships {
             kicks.clear();
+            gravity.clear();
             for old in assembly(ship) {
                 let new = &bodies[slot(bodies, old.id)];
-                let mut dv = new.linear - old.linear;
-                if sample_gravity {
-                    dv += (new.gravity - ship.hull().gravity) * DT;
+                if sample_gravity && new.gravity != old.gravity {
+                    gravity.push((new.id, new.gravity));
                 }
+                let dv = new.linear - old.linear;
                 let dw = new.angular - old.angular;
                 if dv != DVec3::ZERO || dw != DVec3::ZERO {
                     kicks.push((new.id, dv, dw));
                 }
+            }
+            for &(id, acceleration) in &gravity {
+                ship.set_gravity(id, acceleration).map_err(fail)?;
             }
             ship.apply_kicks(&kicks).map_err(fail)?;
         }
@@ -341,10 +325,10 @@ impl LogicWorld {
         Ok(result)
     }
 
-    pub(super) fn receive_shafts(&mut self, bodies: &mut [Body]) -> Result<(), String> {
+    pub(super) fn receive_shafts(&mut self, bodies: &[Body]) -> Result<(), String> {
         self.physics
             .shafts
-            .receive(bodies, self.next_tick)
+            .receive(self.next_tick)
             .inspect_err(|e| {
                 self.physics
                     .log_failure(Stage::Receive(self.next_tick), bodies, e)
@@ -357,12 +341,7 @@ impl LogicWorld {
             shafts.ships.clear();
             return Ok(());
         }
-        if shafts.changed
-            || shafts
-                .ships
-                .iter()
-                .any(|s| s.hull().gravity != bodies[slot(bodies, s.hull().id)].gravity)
-        {
+        if shafts.changed {
             let ships = self.assemblies(bodies).inspect_err(|e| {
                 self.physics
                     .log_failure(Stage::Assemble(self.next_tick), bodies, e)
@@ -417,7 +396,7 @@ impl Physics {
             .filter(|b| !attached.contains(&b.id))
             .cloned()
             .collect();
-        let (step, mut result) = self
+        let (step, result) = self
             .small_steps
             .advance_mixed(
                 &mut self.shafts.ships,
@@ -446,23 +425,7 @@ impl Physics {
             axis.power_w = a.consumed_j / DT;
             axis.energy_j += a.consumed_j;
         }
-        let contacts = self.contact_debug.then(|| {
-            for c in step.contacts {
-                result.events.push(solver::ContactSample {
-                    first: c.first,
-                    second: c.second,
-                    time: c.time,
-                    point: c.point,
-                    normal: c.normal,
-                    normal_impulse: c.normal_impulse,
-                    friction_impulse: c.friction_impulse,
-                    penetration: c.penetration,
-                    supporting: false,
-                });
-            }
-            result.events.sort_by(|a, b| a.time.total_cmp(&b.time));
-            (result, false)
-        });
+        let contacts = self.contact_debug.then_some((result, false));
         Ok(AdvanceResult {
             contacts,
             skipped_motion: None,

@@ -1,9 +1,9 @@
-use super::{
-    Articulation, Body, Command, DT, DVec3, Drive, Error, Load, Pose, State, Step, System,
-    floating::Carrier,
-};
+use super::{Articulation, Body, Command, DVec3, Drive, Error, Load, State, Step};
+use crate::Pose;
+use glam::DQuat;
 
 mod group;
+mod projection;
 pub use group::{GroupStep, RootStep, advance_group, advance_mixed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +28,7 @@ struct Kick {
 }
 
 enum Phase {
-    Waiting(Option<Receipt>),
+    Waiting,
     Ready(Vec<Kick>),
 }
 
@@ -39,21 +39,12 @@ pub struct Ship {
     commands: Vec<Command>,
     members: Vec<Body>,
     phase: Phase,
-}
-
-fn spin(body: &Body) -> DVec3 {
-    let q = body.pose.rotation;
-    q * (body.mass.inertia * (q.conjugate() * body.angular))
+    fresh: bool,
 }
 
 fn angular_momentum(body: &Body, velocity: DVec3) -> DVec3 {
     let r = glam::DMat3::from_quat(body.pose.rotation);
     r * body.mass.inertia * r.transpose() * velocity
-}
-
-fn angular(body: &Body, spin: DVec3) -> DVec3 {
-    let q = body.pose.rotation;
-    q * (body.mass.inertia.inverse() * (q.conjugate() * spin))
 }
 
 impl Ship {
@@ -82,19 +73,16 @@ impl Ship {
     }
 
     pub fn rigid(body: Body, stamp: Stamp) -> Result<Self, Error> {
-        let rig = Articulation::bare(body.id, super::LocalTree::default());
+        let rig = Articulation::bare(body.id);
         Self::build(body, rig, stamp, &[])
     }
 
     fn build(
         hull: Body,
-        mut rig: Articulation,
+        rig: Articulation,
         stamp: Stamp,
         states: &[(u64, State)],
     ) -> Result<Self, Error> {
-        let m = hull.mass;
-        let i = m.inertia;
-        let scale = i.x_axis.x.max(i.y_axis.y).max(i.z_axis.z);
         if (hull.prescribed && hull.angular != DVec3::ZERO)
             || stamp.id != rig.root
             || hull.id != stamp.id
@@ -103,15 +91,7 @@ impl Ship {
             || !hull.linear.is_finite()
             || !hull.angular.is_finite()
             || !hull.gravity.is_finite()
-            || (!hull.prescribed
-                && (m.kg <= 0.
-                    || !m.kg.is_finite()
-                    || !i.is_finite()
-                    || !i.abs_diff_eq(i.transpose(), 64. * f64::EPSILON * scale)
-                    || i.x_axis.x <= 0.
-                    || i.x_axis.cross(i.y_axis).z <= 0.
-                    || i.determinant() <= 0.
-                    || !i.inverse().is_finite()))
+            || (!hull.prescribed && !crate::solver::valid_dynamic_mass(hull.mass))
         {
             return Err(Error::Base);
         }
@@ -128,36 +108,37 @@ impl Ship {
                 })
                 .collect::<Vec<_>>(),
         )?;
-        rig.sync(&hull);
-        let angles: Vec<_> = commands.iter().map(|x| x.state.angle).collect();
-        let rates: Vec<_> = commands.iter().map(|x| x.state.speed).collect();
-        let frame = rig.frame(&angles);
-        let members = rig
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, node)| {
-                let link = &node.joint.link;
-                let pose = frame.poses[i + 1];
-                let p = pose.point(link.mass.center);
-                let (v, w) = frame.velocity(&node.path, p, &rates);
-                let q = hull.pose.rotation;
-                Body {
-                    id: link.id,
-                    mass: link.mass,
-                    colliders: link.colliders.clone(),
-                    pose: Pose {
-                        translation: hull.pose.point(pose.translation),
-                        rotation: (q * pose.rotation).normalize(),
-                    },
-                    linear: hull.velocity_at(hull.pose.point(p)) + q * v,
-                    angular: hull.angular + q * w,
-                    prescribed: false,
-                    sleeping: false,
-                    gravity: hull.gravity,
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut members: Vec<Body> = Vec::with_capacity(commands.len());
+        for (node, cmd) in rig.nodes.iter().zip(&commands) {
+            let parent = if node.parent == 0 {
+                &hull
+            } else {
+                &members[node.parent - 1]
+            };
+            let link = &node.joint.link;
+            let mount = node.joint.mount;
+            let pivot = parent.pose.point(mount.pivot);
+            let rotation = (parent.pose.rotation
+                * DQuat::from_axis_angle(mount.axis, cmd.state.angle)
+                * link.rest.rotation)
+                .normalize();
+            let angular = parent.angular + parent.pose.rotation * mount.axis * cmd.state.speed;
+            let offset = rotation * (link.mass.center - node.pivot);
+            members.push(Body {
+                id: link.id,
+                mass: link.mass,
+                colliders: link.colliders.clone(),
+                pose: Pose {
+                    translation: pivot - rotation * node.pivot,
+                    rotation,
+                },
+                linear: parent.velocity_at(pivot) + angular.cross(offset),
+                angular,
+                prescribed: false,
+                sleeping: false,
+                gravity: hull.gravity,
+            });
+        }
         if members
             .iter()
             .any(|b| !b.center().is_finite() || !b.linear.is_finite() || !b.angular.is_finite())
@@ -170,7 +151,8 @@ impl Ship {
             stamp,
             commands,
             members,
-            phase: Phase::Waiting(None),
+            phase: Phase::Waiting,
+            fresh: true,
         })
     }
 
@@ -184,6 +166,23 @@ impl Ship {
 
     pub fn states(&self) -> impl Iterator<Item = (u64, State)> + '_ {
         self.commands.iter().map(|c| (c.id, c.state))
+    }
+
+    pub fn set_gravity(&mut self, id: u64, gravity: DVec3) -> Result<(), Error> {
+        if !gravity.is_finite() {
+            return Err(Error::Input);
+        }
+        let &slot = self.rig.slots.get(&id).ok_or(Error::Input)?;
+        let body = if slot == 0 {
+            &mut self.hull
+        } else {
+            &mut self.members[slot - 1]
+        };
+        if body.gravity != gravity {
+            body.gravity = gravity;
+            body.sleeping = false;
+        }
+        Ok(())
     }
 
     pub fn apply_kicks(&mut self, kicks: &[(u64, DVec3, DVec3)]) -> Result<(), Error> {
@@ -212,7 +211,7 @@ impl Ship {
         {
             return Ok(());
         }
-        let mut projection = group::project(self, &loads)?;
+        let mut projection = projection::project(self, &loads)?;
         let mut ledger = Vec::new();
         for (slot, (body, (dv, dw))) in std::iter::once(&self.hull)
             .chain(&self.members)
@@ -248,7 +247,6 @@ impl Ship {
                 return Err(Error::UnsafeStep);
             }
         }
-        // Waiting 的成员已含未交给船壳的反作用，只叠加增量，不用船壳的暂存速度重建成员。
         for (body, (linear, angular)) in std::iter::once(&mut self.hull)
             .chain(&mut self.members)
             .zip(projection.velocities)
@@ -269,10 +267,8 @@ impl Ship {
     }
 
     pub fn pending(&self) -> Option<&Receipt> {
-        match &self.phase {
-            Phase::Waiting(r) => r.as_ref(),
-            Phase::Ready(_) => None,
-        }
+        // Rapier 已在同一子步对两端施力，不产生延后回执。
+        None
     }
 
     pub fn stamp(&self) -> Stamp {
@@ -280,7 +276,7 @@ impl Ship {
     }
 
     pub fn detach(&mut self, stamp: Stamp, member: u64) -> Result<Ship, Error> {
-        if stamp != self.stamp || !matches!(self.phase, Phase::Waiting(_)) {
+        if stamp != self.stamp || !matches!(self.phase, Phase::Waiting) {
             return Err(Error::Input);
         }
         let cut = self
@@ -292,7 +288,7 @@ impl Ship {
         let generation = stamp.generation.checked_add(1).ok_or(Error::Input)?;
         let mut branch = Ship {
             hull: self.members[cut].clone(),
-            rig: Articulation::bare(member, self.rig.nodes[cut].tree.clone()),
+            rig: Articulation::bare(member),
             stamp: Stamp {
                 id: member,
                 generation,
@@ -300,13 +296,10 @@ impl Ship {
             },
             commands: Vec::new(),
             members: Vec::new(),
-            phase: Phase::Waiting(None),
+            phase: Phase::Waiting,
+            fresh: self.fresh,
         };
-        // 已结算的动件按世界末态拆出。未施加的冲量只属于旧船壳，拆轴不改变其质量矩和参考点。
         self.stamp.generation = generation;
-        if let Phase::Waiting(Some(r)) = &mut self.phase {
-            r.due = self.stamp;
-        }
         let nodes = std::mem::take(&mut self.rig.nodes);
         let commands = std::mem::take(&mut self.commands);
         let members = std::mem::take(&mut self.members);
@@ -320,7 +313,7 @@ impl Ship {
             } else {
                 &mut *self
             };
-            target.rig.append(node.joint, node.pivot, node.tree);
+            target.rig.append(node.joint, node.pivot, node.inertia);
             target.commands.push(cmd);
             target.members.push(body);
         }
@@ -328,136 +321,24 @@ impl Ship {
     }
 
     pub fn begin(&mut self, stamp: Stamp) -> Result<Option<Receipt>, Error> {
-        if stamp != self.stamp || self.hull.id != stamp.id {
+        if stamp != self.stamp || self.hull.id != stamp.id || !matches!(self.phase, Phase::Waiting)
+        {
             return Err(Error::Input);
         }
-        let Phase::Waiting(pending) = &mut self.phase else {
-            return Err(Error::Input);
-        };
-        if let Some(r) = pending.as_ref() {
-            if r.due != stamp {
-                return Err(Error::Input);
-            }
-            let load = r.impulse.shifted(r.point - self.hull.center());
-            let v = self.hull.linear + load.linear / self.hull.mass.kg;
-            let w = self.hull.angular + angular(&self.hull, load.angular);
-            if !v.is_finite() || !w.is_finite() {
-                return Err(Error::UnsafeStep);
-            }
-            self.hull.linear = v;
-            self.hull.angular = w;
-        }
-        let received = pending.take();
         self.phase = Phase::Ready(Vec::new());
-        Ok(received)
+        Ok(None)
     }
 
     pub fn advance(&mut self, drives: &[(u64, Drive)]) -> Result<Step, Error> {
-        let Phase::Ready(entries) = &self.phase else {
-            return Err(Error::Input);
-        };
-        if !entries.is_empty() {
-            let group = advance_group(std::slice::from_mut(self), drives)?;
-            return Ok(Step {
-                axes: group.axes,
-                on_root: group.roots[0]
-                    .on_root
-                    .shifted(self.hull.pose.rotation * self.hull.mass.center),
-                contacts: group.contacts,
-                limits: group.limits,
-                impact_j: group.impact_j,
-            });
-        }
-        let due = Stamp {
-            tick: self.stamp.tick.checked_add(1).ok_or(Error::Input)?,
-            ..self.stamp
-        };
-        let mut commands = Vec::with_capacity(drives.len());
-        for &(id, drive) in drives {
-            let i = self
-                .rig
-                .slots
-                .get(&id)
-                .and_then(|i| i.checked_sub(1))
-                .ok_or(Error::Input)?;
-            commands.push(Command {
-                drive,
-                ..self.commands[i]
-            });
-        }
-        let commands = self.rig.inputs(&commands)?;
-        if self.hull.prescribed {
-            let result = self.rig.step(&self.hull, &commands, self.hull.gravity)?;
-            self.hull.pose.translation += self.hull.linear * DT;
-            self.publish(due, &result.axes, None);
-            return Ok(result);
-        }
-        let angles: Vec<_> = commands.iter().map(|cmd| cmd.state.angle).collect();
-        let rates: Vec<_> = commands.iter().map(|cmd| cmd.state.speed).collect();
-        let start = self.rig.frame(&angles);
-        let c = Carrier::new(&self.rig, &self.hull, &start, &rates)?;
-        let mut reference = self.hull.clone();
-        let q = reference.pose.rotation;
-        reference.linear += reference.gravity * DT + q * c.translation;
-        let system = System {
-            rig: &self.rig,
-            carrier: Some(c),
-        };
-        let mut step = system.simulate(&reference, &commands, reference.gravity)?;
-        let angles: Vec<_> = step.axes.iter().map(|a| a.state.angle).collect();
-        let rates: Vec<_> = step.axes.iter().map(|a| a.state.speed).collect();
-        let frame = self.rig.frame(&angles);
-        let end = system
-            .carrier
-            .as_ref()
-            .unwrap()
-            .base(&self.rig, &frame, &rates);
-        let mut hull = self.hull.clone();
-        let h0 = spin(&hull);
-        hull.sleeping = false;
-        hull.pose = Pose {
-            translation: reference.pose.point(end.pose.translation) + reference.linear * DT,
-            rotation: if end.pose.rotation == glam::DQuat::IDENTITY {
-                q
-            } else {
-                (q * end.pose.rotation).normalize()
-            },
-        };
-        hull.linear += hull.gravity * DT;
-        hull.angular = angular(&hull, h0);
-        let mut confirmed = hull.clone();
-        confirmed.angular = q * end.angular;
-        let impulse = Load {
-            linear: hull.mass.kg * (reference.linear + q * end.linear - hull.linear),
-            angular: spin(&confirmed) - h0,
-        };
-        step.on_root = impulse.shifted(hull.pose.rotation * hull.mass.center);
-        if !step.on_root.is_finite()
-            || !hull.center().is_finite()
-            || !hull.linear.is_finite()
-            || !hull.angular.is_finite()
-            || !confirmed.angular.is_finite()
-        {
-            return Err(Error::UnsafeStep);
-        }
-        let residual = impulse.linear != DVec3::ZERO || impulse.angular != DVec3::ZERO;
-        let receipt = (!self.commands.is_empty() && residual).then_some(Receipt {
-            issued: self.stamp,
-            due,
-            point: hull.center(),
-            impulse,
-        });
-        self.hull = hull;
-        self.publish(due, &step.axes, receipt);
-        Ok(step)
-    }
-
-    fn publish(&mut self, due: Stamp, axes: &[super::AxisStep], receipt: Option<Receipt>) {
-        for (cmd, a) in self.commands.iter_mut().zip(axes) {
-            cmd.state = a.state;
-        }
-        self.members = axes.iter().map(|a| a.member.clone()).collect();
-        self.stamp = due;
-        self.phase = Phase::Waiting(receipt);
+        let group = advance_group(std::slice::from_mut(self), drives)?;
+        Ok(Step {
+            axes: group.axes,
+            on_root: group.roots[0]
+                .on_root
+                .shifted(self.hull.pose.rotation * self.hull.mass.center),
+            contacts: group.contacts,
+            limits: group.limits,
+            impact_j: group.impact_j,
+        })
     }
 }

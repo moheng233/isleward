@@ -1,0 +1,411 @@
+use super::{
+    Body, Collider, ContactDiagnostic, FRICTION, Pose, Report,
+    small_steps::{SmallStepConfig, SmallStepStats},
+};
+use crate::{Mass, precision::OVERLAP_M};
+use glam::{DQuat, DVec3};
+use rapier3d_f64::{parry::query, prelude as r};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+mod contacts;
+
+pub(super) fn vector(v: DVec3) -> r::Vector {
+    r::Vector::from_array(v.to_array())
+}
+
+pub(super) fn vec3(v: r::Vector) -> DVec3 {
+    DVec3::from_array(v.to_array())
+}
+
+pub(super) fn rotation(q: DQuat) -> r::Rotation {
+    r::Rotation::from_array(q.to_array())
+}
+
+pub(super) fn quat(q: r::Rotation) -> DQuat {
+    DQuat::from_array(q.to_array())
+}
+
+pub(crate) fn pose(p: Pose) -> r::Pose {
+    r::Pose::from_parts(vector(p.translation), rotation(p.rotation))
+}
+
+fn mass_properties(mass: Mass) -> r::MassProperties {
+    r::MassProperties::with_inertia_matrix(
+        vector(mass.center),
+        mass.kg,
+        r::Matrix::from_cols_array(&mass.inertia.to_cols_array()),
+    )
+}
+
+pub(crate) fn leaf(c: &Collider) -> Result<(r::Pose, r::SharedShape), String> {
+    if !c.min.is_finite() || !c.max.is_finite() || !c.min.cmplt(c.max).all() {
+        return Err("invalid collider bounds".into());
+    }
+    let center = (c.min + c.max) * 0.5;
+    let shape = if let Some(hull) = &c.hull {
+        let vertices: Vec<_> = hull.vertices.iter().map(|&v| vector(v - center)).collect();
+        if !vertices.iter().all(|p| p.is_finite()) {
+            return Err("non-finite convex collider".into());
+        }
+        r::SharedShape::convex_hull(&vertices).ok_or("degenerate convex collider")?
+    } else {
+        let half = (c.max - c.min) * 0.5;
+        r::SharedShape::cuboid(half.x, half.y, half.z)
+    };
+    Ok((r::Pose::from_translation(vector(center)), shape))
+}
+
+fn collider(shapes: &[Collider]) -> Result<Option<r::ColliderBuilder>, String> {
+    let (local, shape) = match shapes {
+        [] => return Ok(None),
+        [single] => leaf(single)?,
+        many => {
+            let parts = many.iter().map(leaf).collect::<Result<_, _>>()?;
+            (r::Pose::identity(), r::SharedShape::compound(parts))
+        }
+    };
+    // 质量矩由体素、部件和装载物共同决定，碰撞体只提供边界。
+    Ok(Some(
+        r::ColliderBuilder::new(shape)
+            .position(local)
+            .density(0.)
+            .friction(FRICTION),
+    ))
+}
+
+pub(super) fn overlaps(a: Pose, ca: &Collider, b: Pose, cb: &Collider) -> bool {
+    contact_depth(a, ca, b, cb) > OVERLAP_M
+}
+
+pub(super) fn contact_depth(a: Pose, ca: &Collider, b: Pose, cb: &Collider) -> f64 {
+    let (la, sa) = leaf(ca).expect("valid placement shape");
+    let (lb, sb) = leaf(cb).expect("valid target shape");
+    let relative = Pose {
+        translation: b.translation - a.translation,
+        rotation: b.rotation,
+    };
+    let first = r::Pose::from_parts(r::Vector::ZERO, rotation(a.rotation)) * la;
+    query::contact(&first, sa.as_ref(), &(pose(relative) * lb), sb.as_ref(), 0.)
+        .expect("supported convex collider pair")
+        .map_or(0., |c| (-c.dist).max(0.))
+}
+
+#[cfg(any(test, feature = "bench-narrow"))]
+pub(super) fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64) -> f64 {
+    let motion = |b: &Body, c: &Collider| {
+        let (offset, shape) = leaf(c).expect("valid benchmark shape");
+        let path = query::NonlinearRigidMotion::new(
+            pose(b.pose) * offset,
+            vector(b.mass.center) - offset.translation,
+            vector(b.linear),
+            vector(b.angular),
+        );
+        (path, shape)
+    };
+    let (a, sa) = motion(a, ca);
+    let (b, sb) = motion(b, cb);
+    query::cast_shapes_nonlinear(&a, sa.as_ref(), &b, sb.as_ref(), 0., horizon, true)
+        .expect("supported convex sweep")
+        .map_or(horizon, |hit| hit.time_of_impact)
+}
+
+type Handles = BTreeMap<u64, r::RigidBodyHandle>;
+
+pub(super) trait JointDriver {
+    fn prepare(&mut self, world: &mut r::PhysicsWorld, handles: &Handles) -> Result<(), String>;
+    fn before_step(&mut self, world: &mut r::PhysicsWorld, dt: f64);
+    fn after_step(&mut self, world: &r::PhysicsWorld, dt: f64, impulses: &[ContactDiagnostic]);
+}
+
+impl JointDriver for () {
+    fn prepare(&mut self, world: &mut r::PhysicsWorld, _: &Handles) -> Result<(), String> {
+        if !world.impulse_joints.is_empty() {
+            let stale: Vec<_> = world.impulse_joints().map(|(h, _)| h).collect();
+            for h in stale {
+                world.remove_impulse_joint(h);
+            }
+        }
+        Ok(())
+    }
+
+    fn before_step(&mut self, _: &mut r::PhysicsWorld, _: f64) {}
+    fn after_step(&mut self, _: &r::PhysicsWorld, _: f64, _: &[ContactDiagnostic]) {}
+}
+
+struct Binding {
+    handle: r::RigidBodyHandle,
+    geometry: Arc<[Collider]>,
+    mass: Mass,
+    gravity: DVec3,
+}
+
+pub(super) struct Simulation {
+    world: r::PhysicsWorld,
+    bindings: BTreeMap<u64, Binding>,
+    handles: Handles,
+    order: Vec<r::RigidBodyHandle>,
+    forced: BTreeSet<u64>,
+    contacts: contacts::Contacts,
+    stats: SmallStepStats,
+    config: SmallStepConfig,
+}
+
+impl Simulation {
+    pub(super) fn new(config: SmallStepConfig) -> Self {
+        let mut world = r::PhysicsWorld::new();
+        world.gravity = r::Vector::ZERO;
+        let params = &mut world.integration_parameters;
+        // 时间分片由调用层控制。每片只积分一次，关节回写才是整片冲量。
+        params.num_solver_iterations = 1;
+        params.num_internal_pgs_iterations = config.iterations;
+        params.num_internal_stabilization_iterations = config.iterations;
+        params.normalized_prediction_distance = config.prediction_m;
+        // 冻结旧力臂会让双体的世界作用点分离，无法用同一接触点结算两侧角冲量。
+        params.contact_recycling = false;
+        params.normalized_allowed_linear_error = config.contact_arc_m;
+        params.friction_model = r::FrictionModel::Coulomb;
+        params.contact_clustering = false;
+        params.max_ccd_substeps = 1;
+        if !config.warm_start {
+            params.warmstart_coefficient = 0.;
+            params.warmstart_joints = false;
+        }
+        Self {
+            world,
+            config,
+            bindings: BTreeMap::new(),
+            handles: BTreeMap::new(),
+            order: Vec::new(),
+            forced: BTreeSet::new(),
+            contacts: contacts::Contacts::new(config.retention_m),
+            stats: Default::default(),
+        }
+    }
+
+    pub(super) fn is_current_geometry(&self, b: &Body) -> bool {
+        self.bindings
+            .get(&b.id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.geometry, &b.colliders))
+    }
+
+    fn sync(&mut self, bodies: &[Body]) -> Result<(), String> {
+        self.order.clear();
+        self.handles.clear();
+        for (slot, b) in bodies.iter().enumerate() {
+            let kind = if !b.prescribed {
+                r::RigidBodyType::Dynamic
+            } else if b.linear == DVec3::ZERO {
+                r::RigidBodyType::Fixed
+            } else {
+                r::RigidBodyType::KinematicVelocityBased
+            };
+            let old = self.bindings.get(&b.id);
+            let changed = old.is_none_or(|entry| !Arc::ptr_eq(&entry.geometry, &b.colliders));
+            let shape = if changed {
+                collider(&b.colliders).map_err(|error| format!("body {}: {error}", b.id))?
+            } else {
+                None
+            };
+            let handle = match old {
+                Some(entry) => entry.handle,
+                None => self.world.insert_body(r::RigidBodyBuilder::new(kind)),
+            };
+            if self.handles.insert(b.id, handle).is_some() {
+                return Err(format!("duplicate rigid body {}", b.id));
+            }
+            self.order.push(handle);
+            if changed {
+                if let Some(&h) = self.world.bodies[handle].colliders().first() {
+                    self.world.remove_collider(h);
+                }
+                if let Some(shape) = shape {
+                    self.world.insert_collider(shape, Some(handle));
+                }
+            }
+            let rb = &mut self.world.bodies[handle];
+            let type_changed = rb.body_type() != kind;
+            let mass_changed = type_changed || old.is_none_or(|entry| entry.mass != b.mass);
+            let force_changed = mass_changed || old.is_none_or(|entry| entry.gravity != b.gravity);
+            rb.user_data = ((slot as u128) << 64) | u128::from(b.id);
+            if type_changed {
+                rb.set_body_type(kind, true);
+            }
+            if mass_changed {
+                rb.enable_ccd(!b.prescribed);
+                rb.set_additional_mass_properties(
+                    if b.prescribed {
+                        r::MassProperties::default()
+                    } else {
+                        mass_properties(b.mass)
+                    },
+                    true,
+                );
+            }
+            if changed || mass_changed {
+                rb.recompute_mass_properties_from_colliders(&self.world.colliders);
+            }
+            if *rb.position() != pose(b.pose) {
+                rb.set_position(pose(b.pose), true);
+            }
+            if rb.linvel() != vector(b.linear) {
+                rb.set_linvel(vector(b.linear), true);
+            }
+            if rb.angvel() != vector(b.angular) {
+                rb.set_angvel(vector(b.angular), true);
+            }
+            if force_changed {
+                rb.reset_forces(true);
+                if !b.prescribed {
+                    rb.add_force(vector(b.gravity * b.mass.kg), true);
+                }
+            }
+            if !b.prescribed
+                && (changed || self.forced.contains(&b.id) || (!b.sleeping && rb.is_sleeping()))
+            {
+                rb.wake_up(true);
+            }
+            if changed || force_changed {
+                self.bindings.insert(
+                    b.id,
+                    Binding {
+                        handle,
+                        geometry: b.colliders.clone(),
+                        mass: b.mass,
+                        gravity: b.gravity,
+                    },
+                );
+            }
+        }
+        self.forced.clear();
+        self.bindings.retain(|id, entry| {
+            if self.handles.contains_key(id) {
+                return true;
+            }
+            self.world.remove_body(entry.handle);
+            false
+        });
+        Ok(())
+    }
+
+    fn update_prediction(&mut self, dt: f64) {
+        // 硬 CCD 不互扫两颗子弹；常开软 CCD 又会按线速度剔除纯旋转的近距离接触。
+        let threshold_sq = (0.5 * self.config.prediction_m / dt).powi(2);
+        for &handle in &self.order {
+            let rb = &self.world.bodies[handle];
+            let fast = rb.linvel().length_squared() > threshold_sq;
+            if fast != (rb.soft_ccd_prediction() > 0.) {
+                self.world.bodies[handle].set_soft_ccd_prediction(if fast {
+                    f64::INFINITY
+                } else {
+                    0.
+                });
+            }
+        }
+    }
+
+    fn publish(&self, bodies: &mut [Body]) {
+        for (body, &handle) in bodies.iter_mut().zip(&self.order) {
+            let rb = &self.world.bodies[handle];
+            body.pose = Pose {
+                translation: vec3(rb.position().translation),
+                rotation: quat(rb.position().rotation),
+            };
+            body.linear = vec3(rb.linvel());
+            body.angular = vec3(rb.angvel());
+            body.sleeping = rb.is_dynamic() && rb.is_sleeping();
+        }
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        bodies: &mut [Body],
+        dt: f64,
+        joints: &mut impl JointDriver,
+        report: &mut Report<'_>,
+    ) -> Result<(), String> {
+        super::validate_step(bodies, dt)?;
+        self.contacts.clear();
+        self.stats = SmallStepStats::default();
+        if dt == 0. {
+            return Ok(());
+        }
+        let h = dt / self.config.substeps as f64;
+        if h == 0. {
+            return Err("small step duration underflow".into());
+        }
+        self.sync(bodies)?;
+        self.world.integration_parameters.dt = h;
+        joints.prepare(&mut self.world, &self.handles)?;
+        let audit_motion =
+            matches!(report, Report::Audit(_)) && bodies.iter().any(|b| !b.prescribed);
+        if let Report::Audit(audit) = report
+            && audit_motion
+        {
+            audit.external.extend(bodies.iter().map(|b| {
+                (
+                    b.id,
+                    if b.prescribed {
+                        DVec3::ZERO
+                    } else {
+                        b.mass.kg * b.gravity * dt
+                    },
+                )
+            }));
+        }
+        for i in 0..self.config.substeps {
+            let time = i as f64 * h;
+            joints.before_step(&mut self.world, h);
+            self.update_prediction(h);
+            if audit_motion {
+                report.begin(time, h, bodies);
+            }
+            let start = self.contacts.impulses().len();
+            self.contacts.begin(&self.world);
+            // 未启用计时器时 Rapier 只写发生过 CCD 的步，不自动清零。
+            self.world.physics_pipeline.counters.ccd.num_substeps = 0;
+            self.world.step();
+            self.stats.boundaries += 1;
+            self.stats.sweeps += self.world.physics_pipeline.counters.ccd.num_substeps;
+            self.stats.active_body_steps += self.world.islands.num_active_bodies();
+            let invalid = self.world.quarantine();
+            if !invalid.is_empty() {
+                return Err(format!(
+                    "Rapier quarantined bodies {:?} or colliders {:?}",
+                    invalid.bodies(),
+                    invalid.colliders()
+                ));
+            }
+            self.contacts
+                .collect(&self.world, time, h, &mut self.stats, report);
+            joints.after_step(&self.world, h, &self.contacts.impulses()[start..]);
+            if i + 1 == self.config.substeps || audit_motion {
+                self.publish(bodies);
+                report.finish(bodies);
+            }
+        }
+        if audit_motion {
+            report.begin(dt, 0., bodies);
+            report.finish(bodies);
+        }
+        super::validate_step(bodies, dt)
+    }
+
+    pub(super) fn stats(&self) -> SmallStepStats {
+        self.stats
+    }
+    pub(super) fn impulses(&self) -> &[ContactDiagnostic] {
+        self.contacts.impulses()
+    }
+    pub(super) fn keep_awake(&mut self, id: u64) {
+        self.forced.insert(id);
+    }
+    pub(super) fn translate_impulses(&mut self, delta: DVec3) {
+        self.contacts.translate(delta);
+    }
+    pub(super) fn frame(&self, dt: f64) -> super::ContactStep {
+        self.contacts.frame(dt)
+    }
+}

@@ -155,7 +155,9 @@ fn mixed_box_and_hull_share_only_covered_vertices_on_a_tiled_plane() {
                             rows.iter().any(|r| r.point.distance(p) < EPS),
                             !missing || x > 0. || y > 1.,
                             "missing={missing} reverse={reverse} p={p:?} rows={:?}",
-                            rows.iter().map(|r| (r.pair, r.point)).collect::<Vec<_>>()
+                            rows.iter()
+                                .map(|r| ((r.first, r.second), r.point))
+                                .collect::<Vec<_>>()
                         );
                     }
                 }
@@ -250,7 +252,7 @@ fn tilted_edge_keeps_its_local_depth_across_a_tiled_plane() {
             let midpoint = p - 0.5 * p.z * DVec3::Z;
             assert!(rows.iter().any(|r| r.point.distance(midpoint) < EPS
                 && r.normal.cross(DVec3::Z).length() < EPS
-                && (r.depth - (-p.z).max(0.)).abs() < 1e-14));
+                && (r.penetration - (-p.z).max(0.)).abs() < 1e-14));
         }
     }
 }

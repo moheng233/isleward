@@ -8,47 +8,30 @@ mod settling_guards;
 mod sliding;
 mod small_steps;
 
-#[test]
-fn coincident_edges_preserve_all_corners_under_roundoff() {
-    let deck = Collider::cuboid(DVec3::new(-2., -0.5, -0.0625), DVec3::new(2., 0.5, 0.0625));
-    let cube = Collider::cuboid(-DVec3::splat(0.5), DVec3::splat(0.5));
-    let a = Shape::new(
-        Pose {
-            translation: DVec3::Z * 0.0625,
-            ..Pose::IDENTITY
-        },
-        &deck,
-    );
-    for dx in [-1., 1.] {
-        for dy in [-1., 1.] {
-            let b = Shape::new(
-                Pose {
-                    translation: DVec3::new(dx * 1.5, 0., 0.625),
-                    rotation: DQuat::from_xyzw(
-                        dy * 4.114946225554055e-17,
-                        -dx * 1.9053546992097476e-18,
-                        0.,
-                        1.,
-                    ),
-                },
-                &cube,
-            );
-            for (first, second) in [(&a, &b), (&b, &a)] {
-                let plane = contact::contact_plane(first, second, DVec3::ZERO);
-                let points = manifold(first, second, &plane);
-                assert_eq!(points.len(), 4, "{points:?}");
-                for x in [1., 2.] {
-                    for y in [-0.5, 0.5] {
-                        assert!(
-                            points
-                                .iter()
-                                .any(|p| p.point.abs_diff_eq(DVec3::new(dx * x, y, 0.125), EPS))
-                        );
-                    }
-                }
-            }
-        }
-    }
+mod backend;
+
+use super::rapier::safe_interval;
+use crate::{
+    broad_phase::Pair,
+    precision::{REPORT_IMPULSE_NS, RIGID_CONTACT_M},
+};
+use glam::DMat3;
+
+const CCD_RESERVE_M: f64 = 2.5e-9;
+const PENETRATION_M: f64 = 1e-10;
+const REST_SLIP_MPS: f64 = 1e-12;
+const SOLVER_DELTA_MPS: f64 = 1e-13;
+const REST_FRICTION_LIMIT: f64 = FRICTION * (1. - 4. * f64::EPSILON);
+
+fn pose_at(body: &Body, dt: f64) -> Pose {
+    body.project(body.linear, dt)
+}
+
+fn collect_contacts(broad: &mut BroadPhase, bodies: &[Body], rows: &mut Vec<ContactDiagnostic>) {
+    let audit = broad
+        .step_with_audit(&mut bodies.to_vec(), crate::DT)
+        .unwrap();
+    rows.extend(audit.substeps[0].rows.iter().map(|row| row.net));
 }
 
 const EPS: f64 = 1e-10;
@@ -75,37 +58,6 @@ fn changing_edges_follow_the_support_normal_not_the_world_frame() {
     for t in [next(&deck, &top), next(&top, &deck)] {
         let crossing = angle / 0.01;
         assert!((crossing * 0.999..=crossing + 1e-14).contains(&t), "t={t}");
-    }
-}
-
-#[test]
-fn a_corner_crossing_the_extension_of_a_finite_deck_does_not_set_the_clock() {
-    let deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
-    let mut top = body(2, (1. + 1.05e-8) * DVec3::Z, 100., DVec3::ZERO);
-    top.pose.rotation = DQuat::from_rotation_y(-8e-9);
-    top.angular = 0.4 * DVec3::Y;
-    top.linear = -0.2 * DVec3::Z;
-    let sweep = Sweep {
-        body: &top,
-        leaf: &top.colliders[0],
-        start: top.pose.translation,
-        linear: top.linear,
-    };
-    for width in [0., 1.] {
-        let leaf = Collider::cuboid(-DVec3::ONE, DVec3::new(width, 1., 0.5));
-        let floor = Sweep {
-            body: &deck,
-            leaf: &leaf,
-            start: DVec3::ZERO,
-            linear: DVec3::ZERO,
-        };
-        let t = vertex_transition(&floor, &floor.at(0.), &sweep, DVec3::Z, crate::DT);
-        if width == 0. {
-            assert_eq!(t, crate::DT);
-        } else {
-            let tip = pose_at(&top, t).point(DVec3::new(0.5, 0., -0.5));
-            assert!(t > 0. && t < crate::DT && (0. ..SKIN).contains(&(tip.z - 0.5)));
-        }
     }
 }
 
@@ -154,89 +106,6 @@ fn body(id: u64, translation: DVec3, mass: f64, gravity: DVec3) -> Body {
         prescribed: mass == 0.0,
         sleeping: false,
         gravity,
-    }
-}
-
-#[test]
-fn separating_row_retracts_its_previous_normal_and_shear_impulses() {
-    let mut bodies = [
-        body(1, -DVec3::Z, 0., DVec3::ZERO),
-        body(2, DVec3::ZERO, 1., DVec3::ZERO),
-    ];
-    let state = bodies.each_ref().map(SolverBody::of);
-    let mut c = Constraint {
-        pair: Pair {
-            a: 0,
-            b: 1,
-            ca: 0,
-            cb: 0,
-        },
-        point: -0.5 * DVec3::Z,
-        normal: DVec3::Z,
-        depth: 0.,
-        j: 0.,
-        friction: DVec3::ZERO,
-        steady: false,
-    };
-    let row = ContactResponse::new(&c, &bodies, &state);
-    bodies[1].linear = DVec3::X - DVec3::Z;
-    c.solve(&mut bodies, &state, &row);
-    assert!(c.j > 0. && c.friction.x < 0. && bodies[1].angular.y > 0.);
-    bodies[1].linear += 2. * DVec3::Z;
-    assert!(c.solve(&mut bodies, &state, &row) > 0.);
-    assert_eq!((c.j, c.friction), (0., DVec3::ZERO));
-    assert_eq!(c.solve(&mut bodies, &state, &row), 0.);
-    assert_eq!(bodies[1].linear, DVec3::X + DVec3::Z);
-    assert_eq!(bodies[1].angular, DVec3::ZERO);
-}
-
-#[test]
-fn local_rechecks_match_full_contact_closure_and_keep_leaf_order() {
-    let mut deck = body(1, -DVec3::Z, 0., DVec3::ZERO);
-    deck.colliders = Arc::from([Collider::cuboid(DVec3::splat(-9.), DVec3::new(9., 9., 0.5))]);
-    let mut bridge = body(2, DVec3::ZERO, 2., DVec3::ZERO);
-    bridge.colliders = [-1., 1.]
-        .map(|x| {
-            let p = DVec3::X * x;
-            Collider::cuboid(p - DVec3::splat(0.5), p + DVec3::splat(0.5))
-        })
-        .into();
-    let mut bodies = [
-        deck,
-        bridge,
-        body(3, -DVec3::X + DVec3::Z, 1., DVec3::ZERO),
-        body(4, DVec3::X + DVec3::Z, 1., DVec3::ZERO),
-        body(5, DVec3::ZERO, 1., DVec3::ZERO),
-        body(6, 4. * DVec3::X, 1., DVec3::ZERO),
-    ];
-    bodies[4].colliders = Arc::from([Collider::cuboid(-DVec3::splat(0.25), DVec3::splat(0.25))]);
-    let mut broad = BroadPhase::default();
-    for free in [false, true] {
-        for _ in 0..2 {
-            bodies.reverse();
-            let mut full = Vec::new();
-            collect_contacts(&mut broad, &bodies, &mut full);
-            let mut active: Vec<_> = bodies.iter().map(|b| b.id == 3).collect();
-            let mut local = Vec::new();
-            collect_connected(&mut broad, &bodies, &mut active, &mut local);
-            assert_eq!(
-                active,
-                bodies
-                    .each_ref()
-                    .map(|b| matches!(b.id, 2..=4) || (free && b.id != 5))
-            );
-            let expected: Vec<_> = full
-                .iter()
-                .filter(|c| active[c.pair.a] || active[c.pair.b])
-                .collect();
-            assert_eq!(local.len(), expected.len());
-            for (a, b) in local.iter().zip(expected) {
-                assert_eq!(a.pair, b.pair);
-                assert_eq!(a.diagnostic(&bodies, 0.), b.diagnostic(&bodies, 0.));
-            }
-        }
-        bodies[0].prescribed = false;
-        bodies[0].mass = crate::Mass::cuboid(DVec3::splat(-9.), DVec3::new(9., 9., 0.5), 100.);
     }
 }
 
@@ -315,7 +184,7 @@ fn rotation_keeps_offset_center_fixed() {
     body.mass.center = DVec3::new(1.25, -0.5, 0.25);
     body.angular = DVec3::new(0.0, 0.0, 2.0);
     let center = body.center();
-    integrate(&mut body, 0.1);
+    step(std::slice::from_mut(&mut body), 0.1).unwrap();
     assert!(body.center().distance(center) < 1.0e-12);
     assert!(body.pose.translation.distance(DVec3::new(3.0, 2.0, -1.0)) > 1.0e-3);
 }

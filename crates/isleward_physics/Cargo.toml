@@ -9,5 +9,5 @@ bench-narrow = []
 [dependencies]
 bootstarp_tasks = { path = "../bootstarp_tasks" }
 glam.workspace = true
-rapier3d-f64 = "=0.36.1"
+rapier3d-f64 = { version = "=0.36.1", features = ["parallel"] }
 voxel = { path = "../voxel" }

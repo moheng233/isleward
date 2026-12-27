@@ -1,5 +1,126 @@
 use super::*;
 use crate::{DT, Mass};
+use bootstarp_tasks::{TaskClass, TaskLimits, TaskScheduler};
+
+#[test]
+fn moving_bodies_make_progress_when_the_other_worker_is_busy() {
+    use std::{collections::BTreeSet, sync::mpsc, time::Duration};
+
+    let scheduler = TaskScheduler::new(TaskLimits {
+        workers: 2,
+        background_workers: 1,
+        ..TaskLimits::default()
+    })
+    .unwrap();
+    let executor = scheduler.executor();
+    let (ready, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let busy = executor
+        .submit(TaskClass::Background, move |_| {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3))
+        })
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut broad = BroadPhase::default();
+    broad.set_executor(Some(executor));
+    let mut bodies = [
+        body(1, DVec3::ZERO, 1., DVec3::ZERO),
+        body(2, 5. * DVec3::X, 0., DVec3::ZERO),
+    ];
+    bodies[0].linear = 48. * DVec3::X;
+    let mut furthest = 0_f64;
+    let mut impulse = 0.;
+    for _ in 0..12 {
+        let contacts = broad.step_with_diagnostics(&mut bodies, DT).unwrap();
+        impulse += contacts.iter().map(|c| c.normal_impulse).sum::<f64>();
+        furthest = furthest.max(bodies[0].center().x);
+        assert_eq!(broad.island_stats().tasks, 1);
+    }
+    assert!((furthest - 4.).abs() < 1e-9, "{furthest}");
+    assert!(impulse > 0. && bodies[0].linear.x <= 0.);
+
+    let mut stack = Vec::new();
+    for i in 0..128 {
+        let offset = 3. * i as f64 * DVec3::X;
+        stack.push(body(2 * i, offset, 0., DVec3::ZERO));
+        stack.push(body(2 * i + 1, offset + DVec3::Z, 1., -DVec3::Z));
+    }
+    let expected: BTreeSet<_> = stack.chunks_exact(2).map(|p| (p[0].id, p[1].id)).collect();
+    let supported = |solver: &SmallSteps| {
+        solver
+            .impulses()
+            .iter()
+            .filter(|c| c.normal_impulse > 0.)
+            .map(|c| (c.first.min(c.second), c.first.max(c.second)))
+            .collect::<BTreeSet<_>>()
+    };
+    let mut solver = SmallSteps::default();
+    solver.step(&mut broad, &mut stack, DT).unwrap();
+    let _ = release.send(());
+    assert_eq!(busy.wait().unwrap(), Ok(()));
+    assert_eq!(solver.stats().pool_threads, 1);
+    assert_eq!(broad.island_stats().retries, 1);
+    assert_eq!(supported(&solver), expected);
+
+    let (send, idle) = mpsc::channel();
+    let executor = scheduler.executor();
+    let wake = scheduler
+        .executor()
+        .on_capacity_available(move || {
+            if executor.stats().running == 0 {
+                let _ = send.send(());
+            }
+        })
+        .unwrap();
+    idle.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(wake);
+    solver.step(&mut broad, &mut stack, DT).unwrap();
+    assert_eq!(solver.stats().pool_threads, 2);
+    assert_eq!(broad.island_stats().tasks, 1);
+    assert_eq!(supported(&solver), expected);
+}
+
+#[test]
+fn rapier_follows_the_host_pool_across_resets_and_scheduler_changes() {
+    let mut bodies = [body(1, DVec3::ZERO, 1., -DVec3::Z)];
+    let mut broad = BroadPhase::default();
+    let mut solver = SmallSteps::default();
+    let standalone = TaskLimits::default()
+        .workers
+        .min(std::thread::available_parallelism().map_or(1, usize::from));
+    solver.step(&mut broad, &mut bodies, DT).unwrap();
+    assert_eq!(solver.stats().pool_threads, standalone);
+    for workers in [1, 3] {
+        let scheduler = TaskScheduler::new(TaskLimits {
+            workers,
+            background_workers: 0,
+            outstanding: 1,
+            background_outstanding: 0,
+        })
+        .unwrap();
+        let executor = scheduler.executor();
+        broad.set_executor(Some(executor.clone()));
+        for _ in 0..2 {
+            solver.step(&mut broad, &mut bodies, DT).unwrap();
+            assert_eq!(solver.stats().pool_threads, workers);
+            assert_eq!(broad.island_stats().tasks, 1);
+            assert_eq!(broad.island_stats().retries, 0);
+            assert_eq!(executor.stats().outstanding, 0);
+            solver.reset();
+        }
+        let handle = executor.submit(TaskClass::Render, |_| ()).unwrap();
+        solver.step(&mut broad, &mut bodies, DT).unwrap();
+        assert_eq!(solver.stats().pool_threads, 1);
+        assert_eq!(broad.island_stats().retries, 1);
+        handle.wait().unwrap();
+        drop(scheduler);
+        solver.step(&mut broad, &mut bodies, DT).unwrap();
+        assert_eq!(solver.stats().pool_threads, 1);
+        assert_eq!(broad.island_stats().retries, 1);
+    }
+    assert!(bodies[0].linear.abs_diff_eq(-DVec3::Z * (9. * DT), 1e-12));
+}
 
 #[test]
 fn local_gravity_survives_reordering_mass_changes_and_explicit_reset() {

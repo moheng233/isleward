@@ -63,6 +63,12 @@ pub enum TaskClass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerScope {
+    Shared,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskError {
     Capacity { required: usize, limit: usize },
     Closed,
@@ -97,6 +103,7 @@ struct Job {
 struct State {
     queue: VecDeque<Job>,
     active: Vec<Cancellation>,
+    exclusive: bool,
     finishing: usize,
     background: usize,
     outstanding: usize,
@@ -377,32 +384,60 @@ impl TaskExecutor {
         self.0.limits
     }
 
+    pub fn try_install_logic<Value: Send>(
+        &self,
+        scope: WorkerScope,
+        task: impl FnOnce() -> Value + Send,
+    ) -> Result<Value, TaskError> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.closed {
+            return Err(TaskError::Closed);
+        }
+        let exclusive = scope == WorkerScope::All;
+        let nested = self.0.pool.current_thread_index().is_some();
+        if nested && (!exclusive || state.exclusive) {
+            drop(state);
+            return catch_unwind(AssertUnwindSafe(task)).map_err(|_| TaskError::Panicked);
+        }
+        // 借用的任务不能排入 'static 队列，要求全池的任务也不能等待其他任务退出。
+        let limit = self.0.limits.workers;
+        let busy = if state.exclusive {
+            limit
+        } else {
+            state.active.len()
+        };
+        let ahead = state
+            .queue
+            .iter()
+            .filter(|j| j.class != TaskClass::Background)
+            .count();
+        let required = busy + ahead + if exclusive { limit } else { 1 };
+        if required > limit {
+            return Err(TaskError::Capacity { required, limit });
+        }
+        let lease = self.0.reserve(&mut state, TaskClass::Logic)?;
+        let cancellation = Cancellation::default();
+        state.exclusive = exclusive;
+        state.active.push(cancellation.clone());
+        drop(state);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.0.pool.install(|| {
+                #[cfg(feature = "tracy")]
+                let _zone = tracy_client::span!("Task.Logic");
+                task()
+            })
+        }));
+        self.0.finish(&cancellation, lease);
+        result.map_err(|_| TaskError::Panicked)
+    }
+
     pub fn submit<Value: Send + 'static>(
         &self,
         class: TaskClass,
         task: impl FnOnce(Cancellation) -> Value + Send + 'static,
     ) -> Result<TaskHandle<Value>, TaskError> {
         let mut state = self.0.state.lock().unwrap();
-        if state.closed {
-            return Err(TaskError::Closed);
-        }
-        if state.outstanding >= self.0.limits.outstanding {
-            return Err(TaskError::Capacity {
-                required: state.outstanding + 1,
-                limit: self.0.limits.outstanding,
-            });
-        }
-        if class == TaskClass::Background
-            && state.background_outstanding >= self.0.limits.background_outstanding
-        {
-            return Err(TaskError::Capacity {
-                required: state.background_outstanding + 1,
-                limit: self.0.limits.background_outstanding,
-            });
-        }
-        state.outstanding += 1;
-        state.background_outstanding += usize::from(class == TaskClass::Background);
-        let lease = Arc::new(Lease(self.0.clone(), class));
+        let lease = self.0.reserve(&mut state, class)?;
         let task_lease = lease.clone();
         let cancellation = Cancellation::default();
         let task_cancellation = cancellation.clone();
@@ -448,6 +483,51 @@ impl TaskExecutor {
 }
 
 impl Shared {
+    fn reserve(
+        self: &Arc<Self>,
+        state: &mut State,
+        class: TaskClass,
+    ) -> Result<Arc<Lease>, TaskError> {
+        if state.closed {
+            return Err(TaskError::Closed);
+        }
+        if state.outstanding >= self.limits.outstanding {
+            return Err(TaskError::Capacity {
+                required: state.outstanding + 1,
+                limit: self.limits.outstanding,
+            });
+        }
+        if class == TaskClass::Background
+            && state.background_outstanding >= self.limits.background_outstanding
+        {
+            return Err(TaskError::Capacity {
+                required: state.background_outstanding + 1,
+                limit: self.limits.background_outstanding,
+            });
+        }
+        state.outstanding += 1;
+        state.background_outstanding += usize::from(class == TaskClass::Background);
+        Ok(Arc::new(Lease(self.clone(), class)))
+    }
+
+    fn finish(self: &Arc<Self>, cancellation: &Cancellation, lease: Arc<Lease>) {
+        let mut state = self.state.lock().unwrap();
+        state.exclusive = false;
+        state
+            .active
+            .retain(|active| !Arc::ptr_eq(&active.0, &cancellation.0));
+        state.background -= usize::from(lease.1 == TaskClass::Background);
+        state.finishing += 1;
+        drop(state);
+        drop(lease);
+        let mut state = self.state.lock().unwrap();
+        state.finishing -= 1;
+        self.idle.notify_all();
+        drop(state);
+        self.dispatch();
+        self.notify_capacity();
+    }
+
     fn notify_capacity(&self) {
         let observers = {
             let mut observers = self.observers.lock().unwrap();
@@ -477,7 +557,7 @@ impl Shared {
 
     fn dispatch(self: &Arc<Self>) {
         let mut state = self.state.lock().unwrap();
-        while !state.closed && state.active.len() < self.limits.workers {
+        while !state.closed && !state.exclusive && state.active.len() < self.limits.workers {
             let next = state
                 .queue
                 .iter()
@@ -507,20 +587,7 @@ impl Shared {
                     };
                     (job.run)();
                 }
-                let mut state = shared.state.lock().unwrap();
-                state
-                    .active
-                    .retain(|active| !Arc::ptr_eq(&active.0, &job.cancellation.0));
-                state.background -= usize::from(job.class == TaskClass::Background);
-                state.finishing += 1;
-                drop(state);
-                drop(job._lease);
-                let mut state = shared.state.lock().unwrap();
-                state.finishing -= 1;
-                shared.idle.notify_all();
-                drop(state);
-                shared.dispatch();
-                shared.notify_capacity();
+                shared.finish(&job.cancellation, job._lease);
             });
         }
     }
@@ -598,6 +665,69 @@ mod wake_tests;
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn whole_pool_logic_defers_new_jobs_until_the_borrow_ends() {
+        let scheduler = TaskScheduler::new(TaskLimits {
+            workers: 2,
+            background_workers: 1,
+            ..TaskLimits::default()
+        })
+        .unwrap();
+        let tasks = scheduler.executor();
+        let pending = tasks
+            .try_install_logic(WorkerScope::All, || {
+                let job = tasks.submit(TaskClass::Render, |_| 9).unwrap();
+                assert_eq!(tasks.stats().queued, 1);
+                assert_eq!(tasks.stats().running, 1);
+                assert_eq!(tasks.stats().outstanding, 2);
+                job
+            })
+            .unwrap();
+        assert_eq!(pending.wait().unwrap(), 9);
+    }
+
+    #[test]
+    fn scoped_logic_reuses_workers_and_releases_admission_after_unwinding() {
+        let runtime = TaskScheduler::new(TaskLimits {
+            workers: 1,
+            background_workers: 0,
+            outstanding: 1,
+            background_outstanding: 0,
+        })
+        .unwrap();
+        let tasks = runtime.executor();
+        let mut value = 0;
+        tasks
+            .try_install_logic(WorkerScope::All, || {
+                assert_eq!(tasks.0.pool.current_thread_index(), Some(0));
+                assert_eq!(tasks.stats().running, 1);
+                tasks
+                    .try_install_logic(WorkerScope::All, || value += 1)
+                    .unwrap();
+                assert_eq!(tasks.stats().outstanding, 1);
+            })
+            .unwrap();
+        assert_eq!(value, 1);
+        assert_eq!(
+            tasks.try_install_logic(WorkerScope::All, || panic!("failed tick")),
+            Err(TaskError::Panicked)
+        );
+        assert_eq!(tasks.stats().running, 0);
+        assert_eq!(tasks.stats().outstanding, 0);
+        let retained = tasks.submit(TaskClass::Render, |_| 42).unwrap();
+        assert!(matches!(
+            tasks.try_install_logic(WorkerScope::Shared, || value += 1),
+            Err(TaskError::Capacity { .. })
+        ));
+        assert_eq!(retained.wait().unwrap(), 42);
+        drop(runtime);
+        assert_eq!(
+            tasks.try_install_logic(WorkerScope::Shared, || value += 1),
+            Err(TaskError::Closed)
+        );
+        assert_eq!(value, 1);
+    }
 
     #[test]
     fn shared_pool_reserves_tick_capacity_and_drains_without_ticks() {

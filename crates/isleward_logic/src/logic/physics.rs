@@ -337,7 +337,7 @@ impl LogicWorld {
         Ok(())
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn small_step_stats(&self) -> Option<SmallStepStats> {
         if self
             .physics

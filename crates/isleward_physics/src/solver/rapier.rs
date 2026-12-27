@@ -114,7 +114,7 @@ pub(super) fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, ho
 
 type Handles = BTreeMap<u64, r::RigidBodyHandle>;
 
-pub(super) trait JointDriver {
+pub(super) trait JointDriver: Send {
     fn prepare(&mut self, world: &mut r::PhysicsWorld, handles: &Handles) -> Result<(), String>;
     fn before_step(&mut self, world: &mut r::PhysicsWorld, dt: f64);
     fn after_step(&mut self, world: &r::PhysicsWorld, dt: f64, impulses: &[ContactDiagnostic]);
@@ -328,7 +328,10 @@ impl Simulation {
     ) -> Result<(), String> {
         super::validate_step(bodies, dt)?;
         self.contacts.clear();
-        self.stats = SmallStepStats::default();
+        self.stats = SmallStepStats {
+            pool_threads: rapier3d_f64::rayon::current_num_threads(),
+            ..SmallStepStats::default()
+        };
         if dt == 0. {
             return Ok(());
         }

@@ -27,6 +27,8 @@ tracy-client = { version = "=0.19.1", default-features = false, features = ["ena
 cryoglyph = { git = "https://github.com/moheng233/cryoglyph.git", rev = "e3b136ff04da087c26626ff4e6f59770f0a9ea9f" }
 iced_nodegraph = { git = "https://github.com/moheng233/iced_nodegraph.git", rev = "b368e260957740dbe1a3da09f709ebf9cc117c5d" }
 iced_wgpu = { git = "https://github.com/moheng233/iced.git", rev = "b1d893cc0f01ce505b86b8531df4e5fd20a23793" }
+# dimforge/rapier#1018 允许等待方接手尚未开始的 BVH 优化，避免共享池自锁。
+rapier3d-f64 = { git = "https://github.com/dimforge/rapier.git", rev = "b0f27467a6d8ea03495bd96c5d0896bea19f9a2c" }
 
 [features]
 default = ["workshop"]

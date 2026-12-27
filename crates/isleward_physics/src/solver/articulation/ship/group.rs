@@ -135,7 +135,7 @@ impl SmallSteps {
             driver.add_body(b, bodies.len(), None)?;
             bodies.push(b.clone());
         }
-        self.step_jointed(&mut bodies, DT, &mut driver)
+        self.step_jointed(broad, &mut bodies, DT, &mut driver)
             .map_err(|_| driver.error.unwrap_or(Error::UnsafeStep))?;
         let involved = |a, b| driver.index[&a] < attached || driver.index[&b] < attached;
         let frame = if debug_contacts {

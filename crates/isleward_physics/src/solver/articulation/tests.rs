@@ -54,6 +54,31 @@ fn joint(axis: DVec3) -> Joint {
 }
 
 #[test]
+fn jointed_and_audited_steps_share_the_supplied_pool() {
+    use bootstarp_tasks::{TaskLimits, TaskScheduler};
+    let scheduler = TaskScheduler::new(TaskLimits {
+        workers: 2,
+        background_workers: 1,
+        ..TaskLimits::default()
+    })
+    .unwrap();
+    let mut broad = BroadPhase::default();
+    broad.set_executor(Some(scheduler.executor()));
+    let rig = Articulation::new(1, vec![joint(Z)]).unwrap();
+    let initial = State {
+        angle: 0.,
+        speed: 0.,
+    };
+    let mut ship = Ship::mounted(base(true), rig, STAMP, &[(2, initial)]).unwrap();
+    ship.begin(ship.stamp()).unwrap();
+    advance_mixed(&mut [ship], &[(2, OFF)], &mut [], &mut broad, true).unwrap();
+    assert_eq!(broad.solver.as_ref().unwrap().stats().pool_threads, 2);
+    broad.step_with_audit(&mut [base(false)], DT).unwrap();
+    assert_eq!(broad.solver.as_ref().unwrap().stats().pool_threads, 2);
+    assert_eq!(scheduler.executor().stats().outstanding, 0);
+}
+
+#[test]
 fn an_idle_assembly_sleeps_then_restarts_and_releases_its_joint() {
     let rig = Articulation::new(1, vec![joint(Z)]).unwrap();
     let initial = State {

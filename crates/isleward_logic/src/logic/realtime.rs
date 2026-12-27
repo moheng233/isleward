@@ -405,6 +405,46 @@ mod tests {
     use voxel::{Symbol, VoxelModel};
 
     #[test]
+    fn realtime_physics_uses_the_default_or_injected_worker_pool() {
+        let scheduler = TaskScheduler::new(TaskLimits {
+            workers: 2,
+            background_workers: 1,
+            ..TaskLimits::default()
+        })
+        .unwrap();
+        for executor in [None, Some(scheduler.executor())] {
+            let mut world = LogicWorld::default();
+            let workers = executor.as_ref().map_or_else(
+                || TaskLimits::default().workers,
+                |executor| executor.limits().workers,
+            );
+            if let Some(executor) = executor {
+                world.set_task_executor(executor);
+            }
+            let mut model = VoxelModel::empty();
+            let mut edit = model.begin_edit();
+            edit.set(IVec3::ZERO, Symbol::cube(31)).unwrap();
+            edit.publish();
+            world
+                .spawn_rigid(model, Pose::IDENTITY, glam::DVec3::X)
+                .unwrap();
+            let (send, receive) = mpsc::channel();
+            let mut host = Realtime::spawn(world, move |w| {
+                send.send(w.small_step_stats().unwrap()).unwrap();
+                Ok(())
+            });
+            let stats = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+            host.join().unwrap();
+            assert_eq!(stats.pool_threads, workers);
+            assert_eq!(
+                stats.boundaries,
+                crate::logic::SmallStepConfig::default().substeps
+            );
+            assert_eq!(scheduler.executor().stats().outstanding, 0);
+        }
+    }
+
+    #[test]
     fn invalid_input_and_normal_shutdown_are_not_worker_failures() {
         let mut host = Realtime::start_scene(LogicWorld::default());
         let invalid = Control {

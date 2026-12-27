@@ -5,6 +5,7 @@ use cases::Scene;
 use isleward_physics::{
     Body, DT,
     broad_phase::{BroadPhase, Stats, StepStats},
+    solver::small_steps::SmallStepConfig,
 };
 use std::{hint::black_box, time::Instant};
 
@@ -204,7 +205,18 @@ fn measure_step(scene: &Scene, solver: &mut BroadPhase) -> Result<String, String
         contact_queries,
         sweep_queries,
     } = solver.step_stats();
-    assert_eq!(contact_queries, sweep_queries + 1);
+    let substeps = SmallStepConfig::default().substeps;
+    let impacts = match scene.name {
+        "wake" => 1,
+        "chain" | "remote" => 2,
+        _ => 0,
+    };
+    assert_eq!(sweep_queries, substeps + impacts, "{}", scene.name);
+    if solver.island_stats().common_translation && hits.is_empty() {
+        assert_eq!(contact_queries, 0, "{}", scene.name);
+    } else {
+        assert_eq!(contact_queries, sweep_queries, "{}", scene.name);
+    }
     scene.verify_step(&bodies, &hits);
     let contacts = hits.len();
     Ok(format!(

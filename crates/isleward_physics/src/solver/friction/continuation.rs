@@ -134,6 +134,7 @@ fn separating_slide(points: &[Point]) -> Rows {
 }
 
 // 用同一速度尺度平滑法向正部和切向圆盘边界。epsilon 归零后恢复单边接触与库仑摩擦。
+#[inline(always)]
 pub(super) fn smooth(y: DVec3, n: DVec3, epsilon: f64) -> (DVec3, DMat3) {
     if epsilon == 0. {
         let (p, d) = project(y, n);

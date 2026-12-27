@@ -16,15 +16,19 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-pub(super) fn islands(pairs: impl Iterator<Item = Pair>, bodies: &[Body]) -> Vec<usize> {
-    let mut parent: Vec<_> = (0..bodies.len()).collect();
+fn link(parent: &mut [usize], pairs: impl Iterator<Item = Pair>, bodies: &[Body]) {
     for Pair { a, b, .. } in pairs {
         if !bodies[a].prescribed && !bodies[b].prescribed {
-            let i = root(&mut parent, a);
-            let j = root(&mut parent, b);
+            let i = root(parent, a);
+            let j = root(parent, b);
             parent[i.max(j)] = i.min(j);
         }
     }
+}
+
+pub(super) fn islands(pairs: impl Iterator<Item = Pair>, bodies: &[Body]) -> Vec<usize> {
+    let mut parent: Vec<_> = (0..bodies.len()).collect();
+    link(&mut parent, pairs, bodies);
     for i in 0..parent.len() {
         parent[i] = root(&mut parent, i);
     }
@@ -35,22 +39,42 @@ pub(super) fn groups(
     pairs: impl Iterator<Item = Pair> + Clone,
     bodies: &[Body],
 ) -> Vec<Vec<usize>> {
-    let parent = islands(pairs.clone(), bodies);
-    let mut indices = vec![usize::MAX; bodies.len()];
-    let mut sets = Vec::new();
-    for (i, p) in pairs.enumerate() {
-        let mut body = p.a;
-        if bodies[body].prescribed {
-            body = p.b;
+    Partition::default().groups(pairs, bodies)
+}
+
+#[derive(Default)]
+pub(super) struct Partition {
+    parent: Vec<usize>,
+    indices: Vec<usize>,
+}
+
+impl Partition {
+    pub(super) fn groups(
+        &mut self,
+        pairs: impl Iterator<Item = Pair> + Clone,
+        bodies: &[Body],
+    ) -> Vec<Vec<usize>> {
+        self.parent.resize(bodies.len(), 0);
+        self.indices.resize(bodies.len(), 0);
+        for p in pairs.clone() {
+            for i in [p.a, p.b] {
+                self.parent[i] = i;
+                self.indices[i] = usize::MAX;
+            }
         }
-        let group = &mut indices[parent[body]];
-        if *group == usize::MAX {
-            *group = sets.len();
-            sets.push(Vec::new());
+        link(&mut self.parent, pairs.clone(), bodies);
+        let mut sets = Vec::new();
+        for (i, p) in pairs.enumerate() {
+            let body = if bodies[p.a].prescribed { p.b } else { p.a };
+            let group = &mut self.indices[root(&mut self.parent, body)];
+            if *group == usize::MAX {
+                *group = sets.len();
+                sets.push(Vec::new());
+            }
+            sets[*group].push(i);
         }
-        sets[*group].push(i);
+        sets
     }
-    sets
 }
 
 #[derive(Clone, Copy, Default)]
@@ -560,13 +584,13 @@ fn gravity_seed(
 }
 
 #[derive(Default)]
-pub(super) struct Axial {
+pub(super) struct InitialGuess {
     delta: Vec<Change>,
     rows: Vec<Row>,
 }
 
-impl Axial {
-    pub(super) fn solve(
+impl InitialGuess {
+    pub(super) fn axial(
         &mut self,
         group: &[usize],
         contacts: &mut [Constraint],
@@ -609,108 +633,106 @@ impl Axial {
         commit(group, contacts, bodies, Update::Transfer(motion));
         Some(0)
     }
-}
 
-pub(super) fn seed(
-    group: &[usize],
-    contacts: &mut [Constraint],
-    bodies: &mut [Body],
-    state: &[SolverBody],
-    initial: Option<&BroadPhase>,
-    mut sample: Option<&mut Substep>,
-) {
-    let offset = sample.as_ref().map_or(0, |s| s.rows.len() - contacts.len());
-    let mut attempted = |kind, accepted| {
-        if let Some(s) = &mut sample {
-            s.attempts.push(Attempt {
-                kind,
-                accepted,
-                rows: group.iter().map(|i| i + offset).collect(),
-            });
-        }
-        accepted
-    };
-    let mut rows: Vec<_> = group
-        .iter()
-        .map(|&i| {
+    pub(super) fn seed(
+        &mut self,
+        group: &[usize],
+        contacts: &mut [Constraint],
+        bodies: &mut [Body],
+        state: &[SolverBody],
+        initial: Option<&BroadPhase>,
+        mut sample: Option<&mut Substep>,
+    ) {
+        let offset = sample.as_ref().map_or(0, |s| s.rows.len() - contacts.len());
+        let mut attempted = |kind, accepted| {
+            if let Some(s) = &mut sample {
+                s.attempts.push(Attempt {
+                    kind,
+                    accepted,
+                    rows: group.iter().map(|i| i + offset).collect(),
+                });
+            }
+            accepted
+        };
+        let Self { delta, rows } = self;
+        rows.clear();
+        rows.extend(group.iter().map(|&i| {
             let c = &contacts[i];
             let v = bodies[c.pair.a].velocity_at(c.point) - bodies[c.pair.b].velocity_at(c.point);
             Row::new(c, bodies, v.dot(c.normal))
-        })
-        .collect();
-    if group.len() == 1 || !rows.iter().any(|r| r.target > SOLVER_DELTA_MPS) {
-        return;
-    }
-    let mut delta = vec![Change::default(); bodies.len()];
-    let distributed = contacts[group[0]].pair != contacts[*group.last().unwrap()].pair;
-    if !(distributed
-        && (initial.is_some()
-            || rows
-                .iter()
-                .all(|r| bodies[r.a].angular == DVec3::ZERO && bodies[r.b].angular == DVec3::ZERO))
-        && attempted(
-            AttemptKind::Gravity,
-            gravity_seed(group, contacts, bodies, state, &mut delta, &rows),
-        ))
-    {
-        if !attempted(
-            AttemptKind::Normal,
-            solve(&mut rows, state, &mut delta, SOLVER_DELTA_MPS),
-        ) {
+        }));
+        if group.len() == 1 || !rows.iter().any(|r| r.target > SOLVER_DELTA_MPS) {
             return;
         }
-        let mut tangents = None;
-        for (row, &index) in rows.iter().zip(group) {
-            contacts[index].j = row.impulse;
+        // project 在每次矩阵乘法前清空行端点，不需要按世界规模清零临时速度。
+        delta.resize(bodies.len(), Change::default());
+        let distributed = contacts[group[0]].pair != contacts[*group.last().unwrap()].pair;
+        if !(distributed
+            && (initial.is_some()
+                || rows.iter().all(|r| {
+                    bodies[r.a].angular == DVec3::ZERO && bodies[r.b].angular == DVec3::ZERO
+                }))
+            && attempted(
+                AttemptKind::Gravity,
+                gravity_seed(group, contacts, bodies, state, delta, rows),
+            ))
+        {
+            if !attempted(
+                AttemptKind::Normal,
+                solve(rows, state, delta, SOLVER_DELTA_MPS),
+            ) {
+                return;
+            }
+            let mut tangents = None;
+            for (row, &index) in rows.iter().zip(group) {
+                contacts[index].j = row.impulse;
+            }
+            if attempted(AttemptKind::Stick, stick(rows, bodies, state, delta)) {
+                tangents = Some(rows[group.len()..].as_chunks::<2>().0.iter());
+            } else if rows.len() != group.len() {
+                rows.truncate(group.len());
+                for (row, &index) in rows.iter_mut().zip(group) {
+                    row.impulse = contacts[index].j;
+                }
+                project(rows, state, delta, |r| r.impulse);
+            }
+            for (row, &index) in rows.iter().zip(group) {
+                let c = &mut contacts[index];
+                c.j = row.impulse;
+                if row.active
+                    && let Some(t) = &mut tangents
+                {
+                    let [u, v] = t.next().unwrap();
+                    c.friction = u.impulse * u.normal + v.impulse * v.normal;
+                }
+            }
+        }
+        commit(group, contacts, bodies, Update::Delta(delta));
+        let Some(broad) = initial else { return };
+        if !distributed || !contacts[group[0]].steady {
+            return;
+        }
+        let indices = || {
+            group.iter().flat_map(|&i| {
+                let p = contacts[i].pair;
+                [p.a, p.b]
+            })
+        };
+        let Some(base) = indices().find(|&k| bodies[k].prescribed) else {
+            return;
+        };
+        let still = |budget| {
+            indices().all(|k| still_relative_to(&bodies[k], broad, k, bodies[base].linear, budget))
+        };
+        if still(SOLVER_DELTA_MPS) || !still(super::REST_SLIP_MPS) {
+            return;
         }
         if attempted(
             AttemptKind::Stick,
-            stick(&mut rows, bodies, state, &mut delta),
+            refine_support(group, contacts, bodies, state, rows, delta),
         ) {
-            tangents = Some(rows[group.len()..].as_chunks::<2>().0.iter());
-        } else if rows.len() != group.len() {
-            rows.truncate(group.len());
-            for (row, &index) in rows.iter_mut().zip(group) {
-                row.impulse = contacts[index].j;
-            }
-            project(&mut rows, state, &mut delta, |r| r.impulse);
+            commit(group, contacts, bodies, Update::Delta(delta));
         }
-        for (row, &index) in rows.iter().zip(group) {
-            let c = &mut contacts[index];
-            c.j = row.impulse;
-            if row.active
-                && let Some(t) = &mut tangents
-            {
-                let [u, v] = t.next().unwrap();
-                c.friction = u.impulse * u.normal + v.impulse * v.normal;
-            }
-        }
-    }
-    commit(group, contacts, bodies, Update::Delta(&mut delta));
-    let Some(broad) = initial else { return };
-    if !distributed || !contacts[group[0]].steady {
-        return;
-    }
-    let indices = || {
-        group.iter().flat_map(|&i| {
-            let p = contacts[i].pair;
-            [p.a, p.b]
-        })
-    };
-    let Some(base) = indices().find(|&k| bodies[k].prescribed) else {
-        return;
-    };
-    let still = |budget| {
-        indices().all(|k| still_relative_to(&bodies[k], broad, k, bodies[base].linear, budget))
-    };
-    if still(SOLVER_DELTA_MPS) || !still(super::REST_SLIP_MPS) {
-        return;
-    }
-    if attempted(
-        AttemptKind::Stick,
-        refine_support(group, contacts, bodies, state, &mut rows, &mut delta),
-    ) {
-        commit(group, contacts, bodies, Update::Delta(&mut delta));
     }
 }
 

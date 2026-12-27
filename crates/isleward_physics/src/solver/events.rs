@@ -6,10 +6,18 @@ use glam::DVec3;
 #[derive(Default)]
 pub(super) struct Events {
     pub active: Vec<bool>,
+    pub changed: Vec<usize>,
     pub paths: Vec<Option<Aabb>>,
     pending: Vec<(Pair, f64)>,
-    origins: Vec<(Pose, f64)>,
+    origins: Vec<Origin>,
+    moving: Vec<usize>,
     arrivals: Vec<(usize, f64, usize)>,
+}
+
+struct Origin {
+    pose: Pose,
+    time: f64,
+    tracked: bool,
 }
 
 // 只有相对平移时，当前分离轴在后续任意时刻的间隙才是这条直线。
@@ -52,8 +60,10 @@ impl Events {
     pub(super) fn restart_substep(&mut self) {
         // 保留整刻扫掠范围供机构合组，子步内的改轨与到达时刻不能跨步复用。
         self.active.clear();
+        self.changed.clear();
         self.pending.clear();
         self.origins.clear();
+        self.moving.clear();
         self.arrivals.clear();
     }
 
@@ -113,7 +123,44 @@ impl Events {
     }
 
     pub(super) fn active_since(&self, i: usize, last: bool) -> Option<f64> {
-        (last || self.active[i]).then(|| self.origins.get(i).map_or(0., |origin| origin.1))
+        (last || self.active[i]).then(|| self.origins.get(i).map_or(0., |origin| origin.time))
+    }
+
+    pub(super) fn moving(&self) -> Option<&[usize]> {
+        (!self.origins.is_empty()).then_some(&self.moving)
+    }
+
+    pub(super) fn mark(&mut self, i: usize) {
+        if !self.active[i] {
+            self.active[i] = true;
+            self.changed.push(i);
+        }
+    }
+
+    pub(super) fn mark_pair(&mut self, p: Pair, bodies: &[Body]) {
+        for i in [p.a, p.b] {
+            if !bodies[i].prescribed {
+                self.mark(i);
+            }
+        }
+    }
+
+    pub(super) fn redirect(&mut self, paths: &mut [Body], bodies: &[Body]) {
+        if self.active.is_empty() {
+            for (path, b) in paths.iter_mut().zip(bodies) {
+                path.linear = b.linear;
+                path.angular = b.angular;
+            }
+            return;
+        }
+        for &i in &self.changed {
+            paths[i].linear = bodies[i].linear;
+            paths[i].angular = bodies[i].angular;
+            if !self.origins[i].tracked {
+                self.origins[i].tracked = true;
+                self.moving.push(i);
+            }
+        }
     }
 
     pub(super) fn advance_with(
@@ -199,30 +246,46 @@ impl Events {
         end: f64,
         report: &mut Report<'_>,
     ) {
-        if next < end && self.origins.is_empty() {
-            self.origins.extend(bodies.iter().map(|b| (b.pose, time)));
-        }
-        for (i, b) in bodies.iter_mut().enumerate() {
-            if self.origins.is_empty() {
-                integrate(b, end - time);
-                continue;
+        if self.origins.is_empty() {
+            if next < end {
+                // 首段记录所有起点。静止体只有在接触传播到它时才可能改轨，此后一直跟踪到子步末尾。
+                self.origins.extend(bodies.iter().enumerate().map(|(i, b)| {
+                    let tracked = b.linear != DVec3::ZERO || b.angular != DVec3::ZERO;
+                    if tracked {
+                        self.moving.push(i);
+                    }
+                    Origin {
+                        pose: b.pose,
+                        time,
+                        tracked,
+                    }
+                }));
             }
-            if !self.active.is_empty() && self.active[i] {
-                self.origins[i] = (b.pose, time);
+            for b in &mut *bodies {
+                integrate(b, next - time);
             }
-            let (pose, start) = self.origins[i];
-            b.pose = pose;
-            integrate(b, next - start);
+        } else {
+            for &i in &self.moving {
+                let b = &mut bodies[i];
+                let origin = &mut self.origins[i];
+                if self.active[i] {
+                    origin.pose = b.pose;
+                    origin.time = time;
+                }
+                b.pose = origin.pose;
+                integrate(b, next - origin.time);
+            }
         }
         self.active.clear();
+        self.changed.clear();
         if next < end {
             self.active.resize(bodies.len(), false);
-            for &(p, t) in &self.pending {
+            for k in 0..self.pending.len() {
+                let (p, t) = self.pending[k];
                 if t != next {
                     continue;
                 }
-                self.active[p.a] = !bodies[p.a].prescribed;
-                self.active[p.b] = !bodies[p.b].prescribed;
+                self.mark_pair(p, bodies);
                 if let Report::Audit(log) = report {
                     let step = log.substeps.last_mut().unwrap();
                     let ids = [bodies[p.a].id, bodies[p.b].id];

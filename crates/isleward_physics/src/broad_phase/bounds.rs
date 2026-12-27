@@ -127,6 +127,14 @@ impl Sweep {
         }
     }
 
+    pub fn covers_pose(&self, body: &Body) -> bool {
+        self.pose == body.pose && self.margin >= RIGID_CONTACT_M
+    }
+
+    pub fn same_neighbourhood(&self, body: &Body, margin: f64) -> bool {
+        self.dt == 0. && self.margin == margin && self.pose == body.pose
+    }
+
     pub fn node(&self, bounds: Aabb) -> Aabb {
         let swept = self.leaf(bounds);
         let scale = swept

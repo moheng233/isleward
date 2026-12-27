@@ -278,7 +278,7 @@ impl Loads {
 
     pub(super) fn roll(
         &mut self,
-        broad: &BroadPhase,
+        broad: &mut BroadPhase,
         bodies: &mut [Body],
         time: f64,
         active_since: impl Fn(usize) -> Option<f64>,
@@ -301,6 +301,7 @@ impl Loads {
         if rolls.is_empty() {
             return false;
         }
+        broad.sync_corrections(bodies);
         // 两个单独可行的修正可能耗用同一间隙。先联查路径，再提交互不干涉的候选。
         rolls.sort_unstable_by_key(|r| r.body);
         rolls.dedup_by(|r, previous| {

@@ -71,9 +71,11 @@ pub struct SmallSteps {
     released: std::collections::BTreeSet<u64>,
     stats: SmallStepStats,
     pub(super) rows: Vec<Constraint>,
+    partition: block::Partition,
+    participants: Vec<usize>,
     inv: Vec<SolverBody>,
     responses: Vec<ContactResponse>,
-    axial: block::Axial,
+    guess: block::InitialGuess,
     paths: Vec<Body>,
     corrections: Vec<f64>,
     dense: Vec<bool>,
@@ -118,9 +120,11 @@ impl SmallSteps {
             released: Default::default(),
             stats: SmallStepStats::default(),
             rows: Vec::new(),
+            partition: block::Partition::default(),
+            participants: Vec::new(),
             inv: Vec::new(),
             responses: Vec::new(),
-            axial: block::Axial::default(),
+            guess: block::InitialGuess::default(),
             paths: Vec::new(),
             corrections: Vec::new(),
             dense: Vec::new(),
@@ -209,14 +213,13 @@ impl SmallSteps {
                 (b.id, impulse)
             }));
         }
-        if self.cache.empty()
+        let common = self.cache.empty()
             && bodies.iter().all(|b| {
                 (b.prescribed || b.gravity == DVec3::ZERO)
                     && b.angular == DVec3::ZERO
                     && b.linear == bodies[0].linear
-            })
-            && broad.contact_pairs(bodies, 0.).is_empty()
-        {
+            });
+        if common && broad.contact_pairs(bodies, 0.).is_empty() {
             events.record(broad, bodies, dt);
             self.rest = rest::Resting::default();
             self.balanced.clear();
@@ -234,6 +237,30 @@ impl SmallSteps {
             if delta != DVec3::ZERO {
                 broad.sync(bodies, 0.);
             }
+            self.activation.finish(bodies);
+            return validate_step(bodies, dt);
+        }
+        if !common
+            && self.cache.empty()
+            && self.released.is_empty()
+            && self.rest.reactions.is_empty()
+            && matches!(report, Report::Off)
+            && events.paths.is_empty()
+            && let Some(shift) =
+                broad.separated_drift(bodies, dt, self.config.substeps, self.config.prediction_m)
+        {
+            self.rest = rest::Resting::default();
+            self.balanced.clear();
+            for _ in 0..self.config.substeps {
+                for b in &mut *bodies {
+                    b.linear = b.linear_after_gravity(h);
+                    super::integrate(b, h);
+                }
+            }
+            broad.step_stats.contact_queries = 1;
+            broad.step_stats.sweep_queries = self.config.substeps;
+            broad.shift_index(shift);
+            broad.sync(bodies, 0.);
             self.activation.finish(bodies);
             return validate_step(bodies, dt);
         }
@@ -346,12 +373,15 @@ impl SmallSteps {
                 }
             }
             deferred.retain(|p| !events.active[p.a] && !events.active[p.b]);
-            self.correct_paths(bodies, &events.active, h);
+            events.redirect(&mut self.paths, bodies);
+            self.correct_paths(bodies, h);
             report.finish(bodies, &self.paths);
             broad.step_stats.sweep_queries += 1;
             let arc = self.config.contact_arc_m;
             let previous = time;
-            let candidates = self.cache.candidates(&self.paths, h - time);
+            let candidates = self
+                .cache
+                .candidates(&self.paths, h - time, events.moving());
             time = events.advance_with(
                 broad,
                 &mut self.paths,
@@ -384,10 +414,13 @@ impl SmallSteps {
                     safe
                 },
             )?;
-            self.cache.advance(&self.paths, time - previous);
-            for (b, path) in bodies.iter_mut().zip(&self.paths) {
-                b.pose = path.pose;
-            }
+            let moving = if previous == 0. {
+                None
+            } else {
+                events.moving()
+            };
+            self.cache
+                .advance(&self.paths, bodies, time - previous, moving);
             let finish = time >= h && last;
             let align = loads.needs_alignment(broad, bodies);
             let project = finish
@@ -396,7 +429,6 @@ impl SmallSteps {
                     .zip(&self.dense)
                     .any(|(&candidate, &dense)| candidate && !dense);
             if align || project {
-                broad.sync(bodies, 0.);
                 let mut sample = report.arrival();
                 let rolled = align
                     && loads.roll(
@@ -406,8 +438,10 @@ impl SmallSteps {
                         |i| events.active_since(i, time >= h),
                         sample.as_deref_mut(),
                     );
-                if rolled {
+                if project {
                     broad.sync(bodies, 0.);
+                } else if time >= h {
+                    broad.sync_corrections(bodies);
                 }
                 let fitted =
                     time >= h && align && loads.fit_observed(broad, bodies, sample.as_deref_mut());
@@ -420,7 +454,7 @@ impl SmallSteps {
                         if path.pose != b.pose {
                             if last && time >= h {
                                 events.active.resize(bodies.len(), false);
-                                events.active[i] = true;
+                                events.mark(i);
                             }
                             path.pose = b.pose;
                         }
@@ -438,12 +472,10 @@ impl SmallSteps {
                     }
                     events.active.resize(bodies.len(), false);
                     for p in deferred {
-                        events.active[p.a] = !bodies[p.a].prescribed;
-                        events.active[p.b] = !bodies[p.b].prescribed;
+                        events.mark_pair(p, bodies);
                     }
                     broad.step_stats.contact_queries += 1;
-                    self.cache
-                        .recollect(broad, bodies, &mut events.active, &mut self.rows);
+                    self.cache.recollect(broad, bodies, events, &mut self.rows);
                     report.begin(start + h, 0., bodies);
                     self.solve_boundary(bodies, start + h, broad, false, report);
                     report.finish(bodies, bodies);
@@ -459,8 +491,7 @@ impl SmallSteps {
                 return Err(format!("small step failed to complete CCD at {time}/{h}"));
             }
             broad.step_stats.contact_queries += 1;
-            self.cache
-                .recollect(broad, bodies, &mut events.active, &mut self.rows);
+            self.cache.recollect(broad, bodies, events, &mut self.rows);
         }
     }
 
@@ -518,7 +549,9 @@ impl SmallSteps {
             }
             return;
         }
-        let groups = block::groups(self.rows.iter().map(|c| c.pair), bodies);
+        let groups = self
+            .partition
+            .groups(self.rows.iter().map(|c| c.pair), bodies);
         self.dense.resize(bodies.len(), false);
         for group in &groups {
             if self.refine(group, bodies, broad)
@@ -541,8 +574,16 @@ impl SmallSteps {
         diagnostic.constraints += self.rows.len();
         self.stats.solves += 1;
         self.stats.contacts += self.rows.len();
-        self.inv.clear();
-        self.inv.extend(bodies.iter().map(SolverBody::of));
+        // 只有本边界的接触端点可以读写响应。按原下标保留遍历次序，不继承上次的支撑状态。
+        self.participants.clear();
+        self.participants
+            .extend(self.rows.iter().flat_map(|c| [c.pair.a, c.pair.b]));
+        self.participants.sort_unstable();
+        self.participants.dedup();
+        self.inv.resize_with(bodies.len(), || SolverBody::FIXED);
+        for &i in &self.participants {
+            self.inv[i] = SolverBody::of(&bodies[i]);
+        }
         self.responses.clear();
         self.responses.extend(
             self.rows
@@ -577,8 +618,8 @@ impl SmallSteps {
                 chains.push(base, group.clone());
             }
             let axial = self
-                .axial
-                .solve(&group, &mut self.rows, bodies, &self.inv, initial);
+                .guess
+                .axial(&group, &mut self.rows, bodies, &self.inv, initial);
             if let Some(s) = report.sample() {
                 let kind = if axial.is_some_and(|n| n > 0) {
                     AttemptKind::Warm
@@ -606,7 +647,7 @@ impl SmallSteps {
                     self.rows[i].j = 0.;
                     self.rows[i].friction = DVec3::ZERO;
                 }
-                block::seed(
+                self.guess.seed(
                     &group,
                     &mut self.rows,
                     bodies,
@@ -687,8 +728,8 @@ impl SmallSteps {
             .max(diagnostic.max_normal_error_mps);
         report.convergence(diagnostic);
         chains.certify(&self.rows, bodies, &mut self.inv, broad);
-        for (i, state) in self.inv.iter().enumerate() {
-            let (k, threshold) = match state.rest {
+        for &i in &self.participants {
+            let (k, threshold) = match self.inv[i].rest {
                 Rest::Supported(k) => (k, crate::precision::REST_SURFACE_MPS),
                 Rest::Chain(k) => (k, SOLVER_DELTA_MPS),
                 _ => continue,
@@ -924,14 +965,8 @@ impl SmallSteps {
         (rounds, delta)
     }
 
-    fn correct_paths(&mut self, bodies: &[Body], active: &[bool], h: f64) {
+    fn correct_paths(&mut self, bodies: &[Body], h: f64) {
         // 用含纠偏速度的路径做 CCD，真实速度和冲量账本不包含位置修正。
-        for (i, path) in self.paths.iter_mut().enumerate() {
-            if active.is_empty() || active[i] {
-                path.linear = bodies[i].linear;
-                path.angular = bodies[i].angular;
-            }
-        }
         if !self.rows.iter().any(|c| c.depth > PENETRATION_M) {
             return;
         }

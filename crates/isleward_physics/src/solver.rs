@@ -486,13 +486,15 @@ struct SolverBody {
 }
 
 impl SolverBody {
+    const FIXED: Self = Self {
+        inv_mass: 0.,
+        inv_inertia: DMat3::ZERO,
+        rest: Rest::Unloaded,
+    };
+
     fn of(b: &Body) -> Self {
         if b.prescribed {
-            return Self {
-                inv_mass: 0.,
-                inv_inertia: DMat3::ZERO,
-                rest: Rest::Unloaded,
-            };
+            return Self::FIXED;
         }
         let rot = DMat3::from_quat(b.pose.rotation);
         Self {

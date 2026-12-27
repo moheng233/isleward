@@ -465,6 +465,104 @@ fn sleeping_reactions_expire_through_changed_supports_but_not_through_the_floor(
 }
 
 #[test]
+fn isolated_reactions_follow_a_replaced_base_and_expire_when_it_moves() {
+    let [floor, bottom] = load();
+    let g = -9.81 * DVec3::Z;
+    let mut bodies = [
+        floor,
+        bottom,
+        cube(3, DVec3::Z, 100., g),
+        cube(4, DVec3::X * 8., 1., DVec3::ZERO),
+    ];
+    bodies[3].linear = DVec3::X;
+    let mut engine = SmallSteps::default();
+    let mut broad = BroadPhase::default();
+    for _ in 0..36 {
+        engine.step(&mut broad, &mut bodies, DT).unwrap();
+    }
+    assert_eq!(broad.island_stats().isolated_substeps, engine.substeps());
+    assert!(bodies[1].sleeping && bodies[2].sleeping);
+    assert!(engine.impulses().iter().any(|c| c.first == 1));
+
+    bodies[0].id = 5;
+    engine.step(&mut broad, &mut bodies, DT).unwrap();
+    assert!(
+        engine
+            .impulses()
+            .iter()
+            .all(|c| c.first != 1 && c.second != 1)
+    );
+    let load: f64 = engine
+        .impulses()
+        .iter()
+        .filter(|c| c.first == 5 && c.second == 2)
+        .map(|c| c.normal_impulse)
+        .sum();
+    assert!((load - 1962. * DT).abs() < 1e-9);
+    for _ in 0..36 {
+        engine.step(&mut broad, &mut bodies, DT).unwrap();
+    }
+    assert_eq!(broad.island_stats().isolated_substeps, engine.substeps());
+    bodies[0].pose.translation.x = -4.;
+    engine.step(&mut broad, &mut bodies, DT).unwrap();
+    assert!(engine.impulses().is_empty());
+    for body in &bodies[1..=2] {
+        assert!(!body.sleeping);
+        assert!(body.linear.abs_diff_eq(g * DT, 1e-12));
+    }
+}
+
+#[test]
+fn redirected_hit_reaches_a_sleeping_stack_outside_the_initial_neighbourhood() {
+    let [floor, bottom] = load();
+    let mut bodies = [
+        floor,
+        bottom,
+        cube(3, DVec3::Z, 100., -9.81 * DVec3::Z),
+        cube(4, 2.2 * DVec3::Z, 100., DVec3::ZERO),
+        cube(5, 3.3 * DVec3::Z, 100., DVec3::ZERO),
+    ];
+    let mut engine = SmallSteps::new(SmallStepConfig {
+        substeps: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut broad = BroadPhase::default();
+    for _ in 0..36 {
+        engine.keep_awake(4);
+        engine.keep_awake(5);
+        engine.step(&mut broad, &mut bodies, DT).unwrap();
+    }
+    assert_eq!(
+        bodies.each_ref().map(|b| b.sleeping),
+        [false, true, true, false, false]
+    );
+    assert_eq!(broad.island_stats().isolated_substeps, 1);
+    bodies[4].linear.z = -60.;
+    let mut reference = engine.trial();
+    let mut full = BroadPhase::default();
+    let mut expected = bodies.clone();
+    reference.step(&mut full, &mut expected, DT).unwrap();
+    engine.step(&mut broad, &mut bodies, DT).unwrap();
+    assert_eq!(full.island_stats().isolated_substeps, 0);
+    assert_eq!(broad.island_stats().isolated_substeps, 1);
+    assert_eq!(engine.impulses(), reference.impulses());
+    for (b, r) in bodies.iter().zip(&expected) {
+        assert_eq!(
+            (b.pose, b.linear, b.angular, b.sleeping),
+            (r.pose, r.linear, r.angular, r.sleeping)
+        );
+    }
+    let impact = engine
+        .impulses()
+        .iter()
+        .find(|c| c.first == 1 && c.time > 0.)
+        .unwrap();
+    assert!((impact.time - (0.1 / 60. + 0.2 / 30.)).abs() < 1e-8);
+    assert!(bodies[1..].iter().all(|b| !b.sleeping));
+}
+
+#[test]
 fn common_translation_cannot_mask_existing_overlap_or_a_new_collision() {
     let mut world = [
         cube(1, DVec3::ZERO, 100., DVec3::ZERO),
@@ -558,11 +656,12 @@ fn redirected_compound_reaches_a_wall_outside_the_initial_candidate_set() {
     bodies[0].linear.x = 80.;
     let mut engine = SmallSteps::default();
     let mut bp = BroadPhase::default();
-    let pairs = bp.nearby_pairs(
+    let (pairs, _) = bp.nearby_pairs(
         &bodies,
         SmallStepConfig::default().prediction_m,
         DT / 4.,
         &mut Vec::new(),
+        false,
     );
     assert!(pairs.iter().all(|p| p.b != 2));
     engine.step(&mut bp, &mut bodies, DT).unwrap();

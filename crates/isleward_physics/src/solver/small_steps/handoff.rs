@@ -80,27 +80,47 @@ impl SmallSteps {
         if correction.is_empty() {
             return false;
         }
-        let indices: Vec<_> = (0..bodies.len()).filter(|&i| owner[i].is_some()).collect();
-        let mut trial = bodies.to_vec();
+        // 角点重试只补充原接触对。试算保留基座，扫掠仍对照全场未参与修正的刚体。
+        let mut slots: Vec<_> = correction
+            .iter()
+            .flat_map(|c| [c.pair.a, c.pair.b])
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let local = |i| slots.binary_search(&i).unwrap();
+        let indices: Vec<_> = slots
+            .iter()
+            .copied()
+            .filter(|&i| owner[i].is_some())
+            .collect();
+        let mut trial = Vec::with_capacity(slots.len());
+        let mut rows = Vec::with_capacity(correction.len());
         let mut pinned = Vec::<usize>::new();
         let original = correction.len();
         for retry in [false, true] {
+            trial.clear();
+            trial.extend(slots.iter().map(|&i| bodies[i].clone()));
             if retry {
-                trial.clone_from_slice(bodies);
                 blocked.fill(false);
                 for &i in &pinned {
-                    trial[i].prescribed = true;
+                    trial[local(i)].prescribed = true;
                 }
             }
+            rows.extend(correction[rows.len()..].iter().copied().map(|mut c| {
+                c.pair.a = local(c.pair.a);
+                c.pair.b = local(c.pair.b);
+                c
+            }));
             let inv: Vec<_> = trial.iter().map(SolverBody::of).collect();
-            block::correct_pose(&correction, &mut trial, &inv);
+            block::correct_pose(&rows, &mut trial, &inv);
             let mut reach = 0_f64;
             let mut paths = Vec::new();
             for &i in &indices {
                 let mut path = bodies[i].clone();
-                path.linear = trial[i].center() - path.center();
+                let next = &trial[local(i)];
+                path.linear = next.center() - path.center();
                 path.angular =
-                    (trial[i].pose.rotation * path.pose.rotation.conjugate()).to_scaled_axis();
+                    (next.pose.rotation * path.pose.rotation.conjugate()).to_scaled_axis();
                 let distance = path.linear.length()
                     + path.angular.length()
                         * broad.local(i).bounds().unwrap().radius(path.mass.center);
@@ -137,15 +157,14 @@ impl SmallSteps {
                 };
                 let ca = &broad.local(p.a).surface().colliders()[p.ca];
                 let cb = &broad.local(p.b).surface().colliders()[p.cb];
-                let gap = |state: &[Body]| {
-                    separation(
-                        &Shape::new(state[p.a].pose, ca),
-                        &Shape::new(state[p.b].pose, cb),
-                    )
-                    .gap
+                let gap = |x, y| separation(&Shape::new(x, ca), &Shape::new(y, cb)).gap;
+                let start = gap(a.pose, b.pose);
+                let other = if owner[p.b].is_some() {
+                    trial[local(p.b)].pose
+                } else {
+                    b.pose
                 };
-                let start = gap(bodies);
-                if gap(&trial) < start.min(-PENETRATION_M)
+                if gap(trial[local(p.a)].pose, other) < start.min(-PENETRATION_M)
                     || (start > super::RIGID_CONTACT_M && safe_interval(a, ca, b, cb, 1.) < 1.)
                 {
                     blocked[group] = true;
@@ -180,7 +199,7 @@ impl SmallSteps {
         }
         for i in indices {
             if !blocked[owner[i].unwrap()] {
-                bodies[i].pose = trial[i].pose;
+                bodies[i].pose = trial[local(i)].pose;
             }
         }
         true

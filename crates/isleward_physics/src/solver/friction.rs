@@ -191,6 +191,7 @@ impl Impulse {
 }
 
 // 法向先单边投影，切向再投影到对应压力的圆盘；整体投影到二阶锥会引入虚假的法向分离速度。
+#[inline(always)]
 fn project(y: DVec3, n: DVec3) -> (Impulse, DMat3) {
     let pressure = y.dot(n).max(0.);
     if pressure == 0. {
@@ -528,19 +529,18 @@ pub(super) fn eliminate(a: &mut [Vec<f64>]) -> Option<Vec<f64>> {
     let n = a.len();
     let mut order: Vec<_> = (0..n).collect();
     let peak = |row: &[f64]| row.iter().map(|x| x.abs()).fold(0., f64::max);
-    let mut peaks: Vec<_> = a.iter().map(|row| peak(&row[..n])).collect();
+    let mut peaks = Vec::with_capacity(n);
+    let (mut i, mut max) = (0, 0.);
+    for (r, row) in a.iter().enumerate() {
+        let v = peak(&row[..n]);
+        peaks.push(v);
+        if v > max {
+            (i, max) = (r, v);
+        }
+    }
     let mut rank = 0;
-    let mut threshold = 0.;
+    let threshold = f64::EPSILON * n as f64 * max;
     for k in 0..n {
-        let (mut i, mut max) = (k, 0.);
-        for (r, &v) in peaks.iter().enumerate().skip(k) {
-            if v > max {
-                (i, max) = (r, v);
-            }
-        }
-        if k == 0 {
-            threshold = f64::EPSILON * n as f64 * max;
-        }
         if max <= threshold {
             break;
         }
@@ -548,21 +548,26 @@ pub(super) fn eliminate(a: &mut [Vec<f64>]) -> Option<Vec<f64>> {
         let j = k + a[i][k..n].iter().position(|v| v.abs() == max)?;
         a.swap(i, k);
         peaks.swap(i, k);
-        order.swap(j, k);
-        for row in a.iter_mut() {
-            row.swap(j, k);
+        if j != k {
+            order.swap(j, k);
+            for row in a.iter_mut() {
+                row.swap(j, k);
+            }
         }
         let (top, bottom) = a.split_at_mut(k + 1);
         let pivot = &top[k];
-        for (row, maximum) in bottom.iter_mut().zip(&mut peaks[k + 1..]) {
-            if row[k] == 0. {
-                continue;
+        max = 0.;
+        for (r, (row, maximum)) in bottom.iter_mut().zip(&mut peaks[k + 1..]).enumerate() {
+            if row[k] != 0. {
+                let f = row[k] / pivot[k];
+                for (v, &p) in row[k + 1..].iter_mut().zip(&pivot[k + 1..]) {
+                    *v -= f * p;
+                }
+                *maximum = peak(&row[k + 1..n]);
             }
-            let f = row[k] / pivot[k];
-            for (v, &p) in row[k + 1..].iter_mut().zip(&pivot[k + 1..]) {
-                *v -= f * p;
+            if *maximum > max {
+                (i, max) = (k + 1 + r, *maximum);
             }
-            *maximum = peak(&row[k + 1..n]);
         }
         rank += 1;
     }

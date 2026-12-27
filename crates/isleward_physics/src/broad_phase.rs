@@ -43,6 +43,7 @@ pub struct IslandStats {
     pub tasks: usize,
     pub restored_rows: usize,
     pub fixed_rows: usize,
+    pub isolated_substeps: usize,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,8 +95,9 @@ impl Coverage {
         self.travel(b, dt) + crate::precision::RIGID_CONTACT_M <= self.remaining
     }
 
-    pub(crate) fn advance(&mut self, b: &Body, dt: f64) {
+    pub(crate) fn advance(&mut self, b: &Body, dt: f64) -> bool {
         self.remaining -= self.travel(b, dt);
+        self.remaining >= crate::precision::RIGID_CONTACT_M
     }
 }
 
@@ -298,13 +300,84 @@ impl BroadPhase {
         self.publish();
     }
 
+    // 校正仅用世界树筛选，叶对在实际位姿上重新计算。子步内身份与形状不变。
+    pub(crate) fn sync_corrections(&mut self, bodies: &[Body]) {
+        if !self.indexed || self.proxies.len() != bodies.len() {
+            self.sync(bodies, 0.);
+            return;
+        }
+        for (i, (p, b)) in self.proxies.iter_mut().zip(bodies).enumerate() {
+            debug_assert_eq!(p.id, b.id);
+            debug_assert!(Arc::ptr_eq(p.local.colliders(), &b.colliders));
+            if b.sleeping && p.mask == STABLE && p.sweep.covers_pose(b) {
+                continue;
+            }
+            p.update(b, Motion::Segment(0.));
+            p.publish(i, &mut self.tree, &mut self.stats);
+        }
+    }
+
     pub(crate) fn translate_index(&mut self, delta: DVec3) {
         self.islands.common_translation = true;
+        self.shift_index(delta);
+    }
+
+    pub(crate) fn shift_index(&mut self, delta: DVec3) {
         if delta != DVec3::ZERO {
             // 仅平移松包围盒。刻末按实际位姿重建紧界并逐叶校验包含关系。
             self.tree.translate(delta);
             self.indexed = false;
         }
+    }
+
+    pub(crate) fn separated_drift(
+        &mut self,
+        bodies: &[Body],
+        dt: f64,
+        steps: usize,
+        prediction: f64,
+    ) -> Option<DVec3> {
+        let mut sum = DVec3::ZERO;
+        for b in bodies {
+            if b.sleeping || b.angular != DVec3::ZERO || !b.prescribed && b.gravity != DVec3::ZERO {
+                return None;
+            }
+            sum += b.linear;
+        }
+        let frame = sum / bodies.len() as f64;
+        let shift = frame * dt;
+        if !shift.is_finite() {
+            return None;
+        }
+        // 在同一平移参考系内包住每体整刻的相对轨迹，另计逐子步在世界坐标上累加的舍入。
+        let mut drift = 0_f64;
+        let roundoff = 8. * f64::EPSILON * (steps as f64 + 1.);
+        for b in bodies {
+            let travel = (b.linear - frame).abs().max_element() * dt;
+            let scale = (b.pose.translation.abs() + b.linear.abs() * dt)
+                .max_element()
+                .max(1.);
+            drift = drift.max(travel + roundoff * scale);
+        }
+        if drift > crate::CELL {
+            return None;
+        }
+        self.prepare(
+            bodies,
+            Motion::Neighbourhood {
+                margin: prediction + drift,
+                duration: 0.,
+            },
+        );
+        self.publish();
+        for (i, p) in self.proxies.iter().enumerate() {
+            if let Some(bounds) = p.bounds
+                && self.any(bounds, |j| j != i)
+            {
+                return None;
+            }
+        }
+        Some(shift)
     }
 
     pub(crate) fn predict(&mut self, bodies: &[Body], dt: f64) {
@@ -368,24 +441,58 @@ impl BroadPhase {
         distance: f64,
         duration: f64,
         coverage: &mut Vec<Coverage>,
-    ) -> &[Pair] {
+        reuse_sleeping: bool,
+    ) -> (&[Pair], bool) {
         let margin = 0.5 * distance;
-        self.prepare(bodies, Motion::Neighbourhood { margin, duration });
-        coverage.clear();
-        coverage.extend(
-            bodies
+        let motion = Motion::Neighbourhood { margin, duration };
+        if reuse_sleeping && self.indexed && coverage.len() == bodies.len() {
+            // 覆盖记录只在同一刻内有效。中途重查或校正可能把邻域换成瞬时界。
+            self.stats = Stats::default();
+            for (i, (b, p)) in bodies.iter().zip(&mut self.proxies).enumerate() {
+                debug_assert_eq!(b.id, p.id);
+                debug_assert!(Arc::ptr_eq(p.local.colliders(), &b.colliders));
+                coverage[i] = Coverage::new(b, &p.local, margin, duration);
+                if !b.sleeping
+                    || p.mask != STABLE
+                    || p.root_is_leaf
+                    || !p.sweep.same_neighbourhood(b, coverage[i].remaining)
+                {
+                    p.update(b, motion);
+                    p.publish(i, &mut self.tree, &mut self.stats);
+                }
+                self.stats.proxies += usize::from(p.bounds.is_some());
+                self.stats.leaves += b.colliders.len();
+            }
+        } else {
+            self.prepare(bodies, motion);
+            coverage.clear();
+            coverage.extend(
+                bodies
+                    .iter()
+                    .zip(&self.proxies)
+                    .map(|(b, p)| Coverage::new(b, &p.local, margin, duration)),
+            );
+        }
+        if reuse_sleeping {
+            self.find_roots_with(ACTIVE);
+            if self
+                .roots
                 .iter()
-                .zip(&self.proxies)
-                .map(|(b, p)| Coverage::new(b, &p.local, margin, duration)),
-        );
+                .all(|&(a, b)| !bodies[a].sleeping && !bodies[b].sleeping)
+            {
+                self.islands.isolated_substeps += 1;
+                return (self.expand(LocalTree::surface, false), true);
+            }
+        }
         self.find_roots();
-        self.expand(LocalTree::surface, false)
+        (self.expand(LocalTree::surface, false), false)
     }
 
     pub(crate) fn activation_pairs(
         &mut self,
         bodies: &[Body],
         distance: f64,
+        reuse_sleeping: bool,
     ) -> impl Iterator<Item = (Pair, &LocalTree, &LocalTree)> {
         self.prepare(
             bodies,
@@ -394,7 +501,11 @@ impl BroadPhase {
                 duration: 0.,
             },
         );
-        self.find_roots();
+        self.find_roots_with(if reuse_sleeping {
+            ACTIVE
+        } else {
+            ACTIVE | STABLE
+        });
         self.expand(LocalTree::surface, false);
         self.pairs
             .iter()
@@ -513,12 +624,16 @@ impl BroadPhase {
     }
 
     fn find_roots(&mut self) {
+        self.find_roots_with(ACTIVE | STABLE);
+    }
+
+    fn find_roots_with(&mut self, moving: u8) {
         if !self.indexed {
             self.publish();
         }
         self.roots.clear();
         self.stats.root_tests = 0;
-        self.stats.world_node_tests = self.tree.pairs(ACTIVE | STABLE, &mut |i, j| {
+        self.stats.world_node_tests = self.tree.pairs(moving, &mut |i, j| {
             self.stats.root_tests += 1;
             if self.proxies[i]
                 .bounds

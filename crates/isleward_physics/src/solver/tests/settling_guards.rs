@@ -461,10 +461,9 @@ fn rolling_axis_follows_only_two_live_sticking_supports() {
                     bodies.push(stop);
                 }
                 let mut broad = BroadPhase::default();
-                broad.sync(&bodies, 0.);
                 let mut audit = audit::Substep::default();
                 assert_eq!(
-                    loads.roll(&broad, &mut bodies, dt, |_| start, Some(&mut audit)),
+                    loads.roll(&mut broad, &mut bodies, dt, |_| start, Some(&mut audit)),
                     expected
                 );
                 let end = &bodies[i];
@@ -543,17 +542,16 @@ fn simultaneous_pivots_cannot_close_the_same_clearance_twice() {
             loads.record(&[contact(0, -0.5), contact(1, 0.5)], 0.);
         }
         let mut broad = BroadPhase::default();
-        broad.sync(&bodies, 0.);
         let mut expected = bodies.clone();
         for i in [1, 2] {
             let mut one = bodies.clone();
-            assert!(loads.roll(&broad, &mut one, dt, |k| (i == k).then_some(0.), None));
+            assert!(loads.roll(&mut broad, &mut one, dt, |k| (i == k).then_some(0.), None));
             if clearance > 0. {
                 expected[i].pose = one[i].pose;
             }
         }
         assert_eq!(
-            loads.roll(&broad, &mut bodies, dt, |_| Some(0.), None),
+            loads.roll(&mut broad, &mut bodies, dt, |_| Some(0.), None),
             clearance > 0.
         );
         assert_eq!(bodies[1].pose, expected[1].pose);

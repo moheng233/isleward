@@ -1,4 +1,4 @@
-use super::{SmallStepConfig, SmallStepStats, rest::Resting, seams};
+use super::{Events, SmallStepConfig, SmallStepStats, rest::Resting, seams};
 use crate::broad_phase::Coverage;
 use crate::solver::{
     Body, BroadPhase, Collider, Constraint, DVec3, FRICTION, Pair, REPORT_IMPULSE_NS,
@@ -41,10 +41,11 @@ pub(super) struct Cache {
     patches: BTreeMap<Pair, Patch>,
     loaded: BTreeMap<Pair, Bearing>,
     axes: Vec<(Pair, DVec3)>,
+    recheck: Vec<(Pair, DVec3)>,
+    frozen: Vec<bool>,
     coverage: Vec<Coverage>,
     incident: Vec<Vec<usize>>,
     visited: Vec<bool>,
-    queue: Vec<usize>,
     duration: f64,
 }
 
@@ -60,23 +61,57 @@ impl Cache {
         }
     }
 
-    pub(super) fn candidates(&self, bodies: &[Body], dt: f64) -> Option<&[(Pair, DVec3)]> {
-        (self.coverage.len() == bodies.len()
-            && self
+    pub(super) fn candidates(
+        &self,
+        bodies: &[Body],
+        dt: f64,
+        moving: Option<&[usize]>,
+    ) -> Option<&[(Pair, DVec3)]> {
+        if self.coverage.len() != bodies.len() {
+            return None;
+        }
+        let covered = match moving {
+            None => self
                 .coverage
                 .iter()
                 .zip(bodies)
-                .all(|(c, b)| c.covers(b, dt)))
-        .then_some(&self.axes)
+                .all(|(c, b)| c.covers(b, dt)),
+            Some(indices) => indices
+                .iter()
+                .all(|&i| self.coverage[i].covers(&bodies[i], dt)),
+        };
+        covered.then_some(if moving.is_some() {
+            &self.recheck
+        } else {
+            &self.axes
+        })
     }
 
     pub(super) fn invalidate_sweep(&mut self) {
         self.coverage.clear();
     }
 
-    pub(super) fn advance(&mut self, paths: &[Body], dt: f64) {
-        for (c, b) in self.coverage.iter_mut().zip(paths) {
-            c.advance(b, dt);
+    pub(super) fn advance(
+        &mut self,
+        paths: &[Body],
+        bodies: &mut [Body],
+        dt: f64,
+        moving: Option<&[usize]>,
+    ) {
+        let mut covered = true;
+        let advance = |i: usize| {
+            bodies[i].pose = paths[i].pose;
+            if let Some(c) = self.coverage.get_mut(i) {
+                covered &= c.advance(&paths[i], dt);
+            }
+        };
+        match moving {
+            None => (0..paths.len()).for_each(advance),
+            Some(indices) => indices.iter().copied().for_each(advance),
+        }
+        // 余量只会减少。耗尽后连当前位姿都必须重新查宽相，直到下次刷新。
+        if !covered {
+            self.invalidate_sweep();
         }
     }
 
@@ -84,20 +119,27 @@ impl Cache {
         &mut self,
         broad: &mut BroadPhase,
         bodies: &[Body],
-        active: &mut [bool],
+        events: &mut Events,
         rows: &mut Vec<Constraint>,
     ) {
-        if self.candidates(bodies, 0.).is_none() {
+        if self.coverage.len() != bodies.len() {
             broad.sync(bodies, 0.);
-            super::collect_connected_with(broad, bodies, active, rows, seams::collect);
+            super::collect_connected_with(broad, bodies, &mut events.active, rows, seams::collect);
+            events.changed.clear();
+            events
+                .changed
+                .extend((0..bodies.len()).filter(|&i| events.active[i]));
             return;
         }
         // 改轨只沿实际接触向动态邻居传播，静止地形不联通独立的受力链。
         rows.clear();
+        self.recheck.clear();
         self.visited.clear();
         self.visited.resize(bodies.len(), false);
-        self.queue.extend((0..active.len()).filter(|&i| active[i]));
-        while let Some(i) = self.queue.pop() {
+        let mut cursor = 0;
+        while cursor < events.changed.len() {
+            let i = events.changed[cursor];
+            cursor += 1;
             self.visited[i] = true;
             for &slot in &self.incident[i] {
                 let (p, axis) = self.axes[slot];
@@ -105,6 +147,8 @@ impl Cache {
                 if self.visited[other] {
                     continue;
                 }
+                // 当前尚未接触的邻居也可能在余程内相撞。
+                self.recheck.push((p, axis));
                 let left = broad.local(p.a).surface();
                 let right = broad.local(p.b).surface();
                 let x = Shape::new(bodies[p.a].pose, &left.colliders()[p.ca]);
@@ -114,12 +158,12 @@ impl Cache {
                 }
                 let before = rows.len();
                 seams::collect(bodies, p, left, right, None, rows);
-                if before != rows.len() && !active[other] && !bodies[other].prescribed {
-                    active[other] = true;
-                    self.queue.push(other);
+                if before != rows.len() && !bodies[other].prescribed {
+                    events.mark(other);
                 }
             }
         }
+        self.recheck.sort_unstable_by_key(|&(p, _)| p);
         rows.sort_by_key(|c| c.pair);
         contact::merge_supports(rows, bodies, |i| broad.local(i).surface(), None);
     }
@@ -129,9 +173,11 @@ impl Cache {
     }
 
     pub(super) fn begin(&mut self, bodies: &[Body], h: f64, rest: &mut Resting) {
+        self.invalidate_sweep();
         if self.duration != h {
             self.patches.clear();
             self.loaded.clear();
+            self.frozen.clear();
             *rest = Resting::default();
             self.duration = h;
         }
@@ -143,6 +189,9 @@ impl Cache {
                 && s.mass == b.mass
                 && Arc::ptr_eq(&s.shape, &b.colliders)
         };
+        if self.sources.len() == bodies.len() && (0..bodies.len()).all(valid) {
+            return;
+        }
         self.patches.retain(|p, _| valid(p.a) && valid(p.b));
         self.loaded.retain(|p, _| valid(p.a) && valid(p.b));
         rest.invalidate(valid);
@@ -155,6 +204,20 @@ impl Cache {
         }));
     }
 
+    fn can_reuse_sleeping(&self, bodies: &[Body], rest: &Resting) -> bool {
+        if self.frozen.len() != bodies.len() {
+            return false;
+        }
+        // 固定记录已逐体核对身份、形状、质量、姿态和重力。旧支撑边也必须仍在同一侧。
+        bodies.iter().enumerate().all(|(i, b)| {
+            (b.sleeping || b.prescribed) == self.frozen[i] && (!self.frozen[i] || rest.fixed[i])
+        }) && rest.pending_reactions().all(|p| {
+            bodies[p.a].sleeping == bodies[p.b].sleeping
+                || bodies[p.a].prescribed
+                || bodies[p.b].prescribed
+        })
+    }
+
     pub(super) fn refresh(
         &mut self,
         cfg: SmallStepConfig,
@@ -165,13 +228,26 @@ impl Cache {
         rest: &mut Resting,
     ) {
         rows.clear();
-        self.loaded
-            .retain(|_, old| std::mem::take(&mut old.current));
         self.incident.resize_with(bodies.len(), Vec::new);
         for list in &mut self.incident {
             list.clear();
         }
-        let pairs = broad.nearby_pairs(bodies, cfg.prediction_m, self.duration, &mut self.coverage);
+        let reuse = self.can_reuse_sleeping(bodies, rest);
+        let (pairs, isolated) = broad.nearby_pairs(
+            bodies,
+            cfg.prediction_m,
+            self.duration,
+            &mut self.coverage,
+            reuse,
+        );
+        let unchanged = |p: &Pair| {
+            isolated
+                && [p.a, p.b]
+                    .into_iter()
+                    .all(|i| bodies[i].sleeping || bodies[i].prescribed)
+        };
+        self.loaded
+            .retain(|p, old| std::mem::replace(&mut old.current, unchanged(p)));
         for (slot, p) in pairs.iter().enumerate() {
             for index in [p.a, p.b] {
                 if !bodies[index].prescribed {
@@ -181,7 +257,7 @@ impl Cache {
         }
         self.axes.clear();
         self.axes.extend(pairs.iter().map(|&p| (p, DVec3::ZERO)));
-        rest.wake_neighbours(bodies, &self.axes, &self.incident, |p| {
+        rest.wake_neighbours(bodies, &self.axes, &self.incident, isolated, |p| {
             let a = Shape::new(
                 bodies[p.a].pose,
                 &broad.local(p.a).surface().colliders()[p.ca],
@@ -192,6 +268,18 @@ impl Cache {
             );
             separation(&a, &b).gap <= RIGID_CONTACT_M
         });
+        if !isolated {
+            self.frozen.clear();
+            if bodies.iter().any(|b| b.sleeping)
+                && bodies
+                    .iter()
+                    .zip(&rest.fixed)
+                    .all(|(b, &fixed)| fixed || !(b.sleeping || b.prescribed))
+            {
+                self.frozen
+                    .extend(bodies.iter().map(|b| b.sleeping || b.prescribed));
+            }
+        }
         for (pair, axis) in &mut self.axes {
             let p = *pair;
             if rest.fixed[p.a] && rest.fixed[p.b] {
@@ -252,7 +340,7 @@ impl Cache {
             patch.normal = c.normal;
         }
         self.patches
-            .retain(|_, patch| std::mem::take(&mut patch.touched));
+            .retain(|p, patch| std::mem::take(&mut patch.touched) || unchanged(p));
         contact::merge_supports(
             rows,
             bodies,

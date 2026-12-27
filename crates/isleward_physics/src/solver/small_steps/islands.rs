@@ -92,15 +92,11 @@ impl SmallSteps {
     ) -> bool {
         if !initial {
             broad.islands.groups += groups.len();
-            let mut counted = vec![false; bodies.len()];
-            for c in &self.rows {
-                for i in [c.pair.a, c.pair.b] {
-                    if !bodies[i].prescribed && !counted[i] {
-                        counted[i] = true;
-                        broad.islands.local_body_steps += 1;
-                    }
-                }
-            }
+            broad.islands.local_body_steps += self
+                .participants
+                .iter()
+                .filter(|&&i| !bodies[i].prescribed)
+                .count();
         }
         let Some(executor) = &broad.executor else {
             return false;

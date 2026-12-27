@@ -15,6 +15,7 @@ pub(super) struct Resting {
     before: Vec<Option<(Pose, DVec3)>>,
     pub(super) fixed: Vec<bool>,
     pub(super) reactions: Vec<(Pair, ContactDiagnostic)>,
+    frozen_rows: usize,
     response: Vec<(DVec3, DVec3)>,
     queue: Vec<usize>,
 }
@@ -51,11 +52,16 @@ impl Resting {
         same_size && self.fixed.iter().all(|&x| x)
     }
 
+    pub(super) fn pending_reactions(&self) -> impl Iterator<Item = Pair> + '_ {
+        self.reactions[self.frozen_rows..].iter().map(|&(p, _)| p)
+    }
+
     pub(super) fn wake_neighbours(
         &mut self,
         bodies: &[Body],
         pairs: &[(Pair, DVec3)],
         incident: &[Vec<usize>],
+        isolated: bool,
         touching: impl Fn(Pair) -> bool,
     ) {
         // 活动体可能仅在扫掠包围盒内，不能隔空使整座休眠堆的反力失效。
@@ -63,7 +69,12 @@ impl Resting {
             !bodies[i].sleeping || bodies[j].sleeping || bodies[j].prescribed || touching(pair)
         };
         // 已移除的基座可能只在上一次的反力账本中出现。
-        let previous = self.reactions.iter().map(|(p, _)| (*p, false));
+        if !isolated {
+            self.frozen_rows = 0;
+        }
+        let previous = self.reactions[self.frozen_rows..]
+            .iter()
+            .map(|(p, _)| (*p, false));
         for (p, current) in previous.chain(pairs.iter().map(|(p, _)| (*p, true))) {
             for (i, j) in [(p.a, p.b), (p.b, p.a)] {
                 if self.fixed.get(i) == Some(&true)
@@ -86,9 +97,19 @@ impl Resting {
                 }
             }
         }
-        self.reactions.retain(|(p, _)| {
-            self.fixed.get(p.a) == Some(&true) && self.fixed.get(p.b) == Some(&true)
-        });
+        // 仅在隔离成立时复用已验证的静载前缀。保留原顺序，仍逐子步发布全部反力。
+        self.reactions
+            .extract_if(self.frozen_rows.., |(p, _)| {
+                self.fixed.get(p.a) != Some(&true) || self.fixed.get(p.b) != Some(&true)
+            })
+            .for_each(drop);
+        let frozen = |i: usize| bodies[i].sleeping || bodies[i].prescribed;
+        while let Some((p, _)) = self.reactions.get(self.frozen_rows) {
+            if !frozen(p.a) || !frozen(p.b) {
+                break;
+            }
+            self.frozen_rows += 1;
+        }
     }
 
     pub(super) fn audit_cached(&self, report: &mut Report<'_>) {

@@ -414,27 +414,31 @@ fn constrained(flights: &mut [Flight<'_>]) -> Result<f64, Error> {
 struct Passage<'a> {
     time: f64,
     flight: Flight<'a>,
+    envelope: Option<Aabb>,
     bounds: Vec<(usize, usize, Aabb)>,
 }
 
 impl<'a> Passage<'a> {
     fn new(time: f64, flight: Flight<'a>) -> Self {
         let mut bounds = Vec::new();
+        let mut envelope = None;
         for slot in 0..=flight.system.rig.nodes.len() {
             let start = flight.pose(slot, 0.);
             let end = flight.pose(slot, 1.);
             for (k, shape) in flight.system.rig.tree(slot).colliders().iter().enumerate() {
                 let b = Aabb::from(shape);
-                let envelope = b
+                let swept = b
                     .world(start)
                     .union(b.world(end))
                     .expanded(RIGID_CONTACT_M + flight.curvature(slot, b, None) / 8.);
-                bounds.push((slot, k, envelope));
+                envelope = Some(envelope.map_or(swept, |a: Aabb| a.union(swept)));
+                bounds.push((slot, k, swept));
             }
         }
         Self {
             time,
             flight,
+            envelope,
             bounds,
         }
     }
@@ -452,10 +456,16 @@ impl<'a> Passage<'a> {
     fn touches(&self, other: &Self) -> bool {
         let lo = self.time.max(other.time);
         let hi = (self.time + self.flight.dt).min(other.time + other.flight.dt);
-        if lo > hi {
+        let Some((left, right)) = self.envelope.zip(other.envelope) else {
+            return false;
+        };
+        if lo > hi || !left.intersects(right) {
             return false;
         }
         for &(i, k, a) in &self.bounds {
+            if !a.intersects(right) {
+                continue;
+            }
             for &(j, l, b) in &other.bounds {
                 if !a.intersects(b) {
                     continue;

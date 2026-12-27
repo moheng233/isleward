@@ -1,7 +1,7 @@
 use super::{Body, BroadPhase, Constraint, DVec3, RIGID_CONTACT_M, block, seams};
 use crate::{
     Pose,
-    solver::{Report, Shape, audit::SleepProjection},
+    solver::{Pair, Report, Shape, audit::SleepProjection},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -89,6 +89,7 @@ impl Track {
 pub(super) struct Activation {
     tracks: Vec<Track>,
     edges: Vec<[u64; 2]>,
+    links: Vec<Pair>,
     pub(super) forced: BTreeSet<u64>,
     sleeping: usize,
 }
@@ -225,11 +226,18 @@ impl Activation {
         };
         let neighbours = changes.affected_neighbours(&self.edges);
         self.edges.clear();
+        let reuse_sleeping =
+            self.sleeping != 0
+                && !changes.recheck_supports
+                && changes.wake.is_empty()
+                && self.tracks.iter().zip(&*bodies).all(|(s, b)| {
+                    s.asleep == b.sleeping && (!s.asleep || s.previous_pose == b.pose)
+                });
         self.sleeping = 0;
         if !self.observe(bodies, dt, &neighbours, &forced) {
             return;
         }
-        let mut graph = self.contacts(broad, bodies, changes.recheck_supports);
+        let mut graph = self.contacts(broad, bodies, changes.recheck_supports, reuse_sleeping);
         self.classify(&mut graph, bodies, &mut changes, &forced);
         self.apply(graph, bodies, changes.recheck_supports, dt, report);
     }
@@ -315,12 +323,21 @@ impl Activation {
         broad: &mut BroadPhase,
         bodies: &[Body],
         recheck_supports: bool,
+        reuse_sleeping: bool,
     ) -> Graph {
         let mut contacts = Vec::new();
-        let mut links = Vec::new();
+        // 只复用两端一直冻结的动态边。活动体仍查全场，预测接触可在本刻合并并唤醒整岛。
+        if reuse_sleeping {
+            self.links
+                .retain(|p| bodies[p.a].sleeping && bodies[p.b].sleeping);
+            self.edges
+                .extend(self.links.iter().map(|p| [bodies[p.a].id, bodies[p.b].id]));
+        } else {
+            self.links.clear();
+        }
         let mut floors: Vec<_> = (0..bodies.len()).map(|_| Floor::default()).collect();
         let mut linked = None;
-        for (p, left, right) in broad.activation_pairs(bodies, PREDICTION_M) {
+        for (p, left, right) in broad.activation_pairs(bodies, PREDICTION_M, reuse_sleeping) {
             let (a, b) = (&bodies[p.a], &bodies[p.b]);
             let predicted = || {
                 let sa = Shape::new(a.pose, &left.colliders()[p.ca]);
@@ -353,9 +370,9 @@ impl Activation {
             }
             linked = Some((p.a, p.b));
             self.edges.push([a.id, b.id]);
-            links.push(p);
+            self.links.push(p);
         }
-        let owner = block::islands(links.into_iter(), bodies);
+        let owner = block::islands(self.links.iter().copied(), bodies);
         let mut islands = vec![Island::default(); bodies.len()];
         for c in &contacts {
             let p = c.pair;

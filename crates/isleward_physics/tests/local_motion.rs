@@ -164,6 +164,76 @@ fn convoy_translates_the_index_until_relative_motion_requires_a_sweep() {
     }
 }
 
+#[test]
+fn relative_drift_keeps_substep_rounding_and_rechecks_an_approaching_pair() {
+    let mut replay = Replay::default();
+    let mut bodies: Vec<_> = (0..16)
+        .map(|i| {
+            let mut b = block(i, DVec3::new(4. * i as f64, 1e10, -2.), DVec3::ONE, 1.);
+            b.gravity = DVec3::ZERO;
+            b.linear = DVec3::new(80. + (i % 3) as f64, -3.1, 0.1);
+            b
+        })
+        .collect();
+    for _ in 0..12 {
+        let log = replay.step(&mut bodies);
+        assert!(log.substeps.iter().all(|s| s.rows.is_empty()));
+        assert_eq!(replay.live.step_stats().contact_queries, 1);
+        assert!(!replay.live.island_stats().common_translation);
+        assert!(replay.live.query_pairs().is_empty());
+    }
+    let mut fresh = BroadPhase::default();
+    for b in &mut bodies {
+        b.pose.translation.y = 0.;
+        b.linear = 80. * DVec3::X;
+    }
+    bodies[1].pose.translation = bodies[0].pose.translation + 1.11 * DVec3::X;
+    bodies[0].linear.x += 4.;
+    bodies[1].linear.x -= 4.;
+    let log = replay.step(&mut bodies);
+    let hit = contacts(&log, 0, 1).next().unwrap();
+    assert!((hit.time - 0.11 / 8.).abs() < 1e-8);
+    assert!((impulse(&log, 0, 1) - 4.).abs() < 1e-8);
+    assert!(bodies[..2].iter().all(|b| (b.linear.x - 80.).abs() < 1e-8));
+    assert_eq!(replay.live.query_pairs(), fresh.pairs(&bodies, 0.));
+}
+
+#[test]
+fn drift_rechecks_forces_spin_and_body_indices_every_tick() {
+    let mut replay = Replay::default();
+    let mut bodies = [0, 1, 2].map(|i| {
+        let mut b = block(i, DVec3::X * (4. * i as f64), DVec3::ONE, 1.);
+        b.linear = (79. + i as f64) * DVec3::X;
+        b.gravity = DVec3::ZERO;
+        b
+    });
+    replay.step(&mut bodies);
+    assert_eq!(replay.live.step_stats().contact_queries, 1);
+
+    bodies[1].gravity = -G * DVec3::Z;
+    replay.step(&mut bodies);
+    assert_eq!(replay.live.step_stats().contact_queries, SUBSTEPS);
+    assert!((bodies[1].linear.z + G * DT).abs() < 1e-12);
+
+    bodies[1].gravity = DVec3::ZERO;
+    bodies[0].angular = DVec3::Y;
+    replay.step(&mut bodies);
+    assert_eq!(replay.live.step_stats().contact_queries, SUBSTEPS);
+    assert!(
+        bodies[0]
+            .pose
+            .rotation
+            .angle_between(DQuat::from_rotation_y(DT))
+            < 1e-7
+    );
+
+    bodies[0].angular = DVec3::ZERO;
+    bodies.swap(0, 2);
+    replay.step(&mut bodies);
+    assert_eq!(replay.live.step_stats().contact_queries, 1);
+    assert!(replay.live.query_pairs().is_empty());
+}
+
 fn four_layers() -> Vec<Body> {
     let mut initial = stacks(&[-2., 2.]);
     for b in &mut initial[1..] {

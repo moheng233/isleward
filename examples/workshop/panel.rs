@@ -463,6 +463,12 @@ impl State {
         } else {
             h.notice
                 .filter(|(t, _)| *t > h.tick)
+                .filter(|(_, text)| {
+                    !matches!(
+                        (&sight, *text),
+                        (Some(Sight::Locked { .. }), gravity::LOCK_NOTICE)
+                    )
+                })
                 .map(|(_, s)| s.to_owned())
                 .or(hint)
                 .or_else(|| match &sight {

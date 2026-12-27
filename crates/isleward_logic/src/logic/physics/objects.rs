@@ -23,18 +23,39 @@ impl From<ObjectCommand> for Command {
 }
 
 impl SpatialSnapshot {
-    pub fn check_object_edit(&self) -> Result<(), &'static str> {
+    pub fn object_mass(&self) -> Option<f64> {
+        let body = self.bodies.body(self.id)?;
+        (!body.prescribed || self.position_locked).then_some(body.mass.kg)
+    }
+
+    fn check_object_target(&self) -> Result<(), &'static str> {
         let player = self.player.as_ref().ok_or("请切换至玩家视角")?;
-        if self.free_mass.is_none() || !self.has_body() {
+        if self.object_mass().is_none() {
             return Err("只能操作独立结构");
-        }
-        if self.rotors.connected(self.id) {
-            return Err("请先拆开旋转轴，再操作独立结构");
         }
         if player.support.is_some_and(|s| s.body == self.id.local) {
             return Err("不能操作脚下的支撑");
         }
-        if self.reservations.export.is_some() || self.active().len() != 0 {
+        if self.reservations.export.is_some() {
+            return Err("结构正在施工或焊接");
+        }
+        Ok(())
+    }
+
+    pub fn check_position_lock(&self) -> Result<(), &'static str> {
+        self.check_object_target()?;
+        if self.rotors.is_head(self.id) {
+            return Err("请瞄准旋转轴的基座");
+        }
+        Ok(())
+    }
+
+    pub fn check_object_edit(&self) -> Result<(), &'static str> {
+        self.check_object_target()?;
+        if self.rotors.connected(self.id) {
+            return Err("请先拆开旋转轴，再操作独立结构");
+        }
+        if self.active().len() != 0 {
             return Err("结构正在施工或焊接");
         }
         Ok(())

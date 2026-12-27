@@ -341,14 +341,17 @@ impl LogicWorld {
         Ok(result)
     }
 
-    pub(super) fn prepare_shafts(&mut self, bodies: &mut [Body]) -> Result<(), String> {
+    pub(super) fn receive_shafts(&mut self, bodies: &mut [Body]) -> Result<(), String> {
         self.physics
             .shafts
             .receive(bodies, self.next_tick)
             .inspect_err(|e| {
                 self.physics
                     .log_failure(Stage::Receive(self.next_tick), bodies, e)
-            })?;
+            })
+    }
+
+    pub(super) fn prepare_shafts(&mut self, bodies: &mut [Body]) -> Result<(), String> {
         let shafts = &mut self.physics.shafts;
         if self.physics.rotors.axes.is_empty() {
             shafts.ships.clear();

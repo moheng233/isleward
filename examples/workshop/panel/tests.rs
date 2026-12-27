@@ -167,12 +167,29 @@ fn gravity_hints_follow_the_operation() {
     b.tool = Tool::Gravity;
     b.physical_tools = true;
     b.dragging = false;
+    b.sight = Some(Sight::Ready {
+        mass: 40.,
+        range: 4.,
+    });
+    assert!(shortcuts(&b).contains(&("G", "原位锁定")));
+    b.sight = Some(Sight::Locked {
+        mass: 40.,
+        range: 4.,
+    });
+    assert!(shortcuts(&b).contains(&("G", "解除锁定")));
+    assert!(shortcuts(&b).contains(&("F", "复制实体")));
+    assert!(
+        !shortcuts(&b)
+            .iter()
+            .any(|(key, _)| matches!(*key, "左键" | "按住右键"))
+    );
     b.sight = Some(Sight::Copying {
         mass: 40.,
         distance: 4.,
         blocked: None,
     });
     assert!(shortcuts(&b).contains(&("右键", "放置副本")));
+    assert!(!shortcuts(&b).iter().any(|(key, _)| *key == "G"));
     b.sight = Some(Sight::Deleting {
         mass: 40.,
         cells: 288,

@@ -60,6 +60,62 @@ fn setup(side: Orientation) -> (LogicWorld, RotorState, RotorState) {
 }
 
 #[test]
+fn locking_a_free_base_keeps_the_powered_joint_live_and_does_not_pin_the_head() {
+    let mut world = LogicWorld::default();
+    let mut voxels = VoxelModel::empty();
+    let mut edit = voxels.begin_edit();
+    edit.set(IVec3::ZERO, Symbol::cube(7)).unwrap();
+    edit.publish();
+    let base = world.spawn_rigid(voxels, Pose::IDENTITY, DVec3::X).unwrap();
+    let axis = install(&mut world, base, IVec3::ZERO, Orientation::default());
+    let pose = world.snapshot(base).unwrap().pose;
+    world
+        .spawn_player(pose.translation + DVec3::new(0., -3., -1.6))
+        .unwrap();
+    let set = |world: &LogicWorld, target, locked| {
+        let state = world.snapshot(target).unwrap();
+        let point = state.pose.point(DVec3::splat(CELL * 0.5));
+        TractorInput::SetLocked {
+            target,
+            revision: state.structure_revision,
+            direction: point - world.player().unwrap().eye(),
+            locked,
+        }
+    };
+    world.tractor(set(&world, base, true));
+    let motor = RotorCommand {
+        base,
+        key: axis.key,
+        powered: true,
+        target_rpm: 15,
+    };
+    world.step_commands([Command::Rotor(motor)]).unwrap();
+    let head = world.snapshot(axis.head).unwrap();
+    assert!(head.check_position_lock().is_err());
+    world.tractor(set(&world, axis.head, true));
+    world.advance_before(world.next_tick() + 30).unwrap();
+    let fixed = world.snapshot(base).unwrap();
+    assert!(fixed.position_locked);
+    assert_eq!(
+        (fixed.pose, fixed.linear, fixed.angular),
+        (pose, DVec3::ZERO, DVec3::ZERO)
+    );
+    assert!(!world.snapshot(axis.head).unwrap().position_locked);
+    let driven = fixed.rotor(axis.key).unwrap();
+    assert!(driven.angle > 0. && driven.rpm > 0.);
+    world.tractor(set(&world, base, false));
+    world
+        .step_commands([Command::Rotor(RotorCommand {
+            target_rpm: 0,
+            ..motor
+        })])
+        .unwrap();
+    let free = world.snapshot(base).unwrap();
+    assert!(!free.position_locked && free.angular.length() > 0.);
+    assert!(free.rotor(axis.key).unwrap().rpm < driven.rpm);
+}
+
+#[test]
 fn failure_records_joint_inputs_in_their_own_parent_frames() {
     let (mut world, parent, child) = setup(Orientation::default());
     let bodies: Vec<_> = world

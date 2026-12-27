@@ -202,7 +202,7 @@ fn losing_or_replacing_the_grip_cancels_the_countdown() {
         .unwrap();
     camera.look_at(camera.position + DVec3::X);
     let replacement = grab(&mut world, other, &camera);
-    assert!(replacement.locked(&world.snapshots()).is_some());
+    assert!(replacement.gripped(&world.snapshots()).is_some());
     assert!(
         handle
             .advance_delete(&world.snapshots(), handle.issued_for + 48)

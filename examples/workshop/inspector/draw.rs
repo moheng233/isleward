@@ -408,6 +408,7 @@ impl Workshop {
                 };
                 let state = match self.states.iter().find(|s| s.id == *id) {
                     Some(s) if s.grip.is_some() => "牵引中",
+                    Some(s) if s.position_locked => "原位锁定",
                     Some(s) if s.free_mass.is_none() => "基座",
                     Some(s) if s.sleeping => "休眠",
                     _ => "活动",

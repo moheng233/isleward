@@ -58,6 +58,10 @@ fn part_shape(b: MeterBox) -> Collider {
 }
 
 impl Rigid {
+    pub(super) fn is_island(&self) -> bool {
+        self.field.is_some()
+    }
+
     fn compile(
         id: SpatialId,
         config: &Configuration,
@@ -503,6 +507,7 @@ impl LogicWorld {
         if old.pose != body.pose
             || old.linear != body.linear
             || old.angular != body.angular
+            || old.prescribed != body.prescribed
             || old.gravity != body.gravity
             || old.sleeping != body.sleeping
         {
@@ -535,9 +540,15 @@ impl LogicWorld {
                 body
             })
             .collect();
+        self.receive_shafts(&mut bodies)?;
+        let actions = self.physics.tractor.resolve(self, &mut bodies);
+        if actions.lock_changed {
+            self.physics.balanced = false;
+            self.physics.shafts.changed = true;
+        }
         self.prepare_shafts(&mut bodies)?;
         let mut actor = self.physics.player;
-        let grip = self.physics.tractor.apply(self, &mut bodies);
+        let grip = actions.apply(self, &mut bodies);
         let walk = if let Some(player) = actor.as_mut() {
             self.move_player(player, &mut bodies)?
         } else {

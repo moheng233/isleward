@@ -19,6 +19,7 @@ pub(super) fn shortcuts(b: &State) -> &'static [Hint] {
     const CANCEL: Hint = ("左键", "取消");
     const DISTANCE: Hint = ("滚轮", "调距");
     const ROTATE: Hint = ("按住 R", "旋转");
+    const LOCK: Hint = ("G", "原位锁定");
     match b.tool {
         Tool::Hand if b.flying => &[
             ("空格", "上升"),
@@ -92,17 +93,22 @@ pub(super) fn shortcuts(b: &State) -> &'static [Hint] {
             Some(Sight::Deleting { .. }) => {
                 &[("按住 X", "保持抓取并删除"), ("松开 X 或右键", "取消")]
             }
+            Some(Sight::Locked { .. }) => {
+                &[("G", "解除锁定"), ("F", "复制实体"), SCROLL, ("Q", "收起")]
+            }
             Some(Sight::Holding { .. }) => &[
                 ("松开右键", "放下"),
                 DISTANCE,
                 ROTATE,
+                LOCK,
                 ("左键", "发射"),
                 ("长按 X", "删除整件"),
             ],
-            Some(Sight::Pending) => &[("按住右键", "锁定实体"), ("松开右键", "取消")],
+            Some(Sight::Pending) => &[("按住右键", "抓取实体"), LOCK, ("松开右键", "取消")],
             _ => &[
                 ("按住右键", "抓取"),
                 ("左键", "推射"),
+                LOCK,
                 ("F", "复制实体"),
                 SCROLL,
                 ("Q", "收起"),
@@ -451,8 +457,9 @@ fn details<'a>(s: &State, art: &'a art::Art) -> Option<View<'a>> {
 fn gravity<'a>(sight: &Sight) -> Option<View<'a>> {
     let (name, tint, values) = match *sight {
         Sight::Unavailable(_) => return None,
-        Sight::Pending => ("正在锁定", AMBER, String::new()),
+        Sight::Pending => ("正在抓取", AMBER, String::new()),
         Sight::Ready { mass, range } => ("可抓取", MINT, format!("{mass:.1} kg    {range:.2} m")),
+        Sight::Locked { mass, range } => ("已锁定", AMBER, format!("{mass:.1} kg    {range:.2} m")),
         Sight::Holding {
             mass,
             range,
@@ -521,7 +528,7 @@ fn aim<'a>(s: &State) -> View<'a> {
     let (lock, anchor) = match s.sight {
         Some(Sight::Holding { anchor, .. }) => (Some((BEAM, true)), anchor),
         Some(Sight::Ready { .. }) => (Some((MINT, false)), None),
-        Some(Sight::Pending) => (Some((AMBER, false)), None),
+        Some(Sight::Pending | Sight::Locked { .. }) => (Some((AMBER, false)), None),
         Some(Sight::Deleting { .. }) => (Some((CORAL, true)), None),
         Some(Sight::Copying { blocked, .. }) => (
             Some((if blocked.is_some() { CORAL } else { MINT }, true)),

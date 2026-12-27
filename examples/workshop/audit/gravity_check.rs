@@ -136,9 +136,26 @@ pub(super) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult 
             assert!(load(h).grip.is_none());
             h.captured = true;
             sight(h);
-            h.mouse_button_down_event(ctx, Left, 0., 0.)?;
+            h.mouse_button_down_event(ctx, Right, 0., 0.)?;
+            h.press_key(ctx, KeyG, false)?;
+            h.mouse_button_up_event(ctx, Right, 0., 0.)?;
         }
         77 => {
+            assert!(h.held.is_none() && matches!(h.gravity_sight(), Sight::Locked { .. }));
+            h.press_key(ctx, KeyG, true)?;
+            h.press_key(ctx, KeyB, false)?;
+        }
+        78 => {
+            assert_eq!(h.brush.tool, Tool::Build);
+            h.press_key(ctx, KeyQ, false)?;
+            assert!(matches!(h.gravity_sight(), Sight::Locked { .. }));
+            h.press_key(ctx, KeyG, false)?;
+        }
+        79 => {
+            sight(h);
+            h.mouse_button_down_event(ctx, Left, 0., 0.)?;
+        }
+        80 => {
             assert!(load(h).grip.is_none() && load(h).linear.dot(h.camera.forward()) > 14.);
             h.mouse_wheel_event(ctx, 0., 1.)?;
             assert_eq!(h.brush.tool, Tool::Weld);
@@ -151,7 +168,7 @@ pub(super) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult 
             h.press_key(ctx, KeyQ, false)?;
             assert_eq!(h.brush.tool, Tool::Hand);
             println!(
-                "workshop gravity check passed: fixed deck rejected, copy collision, cancel copy/delete, grab, reel, rotate, drop, B/F4/focus release, push, wheel and Q"
+                "workshop gravity check passed: fixed deck rejected, copy collision, cancel copy/delete, grab, reel, rotate, drop, B/F4/focus release, lock, unlock, push, wheel and Q"
             );
             ctx.request_quit();
         }
@@ -293,11 +310,27 @@ pub(super) fn replay(
     aligned(h);
     assert!((load(h).pose.rotation.to_scaled_axis().z + 0.6).abs() < 1e-5);
     draw(h, "05-turn")?;
+    let pose = load(h).pose;
+    h.toggle_position_lock()?;
     h.drop_held()?;
-    h.advance(start + 195)?;
+    h.advance(start + 183)?;
+    assert_eq!(h.notice.map(|(_, text)| text), Some("已原位锁定"));
+    assert!(matches!(h.gravity_sight(), Sight::Locked { .. }));
+    draw(h, "05a-locked")?;
+    h.start_grab()?;
+    h.launch_held()?;
+    assert!(h.held.is_none());
+    h.advance(start + 242)?;
+    let frozen = h.states.iter().find(|s| s.id == id).unwrap();
+    assert!(frozen.position_locked && frozen.grip.is_none());
+    assert_eq!(frozen.pose, pose);
+    assert_eq!((frozen.linear, frozen.angular), (DVec3::ZERO, DVec3::ZERO));
+    h.toggle_position_lock()?;
+    h.advance(start + 255)?;
+    assert_eq!(h.notice.map(|(_, text)| text), Some("已解除锁定"));
     assert!(load(h).grip.is_none() && load(h).linear.z < -1.);
     draw(h, "06-drop")?;
-    h.advance(start + 260)?;
+    h.advance(start + 320)?;
     assert!(
         load(h).sleeping,
         "{:?} {:?}",
@@ -308,10 +341,10 @@ pub(super) fn replay(
     h.start_grab()?;
     h.camera.look_at(h.camera.position + DVec3::Y);
     h.aim_held()?;
-    h.advance(start + 340)?;
+    h.advance(start + 400)?;
     aligned(h);
     h.launch_held()?;
-    h.advance(start + 348)?;
+    h.advance(start + 408)?;
     let body = load(h);
     assert_eq!(id, body.id);
     assert!(body.grip.is_none() && body.linear.y > 15. && body.linear.z < -1.);

@@ -93,13 +93,15 @@ impl SpatialEntity {
     }
 
     fn snapshot(&self, id: SpatialId, tick: u64, physics: &Physics) -> SpatialSnapshot {
-        let body = self.simulation.rigid.as_ref().map(|r| &r.body);
+        let rigid = self.simulation.rigid.as_ref();
+        let body = rigid.map(|r| &r.body);
         SpatialSnapshot {
             id,
             family: self.family,
             family_size: physics.family_sizes.get(&self.family).copied().unwrap_or(1),
             player: physics.player,
             free_mass: body.filter(|b| !b.prescribed).map(|b| b.mass.kg),
+            position_locked: rigid.is_some_and(|r| r.body.prescribed && !r.is_island()),
             grip: physics.tractor.grip(id, self.config.revision),
             bodies: physics.projection.clone(),
             rotors: physics.rotors.clone(),
@@ -200,6 +202,7 @@ pub struct SpatialSnapshot {
     family_size: usize,
     pub player: Option<Character>,
     pub free_mass: Option<f64>,
+    pub position_locked: bool,
     pub grip: Option<Grip>,
     pub linear: DVec3,
     pub angular: DVec3,

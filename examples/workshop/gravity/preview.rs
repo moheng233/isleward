@@ -1,4 +1,4 @@
-use super::{Handle, Region, Replica, check_grab};
+use super::{Handle, Region, Replica, check_target};
 use crate::logic::{SpatialId, SpatialSnapshot};
 use isleward::scenes::MATERIALS;
 use isleward_render::{
@@ -8,6 +8,7 @@ use isleward_render::{
 
 const WARNING: [f32; 3] = [1., 0.018, 0.036];
 const HOLOGRAM: [f32; 3] = [0.015, 1., 0.68];
+const LOCKED: [f32; 3] = [1., 0.52, 0.065];
 
 pub(super) fn image(source: &SpatialSnapshot) -> StructureGhost {
     let mut palette = [HOLOGRAM; 256];
@@ -62,7 +63,7 @@ impl Framing {
             return Some(replica.image.preview(replica.pose, intent));
         }
         let (state, deletion) = if let Some(handle) = held {
-            let (state, _) = handle.locked(states)?;
+            let (state, _) = handle.gripped(states)?;
             (
                 state,
                 handle
@@ -72,7 +73,7 @@ impl Framing {
             )
         } else {
             let state = hovered?;
-            check_grab(state).ok()?;
+            check_target(state).ok()?;
             (state, None)
         };
         let bounds = self.bounds(state)?;
@@ -85,6 +86,8 @@ impl Framing {
                 max: bounds.hi,
                 color: if deletion.is_some() {
                     WARNING
+                } else if state.position_locked {
+                    LOCKED
                 } else {
                     HOLOGRAM
                 },

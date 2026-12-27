@@ -288,6 +288,7 @@ struct Workshop {
     states: Vec<SpatialSnapshot>,
     brush: Brush,
     held: Option<gravity::Handle>,
+    pending_lock: Option<gravity::PendingLock>,
     replica: Option<gravity::Replica>,
     framing: gravity::Framing,
     weld: Option<weld::Selection>,
@@ -396,6 +397,7 @@ impl Workshop {
             states,
             brush,
             held: None,
+            pending_lock: None,
             replica: None,
             framing: gravity::Framing::default(),
             weld: None,
@@ -513,6 +515,9 @@ impl Workshop {
             }
             KeyCode::KeyF if self.captured && self.brush.tool == Tool::Gravity => {
                 self.toggle_replica();
+            }
+            KeyCode::KeyG if self.captured && self.brush.tool == Tool::Gravity => {
+                self.toggle_position_lock()?;
             }
             KeyCode::KeyX if self.captured && self.brush.tool == Tool::Gravity => {
                 self.begin_delete();
@@ -804,6 +809,7 @@ impl Workshop {
     fn install(&mut self, states: Vec<SpatialSnapshot>) -> GameResult {
         self.tick = states[0].tick;
         self.reconcile_rotor(&states)?;
+        self.reconcile_position_lock(&states);
         self.brush.physical_tools = states[0].player.is_some();
         if let Some(player) = states[0].player
             && player.flight_blocked()

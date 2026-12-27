@@ -1,5 +1,7 @@
 use super::*;
 
+mod locking;
+
 const BOX: DVec3 = DVec3::new(0., 3., 0.);
 
 fn solid(lo: IVec3, hi: IVec3) -> VoxelModel {

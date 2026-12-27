@@ -91,7 +91,7 @@ impl Partition {
             return Err("weld must produce one connected grid".into());
         }
         if topology.is_empty() {
-            if source.body.prescribed
+            if source.is_island()
                 || !config.parts.current.is_empty()
                 || entity.agenda.reservations.active().len() != usize::from(serial.is_some())
             {
@@ -108,7 +108,7 @@ impl Partition {
         }
         let keep = match topology.component(source.anchor) {
             Some(index) => index,
-            None if source.body.prescribed => return Err("cannot remove island anchor".into()),
+            None if source.is_island() => return Err("cannot remove island anchor".into()),
             None => 0,
         };
         let anchor = if topology.component(source.anchor).is_some() {

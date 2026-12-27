@@ -694,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn live_grab_and_release_are_acknowledged_on_the_world_clock() {
+    fn live_grab_release_and_lock_are_acknowledged_on_the_world_clock() {
         use glam::DVec3;
 
         let mut world = LogicWorld::default();
@@ -715,7 +715,22 @@ mod tests {
         };
         let mut latest = 99;
         let timeout = Instant::now() + Duration::from_secs(5);
-        for input in [grab, TractorInput::Release, grab] {
+        let unlock = TractorInput::SetLocked {
+            target: id,
+            revision: 0,
+            direction: DVec3::Y,
+            locked: false,
+        };
+        for (input, held, locked) in [
+            (grab, true, false),
+            (TractorInput::Release, false, false),
+            (grab, true, false),
+            (TractorInput::LockHeld, false, true),
+            (TractorInput::Release, false, true),
+            (grab, false, true),
+            (unlock, false, false),
+            (grab, true, false),
+        ] {
             let issued_for = host.tractor(input).unwrap();
             assert!(issued_for > latest);
             loop {
@@ -723,7 +738,8 @@ mod tests {
                 if let Some(update) = host.poll().unwrap() {
                     latest = update.snapshot.tick;
                     if latest >= issued_for {
-                        assert_eq!(update.snapshot.grip.is_some(), input == grab);
+                        assert_eq!(update.snapshot.grip.is_some(), held);
+                        assert_eq!(update.snapshot.position_locked, locked);
                         break;
                     }
                 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::statics::SLEEP_WARMUP;
 use std::f64::consts::FRAC_1_SQRT_2 as S;
 
 const N: DVec3 = DVec3::new(S, 0., S);
@@ -9,6 +10,7 @@ const ARRIVAL_STEP: usize = (CROSS - 1) * SUBSTEPS + SUBSTEPS / 2;
 const ARRIVAL: f64 = DT * 0.5;
 const BAND: f64 = 1e-8;
 const OPEN_TICKS: usize = 4;
+const STOP_TICK: usize = 9;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Deck {
@@ -248,7 +250,12 @@ fn run(c: &mut Checks, deck: Deck, u: DVec3) {
         floor_cop,
         center.x > 0. && floor_cop < CELL,
     );
-    for k in 1..=if missing { OPEN_TICKS } else { 9 } {
+    let ticks = match (missing, u == O) {
+        (true, _) => OPEN_TICKS,
+        (false, true) => STOP_TICK + SLEEP_WARMUP,
+        (false, false) => STOP_TICK,
+    };
+    for k in 1..=ticks {
         let mut expected = [O; 2];
         for slice in (k - 1) * SUBSTEPS + 1..=k * SUBSTEPS {
             if slice <= ARRIVAL_STEP || missing {
@@ -281,6 +288,9 @@ fn run(c: &mut Checks, deck: Deck, u: DVec3) {
         );
         if missing && k >= CROSS {
             c.require("toe-open-drop", 3, position.z < center.z && !b.sleeping);
+        }
+        if k == STOP_TICK {
+            c.require("toe-braked", 3, v == O && b.sleeping == (u != O));
         }
     }
     if !missing {

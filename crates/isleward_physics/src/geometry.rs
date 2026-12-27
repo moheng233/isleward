@@ -9,6 +9,7 @@ use crate::{
     broad_phase::{BlockTree, LocalTree},
 };
 
+pub(crate) mod distance;
 mod plane;
 pub(crate) mod surface;
 use plane::GridPlane;

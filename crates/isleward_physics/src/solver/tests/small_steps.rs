@@ -376,7 +376,10 @@ fn sleeping_audit_preserves_impulses_below_the_display_threshold() {
     pair[1] = cube(2, DVec3::ZERO, 1e-8, -9.81 * DVec3::Z);
     pair[1].mass.center.x = 0.25;
     let mut bp = BroadPhase::default();
-    bp.step(&mut pair, DT).unwrap();
+    for tick in 1..=30 {
+        bp.step(&mut pair, DT).unwrap();
+        assert_eq!(pair[1].sleeping, tick == 30);
+    }
     let audit = bp.step_with_audit(&mut pair, DT).unwrap();
     assert!(bp.island_stats().fixed_rows > 0);
     let mut visible = Vec::new();
@@ -430,8 +433,12 @@ fn sleeping_reactions_expire_through_changed_supports_but_not_through_the_floor(
             .sum::<f64>()
             / DT
     };
-    for _ in 0..3 {
+    for tick in 1..=32 {
         solver.step(&mut bp, &mut stack, DT).unwrap();
+        assert!(stack[1..].iter().all(|b| b.sleeping == (tick >= 31)));
+        if tick >= 3 {
+            assert_eq!(solver.stats().solves, 0);
+        }
         assert!((force(&solver, 2) - 1962.).abs() < 1e-9);
         assert!((force(&solver, 4) - 1962.).abs() < 1e-9);
     }

@@ -1,6 +1,6 @@
 use glam::{DQuat, DVec3};
 use isleward_physics::{
-    Body, Collider, DT, Mass, Pose,
+    Body, Collider, DT, HZ, Mass, Pose,
     broad_phase::BroadPhase,
     solver::{ContactDiagnostic, audit::StepAudit},
 };
@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 const G: f64 = 9.81;
 const SUBSTEPS: usize = 4;
+const SETTLE_TICKS: u64 = HZ / 2 + 2;
 
 fn block(id: u64, center: DVec3, size: DVec3, kg: f64) -> Body {
     let h = size * 0.5;
@@ -52,13 +53,19 @@ fn stacks(xs: &[f64]) -> Vec<Body> {
     bodies
 }
 
-fn same_motion(actual: &[Body], expected: &[Body]) {
+fn same_kinematics(actual: &[Body], expected: &[Body]) {
     assert_eq!(actual.len(), expected.len());
     for (a, b) in actual.iter().zip(expected) {
         assert_eq!(a.id, b.id);
         assert_eq!(a.pose, b.pose, "id={}", a.id);
         assert_eq!(a.linear, b.linear, "id={}", a.id);
         assert_eq!(a.angular, b.angular, "id={}", a.id);
+    }
+}
+
+fn same_motion(actual: &[Body], expected: &[Body]) {
+    same_kinematics(actual, expected);
+    for (a, b) in actual.iter().zip(expected) {
         assert_eq!(a.sleeping, b.sleeping, "id={}", a.id);
     }
 }
@@ -80,8 +87,14 @@ struct Replay {
 impl Replay {
     fn settled(bodies: &mut [Body]) -> Self {
         let mut replay = Self::default();
-        for _ in 0..4 {
+        let moving_deck = bodies[0].linear != DVec3::ZERO;
+        for tick in 1..=SETTLE_TICKS {
             replay.step(bodies);
+            if tick <= HZ / 2 {
+                for b in &bodies[1..] {
+                    assert_eq!(b.sleeping, moving_deck, "tick={tick} id={}", b.id);
+                }
+            }
         }
         assert!(bodies[1..].iter().all(|b| b.sleeping));
         replay
@@ -93,7 +106,8 @@ impl Replay {
         BroadPhase::default().step(&mut cold, DT).unwrap();
         let log = self.audited.step_with_audit(&mut traced, DT).unwrap();
         self.live.step(bodies, DT).unwrap();
-        same_motion(bodies, &cold);
+        // 冷启动没有跨刻休眠计时；带历史的两条路径仍须逐刻同睡同醒。
+        same_kinematics(bodies, &cold);
         same_motion(bodies, &traced);
         log
     }
@@ -223,8 +237,12 @@ fn fixed_stack_skips_the_solver_but_preserves_warm_start_and_wakes_on_any_change
         replay.audited.step_with_audit(&mut reference, dt).unwrap();
         replay.live.step(&mut bodies, dt).unwrap();
         same_motion(&bodies, &reference);
+        for b in &bodies[1..] {
+            let asleep = matches!(change, 6 | 9) || matches!(b.id, 3 | 4 | 7 | 8);
+            assert_eq!(b.sleeping, asleep, "change={change} id={}", b.id);
+        }
         let stats = replay.live.island_stats();
-        // 每座四层堆每步 16 行。显式唤醒要先恢复静止，随后一步才能再次认证。
+        // 每座四层堆每步 16 行；重新认证允许复用反力，不等于重新入睡。
         let (partial, fixed) = match change {
             4 => (2, SUBSTEPS - 2),
             5 => (SUBSTEPS, 0),
@@ -267,6 +285,9 @@ fn last_instant_impact_rechecks_the_whole_stack_but_not_the_other_stack() {
     assert!(contacts(&log, 0, 1).any(|c| c.time == DT && c.normal_impulse > 0.));
     let work = replay.live.island_stats();
     assert_eq!(work.local_body_steps, 5);
+    for b in &bodies[1..] {
+        assert_eq!(b.sleeping, matches!(b.id, 3 | 4 | 7 | 8), "id={}", b.id);
+    }
     for (a, b) in [(0, 1), (1, 2), (2, 5), (5, 6)] {
         assert!(contacts(&log, a, b).any(|c| c.time == DT && c.normal_impulse > 0.));
     }
@@ -286,16 +307,30 @@ fn resting_rows_require_a_fixed_point_and_rejoin_the_active_set_before_impact() 
     striker.linear = -80. * DVec3::Z;
     bodies.push(striker);
     let hit = replay.step(&mut bodies);
-    assert!(contacts(&hit, 2, 81).any(|j| j.time > 0.));
+    let h = DT / SUBSTEPS as f64;
+    let arrival = h + (0.5 - (80. + G * h) * h) / (80. + 2. * G * h);
+    let impact = contacts(&hit, 2, 81).next().unwrap().time;
+    assert!((impact - arrival).abs() < 1e-9);
+    assert!(contacts(&hit, 0, 1).any(|j| j.time == impact && j.normal_impulse > 0.));
+    for s in &hit.substeps {
+        assert_eq!(s.before[1].sleeping, s.time <= impact);
+        assert_eq!(s.after[1].sleeping, s.time < impact);
+    }
     assert!(impulse(&hit, 0, 1) > 70.);
+    for b in &bodies[1..] {
+        assert_eq!(b.sleeping, matches!(b.id, 3..=8), "impact id={}", b.id);
+    }
     assert_eq!(
         replay.live.island_stats().restored_rows,
-        32 + 24 * (SUBSTEPS - 1)
+        32 * 2 + 24 * (SUBSTEPS - 2)
     );
     bodies[8].gravity *= 1.5;
     let settled = replay.step(&mut bodies);
     for (base, weight) in [(1, 3.), (3, 2.), (5, 2.), (7, 2.5)] {
         assert!((impulse(&settled, 0, base) - weight * G * DT).abs() < 1e-10);
+    }
+    for b in &bodies[1..] {
+        assert_eq!(b.sleeping, matches!(b.id, 3..=6), "load change id={}", b.id);
     }
     let stats = replay.live.island_stats();
     assert_eq!(stats.fixed_rows, 36 * (SUBSTEPS - 1));
@@ -320,7 +355,7 @@ fn remote_impact_and_translating_stacks_match_separate_ticks() {
         let mut all = BroadPhase::default();
         let mut local = BroadPhase::default();
         let mut far = BroadPhase::default();
-        for tick in 1..=12 {
+        for tick in 1..=SETTLE_TICKS {
             all.step(&mut mixed, DT).unwrap();
             local.step(&mut factory, DT).unwrap();
             far.step(&mut remote, DT).unwrap();
@@ -328,13 +363,21 @@ fn remote_impact_and_translating_stacks_match_separate_ticks() {
             same_motion(cargo, &factory);
             same_motion(pair, &remote);
             for (b, &origin) in cargo.iter().zip(&origins) {
-                assert_eq!(b.center(), origin + velocity * (tick as f64 * DT));
+                assert_eq!(b.center(), origin + velocity * DT * tick as f64);
                 assert_eq!(b.linear, velocity);
-                assert!(b.prescribed || b.sleeping);
+                if !b.prescribed && tick <= HZ / 2 {
+                    assert_eq!(
+                        b.sleeping,
+                        velocity != DVec3::ZERO,
+                        "tick={tick} id={}",
+                        b.id
+                    );
+                }
             }
             let target = if tick < 4 { 0. } else { 40. };
             assert!((pair[1].linear.x - target).abs() < 1e-10);
         }
+        assert!(factory[1..].iter().all(|b| b.sleeping));
     }
 }
 
@@ -360,18 +403,19 @@ fn changed_support_or_external_impulse_wakes_the_affected_cargo_immediately() {
         for tick in 1..=4 {
             replay.step(&mut bodies);
             for b in bodies.iter().filter(|b| !b.prescribed) {
-                let awake = match change {
+                let moving = match change {
                     Cut | Shift => b.id <= 2,
                     Descend => true,
                     Launch => b.id == 2,
                 };
+                let awake = moving || (matches!(change, Launch) && b.id == 1);
                 assert_eq!(b.sleeping, !awake, "{change:?} id={}", b.id);
                 let initial = if matches!(change, Launch) && b.id == 2 {
                     2.
                 } else {
                     0.
                 };
-                let vz = if awake {
+                let vz = if moving {
                     initial - G * DT * tick as f64
                 } else {
                     0.
@@ -711,7 +755,7 @@ fn parallel_islands_commit_in_order_or_retry_from_the_shared_boundary() {
                     assert_eq!((work.groups, work.retries, work.tasks), (18, 1, 0));
                 } else {
                     assert_eq!((work.groups, work.retries), (18, 0));
-                    assert!(work.tasks >= 2 && work.tasks <= 3 * workers);
+                    assert!(work.tasks >= 2 && work.tasks <= 3 * workers, "{work:?}");
                 }
             }
         }

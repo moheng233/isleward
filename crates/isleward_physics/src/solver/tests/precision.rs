@@ -548,6 +548,10 @@ fn loaded_rest_tracks_the_moving_base_until_removal() {
 }
 
 fn settle(bodies: &mut [Body]) -> Vec<ContactDiagnostic> {
+    settle_observed(bodies).0
+}
+
+fn settle_observed(bodies: &mut [Body]) -> (Vec<ContactDiagnostic>, Vec<bool>) {
     let mut broad = BroadPhase::default();
     broad.substep_dt = DT;
     let mut solver = SmallSteps::default();
@@ -555,7 +559,7 @@ fn settle(bodies: &mut [Body]) -> Vec<ContactDiagnostic> {
     solver.solve(bodies, 0., &mut broad, true, &mut Report::Off);
     let state: Vec<_> = bodies.iter().map(SolverBody::of).collect();
     block::correct_pose(&solver.rows, bodies, &state);
-    solver.impulses().to_vec()
+    (solver.impulses().to_vec(), solver.balanced)
 }
 
 #[test]
@@ -593,11 +597,11 @@ fn a_sliding_contact_prevents_rest_on_another_support() {
     ];
     bodies[1].linear = bodies[1].gravity * DT;
     bodies[2].linear = DVec3::new(0.2, 0., -0.001);
-    let events = settle(&mut bodies);
+    let (events, balanced) = settle_observed(&mut bodies);
     assert!(events.iter().any(|c| c.first == 1));
     assert!(events.iter().any(|c| c.second == 3));
     assert!(bodies[2].linear.x > 0.1);
-    assert!(!bodies[1].sleeping);
+    assert!(!balanced[1] && !bodies[1].sleeping);
 }
 
 #[test]
@@ -607,14 +611,16 @@ fn a_saturated_row_without_slip_allows_static_rest() {
         body(2, DVec3::Z, 100., -DVec3::Z * 9.81),
     ];
     bodies[1].linear = DVec3::new(0.104, 0., -9.81 * DT);
-    let events = settle(&mut bodies);
+    let (events, balanced) = settle_observed(&mut bodies);
     assert!(
         events
             .iter()
             .any(|c| c.friction_impulse.length() >= REST_FRICTION_LIMIT * c.normal_impulse),
         "{events:?}"
     );
-    assert!(bodies[1].sleeping, "{:?}", bodies[1]);
+    assert!(balanced[1] && !bodies[1].sleeping, "{:?}", bodies[1]);
+    assert_eq!(bodies[1].linear, DVec3::ZERO);
+    assert_eq!(bodies[1].angular, DVec3::ZERO);
 }
 
 #[test]

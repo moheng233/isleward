@@ -62,6 +62,10 @@ fn aim(w: &mut LogicWorld, direction: DVec3, distance: f64, turn: DQuat) {
 fn an_offset_grip_tracks_the_reticle_on_both_decks_then_drops_with_momentum() {
     for v in [DVec3::ZERO, DVec3::new(0.75, 0.25, 0.)] {
         let (mut w, deck, id) = fixture(v, DVec3::ZERO);
+        if v == DVec3::ZERO {
+            assert!(!w.snapshot(id).unwrap().sleeping);
+            w.advance_before(35).unwrap();
+        }
         assert!(w.snapshot(id).unwrap().sleeping);
         w.tractor(ray(&w, id));
         step(&mut w, 1);
@@ -105,6 +109,47 @@ fn an_offset_grip_tracks_the_reticle_on_both_decks_then_drops_with_momentum() {
         );
         assert_eq!(w.snapshot(deck).unwrap().linear, v);
     }
+}
+
+#[test]
+fn a_stationary_grip_keeps_only_its_own_pile_awake_until_release() {
+    let (mut w, _, id) = fixture(DVec3::ZERO, DVec3::ZERO);
+    let [cargo, other] = [0.5 * DVec3::Z, 2. * DVec3::X].map(|offset| {
+        w.spawn_rigid(
+            solid(IVec3::new(-2, -2, 0), IVec3::new(1, 1, 3)),
+            Pose {
+                translation: BOX + offset,
+                ..Pose::IDENTITY
+            },
+            DVec3::ZERO,
+        )
+        .unwrap()
+    });
+    step(&mut w, 35);
+    let original = w.snapshot(id).unwrap();
+    assert!(original.sleeping && w.snapshot(cargo).unwrap().sleeping);
+    assert!(w.snapshot(other).unwrap().sleeping && w.physics.balanced);
+
+    w.tractor(ray(&w, id));
+    for _ in 0..60 {
+        step(&mut w, 1);
+        let held = w.snapshot(id).unwrap();
+        assert!(held.grip.is_some() && !held.sleeping && !w.physics.balanced);
+        assert!(held.pose.translation.distance(original.pose.translation) < 1e-10);
+        assert!(!w.snapshot(cargo).unwrap().sleeping);
+        assert!(w.snapshot(other).unwrap().sleeping);
+    }
+    w.tractor(TractorInput::Release);
+    for n in 1..=35 {
+        step(&mut w, 1);
+        let released = w.snapshot(id).unwrap();
+        assert!(released.grip.is_none() && w.snapshot(other).unwrap().sleeping);
+        assert_eq!(released.sleeping, w.snapshot(cargo).unwrap().sleeping);
+        if n < 30 {
+            assert!(!released.sleeping, "n={n}");
+        }
+    }
+    assert!(w.snapshot(id).unwrap().sleeping && w.physics.balanced);
 }
 
 #[test]

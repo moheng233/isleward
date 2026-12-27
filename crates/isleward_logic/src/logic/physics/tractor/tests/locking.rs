@@ -57,6 +57,46 @@ fn locking_a_moving_grip_stops_at_the_actual_world_pose_until_released() {
 }
 
 #[test]
+fn unlocking_a_resting_box_restarts_its_sleep_timer_without_losing_the_load() {
+    let (mut w, deck, id) = fixture(DVec3::ZERO, DVec3::ZERO);
+    w.set_contact_debug(true);
+    w.advance_before(35).unwrap();
+    let before = w.snapshot(id).unwrap();
+    assert!(before.sleeping && w.physics.balanced);
+    let weight = before.free_mass.unwrap() * 9.81 * DT;
+
+    w.tractor(request(&w, id, true));
+    step(&mut w, 1);
+    let locked = w.snapshot(id).unwrap();
+    assert!(locked.position_locked && !locked.sleeping);
+    assert!(locked.debug_contacts().unwrap().final_contacts.is_empty());
+    step(&mut w, 35);
+    w.tractor(request(&w, id, false));
+    for n in 1..=35 {
+        step(&mut w, 1);
+        let s = w.snapshot(id).unwrap();
+        let frame = s.debug_contacts().unwrap();
+        assert!(!s.position_locked && !frame.truncated);
+        assert!(s.pose.translation.distance(before.pose.translation) < 1e-10);
+        if n < 30 {
+            assert!(!s.sleeping && !w.physics.balanced, "n={n}");
+            assert_eq!(frame.source_tick, s.tick);
+        } else if n == 35 {
+            assert!(s.sleeping && w.physics.balanced);
+            assert!(frame.source_tick < s.tick && frame.events.is_empty());
+        }
+        let load: f64 = frame
+            .events
+            .iter()
+            .chain(&frame.final_contacts)
+            .filter(|c| (c.first, c.second) == (deck, id))
+            .map(|c| c.normal_impulse)
+            .sum();
+        assert!((load - weight).abs() < 1e-10, "n={n} load={load}");
+    }
+}
+
+#[test]
 fn a_locked_body_carries_an_impact_and_unlocking_wakes_the_load_in_the_same_tick() {
     let (mut w, _, _) = fixture(DVec3::ZERO, DVec3::ZERO);
     let pose = Pose {

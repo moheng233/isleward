@@ -26,11 +26,18 @@ impl SmallSteps {
             truncated: rows.len() > CONTACT_DEBUG_LIMIT,
             ..ContactStep::default()
         };
-        let mut anchors = self.steady_patches(bodies);
+        // 冻结岛保留入睡时的几何误差；冻结姿态上重算的载荷不是新的碰撞。
+        let sustained = |p: Pair, depth: f64| {
+            depth <= PENETRATION_M
+                || [p.a, p.b]
+                    .into_iter()
+                    .all(|i| bodies[i].prescribed || self.activation.asleep(i))
+        };
+        let mut anchors = self.steady_patches(bodies, sustained);
         for (i, row) in rows.iter().enumerate() {
             let p = row.pair;
-            if row.depth <= PENETRATION_M
-                && let Some(indices) = anchors.get_mut(&p)
+            if let Some(indices) = anchors.get_mut(&p)
+                && sustained(p, row.depth)
             {
                 indices.push(i);
             }
@@ -39,7 +46,7 @@ impl SmallSteps {
         for (impulse, pair) in self.impulses.iter().zip(&self.steady_pairs) {
             if let Some(p) = pair
                 && let Some(indices) = anchors.get(p)
-                && impulse.penetration <= PENETRATION_M
+                && sustained(*p, impulse.penetration)
                 && impulse.normal_impulse > SUPPORT_IMPULSE_NS
             {
                 let point = impulse.point + (dt - impulse.time) * bodies[p.a].linear;
@@ -73,7 +80,11 @@ impl SmallSteps {
         frame
     }
 
-    fn steady_patches(&self, bodies: &[Body]) -> BTreeMap<Pair, Vec<usize>> {
+    fn steady_patches(
+        &self,
+        bodies: &[Body],
+        sustained: impl Fn(Pair, f64) -> bool,
+    ) -> BTreeMap<Pair, Vec<usize>> {
         let still = |b: &Body| {
             b.angular == DVec3::ZERO && (b.prescribed || b.sleeping || b.linear == DVec3::ZERO)
         };
@@ -86,9 +97,9 @@ impl SmallSteps {
             };
             // 同一面内的负载可在角点间重分配，支撑面必须从刻初就已存在。
             if c.time == 0.
-                && c.penetration <= PENETRATION_M
                 && let (Some(a), Some(b)) = (bodies.get(p.a), bodies.get(p.b))
                 && (a.id, b.id) == (c.first, c.second)
+                && sustained(*p, c.penetration)
                 && still(a)
                 && still(b)
                 && a.linear == b.linear
@@ -150,6 +161,25 @@ mod tests {
             prescribed: id == 1,
             sleeping: false,
             gravity: -9.81 * DVec3::Z,
+        }
+    }
+
+    #[test]
+    fn a_new_contact_in_the_snapshot_cannot_inherit_an_old_sleeping_load() {
+        let mut solver = SmallSteps::default();
+        let mut broad = BroadPhase::default();
+        let mut world = vec![cube(1, -DVec3::Z), cube(2, DVec3::ZERO)];
+        for _ in 0..35 {
+            solver.step(&mut broad, &mut world, DT).unwrap();
+        }
+        assert!(world[1].sleeping);
+        world.push(cube(3, (1. - 11e-6) * DVec3::Z));
+        let frame = solver.contact_frame(&mut broad, &world, DT);
+        assert!(frame.events.is_empty());
+        assert_eq!(frame.final_contacts.len(), 8);
+        for sample in frame.final_contacts {
+            assert_eq!(sample.supporting, sample.second == 2);
+            assert_eq!(sample.normal_impulse > 0., sample.second == 2);
         }
     }
 

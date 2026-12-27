@@ -1,5 +1,6 @@
 use crate::{
     Case, Checks, Tier,
+    statics::SLEEP_WARMUP,
     world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cube, cuboid, once},
 };
 use glam::{DQuat, DVec3};
@@ -656,8 +657,10 @@ fn wake(c: &mut Checks) {
             })
         })
         .collect();
-    let rest = world.step(c, &mut bodies);
-    linear(c, &rest, &hits, CLOCK_S);
+    for _ in 0..=SLEEP_WARMUP {
+        let rest = world.step(c, &mut bodies);
+        linear(c, &rest, &hits, CLOCK_S);
+    }
     for b in &bodies[..2] {
         c.require("initial-sleep", b.id, b.sleeping);
     }

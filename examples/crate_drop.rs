@@ -1,8 +1,8 @@
 use glam::{DQuat, DVec3, IVec3};
 use isleward::{
     logic::{
-        Control, LogicWorld, ObjectCommand, ObjectCopy, Pose, StructureCommand, WorkshopControl,
-        realtime::Realtime,
+        Control, LogicWorld, ObjectCommand, ObjectCopy, Pose, SpatialId, SpatialSnapshot,
+        StructureCommand, WorkshopControl, realtime::Realtime,
     },
     part::{PartId, PartType},
     placement::Action,
@@ -18,6 +18,7 @@ const PERIOD: usize = 15;
 const COUNT: usize = 25;
 const LAST: usize = (COUNT - 1) * PERIOD;
 const END: usize = LAST + 180;
+const WINDOW: usize = 600;
 
 fn command(sample: ObjectCopy, i: usize, origin: DVec3, aligned: bool) -> ObjectCommand {
     let phase = i as f64 * 2.4;
@@ -157,15 +158,114 @@ fn live(
     }
 }
 
+#[derive(Default)]
+struct SleepWindow {
+    previous: Vec<(SpatialId, bool)>,
+    centers: Vec<DVec3>,
+    since: Option<u64>,
+    wakeups: usize,
+    tail_wakeups: usize,
+    awake: usize,
+    peak_awake: usize,
+    active_ticks: usize,
+    max_net_m: f64,
+}
+
+impl SleepWindow {
+    fn observe(&mut self, states: &[SpatialSnapshot], source: SpatialId, remaining: usize) {
+        let copies = states
+            .iter()
+            .filter(|s| s.free_mass.is_some() && s.id != source);
+        if self.previous.is_empty() {
+            self.previous
+                .extend(copies.clone().map(|s| (s.id, s.sleeping)));
+            assert_eq!(self.previous.len(), states.len() - 2);
+        }
+        self.awake = 0;
+        let mut wakes = 0;
+        for (i, s) in copies.enumerate() {
+            let (id, slept) = &mut self.previous[i];
+            assert_eq!(*id, s.id);
+            wakes += usize::from(*slept && !s.sleeping);
+            *slept = s.sleeping;
+            self.awake += usize::from(!s.sleeping);
+            if remaining == WINDOW {
+                self.centers.push(s.debug_body().unwrap().center);
+            } else if remaining == 0 {
+                let net = self.centers[i].distance(s.debug_body().unwrap().center);
+                self.max_net_m = self.max_net_m.max(net);
+            }
+        }
+        if self.awake == 0 {
+            self.since.get_or_insert(states[0].tick);
+        } else {
+            self.since = None;
+        }
+        self.wakeups += wakes;
+        if remaining < WINDOW {
+            self.tail_wakeups += wakes;
+            self.peak_awake = self.peak_awake.max(self.awake);
+            self.active_ticks += usize::from(self.awake != 0);
+        }
+    }
+}
+
 fn main() -> Result<(), String> {
-    let trace = std::env::args().any(|a| a == "--trace");
-    let states = std::env::args().any(|a| a == "--states");
-    let aligned = std::env::args().any(|a| a == "--aligned");
-    let during = std::env::args().any(|a| a == "--live-drop");
-    let after = std::env::args().any(|a| a == "--live");
+    let (mut trace, mut states, mut aligned, mut during, mut after) =
+        (false, false, false, false, false);
+    let (mut sleep, mut ticks, mut contacts, mut require_sleep) = (None, None, false, false);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--trace" => trace = true,
+            "--states" => states = true,
+            "--aligned" => aligned = true,
+            "--live-drop" => during = true,
+            "--live" => after = true,
+            "--contacts" => contacts = true,
+            "--require-sleep" => require_sleep = true,
+            "--sleep" | "--ticks" => {
+                let n = args
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("{arg} 需要正整数"))?;
+                let field = if arg == "--sleep" {
+                    &mut sleep
+                } else {
+                    &mut ticks
+                };
+                if field.replace(n).is_some() {
+                    return Err(format!("重复选项 {arg}"));
+                }
+            }
+            _ => return Err(format!("未知选项 {arg}")),
+        }
+    }
+    if sleep.is_none() && (ticks.is_some() || contacts || require_sleep) {
+        return Err("--ticks、--contacts、--require-sleep 需配合 --sleep N".into());
+    }
+    if sleep.is_some() && (during || after) {
+        return Err("--sleep N 不与实时模式组合".into());
+    }
     if during && (after || trace || states) {
         return Err("--live-drop 只与 --aligned 组合，离线轨迹请单独运行".into());
     }
+    let count = sleep.unwrap_or(COUNT);
+    let end = if sleep.is_some() {
+        ticks.unwrap_or(6030)
+    } else {
+        END
+    };
+    if sleep.is_some() && (end <= WINDOW || count - 1 > (end - 1 - WINDOW) / PERIOD) {
+        return Err(format!("--ticks 必须在最后一次复制后至少保留 {WINDOW} 刻"));
+    }
+    let last = (count - 1) * PERIOD;
+    let flight = last.saturating_sub(6)..last.saturating_sub(6) + 12;
+    let mut times = Vec::new();
+    times
+        .try_reserve_exact(end)
+        .map_err(|e| format!("测量刻数过大: {e}"))?;
     let mut world = LogicWorld::default();
     let terrain = yard::forest();
     let install = forest::island(&PartType::native(PartId::Oak), &terrain.snapshot())?;
@@ -219,12 +319,16 @@ fn main() -> Result<(), String> {
     if during {
         return live(world, sample, origin, aligned, Live::DuringDrop);
     }
-    let mut times = Vec::with_capacity(END);
+    if contacts {
+        world.set_contact_debug(true);
+    }
+    let first_tick = world.next_tick();
+    let mut window = SleepWindow::default();
     let mut copies = 0;
-    for tick in 0..END {
-        let moving = (LAST - 6..LAST + 6).contains(&tick);
+    for tick in 0..end {
+        let moving = flight.contains(&tick);
         let direction = if moving { DVec3::X } else { DVec3::ZERO };
-        let placing = tick <= LAST && tick % PERIOD == 0;
+        let placing = tick <= last && tick % PERIOD == 0;
         let cmd = placing.then(|| command(sample, tick / PERIOD, origin, aligned).into());
         let start = Instant::now();
         world.workshop_control(WorkshopControl {
@@ -247,6 +351,9 @@ fn main() -> Result<(), String> {
         }
         assert_eq!(published.len(), copies + 2);
         assert_eq!(published[0].player.unwrap().velocity, direction * 3.5);
+        if sleep.is_some() && tick >= last {
+            window.observe(&published, source, end - tick - 1);
+        }
         if states {
             for (i, s) in published.iter().enumerate() {
                 eprintln!(
@@ -256,16 +363,46 @@ fn main() -> Result<(), String> {
             }
         }
         if trace {
-            let sleeping = published.iter().filter(|s| s.sleeping).count();
+            let sleeping = published
+                .iter()
+                .filter(|s| {
+                    s.sleeping && (sleep.is_none() || (s.free_mass.is_some() && s.id != source))
+                })
+                .count();
             println!("tick={tick} copies={copies} sleeping={sleeping} ms={ms:.4}");
         }
     }
-    assert_eq!(copies, COUNT);
+    assert_eq!(copies, count);
     assert!((world.player().unwrap().feet - player.feet - 0.7 * DVec3::X).length() < 1e-10);
-    summary("drop", &times[..LAST]);
-    summary("move", &times[LAST - 6..LAST + 6]);
-    summary("tail", &times[LAST..]);
+    if last > 0 {
+        summary("drop", &times[..last]);
+    }
+    summary("move", &times[flight]);
+    summary("tail", &times[last..]);
     summary("all", &times);
+    if sleep.is_some() {
+        summary("sleep_tail", &times[end - WINDOW..]);
+        let final_tick = world.next_tick() - 1;
+        let tail_origin_tick = final_tick - WINDOW as u64;
+        let since = window
+            .since
+            .map_or_else(|| "none".to_string(), |t| t.to_string());
+        println!(
+            "sleep copies={count} aligned={aligned} contacts={contacts} first_tick={first_tick} final_tick={final_tick} awake={} all_asleep_since={since} wakeups={} tail_ticks={WINDOW} tail_origin_tick={tail_origin_tick} tail_peak_awake={} tail_active_ticks={} tail_wakeups={} tail_max_net_m={:.12e}",
+            window.awake,
+            window.wakeups,
+            window.peak_awake,
+            window.active_ticks,
+            window.tail_wakeups,
+            window.max_net_m
+        );
+        if require_sleep && window.active_ticks != 0 {
+            return Err(format!(
+                "末段 {WINDOW} 刻中有 {} 刻未全睡",
+                window.active_ticks
+            ));
+        }
+    }
     if after {
         live(world, sample, origin, aligned, Live::AfterDrop)?;
     }

@@ -1,4 +1,5 @@
 use super::{Aabb, Body, Collider, Constraint, DVec3, LocalTree, Pair, Pose, support};
+use crate::geometry::distance::{Convex, Nearest};
 use crate::precision::{
     AXIS_CLOSING_MPS, AXIS_MIN_LENGTH_SQ, AXIS_TIE_DEPTH_M, EDGE_DET_MIN_M2, HULL_MERGE_M,
     MANIFOLD_MARGIN_M, PENETRATION_M, RIGID_CONTACT_M,
@@ -44,6 +45,38 @@ impl<'a> Shape<'a> {
 
     pub(super) fn gap_on(&self, other: &Self, axis: DVec3) -> f64 {
         other.project(axis, self.pose.translation).0 - self.project(axis, self.pose.translation).1
+    }
+
+    pub(super) fn within_distance(&self, other: &Self, margin: f64) -> bool {
+        let offset = other.pose.translation - self.pose.translation;
+        let (a, b) = (self.shape, other.shape);
+        if a.hull.is_none() && b.hull.is_none() && self.axes == other.axes {
+            let shift = self.axes.transpose() * offset;
+            let gap = (b.min + shift - a.max).max(a.min - (b.max + shift));
+            return gap.max(DVec3::ZERO).length_squared() < margin * margin;
+        }
+        // SAT 的最大投影间隙只是距离下界，角点错开时还需检查点面和棱棱距离。
+        let gap = separation(self, other).gap;
+        if gap <= 0. || gap >= margin {
+            return gap <= 0.;
+        }
+        let (a, b) = (Convex::new(a), Convex::new(b));
+        let near = |source: &Convex<'_>, target: &Convex<'_>, rotation: DMat3, shift: DVec3| {
+            source.edges().any(|(x, y)| {
+                match target.nearest(rotation * x + shift, rotation * y + shift) {
+                    Nearest::Exterior(p, q) => p.distance_squared(q) < margin * margin,
+                    Nearest::Interior { .. } => true,
+                }
+            })
+        };
+        let rotation = self.axes.transpose() * other.axes;
+        near(&b, &a, rotation, self.axes.transpose() * offset)
+            || near(
+                &a,
+                &b,
+                rotation.transpose(),
+                other.axes.transpose() * -offset,
+            )
     }
 
     fn surface_height(&self, origin: DVec3, p: DVec3, n: DVec3, support: f64) -> f64 {

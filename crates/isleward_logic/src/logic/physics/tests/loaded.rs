@@ -213,6 +213,7 @@ fn dividing_a_loaded_beam_keeps_two_supports_until_one_is_retired() {
             world.set_contact_debug(true);
             world.advance_before(90).unwrap();
             let weight = 1000. * CELL.powi(3) * G * DT;
+            assert!(world.snapshot(bridge).unwrap().sleeping);
             load(&world, base, beam, 10. * weight);
             load(&world, beam, bridge, 5. * weight);
             let (due, tx) = accept(&mut world, [brush(beam, Action::Dismantle, STRUT)]);
@@ -237,6 +238,10 @@ fn dividing_a_loaded_beam_keeps_two_supports_until_one_is_retired() {
                 let s = world.snapshot(bridge).unwrap();
                 let f = s.debug_contacts().unwrap();
                 assert!(!f.truncated && f.tick == due + n && f.source_tick >= due);
+                if v == DVec3::ZERO && n < 29 {
+                    assert!(!s.sleeping && !world.physics.balanced, "n={n}");
+                    assert_eq!(f.source_tick, f.tick);
+                }
                 let center = s.pose.point((DVec3::splat(0.5) + 2. * DVec3::Z) * CELL);
                 let mut j = [DVec3::ZERO; 2];
                 let mut moment = DVec3::ZERO;

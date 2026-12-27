@@ -1,4 +1,5 @@
 use super::*;
+use crate::statics::SLEEP_WARMUP;
 use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId};
 
 const TOP: f64 = 6. * CELL;
@@ -189,10 +190,10 @@ struct Events {
 }
 
 impl Events {
-    fn observe(&mut self, c: &mut Checks, f: &Frame) {
+    fn observe(&mut self, c: &mut Checks, f: &Frame, tick: usize) {
         let drum = &f.after[2];
         for sub in &f.audit.substeps {
-            let t = (c.tick - 1) as f64 * DT + sub.time;
+            let t = (tick - 1) as f64 * DT + sub.time;
             for row in &sub.rows {
                 let r = row.net;
                 if r.normal_impulse <= 1e-10 {
@@ -216,11 +217,11 @@ impl Events {
                         }
                     }
                     (1, 3) if self.landing.is_none() => {
-                        self.landing = Some(c.tick);
+                        self.landing = Some(tick);
                         c.require(
                             "flight-before-impact",
                             t,
-                            self.flight.is_some_and(|k| k < c.tick),
+                            self.flight.is_some_and(|k| k < tick),
                         );
                         c.require("landing-spin", t, sub.before[2].angular.y > 1.);
                         c.scalar(
@@ -259,23 +260,33 @@ impl Events {
             && f.after[1].pose.local(drum.center()).x > EDGE
             && drum.linear.z < f.after[0].linear.z
         {
-            self.flight = Some(c.tick);
+            self.flight = Some(tick);
             c.require(
                 "successive-edges",
-                c.tick,
+                tick,
                 self.ramp.zip(self.corner).is_some_and(|(x, y)| x < y),
             );
         }
     }
 }
 
-fn scene(u: DVec3) -> [Body; 3] {
+fn scene(c: &mut Checks, u: DVec3) -> (World, [Body; 3]) {
     let mut deck = cuboid(1, DVec3::new(32., 32., 0.25), 0., -0.25 * Z, u);
     deck.prescribed = true;
     // 首条棱距原点 2.625 格；换棱后前进 2√2 格，分别压过斜坡、内角镶板。
     let mut wheel = drum(3, (1.125 * X + 0.125 * Y + 9.5 * Z) * CELL);
     wheel.linear = u;
-    [deck, platform(u), wheel]
+    let mut bodies = [deck, platform(u), wheel];
+    let mut world = World::default();
+    if u == O {
+        for _ in 0..SLEEP_WARMUP {
+            step(c, &mut world, &mut bodies);
+        }
+        for b in &bodies[1..] {
+            c.require("initial-sleep", b.id, b.sleeping);
+        }
+    }
+    (world, bodies)
 }
 
 fn launch(wheel: &mut Body) {
@@ -284,9 +295,20 @@ fn launch(wheel: &mut Body) {
     wheel.sleeping = false;
 }
 
+fn last_balance(f: &Frame) -> &[bool] {
+    &f.audit
+        .substeps
+        .iter()
+        .rev()
+        .find(|s| !s.balanced.is_empty())
+        .expect("missing support audit")
+        .balanced
+}
+
 fn relative(c: &mut Checks) {
-    let (mut rest, mut moving) = (scene(O), scene(U));
-    let (mut a, mut b) = (World::default(), World::default());
+    let (mut a, mut rest) = scene(c, O);
+    let (mut b, mut moving) = scene(c, U);
+    let mut quiet = [0; 3];
     for tick in 1..=DEADLINE {
         if tick == KICK {
             launch(&mut rest[2]);
@@ -294,7 +316,8 @@ fn relative(c: &mut Checks) {
         }
         let left = step(c, &mut a, &mut rest);
         let right = step(c, &mut b, &mut moving);
-        for (x, y) in rest.iter().zip(&moving) {
+        let (fixed, carried) = (last_balance(&left), last_balance(&right));
+        for (i, (x, y)) in rest.iter().zip(&moving).enumerate() {
             c.vector(
                 "rolloff-p[m]",
                 x.id,
@@ -311,7 +334,34 @@ fn relative(c: &mut Checks) {
                 1e-6,
             );
             c.vector("rolloff-w[rad/s]", x.id, y.angular, x.angular, 1e-6);
-            c.require("rolloff-rest", x.id, y.sleeping == x.sleeping);
+            c.require("rolloff-rest", x.id, fixed[i] == carried[i]);
+            if x.prescribed || tick < KICK || tick == DEADLINE {
+                c.require(
+                    "rolloff-sleep",
+                    x.id,
+                    x.sleeping != x.prescribed && x.sleeping == y.sleeping,
+                );
+                continue;
+            }
+            if tick == KICK {
+                c.require("rolloff-wake", x.id, !x.sleeping);
+            }
+            // 移动基座立即复用相对平衡，静止托板还须等高速滚筒离开预测接触岛。
+            quiet[i] = if y.sleeping { quiet[i] + 1 } else { 0 };
+            let linked = i == 1
+                && left.before[2].angular.length() >= std::f64::consts::FRAC_PI_2
+                && crate::statics::predicted_contact(&left.before[1..], 0.02);
+            if linked {
+                c.require("rolloff-active-island", x.id, !x.sleeping);
+            }
+            let pending = !x.sleeping
+                && y.sleeping
+                && (quiet[i] as f64 * DT < 0.5 || linked)
+                && x.linear == O
+                && x.angular == O
+                && y.linear == U
+                && y.angular == O;
+            c.require("rolloff-sleep", x.id, x.sleeping == y.sleeping || pending);
         }
         for (i, j) in [(1, 2), (1, 3), (2, 3)] {
             let scale = rest[j as usize - 1].mass.kg;
@@ -327,8 +377,7 @@ fn relative(c: &mut Checks) {
 }
 
 fn run(c: &mut Checks, u: DVec3, kick: bool) {
-    let mut bodies = scene(u);
-    let mut world = World::default();
+    let (mut world, mut bodies) = scene(c, u);
     let mut events = Events::default();
     let mut lower = None;
     let mut upper = None;
@@ -350,7 +399,7 @@ fn run(c: &mut Checks, u: DVec3, kick: bool) {
             continue;
         }
         if events.landing.is_none() {
-            events.observe(c, &f);
+            events.observe(c, &f, tick);
         }
         if events.landing.is_some() {
             c.require(
@@ -375,5 +424,6 @@ fn run(c: &mut Checks, u: DVec3, kick: bool) {
             );
         }
     }
-    c.require("window-complete", 2, c.tick == DEADLINE + WINDOW);
+    let warmup = if u == O { SLEEP_WARMUP } else { 0 };
+    c.require("window-complete", 2, c.tick == warmup + DEADLINE + WINDOW);
 }

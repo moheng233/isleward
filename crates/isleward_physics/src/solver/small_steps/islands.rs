@@ -4,6 +4,7 @@ use bootstarp_tasks::TaskClass;
 struct Batch {
     slots: Vec<usize>,
     bodies: Vec<Body>,
+    balanced: Vec<bool>,
     indices: Vec<usize>,
     rows: Vec<Constraint>,
     stats: SmallStepStats,
@@ -46,6 +47,7 @@ impl Batch {
             Self {
                 slots,
                 bodies,
+                balanced: Vec::new(),
                 indices,
                 rows,
                 stats: SmallStepStats::default(),
@@ -55,8 +57,9 @@ impl Batch {
     }
 
     fn commit(self, solver: &mut SmallSteps, bodies: &mut [Body]) {
-        for (i, b) in self.slots.into_iter().zip(self.bodies) {
+        for ((i, b), balanced) in self.slots.into_iter().zip(self.bodies).zip(self.balanced) {
             if !b.prescribed {
+                solver.balanced[i] = balanced;
                 bodies[i].linear = b.linear;
                 bodies[i].angular = b.angular;
                 bodies[i].sleeping = b.sleeping;
@@ -137,6 +140,7 @@ impl SmallSteps {
                         &mut Report::Off,
                     );
                     batch.rows = solver.rows;
+                    batch.balanced = solver.balanced;
                     batch.stats = solver.stats;
                     Some(batch)
                 })

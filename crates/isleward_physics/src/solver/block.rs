@@ -2,7 +2,7 @@ use super::{
     Body, BroadPhase, CORRECTION_RESIDUAL_M, Constraint, DVec3, FRICTION, PENETRATION_M, Pair,
     SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, SolverBody,
     audit::{Attempt, AttemptKind, Substep},
-    support::{Chains, still_relative_to},
+    support::still_relative_to,
 };
 use glam::DQuat;
 
@@ -16,18 +16,26 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-pub(super) fn groups(
-    pairs: impl Iterator<Item = Pair> + Clone,
-    bodies: &[Body],
-) -> Vec<Vec<usize>> {
+pub(super) fn islands(pairs: impl Iterator<Item = Pair>, bodies: &[Body]) -> Vec<usize> {
     let mut parent: Vec<_> = (0..bodies.len()).collect();
-    for Pair { a, b, .. } in pairs.clone() {
+    for Pair { a, b, .. } in pairs {
         if !bodies[a].prescribed && !bodies[b].prescribed {
             let i = root(&mut parent, a);
             let j = root(&mut parent, b);
             parent[i.max(j)] = i.min(j);
         }
     }
+    for i in 0..parent.len() {
+        parent[i] = root(&mut parent, i);
+    }
+    parent
+}
+
+pub(super) fn groups(
+    pairs: impl Iterator<Item = Pair> + Clone,
+    bodies: &[Body],
+) -> Vec<Vec<usize>> {
+    let parent = islands(pairs.clone(), bodies);
     let mut indices = vec![usize::MAX; bodies.len()];
     let mut sets = Vec::new();
     for (i, p) in pairs.enumerate() {
@@ -35,7 +43,7 @@ pub(super) fn groups(
         if bodies[body].prescribed {
             body = p.b;
         }
-        let group = &mut indices[root(&mut parent, body)];
+        let group = &mut indices[parent[body]];
         if *group == usize::MAX {
             *group = sets.len();
             sets.push(Vec::new());
@@ -564,8 +572,7 @@ impl Axial {
         contacts: &mut [Constraint],
         bodies: &mut [Body],
         state: &[SolverBody],
-        initial: Option<&BroadPhase>,
-        chains: &mut Chains,
+        initial: bool,
     ) -> Option<usize> {
         if group.iter().any(|&i| {
             let p = contacts[i].pair;
@@ -575,7 +582,7 @@ impl Axial {
         }
         let Self { delta, rows } = self;
         delta.resize(bodies.len(), Change::default());
-        if initial.is_some() && group.iter().all(|&i| contacts[i].steady) {
+        if initial && group.iter().all(|&i| contacts[i].steady) {
             let mut warm = 0;
             for &i in group {
                 let c = &contacts[i];
@@ -584,14 +591,7 @@ impl Axial {
                 delta[c.pair.b] = Change::default();
             }
             if warm != 0 && restore(group, contacts, bodies, state, delta, |_| true) {
-                commit(
-                    group,
-                    contacts,
-                    bodies,
-                    Update::Delta(delta),
-                    initial,
-                    chains,
-                );
+                commit(group, contacts, bodies, Update::Delta(delta));
                 return Some(warm);
             }
         }
@@ -606,14 +606,7 @@ impl Axial {
             contacts[i].j = row.impulse;
             contacts[i].friction = DVec3::ZERO;
         }
-        commit(
-            group,
-            contacts,
-            bodies,
-            Update::Transfer(motion),
-            initial,
-            chains,
-        );
+        commit(group, contacts, bodies, Update::Transfer(motion));
         Some(0)
     }
 }
@@ -624,7 +617,6 @@ pub(super) fn seed(
     bodies: &mut [Body],
     state: &[SolverBody],
     initial: Option<&BroadPhase>,
-    chains: &mut Chains,
     mut sample: Option<&mut Substep>,
 ) {
     let offset = sample.as_ref().map_or(0, |s| s.rows.len() - contacts.len());
@@ -694,14 +686,7 @@ pub(super) fn seed(
             }
         }
     }
-    commit(
-        group,
-        contacts,
-        bodies,
-        Update::Delta(&mut delta),
-        initial,
-        chains,
-    );
+    commit(group, contacts, bodies, Update::Delta(&mut delta));
     let Some(broad) = initial else { return };
     if !distributed || !contacts[group[0]].steady {
         return;
@@ -725,14 +710,7 @@ pub(super) fn seed(
         AttemptKind::Stick,
         refine_support(group, contacts, bodies, state, &mut rows, &mut delta),
     ) {
-        commit(
-            group,
-            contacts,
-            bodies,
-            Update::Delta(&mut delta),
-            None,
-            chains,
-        );
+        commit(group, contacts, bodies, Update::Delta(&mut delta));
     }
 }
 
@@ -788,15 +766,7 @@ enum Update<'a> {
     Delta(&'a mut [Change]),
 }
 
-fn commit(
-    group: &[usize],
-    contacts: &[Constraint],
-    bodies: &mut [Body],
-    mut update: Update<'_>,
-    initial: Option<&BroadPhase>,
-    chains: &mut Chains,
-) {
-    let base = initial.and_then(|broad| Chains::base(group, contacts, bodies, broad));
+fn commit(group: &[usize], contacts: &[Constraint], bodies: &mut [Body], mut update: Update<'_>) {
     for &i in group {
         let p = contacts[i].pair;
         for k in [p.a, p.b] {
@@ -819,8 +789,5 @@ fn commit(
                 }
             }
         }
-    }
-    if let Some(base) = base {
-        chains.push(base, group.to_vec());
     }
 }

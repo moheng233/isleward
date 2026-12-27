@@ -102,7 +102,11 @@ fn arrival(c: &mut Checks, body: &Body, i: usize, previous: Option<&Substep>, s:
             at,
             incoming.pose == body.pose && incoming.center == body.center(),
         );
-        (body.linear, body.angular)
+        if before.sleeping && !body.prescribed && !body.sleeping {
+            (DVec3::ZERO, DVec3::ZERO)
+        } else {
+            (body.linear, body.angular)
+        }
     };
     let dv = if body.prescribed {
         DVec3::ZERO
@@ -152,6 +156,26 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
     assert_eq!(audit.substeps.len(), frame.stats.sweep_queries + 1);
     assert_eq!(audit.substeps[0].time, 0.);
     assert_eq!(audit.substeps.last().unwrap().time, DT);
+    let mut sleep = audit.sleep.iter();
+    let mut suspended = Vec::with_capacity(ids.len());
+    for (b, a) in frame.before.iter().zip(&audit.substeps[0].before) {
+        let frozen = a.sleeping && !b.prescribed;
+        suspended.push(frozen);
+        if frozen && !b.sleeping {
+            c.require(
+                "sleep-projection",
+                b.id,
+                sleep.next().is_some_and(|p| {
+                    p.id == b.id
+                        && p.quiet_seconds.is_finite()
+                        && p.quiet_seconds >= 0.5
+                        && p.linear == b.linear
+                        && p.angular == b.angular
+                }),
+            );
+        }
+    }
+    c.require("unused-sleep-projection", "all", sleep.next().is_none());
     for (body, &(id, external)) in frame.before.iter().zip(&audit.external) {
         let expected = if body.prescribed {
             DVec3::ZERO
@@ -252,7 +276,32 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
                 load.moment,
                 ABS_NMS + REL * load.moment_scale,
             );
-            let projection = if end.sleeping { 1e-8 } else { 0. };
+            if suspended[i] && end.sleeping && end.linear == DVec3::ZERO {
+                c.require(
+                    "suspended",
+                    at,
+                    a.sleeping
+                        && a.linear == body.gravity * h
+                        && a.angular == DVec3::ZERO
+                        && end.angular == DVec3::ZERO
+                        && end.pose == body.pose
+                        && s.path
+                            .get(i)
+                            .is_none_or(|p| p.linear == DVec3::ZERO && p.angular == DVec3::ZERO),
+                );
+                continue;
+            }
+            suspended[i] = false;
+            c.require(
+                "no-midstep-sleep",
+                at,
+                !end.sleeping || end.linear != DVec3::ZERO,
+            );
+            let projection = if s.balanced.get(i) == Some(&true) {
+                1e-8
+            } else {
+                0.
+            };
             c.vector("sleep-v[m/s]", at, end.linear, b.linear, projection);
             c.vector("sleep-w[rad/s]", at, end.angular, b.angular, projection);
         }
@@ -320,6 +369,34 @@ pub(crate) fn register(out: &mut Vec<Case>) {
             1e-8,
         );
     }));
+}
+
+#[test]
+fn rejected_sleep_mutations() {
+    let mut world = World::default();
+    let mut c = Checks::default();
+    let mut bodies = [cube(11, 1., DVec3::ZERO, 0.01 * DVec3::X)];
+    bodies[0].angular.z = 0.01;
+    for _ in 1..30 {
+        world.step(&mut c, &mut bodies);
+    }
+    let mut frame = world.step(&mut c, &mut bodies);
+    assert!(!c.failed() && frame.after[0].sleeping);
+    let original = frame.audit.clone();
+    for mutation in 0..6 {
+        frame.audit.clone_from(&original);
+        match mutation {
+            0 => frame.audit.sleep.clear(),
+            1 => frame.audit.sleep[0].quiet_seconds = 0.49,
+            2 => frame.audit.sleep[0].linear = DVec3::ZERO,
+            3 => frame.audit.sleep[0].angular = DVec3::ZERO,
+            4 => frame.audit.substeps[1].before[0].sleeping = false,
+            _ => frame.audit.substeps[1].path[0].linear.x = 0.001,
+        }
+        let mut checks = Checks::default();
+        reconcile(&mut checks, &frame);
+        assert!(checks.failed(), "undetected sleep mutation {mutation}");
+    }
 }
 
 #[test]

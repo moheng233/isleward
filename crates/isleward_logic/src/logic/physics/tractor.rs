@@ -145,7 +145,7 @@ impl Hold {
 
 pub(super) struct Applied {
     hold: Hold,
-    slot: usize,
+    pub(super) slot: usize,
     gravity: DVec3,
 }
 

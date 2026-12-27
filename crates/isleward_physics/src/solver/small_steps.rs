@@ -11,6 +11,7 @@ use super::{
 };
 use crate::precision::{REST_SLIP_MPS, REST_SURFACE_MPS, SUPPORT_IMPULSE_NS};
 
+mod activation;
 mod cache;
 mod frame;
 mod handoff;
@@ -63,6 +64,8 @@ pub struct SmallStepStats {
 
 pub struct SmallSteps {
     config: SmallStepConfig,
+    activation: activation::Activation,
+    pub(super) balanced: Vec<bool>,
     cache: cache::Cache,
     rest: rest::Resting,
     released: std::collections::BTreeSet<u64>,
@@ -86,6 +89,8 @@ impl Default for SmallSteps {
 
 impl SmallSteps {
     pub fn reset(&mut self) {
+        self.activation = activation::Activation::default();
+        self.balanced.clear();
         self.cache = cache::Cache::default();
         self.rest = rest::Resting::default();
         self.released.clear();
@@ -106,6 +111,8 @@ impl SmallSteps {
         }
         Ok(Self {
             config,
+            activation: activation::Activation::default(),
+            balanced: Vec::new(),
             cache: cache::Cache::default(),
             rest: rest::Resting::default(),
             released: Default::default(),
@@ -126,6 +133,10 @@ impl SmallSteps {
         self.config.substeps
     }
 
+    pub fn keep_awake(&mut self, id: u64) {
+        self.activation.forced.insert(id);
+    }
+
     pub fn stats(&self) -> SmallStepStats {
         self.stats
     }
@@ -137,6 +148,8 @@ impl SmallSteps {
     pub(super) fn trial(&self) -> Self {
         Self {
             config: self.config,
+            activation: self.activation.clone(),
+            balanced: self.balanced.clone(),
             cache: self.cache.history(),
             rest: self.rest.clone(),
             released: self.released.clone(),
@@ -184,6 +197,8 @@ impl SmallSteps {
             broad.sync(bodies, 0.);
             return validate_step(bodies, dt);
         }
+        self.activation
+            .begin(broad, bodies, &mut self.balanced, dt, report);
         if let Report::Audit(log) = report {
             log.external.extend(bodies.iter().map(|b| {
                 let impulse = if b.prescribed {
@@ -204,11 +219,9 @@ impl SmallSteps {
         {
             events.record(broad, bodies, dt);
             self.rest = rest::Resting::default();
+            self.balanced.clear();
             self.released.clear();
             let delta = bodies[0].linear * h;
-            for b in &mut *bodies {
-                b.sleeping = false;
-            }
             for i in 0..self.config.substeps {
                 report.idle(i as f64 * h, h, bodies);
                 for b in &mut *bodies {
@@ -221,6 +234,7 @@ impl SmallSteps {
             if delta != DVec3::ZERO {
                 broad.sync(bodies, 0.);
             }
+            self.activation.finish(bodies);
             return validate_step(bodies, dt);
         }
         self.cache.begin(bodies, h, &mut self.rest);
@@ -239,6 +253,7 @@ impl SmallSteps {
             report.idle(dt, 0., bodies);
         }
         broad.sync(bodies, 0.);
+        self.activation.finish(bodies);
         validate_step(bodies, dt)
     }
 
@@ -252,9 +267,16 @@ impl SmallSteps {
         report: &mut Report<'_>,
     ) -> Result<(), String> {
         let start = index as f64 * h;
-        if self.rest.begin(bodies, self.config.warm_start) {
+        if self
+            .rest
+            .begin(bodies, &self.balanced, self.config.warm_start)
+        {
             report.idle(start, h, bodies);
+            if let Some(s) = report.sample() {
+                s.balanced.clone_from(&self.balanced);
+            }
             self.restore(broad, start, bodies, report);
+            self.rest.audit_cached(report);
             let n = self.rest.reactions.len();
             broad.islands.fixed_rows += n;
             broad.step_stats.sweep_queries += 1;
@@ -263,8 +285,8 @@ impl SmallSteps {
             }
             return Ok(());
         }
-        for b in bodies.iter_mut() {
-            b.sleeping = false;
+        for (i, b) in bodies.iter_mut().enumerate() {
+            b.sleeping = self.activation.asleep(i);
             b.linear = b.linear_after_gravity(h);
         }
         report.begin(start, h, bodies);
@@ -280,7 +302,6 @@ impl SmallSteps {
         for (i, b) in bodies.iter_mut().enumerate() {
             if !b.prescribed && self.rest.fixed[i] {
                 b.linear = DVec3::ZERO;
-                b.sleeping = true;
             }
         }
         self.restore(broad, start, bodies, report);
@@ -301,20 +322,22 @@ impl SmallSteps {
             if time != 0. {
                 report.begin(start + time, 0., bodies);
             }
-            self.solve(bodies, start + time, broad, time == 0., report);
+            self.solve_boundary(bodies, start + time, broad, time == 0., report);
             if time == 0. {
                 // 只有等长子步的外力需要重复平衡。中途撞击的增量已在速度中。
                 self.cache.store(&self.rows, bodies);
-                self.rest.capture(&self.rows, bodies);
             } else if self.impulses.len() > count {
                 self.stats.impacts += 1;
             }
             self.cache.record(&self.rows, bodies);
-            loads.record(&self.rows, time);
+            loads.record_active(&self.rows, time, &self.balanced, |i| {
+                self.activation.asleep(i)
+            });
             if last {
                 for c in &self.rows {
                     for i in [c.pair.a, c.pair.b] {
                         if !bodies[i].prescribed
+                            && !self.activation.asleep(i)
                             && (c.depth > PENETRATION_M || bodies[i].angular != DVec3::ZERO)
                         {
                             repair[i] = true;
@@ -422,7 +445,7 @@ impl SmallSteps {
                     self.cache
                         .recollect(broad, bodies, &mut events.active, &mut self.rows);
                     report.begin(start + h, 0., bodies);
-                    self.solve(bodies, start + h, broad, false, report);
+                    self.solve_boundary(bodies, start + h, broad, false, report);
                     report.finish(bodies, bodies);
                     self.cache.record(&self.rows, bodies);
                 }
@@ -441,6 +464,29 @@ impl SmallSteps {
         }
     }
 
+    fn solve_boundary(
+        &mut self,
+        bodies: &mut [Body],
+        time: f64,
+        broad: &mut BroadPhase,
+        initial: bool,
+        report: &mut Report<'_>,
+    ) {
+        self.activation.wake_contacts(&self.rows, bodies);
+        self.solve(bodies, time, broad, initial, report);
+        if let Some(s) = report.sample() {
+            if s.solved.is_empty() {
+                s.solved = super::audit::Motion::snapshot(bodies);
+            }
+            s.balanced.clone_from(&self.balanced);
+        }
+        if initial {
+            self.rest.audit_cached(report);
+            self.rest
+                .capture(&self.rows, bodies, &self.activation, &self.balanced);
+        }
+    }
+
     pub(super) fn solve(
         &mut self,
         bodies: &mut [Body],
@@ -449,6 +495,17 @@ impl SmallSteps {
         initial: bool,
         report: &mut Report<'_>,
     ) {
+        self.balanced.resize(bodies.len(), false);
+        if initial {
+            for (i, settled) in self.balanced.iter_mut().enumerate() {
+                *settled = *settled && self.rest.fixed.get(i) == Some(&true);
+            }
+        } else {
+            for row in &self.rows {
+                self.balanced[row.pair.a] = false;
+                self.balanced[row.pair.b] = false;
+            }
+        }
         let cached = if initial {
             self.rest.reactions.len()
         } else {
@@ -512,14 +569,16 @@ impl SmallSteps {
                 }
                 continue;
             }
-            let axial = self.axial.solve(
-                &group,
-                &mut self.rows,
-                bodies,
-                &self.inv,
-                initial.then_some(broad),
-                &mut chains,
-            );
+            // 初猜可能失败，承载链仍须按最终冲量和速度认证。
+            let base = initial
+                .then(|| support::Chains::base(&group, &self.rows, bodies, broad))
+                .flatten();
+            if let Some(base) = base {
+                chains.push(base, group.clone());
+            }
+            let axial = self
+                .axial
+                .solve(&group, &mut self.rows, bodies, &self.inv, initial);
             if let Some(s) = report.sample() {
                 let kind = if axial.is_some_and(|n| n > 0) {
                     AttemptKind::Warm
@@ -553,7 +612,6 @@ impl SmallSteps {
                     bodies,
                     &self.inv,
                     initial.then_some(broad),
-                    &mut chains,
                     report.sample(),
                 );
             } else {
@@ -602,8 +660,7 @@ impl SmallSteps {
                     self.inv[p.b].apply(&mut bodies[p.b], row.rb, j);
                 }
             }
-            let (iterations, delta) =
-                self.iterate(&group, bodies, broad.substep_dt, refine, report);
+            let (iterations, delta) = self.iterate(&group, bodies, broad, base, refine, report);
             diagnostic.iterations = diagnostic.iterations.max(iterations);
             diagnostic.last_delta_mps = diagnostic.last_delta_mps.max(delta);
             diagnostic.stopped_by_delta &= delta <= SOLVER_DELTA_MPS;
@@ -640,7 +697,8 @@ impl SmallSteps {
             if support::still_relative_to(&bodies[i], broad, i, base, threshold) {
                 bodies[i].linear = base;
                 bodies[i].angular = DVec3::ZERO;
-                bodies[i].sleeping = true;
+                self.balanced[i] = true;
+                bodies[i].sleeping = base != DVec3::ZERO;
             }
         }
     }
@@ -735,14 +793,35 @@ impl SmallSteps {
         &mut self,
         group: &[usize],
         bodies: &mut [Body],
-        h: f64,
+        broad: &BroadPhase,
+        base: Option<usize>,
         refine: bool,
         report: &mut Report<'_>,
     ) -> (usize, f64) {
+        let h = broad.substep_dt;
+        // 单行冲量增量收敛时，承载链上各层的速度残差仍可能累积。
+        let settled = |solver: &Self, bodies: &[Body], delta: f64| {
+            delta <= SOLVER_DELTA_MPS
+                && base.is_none_or(|k| {
+                    group.iter().all(|&i| {
+                        let p = solver.rows[i].pair;
+                        [p.a, p.b].into_iter().all(|j| {
+                            bodies[j].prescribed
+                                || support::still_relative_to(
+                                    &bodies[j],
+                                    broad,
+                                    j,
+                                    bodies[k].linear,
+                                    SOLVER_DELTA_MPS,
+                                )
+                        })
+                    })
+                })
+        };
         let mut delta = 0.;
         for round in 1..=self.config.iterations {
             delta = self.sweep(group, bodies);
-            if delta <= SOLVER_DELTA_MPS {
+            if settled(self, bodies, delta) {
                 return (round, delta);
             }
         }
@@ -777,7 +856,7 @@ impl SmallSteps {
         }
         // 持续滑动时冗余接触间的冲量仍可能交换，逐行复核实际速度和摩擦方向。
         let converged = |solver: &Self, bodies: &[Body], rounds: usize, delta: f64| {
-            delta <= SOLVER_DELTA_MPS
+            settled(solver, bodies, delta)
                 || rounds.is_multiple_of(SOLVER_ITERATIONS)
                     && delta <= REST_SURFACE_MPS
                     && solver.sliding_converged(group, bodies)
@@ -867,6 +946,9 @@ impl SmallSteps {
                 .zip(&mut self.corrections)
             {
                 let p = c.pair;
+                if self.activation.asleep(p.a) || self.activation.asleep(p.b) {
+                    continue;
+                }
                 let speed = response
                     .relative(&self.paths[p.a], &self.paths[p.b])
                     .dot(c.normal);

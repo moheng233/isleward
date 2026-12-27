@@ -243,10 +243,10 @@ fn three_and_four_feet_redistribute_eccentric_load_before_tipping() {
                         tripod(&rows, top, &case);
                     }
                     if [8, 16, 30, 2 * HZ].contains(&tick) {
-                        assert!(
-                            bodies.iter().all(|b| b.prescribed || b.sleeping),
-                            "{case} tick={tick} not asleep"
-                        );
+                        let asleep = velocity != DVec3::ZERO || tick == 2 * HZ;
+                        for b in bodies.iter().filter(|b| !b.prescribed) {
+                            assert_eq!(b.sleeping, asleep, "{case} tick={tick} id={}", b.id);
+                        }
                     }
                 }
                 sweep.report(&case);
@@ -314,8 +314,16 @@ fn split_piers_carry_a_dropped_rotated_crate_across_the_gap() {
                     bodies.reverse();
                 }
                 let mut sweep = Sweep::default();
-                for _ in 0..8 {
-                    sweep.step(&mut bodies, &case);
+                let initial = bodies.clone();
+                for tick in 1..=HZ / 2 + 2 {
+                    let rows = sweep.step(&mut bodies, &case);
+                    sweep.balanced(&bodies, &initial, &rows, DVec3::ZERO, &case, (1e-7, 1e-7));
+                    if tick <= HZ / 2 {
+                        assert!(
+                            bodies.iter().all(|b| b.prescribed || !b.sleeping),
+                            "{case} tick={tick}"
+                        );
+                    }
                 }
                 assert!(
                     bodies.iter().all(|b| b.prescribed || b.sleeping),

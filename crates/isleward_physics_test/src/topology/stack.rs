@@ -1,4 +1,5 @@
 use super::*;
+use crate::statics::SLEEP_WARMUP;
 
 pub(super) fn register(out: &mut Vec<Case>) {
     let mut add = |shape, n, top, mode, tier| {
@@ -80,7 +81,7 @@ fn stack(c: &mut Checks, shape: &str, n: usize, top: f64, mode: &str) {
     let start: Vec<_> = bodies.iter().map(Body::center).collect();
     let ticks = match mode {
         "coast" => 3600,
-        "withdraw" => 2,
+        "withdraw" => SLEEP_WARMUP + 2,
         _ => 1,
     };
     let mut world = World::default();
@@ -89,7 +90,7 @@ fn stack(c: &mut Checks, shape: &str, n: usize, top: f64, mode: &str) {
         let shift = tick as f64 * DT * drift;
         for (i, b) in f.after.iter().enumerate().skip(1) {
             translate(c, b, start[i] + shift - gap * Z, drift);
-            if tick > 0 {
+            if (mode == "coast" && tick > 0) || (mode == "withdraw" && tick >= SLEEP_WARMUP) {
                 c.require("asleep", b.id, b.sleeping);
             }
         }

@@ -1,6 +1,6 @@
 use super::{
     Body, BroadPhase, Constraint, ContactDiagnostic, DVec3, PENETRATION_M, REPORT_IMPULSE_NS,
-    SmallSteps,
+    SmallSteps, activation::Activation,
 };
 use crate::{
     Pose,
@@ -15,6 +15,7 @@ pub(super) struct Resting {
     before: Vec<Option<(Pose, DVec3)>>,
     pub(super) fixed: Vec<bool>,
     pub(super) reactions: Vec<(Pair, ContactDiagnostic)>,
+    response: Vec<(DVec3, DVec3)>,
     queue: Vec<usize>,
 }
 
@@ -27,37 +28,48 @@ impl Resting {
         }
     }
 
-    pub(super) fn begin(&mut self, bodies: &[Body], enabled: bool) -> bool {
+    pub(super) fn begin(&mut self, bodies: &[Body], balanced: &[bool], enabled: bool) -> bool {
         let same_size = self.before.len() == bodies.len();
         self.before.resize(bodies.len(), None);
         self.fixed.clear();
-        self.fixed
-            .extend(self.before.iter_mut().zip(bodies).map(|(old, b)| {
-                let stamp = (enabled
-                    && (b.prescribed || b.sleeping)
-                    && b.linear == DVec3::ZERO
-                    && b.angular == DVec3::ZERO)
-                    .then_some((b.pose, b.gravity));
-                let same = stamp.is_some() && *old == stamp;
-                *old = stamp;
-                same
-            }));
+        self.fixed.extend(
+            self.before
+                .iter_mut()
+                .zip(bodies)
+                .enumerate()
+                .map(|(i, (old, b))| {
+                    let stamp = (enabled
+                        && (b.prescribed || b.sleeping || balanced.get(i) == Some(&true))
+                        && b.linear == DVec3::ZERO
+                        && b.angular == DVec3::ZERO)
+                        .then_some((b.pose, b.gravity));
+                    let same = stamp.is_some() && *old == stamp;
+                    *old = stamp;
+                    same
+                }),
+        );
         same_size && self.fixed.iter().all(|&x| x)
     }
 
     pub(super) fn wake_neighbours(
         &mut self,
         bodies: &[Body],
-        previous: &[(Pair, DVec3)],
-        pairs: &[Pair],
+        pairs: &[(Pair, DVec3)],
         incident: &[Vec<usize>],
+        touching: impl Fn(Pair) -> bool,
     ) {
-        // 被拆走的支撑只在旧候选中可见，新加入的载荷只在新候选中可见。
-        for p in previous.iter().map(|x| &x.0).chain(pairs) {
+        // 活动体可能仅在扫掠包围盒内，不能隔空使整座休眠堆的反力失效。
+        let dependent = |i: usize, j: usize, pair: Pair| {
+            !bodies[i].sleeping || bodies[j].sleeping || bodies[j].prescribed || touching(pair)
+        };
+        // 已移除的基座可能只在上一次的反力账本中出现。
+        let previous = self.reactions.iter().map(|(p, _)| (*p, false));
+        for (p, current) in previous.chain(pairs.iter().map(|(p, _)| (*p, true))) {
             for (i, j) in [(p.a, p.b), (p.b, p.a)] {
                 if self.fixed.get(i) == Some(&true)
                     && !bodies[i].prescribed
                     && self.fixed.get(j) != Some(&true)
+                    && (!current || dependent(i, j, p))
                 {
                     self.fixed[i] = false;
                     self.queue.push(i);
@@ -66,9 +78,9 @@ impl Resting {
         }
         while let Some(i) = self.queue.pop() {
             for &slot in &incident[i] {
-                let p = pairs[slot];
+                let p = pairs[slot].0;
                 let j = if i == p.a { p.b } else { p.a };
-                if self.fixed[j] && !bodies[j].prescribed {
+                if self.fixed[j] && !bodies[j].prescribed && dependent(j, i, p) {
                     self.fixed[j] = false;
                     self.queue.push(j);
                 }
@@ -79,21 +91,54 @@ impl Resting {
         });
     }
 
-    pub(super) fn capture(&mut self, rows: &[Constraint], bodies: &[Body]) {
-        for (stamp, b) in self.before.iter_mut().zip(bodies) {
-            if !b.prescribed && !b.sleeping {
-                *stamp = None;
+    pub(super) fn audit_cached(&self, report: &mut Report<'_>) {
+        if let Some(s) = report.sample() {
+            for (i, v) in s.solved.iter_mut().enumerate() {
+                if self.fixed[i] && v.sleeping {
+                    (v.linear, v.angular) = self.response[i];
+                }
             }
+        }
+    }
+
+    pub(super) fn capture(
+        &mut self,
+        rows: &[Constraint],
+        bodies: &mut [Body],
+        activation: &Activation,
+        balanced: &[bool],
+    ) {
+        self.response
+            .resize(bodies.len(), (DVec3::ZERO, DVec3::ZERO));
+        for (i, (stamp, b)) in self.before.iter_mut().zip(&mut *bodies).enumerate() {
+            if b.prescribed {
+                continue;
+            }
+            if !activation.asleep(i) {
+                self.response[i] = (DVec3::ZERO, DVec3::ZERO);
+                if !balanced[i] {
+                    *stamp = None;
+                }
+                continue;
+            }
+            if !self.fixed[i] {
+                // 静载反力由冻结姿态上的重力试算得到，不能复用最后一次运动中的碰撞冲量。
+                self.response[i] = (b.linear, b.angular);
+            }
+            b.sleeping = true;
+            b.linear = DVec3::ZERO;
+            b.angular = DVec3::ZERO;
         }
         for c in rows {
             let p = c.pair;
             if !c.steady || c.depth > PENETRATION_M {
                 for i in [p.a, p.b] {
-                    if !bodies[i].prescribed {
+                    if !bodies[i].prescribed && !activation.asleep(i) {
                         self.before[i] = None;
                     }
                 }
-            } else if self.before[p.a].is_some() && self.before[p.b].is_some() && c.j > 0. {
+            }
+            if self.before[p.a].is_some() && self.before[p.b].is_some() && c.j > 0. {
                 self.reactions.push((p, c.diagnostic(bodies, 0.)));
             }
         }

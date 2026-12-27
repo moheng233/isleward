@@ -34,13 +34,16 @@ fn point_speed(b: Motion, p: DVec3) -> DVec3 {
     b.linear + b.angular.cross(p - b.center)
 }
 
-fn translation(c: &mut Checks, start: DVec3, v: DVec3, force: DVec3, ticks: usize) {
+fn translation(c: &mut Checks, start: DVec3, v: DVec3, force: DVec3, ticks: usize, thrust: bool) {
     let kg = 100.;
     let a = force / kg;
     let mut b = cube(1, kg, start, v);
     b.gravity = a;
     let mut world = World::default();
     for k in 1..=ticks {
+        if thrust {
+            world.keep_awake(b.id);
+        }
         let f = world.step(c, std::slice::from_mut(&mut b));
         c.require("free-flight", b.id, f.contacts.is_empty() && !b.sleeping);
         let t = k as f64 * DT;
@@ -615,10 +618,10 @@ fn deck(c: &mut Checks, fixed: bool, fall: [f64; 2], speed: f64) {
 }
 
 pub(crate) fn register(out: &mut Vec<Case>) {
-    for (name, start, v, force, ticks) in [
-        ("free", X + 2. * Y, 3. * X - Y + 0.25 * Z, ZERO, 120),
-        ("constant", X, 2. * Y - Z, -981. * Y, 120),
-        ("micro", ZERO, ZERO, 3e-9 * X, 3600),
+    for (name, start, v, force, ticks, thrust) in [
+        ("free", X + 2. * Y, 3. * X - Y + 0.25 * Z, ZERO, 120, false),
+        ("constant", X, 2. * Y - Z, -981. * Y, 120, false),
+        ("micro", ZERO, ZERO, 3e-9 * X, 3600, true),
     ] {
         out.push(Case::new(
             "PVS-BODY-001",
@@ -630,7 +633,7 @@ pub(crate) fn register(out: &mut Vec<Case>) {
                 force.y / 100.
             ),
             Tier::Quick,
-            move |c| translation(c, start, v, force, ticks),
+            move |c| translation(c, start, v, force, ticks, thrust),
         ));
     }
     for transverse in [0., 0.8] {

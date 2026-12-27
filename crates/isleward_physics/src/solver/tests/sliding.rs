@@ -407,7 +407,7 @@ fn flat_launch_matches_unbroken_floor_until_stopped() {
         let mut reference = [deck(80), b];
         let mut broad = BroadPhase::default();
         let mut unbroken = BroadPhase::default();
-        for tick in 0..165 {
+        for tick in 0..165 + 30 {
             let reports = broad.step_with_diagnostics(&mut tiled, DT).unwrap();
             unbroken.step(&mut reference, DT).unwrap();
             assert!(broad.step_stats().sweep_queries < 32, "tick {tick}");
@@ -430,6 +430,11 @@ fn flat_launch_matches_unbroken_floor_until_stopped() {
                 tiled[1].angular.abs_diff_eq(reference[1].angular, 1e-7),
                 "tick {tick}"
             );
+            if tick == 164 {
+                assert_eq!(tiled[1].linear, DVec3::ZERO);
+                assert_eq!(tiled[1].angular, DVec3::ZERO);
+            }
+            assert_eq!(tiled[1].sleeping, reference[1].sleeping);
         }
         assert!(tiled[1].sleeping);
     }

@@ -46,7 +46,7 @@ impl Load {
         at(b) - at(a)
     }
 
-    fn needs_fit(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
+    fn needs_fit(&self, broad: &BroadPhase, bodies: &[Body], balanced: &[bool]) -> bool {
         let p = self.pair;
         [(p.a, p.ca, p.b, p.cb), (p.b, p.cb, p.a, p.ca)]
             .into_iter()
@@ -58,7 +58,10 @@ impl Load {
                 if body.angular != DVec3::ZERO {
                     return body.angular.length() * radius(broad, i, body) > REST_SLIP_MPS;
                 }
-                if !body.sleeping || !bodies[k].prescribed || body.linear != bodies[k].linear {
+                if !(body.sleeping || balanced.get(i) == Some(&true))
+                    || !bodies[k].prescribed
+                    || body.linear != bodies[k].linear
+                {
                     return false;
                 }
                 // 等深时分离轴可能来自载荷本身。必须比较两侧的面，不能用接触法线代替支座面。
@@ -73,7 +76,10 @@ impl Load {
 }
 
 #[derive(Default)]
-pub(super) struct Loads(Vec<Load>);
+pub(super) struct Loads {
+    patches: Vec<Load>,
+    balanced: Vec<bool>,
+}
 
 struct Roll {
     body: usize,
@@ -90,12 +96,14 @@ impl Roll {
     fn from_pivots(
         patches: &[Load],
         bodies: &[Body],
+        balanced: &[bool],
         time: f64,
         tick_end: bool,
         active_since: &impl Fn(usize) -> Option<f64>,
     ) -> Option<Self> {
         let Pair { a, b, .. } = patches[0].pair;
-        let supported = |i: usize| bodies[i].prescribed || bodies[i].sleeping;
+        let supported =
+            |i: usize| bodies[i].prescribed || bodies[i].sleeping || balanced.get(i) == Some(&true);
         let (i, k) = match (supported(a), supported(b)) {
             (true, false) => (b, a),
             (false, true) => (a, b),
@@ -213,17 +221,34 @@ impl Roll {
 
 impl Loads {
     pub(super) fn merge(&mut self) {
-        self.0
+        self.patches
             .sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| b.time.total_cmp(&a.time)));
-        self.0.dedup_by_key(|load| load.pair);
+        self.patches.dedup_by_key(|load| load.pair);
     }
 
+    #[cfg(test)]
     pub(super) fn record(&mut self, contacts: &[Constraint], time: f64) {
-        let start = self.0.len();
+        self.record_active(contacts, time, &[], |_| false);
+    }
+
+    pub(super) fn record_active(
+        &mut self,
+        contacts: &[Constraint],
+        time: f64,
+        balanced: &[bool],
+        asleep: impl Fn(usize) -> bool,
+    ) {
+        self.balanced.clear();
+        self.balanced.extend_from_slice(balanced);
+        let start = self.patches.len();
         for patch in contacts.chunk_by(|a, b| a.pair == b.pair) {
+            let p = patch[0].pair;
+            if asleep(p.a) || asleep(p.b) {
+                continue;
+            }
             let mut loaded = patch.iter().filter(|c| c.j > SUPPORT_IMPULSE_NS);
             if let Some(c) = loaded.next() {
-                self.0.push(Load {
+                self.patches.push(Load {
                     pair: c.pair,
                     time,
                     point: c.point,
@@ -235,13 +260,15 @@ impl Loads {
                 });
             }
         }
-        if start != 0 && self.0.len() != start {
+        if start != 0 && self.patches.len() != start {
             self.merge();
         }
     }
 
     pub(super) fn needs_alignment(&self, broad: &BroadPhase, bodies: &[Body]) -> bool {
-        self.0.iter().any(|load| load.needs_fit(broad, bodies))
+        self.patches
+            .iter()
+            .any(|load| load.needs_fit(broad, bodies, &self.balanced))
     }
 
     #[cfg(test)]
@@ -258,12 +285,13 @@ impl Loads {
         mut sample: Option<&mut super::audit::Substep>,
     ) -> bool {
         let mut rolls: Vec<_> = self
-            .0
+            .patches
             .chunk_by(|l, r| (l.pair.a, l.pair.b) == (r.pair.a, r.pair.b))
             .filter_map(|patches| {
                 Roll::from_pivots(
                     patches,
                     bodies,
+                    &self.balanced,
                     time,
                     time >= broad.substep_dt,
                     &active_since,
@@ -317,9 +345,12 @@ impl Loads {
                 // 质心移到圆弧上后不能再按直线回推力臂。只保留本次确证的末刻粘着轴点。
                 if time >= broad.substep_dt {
                     let (pair, point) = r.anchor;
-                    let k = self.0.binary_search_by_key(&pair, |l| l.pair).unwrap();
-                    self.0[k].point = point;
-                    self.0[k].rolled = true;
+                    let k = self
+                        .patches
+                        .binary_search_by_key(&pair, |l| l.pair)
+                        .unwrap();
+                    self.patches[k].point = point;
+                    self.patches[k].rolled = true;
                 }
                 bodies[r.body].pose.translation += r.shift;
                 changed = true;
@@ -338,11 +369,14 @@ impl Loads {
             return false;
         }
         let mut prior_motion = 0_f64;
-        for group in block::groups(self.0.iter().map(|load| load.pair), bodies) {
-            if !group.iter().any(|&i| self.0[i].needs_fit(broad, bodies)) {
+        for group in block::groups(self.patches.iter().map(|load| load.pair), bodies) {
+            if !group
+                .iter()
+                .any(|&i| self.patches[i].needs_fit(broad, bodies, &self.balanced))
+            {
                 continue;
             }
-            let mut loads: Vec<_> = group.into_iter().map(|i| self.0[i]).collect();
+            let mut loads: Vec<_> = group.into_iter().map(|i| self.patches[i]).collect();
             let mut indices: Vec<_> = loads.iter().flat_map(|l| [l.pair.a, l.pair.b]).collect();
             indices.sort_unstable();
             indices.dedup();
@@ -352,6 +386,7 @@ impl Loads {
             }
             let island = Island {
                 broad,
+                balanced: &self.balanced,
                 indices: &indices,
                 loads: &loads,
             };
@@ -381,6 +416,7 @@ impl Loads {
 
 struct Island<'a> {
     broad: &'a BroadPhase,
+    balanced: &'a [bool],
     indices: &'a [usize],
     loads: &'a [Load],
 }
@@ -676,10 +712,9 @@ impl Island<'_> {
         let mut paths = Vec::with_capacity(trial.len());
         let mut rise = 0.;
         let mut max_motion = 0_f64;
-        let sleeping = self
-            .indices
-            .iter()
-            .all(|&i| bodies[i].prescribed || bodies[i].sleeping);
+        let sleeping = self.indices.iter().all(|&i| {
+            bodies[i].prescribed || bodies[i].sleeping || self.balanced.get(i) == Some(&true)
+        });
         for (&i, t) in self.indices.iter().zip(&trial) {
             let b = &bodies[i];
             let mut path = b.clone();

@@ -87,6 +87,19 @@ fn committed(audit: &StepAudit) -> impl Iterator<Item = ([usize; 2], ContactDiag
 }
 
 impl World {
+    pub fn keep_awake(&mut self, id: u64) {
+        for world in [
+            &mut self.bp2,
+            &mut self.plain,
+            &mut self.diagnostic,
+            &mut self.convergence,
+            &mut self.debug,
+            &mut self.audit,
+        ] {
+            world.keep_awake(id);
+        }
+    }
+
     pub fn step(&mut self, c: &mut Checks, bodies: &mut [Body]) -> Frame {
         self.tick += 1;
         c.tick = self.tick;

@@ -82,6 +82,7 @@ pub struct Substep {
     pub attempts: Vec<Attempt>,
     pub rows: Vec<ContactRow>,
     pub solved: Vec<Motion>,
+    pub balanced: Vec<bool>,
     pub after: Vec<Motion>,
     pub path: Vec<Motion>,
     pub sweep_limit: Option<[u64; 2]>,
@@ -111,8 +112,17 @@ impl Substep {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SleepProjection {
+    pub id: u64,
+    pub quiet_seconds: f64,
+    pub linear: DVec3,
+    pub angular: DVec3,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StepAudit {
+    pub sleep: Vec<SleepProjection>,
     pub external: Vec<(u64, DVec3)>,
     pub substeps: Vec<Substep>,
 }

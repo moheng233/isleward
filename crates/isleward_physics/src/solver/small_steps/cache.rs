@@ -179,9 +179,19 @@ impl Cache {
                 }
             }
         }
-        rest.wake_neighbours(bodies, &self.axes, pairs, &self.incident);
         self.axes.clear();
         self.axes.extend(pairs.iter().map(|&p| (p, DVec3::ZERO)));
+        rest.wake_neighbours(bodies, &self.axes, &self.incident, |p| {
+            let a = Shape::new(
+                bodies[p.a].pose,
+                &broad.local(p.a).surface().colliders()[p.ca],
+            );
+            let b = Shape::new(
+                bodies[p.b].pose,
+                &broad.local(p.b).surface().colliders()[p.cb],
+            );
+            separation(&a, &b).gap <= RIGID_CONTACT_M
+        });
         for (pair, axis) in &mut self.axes {
             let p = *pair;
             if rest.fixed[p.a] && rest.fixed[p.b] {

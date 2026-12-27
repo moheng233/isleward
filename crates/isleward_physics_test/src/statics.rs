@@ -5,7 +5,7 @@ mod replay;
 mod terrain;
 pub(crate) mod variation;
 
-pub(crate) use geometry::check_advance;
+pub(crate) use geometry::{check_advance, predicted_contact};
 pub(crate) use replay::observe;
 
 use crate::{
@@ -14,6 +14,8 @@ use crate::{
 };
 use glam::DVec3;
 use isleward_physics::{Body, DT};
+
+pub(crate) const SLEEP_WARMUP: usize = 35;
 
 #[derive(Clone, Copy, Debug)]
 struct Site {

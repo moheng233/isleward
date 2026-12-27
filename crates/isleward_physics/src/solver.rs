@@ -797,7 +797,7 @@ pub(crate) fn settle_character(
         let base = bodies[k].linear;
         if support::still_relative_to(&bodies[i], broad, i, base, REST_SURFACE_MPS) {
             bodies[i].linear = base;
-            bodies[i].sleeping = true;
+            bodies[i].sleeping |= base != DVec3::ZERO;
             bodies[i].angular = DVec3::ZERO;
         }
     }
@@ -947,6 +947,12 @@ impl BroadPhase {
         let result = run(&mut solver, self);
         self.solver = Some(solver);
         result
+    }
+
+    pub fn keep_awake(&mut self, id: u64) {
+        self.solver
+            .get_or_insert_with(Default::default)
+            .keep_awake(id);
     }
 
     pub fn step(&mut self, bodies: &mut [Body], dt: f64) -> Result<(), String> {

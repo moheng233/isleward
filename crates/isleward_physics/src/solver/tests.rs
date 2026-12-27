@@ -2,6 +2,7 @@ use super::*;
 use glam::DQuat;
 use std::sync::Arc;
 
+mod activation;
 mod precision;
 mod settling_guards;
 mod sliding;
@@ -251,15 +252,19 @@ fn one_cell_strut_settles_without_spurious_torque() {
     falling.mass = Mass::cuboid(min, max, 1000. * CELL.powi(3));
     let mut bodies = [floor, falling];
     let mut landed = false;
+    let mut broad = BroadPhase::default();
     for _ in 0..80 {
-        let contacts = step_with_diagnostics(&mut bodies, DT).unwrap();
+        let contacts = broad.step_with_diagnostics(&mut bodies, DT).unwrap();
         if !contacts.is_empty() {
+            if !landed {
+                assert!(!bodies[1].sleeping);
+            }
             landed = true;
         }
         let b = &bodies[1];
         if landed {
             assert!(
-                b.angular.length() < 1e-7 && b.sleeping,
+                b.angular.length() < 1e-7 && b.linear == DVec3::ZERO,
                 "w={:?} v={:?} {:?} {contacts:?}",
                 b.angular,
                 b.linear,
@@ -267,7 +272,7 @@ fn one_cell_strut_settles_without_spurious_torque() {
             );
         }
     }
-    assert!(landed);
+    assert!(landed && bodies[1].sleeping);
     assert!((bodies[1].pose.translation.z + CELL).abs() < SKIN);
 }
 
@@ -533,6 +538,11 @@ fn independent_stack_keeps_its_rest_certificate_during_a_remote_slide() {
     }
     let mut alone = BroadPhase::default();
     let mut together = BroadPhase::default();
+    for _ in 0..31 {
+        alone.step(&mut control, crate::DT).unwrap();
+        together.step(&mut mixed[..3], crate::DT).unwrap();
+    }
+    assert!(mixed[1..3].iter().all(|b| b.sleeping));
     let single = alone
         .step_with_diagnostics(&mut control, crate::DT)
         .unwrap();

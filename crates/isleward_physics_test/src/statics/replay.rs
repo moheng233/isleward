@@ -191,12 +191,16 @@ fn rest(c: &mut Checks, f: &Fixture) {
         return;
     }
     equilibrium(c, &first, &f.bodies);
-    for _ in 1..4 {
+    for _ in 1..SLEEP_WARMUP + 4 {
         let frame = world.step(c, &mut bodies);
         equilibrium(c, &frame, &f.bodies);
     }
     observe(c, &mut world, &mut bodies);
-    c.require("window-complete", f.name, c.tick == WINDOW + 4);
+    c.require(
+        "window-complete",
+        f.name,
+        c.tick == SLEEP_WARMUP + 4 + WINDOW,
+    );
     let Some(id) = f.remove else { return };
     bodies.retain(|b| b.id != id);
     if !confirm(c, &bodies, Verdict::Unstable, None) {

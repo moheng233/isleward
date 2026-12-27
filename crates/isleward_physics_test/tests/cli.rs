@@ -1,9 +1,11 @@
 use std::{fs, path::Path, process::Command};
 
+const PRELOAD_TICKS: usize = 35 + 4;
+
 #[test]
 fn bearing_replays_include_load_changes_and_release_with_stable_ids() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    for (file, initial, warmup) in [("beam.pvs", 2, 0), ("reload.pvs", 9, 4)] {
+    for (file, initial, warmup) in [("beam.pvs", 2, 0), ("reload.pvs", 9, PRELOAD_TICKS)] {
         let replay = isleward_physics_test::replay(&fixtures.join(file)).unwrap();
         assert_eq!(replay.failure, None);
         let frames = replay.frames;
@@ -89,9 +91,10 @@ fn replay_starts_a_fresh_process_and_excludes_parameter_overrides() {
             assert_eq!(replay.params, params);
             assert!(replay.frames[0].contacts.is_empty());
             if params.contains("mode=bridge") {
-                assert_eq!(replay.frames.len(), 3606);
+                let last = PRELOAD_TICKS + 3600;
+                assert_eq!(replay.frames.len(), last + 2);
                 let left = |i: usize| replay.frames[i].bodies.iter().any(|b| b.id == 1);
-                assert!(left(3604) && !left(3605));
+                assert!(left(last) && !left(last + 1));
             } else {
                 assert_eq!(replay.frames.len(), 4201);
                 assert!(!replay.frames[6].contacts.is_empty());

@@ -235,7 +235,6 @@ fn distance(a: &[DVec3], b: &[DVec3]) -> f64 {
 }
 
 fn balance(c: &mut Checks, f: &Frame, b: &Body) -> Vec<DVec3> {
-    c.require("sleep", 2, b.sleeping);
     c.vector("v[m/s]", 2, b.linear, O, 1e-8);
     c.vector("w[rad/s]", 2, b.angular, O, 1e-8);
     let mut force = O;
@@ -301,10 +300,17 @@ fn drop_box(c: &mut Checks, yaw: i32, y: f64) {
             .contacts
             .iter()
             .any(|e| e.point.z > 1e-8 && e.normal_impulse > 1e-10);
+        if c.tick == DEADLINE {
+            balance(c, &f, &bodies[1]);
+        }
     }
     let origin = bodies[1].clone();
     c.require("stair-impact", 2, hit);
-    c.require("sleep-deadline", 2, origin.sleeping);
+    c.require(
+        "settled-deadline",
+        2,
+        origin.linear == O && origin.angular == O,
+    );
     if yaw == 0 && y == 24.25 {
         c.require(
             "roll-off",
@@ -318,6 +324,13 @@ fn drop_box(c: &mut Checks, yaw: i32, y: f64) {
     for _ in 0..WINDOW {
         let f = world.step(c, &mut bodies);
         let b = &bodies[1];
+        // 第 600 刻的末态在下次积分之前计入休眠计时，不能等第 601 刻求解后再判定。
+        c.require(
+            "asleep-before-solve",
+            2,
+            f.audit.substeps[0].before[1].sleeping,
+        );
+        c.require("sleep", 2, b.sleeping);
         let points = balance(c, &f, b);
         for &p in &points {
             c.scalar("contact-height[m]", 2, p.z, height(p), 1e-8);
@@ -373,8 +386,13 @@ fn remove(c: &mut Checks, feature: Feature, reverse: bool) {
     let i = usize::from(!reverse);
     let origin = bodies[i].center();
     let mut world = World::default();
-    for _ in 0..60 {
+    for tick in 1..=60 {
         let f = world.step(c, &mut bodies);
+        c.require(
+            "sleep",
+            2,
+            bodies[i].sleeping == (f64::from(tick) * DT > 0.5),
+        );
         let points = balance(c, &f, &bodies[i]);
         c.vector("held[m]", 2, bodies[i].center(), origin, 1e-8);
         c.require("lower-load", 2, points.iter().any(|p| p.z.abs() < 1e-8));

@@ -1,5 +1,6 @@
 use super::{
-    Verdict, confirm, equilibrium, first_contact, geometry, release, replay, terrain::voxels,
+    SLEEP_WARMUP, Verdict, confirm, equilibrium, first_contact, geometry, release, replay,
+    terrain::voxels,
 };
 use crate::{
     Case, Checks, Tier,
@@ -286,7 +287,7 @@ impl Sample {
         }
         let mut world = World::default();
         let start = bodies.clone();
-        for i in 0..4 {
+        for i in 0..SLEEP_WARMUP + 4 {
             let f = traverse::step(c, &mut world, &mut bodies);
             if i == 0 {
                 first_contact(c, &f);
@@ -312,7 +313,11 @@ impl Sample {
                 .iter()
                 .all(|r| !matches!(r.first, 1 | 12) && !matches!(r.second, 1 | 12)),
         );
-        c.require("window-complete", 3, c.tick == replay::WINDOW + 5);
+        c.require(
+            "window-complete",
+            3,
+            c.tick == SLEEP_WARMUP + 4 + replay::WINDOW + 1,
+        );
     }
 }
 

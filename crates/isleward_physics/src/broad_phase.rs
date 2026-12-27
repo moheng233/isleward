@@ -382,6 +382,25 @@ impl BroadPhase {
         self.expand(LocalTree::surface, false)
     }
 
+    pub(crate) fn activation_pairs(
+        &mut self,
+        bodies: &[Body],
+        distance: f64,
+    ) -> impl Iterator<Item = (Pair, &LocalTree, &LocalTree)> {
+        self.prepare(
+            bodies,
+            Motion::Neighbourhood {
+                margin: distance * 0.5,
+                duration: 0.,
+            },
+        );
+        self.find_roots();
+        self.expand(LocalTree::surface, false);
+        self.pairs
+            .iter()
+            .map(|&p| (p, self.local(p.a).surface(), self.local(p.b).surface()))
+    }
+
     pub(crate) fn for_each_contact_pair(
         &mut self,
         bodies: &[Body],

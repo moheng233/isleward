@@ -549,6 +549,9 @@ impl LogicWorld {
         self.prepare_shafts(&mut bodies)?;
         let mut actor = self.physics.player;
         let grip = actions.apply(self, &mut bodies);
+        if let Some(applied) = &grip {
+            self.physics.small_steps.keep_awake(bodies[applied.slot].id);
+        }
         let walk = if let Some(player) = actor.as_mut() {
             self.move_player(player, &mut bodies)?
         } else {

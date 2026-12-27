@@ -150,6 +150,22 @@ fn smooth_seam(parts: &[Polytope], p: DVec3) -> Option<DVec3> {
 }
 
 fn separation(left: &Polytope, right: &Polytope) -> (f64, Vec<DVec3>) {
+    separating_axes(left, right, BAND)
+}
+
+pub(crate) fn predicted_contact(bodies: &[Body], distance: f64) -> bool {
+    let shapes = pieces(bodies).unwrap();
+    let [left, right] = shapes.as_slice() else {
+        panic!("expected one pair")
+    };
+    left.iter().any(|a| {
+        right
+            .iter()
+            .any(|b| separating_axes(a, b, distance).0 < distance)
+    })
+}
+
+fn separating_axes(left: &Polytope, right: &Polytope, cutoff: f64) -> (f64, Vec<DVec3>) {
     let crosses = left.edges.iter().flat_map(|u| {
         right
             .edges
@@ -163,7 +179,7 @@ fn separation(left: &Polytope, right: &Polytope) -> (f64, Vec<DVec3>) {
         let (l, h) = span(&left.vertices, axis);
         let (s, t) = span(&right.vertices, axis);
         for (n, gap) in [(axis, s - h), (-axis, l - t)] {
-            if gap > BAND {
+            if gap > cutoff {
                 return (gap, Vec::new());
             }
             best = best.max(gap);

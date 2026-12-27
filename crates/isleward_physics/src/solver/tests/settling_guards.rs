@@ -49,7 +49,7 @@ fn tiled_wedges_preserve_underside_outer_wall_and_opening() {
 }
 
 #[test]
-fn sleeping_face_with_a_loaded_low_edge_settles_before_the_next_impact() {
+fn balanced_face_with_a_loaded_low_edge_settles_before_the_next_impact() {
     for linear in [DVec3::ZERO, DVec3::new(1.5, -2., 0.75)] {
         let mut floor = body(1, -0.5 * DVec3::Z, 0., DVec3::ZERO);
         floor.colliders = [Collider::cuboid(-DVec3::splat(4.), DVec3::new(4., 4., 0.5))].into();
@@ -64,7 +64,7 @@ fn sleeping_face_with_a_loaded_low_edge_settles_before_the_next_impact() {
             broad.step(&mut bodies, DT).unwrap();
             let b = &bodies[1];
             if lift == 0. {
-                assert!(b.sleeping);
+                assert_eq!(b.sleeping, linear != DVec3::ZERO);
                 assert_eq!(b.linear, linear);
                 assert_eq!(b.angular, DVec3::ZERO);
                 for x in [-0.5, 0.5] {
@@ -81,7 +81,7 @@ fn sleeping_face_with_a_loaded_low_edge_settles_before_the_next_impact() {
 }
 
 #[test]
-fn sleeping_beam_fit_is_limited_by_distance_to_the_turn_axis() {
+fn balanced_beam_fit_is_limited_by_distance_to_the_turn_axis() {
     let mut deck = body(1, DVec3::ZERO, 0., DVec3::ZERO);
     for (perpendicular, width) in [(true, 0.0625), (false, 0.0625), (false, 1.)] {
         deck.colliders = [Collider::cuboid(
@@ -102,7 +102,8 @@ fn sleeping_beam_fit_is_limited_by_distance_to_the_turn_axis() {
         let mut broad = BroadPhase::default();
         broad.step(&mut bodies, DT).unwrap();
         let b = &bodies[1];
-        assert!(b.sleeping, "{width}: {:?} {:?}", b.linear, b.angular);
+        assert!(!b.sleeping);
+        assert_eq!((b.linear, b.angular), (DVec3::ZERO, DVec3::ZERO));
         if perpendicular {
             assert_eq!(b.pose, beam.pose);
         } else {
@@ -132,7 +133,8 @@ fn face_alignment_does_not_depend_on_which_body_supplies_the_normal() {
         for mut bodies in [[floor.clone(), beam.clone()], [beam, floor]] {
             BroadPhase::default().step(&mut bodies, DT).unwrap();
             let b = bodies.iter().find(|b| b.id == 2).unwrap();
-            assert!(b.sleeping);
+            assert!(!b.sleeping);
+            assert_eq!((b.linear, b.angular), (DVec3::ZERO, DVec3::ZERO));
             for x in [-h, h] {
                 let z = b.pose.point(DVec3::new(x, 0., -h)).z;
                 assert!(z.abs() <= PENETRATION_M, "{z}");
@@ -387,7 +389,8 @@ fn a_supported_free_plate_bears_the_sticking_edge_without_reimpact() {
             .step_with_audit(&mut bodies, DT)
             .unwrap();
         let first = &s.substeps[0];
-        assert!(first.after[1].sleeping);
+        assert!(first.balanced[1]);
+        assert_eq!(first.after[1].sleeping, u != DVec3::ZERO);
         let support: f64 = first
             .rows
             .iter()

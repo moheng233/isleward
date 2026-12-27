@@ -135,22 +135,25 @@ fn small_interface_slips_must_not_accumulate_up_a_supported_column() {
         b.linear.x = i as f64 * 1.5e-14;
         bodies.push(b);
     }
-    let mut world = BroadPhase::default();
-    for _ in 0..4 {
-        world.step(&mut bodies, DT).unwrap();
-    }
-    for b in &bodies[1..] {
-        assert!(
-            b.sleeping && b.linear == DVec3::ZERO && b.angular == DVec3::ZERO,
-            "{} {:?} {:?}",
-            b.id,
-            b.linear,
-            b.angular
-        );
-    }
-    world.step(&mut bodies[1..], DT).unwrap();
-    for b in &bodies[1..] {
-        assert!(!b.sleeping && b.linear == b.gravity * DT);
+    for release in [4, HZ / 2 + 2] {
+        let mut bodies = bodies.clone();
+        let mut world = BroadPhase::default();
+        for _ in 0..release {
+            world.step(&mut bodies, DT).unwrap();
+        }
+        for b in &bodies[1..] {
+            assert_eq!(b.sleeping, release > HZ / 2, "tick={release} id={}", b.id);
+            assert_eq!(
+                (b.linear, b.angular),
+                (DVec3::ZERO, DVec3::ZERO),
+                "tick={release} id={}",
+                b.id
+            );
+        }
+        world.step(&mut bodies[1..], DT).unwrap();
+        for b in &bodies[1..] {
+            assert!(!b.sleeping && b.linear == b.gravity * DT);
+        }
     }
 }
 

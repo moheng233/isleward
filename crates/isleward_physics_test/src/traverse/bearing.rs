@@ -1,5 +1,5 @@
 use super::*;
-use crate::world::SUBSTEP_DT;
+use crate::{statics::SLEEP_WARMUP, world::SUBSTEP_DT};
 use isleward_physics::{Collider, geometry::Geometry};
 use voxel::{MaterialId, VoxelModel};
 
@@ -197,7 +197,7 @@ fn tower(c: &mut Checks, n: usize, mode: &str, side: f64, dh: f64) {
         bodies.push(b);
     }
     c.stage = "settled-column";
-    for _ in 0..4 {
+    for _ in 0..SLEEP_WARMUP + 4 {
         step(c, &mut world, &mut bodies);
     }
     for b in &bodies[1..] {

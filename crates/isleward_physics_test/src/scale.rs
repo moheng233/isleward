@@ -5,6 +5,7 @@ use crate::{
     Case, Checks, Tier, cube,
     generated::Sequence,
     once,
+    statics::SLEEP_WARMUP,
     world::{World, cuboid},
 };
 use glam::DVec3;
@@ -136,7 +137,7 @@ fn dense(c: &mut Checks, nx: usize, ny: usize, nz: usize) {
         }
     }
     let mut world = World::default();
-    for _ in 0..2 {
+    for _ in 0..SLEEP_WARMUP + 2 {
         let f = world.step(c, &mut bodies);
         let load: f64 = f
             .contacts
@@ -149,7 +150,7 @@ fn dense(c: &mut Checks, nx: usize, ny: usize, nz: usize) {
             c.vector("position[m]", b.id, b.center(), old.center(), 1e-5);
             c.vector("v[m/s]", b.id, b.linear, DVec3::ZERO, 1e-6);
             c.vector("omega[rad/s]", b.id, b.angular, DVec3::ZERO, 1e-6);
-            if c.tick == 2 {
+            if c.tick > SLEEP_WARMUP {
                 c.require("asleep", b.id, b.sleeping);
             }
         }

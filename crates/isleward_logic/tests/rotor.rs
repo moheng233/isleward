@@ -543,7 +543,7 @@ fn cargo_on_the_same_island_sleeps_exactly_as_without_the_motor() {
     let a = load(&mut plain);
     let b = load(&mut machine);
     for w in [&mut plain, &mut machine] {
-        w.advance_before(30).unwrap();
+        w.advance_before(35).unwrap();
     }
     for i in a {
         assert!(plain.snapshot(i).unwrap().sleeping);

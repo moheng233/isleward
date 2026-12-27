@@ -139,7 +139,7 @@ impl System<'_> {
         }
         let path = self
             .rig
-            .relative(0, p.b, &start.angles, &trial.angles, Bend::Linear);
+            .relative(0, p.b, &start.angles, &trial.angles, &Bend::LINEAR);
         let first = path.plane(p, 0.);
         if first.source != AxisSource::FirstFace
             || path.left[p.ca].hull.is_some()
@@ -184,7 +184,7 @@ impl System<'_> {
             let (mut end, _) = self.drift(start, h, &[])?;
             let free = self
                 .rig
-                .relative(0, p.b, &start.angles, &end.angles, Bend::Linear);
+                .relative(0, p.b, &start.angles, &end.angles, &Bend::LINEAR);
             // 越过有限面后最大分离轴会改变。沿原支点的法向试算，再用真实面界裁短区间。
             let gap = n.dot(free.pose(1.).point(local) - point) + first.gap;
             if gap >= first.gap.min(0.) - free.roundoff(p) {
@@ -211,22 +211,21 @@ impl System<'_> {
                 }
                 let mut path = self
                     .rig
-                    .relative(0, p.b, &start.angles, &end.angles, Bend::Linear);
+                    .relative(0, p.b, &start.angles, &end.angles, &Bend::LINEAR);
                 let Some(coefficient) = path.fit(p, n, local) else {
                     h = (h * 0.5).max(linear);
                     continue;
                 };
-                Bend::Quadratic {
-                    joint: root,
-                    coefficient,
-                }
+                let mut bend = Bend(vec![0.; root + 1]);
+                bend.0[root] = coefficient;
+                bend
             } else {
                 for (q, &d) in end.angles.iter_mut().zip(&direction) {
                     *q -= d * gap / mobility;
                 }
-                Bend::Linear
+                Bend::LINEAR
             };
-            let corrected = self.rig.relative(0, p.b, &start.angles, &end.angles, bend);
+            let corrected = self.rig.relative(0, p.b, &start.angles, &end.angles, &bend);
             let final_frame = self.rig.frame(&end.angles);
             let after = self.rig.mass(&final_frame);
             end.rates = dynamics::solve(&dynamics::cholesky(after.clone()).ok()?, momentum);
@@ -238,7 +237,7 @@ impl System<'_> {
                 && v.dot(n) < 0.
                 && start.reversal(&end).is_none()
                 && let Some(support) = corrected.support(p, n, self.rig.tree(0))
-                && self.rig.interval(start, &end, bend, Some(support)).ok()?.0 == 1.
+                && self.rig.interval(start, &end, &bend, Some(support)).ok()?.0 == 1.
             {
                 return Some(Segment {
                     dt: h,

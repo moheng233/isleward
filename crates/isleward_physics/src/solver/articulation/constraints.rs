@@ -261,33 +261,55 @@ fn slip_step(row: &mut Row, v: DVec3, change: &mut [f64]) -> Option<()> {
     Some(())
 }
 
-// 微滑时速度的末位舍入会放大为滑向误差。沿可写自由度消去垂直于摩擦力的剩余点速，
-// 最终速度必须同时通过逐点库仑条件和从碰前速度重放冲量的核对。
+fn align_slip(row: &Row, rates: &mut [f64], transverse: DVec3) -> bool {
+    let error = row.velocity(rates).dot(transverse);
+    for (i, j) in row.jac.iter().enumerate() {
+        let derivative = j.dot(transverse);
+        if derivative == 0. {
+            continue;
+        }
+        let old = rates[i];
+        let new = old - error / derivative;
+        if (new - old).abs() > SOLVER_DELTA_MPS {
+            continue;
+        }
+        rates[i] = new;
+        if row.feasible(rates) {
+            return true;
+        }
+        rates[i] = old;
+    }
+    false
+}
+
+// 微滑时单个自由度的末位间隔可能大于可行滑向的宽度。再试相邻舍入值与另一自由度的组合，
+// 仍须逐点验证库仑条件和从碰前速度重放的冲量。
 fn finish_slide(rows: &[Row], before: &[f64], rates: &mut [f64], change: &[f64]) -> Option<()> {
     let mut replay = before.to_vec();
     for row in rows {
         row.apply(&mut replay, row.pressure * row.normal + row.shear);
     }
     let mut result: Vec<_> = rates.iter().zip(change).map(|(a, b)| a + b).collect();
-    for r in rows {
+    'contact: for r in rows {
         if r.feasible(&result) {
             continue;
         }
         let transverse = r.normal.cross(r.shear).try_normalize()?;
-        let error = r.velocity(&result).dot(transverse);
+        if align_slip(r, &mut result, transverse) {
+            continue;
+        }
         for (i, j) in r.jac.iter().enumerate() {
-            let derivative = j.dot(transverse);
-            if derivative == 0. {
+            if j.dot(transverse) == 0. {
                 continue;
             }
             let old = result[i];
-            let new = old - error / derivative;
-            if (new - old).abs() > SOLVER_DELTA_MPS {
-                continue;
-            }
-            result[i] = new;
-            if r.feasible(&result) {
-                break;
+            for neighbor in [old.next_down(), old.next_up()] {
+                if (neighbor - old).abs() <= SOLVER_DELTA_MPS {
+                    result[i] = neighbor;
+                    if align_slip(r, &mut result, transverse) {
+                        continue 'contact;
+                    }
+                }
             }
             result[i] = old;
         }
@@ -352,10 +374,14 @@ fn slide(rows: &mut [Row], before: &[f64], rates: &mut [f64]) -> Option<()> {
                 r.shear_step(rates);
             }
         }
-        if rows
-            .iter()
-            .all(|r| r.feasible_at(r.point_velocity(&change, r.velocity(rates))))
-            && finish_slide(rows, before, rates, &change).is_some()
+        if rows.iter().all(|r| {
+            let v = r.point_velocity(&change, r.velocity(rates));
+            r.feasible_at(v)
+                || (r.pressure > 0.
+                    && r.normal.dot(v).abs() <= SOLVER_DELTA_MPS
+                    && r.shear.dot(v) < 0.
+                    && v.dot(r.normal.cross(r.shear)).abs() <= SOLVER_DELTA_MPS * r.shear.length())
+        }) && finish_slide(rows, before, rates, &change).is_some()
         {
             return Some(());
         }
@@ -407,7 +433,73 @@ fn settle(rows: &[Row], rates: &mut [f64], before: &[f64]) -> bool {
     rows.iter().all(|r| r.feasible(rates))
 }
 
+// 共线支撑的法向速度由两端确定。端点试解仍须满足所有原始点，未受力处允许分离。
+fn supporting_pair(rows: &[Row]) -> Option<[usize; 2]> {
+    if rows.len() < 3 {
+        return None;
+    }
+    let active = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.pressure > 0.)
+        .map(|(i, r)| {
+            let Source::Face(c) = r.source else {
+                return None;
+            };
+            Some((i, c))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if let [(i, _), (j, _)] = active.as_slice() {
+        return Some([*i, *j]);
+    }
+    let (_, a) = active.first()?;
+    let far = |p: DVec3| {
+        active.iter().max_by(|(_, a), (_, b)| {
+            a.point
+                .distance_squared(p)
+                .total_cmp(&b.point.distance_squared(p))
+        })
+    };
+    let (i, x) = far(a.point)?;
+    let (j, y) = far(x.point)?;
+    let axis = (y.point - x.point).try_normalize()?;
+    active
+        .iter()
+        .all(|(_, c)| {
+            c.pair.a == a.pair.a
+                && c.pair.b == a.pair.b
+                && c.normal == a.normal
+                && (c.point - x.point).cross(axis).length() <= crate::precision::HULL_MERGE_M
+        })
+        .then_some([*i, *j])
+}
+
+fn retry_pair(rows: &mut [Row], rates: &mut [f64], before: &[f64]) -> Option<()> {
+    let [i, j] = supporting_pair(rows)?;
+    let mut pair = [rows[i].clone(), rows[j].clone()];
+    for r in &mut pair {
+        r.pressure = 0.;
+        r.shear = DVec3::ZERO;
+    }
+    let mut result = before.to_vec();
+    solve_all(&mut pair, &mut result, before).ok()?;
+    for r in &mut *rows {
+        r.pressure = 0.;
+        r.shear = DVec3::ZERO;
+    }
+    [rows[i], rows[j]] = pair;
+    if !rows.iter().all(|r| r.feasible(&result)) {
+        return None;
+    }
+    rates.copy_from_slice(&result);
+    Some(())
+}
+
 pub(super) fn solve(rows: &mut [Row], rates: &mut [f64], before: &[f64]) -> Result<(), Error> {
+    solve_all(rows, rates, before).or_else(|err| retry_pair(rows, rates, before).ok_or(err))
+}
+
+fn solve_all(rows: &mut [Row], rates: &mut [f64], before: &[f64]) -> Result<(), Error> {
     if face_solution(rows, rates).is_none() {
         iterate(rows, rates);
     }
@@ -436,8 +528,15 @@ pub(super) fn solve(rows: &mut [Row], rates: &mut [f64], before: &[f64]) -> Resu
     } {
         rows.swap_with_slice(&mut trial);
         rates.copy_from_slice(&candidate);
-    } else {
-        slide(rows, before, rates).ok_or(Error::UnsafeStep)?;
+    } else if slide(rows, before, rates).is_none() {
+        trial.clone_from_slice(rows);
+        let mut replay = before.to_vec();
+        for r in rows.iter() {
+            r.apply(&mut replay, r.pressure * r.normal + r.shear);
+        }
+        stick(&mut trial, &replay, &mut candidate, true).ok_or(Error::UnsafeStep)?;
+        rows.swap_with_slice(&mut trial);
+        rates.copy_from_slice(&candidate);
     }
     settle(rows, rates, before)
         .then_some(())

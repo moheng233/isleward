@@ -227,24 +227,13 @@ impl<'a> Layout<'a> {
                         &mut hits,
                     );
                     while let Some(ca) = hits.pop() {
-                        let item = &left.colliders()[ca];
-                        let gap = contact::separation(
-                            &Shape::new(l.pose, item),
-                            &Shape::new(r.pose, leaf),
-                        )
-                        .gap;
+                        let x = Shape::new(l.pose, &left.colliders()[ca]);
+                        let y = Shape::new(r.pose, leaf);
+                        let gap = contact::separation(&x, &y).gap;
                         if gap < -PENETRATION_M {
                             return Err(Error::Interference);
                         }
-                        let scale = l
-                            .pose
-                            .translation
-                            .abs()
-                            .max(r.pose.translation.abs())
-                            .max_element()
-                            + Aabb::from(item).radius(DVec3::ZERO)
-                            + Aabb::from(leaf).radius(DVec3::ZERO);
-                        if gap <= (64. * f64::EPSILON * (1. + scale)).min(PENETRATION_M) {
+                        if gap <= x.contact_band(&y) {
                             let (owner, sa) = self.owners[a];
                             let (other, sb) = self.owners[b];
                             // 同根轴向贴合与扫掠使用同一分离证明，避免把舍入级力臂当作可传力的法向自由度。

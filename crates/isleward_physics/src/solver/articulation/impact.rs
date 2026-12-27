@@ -193,7 +193,7 @@ impl Articulation {
         inv: &dynamics::Matrix,
     ) -> Result<Vec<Row>, Error> {
         let mut contacts = Vec::new();
-        self.visit_pairs(angles, angles, super::sweep::Bend::Linear, |path, p| {
+        self.visit_pairs(angles, angles, &super::sweep::Bend::LINEAR, |path, p| {
             let left = self.tree(p.a);
             let right = self.tree(p.b);
             let plane = path.plane(p, 0.);

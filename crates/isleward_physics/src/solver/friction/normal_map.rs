@@ -1,6 +1,6 @@
 use super::{
-    Coupling, DMat3, DVec3, Impulse, Point, SOLVER_DELTA_MPS, apply, continuation::smooth,
-    eliminate, project, score,
+    Coupling, DMat3, DVec3, Point, Refinement, SOLVER_DELTA_MPS, apply, continuation::smooth,
+    eliminate, project,
 };
 
 pub(super) struct Path {
@@ -82,7 +82,7 @@ impl Path {
         points: &[Point],
         coupling: &Coupling,
         system: &mut [Vec<f64>],
-    ) -> Option<(f64, Vec<Impulse>)> {
+    ) -> Option<Refinement> {
         if self.stalled >= super::continuation::STALLED_STEPS
             && let Some(scale) = self.restart.take()
         {
@@ -124,18 +124,12 @@ impl Path {
             alpha *= 0.5;
         }
         self.y = trial;
-        let mut change = 0_f64;
-        let mut merit = 0.;
-        let mut next = Vec::with_capacity(points.len());
-        for (i, p) in points.iter().enumerate() {
-            let impulse = project(self.y[i] / p.response, p.n).0;
-            diff[i] = impulse.vector(p.n) - p.load;
-            change = change.max(diff[i].length() * p.response);
-            merit += p.rhs.length_squared();
-            next.push(impulse);
-        }
-        (score(points, coupling, &next, &diff) < merit && change >= SOLVER_DELTA_MPS)
-            .then_some((change, next))
+        let next = points
+            .iter()
+            .zip(&self.y)
+            .map(|(p, y)| project(*y / p.response, p.n).0)
+            .collect();
+        Refinement::projected(points, coupling, next, &mut diff)
     }
 }
 

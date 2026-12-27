@@ -47,6 +47,18 @@ impl<'a> Shape<'a> {
         other.project(axis, self.pose.translation).0 - self.project(axis, self.pose.translation).1
     }
 
+    pub(super) fn contact_band(&self, other: &Self) -> f64 {
+        let origin = self
+            .pose
+            .translation
+            .abs()
+            .max(other.pose.translation.abs());
+        let scale = origin.max_element()
+            + Aabb::from(self.shape).radius(DVec3::ZERO)
+            + Aabb::from(other.shape).radius(DVec3::ZERO);
+        (64. * f64::EPSILON * (1. + scale)).min(PENETRATION_M)
+    }
+
     pub(super) fn within_distance(&self, other: &Self, margin: f64) -> bool {
         let offset = other.pose.translation - self.pose.translation;
         let (a, b) = (self.shape, other.shape);
@@ -77,6 +89,11 @@ impl<'a> Shape<'a> {
                 rotation.transpose(),
                 other.axes.transpose() * -offset,
             )
+    }
+
+    pub(super) fn moved_surface(&self, point: DVec3, n: DVec3, end: &Self) -> DVec3 {
+        let height = self.surface_height(point, DVec3::ZERO, n, self.project(n, point).1);
+        end.pose.point(self.pose.local(point + height * n))
     }
 
     fn surface_height(&self, origin: DVec3, p: DVec3, n: DVec3, support: f64) -> f64 {

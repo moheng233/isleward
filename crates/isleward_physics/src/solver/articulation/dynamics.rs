@@ -334,15 +334,25 @@ impl System<'_> {
         anchors: &[Row],
     ) -> Option<(Motion, Vec<Row>)> {
         let start_frame = self.rig.frame(&start.angles);
-        let phase = |frame: &Frame, w: &[f64]| {
-            if let Some(c) = &self.carrier {
-                c.metric(self.rig, frame).phase(c.spin, w)
-            } else {
-                (self.rig.mass(frame), vec![0.; w.len()], DVec3::ZERO, 0.)
-            }
+        let carrier = self
+            .carrier
+            .as_ref()
+            .map(|c| (c, c.metric(self.rig, &start_frame)));
+        let (initial, omega, energy_before) = if let Some((c, m)) = &carrier {
+            let w = m.omega(c.spin, &start.rates);
+            (
+                Vec::new(),
+                w,
+                self.mixed_energy(&start.angles, &start.rates, &start.rates, [w; 2]),
+            )
+        } else {
+            let m = self.rig.mass(&start_frame);
+            (
+                apply(&m, &start.rates),
+                DVec3::ZERO,
+                energy(&m, &start.rates),
+            )
         };
-        let (mass, bias, omega, carried) = phase(&start_frame, &start.rates);
-        let initial = apply(&mass, &start.rates);
         let mut rates = start.rates.clone();
         for _ in 0..32 {
             let angles: Vec<_> = start
@@ -352,26 +362,52 @@ impl System<'_> {
                 .zip(&rates)
                 .map(|((q, v), w)| q + 0.5 * dt * (v + w))
                 .collect();
-            let (next, next_bias, next_omega, next_carried) =
-                phase(&self.rig.frame(&angles), &rates);
-            let gradient = self.gradient(start, &angles, &rates, [omega, next_omega]);
-            let rhs: Vec<_> = initial
-                .iter()
-                .zip(gradient)
-                .enumerate()
-                .map(|(i, (p, g))| p + (bias[i] - next_bias[i]) + dt * g)
-                .collect();
+            let frame = self.rig.frame(&angles);
+            let (next, next_omega, rhs) = if let Some((c, metric)) = &carrier {
+                let m = c.metric(self.rig, &frame);
+                let w = m.omega(c.spin, &rates);
+                let gradient = self.gradient(start, &angles, &rates, [omega, w]);
+                let shift =
+                    m.momentum_shift(metric, self.rig, &start_frame, &frame, &start.rates, omega);
+                (
+                    m.reduced,
+                    w,
+                    gradient
+                        .iter()
+                        .zip(shift)
+                        .map(|(g, p)| dt * g - p)
+                        .collect(),
+                )
+            } else {
+                let gradient = self.gradient(start, &angles, &rates, [DVec3::ZERO; 2]);
+                (
+                    self.rig.mass(&frame),
+                    DVec3::ZERO,
+                    initial
+                        .iter()
+                        .zip(gradient)
+                        .map(|(p, g)| p + dt * g)
+                        .collect(),
+                )
+            };
             let mut corrected = solve(&cholesky(next.clone()).ok()?, rhs);
+            if carrier.is_some() {
+                for (v, w) in corrected.iter_mut().zip(&start.rates) {
+                    *v += w;
+                }
+            }
             let supporting = Self::support(anchors, &next, &mut corrected).ok()?;
             if corrected
                 .iter()
                 .zip(&rates)
                 .all(|(a, b)| (a - b).abs() <= 32. * f64::EPSILON * (1. + b.abs()))
             {
-                let e = energy(&mass, &start.rates) + carried;
-                if (energy(&next, &rates) + next_carried - e).abs()
-                    <= 128. * f64::EPSILON * (1. + e)
-                {
+                let last = if carrier.is_some() {
+                    self.mixed_energy(&angles, &rates, &rates, [next_omega; 2])
+                } else {
+                    energy(&next, &rates)
+                };
+                if (last - energy_before).abs() <= 128. * f64::EPSILON * (1. + energy_before) {
                     return Some((Motion { angles, rates }, supporting));
                 }
             }

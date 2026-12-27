@@ -81,20 +81,62 @@ impl Articulation {
 }
 
 impl Metric {
-    fn omega(&self, spin: DVec3, rates: &[f64]) -> DVec3 {
+    // 固定初态角速，先逐杆累加构型变化带来的动量差，再消去整组平移和转动。
+    // 直接相减两个约化惯量矩阵会把长力臂的舍入误差带进小关节的速度增量。
+    pub fn momentum_shift(
+        &self,
+        initial: &Self,
+        rig: &Articulation,
+        start: &Frame,
+        end: &Frame,
+        rates: &[f64],
+        omega: DVec3,
+    ) -> Vec<f64> {
+        let mut delta = vec![0.; rates.len()];
+        let mut linear = DVec3::ZERO;
+        let mut angular = DVec3::ZERO;
+        let center = initial.mass.center;
+        let mean = product(&initial.linear, rates) / self.mass.kg;
+        for (i, node) in rig.nodes.iter().enumerate() {
+            let m = node.joint.link.mass;
+            let sample = |frame: &Frame| {
+                let pose = frame.poses[i + 1];
+                let p = pose.point(m.center);
+                let (v, w) = frame.velocity(&node.path, p, rates);
+                let q = pose.rotation;
+                (p, v, q * (m.inertia * (q.conjugate() * (omega + w))))
+            };
+            let (p, v, s) = sample(start);
+            let (q, u, t) = sample(end);
+            let dp = q - p;
+            let dj = m.kg * (u - v + omega.cross(dp));
+            let j = m.kg * (v - mean + omega.cross(p - center));
+            let ds = t - s + dp.cross(j);
+            linear += dj;
+            angular += ds + (q - self.mass.center).cross(dj);
+            for &k in &node.path {
+                let arm = p - start.pivots[k];
+                let next = q - end.pivots[k];
+                let change = ds + next.cross(dj) + (start.pivots[k] - end.pivots[k]).cross(j);
+                delta[k] +=
+                    end.axes[k].dot(change) + (end.axes[k] - start.axes[k]).dot(s + arm.cross(j));
+            }
+        }
+        let dv = linear / self.mass.kg;
+        let dw = self.inverse * angular;
+        for (i, p) in delta.iter_mut().enumerate() {
+            *p -= self.linear[i].dot(dv) + self.angular[i].dot(dw);
+        }
+        delta
+    }
+
+    pub fn omega(&self, spin: DVec3, rates: &[f64]) -> DVec3 {
         self.inverse * (spin - product(&self.angular, rates))
     }
 
     fn bias(&self, spin: DVec3) -> Vec<f64> {
         let w = self.inverse * spin;
         self.angular.iter().map(|b| b.dot(w)).collect()
-    }
-
-    pub fn phase(self, spin: DVec3, rates: &[f64]) -> (Matrix, Vec<f64>, DVec3, f64) {
-        let bias = self.bias(spin);
-        let omega = self.omega(spin, rates);
-        let energy = 0.5 * spin.dot(self.inverse * spin);
-        (self.reduced, bias, omega, energy)
     }
 
     // 固定轴位，保持各轴广义动量。以首末角速度的中点为转轴，世界角动量和动能同时不变。
@@ -252,5 +294,61 @@ impl System<'_> {
                 }
             })
             .collect()
+    }
+}
+
+#[test]
+fn momentum_shift_matches_independent_endpoint_momenta_on_skew_axes() {
+    use super::{Joint, Link, Motor, Mount};
+    use crate::Collider;
+
+    let half = DVec3::new(0.5, 0.2, 0.1);
+    let joint = |id, axis, pivot| Joint {
+        mount: Mount {
+            base_id: id - 1,
+            axis,
+            pivot,
+            limits: None,
+        },
+        motor: Motor {
+            max_torque: 120.,
+            loss_w_per_nm2: 0.001,
+        },
+        link: Link {
+            id,
+            rest: Pose {
+                translation: pivot + 0.4 * DVec3::X,
+                rotation: DQuat::from_rotation_y(0.35),
+            },
+            mass: Mass::cuboid(-half, half, 7.),
+            colliders: [Collider::cuboid(-half, half)].into(),
+        },
+    };
+    let rig = Articulation::new(
+        1,
+        vec![
+            joint(2, DVec3::Z, DVec3::new(0.2, 0.25, 1.)),
+            joint(3, DVec3::Y, DVec3::new(0.4, -0.1, 0.)),
+            joint(4, DVec3::X, DVec3::new(0.45, 0., 0.1)),
+        ],
+    )
+    .unwrap();
+    let hull = Mass::cuboid(-DVec3::ONE, DVec3::new(1.2, 1., 0.8), 40.);
+    let spin = DVec3::new(4., -2., 1.5);
+    let rates = [1.8, -0.45, 0.7];
+    let start = rig.frame(&[0.3, -0.7, 0.25]);
+    let end = rig.frame(&[-0.2, 0.5, 1.1]);
+    let a = rig.metric(hull, &start);
+    let b = rig.metric(hull, &end);
+    let delta = b.momentum_shift(&a, &rig, &start, &end, &rates, a.omega(spin, &rates));
+    let momentum = |m: &Metric| {
+        apply(&m.reduced, &rates)
+            .into_iter()
+            .zip(m.bias(spin))
+            .map(|(p, bias)| p + bias)
+            .collect::<Vec<_>>()
+    };
+    for ((p, q), shift) in momentum(&a).into_iter().zip(momentum(&b)).zip(delta) {
+        assert!((q - p - shift).abs() < 1e-12, "{p} {q} {shift}");
     }
 }

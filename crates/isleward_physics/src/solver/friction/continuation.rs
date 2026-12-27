@@ -1,6 +1,6 @@
 use super::{
-    Coupling, DMat3, DVec3, FRICTION, Impulse, Point, Rows, SOLVER_DELTA_MPS, apply, eliminate,
-    linearize, outer, project, score,
+    Coupling, DMat3, DVec3, FRICTION, Point, Refinement, Rows, SOLVER_DELTA_MPS, apply, eliminate,
+    linearize, outer, project,
 };
 
 pub(super) const STALLED_STEPS: usize = 8;
@@ -296,7 +296,7 @@ impl Path {
         points: &[Point],
         coupling: &Coupling,
         system: &mut [Vec<f64>],
-    ) -> Option<(f64, Vec<Impulse>)> {
+    ) -> Option<Refinement> {
         if self.steps >= STALLED_STEPS {
             self.restart(points, coupling);
         }
@@ -356,15 +356,7 @@ impl Path {
             let v = p.velocity + apply(row, &diff);
             next.push(project(self.load[i] - v / p.response, p.n).0);
         }
-        let mut change = 0_f64;
-        let mut merit = 0.;
-        for (i, p) in points.iter().enumerate() {
-            diff[i] = next[i].vector(p.n) - p.load;
-            change = change.max(diff[i].length() * p.response);
-            merit += p.rhs.length_squared();
-        }
-        (score(points, coupling, &next, &diff) < merit && change >= SOLVER_DELTA_MPS)
-            .then_some((change, next))
+        Refinement::projected(points, coupling, next, &mut diff)
     }
 }
 

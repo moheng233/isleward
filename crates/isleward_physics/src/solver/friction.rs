@@ -156,11 +156,11 @@ pub(super) fn sweep(
             accepted: correction.is_some(),
         });
     }
-    if let Some((delta, impulses)) = correction {
-        for (p, impulse) in points.iter().zip(impulses) {
+    if let Some(step) = correction {
+        for (p, impulse) in points.iter().zip(step.impulses) {
             p.commit(impulse, group, contacts, bodies, state);
         }
-        delta
+        step.change
     } else {
         let mut delta = 0_f64;
         for &i in group {
@@ -410,12 +410,20 @@ impl Coupled {
             (p.rhs, p.derivative) = residual(impulse, v, p.n, p.response);
         }
         let p = &self.points;
-        let (_, changes) = refine(p, &self.coupling, &mut self.system).or_else(|| {
-            self.path
+        let trial = refine(p, &self.coupling, &mut self.system);
+        let merit = p.iter().map(|q| q.rhs.length_squared()).sum::<f64>();
+        // 粘滑切换附近牛顿步可能持续微降，延拓步须在同一未平滑残差下更优才能替换它。
+        let residual = trial.as_ref().map_or(merit, |step| step.score);
+        if residual > 0.9 * merit
+            && let Some(step) = self
+                .path
                 .get_or_insert_with(|| continuation::Path::new(p))
                 .next(p, &self.coupling, &mut self.system)
-        })?;
-        Some(changes)
+            && step.score < residual
+        {
+            return Some(step.impulses);
+        }
+        trial.map(|step| step.impulses)
     }
 }
 
@@ -475,11 +483,36 @@ fn score(points: &[Point], coupling: &Coupling, next: &[Impulse], delta: &[DVec3
     sum
 }
 
-fn refine(
-    points: &[Point],
-    coupling: &Coupling,
-    system: &mut [Vec<f64>],
-) -> Option<(f64, Vec<Impulse>)> {
+struct Refinement {
+    change: f64,
+    score: f64,
+    impulses: Vec<Impulse>,
+}
+
+impl Refinement {
+    fn projected(
+        points: &[Point],
+        coupling: &Coupling,
+        impulses: Vec<Impulse>,
+        delta: &mut [DVec3],
+    ) -> Option<Self> {
+        let mut change = 0_f64;
+        let mut merit = 0.;
+        for (i, p) in points.iter().enumerate() {
+            delta[i] = impulses[i].vector(p.n) - p.load;
+            change = change.max(delta[i].length() * p.response);
+            merit += p.rhs.length_squared();
+        }
+        let score = score(points, coupling, &impulses, delta);
+        (score < merit && change >= SOLVER_DELTA_MPS).then_some(Self {
+            change,
+            score,
+            impulses,
+        })
+    }
+}
+
+fn refine(points: &[Point], coupling: &Coupling, system: &mut [Vec<f64>]) -> Option<Refinement> {
     let merit = points.iter().map(|p| p.rhs.length_squared()).sum::<f64>();
     if !merit.is_finite() {
         return None;
@@ -512,7 +545,11 @@ fn refine(
         }
         let score = score(points, coupling, &next, &delta);
         if score < merit && change >= SOLVER_DELTA_MPS {
-            return Some((change, next));
+            return Some(Refinement {
+                change,
+                score,
+                impulses: next,
+            });
         }
         // 近邻棱点可能交换远大于现有压力的冲量。先试首个卸载边界，否则按投影后的残差范数回溯。
         step = if boundary < step {

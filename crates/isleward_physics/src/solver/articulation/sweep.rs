@@ -13,18 +13,29 @@ use crate::{
 
 mod slide;
 
-#[derive(Clone, Copy)]
-pub(super) enum Bend {
-    Linear,
-    Quadratic { joint: usize, coefficient: f64 },
-}
+pub(super) struct Bend(Vec<f64>);
 
 impl Bend {
-    pub(super) fn at(self, index: usize) -> f64 {
-        match self {
-            Self::Quadratic { joint, coefficient } if joint == index => coefficient,
-            _ => 0.,
-        }
+    pub(super) const LINEAR: Self = Self(Vec::new());
+
+    pub(super) fn at(&self, index: usize) -> f64 {
+        self.0.get(index).copied().unwrap_or(0.)
+    }
+
+    fn within_limits(&self, rig: &Articulation, start: &Motion, end: &Motion) -> bool {
+        rig.nodes.iter().enumerate().all(|(i, node)| {
+            let Some([lo, hi]) = node.joint.mount.limits else {
+                return true;
+            };
+            let a = start.angles[i];
+            let delta = end.angles[i] - a;
+            let bend = self.at(i);
+            if bend.abs() <= delta.abs() {
+                return true;
+            }
+            let t = 0.5 * (1. + delta / bend);
+            (lo..=hi).contains(&(a + t * (delta + (1. - t) * bend)))
+        })
     }
 }
 
@@ -41,7 +52,7 @@ impl Segment {
             dt,
             end,
             support,
-            bend: Bend::Linear,
+            bend: Bend::LINEAR,
         }
     }
 }
@@ -233,7 +244,7 @@ impl Path<'_> {
 
 impl Articulation {
     pub(super) fn axially_clear(&self, pair: Pair, angles: &[f64]) -> bool {
-        let path = self.relative(pair.a, pair.b, angles, angles, Bend::Linear);
+        let path = self.relative(pair.a, pair.b, angles, angles, &Bend::LINEAR);
         path.axially_clear(pair, path.pose(0.))
     }
 
@@ -245,7 +256,7 @@ impl Articulation {
         }
     }
 
-    fn relative(&self, a: usize, b: usize, start: &[f64], end: &[f64], bend: Bend) -> Path<'_> {
+    fn relative(&self, a: usize, b: usize, start: &[f64], end: &[f64], bend: &Bend) -> Path<'_> {
         let left = if a == 0 {
             &[][..]
         } else {
@@ -292,7 +303,7 @@ impl Articulation {
         &self,
         start: &[f64],
         end: &[f64],
-        bend: Bend,
+        bend: &Bend,
         mut visitor: impl FnMut(&Path<'_>, Pair) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut indices = Vec::new();
@@ -333,7 +344,7 @@ impl Articulation {
         &self,
         start: &Motion,
         end: &Motion,
-        bend: Bend,
+        bend: &Bend,
         supported: Option<slide::Support>,
     ) -> Result<(f64, Option<Crossing>), Error> {
         let mut fraction: f64 = 1.;
@@ -391,6 +402,7 @@ impl System<'_> {
         motion: &Motion,
         anchors: &[Row],
         remaining: f64,
+        incoming: &[f64],
     ) -> Result<Segment, Error> {
         let mut safe = None;
         let mut lo = 0.;
@@ -400,7 +412,28 @@ impl System<'_> {
         loop {
             let mut guess = None;
             if let Some((next, supporting)) = self.drift(motion, dt, anchors) {
-                let (fraction, hit) = self.rig.interval(motion, &next, Bend::Linear, None)?;
+                // 转运后的初速随试算时长变化。保留漂移段的换向弧，避免每次重算都把零点按比例推回段首。
+                if dt == remaining && motion.rates != incoming && motion.reversal(&next).is_some() {
+                    let bend = Bend(
+                        motion
+                            .rates
+                            .iter()
+                            .zip(&next.rates)
+                            .map(|(a, b)| 0.5 * dt * (a - b))
+                            .collect(),
+                    );
+                    if bend.within_limits(self.rig, motion, &next)
+                        && self.rig.interval(motion, &next, &bend, None)?.0 == 1.
+                    {
+                        return Ok(Segment {
+                            dt,
+                            end: next,
+                            support: supporting,
+                            bend,
+                        });
+                    }
+                }
+                let (fraction, hit) = self.rig.interval(motion, &next, &Bend::LINEAR, None)?;
                 if boundary.is_none()
                     && anchors.is_empty()
                     && let Some(c) = hit
@@ -413,9 +446,13 @@ impl System<'_> {
                 let witness = match &boundary {
                     Some(Boundary::Crossed(_, Some(c))) if hit.is_none() => {
                         let p = c.pair;
-                        let path =
-                            self.rig
-                                .relative(p.a, p.b, &motion.angles, &next.angles, Bend::Linear);
+                        let path = self.rig.relative(
+                            p.a,
+                            p.b,
+                            &motion.angles,
+                            &next.angles,
+                            &Bend::LINEAR,
+                        );
                         c.witness
                             .filter(|&t| {
                                 path.plane(p, t).gap > path.roundoff(p)
@@ -491,7 +528,7 @@ impl System<'_> {
                 end: mut next,
                 support,
                 ..
-            } = self.segment(motion, &anchors, DT - time)?;
+            } = self.segment(motion, &anchors, DT - time, &motion.rates)?;
             if time + dt <= time {
                 return Err(Error::UnsafeStep);
             }

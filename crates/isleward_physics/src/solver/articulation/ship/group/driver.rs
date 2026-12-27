@@ -1,8 +1,9 @@
 use super::super::{Kick, angular_momentum};
 use super::{AxisStep, Body, ContactDiagnostic, DT, Error, GroupStep, Limit, Load, RootStep};
+use crate::precision::OVERLAP_M;
 use crate::solver::{
-    articulation::{Command, Node},
-    rapier::{JointDriver, quat, rotation, vec3, vector},
+    articulation::{Command, MountInterface, Node},
+    rapier::{JointDriver, quat, rotation, slot, vec3, vector},
     revolute::{Motor, Mount, State, positive_work},
 };
 use glam::{DQuat, DVec3};
@@ -16,6 +17,7 @@ const AXIS: r::JointAxis = r::JointAxis::AngX;
 
 struct Part {
     root: usize,
+    interface: Option<(usize, MountInterface)>,
     handle: r::RigidBodyHandle,
     before: Body,
     origin: DVec3,
@@ -67,6 +69,7 @@ impl Driver {
         let reaction = kick.map_or(Load::ZERO, |k| k.external.plus(k.applied.opposite()));
         self.parts.push(Part {
             root,
+            interface: None,
             handle: r::RigidBodyHandle::invalid(),
             before: b.clone(),
             origin: b.center(),
@@ -85,6 +88,7 @@ impl Driver {
     pub(super) fn add_joint(&mut self, node: &Node, cmd: Command, root: usize) {
         let parent = root + node.parent;
         let child = self.index[&cmd.id];
+        self.parts[child].interface = node.interface.map(|interface| (parent, interface));
         let mount = node.joint.mount;
         let inverse_spin = |slot: usize, axis: DVec3| {
             let b = &self.parts[slot].before;
@@ -324,7 +328,56 @@ impl Axis {
     }
 }
 
+impl r::PhysicsHooks for Driver {
+    fn modify_solver_contacts(&self, context: &mut r::ContactModificationContext<'_>) {
+        let (Some(a), Some(b), r::ModifiableContacts::Rigid(patch)) = (
+            context.rigid_body1,
+            context.rigid_body2,
+            &mut context.contacts,
+        ) else {
+            return;
+        };
+        let (a, b) = (slot(&context.bodies[a]), slot(&context.bodies[b]));
+        // 装配序中父体总在子体之前，Rapier 流形的两侧顺序则不固定。
+        let child = &self.parts[a.max(b)];
+        let Some((parent, interface)) = child.interface else {
+            return;
+        };
+        let m = patch.manifold;
+        let (housing, head) = if a < b {
+            (m.subshape1, m.subshape2)
+        } else {
+            (m.subshape2, m.subshape1)
+        };
+        if a.min(b) != parent || housing as usize != interface.housing {
+            return;
+        }
+        let leaf = &child.before.colliders[head as usize];
+        let region = interface.head;
+        if leaf.max.cmple(region.min).any() || leaf.min.cmpge(region.max).any() {
+            return;
+        }
+        // 转盘与加装体素可能合并为同一凸块，按子形状局部锚点保留接口以外的接触。
+        let center = (leaf.min + leaf.max) * 0.5;
+        let region = region.expanded(OVERLAP_M);
+        patch.solver_contacts.retain(|c| {
+            let point = &m.points[c.contact_indices()[0] as usize];
+            let local = center
+                + vec3(if a < b {
+                    point.local_p2
+                } else {
+                    point.local_p1
+                });
+            local.cmplt(region.min).any() || local.cmpgt(region.max).any()
+        });
+    }
+}
+
 impl JointDriver for Driver {
+    fn filters_contacts(&self, slot: usize) -> bool {
+        self.parts[slot].interface.is_some()
+    }
+
     fn prepare(
         &mut self,
         world: &mut r::PhysicsWorld,

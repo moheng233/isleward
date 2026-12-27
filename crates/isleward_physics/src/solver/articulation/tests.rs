@@ -127,6 +127,70 @@ fn an_idle_assembly_sleeps_then_restarts_and_releases_its_joint() {
     assert!((ships[1].hull().center().x - DT).abs() < 1e-10);
 }
 
+fn disk_on_housing() -> (Ship, Collider, Aabb) {
+    let mut hull = base(true);
+    let housing = Collider::cuboid(-DVec3::ONE, DVec3::new(1., 1., -0.125));
+    hull.colliders = [housing.clone()].into();
+    let disk = joint(Z);
+    let head = &disk.link.colliders[0];
+    let face = Aabb {
+        min: head.min,
+        max: head.max,
+    };
+    let rig = Articulation::new(1, vec![disk]).unwrap();
+    let initial = State {
+        angle: 0.,
+        speed: 0.,
+    };
+    let ship = Ship::mounted(hull, rig, STAMP, &[(2, initial)]).unwrap();
+    (ship, housing, face)
+}
+
+#[test]
+fn a_merged_leaf_keeps_contacts_outside_the_declared_interface() {
+    let (mut ship, housing, mut face) = disk_on_housing();
+    face.max.x = 0.;
+    ship.set_mount_interface(2, &housing, face).unwrap();
+    ship.begin(STAMP).unwrap();
+    let (_, frame) = advance_mixed(
+        &mut [ship],
+        &[(2, OFF)],
+        &mut [],
+        &mut BroadPhase::default(),
+        true,
+    )
+    .unwrap();
+    assert!(!frame.final_contacts.is_empty());
+    assert!(frame.final_contacts.iter().all(|c| c.point.x > 0.));
+}
+
+#[test]
+fn detaching_a_disk_restores_contacts_at_the_old_bearing() {
+    let (mut ship, housing, face) = disk_on_housing();
+    ship.set_mount_interface(2, &housing, face).unwrap();
+    ship.begin(STAMP).unwrap();
+    ship.set_gravity(2, -9.81 * Z).unwrap();
+    let mut broad = BroadPhase::default();
+    let (_, frame) = advance_mixed(
+        std::slice::from_mut(&mut ship),
+        &[(2, OFF)],
+        &mut [],
+        &mut broad,
+        true,
+    )
+    .unwrap();
+    assert!(frame.events.is_empty() && frame.final_contacts.is_empty());
+
+    let detached = ship.detach(ship.stamp(), 2).unwrap();
+    let mut ships = [ship, detached];
+    for s in &mut ships {
+        s.begin(s.stamp()).unwrap();
+    }
+    let (step, _) = advance_mixed(&mut ships, &[], &mut [], &mut broad, true).unwrap();
+    assert!(step.contacts.iter().any(|c| c.normal_impulse > 0.));
+    assert!(ships[1].hull().linear.z.abs() < 1e-4);
+}
+
 #[test]
 fn a_slow_motor_keeps_turning_beyond_the_sleep_timeout() {
     let rig = Articulation::new(1, vec![joint(Z)]).unwrap();

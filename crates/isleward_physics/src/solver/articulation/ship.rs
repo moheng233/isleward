@@ -1,5 +1,5 @@
 use super::{Articulation, Body, Command, DVec3, Drive, Error, Load, State, Step};
-use crate::Pose;
+use crate::{Collider, Pose, broad_phase::Aabb};
 use glam::DQuat;
 
 mod group;
@@ -164,6 +164,39 @@ impl Ship {
         &self.members
     }
 
+    pub fn set_mount_interface(
+        &mut self,
+        member: u64,
+        housing: &Collider,
+        head: Aabb,
+    ) -> Result<(), Error> {
+        if !self.fresh
+            || !head.min.is_finite()
+            || !head.max.is_finite()
+            || !head.min.cmplt(head.max).all()
+        {
+            return Err(Error::Mount);
+        }
+        let index = self
+            .rig
+            .slots
+            .get(&member)
+            .and_then(|s| s.checked_sub(1))
+            .ok_or(Error::Link)?;
+        let node = &mut self.rig.nodes[index];
+        let parent = match node.parent {
+            0 => &self.hull,
+            slot => &self.members[slot - 1],
+        };
+        let housing = parent
+            .colliders
+            .iter()
+            .rposition(|c| c == housing)
+            .ok_or(Error::Mount)?;
+        node.interface = Some(super::MountInterface { housing, head });
+        Ok(())
+    }
+
     pub fn states(&self) -> impl Iterator<Item = (u64, State)> + '_ {
         self.commands.iter().map(|c| (c.id, c.state))
     }
@@ -313,7 +346,9 @@ impl Ship {
             } else {
                 &mut *self
             };
-            target.rig.append(node.joint, node.pivot, node.inertia);
+            target
+                .rig
+                .append(node.joint, node.pivot, node.inertia, node.interface);
             target.commands.push(cmd);
             target.members.push(body);
         }

@@ -114,13 +114,22 @@ pub(super) fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, ho
 
 type Handles = BTreeMap<u64, r::RigidBodyHandle>;
 
-pub(super) trait JointDriver: Send {
+pub(super) fn slot(body: &r::RigidBody) -> usize {
+    (body.user_data >> 64) as usize
+}
+
+pub(super) trait JointDriver: Send + r::PhysicsHooks {
+    fn filters_contacts(&self, slot: usize) -> bool;
     fn prepare(&mut self, world: &mut r::PhysicsWorld, handles: &Handles) -> Result<(), String>;
     fn before_step(&mut self, world: &mut r::PhysicsWorld, dt: f64);
     fn after_step(&mut self, world: &r::PhysicsWorld, dt: f64, impulses: &[ContactDiagnostic]);
 }
 
 impl JointDriver for () {
+    fn filters_contacts(&self, _: usize) -> bool {
+        false
+    }
+
     fn prepare(&mut self, world: &mut r::PhysicsWorld, _: &Handles) -> Result<(), String> {
         if !world.impulse_joints.is_empty() {
             let stale: Vec<_> = world.impulse_joints().map(|(h, _)| h).collect();
@@ -138,6 +147,7 @@ impl JointDriver for () {
 struct Binding {
     handle: r::RigidBodyHandle,
     geometry: Arc<[Collider]>,
+    filtered: bool,
     mass: Mass,
     gravity: DVec3,
 }
@@ -191,7 +201,7 @@ impl Simulation {
             .is_some_and(|entry| Arc::ptr_eq(&entry.geometry, &b.colliders))
     }
 
-    fn sync(&mut self, bodies: &[Body]) -> Result<(), String> {
+    fn sync(&mut self, bodies: &[Body], joints: &impl JointDriver) -> Result<(), String> {
         self.order.clear();
         self.handles.clear();
         for (slot, b) in bodies.iter().enumerate() {
@@ -203,7 +213,10 @@ impl Simulation {
                 r::RigidBodyType::KinematicVelocityBased
             };
             let old = self.bindings.get(&b.id);
-            let changed = old.is_none_or(|entry| !Arc::ptr_eq(&entry.geometry, &b.colliders));
+            let filtered = joints.filters_contacts(slot);
+            let changed = old.is_none_or(|entry| {
+                entry.filtered != filtered || !Arc::ptr_eq(&entry.geometry, &b.colliders)
+            });
             let shape = if changed {
                 collider(&b.colliders).map_err(|error| format!("body {}: {error}", b.id))?
             } else {
@@ -221,7 +234,10 @@ impl Simulation {
                 if let Some(&h) = self.world.bodies[handle].colliders().first() {
                     self.world.remove_collider(h);
                 }
-                if let Some(shape) = shape {
+                if let Some(mut shape) = shape {
+                    if filtered {
+                        shape = shape.active_hooks(r::ActiveHooks::MODIFY_SOLVER_CONTACTS);
+                    }
                     self.world.insert_collider(shape, Some(handle));
                 }
             }
@@ -273,6 +289,7 @@ impl Simulation {
                     Binding {
                         handle,
                         geometry: b.colliders.clone(),
+                        filtered,
                         mass: b.mass,
                         gravity: b.gravity,
                     },
@@ -339,7 +356,7 @@ impl Simulation {
         if h == 0. {
             return Err("small step duration underflow".into());
         }
-        self.sync(bodies)?;
+        self.sync(bodies, joints)?;
         self.world.integration_parameters.dt = h;
         joints.prepare(&mut self.world, &self.handles)?;
         let audit_motion =
@@ -369,7 +386,7 @@ impl Simulation {
             self.contacts.begin(&self.world);
             // 未启用计时器时 Rapier 只写发生过 CCD 的步，不自动清零。
             self.world.physics_pipeline.counters.ccd.num_substeps = 0;
-            self.world.step();
+            self.world.step_with_events(joints, &());
             self.stats.boundaries += 1;
             self.stats.sweeps += self.world.physics_pipeline.counters.ccd.num_substeps;
             self.stats.active_body_steps += self.world.islands.num_active_bodies();

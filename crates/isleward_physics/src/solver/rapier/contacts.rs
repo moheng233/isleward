@@ -1,4 +1,4 @@
-use super::vec3;
+use super::{slot, vec3};
 use crate::{
     precision::{REPORT_IMPULSE_NS, RIGID_CONTACT_M, SUPPORT_IMPULSE_NS},
     solver::{
@@ -296,10 +296,6 @@ impl Contacts {
             row.end += delta;
         }
     }
-}
-
-fn slot(body: &r::RigidBody) -> usize {
-    (body.user_data >> 64) as usize
 }
 
 fn sample(c: &ContactDiagnostic) -> ContactSample {

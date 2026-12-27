@@ -169,6 +169,39 @@ fn a_single_part_owns_the_oriented_disk_on_all_six_faces_and_four_spins() {
 }
 
 #[test]
+fn the_bearing_does_not_brake_its_own_disk() {
+    for orientation in voxel::Face::ALL
+        .into_iter()
+        .flat_map(|base| voxel::Spin::ALL.map(|spin| Orientation { base, spin }))
+    {
+        let (mut world, base) = island();
+        commit(&mut world, install(base, SUPPORT, orientation));
+        let axis = rotor(&world, base);
+        world.set_contact_debug(true);
+        let mut before = 0.;
+        for tick in 0..240 {
+            let command = matches!(tick, 0 | 120).then_some(drive(axis, tick == 0, 15));
+            let report = world.step_commands(command).unwrap();
+            assert!(report.accepted.iter().all(Result::is_ok));
+            let head = world.snapshot(axis.head).unwrap();
+            if tick == 119 {
+                before = head.rotor_head().unwrap().rpm;
+            }
+            let frame = head.debug_contacts().unwrap();
+            assert!(
+                !frame.truncated && frame.events.is_empty() && frame.final_contacts.is_empty(),
+                "{orientation:?} tick {tick}: {frame:?}"
+            );
+        }
+        let after = rotor(&world, base).rpm;
+        assert!(
+            before > 14.9 && (after - before).abs() < 1e-8,
+            "{orientation:?} {before}->{after}"
+        );
+    }
+}
+
+#[test]
 fn disconnecting_power_preserves_the_turn_and_velocity_without_drawing_energy() {
     let (mut world, r) = mounted();
     let accepted = world.step_commands([drive(r, true, 15)]).unwrap();
@@ -531,6 +564,78 @@ fn drop_box(w: &mut LogicWorld, at: DVec3, speed: DVec3) -> SpatialId {
     };
     w.spawn_rigid(slab(IVec3::new(2, 2, 2)), pose, speed)
         .unwrap()
+}
+
+#[test]
+fn the_arm_still_hits_a_post_on_its_own_base() {
+    let (mut w, base) = deck();
+    commit(
+        &mut w,
+        install(base, IVec3::new(8, 3, 0), Orientation::default()),
+    );
+    let axis = rotor(&w, base);
+    commit(&mut w, build(base, (1..=3).map(|z| IVec3::new(12, 6, z))));
+    commit(
+        &mut w,
+        build(axis.head, (2..8).map(|x| IVec3::new(x, 2, 1))),
+    );
+    w.set_contact_debug(true);
+    let mut hit = false;
+    for t in 0..90 {
+        let report = w
+            .step_commands((t == 0).then_some(drive(axis, true, 15)))
+            .unwrap();
+        assert!(report.accepted.iter().all(Result::is_ok));
+        let head = w.snapshot(axis.head).unwrap();
+        let frame = head.debug_contacts().unwrap();
+        assert!(!frame.truncated);
+        for c in frame.events.iter().chain(&frame.final_contacts) {
+            assert!(c.point.z >= 3. * CELL - 0.001, "{c:?}");
+            hit |= c.normal_impulse > 0.;
+        }
+    }
+    let stopped = rotor(&w, base);
+    assert!(
+        hit && (0.1..0.6).contains(&stopped.angle),
+        "{hit}, {stopped:?}"
+    );
+}
+
+#[test]
+fn cargo_still_receives_friction_from_the_turning_disk() {
+    let (mut w, base) = deck();
+    commit(
+        &mut w,
+        install(base, IVec3::new(3, 3, 0), Orientation::default()),
+    );
+    let axis = rotor(&w, base);
+    w.set_contact_debug(true);
+    let cargo = drop_box(&mut w, DVec3::new(3., 3., 7.) * CELL, DVec3::ZERO);
+    let mut friction = 0.;
+    for t in 0..60 {
+        let report = w
+            .step_commands((t == 0).then_some(drive(axis, true, 15)))
+            .unwrap();
+        assert!(report.accepted.iter().all(Result::is_ok));
+        let head = w.snapshot(axis.head).unwrap();
+        let frame = head.debug_contacts().unwrap();
+        assert!(!frame.truncated);
+        for c in frame.events.iter().chain(&frame.final_contacts) {
+            assert!(
+                (c.first == cargo && c.second == axis.head)
+                    || (c.second == cargo && c.first == axis.head),
+                "{c:?}"
+            );
+            friction += c.friction_impulse.length();
+        }
+    }
+    let payload = w.snapshot(cargo).unwrap();
+    assert!(payload.pose.translation.z > 2.9 * CELL);
+    assert!(
+        friction > 0. && payload.angular.z > 1.,
+        "{friction}, {:?}",
+        payload.angular
+    );
 }
 
 #[test]

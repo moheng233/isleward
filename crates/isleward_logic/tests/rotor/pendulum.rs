@@ -146,6 +146,32 @@ fn replay(
 }
 
 #[test]
+fn unloaded_arm_bearings_do_not_collide_with_their_rotating_heads() {
+    let (mut world, axes) = assemble(24, ARMS, [-48..48, -48..16], -IVec3::Z);
+    for tick in 0..240 {
+        let commands = axes
+            .into_iter()
+            .zip([15, -15])
+            .filter(|_| tick == 0)
+            .map(|(axis, rpm)| drive(axis, true, rpm));
+        let report = world.step_commands(commands).unwrap();
+        assert!(report.accepted.iter().all(Result::is_ok));
+        let head = world.snapshot(axes[1].head).unwrap();
+        let frame = head.debug_contacts().unwrap();
+        assert!(!frame.truncated);
+        for c in frame.events.iter().chain(&frame.final_contacts) {
+            assert!(
+                !axes.iter().any(|axis| {
+                    (c.first == axis.base && c.second == axis.head)
+                        || (c.first == axis.head && c.second == axis.base)
+                }),
+                "tick {tick}: {c:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn live_motors_publish_power_and_reverse_without_rebuilding_the_assembly() {
     let (mut world, axes) = assemble(20, ARMS, [-48..48, -48..16], -IVec3::Z);
     let mut energy = axes.map(|r| rotor(&world, r.base).energy_j);

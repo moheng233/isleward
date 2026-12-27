@@ -2,6 +2,7 @@ use super::*;
 use crate::material::STEEL_PANEL;
 use glam::{DMat3, DQuat};
 use isleward_defs::ROTOR_WIDTH;
+use isleward_physics::broad_phase::Aabb;
 use isleward_physics::solver::{
     articulation::{Articulation, Joint, Ship, Stamp},
     revolute::{Drive, Error, Link, Mount, State},
@@ -251,6 +252,7 @@ impl LogicWorld {
                 .get(r.key)
                 .ok_or("missing rotor base")?;
             let home = rest(part.resolved());
+            let housing = part_shape(part.collision().next().ok_or("missing rotor housing")?);
             let head = &bodies[slot(bodies, r.head.local)];
             let axis = part.resolved().orientation().axes()[2];
             let joint = Joint {
@@ -276,7 +278,7 @@ impl LogicWorld {
             links
                 .entry(r.base.local)
                 .or_insert_with(Vec::new)
-                .push((joint, state));
+                .push((joint, state, housing));
         }
         let mut result = Vec::new();
         for b in bodies {
@@ -294,11 +296,13 @@ impl LogicWorld {
             };
             let mut joints = Vec::new();
             let mut states = Vec::new();
+            let mut housings = Vec::new();
             let mut parents = vec![b.id];
             while let Some(parent) = parents.pop() {
-                for (joint, state) in links.remove(&parent).into_iter().flatten() {
+                for (joint, state, housing) in links.remove(&parent).into_iter().flatten() {
                     parents.push(joint.link.id);
                     states.push((joint.link.id, state));
+                    housings.push((joint.link.id, housing));
                     joints.push(joint);
                 }
             }
@@ -316,6 +320,13 @@ impl LogicWorld {
                 }
             }
             .map_err(fail)?;
+            let disk = Aabb {
+                min: DVec3::ZERO,
+                max: IVec3::new(ROTOR_WIDTH, ROTOR_WIDTH, 1).as_dvec3() * CELL,
+            };
+            for (id, housing) in housings {
+                ship.set_mount_interface(id, &housing, disk).map_err(fail)?;
+            }
             ship.begin(stamp).map_err(fail)?;
             result.push(ship);
         }

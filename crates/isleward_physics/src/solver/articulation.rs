@@ -2,7 +2,7 @@ use super::{
     ContactDiagnostic,
     revolute::{Drive, Error, Link, Load, Motor, Mount, Revolute, State},
 };
-use crate::Body;
+use crate::{Body, broad_phase::Aabb};
 use glam::DVec3;
 use std::collections::BTreeMap;
 
@@ -53,10 +53,17 @@ pub struct Step {
     pub impact_j: f64,
 }
 
+#[derive(Clone, Copy)]
+struct MountInterface {
+    housing: usize,
+    head: Aabb,
+}
+
 #[derive(Clone)]
 struct Node {
     joint: Joint,
     parent: usize,
+    interface: Option<MountInterface>,
     pivot: DVec3,
     inertia: f64,
     path: Vec<usize>,
@@ -117,7 +124,7 @@ impl Articulation {
                 .ok_or(Error::Mount)?;
             let joint = pending.remove(&id).unwrap();
             let (pivot, inertia) = Revolute::validate(joint.mount, &joint.link, joint.motor)?;
-            rig.append(joint, pivot, inertia);
+            rig.append(joint, pivot, inertia, None);
         }
         Ok(rig)
     }
@@ -130,7 +137,13 @@ impl Articulation {
         }
     }
 
-    fn append(&mut self, joint: Joint, pivot: DVec3, inertia: f64) {
+    fn append(
+        &mut self,
+        joint: Joint,
+        pivot: DVec3,
+        inertia: f64,
+        interface: Option<MountInterface>,
+    ) {
         let parent = self.slots[&joint.mount.base_id];
         let mut path = if parent == 0 {
             Vec::new()
@@ -142,6 +155,7 @@ impl Articulation {
         self.nodes.push(Node {
             joint,
             parent,
+            interface,
             pivot,
             inertia,
             path,

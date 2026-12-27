@@ -3,6 +3,33 @@ use std::{fs, path::Path, process::Command};
 const PRELOAD_TICKS: usize = 35 + 4;
 
 #[test]
+fn detached_pendulum_replay_keeps_the_post_links_and_impact_frames() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pendulum.pvs");
+    let replay = isleward_physics_test::replay(&file).unwrap();
+    assert_eq!(replay.failure, None);
+    assert_eq!(replay.frames.len(), 601);
+    for frame in &replay.frames {
+        assert!(frame.bodies.iter().map(|b| b.id).eq([1, 2, 3, 4]));
+        assert!(frame.bodies[0].prescribed);
+        assert!(frame.bodies[1..].iter().all(|b| !b.prescribed));
+    }
+    let first = replay.frames.iter().position(|f| !f.contacts.is_empty());
+    assert_eq!(first, Some(10));
+    assert!(
+        replay.frames[10]
+            .contacts
+            .iter()
+            .all(|h| (h.first, h.second) == (1, 2))
+    );
+    assert!(
+        replay
+            .frames
+            .iter()
+            .any(|f| f.contacts.iter().any(|h| h.first == 1 && h.second > 2))
+    );
+}
+
+#[test]
 fn bearing_replays_include_load_changes_and_release_with_stable_ids() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     for (file, initial, warmup) in [("beam.pvs", 2, 0), ("reload.pvs", 9, PRELOAD_TICKS)] {

@@ -51,6 +51,7 @@ pub fn replay(path: &Path) -> Result<Replay, String> {
         .or_else(|| {
             let mut cases = Vec::new();
             crate::traverse::bearing::register(&mut cases);
+            crate::pendulum::register(&mut cases);
             cases.into_iter().find(|c| c.id == id && c.params == params)
         })
         .ok_or_else(|| format!("不支持的工坊回放或参数错误 {id} {params}"))?;

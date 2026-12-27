@@ -1,6 +1,12 @@
 use crate::{generated, statics::variation, world::Frame};
 use glam::DVec3;
-use isleward_physics::{DT, solver::audit::AttemptKind};
+use isleward_physics::{
+    DT,
+    solver::{
+        articulation::{GroupStep, Ship},
+        audit::AttemptKind,
+    },
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
@@ -142,6 +148,32 @@ impl Checks {
                 self.penetration = self.penetration.max(row.net.penetration);
             }
         }
+        self.trace(frame);
+    }
+
+    pub fn record_group(&mut self, ships: &[Ship], step: &GroupStep) {
+        for hit in &step.contacts {
+            self.penetration = self.penetration.max(hit.penetration);
+        }
+        if self.playback.is_none() && self.trace.is_none() {
+            return;
+        }
+        let bodies: Vec<_> = ships
+            .iter()
+            .flat_map(|s| std::iter::once(s.hull()).chain(s.members()))
+            .cloned()
+            .collect();
+        self.trace(&(&bodies, step));
+        if let Some(frames) = &mut self.playback {
+            assert_eq!(frames.len(), self.tick);
+            frames.push(replay::ReplayFrame {
+                bodies,
+                contacts: step.contacts.clone(),
+            });
+        }
+    }
+
+    fn trace(&mut self, frame: &impl std::fmt::Debug) {
         if let Some(trace) = &mut self.trace
             && (self.tick <= 1 || self.tick.abs_diff(self.focus) <= 2)
         {

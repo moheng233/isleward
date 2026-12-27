@@ -5,6 +5,7 @@ mod generated;
 mod geometry;
 mod ledger;
 mod metamorphic;
+mod pendulum;
 mod reference;
 mod report;
 mod scale;
@@ -32,6 +33,7 @@ pub fn run(
     dynamics::register(&mut cases);
     ledger::register(&mut cases);
     metamorphic::register(&mut cases);
+    pendulum::register(&mut cases);
     topology::register(&mut cases);
     surfaces::register(&mut cases);
     traverse::register(&mut cases);

@@ -531,6 +531,223 @@ fn observing_before_landing_and_reopening_after_balance_show_the_same_load() {
     }
 }
 
+fn impulses(world: &LogicWorld) -> &[solver::ContactDiagnostic] {
+    world.physics.small_steps.as_ref().unwrap().impulses()
+}
+
+#[test]
+fn default_steps_keep_debug_observational_and_move_cached_reactions_with_the_base() {
+    for velocity in [DVec3::ZERO, DVec3::new(0.75, 0.25, 0.)] {
+        let setup = || {
+            let (mut world, id) =
+                island([BASE, IVec3::X, IVec3::X + STRUT, IVec3::X + TOP], velocity);
+            let (due, _) = accept(&mut world, [brush(id, Action::Dismantle, IVec3::X + STRUT)]);
+            world.advance_before(due).unwrap();
+            world
+        };
+        let mut live = setup();
+        let mut reference = setup();
+        let mut impact = false;
+        for tick in 0..60 {
+            let debug = !(50..59).contains(&tick);
+            live.set_contact_debug(debug);
+            live.step([]).unwrap();
+            reference.step([]).unwrap();
+            let contacts = live.physics.contact_frame.as_ref();
+            assert_eq!(contacts.is_some(), debug);
+            impact |= contacts.is_some_and(|frame| !frame.events.is_empty());
+            for (a, b) in live
+                .physics
+                .projection
+                .iter()
+                .zip(reference.physics.projection.iter())
+            {
+                assert_eq!(a.body.pose, b.body.pose);
+                assert_eq!(a.body.linear, b.body.linear);
+                assert_eq!(a.body.angular, b.body.angular);
+                assert_eq!(a.body.sleeping, b.body.sleeping);
+            }
+            assert_eq!(impulses(&live), impulses(&reference));
+        }
+        assert!(impact);
+        assert!(live.physics.balanced, "{velocity:?}");
+        let frame = live.physics.contact_frame.as_ref().unwrap();
+        assert!(frame.events.is_empty() && frame.source_tick < frame.tick);
+        let load: f64 = frame
+            .final_contacts
+            .iter()
+            .filter(|c| c.supporting)
+            .map(|c| c.normal_impulse)
+            .sum();
+        assert!((load - 9.81 * DT * density(voxel::MaterialId(7)) * CELL.powi(3)).abs() < 1e-10);
+        let mut expected = impulses(&live).to_vec();
+        assert!(!expected.is_empty());
+        for impulse in &mut expected {
+            impulse.point += velocity * DT;
+        }
+        live.step([]).unwrap();
+        assert_eq!(impulses(&live), expected);
+    }
+}
+
+#[test]
+fn remote_shaft_keeps_the_fragments_four_support_impulses_until_the_floor_is_removed() {
+    let support = -6 * IVec3::X;
+    let (mut world, base) = island(
+        (-6..=1)
+            .map(|x| IVec3::X * x)
+            .chain([IVec3::X + STRUT, IVec3::X + TOP]),
+        DVec3::ZERO,
+    );
+    let (due, _) = accept(
+        &mut world,
+        [brush(base, Action::Dismantle, IVec3::X + STRUT)],
+    );
+    world.set_contact_debug(true);
+    world.advance_before(due + 60).unwrap();
+    let fragment = child(&world, base).id;
+    assert!(world.physics.balanced);
+    assert!(!impulses(&world).is_empty());
+
+    let mut install = structure(base, vec![]);
+    install.install.push(
+        Placement::new(
+            PartType::native(PartId::Rotor),
+            support + IVec3::Z,
+            Orientation::default(),
+        )
+        .supported_by(support),
+    );
+    let (due, _) = accept(&mut world, [install.into()]);
+    assert_eq!(settle(&mut world, due).committed, 1);
+    assert!(!world.physics.shafts.is_empty() && !world.physics.balanced);
+    let h = DT / 4.;
+    let expected = 9.81 * density(voxel::MaterialId(7)) * CELL.powi(3) * h;
+    for i in 0..4 {
+        let j: f64 = impulses(&world)
+            .iter()
+            .filter(|c| c.time == f64::from(i) * h)
+            .map(|c| {
+                assert_eq!((c.first, c.second), (base.local, fragment.local));
+                (c.normal * c.normal_impulse + c.friction_impulse).z
+            })
+            .sum();
+        assert!((j - expected).abs() < 1e-10, "{i} {j} {expected}");
+    }
+    #[cfg(feature = "test-support")]
+    assert!(world.small_step_stats().is_none() && world.small_step_impulses().is_none());
+    let mounted = world.snapshot(base).unwrap();
+    let contacts = mounted.debug_contacts().unwrap();
+    assert_eq!(contacts.source_tick, mounted.tick);
+    assert!(contacts.events.is_empty());
+    let support = contacts
+        .final_contacts
+        .iter()
+        .filter(|c| c.supporting)
+        .map(|c| c.normal_impulse)
+        .sum::<f64>();
+    assert!((support - 4. * expected).abs() < 1e-10);
+    let key = mounted.parts.iter().next().unwrap().key();
+    let remove = StructureCommand {
+        target: base,
+        action: Action::Dismantle,
+        voxels: vec![Change {
+            cell: IVec3::X,
+            before: FULL,
+            after: Symbol::AIR,
+        }],
+        remove: vec![key],
+        install: vec![],
+    };
+    let (due, _) = accept(&mut world, [remove.into()]);
+    assert_eq!(settle(&mut world, due).committed, 2);
+    assert!(world.physics.shafts.is_empty());
+    let released = world.snapshot(fragment).unwrap();
+    assert!(!released.sleeping && released.linear.z < 0.);
+    let frame = released.debug_contacts().unwrap();
+    assert_eq!(frame.source_tick, released.tick);
+    assert!(frame.events.is_empty() && !frame.final_contacts.is_empty());
+    assert!(frame.final_contacts.iter().all(|c| !c.supporting
+        && c.normal.z == 0.
+        && c.normal_impulse == 0.
+        && c.friction_impulse == DVec3::ZERO));
+    assert!(impulses(&world).is_empty());
+    #[cfg(feature = "test-support")]
+    assert!(!world.small_step_stats().unwrap().reused_balance);
+}
+
+#[test]
+#[cfg(feature = "test-support")]
+fn solver_selection_changes_the_integrator_and_recertifies_moving_balance() {
+    let velocity = DVec3::new(0.75, 0.25, 0.);
+    let (mut world, base) = island([BASE, IVec3::X, IVec3::X + STRUT, IVec3::X + TOP], velocity);
+    let (due, _) = accept(
+        &mut world,
+        [brush(base, Action::Dismantle, IVec3::X + STRUT)],
+    );
+    world.advance_before(due).unwrap();
+    world.set_contact_debug(true);
+    let mut fall = 0.;
+    for (tick, steps) in [4, 1, 3].into_iter().enumerate() {
+        match steps {
+            1 => world.set_small_steps(None).unwrap(),
+            3 => world
+                .set_small_steps(Some(SmallStepConfig {
+                    substeps: steps,
+                    ..Default::default()
+                }))
+                .unwrap(),
+            _ => (),
+        }
+        world.step([]).unwrap();
+        fall += 9.81 * DT.powi(2) * (tick as f64 + (steps + 1) as f64 / (2 * steps) as f64);
+        let body = child(&world, base);
+        assert!((body.pose.translation.z + fall).abs() < 1e-12);
+        assert_eq!(body.debug_contacts().unwrap().source_tick, body.tick);
+    }
+    world.advance_before(due + 60).unwrap();
+    assert!(world.small_step_stats().unwrap().reused_balance);
+    assert_eq!(child(&world, base).linear, velocity);
+}
+
+#[test]
+#[cfg(feature = "test-support")]
+fn small_steps_reuses_stationary_reactions_only_until_the_floor_changes() {
+    let (mut world, id) = island(
+        [BASE, IVec3::X, IVec3::X + STRUT, IVec3::X + TOP],
+        DVec3::ZERO,
+    );
+    world
+        .set_small_steps(Some(SmallStepConfig::default()))
+        .unwrap();
+    let (due, _) = accept(&mut world, [brush(id, Action::Dismantle, IVec3::X + STRUT)]);
+    world.advance_before(due + 60).unwrap();
+    let fragment = child(&world, id);
+    let weight = fragment.free_mass.unwrap() * 9.81;
+    for _ in 0..4 {
+        world.step([]).unwrap();
+        let stats = world.small_step_stats().unwrap();
+        assert!(stats.reused_balance && stats.solves == 0);
+        let load: f64 = world
+            .small_step_impulses()
+            .unwrap()
+            .iter()
+            .map(|c| c.normal_impulse)
+            .sum();
+        assert!((load / DT - weight).abs() < 1e-8);
+    }
+    let (due, _) = accept(&mut world, [brush(id, Action::Dismantle, IVec3::X)]);
+    settle(&mut world, due);
+    let released = world.snapshot(fragment.id).unwrap();
+    assert!(!world.small_step_stats().unwrap().reused_balance);
+    assert!(!released.sleeping && world.small_step_impulses().unwrap().is_empty());
+    assert!((released.linear.z + 9.81 * DT).abs() < 1e-12);
+    world.set_small_steps(None).unwrap();
+    assert!(world.small_step_stats().is_none() && world.small_step_impulses().is_none());
+    world.step([]).unwrap();
+    assert!((world.snapshot(fragment.id).unwrap().linear.z + 2. * 9.81 * DT).abs() < 1e-12);
+}
+
 #[test]
 fn balanced_motion_matches_full_solves_until_the_floor_changes() {
     for velocity in [DVec3::ZERO, DVec3::new(0.75, 0.25, 0.)] {

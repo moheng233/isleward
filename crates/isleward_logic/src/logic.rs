@@ -11,6 +11,8 @@ use glam::DQuat;
 use glam::{DVec3, IVec3};
 pub use isleward_ecs::Scope as WorldId;
 use isleward_ecs::{DueIndex, IdSource};
+#[cfg(feature = "test-support")]
+pub use isleward_physics::solver::small_steps::{SmallStepConfig, SmallStepStats};
 pub use isleward_physics::{
     Pose,
     character::{Character, Control, Support, WorkshopControl},

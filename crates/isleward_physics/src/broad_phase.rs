@@ -68,6 +68,42 @@ pub struct Stats {
 enum Motion {
     Segment(f64),
     CharacterPrediction(f64),
+    #[cfg(any(test, feature = "small-steps"))]
+    Neighbourhood {
+        margin: f64,
+        duration: f64,
+    },
+}
+
+#[cfg(any(test, feature = "small-steps"))]
+pub(crate) struct Coverage {
+    radius: f64,
+    remaining: f64,
+}
+
+#[cfg(any(test, feature = "small-steps"))]
+impl Coverage {
+    fn new(body: &Body, local: &LocalTree, margin: f64, duration: f64) -> Self {
+        let radius = local.bounds().map_or(0., |bb| bb.radius(body.mass.center));
+        let mut coverage = Self {
+            radius,
+            remaining: margin,
+        };
+        coverage.remaining += coverage.travel(body, duration);
+        coverage
+    }
+
+    fn travel(&self, b: &Body, dt: f64) -> f64 {
+        (b.linear.abs().max_element() + self.radius * b.angular.length()) * dt
+    }
+
+    pub(crate) fn covers(&self, b: &Body, dt: f64) -> bool {
+        self.travel(b, dt) + crate::precision::RIGID_CONTACT_M <= self.remaining
+    }
+
+    pub(crate) fn advance(&mut self, b: &Body, dt: f64) {
+        self.remaining -= self.travel(b, dt);
+    }
 }
 
 struct Proxy {
@@ -93,6 +129,11 @@ impl Proxy {
         self.sweep = match motion {
             Motion::Segment(dt) => Sweep::new(body, body.linear, dt),
             Motion::CharacterPrediction(dt) => Sweep::prediction(body, dt),
+            #[cfg(any(test, feature = "small-steps"))]
+            Motion::Neighbourhood { margin, duration } => Sweep::neighbourhood(
+                body,
+                Coverage::new(body, &self.local, margin, duration).remaining,
+            ),
         };
         self.root_is_leaf = matches!(motion, Motion::Segment(_)) && body.colliders.len() == 1;
         self.bounds = if self.root_is_leaf {
@@ -360,6 +401,27 @@ impl BroadPhase {
         self.sync(bodies, dt);
         self.find_roots();
         self.expand(LocalTree::surface, !self.spatial_only)
+    }
+
+    #[cfg(any(test, feature = "small-steps"))]
+    pub(crate) fn nearby_pairs(
+        &mut self,
+        bodies: &[Body],
+        distance: f64,
+        duration: f64,
+        coverage: &mut Vec<Coverage>,
+    ) -> &[Pair] {
+        let margin = 0.5 * distance;
+        self.prepare(bodies, Motion::Neighbourhood { margin, duration });
+        coverage.clear();
+        coverage.extend(
+            bodies
+                .iter()
+                .zip(&self.proxies)
+                .map(|(b, p)| Coverage::new(b, &p.local, margin, duration)),
+        );
+        self.find_roots();
+        self.expand(LocalTree::surface, false)
     }
 
     pub(crate) fn for_each_contact_pair(

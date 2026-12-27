@@ -414,13 +414,23 @@ impl Physics {
             .filter(|b| !attached.contains(&b.id))
             .cloned()
             .collect();
-        let (step, mut result) = advance_mixed(
-            &mut self.shafts.ships,
-            &drives,
-            &mut loose,
-            &mut self.broad,
-            self.contact_debug,
-        )
+        let (step, mut result) = if let Some(solver) = &mut self.small_steps {
+            solver.advance_mixed(
+                &mut self.shafts.ships,
+                &drives,
+                &mut loose,
+                &mut self.broad,
+                self.contact_debug,
+            )
+        } else {
+            advance_mixed(
+                &mut self.shafts.ships,
+                &drives,
+                &mut loose,
+                &mut self.broad,
+                self.contact_debug,
+            )
+        }
         .map_err(fail)
         .inspect_err(|e| self.log_failure(Stage::Advance, bodies, e))?;
         for b in loose {

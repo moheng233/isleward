@@ -6,7 +6,7 @@ use isleward_physics::{
     broad_phase::{BroadPhase, LocalTree},
     character::Walk,
     geometry::{Geometry, cell_colliders},
-    solver,
+    solver::{self, small_steps::SmallSteps},
     topology::Topology,
 };
 
@@ -21,7 +21,6 @@ mod tests;
 pub(super) mod tractor;
 pub(super) use scene::Projection;
 
-#[derive(Default)]
 pub(super) struct Physics {
     pub(super) player: Option<Character>,
     pub(super) projection: Arc<Projection>,
@@ -30,12 +29,34 @@ pub(super) struct Physics {
     pub(super) rotors: Arc<rotor::Rotors>,
     shafts: rotor::Shafts,
     broad: BroadPhase,
+    small_steps: Option<Box<SmallSteps>>,
     input: WorkshopControl,
     workshop: Option<movement::Movement>,
     balanced: bool,
     pub(super) contact_debug: bool,
     pub(super) contact_frame: Option<Arc<super::debug::ContactFrame>>,
     pub(super) contact_source_tick: Option<u64>,
+}
+
+impl Default for Physics {
+    fn default() -> Self {
+        Self {
+            player: None,
+            projection: Arc::default(),
+            family_sizes: BTreeMap::new(),
+            tractor: tractor::Tractor::default(),
+            rotors: Arc::default(),
+            shafts: rotor::Shafts::default(),
+            broad: BroadPhase::default(),
+            small_steps: Some(Box::default()),
+            input: WorkshopControl::default(),
+            workshop: None,
+            balanced: false,
+            contact_debug: false,
+            contact_frame: None,
+            contact_source_tick: None,
+        }
+    }
 }
 
 struct AdvanceResult {
@@ -224,41 +245,67 @@ impl Physics {
         if self.balanced
             && let Some(velocity) = motion
         {
+            let delta = velocity * DT;
             for b in bodies.iter_mut() {
-                b.pose.translation += velocity * DT;
+                b.pose.translation += delta;
             }
-            if self.contact_debug && self.contact_frame.is_none() {
+            if delta != DVec3::ZERO
+                && let Some(solver) = &mut self.small_steps
+            {
+                solver.translate_impulses(delta);
+            }
+            let contacts = (self.contact_debug && self.contact_frame.is_none()).then(|| {
+                if let Some(solver) = &self.small_steps {
+                    let mut step = solver.contact_frame(&mut self.broad, bodies, DT);
+                    step.events.clear();
+                    return (step, true);
+                }
                 let mut step = solver::ContactStep::default();
                 (step.final_contacts, step.truncated) = self.broad.debug_cached_contacts(bodies);
-                return Ok(AdvanceResult {
-                    contacts: Some((step, true)),
-                    skipped_motion: Some(velocity),
-                });
-            }
+                (step, true)
+            });
             return Ok(AdvanceResult {
-                contacts: None,
+                contacts,
                 skipped_motion: Some(velocity),
             });
         }
         self.balanced = false;
-        let contacts = if self.contact_debug {
-            Some((self.broad.step_with_contact_debug(bodies, DT)?, false))
-        } else {
-            self.broad.step(bodies, DT)?;
-            None
-        };
+        let contacts = self.solve_bodies(bodies)?;
         if let Some(velocity) = motion {
+            // 按求解器的加法顺序验证匀速位移，不用容差掩盖纠偏或相对运动。
+            let steps = self.small_steps.as_deref().map_or(1, SmallSteps::substeps);
+            let delta = velocity * (DT / steps as f64);
             self.balanced = self.common_motion(bodies) == motion
                 && self.projection.iter().zip(bodies).all(|(before, b)| {
                     let pose = before.body.pose;
                     b.pose.rotation == pose.rotation
-                        && b.pose.translation == pose.translation + velocity * DT
+                        && b.pose.translation == (0..steps).fold(pose.translation, |x, _| x + delta)
                 });
         }
         Ok(AdvanceResult {
             contacts,
             skipped_motion: None,
         })
+    }
+
+    fn solve_bodies(
+        &mut self,
+        bodies: &mut [Body],
+    ) -> Result<Option<(solver::ContactStep, bool)>, String> {
+        if let Some(solver) = &mut self.small_steps {
+            solver.step(&mut self.broad, bodies, DT)?;
+            return Ok(self
+                .contact_debug
+                .then(|| (solver.contact_frame(&mut self.broad, bodies, DT), false)));
+        }
+        if self.contact_debug {
+            return Ok(Some((
+                self.broad.step_with_contact_debug(bodies, DT)?,
+                false,
+            )));
+        }
+        self.broad.step(bodies, DT)?;
+        Ok(None)
     }
 
     pub(super) fn check_input(
@@ -316,6 +363,44 @@ impl Physics {
 }
 
 impl LogicWorld {
+    #[cfg(feature = "test-support")]
+    pub fn set_small_steps(&mut self, config: Option<SmallStepConfig>) -> Result<(), String> {
+        self.physics.small_steps = config.map(SmallSteps::new).transpose()?.map(Box::new);
+        self.physics.balanced = false;
+        self.physics.contact_frame = None;
+        self.physics.contact_source_tick = None;
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn small_step_stats(&self) -> Option<SmallStepStats> {
+        let solver = self.active_small_steps()?;
+        if self
+            .physics
+            .contact_source_tick
+            .is_some_and(|t| t + 1 < self.next_tick)
+        {
+            return Some(SmallStepStats {
+                reused_balance: true,
+                ..Default::default()
+            });
+        }
+        Some(solver.stats())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn small_step_impulses(&self) -> Option<&[solver::ContactDiagnostic]> {
+        self.active_small_steps().map(SmallSteps::impulses)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn active_small_steps(&self) -> Option<&SmallSteps> {
+        self.physics
+            .small_steps
+            .as_deref()
+            .filter(|_| self.physics.shafts.is_empty())
+    }
+
     pub fn set_task_executor(&mut self, executor: bootstarp_tasks::TaskExecutor) {
         self.physics.broad.set_executor(Some(executor));
     }
@@ -508,6 +593,7 @@ impl LogicWorld {
         } else {
             self.physics.advance_shafts(&mut bodies, self.ids.scope())?
         };
+        let grip = grip.map(|applied| applied.restore(&mut bodies));
         if skipped_motion.is_none() {
             self.physics.contact_source_tick = Some(self.next_tick);
         }
@@ -564,7 +650,7 @@ impl LogicWorld {
             {
                 let frame = Arc::make_mut(frame);
                 let delta = velocity * DT;
-                for contact in frame.events.iter_mut().chain(&mut frame.final_contacts) {
+                for contact in &mut frame.final_contacts {
                     contact.point += delta;
                 }
                 frame.tick = self.next_tick;

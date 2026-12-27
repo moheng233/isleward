@@ -5,6 +5,7 @@ edition.workspace = true
 
 [features]
 bench-narrow = []
+small-steps = []
 
 [dependencies]
 bootstarp_tasks = { path = "../bootstarp_tasks" }

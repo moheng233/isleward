@@ -9,6 +9,8 @@ use voxel::{Orientation, Symbol, VoxelModel};
 
 const G: f64 = 9.81;
 const MASS: f64 = 1000. * CELL * CELL * CELL;
+const SUBSTEPS: usize = 4;
+const H: f64 = DT / SUBSTEPS as f64;
 
 fn solid(cells: impl IntoIterator<Item = IVec3>) -> VoxelModel {
     let mut model = VoxelModel::empty();
@@ -47,7 +49,7 @@ struct Errors {
 fn load(
     state: &SpatialSnapshot,
     base: SpatialId,
-    impact: Option<f64>,
+    impact: Option<(usize, f64)>,
     expected: f64,
     errors: &mut Errors,
 ) {
@@ -60,6 +62,7 @@ fn load(
         &frame.final_contacts
     };
     let mut total = DVec3::ZERO;
+    let mut impulses = [DVec3::ZERO; SUBSTEPS];
     for c in contacts {
         let sign = if (c.first, c.second) == (base, state.id) {
             1.
@@ -68,8 +71,15 @@ fn load(
         } else {
             continue;
         };
+        let impulse = sign * (c.normal_impulse * c.normal + c.friction_impulse);
         if c.normal_impulse > 1e-10 {
-            if let Some(time) = impact {
+            if let Some((k, time)) = impact {
+                let i = (c.time / H).floor() as usize;
+                let time = if i == (k - 1) % SUBSTEPS {
+                    time
+                } else {
+                    i as f64 * H
+                };
                 let dt = (c.time - time).abs();
                 assert!(
                     dt < 1e-8,
@@ -78,11 +88,29 @@ fn load(
                     c.time
                 );
                 errors.time = errors.time.max(dt);
+                impulses[i] += impulse;
             } else {
                 assert!(c.supporting);
             }
         }
-        total += sign * (c.normal_impulse * c.normal + c.friction_impulse);
+        total += impulse;
+    }
+    if let Some((k, _)) = impact {
+        let first = (k - 1) % SUBSTEPS;
+        let gravity = expected / (k.div_ceil(SUBSTEPS) * SUBSTEPS) as f64;
+        for (i, j) in impulses.into_iter().enumerate() {
+            let count = if i < first {
+                0
+            } else if i == first {
+                k
+            } else {
+                1
+            };
+            assert!(
+                j.distance(gravity * count as f64 * DVec3::Z) < 1e-8,
+                "substep={i} J={j:?}"
+            );
+        }
     }
     let dj = total.distance(expected * DVec3::Z);
     assert!(
@@ -102,15 +130,16 @@ fn trajectory(
     mass: f64,
     errors: &mut Errors,
 ) {
-    let fall = |n: usize| G * DT * DT * (n * (n + 1)) as f64 / 2.;
-    let hit = (1..).find(|&n| fall(n) >= gap).unwrap();
+    let fall = |k: usize| G * H * H * (k * (k + 1)) as f64 / 2.;
+    let k = (1..).find(|&k| fall(k) >= gap).unwrap();
+    let hit = k.div_ceil(SUBSTEPS);
     for n in 1..=hit + 90 {
         if n > 1 {
             world.step([]).unwrap();
         }
         let floor = world.snapshot(base).unwrap();
         let s = world.snapshot(probe).unwrap();
-        let pos = floor.pose.point(start) - DVec3::Z * fall(n).min(gap);
+        let pos = floor.pose.point(start) - DVec3::Z * fall(n * SUBSTEPS).min(gap);
         let v = floor.linear - DVec3::Z * if n < hit { G * DT * n as f64 } else { 0. };
         let dx = s.pose.translation.distance(pos);
         let dv = s.linear.distance(v);
@@ -134,14 +163,8 @@ fn trajectory(
                         .all(|c| c.normal_impulse <= 1e-10)
             );
         } else if n == hit {
-            let speed = hit as f64 * G * DT;
-            load(
-                &s,
-                base,
-                Some((gap - fall(hit - 1)) / speed),
-                mass * speed,
-                errors,
-            );
+            let t = ((k - 1) % SUBSTEPS) as f64 * H + (gap - fall(k - 1)) / (k as f64 * G * H);
+            load(&s, base, Some((k, t)), mass * hit as f64 * G * DT, errors);
         } else if n == hit + 90 {
             assert!(s.sleeping);
             load(&s, base, None, mass * G * DT, errors);

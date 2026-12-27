@@ -404,8 +404,8 @@ fn detaching_an_eccentric_voxel_preserves_its_grid_and_inherits_the_point_veloci
     let local = (cell.as_dvec3() + DVec3::splat(0.5)) * CELL;
     let point = before.pose.point(local);
     let omega = DVec3::Z * (TAU * 15. / 60.);
-    let expected =
-        VELOCITY + omega.cross(point - before.pose.point(HUB * CELL)) - DVec3::Z * (9.81 * DT);
+    let inherited = VELOCITY + omega.cross(point - before.pose.point(HUB * CELL));
+    let expected = inherited - DVec3::Z * (9.81 * DT);
     let done = world.step([]).unwrap();
     assert!(matches!(done.outcomes.as_slice(), [Outcome::Committed(id, _)] if *id == tx));
     let released = world.snapshot(r.head).unwrap();
@@ -417,7 +417,11 @@ fn detaching_an_eccentric_voxel_preserves_its_grid_and_inherits_the_point_veloci
     near(released.free_mass.unwrap(), 1000. * CELL.powi(3));
     vector(released.linear, expected);
     vector(released.angular, omega);
-    vector(released.pose.point(local), point + expected * DT);
+    let fall = 9.81 * (DT / 4.).powi(2) * (1. + 2. + 3. + 4.);
+    vector(
+        released.pose.point(local),
+        point + inherited * DT - fall * DVec3::Z,
+    );
     assert!(world.step_commands([drive(r, true, -10)]).unwrap().accepted[0].is_err());
     let next = world.snapshot(r.head).unwrap();
     vector(next.linear, expected - DVec3::Z * (9.81 * DT));
@@ -643,7 +647,7 @@ fn loose_payloads_land_on_the_real_disk_and_remain_separate_under_drive() {
                 assert!(s.linear.is_finite() && s.angular.is_finite() && axis.load_n.is_finite());
                 let bottom = s.pose.point(DVec3::new(half, half, 0.));
                 let t = f64::from(tick);
-                let fall = (1. - 0.5 * 9.81 * DT * DT * t * (t + 1.)).max(0.);
+                let fall = (1. - 0.5 * 9.81 * DT * DT * t * (t + 0.25)).max(0.);
                 assert!(
                     (bottom.z - foot.z - fall).abs() <= 1e-5,
                     "{case:?} {bottom:?}"

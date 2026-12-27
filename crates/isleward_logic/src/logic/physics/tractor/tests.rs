@@ -354,3 +354,47 @@ fn splitting_a_captured_structure_invalidates_the_old_grip_before_launch() {
     step(&mut w, 1);
     assert!(w.snapshots().iter().all(|s| s.grip.is_none()));
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_saturated_grip_spreads_only_available_lift_over_gravity_substeps() {
+    for substeps in [None, Some(1), Some(4), Some(7)] {
+        let (mut w, _, _) = fixture(DVec3::ZERO, DVec3::ZERO);
+        w.set_small_steps(substeps.map(|substeps| SmallStepConfig {
+            substeps,
+            ..SmallStepConfig::default()
+        }))
+        .unwrap();
+        let start = BOX + 3. * DVec3::Z;
+        let id = w
+            .spawn_rigid(
+                solid(IVec3::splat(-12), IVec3::splat(11)),
+                Pose {
+                    translation: start,
+                    ..Pose::IDENTITY
+                },
+                DVec3::ZERO,
+            )
+            .unwrap();
+        w.tractor(ray(&w, id));
+        step(&mut w, 1);
+        let held = w.snapshot(id).unwrap();
+        assert!(held.grip.is_some());
+        let gravity = DVec3::NEG_Z * 9.81;
+        let acceleration = gravity + DVec3::Z * (DRIVE.max_force / held.free_mass.unwrap());
+        assert!(acceleration.z < 0.);
+        let n = substeps.unwrap_or(1) as f64;
+        let end = start + acceleration * DT * DT * (n + 1.) / (2. * n);
+        assert!(held.pose.translation.abs_diff_eq(end, 1e-10));
+        assert!(held.linear.abs_diff_eq(acceleration * DT, 1e-10));
+        assert_eq!(w.physics.projection.body(id).unwrap().gravity, gravity);
+        w.tractor(TractorInput::Release);
+        step(&mut w, 1);
+        let released = w.snapshot(id).unwrap();
+        assert!(
+            released
+                .linear
+                .abs_diff_eq(held.linear + gravity * DT, 1e-10)
+        );
+    }
+}

@@ -158,9 +158,11 @@ fn check_fall(mut w: LogicWorld, axis: RotorState, id: SpatialId, z0: f64, mut v
             (r.load_n * DT - load).abs() < 1e-8 + 1e-10 * load,
             "t={t} axis={r:?} j={j:?}"
         );
-        if !impact && z + free.z * DT > TOP.z {
+        // 自由段按四子步积分，扫掠首次触盘的整刻由机构接管。
+        let end_z = z + velocity.z * DT + GRAVITY.z * (5. / 8.) * DT * DT;
+        if !impact && end_z > TOP.z {
             assert!(first.is_infinite());
-            z += free.z * DT;
+            z = end_z;
             assert!((s.pose.translation.z - z).abs() < 1e-8);
         } else if !impact {
             let expected = (TOP.z - z) / free.z;

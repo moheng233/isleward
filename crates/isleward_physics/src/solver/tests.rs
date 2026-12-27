@@ -5,6 +5,7 @@ use std::sync::Arc;
 mod precision;
 mod settling_guards;
 mod sliding;
+mod small_steps;
 
 #[test]
 fn coincident_edges_preserve_all_corners_under_roundoff() {

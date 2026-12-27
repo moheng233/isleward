@@ -117,15 +117,16 @@ fn cut(free: bool, cancel: bool, x: i32, v: DVec3) {
     } else {
         assert_eq!(base, lower);
     }
-    let fall = |n: u32| G * DT.powi(2) * f64::from(n * (n + 1)) / 2.;
-    assert!(fall(9) < CELL && fall(10) > CELL);
+    let h = DT / 4.;
+    let fall = |k: u32| G * h.powi(2) * f64::from(k * (k + 1)) / 2.;
+    assert!(fall(37) < CELL && fall(38) > CELL);
     for n in 1..=90 {
         if n > 1 {
             let r = world.step([]).unwrap();
             assert!(r.outcomes.is_empty() && r.tick == due + u64::from(n - 1));
         }
         let reference = world.snapshot(base).unwrap().pose.translation;
-        let dz = if n < 10 { fall(n) } else { CELL };
+        let dz = if n < 10 { fall(4 * n) } else { CELL };
         let vz = if n < 10 { -G * DT * f64::from(n) } else { 0. };
         for id in [upper, cargo[0], cargo[1]] {
             let s = world.snapshot(id).unwrap();
@@ -157,14 +158,25 @@ fn cut(free: bool, cancel: bool, x: i32, v: DVec3) {
                     || c.normal_impulse <= 1e-10
             }));
         } else if n == 10 {
-            let t = (CELL - fall(9)) / (10. * G * DT);
-            let mut j = 0.;
+            let t = h + (CELL - fall(37)) / (38. * G * h);
+            let times = [t, 2. * h, 3. * h];
+            let mut impulses = [0.; 3];
             for c in &f.events {
                 if [lower, upper].contains(&c.first) && [lower, upper].contains(&c.second) {
-                    assert!((c.time - t).abs() <= 1e-8 / (10. * G * DT));
-                    j += c.normal_impulse;
+                    let i = times
+                        .iter()
+                        .position(|&at| (c.time - at).abs() <= 1e-8 / (10. * G * DT))
+                        .unwrap_or_else(|| panic!("unexpected landing event {c:?}"));
+                    impulses[i] += c.normal_impulse;
                 }
             }
+            for (j, k) in impulses.into_iter().zip([38., 1., 1.]) {
+                assert!(
+                    (j - 11. * unit * G * h * k).abs() <= 1e-8,
+                    "substep J={j} N s"
+                );
+            }
+            let j = impulses.iter().sum::<f64>();
             assert!((j - 110. * weight).abs() <= 1e-8, "landing J={j} N s");
         } else if n == 90 {
             load(&world, lower, upper, 11. * weight);

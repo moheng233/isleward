@@ -19,9 +19,9 @@ impl Drive {
         orientation: DQuat,
         carrier_velocity: DVec3,
         dt: f64,
-    ) {
+    ) -> DVec3 {
         if body.prescribed {
-            return;
+            return DVec3::ZERO;
         }
         let frame = body.pose.rotation;
         let delta = orientation * frame.conjugate();
@@ -40,7 +40,15 @@ impl Drive {
         let rotation_shift = body.project(DVec3::ZERO, dt).point(local_point) - point;
         let speed = ((goal - point) * rate - rotation_shift / dt).clamp_length_max(self.max_speed);
         let dv = (carrier_velocity + speed - body.linear) * gain - body.gravity * dt;
-        body.linear += dv.clamp_length_max(self.max_force * dt / body.mass.kg);
+        let limit = self.max_force * dt / body.mass.kg;
+        let scale = if dv.length_squared() > limit * limit {
+            limit / dv.length()
+        } else {
+            1.
+        };
+        body.linear += dv * scale;
         body.sleeping = false;
+        // 跟踪和抗重力共用一个力限，子步只能分摊实际施加的补偿。
+        -body.gravity * scale
     }
 }

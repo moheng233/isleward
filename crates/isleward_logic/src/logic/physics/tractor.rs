@@ -108,19 +108,28 @@ impl Lock {
         )
     }
 
-    fn resolve<'a>(
-        self,
-        world: &LogicWorld,
-        bodies: &'a mut [Body],
-        player: Character,
-    ) -> Option<&'a mut Body> {
+    fn resolve(self, world: &LogicWorld, bodies: &[Body], player: Character) -> Option<usize> {
         if world.entities.get(&self.target)?.config.revision != self.revision
             || player.support.is_some_and(|s| s.body == self.target.local)
         {
             return None;
         }
-        let body = bodies.iter_mut().find(|b| b.id == self.target.local)?;
-        (!body.prescribed && self.visible(world, player.eye(), body)).then_some(body)
+        let slot = bodies.iter().position(|b| b.id == self.target.local)?;
+        let body = &bodies[slot];
+        (!body.prescribed && self.visible(world, player.eye(), body)).then_some(slot)
+    }
+}
+
+pub(super) struct Applied {
+    lock: Lock,
+    slot: usize,
+    gravity: DVec3,
+}
+
+impl Applied {
+    pub(super) fn restore(self, bodies: &mut [Body]) -> Lock {
+        bodies[self.slot].gravity = self.gravity;
+        self.lock
     }
 }
 
@@ -169,7 +178,7 @@ impl Tractor {
             .is_some_and(|(player, body)| lock.visible(world, player.eye(), body))
     }
 
-    pub(super) fn apply(&self, world: &LogicWorld, bodies: &mut [Body]) -> Option<Lock> {
+    pub(super) fn apply(&self, world: &LogicWorld, bodies: &mut [Body]) -> Option<Applied> {
         let player = world.player()?;
         let eye = player.eye();
         let mut active = self.active;
@@ -194,7 +203,7 @@ impl Tractor {
                 }
                 TractorInput::Release => active = None,
                 TractorInput::Launch { direction } => {
-                    let Some(body) = active
+                    let Some(slot) = active
                         .take()
                         .and_then(|lock| lock.resolve(world, bodies, player))
                     else {
@@ -203,14 +212,17 @@ impl Tractor {
                     let Some(direction) = direction.try_normalize() else {
                         continue;
                     };
+                    let body = &mut bodies[slot];
                     body.linear += direction * THROW_SPEED.min(THROW_IMPULSE / body.mass.kg);
                     body.sleeping = false;
                 }
             }
         }
         let lock = active?;
-        let body = lock.resolve(world, bodies, player)?;
-        DRIVE.track(
+        let slot = lock.resolve(world, bodies, player)?;
+        let body = &mut bodies[slot];
+        let gravity = body.gravity;
+        let compensation = DRIVE.track(
             body,
             lock.grip.local_point,
             eye + lock.direction * lock.grip.distance,
@@ -218,7 +230,22 @@ impl Tractor {
             player.velocity,
             DT,
         );
-        Some(lock)
+        if !world.physics.rotors.connected(lock.target)
+            && world
+                .physics
+                .small_steps
+                .as_ref()
+                .is_some_and(|s| s.substeps() > 1)
+        {
+            // 预付整刻的抗重力会在第一子步产生额外上升速度。
+            body.linear -= compensation * DT;
+            body.gravity += compensation;
+        }
+        Some(Applied {
+            lock,
+            slot,
+            gravity,
+        })
     }
 
     pub(super) fn finish(&mut self, grip: Option<Lock>, actor: Option<Character>) {

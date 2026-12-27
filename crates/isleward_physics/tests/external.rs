@@ -438,6 +438,97 @@ fn spinning_cargo_in_the_gap_between_blades_keeps_its_ordinary_free_flight() {
 }
 
 #[test]
+#[cfg(feature = "small-steps")]
+fn joining_two_crates_does_not_reapply_gravity_to_remote_cargo() {
+    let mut b = hub(1, O, false);
+    b.linear = 6. * X;
+    let tube = Collider::cuboid(0.5 * X - 0.25 * (Y + Z), 2. * X + 0.25 * (Y + Z));
+    let mut ships = [rotor(b, X, vec![tube], 0., 0.)];
+    let p = 2.25 + 6. * DT / 4.;
+    let q = p + 0.5 + 3. * DT / 2.;
+    let mut cargo =
+        [(3, p), (4, q), (5, 50.)].map(|(id, x)| body(id, x * X, DVec3::splat(0.25), 12., false));
+    cargo[2].gravity = -9.81 * Z;
+    let mut solver = isleward_physics::solver::small_steps::SmallSteps::default();
+    let mut broad = BroadPhase::default();
+    for tick in 1..=4 {
+        begin(&mut ships);
+        let (step, trace) = solver
+            .advance_mixed(
+                &mut ships,
+                &[(2, OFF)],
+                &mut cargo,
+                &mut broad,
+                tick % 2 == 1,
+            )
+            .unwrap();
+        assert!(solver.impulses().is_empty() && trace.events.is_empty());
+        near(step.impact_j, if tick == 1 { 144. } else { 0. });
+        for item in &cargo[..2] {
+            vector(item.linear, 2. * X);
+        }
+        let n = 4. * f64::from(tick);
+        let h = DT / 4.;
+        vector(cargo[2].linear, -9.81 * h * n * Z);
+        vector(
+            cargo[2].center(),
+            50. * X - 9.81 * h * h * n * (n + 1.) * 0.5 * Z,
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "small-steps")]
+fn joining_the_rotor_only_corrects_overlap_left_by_the_previous_step() {
+    use isleward_physics::solver::{revolute::Error, small_steps::SmallSteps};
+    let deck = body(1, -0.25 * Z, DVec3::new(3., 3., 0.25), 1000., true);
+    let arm = Collider::cuboid(X - Y * 0.3 + Z * 0.30, X * 1.5 + Y * 0.3 + Z * 0.70);
+    let mut ships = [rotor(deck, Z, vec![arm], 0., 0.)];
+    let mut cargo = [body(
+        3,
+        0.65 * X + 0.2498 * Z,
+        DVec3::splat(0.25),
+        12.,
+        false,
+    )];
+    cargo[0].linear = 4. * X;
+    let mut solver = SmallSteps::default();
+    let mut broad = BroadPhase::default();
+    begin(&mut ships);
+    let (first, _) = solver
+        .advance_mixed(&mut ships, &[(2, OFF)], &mut cargo, &mut broad, false)
+        .unwrap();
+    assert!(first.roots.iter().all(|r| r.id != 3));
+    assert!((0.2498..0.25).contains(&cargo[0].center().z));
+    begin(&mut ships);
+    let pose = cargo[0].pose;
+    let rejected =
+        SmallSteps::default().advance_mixed(&mut ships, &[(2, OFF)], &mut cargo, &mut broad, false);
+    assert!(matches!(rejected, Err(Error::Interference)));
+    assert_eq!(cargo[0].pose, pose);
+    let mut moved = cargo.clone();
+    moved[0].pose.translation.y += 0.0001;
+    let mut edited = cargo.clone();
+    std::sync::Arc::make_mut(&mut edited[0].colliders)[0].max.y += 0.0001;
+    for mut changed in [moved, edited] {
+        let pose = changed[0].pose;
+        let rejected =
+            solver.advance_mixed(&mut ships, &[(2, OFF)], &mut changed, &mut broad, false);
+        assert!(matches!(rejected, Err(Error::Interference)));
+        assert_eq!(changed[0].pose, pose);
+    }
+    let (hit, _) = solver
+        .advance_mixed(&mut ships, &[(2, OFF)], &mut cargo, &mut broad, false)
+        .unwrap();
+    assert!(
+        hit.contacts
+            .iter()
+            .any(|c| c.first == 2 && c.second == 3 && c.normal_impulse > 0.)
+    );
+    assert!(cargo[0].center().z >= 0.25 - 1e-9);
+}
+
+#[test]
 fn centered_loose_cargo_spins_up_by_friction_and_never_becomes_welded() {
     for speed in [0., 0.01, 3., -3.] {
         let plate = Collider::cuboid(-X - Y + 0.4 * Z, X + Y + 0.5 * Z);

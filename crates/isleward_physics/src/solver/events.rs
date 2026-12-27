@@ -1,6 +1,6 @@
 use super::{
-    Aabb, Body, BroadPhase, LocalTree, Pair, Pose, Report, Shape, integrate, safe_interval,
-    separation,
+    Aabb, Body, BroadPhase, Collider, LocalTree, Pair, Pose, Report, Shape, integrate,
+    safe_interval, separation,
 };
 use glam::DVec3;
 
@@ -52,6 +52,15 @@ fn separated_until(broad: &BroadPhase, bodies: &[Body], p: Pair, start: f64, rea
 }
 
 impl Events {
+    #[cfg(any(test, feature = "small-steps"))]
+    pub(super) fn restart_substep(&mut self) {
+        // 保留整刻扫掠范围供机构合组，子步内的改轨与到达时刻不能跨步复用。
+        self.active.clear();
+        self.pending.clear();
+        self.origins.clear();
+        self.arrivals.clear();
+    }
+
     pub(super) fn record(&mut self, broad: &BroadPhase, bodies: &[Body], dt: f64) {
         if self.paths.is_empty() {
             return;
@@ -101,6 +110,13 @@ impl Events {
         }
     }
 
+    #[cfg(any(test, feature = "small-steps"))]
+    pub(super) fn arrivals_at(&self, time: f64) -> impl Iterator<Item = Pair> {
+        self.pending
+            .iter()
+            .filter_map(move |&(p, t)| (t == time).then_some(p))
+    }
+
     pub(super) fn active_since(&self, i: usize, last: bool) -> Option<f64> {
         (last || self.active[i]).then(|| self.origins.get(i).map_or(0., |origin| origin.1))
     }
@@ -113,6 +129,26 @@ impl Events {
         end: f64,
         report: &mut Report<'_>,
     ) -> Result<f64, String> {
+        self.advance_with(
+            broad,
+            bodies,
+            time..end,
+            report,
+            None,
+            |_, a, ca, b, cb, h, _| safe_interval(a, ca, b, cb, h),
+        )
+    }
+
+    pub(super) fn advance_with(
+        &mut self,
+        broad: &mut BroadPhase,
+        bodies: &mut [Body],
+        span: std::ops::Range<f64>,
+        report: &mut Report<'_>,
+        candidates: Option<&[(Pair, DVec3)]>,
+        mut interval: impl FnMut(Pair, &Body, &Collider, &Body, &Collider, f64, DVec3) -> f64,
+    ) -> Result<f64, String> {
+        let (time, end) = (span.start, span.end);
         if time == 0.
             && matches!(report, Report::Off)
             && bodies
@@ -130,13 +166,15 @@ impl Events {
         let remaining = end - time;
         let mut valid = true;
         let retained = self.pending.len();
-        let mut sweep = |p: Pair, left: &LocalTree, right: &LocalTree| {
-            let safe = safe_interval(
+        let mut sweep = |p: Pair, left: &LocalTree, right: &LocalTree, axis| {
+            let safe = interval(
+                p,
                 &bodies[p.a],
                 &left.colliders()[p.ca],
                 &bodies[p.b],
                 &right.colliders()[p.cb],
                 remaining,
+                axis,
             );
             if !safe.is_finite() || time + safe <= time {
                 valid = false;
@@ -144,12 +182,23 @@ impl Events {
                 self.pending.push((p, time + safe));
             }
         };
-        if self.active.is_empty() {
-            broad.for_each_contact_pair(bodies, remaining, sweep);
+        if let Some(pairs) = candidates {
+            for &(p, axis) in pairs {
+                if changed(p) {
+                    sweep(
+                        p,
+                        broad.local(p.a).surface(),
+                        broad.local(p.b).surface(),
+                        axis,
+                    );
+                }
+            }
+        } else if self.active.is_empty() {
+            broad.for_each_contact_pair(bodies, remaining, |p, l, r| sweep(p, l, r, DVec3::ZERO));
         } else {
             broad.sync(bodies, remaining);
             broad.visit_active(&mut self.active, |p, left, right| {
-                sweep(p, left, right);
+                sweep(p, left, right, DVec3::ZERO);
                 false
             });
             self.pending[retained..].sort_unstable_by_key(|&(pair, _)| pair);

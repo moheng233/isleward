@@ -1,6 +1,6 @@
 use super::{
     Body, BroadPhase, CORRECTION_RESIDUAL_M, Constraint, DVec3, FRICTION, PENETRATION_M, Pair,
-    SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, SolverBody, SupportCache,
+    SOLVER_DELTA_MPS, SOLVER_ITERATIONS, SUPPORT_IMPULSE_NS, SolverBody,
     audit::{Attempt, AttemptKind, Substep},
     support::{Chains, still_relative_to},
 };
@@ -370,11 +370,11 @@ fn restore(
     bodies: &[Body],
     state: &[SolverBody],
     delta: &mut [Change],
-    history: &mut SupportCache,
+    mut load: impl FnMut(&mut Constraint) -> bool,
 ) -> bool {
     for &i in group {
         let c = &mut contacts[i];
-        if !history.take(c, bodies) {
+        if !load(c) {
             return false;
         }
         let j = c.j * c.normal + c.friction;
@@ -551,6 +551,75 @@ fn gravity_seed(
     true
 }
 
+#[cfg(any(test, feature = "small-steps"))]
+#[derive(Default)]
+pub(super) struct Axial {
+    delta: Vec<Change>,
+    rows: Vec<Row>,
+}
+
+#[cfg(any(test, feature = "small-steps"))]
+impl Axial {
+    pub(super) fn solve(
+        &mut self,
+        group: &[usize],
+        contacts: &mut [Constraint],
+        bodies: &mut [Body],
+        state: &[SolverBody],
+        initial: Option<&BroadPhase>,
+        chains: &mut Chains,
+    ) -> Option<usize> {
+        if group.iter().any(|&i| {
+            let p = contacts[i].pair;
+            bodies[p.a].angular != DVec3::ZERO || bodies[p.b].angular != DVec3::ZERO
+        }) {
+            return None;
+        }
+        let Self { delta, rows } = self;
+        delta.resize(bodies.len(), Change::default());
+        if initial.is_some() && group.iter().all(|&i| contacts[i].steady) {
+            let mut warm = 0;
+            for &i in group {
+                let c = &contacts[i];
+                warm += usize::from(c.j > 0.);
+                delta[c.pair.a] = Change::default();
+                delta[c.pair.b] = Change::default();
+            }
+            if warm != 0 && restore(group, contacts, bodies, state, delta, |_| true) {
+                commit(
+                    group,
+                    contacts,
+                    bodies,
+                    Update::Delta(delta),
+                    initial,
+                    chains,
+                );
+                return Some(warm);
+            }
+        }
+        rows.clear();
+        rows.extend(group.iter().map(|&i| {
+            let c = &contacts[i];
+            let relative = bodies[c.pair.a].linear - bodies[c.pair.b].linear;
+            Row::new(c, bodies, relative.dot(c.normal))
+        }));
+        let motion = transfer::solve(rows, bodies, state, delta)?;
+        for (&i, row) in group.iter().zip(rows) {
+            contacts[i].j = row.impulse;
+            contacts[i].friction = DVec3::ZERO;
+        }
+        commit(
+            group,
+            contacts,
+            bodies,
+            Update::Transfer(motion),
+            initial,
+            chains,
+        );
+        Some(0)
+    }
+}
+
 pub(super) fn seed(
     contacts: &mut [Constraint],
     bodies: &mut [Body],
@@ -589,14 +658,9 @@ pub(super) fn seed(
             }
             if attempted(
                 AttemptKind::Warm,
-                restore(
-                    group,
-                    contacts,
-                    bodies,
-                    state,
-                    &mut delta,
-                    &mut broad.supports,
-                ),
+                restore(group, contacts, bodies, state, &mut delta, |c| {
+                    broad.supports.take(c, bodies)
+                }),
             ) {
                 warm += group.len();
                 commit(

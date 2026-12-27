@@ -21,6 +21,8 @@ mod events;
 mod friction;
 pub mod revolute;
 mod settling;
+#[cfg(any(test, feature = "small-steps"))]
+pub mod small_steps;
 mod support;
 #[cfg(test)]
 mod tests;
@@ -289,10 +291,10 @@ fn patch_transition(
     mut end: f64,
     spin: f64,
     curvature: impl Fn(DVec3) -> f64,
+    budget: f64,
 ) -> f64 {
     let n = start.normal;
     let accel = curvature(n);
-    let budget = crate::precision::CONTACT_ARC_M;
     // 同角速度时，随体轴上的局部投影不变，只需界定两质心之差在转轴上的投影。
     let w = left.body.angular;
     if w == right.body.angular {
@@ -331,6 +333,38 @@ fn patch_transition(
         if end == 0. {
             return end;
         }
+    }
+}
+
+// 既有接触已解法向速度，转动会改变支撑面，不能沿用到整个余程。
+fn feature_transition(
+    left: &Sweep<'_>,
+    right: &Sweep<'_>,
+    plane: &contact::Plane,
+    spin: f64,
+    horizon: f64,
+) -> f64 {
+    if spin <= CCD_ORBITAL_MPS {
+        return horizon;
+    }
+    let (a, ca, b, cb) = (left.body, left.leaf, right.body, right.leaf);
+    let feature = (ca.max - ca.min).min(cb.max - cb.min).min_element();
+    let limit = horizon.min(feature * 0.125 / spin);
+    let n = plane.normal;
+    let limit = match plane.source {
+        AxisSource::FirstFace => edge_transition(b, cb, a, n, None, limit),
+        AxisSource::SecondFace => edge_transition(a, ca, b, n, None, limit),
+        AxisSource::Edges(ea, eb) => {
+            let limit = edge_transition(a, ca, b, n, Some((ea, eb)), limit);
+            edge_transition(b, cb, a, n, Some((eb, ea)), limit)
+        }
+    };
+    if a.prescribed {
+        vertex_transition(left, &left.at(0.), right, n, limit)
+    } else if b.prescribed {
+        vertex_transition(right, &right.at(0.), left, -n, limit)
+    } else {
+        limit
     }
 }
 
@@ -379,26 +413,16 @@ fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64)
             if spin <= CCD_ORBITAL_MPS {
                 return horizon;
             }
-            // 既有接触已解法向速度，转动会改变支撑面，不能沿用到整个余程。
-            let feature = (ca.max - ca.min).min(cb.max - cb.min).min_element();
-            let limit = horizon.min(feature * 0.125 / spin);
-            let n = plane.normal;
-            let limit = match plane.source {
-                AxisSource::FirstFace => edge_transition(b, cb, a, n, None, limit),
-                AxisSource::SecondFace => edge_transition(a, ca, b, n, None, limit),
-                AxisSource::Edges(ea, eb) => {
-                    let limit = edge_transition(a, ca, b, n, Some((ea, eb)), limit);
-                    edge_transition(b, cb, a, n, Some((eb, ea)), limit)
-                }
-            };
-            let limit = if a.prescribed {
-                vertex_transition(&left, &left.at(0.), &right, n, limit)
-            } else if b.prescribed {
-                vertex_transition(&right, &right.at(0.), &left, -n, limit)
-            } else {
-                limit
-            };
-            return patch_transition(&left, &right, plane, limit, spin, curvature);
+            let limit = feature_transition(&left, &right, &plane, spin, horizon);
+            return patch_transition(
+                &left,
+                &right,
+                plane,
+                limit,
+                spin,
+                curvature,
+                crate::precision::CONTACT_ARC_M,
+            );
         }
         let closing = relative.dot(plane.normal) + spin;
         if closing <= 0. {
@@ -696,16 +720,17 @@ fn collect_patch(
     initial_dt: Option<f64>,
     contacts: &mut Vec<Constraint>,
     patch: impl FnOnce(&Shape<'_>, &Shape<'_>, &contact::Plane) -> Vec<contact::ContactPoint>,
-) {
+) -> Option<Constraint> {
     let a = &bodies[pair.a];
     let b = &bodies[pair.b];
     let sa = Shape::new(a.pose, &left.colliders()[pair.ca]);
     let sb = Shape::new(b.pose, &right.colliders()[pair.cb]);
     let plane = contact::contact_plane(&sa, &sb, a.linear - b.linear);
     if plane.gap > RIGID_CONTACT_M {
-        return;
+        return None;
     }
     let start = contacts.len();
+    let mut buried = None;
     for contact::ContactPoint { point, depth } in patch(&sa, &sb, &plane) {
         let c = Constraint {
             pair,
@@ -716,9 +741,14 @@ fn collect_patch(
             friction: DVec3::ZERO,
             steady: initial_dt.is_some_and(|dt| support::was_still(a, b, point, dt)),
         };
-        if !c.internal(bodies, left, right) {
+        if c.internal(bodies, left, right) {
+            buried = Some(c);
+        } else {
             contacts.push(c);
         }
+    }
+    if contacts.len() == start {
+        return buried;
     }
     // 同面冗余压力下，优先解滑速最大的点；不能让裁剪平面的世界坐标基决定摩擦分配。
     if (a.angular - b.angular).dot(plane.normal).abs() > 0. {
@@ -728,6 +758,7 @@ fn collect_patch(
         };
         contacts[start..].sort_by(|x, y| slip(y).total_cmp(&slip(x)));
     }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -776,10 +807,20 @@ fn collect_connected(
     active: &mut [bool],
     contacts: &mut Vec<Constraint>,
 ) {
+    collect_connected_with(broad, bodies, active, contacts, pair_contacts);
+}
+
+fn collect_connected_with(
+    broad: &mut BroadPhase,
+    bodies: &[Body],
+    active: &mut [bool],
+    contacts: &mut Vec<Constraint>,
+    collect: impl Fn(&[Body], Pair, &LocalTree, &LocalTree, Option<f64>, &mut Vec<Constraint>),
+) {
     contacts.clear();
     broad.visit_active(active, |pair, left, right| {
         let before = contacts.len();
-        pair_contacts(bodies, pair, left, right, None, contacts);
+        collect(bodies, pair, left, right, None, contacts);
         contacts.len() != before
     });
     // 同一叶对内部仍按滑速排序，联立求解保持全场收集时的行序。
@@ -1029,15 +1070,7 @@ fn advance(
     advance_tracking(broad, bodies, dt, report, &mut events::Events::default())
 }
 
-fn advance_tracking(
-    broad: &mut BroadPhase,
-    bodies: &mut [Body],
-    dt: f64,
-    mut report: Report<'_>,
-    events: &mut events::Events,
-) -> Result<(), String> {
-    broad.step_stats = Default::default();
-    broad.islands = Default::default();
+fn validate_step(bodies: &[Body], dt: f64) -> Result<(), String> {
     if !dt.is_finite() || dt < 0. {
         return Err("invalid physics step duration".into());
     }
@@ -1059,6 +1092,19 @@ fn advance_tracking(
             return Err(format!("invalid rigid body {}", b.id));
         }
     }
+    Ok(())
+}
+
+fn advance_tracking(
+    broad: &mut BroadPhase,
+    bodies: &mut [Body],
+    dt: f64,
+    mut report: Report<'_>,
+    events: &mut events::Events,
+) -> Result<(), String> {
+    broad.step_stats = Default::default();
+    broad.islands = Default::default();
+    validate_step(bodies, dt)?;
     if dt == 0. {
         return Ok(());
     }

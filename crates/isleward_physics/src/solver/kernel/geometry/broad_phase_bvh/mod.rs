@@ -8,14 +8,21 @@ use parry3d_f64::utils::hashmap::HashMap;
 
 mod update;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Default, Clone)]
 pub struct BroadPhaseBvh {
     pub(crate) tree: Bvh,
 
     workspace: BvhWorkspace,
 
-    pairs: HashMap<(ColliderHandle, ColliderHandle), u32>,
+    pairs: HashMap<(ColliderHandle, ColliderHandle), [u32; 2]>,
     pair_adjacency: Coarena<Vec<ColliderHandle>>,
+    #[cfg(test)]
+    adjacency_probes: usize,
+    #[cfg(test)]
+    backfill_probes: usize,
 
     updated_colliders: Vec<ColliderHandle>,
 

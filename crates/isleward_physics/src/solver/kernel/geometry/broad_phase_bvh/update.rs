@@ -28,10 +28,14 @@ impl BroadPhaseBvh {
             super::run_bvh_optimize(&mut self.tree, &mut self.workspace);
         }
 
-        // Removals must be handled first, in case another collider in
-        // `modified_colliders` shares the same index.
+        // 同槽新代写入邻接前摘下旧表。窄相自行处理删体，旧边不发删除事件。
+        self.stale_pairs.clear();
         for handle in removed_colliders {
             self.tree.remove(handle.into_raw_parts().0);
+            if let Some(others) = self.pair_adjacency.remove(handle.0, Vec::new()) {
+                self.stale_pairs
+                    .extend(others.into_iter().map(|other| (*handle, other, false)));
+            }
         }
 
         let first_pass = self.tree.is_empty();
@@ -351,14 +355,15 @@ impl BroadPhaseBvh {
             };
 
             for (handle1, handle2) in new_pairs {
-                let prev = self.pairs.insert((handle1, handle2), self.frame_index);
+                let (left, right) =
+                    self.pair_adjacency
+                        .ensure_pair_exists(handle1.0, handle2.0, Vec::new());
+                let positions = [left.len(), right.len()]
+                    .map(|len| u32::try_from(len).expect("宽相邻接位置溢出"));
+                let prev = self.pairs.insert((handle1, handle2), positions);
                 debug_assert!(prev.is_none());
-                self.pair_adjacency
-                    .ensure_element_exist(handle1.0, Vec::new())
-                    .push(handle2);
-                self.pair_adjacency
-                    .ensure_element_exist(handle2.0, Vec::new())
-                    .push(handle1);
+                left.push(handle2);
+                right.push(handle1);
                 events.push(BroadPhasePairEvent::AddPair(ColliderPair::new(
                     handle1, handle2,
                 )));
@@ -379,19 +384,6 @@ impl BroadPhaseBvh {
         // updated by the sequential pair collector: a map write the parallel collector
         // cannot do, and part of the serialized broad-phase state. One scan for every
         // build is both simpler and what the parallel build already did.)
-        self.stale_pairs.clear();
-
-        // Pairs involving a removed collider are always dropped (without emitting an
-        // event, matching the behavior of the narrow-phase which handles removed
-        // colliders on its own).
-        for handle in removed_colliders {
-            if let Some(mut others) = self.pair_adjacency.remove(handle.0, Vec::new()) {
-                for other in others.drain(..) {
-                    self.stale_pairs.push((*handle, other, false));
-                }
-            }
-        }
-
         // Adjacency scan: pure read-only lookups, stale candidates flattened in `updated_colliders`
         // order (deterministic). No map probe: adjacency membership implies map membership, and the
         // sequential application tolerates duplicates via `pairs.remove`. No timestamp fast-path —
@@ -510,19 +502,43 @@ impl BroadPhaseBvh {
 
             // The `remove` check also deduplicates: the same pair can be pushed twice
             // if both its colliders changed this frame.
-            if crate::solver::kernel::utils::hashmap_remove(&mut self.pairs, &(h0, h1)).is_some() {
-                for (ha, hb) in [(h0, h1), (h1, h0)] {
-                    if let Some(others) = self.pair_adjacency.get_mut(ha.0)
-                        && let Some(pos) = others.iter().position(|h| *h == hb)
-                    {
-                        others.swap_remove(pos);
-                    }
-                }
-
-                if emit_event {
-                    events.push(BroadPhasePairEvent::DeletePair(ColliderPair::new(h0, h1)));
-                }
+            let Some([left, right]) =
+                crate::solver::kernel::utils::hashmap_remove(&mut self.pairs, &(h0, h1))
+            else {
+                continue;
+            };
+            self.unlink_endpoint(h0, h1, left);
+            self.unlink_endpoint(h1, h0, right);
+            if emit_event {
+                events.push(BroadPhasePairEvent::DeletePair(ColliderPair::new(h0, h1)));
             }
         }
+    }
+
+    fn unlink_endpoint(&mut self, owner: ColliderHandle, other: ColliderHandle, position: u32) {
+        let Some(neighbors) = self.pair_adjacency.get_mut(owner.0) else {
+            return;
+        };
+        let index = usize::try_from(position).expect("宽相邻接位置超出地址范围");
+        #[cfg(test)]
+        {
+            self.adjacency_probes += 1;
+        }
+        let removed = neighbors.swap_remove(index);
+        debug_assert_eq!(removed, other);
+        let Some(&moved) = neighbors.get(index) else {
+            return;
+        };
+        let (key, side) = if owner.0 < moved.0 {
+            ((owner, moved), 0)
+        } else {
+            ((moved, owner), 1)
+        };
+        #[cfg(test)]
+        {
+            self.adjacency_probes += 1;
+            self.backfill_probes += 1;
+        }
+        self.pairs.get_mut(&key).expect("换入邻接缺少宽相对")[side] = position;
     }
 }

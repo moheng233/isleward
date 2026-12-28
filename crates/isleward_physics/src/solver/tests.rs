@@ -10,7 +10,7 @@ mod small_steps;
 
 mod backend;
 
-use super::rapier::safe_interval;
+use super::simulation::safe_interval;
 use crate::{
     broad_phase::Pair,
     precision::{REPORT_IMPULSE_NS, RIGID_CONTACT_M},

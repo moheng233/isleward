@@ -393,3 +393,80 @@ fn a_sliding_crate_on_a_turning_plate_retains_the_microslip_direction() {
         cargo.linear
     );
 }
+
+#[test]
+fn parallel_joint_batches_keep_each_motors_impulse_across_reuse() {
+    use bootstarp_tasks::{TaskLimits, TaskScheduler};
+
+    let scheduler = TaskScheduler::new(TaskLimits {
+        workers: 3,
+        background_workers: 0,
+        ..TaskLimits::default()
+    })
+    .unwrap();
+    let mut broad = BroadPhase::default();
+    broad.set_executor(Some(scheduler.executor()));
+    let mount = |i: u64, tick| {
+        let id = 2 * i + 1;
+        let mut root = base(true);
+        root.id = id;
+        root.pose.translation = X * (4. * i as f64);
+        let mut axis = joint(Z);
+        axis.mount.base_id = id;
+        axis.link.id = id + 1;
+        if i % 2 == 0 {
+            axis.mount.limits = Some([-1.5, 1.5]);
+        }
+        let rig = Articulation::new(id, vec![axis]).unwrap();
+        let stamp = Stamp { id, tick, ..STAMP };
+        let initial = State {
+            angle: 0.,
+            speed: 0.,
+        };
+        Ship::mounted(root, rig, stamp, &[(id + 1, initial)]).unwrap()
+    };
+    let mut ships: Vec<_> = (0..257).map(|i| mount(i, 0)).collect();
+    for tick in 0..6 {
+        if tick == 2 {
+            ships.retain(|s| s.stamp().id % 5 != 0);
+        }
+        if tick == 3 {
+            ships.extend((257..310).map(|i| mount(i, tick)));
+        }
+        ships.reverse();
+        let mut previous = BTreeMap::new();
+        let mut drives = Vec::new();
+        for ship in &mut ships {
+            ship.begin(ship.stamp()).unwrap();
+            let disk = &ship.members()[0];
+            let drive = match (disk.id / 2 + tick / 2) % 3 {
+                0 => Drive {
+                    target_speed: 8.,
+                    available_j: 20.,
+                },
+                1 => Drive {
+                    target_speed: -8.,
+                    available_j: 20.,
+                },
+                _ => OFF,
+            };
+            previous.insert(disk.id, (disk.angular.z, drive));
+            drives.push((disk.id, drive));
+        }
+        let (out, _) = advance_mixed(&mut ships, &drives, &mut [], &mut broad, false).unwrap();
+        assert_eq!(broad.solver.as_ref().unwrap().stats().pool_threads, 3);
+        assert!(out.limits.is_empty() && out.contacts.is_empty());
+        for axis in out.axes {
+            let (initial, drive) = previous.remove(&axis.member.id).unwrap();
+            let delta = axis.member.mass.inertia.z_axis.z * (axis.member.angular.z - initial);
+            assert!((axis.motor_impulse - delta).abs() < 1e-10);
+            assert!((axis.bearing.angular.z + delta).abs() < 1e-10);
+            if drive.available_j == 0. {
+                assert_eq!((axis.motor_impulse, axis.consumed_j), (0., 0.));
+            } else {
+                assert!(drive.target_speed * delta > 0. && axis.consumed_j > 0.);
+            }
+        }
+        assert!(previous.is_empty());
+    }
+}

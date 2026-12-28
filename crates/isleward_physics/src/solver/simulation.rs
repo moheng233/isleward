@@ -1,10 +1,11 @@
+use super::kernel as r;
 use super::{
     Body, Collider, ContactDiagnostic, FRICTION, Pose, Report,
     small_steps::{SmallStepConfig, SmallStepStats},
 };
 use crate::{Mass, precision::OVERLAP_M};
 use glam::{DQuat, DVec3};
-use rapier3d_f64::{parry::query, prelude as r};
+use parry3d_f64::query;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -112,17 +113,19 @@ pub(super) fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, ho
         .map_or(horizon, |hit| hit.time_of_impact)
 }
 
-type Handles = BTreeMap<u64, r::RigidBodyHandle>;
-
 pub(super) fn slot(body: &r::RigidBody) -> usize {
-    (body.user_data >> 64) as usize
+    body.slot
 }
 
 pub(super) trait JointDriver: Send + r::PhysicsHooks {
     fn filters_contacts(&self, slot: usize) -> bool;
-    fn prepare(&mut self, world: &mut r::PhysicsWorld, handles: &Handles) -> Result<(), String>;
-    fn before_step(&mut self, world: &mut r::PhysicsWorld, dt: f64);
-    fn after_step(&mut self, world: &r::PhysicsWorld, dt: f64, impulses: &[ContactDiagnostic]);
+    fn prepare(
+        &mut self,
+        world: &mut r::State,
+        handles: &[r::RigidBodyHandle],
+    ) -> Result<(), String>;
+    fn before_step(&mut self, world: &mut r::State, dt: f64);
+    fn after_step(&mut self, world: &r::State, dt: f64, impulses: &[ContactDiagnostic]);
 }
 
 impl JointDriver for () {
@@ -130,22 +133,23 @@ impl JointDriver for () {
         false
     }
 
-    fn prepare(&mut self, world: &mut r::PhysicsWorld, _: &Handles) -> Result<(), String> {
+    fn prepare(&mut self, world: &mut r::State, _: &[r::RigidBodyHandle]) -> Result<(), String> {
         if !world.impulse_joints.is_empty() {
-            let stale: Vec<_> = world.impulse_joints().map(|(h, _)| h).collect();
+            let stale: Vec<_> = world.impulse_joints.iter().map(|(h, _)| h).collect();
             for h in stale {
-                world.remove_impulse_joint(h);
+                world.impulse_joints.remove(h, true);
             }
         }
         Ok(())
     }
 
-    fn before_step(&mut self, _: &mut r::PhysicsWorld, _: f64) {}
-    fn after_step(&mut self, _: &r::PhysicsWorld, _: f64, _: &[ContactDiagnostic]) {}
+    fn before_step(&mut self, _: &mut r::State, _: f64) {}
+    fn after_step(&mut self, _: &r::State, _: f64, _: &[ContactDiagnostic]) {}
 }
 
 struct Binding {
     handle: r::RigidBodyHandle,
+    seen: bool,
     geometry: Arc<[Collider]>,
     filtered: bool,
     mass: Mass,
@@ -153,9 +157,9 @@ struct Binding {
 }
 
 pub(super) struct Simulation {
-    world: r::PhysicsWorld,
+    world: r::State,
+    pipeline: r::PhysicsPipeline,
     bindings: BTreeMap<u64, Binding>,
-    handles: Handles,
     order: Vec<r::RigidBodyHandle>,
     forced: BTreeSet<u64>,
     contacts: contacts::Contacts,
@@ -165,8 +169,7 @@ pub(super) struct Simulation {
 
 impl Simulation {
     pub(super) fn new(config: SmallStepConfig) -> Self {
-        let mut world = r::PhysicsWorld::new();
-        world.gravity = r::Vector::ZERO;
+        let mut world = r::State::default();
         let params = &mut world.integration_parameters;
         // 时间分片由调用层控制。每片只积分一次，关节回写才是整片冲量。
         params.num_solver_iterations = 1;
@@ -176,18 +179,16 @@ impl Simulation {
         // 冻结旧力臂会让双体的世界作用点分离，无法用同一接触点结算两侧角冲量。
         params.contact_recycling = false;
         params.normalized_allowed_linear_error = config.contact_arc_m;
-        params.friction_model = r::FrictionModel::Coulomb;
         params.contact_clustering = false;
-        params.max_ccd_substeps = 1;
         if !config.warm_start {
             params.warmstart_coefficient = 0.;
             params.warmstart_joints = false;
         }
         Self {
             world,
+            pipeline: r::PhysicsPipeline::new(),
             config,
             bindings: BTreeMap::new(),
-            handles: BTreeMap::new(),
             order: Vec::new(),
             forced: BTreeSet::new(),
             contacts: contacts::Contacts::new(config.retention_m),
@@ -203,7 +204,6 @@ impl Simulation {
 
     fn sync(&mut self, bodies: &[Body], joints: &impl JointDriver) -> Result<(), String> {
         self.order.clear();
-        self.handles.clear();
         for (slot, b) in bodies.iter().enumerate() {
             let kind = if !b.prescribed {
                 r::RigidBodyType::Dynamic
@@ -212,9 +212,12 @@ impl Simulation {
             } else {
                 r::RigidBodyType::KinematicVelocityBased
             };
-            let old = self.bindings.get(&b.id);
+            let old = self.bindings.get_mut(&b.id);
+            if old.as_ref().is_some_and(|entry| entry.seen) {
+                return Err(format!("duplicate rigid body {}", b.id));
+            }
             let filtered = joints.filters_contacts(slot);
-            let changed = old.is_none_or(|entry| {
+            let changed = old.as_ref().is_none_or(|entry| {
                 entry.filtered != filtered || !Arc::ptr_eq(&entry.geometry, &b.colliders)
             });
             let shape = if changed {
@@ -222,30 +225,30 @@ impl Simulation {
             } else {
                 None
             };
-            let handle = match old {
+            let handle = match &old {
                 Some(entry) => entry.handle,
-                None => self.world.insert_body(r::RigidBodyBuilder::new(kind)),
+                None => self.world.bodies.insert(r::RigidBodyBuilder::new(kind)),
             };
-            if self.handles.insert(b.id, handle).is_some() {
-                return Err(format!("duplicate rigid body {}", b.id));
-            }
             self.order.push(handle);
             if changed {
                 if let Some(&h) = self.world.bodies[handle].colliders().first() {
                     self.world.remove_collider(h);
                 }
                 if let Some(mut shape) = shape {
-                    if filtered {
-                        shape = shape.active_hooks(r::ActiveHooks::MODIFY_SOLVER_CONTACTS);
-                    }
-                    self.world.insert_collider(shape, Some(handle));
+                    shape.filter_contacts = filtered;
+                    self.world
+                        .colliders
+                        .insert_with_parent(shape, handle, &mut self.world.bodies);
                 }
             }
             let rb = &mut self.world.bodies[handle];
             let type_changed = rb.body_type() != kind;
-            let mass_changed = type_changed || old.is_none_or(|entry| entry.mass != b.mass);
-            let force_changed = mass_changed || old.is_none_or(|entry| entry.gravity != b.gravity);
-            rb.user_data = ((slot as u128) << 64) | u128::from(b.id);
+            let mass_changed =
+                type_changed || old.as_ref().is_none_or(|entry| entry.mass != b.mass);
+            let force_changed =
+                mass_changed || old.as_ref().is_none_or(|entry| entry.gravity != b.gravity);
+            rb.id = b.id;
+            rb.slot = slot;
             if type_changed {
                 rb.set_body_type(kind, true);
             }
@@ -283,11 +286,22 @@ impl Simulation {
             {
                 rb.wake_up(true);
             }
-            if changed || force_changed {
+            if let Some(entry) = old {
+                entry.seen = true;
+                if changed {
+                    entry.geometry = b.colliders.clone();
+                    entry.filtered = filtered;
+                }
+                if force_changed {
+                    entry.mass = b.mass;
+                    entry.gravity = b.gravity;
+                }
+            } else {
                 self.bindings.insert(
                     b.id,
                     Binding {
                         handle,
+                        seen: true,
                         geometry: b.colliders.clone(),
                         filtered,
                         mass: b.mass,
@@ -297,8 +311,8 @@ impl Simulation {
             }
         }
         self.forced.clear();
-        self.bindings.retain(|id, entry| {
-            if self.handles.contains_key(id) {
+        self.bindings.retain(|_, entry| {
+            if std::mem::take(&mut entry.seen) {
                 return true;
             }
             self.world.remove_body(entry.handle);
@@ -346,7 +360,7 @@ impl Simulation {
         super::validate_step(bodies, dt)?;
         self.contacts.clear();
         self.stats = SmallStepStats {
-            pool_threads: rapier3d_f64::rayon::current_num_threads(),
+            pool_threads: rayon::current_num_threads(),
             ..SmallStepStats::default()
         };
         if dt == 0. {
@@ -358,7 +372,7 @@ impl Simulation {
         }
         self.sync(bodies, joints)?;
         self.world.integration_parameters.dt = h;
-        joints.prepare(&mut self.world, &self.handles)?;
+        joints.prepare(&mut self.world, &self.order)?;
         let audit_motion =
             matches!(report, Report::Audit(_)) && bodies.iter().any(|b| !b.prescribed);
         if let Report::Audit(audit) = report
@@ -384,16 +398,14 @@ impl Simulation {
             }
             let start = self.contacts.impulses().len();
             self.contacts.begin(&self.world);
-            // 未启用计时器时 Rapier 只写发生过 CCD 的步，不自动清零。
-            self.world.physics_pipeline.counters.ccd.num_substeps = 0;
-            self.world.step_with_events(joints, &());
+            let swept = self.pipeline.step(&mut self.world, joints);
             self.stats.boundaries += 1;
-            self.stats.sweeps += self.world.physics_pipeline.counters.ccd.num_substeps;
+            self.stats.sweeps += usize::from(swept);
             self.stats.active_body_steps += self.world.islands.num_active_bodies();
-            let invalid = self.world.quarantine();
+            let invalid = self.pipeline.quarantine();
             if !invalid.is_empty() {
                 return Err(format!(
-                    "Rapier quarantined bodies {:?} or colliders {:?}",
+                    "quarantined bodies {:?} or colliders {:?}",
                     invalid.bodies(),
                     invalid.colliders()
                 ));

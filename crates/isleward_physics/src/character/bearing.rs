@@ -5,7 +5,7 @@ use crate::{
     solver::{leaf, pose},
 };
 use glam::{DMat3, DVec3};
-use rapier3d_f64::parry::{
+use parry3d_f64::{
     math::Vector,
     query::{
         ContactManifold, DefaultQueryDispatcher, PersistentQueryDispatcher, gjk::VoronoiSimplex,
@@ -40,7 +40,7 @@ impl Reaction {
     }
 }
 
-// 只估计脚下施力点的退让，实际反冲由 Rapier 从顶层传递。
+// 只估计脚下施力点的退让，实际反冲由联立求解从顶层传递。
 pub(super) fn reaction(
     broad: &BroadPhase,
     bodies: &[Body],

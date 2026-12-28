@@ -3,11 +3,28 @@ name = "isleward_physics"
 version.workspace = true
 edition.workspace = true
 
+[package.metadata.upstream.rapier]
+repository = "https://github.com/dimforge/rapier"
+rev = "b0f27467a6d8ea03495bd96c5d0896bea19f9a2c"
+version = "0.36.1"
+license = "Apache-2.0"
+license-file = "LICENSE-RAPIER"
+path = "src/solver/kernel"
+
 [features]
 bench-narrow = []
 
 [dependencies]
+arrayvec = "0.7"
+bitflags = "2"
 bootstarp_tasks = { path = "../bootstarp_tasks" }
 glam.workspace = true
-rapier3d-f64 = { version = "=0.36.1", features = ["parallel"] }
+glamx = { version = "0.3.1", default-features = false, features = ["nalgebra"] }
+nalgebra = { version = "0.35", default-features = false, features = ["alloc", "macros", "std"] }
+num-traits = "0.2"
+parry3d-f64 = { version = "=0.31.1", default-features = false, features = ["required-features", "alloc", "std", "parallel"] }
+profiling = "1"
+rayon.workspace = true
+simba.workspace = true
+static_assertions = "1"
 voxel = { path = "../voxel" }

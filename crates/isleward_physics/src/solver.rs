@@ -3,13 +3,14 @@ use glam::DVec3;
 
 pub mod articulation;
 pub mod audit;
-mod rapier;
+mod kernel;
 pub mod revolute;
+mod simulation;
 pub mod small_steps;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use rapier::{leaf, pose};
+pub(crate) use simulation::{leaf, pose};
 use small_steps::SmallSteps;
 
 const FRICTION: f64 = 0.65;
@@ -66,7 +67,7 @@ enum Report<'a> {
 }
 
 pub fn overlaps(a: Pose, ca: &Collider, b: Pose, cb: &Collider) -> bool {
-    rapier::overlaps(a, ca, b, cb)
+    simulation::overlaps(a, ca, b, cb)
 }
 
 fn valid_dynamic_mass(mass: crate::Mass) -> bool {

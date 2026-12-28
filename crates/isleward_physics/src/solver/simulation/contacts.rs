@@ -1,4 +1,5 @@
 use super::{slot, vec3};
+use crate::solver::kernel::{self as r, OrthonormalBasis};
 use crate::{
     precision::{REPORT_IMPULSE_NS, RIGID_CONTACT_M, SUPPORT_IMPULSE_NS},
     solver::{
@@ -7,7 +8,6 @@ use crate::{
     },
 };
 use glam::DVec3;
-use rapier3d_f64::{prelude as r, utils::OrthonormalBasis};
 use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Clone, Copy, Default)]
@@ -67,7 +67,7 @@ impl Contacts {
         self.sources.clear();
     }
 
-    pub(super) fn begin(&mut self, world: &r::PhysicsWorld) {
+    pub(super) fn begin(&mut self, world: &r::State) {
         if world.colliders.len() < 2 {
             return;
         }
@@ -86,7 +86,7 @@ impl Contacts {
 
     pub(super) fn collect(
         &mut self,
-        world: &r::PhysicsWorld,
+        world: &r::State,
         time: f64,
         dt: f64,
         stats: &mut SmallStepStats,
@@ -98,7 +98,7 @@ impl Contacts {
             .allowed_linear_error()
             .max(RIGID_CONTACT_M);
         let mut error = 0_f64;
-        for pair in world.contact_pairs() {
+        for pair in world.narrow_phase.contact_pairs() {
             let left = &world.colliders[pair.collider1];
             let right = &world.colliders[pair.collider2];
             let (Some(a), Some(b)) = (left.parent(), right.parent()) else {
@@ -149,8 +149,8 @@ impl Contacts {
                     let gap = (p2 - p1).dot(data.normal);
                     let t = p.data.tangent_impulse;
                     let net = ContactDiagnostic {
-                        first: first.user_data as u64,
-                        second: second.user_data as u64,
+                        first: first.id,
+                        second: second.id,
                         time,
                         point: vec3(point),
                         normal: vec3(data.normal) * sign,
@@ -319,7 +319,7 @@ mod tests {
 
     const H: f64 = 1. / 240.;
 
-    fn world() -> r::PhysicsWorld {
+    fn world() -> r::State {
         let mut w = super::super::Simulation::new(Default::default()).world;
         w.integration_parameters.dt = H;
         w
@@ -386,17 +386,17 @@ mod tests {
                 .translation(normal)
                 .rotation(axis)
                 .linvel(v)
-                .user_data((u128::from(!reverse) << 64) | 2);
+                .binding(2, usize::from(!reverse));
             let (cargo, _) = w.insert(rb, r::ColliderBuilder::cuboid(0.5, 0.5, 0.5));
             w.insert(
                 r::RigidBodyBuilder::fixed()
                     .rotation(axis)
-                    .user_data((u128::from(reverse) << 64) | 5),
+                    .binding(5, usize::from(reverse)),
                 r::ColliderBuilder::cuboid(3., 3., 0.5),
             );
             let mut contacts = Contacts::default();
             contacts.begin(&w);
-            w.step();
+            r::PhysicsPipeline::new().step(&mut w, &());
             contacts.collect(&w, 0., H, &mut SmallStepStats::default(), &mut Report::Off);
             let mut load = DVec3::ZERO;
             let mut torque = DVec3::ZERO;
@@ -500,14 +500,15 @@ mod tests {
             let (id, _) = w.insert(
                 r::RigidBodyBuilder::dynamic()
                     .translation(r::Vector::new(i as f64 * 2., 0., 1.))
-                    .user_data(((i as u128) << 64) | i as u128),
+                    .binding(i as u64, i),
                 r::ColliderBuilder::cuboid(0.5, 0.5, 0.5),
             );
             cargo.push(id);
         }
         let mut contacts = Contacts::default();
         contacts.begin(&w);
-        w.step();
+        let mut pipeline = r::PhysicsPipeline::new();
+        pipeline.step(&mut w, &());
         contacts.collect(&w, 0., H, &mut SmallStepStats::default(), &mut Report::Off);
         let frame = contacts.frame(H);
         assert!(frame.truncated && frame.events.is_empty());
@@ -519,7 +520,7 @@ mod tests {
         }
         contacts.clear();
         contacts.begin(&w);
-        w.step();
+        pipeline.step(&mut w, &());
         contacts.collect(&w, 0., H, &mut SmallStepStats::default(), &mut Report::Off);
         assert!(contacts.impulses().is_empty());
         assert!(contacts.frame(H).events.is_empty());

@@ -17,6 +17,14 @@ codegen-backend = "llvm"
 [profile.dev.package.bootstarp_tasks]
 codegen-backend = "llvm"
 
+# Cranelift 在 AArch64 上将求解器的 NEON fmaxnm/fminnm 编译为 trap。
+[profile.dev.package.isleward_physics]
+codegen-backend = "llvm"
+
+# 物理与体素直接交换向量和几何，保持相同的 AArch64 浮点 ABI。
+[profile.dev.package.voxel]
+codegen-backend = "llvm"
+
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
 rustflags = ["-C", "target-cpu=native", "-C", "link-arg=-fuse-ld=lld"]

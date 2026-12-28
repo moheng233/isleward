@@ -1,10 +1,124 @@
 # Isleward 物理正确性测试套件开发计划（PVS）
 
+**适用范围（2026-12-28）**　下文的通过记录和源码定位对应所列历史提交，不能直接视作 Rapier 分支的验收结果。当前按[物理目标](PHYSICS.md#physics-goals)和[实施顺序](../STATUS.md#physics-roadmap)复核。迁入内核时先核对同一输入的行为差异与既有失败，再单独验证玩法改动。旧版传根延迟、特定入睡刻和逐位轨迹不自动成为新规则。区分接缝误碰、接触时序、冲量记账和判据前提，保留反例和原阈值，不能直接放宽断言消除失败。
+
 **2026-12-27 更新**　PVS0–PVS4 核心验收和 PVS5–PVS8 的首批扩展已落地。在[异形阶面承载](#stairs)、[独立静力](#statics)和[复杂表面多体运动](#traverse)基础上，新增 [P1.3 结构交接](#transactions)、[P2 拓扑缩减与动态负载](#random-topology)、[BP3 逐刻对照](#bp3-parity)、[跨台阶长件与高堆加箱](#bearing)及 [P5 前多体与部件扩测](#pre-p5)。P5 已验证[单轴带载](#revolute)、[双轴炮塔、多级传载和自由船交接](#articulation)、[跨船接触与工坊转台试验台](#external)、[普通工坊一体式旋转轴](#rotor)、[独立实体落盘与交互配置](#rotor-drop)、[侧装双轴贴地和换向](#rotor-arm)及[第 6,058 刻断电双长臂滑动](#rotor-coast)。原评估为 `3edf1c6`。下文保留修复前的反例和预算，覆盖范围以[执行命令](#execution)与[实测记录](#handoff)为准。
 
 目标是让自动测试先于玩家发现这几类错误：货箱没有穿墙却接收了错误的冲量；上层滚走后下层一直颤动；同一座桥只因支座顺序不同而无法休眠；远处空岛发生碰撞，本地机器却改变运动。判断依据是玩家搭建的**真实几何、接触时序、逐体响应和可写自由度**，不是某版引擎恰好输出的轨迹。
 
-入口：[新会话从这里开始](#start) · [现有基线](#baseline) · [两个已知反例](#repro) · [判定与预算](#checks) · [工程边界](#architecture) · [PVS0–PVS8](#roadmap) · [运行与交付](#execution)
+入口：[内核迁入差分](#kernel-parity) · [新会话从这里开始](#start) · [现有基线](#baseline) · [两个已知反例](#repro) · [判定与预算](#checks) · [工程边界](#architecture) · [PVS0–PVS8](#roadmap) · [运行与交付](#execution)
+
+<a id="kernel-parity"></a>
+
+## 2026-12-28 · 动力学内核迁入差分
+
+以 `feat/rapier-physics` 的 `a397cbd633b8d0a95c7d333696c278580f18c432` 为迁入前版本。候选使用[包内内核](PHYSICS.md#kernel)，两边同机 macOS arm64、Apple M4、`rustc 1.102.0-nightly (a27f10be2 2026-12-13)`、锁定依赖、release、关闭默认特性。`master` 的 `e62cec4` 只作玩法参照。滑动组在该提交通过 14/14，外部 Rapier 和包内版均为 3/14。
+
+| 验收 | 原版通过 / 失败 | 包内通过 / 失败 | 对照内容 |
+|---|---:|---:|---|
+| `isleward_physics` | 146 / 208 | 152 / 208 | 原有 354 项结果和失败输出相同 |
+| `isleward_logic` | 153 / 57 | 153 / 57 | 包含第 6,058 刻断电长臂反例 |
+| `isleward_physics_test` | 26 / 10 | 26 / 10 | 含 CLI 和独立判据 |
+| Quick | 16 / 96 | 16 / 96 | 112 组、5,153 条指标、100 对回放 |
+| Full（含 Quick） | 479 / 5,788 | 479 / 5,788 | 6,267 组、272,264 条指标、5,838 对回放 |
+| Stress | 3 / 166 | 3 / 166 | 169 组、9,619 条指标、186 对回放 |
+| Soak | 0 / 2 | 0 / 2 | 36,000 和 216,000 刻、100 条指标、2 对回放 |
+
+**迁移差分一致，玩法验收仍有失败。** Quick 的 112 组均在 Full 内。按用例和参数去重，PVS 共 6,438 组，482 组通过、5,956 组失败。两版首次违例、全部非耗时结果、指标、原始及缩减回放均相同。两次整档超时保留退出 124，[分片补测](#kernel-rerun)后才覆盖所有输入。整档的时限达标情况单独判定。
+
+[逐项失败清单](PHYSICS_FAILURES.tsv)由下方 `compare --list-failures` 生成，共 6,231 行数据。前三列为套件、测试目标、输入。三包的 275 条记录使用包名、目标路径和测试名，PVS 使用首次纳入的档位、用例 ID 和完整参数，`-` 表示空参数。清单只记录 `a397cbd` 与本次迁入的共同失败，不参与验收过滤。独立示例另列在下表。
+
+三包均退出 101。测试进程逐例运行、逐目标继续，求解器仍按各用例的线程配置执行。物理包新增六项覆盖[世代复用和耗尽](../crates/isleward_physics/src/solver/kernel/data/slots.rs)、[等待者接管 BVH 优化及 257 箱共享甲板启停时的写入边界](../crates/isleward_physics/src/solver/kernel/pipeline/physics_pipeline/test.rs)、[1,031 对复合体换形和撤撑](../crates/isleward_physics/src/solver/tests/backend.rs)、[257 根轴重排和回收](../crates/isleward_physics/src/solver/articulation/tests.rs)。后两项独立核对各体动量变化与接触或关节冲量。
+
+默认调试构建另跑后端、接触、并行关节和内核共 21 项，全部通过。本机 Cranelift 在 AArch64 上执行 NEON `fmaxnm` 时中止，[开发配置](../.cargo/config.toml)让物理与体素统一用 LLVM，发布构建不变。工作区 `cargo check --release --all-targets`、物理包格式检查和全特性 Clippy `-D warnings` 通过。物理包另以 `RUSTFLAGS='-C target-cpu=x86-64'` 对 `x86_64-unknown-linux-musl` 和 `x86_64-pc-windows-msvc` 执行 `cargo check --offline --locked --release --all-targets --all-features`，两个目标均通过，尚未在这两个平台运行。
+
+[逐刻样例](../crates/isleward_physics/examples/kernel_parity.rs)在 1、3 个工作线程下分别推进 1 箱和 80 箱各 200 刻，包含重排、落地、休眠、撤撑、改质量和失重，再推进偏载自由船 180 刻，含限位、反转和低速。运动、睡眠、接触、求解统计和驱动回执共 115,400 行，两版逐字节相同，SHA-256 为 `dfe3f05243bc914cc13f6b9b0932d4b021c7becf5d9cf5627e3da23b865dd745`。这只用于同机拆分核对，不规定跨平台锁步或永久轨迹。
+
+**诊断的边界**　[报告](../crates/isleward_physics_test/src/report.rs)把未按增量停止的求解计入 `capped`。[迁入前后使用的采集逻辑](../crates/isleward_physics/src/solver/simulation/contacts.rs)固定填 `stopped_by_delta=false`，因此 `capped` 等于 `solves`，不能由此推断未收敛。求解初值、`warm_rows` 和 `last_delta_mps` 没有采集，填零不能证明热启动未执行或速度残差为零。需进一步定位时在[约束更新和热启动处](../crates/isleward_physics/src/solver/kernel/dynamics/solver/staged_island_solver/worker.rs)记录实际种子，区分本片初值与下一片缓存。此变更另做对照。
+
+**已知失败定位**　以下按首先触发的判据归类，同一输入还可能有其它违例。首错本身不足以判断根因。
+
+- `PVS-CHAIN-001` 的 396 个输入都先触发速度判据。65 箱正序输入在第 1 刻的 1 号箱速度误差为 `0.13531652498581667 m/s`，预算 `1e-6`。`PVS-ISO-001` 的 40 个输入中，24 个先触发远端时刻判据，16 个先触发速度判据。
+- Full 的 `PVS-PAIR-001` 有 5,329 组，其中 4,872 组失败。首错为 `balance[Nms]` 的有 2,684 组，`final-penetration[m]` 有 2,145 组。应分别检查冲量作用点与末态几何。
+- Stress 仅 `PVS-SCALE-001` 的 `broad` 三种规模通过。166 个失败输入中有 109 个先触发 `balance[Nms]`。`mode=dense,n=10000,seed=20261224` 首刻基座冲量为 `79817.26511207625 N·s`，期望 `154123.275`，预算 `1e-6`，其后还有休眠和撤撑违例。该组含诊断、交叉核验与失败复跑，不计入工作集耗时。
+- 两个 Soak 的首次超差都在第 1 刻。短档速度闭合误差 `1.985137650438402e-7 m/s`，预算 `1e-8`。长档基座冲量为 `48.995408143435185 N·s`，期望 `49.05`，预算 `1e-6`。
+
+两版下列独立示例均退出 101，首个失败输出一致。它们未计入三包测试数，也没有有效性能成绩。
+
+| 示例与参数 | 首次失败 |
+|---|---|
+| `working_set drop100 1 3` | 第 24 个采样刻的落地检查，首箱高度 `0.4999312779337632 m`，位置预算 `1e-5 m`，未执行末尾的休眠检查 |
+| `working_set` 的 `stack1000`、`wake10`、`wake10_8192`、`remote`，各 `1 3` | 初始堆塔第 1 箱支撑冲量 `642.5566939745308 N·s`，期望 `654`，预算 `1e-7`。未进入唤醒或远碰部分 |
+| `rotor_group 1` | 轴角不满足 `1e-9 rad` 预算 |
+
+<a id="kernel-rerun"></a>
+
+### 复跑迁入对照
+
+从仓库根执行。旧版在独立目录只补同一个逐刻样例，保留它的锁文件。两侧离线构建需要本机缓存原 Git 修订和当前依赖。[差分工具](../scripts/physics-diff.py)使用 Python 标准库，`capture` 写入新目录，原始非零退出码保留在 `exit.tsv`，有失败时采集命令自身返回 1。两侧分别跑完后再执行 `compare`。下面先跑 Quick。
+
+```sh
+mkdir -p target
+run=$(mktemp -d "$PWD/target/kernel.XXXXXXXX")
+mkdir "$run/old"
+git archive a397cbd633b8d0a95c7d333696c278580f18c432 | tar -x -C "$run/old"
+sample=crates/isleward_physics/examples/kernel_parity.rs
+cp "$sample" "$run/old/$sample"
+tool="$PWD/scripts/physics-diff.py"
+(cd "$run/old" && python3 "$tool" capture "$run/before")
+python3 "$tool" capture "$run/after"
+python3 "$tool" compare "$run/before" "$run/after" --list-failures
+```
+
+全档在两个 `capture` 和 `compare` 后都加 `--tiers quick full stress soak`。先核对样例刻序和原版三包的测试清单指纹。三包按包名、测试目标和用例对照，仅归一接触模块更名、路径分隔符、线程号与 PVS 报告路径。PVS 按原版输入清单指纹、全部非耗时字段、逐项指标和原始及缩减回放比较，仅排除 `elapsed_us`。`compare` 返回 0 表示迁移差分一致。各物理断言仍独立决定验收结果，清单中的失败不获豁免。
+
+整档超时保留退出码 124、当前输入和未运行数。默认对照拒绝超时。按[固定刻数要求](#execution)分片时，从原档清单取完整参数。在超时的一侧执行 `split`，保留已完成的行，从中断项重跑至末项。也可在采集时省略该档，再用同一个清单从首项跑起。Full 尚未开始的类别按 ID 一次执行，按原序号还原交错输入。其余逐条执行。分片仍逐项检查独立报告，缺项、重复、未判定、不可复现或分片超时均不能形成完整对照。
+
+本次并发运行验收时有两次整档达到原限时 1,800 s。表中按输入汇总，保留以下执行记录，不能据补测声称整档在限时内跑完。
+
+- 原版 Stress 已完成 60 项，全部失败。在 `PVS-STAIR-001 yaw=24,y=28.25` 中断，另有 108 项未开始。原版从该项补 109 项，3 项通过、106 项失败。中断项在第 22 刻首次超过角冲量预算，误差 `1.223955599267833 N·m·s`。包内版直接从首项分片。
+- 包内版 Full 已完成 6,179 项，其中 478 项通过、5,701 项失败。在 `PVS-TILT-001 lower=Ramp,upper=InnerCorner,slope=0.18,yaw=0.61,pitch=-0.23,roll=0.17,gap=0.015625` 中断，另有 87 项未开始。从中断项按 16 个分片补 88 项，1 项通过、87 项失败。中断项重跑时首个速度闭合误差 `0.11938049100231903 m/s`，与原版一致。
+
+以下命令对应上述采集布局。清单路径取自旧版日志，两个工作区各用自己编译的验证器。仅对已有的超时或尚未运行的档位执行 `split`，不要再次执行已落盘的分片。若某档两侧都完整运行，去掉相应的 `--shards`。
+
+```sh
+full=$(awk '/^PVS .* expected=/{sub(/^PVS /, ""); sub(/ expected=.*/, ""); print $0 "/manifest.tsv"; exit}' "$run/before/full.log")
+stress=$(awk '/^PVS .* expected=/{sub(/^PVS /, ""); sub(/ expected=.*/, ""); print $0 "/manifest.tsv"; exit}' "$run/before/stress.log")
+python3 "$tool" split "$run/after" full "$full" target/release/isleward_physics_test --workers 2
+python3 "$tool" split "$run/before" stress "$stress" "$run/old/target/release/isleward_physics_test" --workers 2
+python3 "$tool" split "$run/after" stress "$stress" target/release/isleward_physics_test --workers 3
+python3 "$tool" compare "$run/before" "$run/after" --tiers quick full stress soak \
+    --shards full "$full" --shards stress "$stress" --list-failures > "$run/failures.tsv"
+cmp "$run/failures.tsv" docs/PHYSICS_FAILURES.tsv
+```
+
+`compare` 同时打印每档结果的 SHA-256。按清单顺序拼接 `results.tsv` 表头及每行，去掉 `elapsed_us` 列，保留制表符和末尾换行。本机本次的值如下，仅用于复核迁入样本。
+
+| 档位 | 结果 SHA-256 |
+|---|---|
+| Quick | `e42d7aadb8d7d31d8d80a85ca4b703ebb4ffb15a6506e4dec5fd00cba7986dbe` |
+| Full | `f1ac33a14d6e859faf124955fdb2107db8fb6c29c43241b37991a6582537e97c` |
+| Stress | `29b43814621d6aa8e556b4f39908ce6fcbf986adf3abaadab98b066094183592` |
+| Soak | `274a02c8d0d9689310904315335edd7871bf57452a728dc849cd5e09e6e9a50d` |
+
+<a id="kernel-timings"></a>
+
+### 无诊断工作集
+
+在同一台机器上停止并发验收后单独计时。将[工作集样例](../crates/isleward_physics/examples/working_set.rs)也复制到旧目录，分别从两个工作区执行 `cargo build --offline --locked --release --no-default-features -p isleward_physics --example working_set`。对下表每个场景按旧、新、新、旧执行 `target/release/examples/working_set 场景名 5 3`，再按相反场景顺序和新、旧、旧、新复测。最后一个参数是宿主线程数，`0` 使用独立池，`1` 才是单线程宿主池。
+
+每批重建 5 轮，每轮预热 4 刻再连续采 24 刻。只计 `BroadPhase::step`，逐体断言和指纹计算在计时外。批内 120 个样本取最近秩分位数，先对齐采样前 `input`、逐刻 `trace` 和非计时计数。`pads1024` 在每个采样刻验证 1,024 个箱子均清醒且受到向上冲量，另外三组检查失重自由运动。该样例不含配置、角色、逻辑结算和渲染，不能据此推断完整权威刻的耗时。
+
+[32 批实测数据](PHYSICS_TIMINGS.tsv)中同一场景的全部非计时字段相同，每批派发 120 次，未触发容量回退。下表每格按外部版 → 包内版列出，单位 ms。p50、p95、p99 分别取四批对应分位数的中位数，最大值和超过 60 Hz 刻预算的次数统计每侧全部 480 个样本。
+
+| 场景 | p50 | p95 | p99 | 最大值 | 超预算次数 |
+|---|---:|---:|---:|---:|---:|
+| `pads1024` 双垫承载 | 12.910 → 12.382 | 13.651 → 14.135 | 14.929 → 15.291 | 18.110 → 16.920 | 1 → 3 |
+| `sparse10000` 稀疏静置 | 5.665 → 4.656 | 6.150 → 4.897 | 6.470 → 5.133 | 8.686 → 5.274 | 0 → 0 |
+| `convoy10000` 共同平移 | 13.844 → 12.720 | 14.876 → 13.511 | 16.074 → 14.777 | 20.857 → 24.021 | 38 → 3 |
+| `split8192` 首箱差速 | 11.059 → 10.568 | 11.787 → 11.810 | 12.253 → 13.936 | 16.084 → 22.779 | 0 → 2 |
+
+稀疏静置的四批 p50 均低于原版最小值。双垫和差速场景 p99 升高，差速出现两次超预算。共同平移的最大单刻也升高，原版 38 次超预算中有 37 次集中在一批。尾延迟有批间波动，后续需要按宽相、窄相、求解和同步分段定位。当前数据不能证明所有负载都变快或均能守住 60 Hz。
 
 <a id="start"></a>
 
@@ -702,4 +816,4 @@ cargo test --offline --locked --release -p isleward_physics --test articulation 
 
 记录阶段、实际提交、可运行命令、已覆盖的场景与数量、最大偏差、未通过案例及下一项工作。验收依据优先级为玩法与权威契约、适用的独立真值、物理不变量、变形对照、历史轨迹。若判据冲突，先核对模型前提与参考实现，不用新跑分覆盖旧问题。
 
-**预留，不计通过**　移动轴、闭环、机械损伤、人工重力补偿及能耗、后续碰撞通道与命中去重、读档和 P7 并行调度，分别随对应能力接入[物理验收表](PHYSICS.md#verification)。
+**预留，不计通过**　移动轴、闭环、机械损伤、人工重力空间、独立补偿及能耗、后续碰撞通道与命中去重、读档和 P7 并行调度，分别随对应能力接入[物理验收表](PHYSICS.md#verification)。

@@ -1,10 +1,10 @@
 use super::{
     Body, BroadPhase, ContactDiagnostic, ContactStep, DVec3, Report,
-    rapier::{JointDriver, Simulation},
+    simulation::{JointDriver, Simulation},
 };
 use crate::precision::RIGID_CONTACT_M;
 use bootstarp_tasks::{TaskError, TaskLimits, WORKER_STACK_BYTES, WorkerScope};
-use rapier3d_f64::rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::{sync::LazyLock, thread};
 
 static STANDALONE_POOL: LazyLock<Result<ThreadPool, String>> = LazyLock::new(|| {
@@ -12,7 +12,7 @@ static STANDALONE_POOL: LazyLock<Result<ThreadPool, String>> = LazyLock::new(|| 
     physics_pool("standalone", TaskLimits::default().workers.min(available))
 });
 
-// 宿主满载时不再并行抢占 CPU，也不让 Rapier 隐式启动全局 Rayon 池。
+// 宿主满载时不再并行抢占 CPU，也不隐式启动全局 Rayon 池。
 static FALLBACK_POOL: LazyLock<Result<ThreadPool, String>> =
     LazyLock::new(|| physics_pool("fallback", 1));
 
@@ -20,9 +20,9 @@ fn physics_pool(name: &'static str, workers: usize) -> Result<ThreadPool, String
     ThreadPoolBuilder::new()
         .num_threads(workers)
         .stack_size(WORKER_STACK_BYTES)
-        .thread_name(move |i| format!("rapier-{name}-{i}"))
+        .thread_name(move |i| format!("physics-{name}-{i}"))
         .build()
-        .map_err(|error| format!("Rapier thread pool: {error}"))
+        .map_err(|error| format!("physics thread pool: {error}"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -177,14 +177,14 @@ impl SmallSteps {
     ) -> Result<(), String> {
         broad.step_stats = Default::default();
         broad.islands = Default::default();
-        // Rapier 0.36.1 的窄相超过 64 对就会广播并等待所有 worker。每个刚体至多一个碰撞体。
+        // 窄相跨批次就会广播并等待所有 worker。每个刚体至多一个碰撞体。
         let max_pairs = bodies.len().saturating_mul(bodies.len().saturating_sub(1)) / 2;
-        let scope = if max_pairs > 64 {
+        let scope = if max_pairs > super::kernel::CONTACT_BATCH {
             WorkerScope::All
         } else {
             WorkerScope::Shared
         };
-        // Rapier 继承调用线程的 Rayon 池，整刻只需一次派发，重建世界也不持有旧池。
+        // 内核继承调用线程的 Rayon 池，整刻只需一次派发，重建世界也不持有旧池。
         let mut advance = || self.simulation.advance(bodies, dt, joints, report);
         let result = match broad
             .executor()
@@ -205,7 +205,7 @@ impl SmallSteps {
                     .map_err(Clone::clone)?
                     .install(advance)
             }
-            Some(Err(error)) => Err(format!("Rapier task: {error:?}")),
+            Some(Err(error)) => Err(format!("physics task: {error:?}")),
         };
         if let Err(error) = result {
             self.reset();

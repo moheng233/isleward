@@ -15,7 +15,8 @@
 - [游戏内核](GAME_CORE.md#layers)：[三个计算时机与增量失效](GAME_CORE.md#incremental)、[原生能力契约](GAME_CORE.md#contracts)、[稀疏调度](GAME_CORE.md#execution)、[请求与事实](GAME_CORE.md#messages)、[徒手与机载解构](GAME_CORE.md#work)、[六种能力对照](GAME_CORE.md#contract-cases)。
 - [定义、实体与能力](CONTENT.md)：[只读规格](CONTENT.md#definitions)、[公开能力与内部身份](CONTENT.md#component-identity)、[专用存储](CONTENT.md#part-ecs)、[Status 与 Modifier](CONTENT.md#status)、[存档与联机](CONTENT.md#compatibility)。
 - 贯穿示例：[剑气斩杀](CONTENT.md#attack) · [砍树与恢复](CONTENT.md#tree-lifecycle) · [物流交接](INDUSTRY.md#transfer-request) · [箱子 UI 与光标库存](INDUSTRY.md#cursor) · [火蛇与导弹共用追踪程序](SPELLS.md#guidance)。
-- [专用物理](PHYSICS.md)：[工坊断梁回放 P4](../STATUS.md#physics-p4)、[实施顺序 P0–P7](../STATUS.md#physics-roadmap)、[结构拆分](PHYSICS.md#structure-split)、[玩家与支撑](PHYSICS.md#character)、[双箱落船](PHYSICS.md#two-boxes)、[机构传根](PHYSICS.md#root-feedback)、[碰撞组与即时响应](PHYSICS.md#contact-routing)、[并行边界](PHYSICS.md#parallel)。
+- [专用物理目标](PHYSICS.md#physics-goals) · [实施顺序与当前基线](../STATUS.md#physics-roadmap) · [对象与运动归属](PHYSICS.md#motion-ownership) · [重力舱与参考系](PHYSICS.md#spaces) · [整船载荷与补偿](PHYSICS.md#load) · [稳定与休眠](PHYSICS.md#stability) · [多人权威边界](DESIGN.md#physics-replication)。
+- [工坊断梁回放 P4](../STATUS.md#physics-p4) · [结构拆分](PHYSICS.md#structure-split) · [玩家与支撑](PHYSICS.md#character) · [双箱落船](PHYSICS.md#two-boxes) · [机构反作用](PHYSICS.md#root-feedback) · [碰撞组与即时响应](PHYSICS.md#contact-routing) · [并行边界](PHYSICS.md#parallel) · [玩法验收](PHYSICS.md#verification) · [待验证的设计选择](PHYSICS.md#open-questions)。
 - [物理正确性测试套件开发计划](PHYSICS_VALIDATION.md)：[新会话起点](PHYSICS_VALIDATION.md#start)、[长接触链与远碰隔离反例](PHYSICS_VALIDATION.md#repro)、[判据与预算](PHYSICS_VALIDATION.md#checks)、[PVS0–PVS8](PHYSICS_VALIDATION.md#roadmap)和[分档验收](PHYSICS_VALIDATION.md#execution)。
 - [分层相对运动宽相](BROAD_PHASE.md)：[局部双树](BROAD_PHASE.md#bp1)、[世界运动索引与场景查询](BROAD_PHASE.md#bp2)、[共同时间窗](BROAD_PHASE.md#later)、[负载与验收](BROAD_PHASE.md#validation)。
 - [体素存储架构](VOXEL.md)：32³ 区块、不可变快照与模型层；另见 [voxel 模块入口](../crates/voxel/README.md)。

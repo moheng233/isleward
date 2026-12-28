@@ -4,7 +4,7 @@ use super::{Body, BroadPhase, ContactDiagnostic, DVec3, Pose, Report, SolveDiagn
 pub fn sweep_limit(bodies: &[Body], pairs: &[crate::broad_phase::Pair], horizon: f64) -> f64 {
     pairs.iter().fold(horizon, |limit, p| {
         let (a, b) = (&bodies[p.a], &bodies[p.b]);
-        limit.min(super::rapier::safe_interval(
+        limit.min(super::simulation::safe_interval(
             a,
             &a.colliders[p.ca],
             b,

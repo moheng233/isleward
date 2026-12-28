@@ -46,7 +46,12 @@ fn moving_bodies_make_progress_when_the_other_worker_is_busy() {
         stack.push(body(2 * i, offset, 0., DVec3::ZERO));
         stack.push(body(2 * i + 1, offset + DVec3::Z, 1., -DVec3::Z));
     }
-    let expected: BTreeSet<_> = stack.chunks_exact(2).map(|p| (p[0].id, p[1].id)).collect();
+    let expected: BTreeSet<_> = stack
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[a, b]| (a.id, b.id))
+        .collect();
     let supported = |solver: &SmallSteps| {
         solver
             .impulses()
@@ -79,6 +84,70 @@ fn moving_bodies_make_progress_when_the_other_worker_is_busy() {
     assert_eq!(solver.stats().pool_threads, 2);
     assert_eq!(broad.island_stats().tasks, 1);
     assert_eq!(supported(&solver), expected);
+}
+
+#[test]
+fn parallel_compound_contacts_follow_each_leaf_across_removal_and_reuse() {
+    const PAIRS: usize = 1031;
+    let scheduler = TaskScheduler::new(TaskLimits {
+        workers: 3,
+        background_workers: 0,
+        ..TaskLimits::default()
+    })
+    .unwrap();
+    let mut broad = BroadPhase::default();
+    broad.set_executor(Some(scheduler.executor()));
+    let pads: Arc<[_]> = [
+        Collider::cuboid(-0.5 * DVec3::ONE, DVec3::new(-0.125, 0.5, 0.5)),
+        Collider::cuboid(DVec3::new(0.125, -0.5, -0.5), 0.5 * DVec3::ONE),
+    ]
+    .into();
+    let mut scene = Vec::new();
+    for i in 0..PAIRS as u64 {
+        let offset = 3. * i as f64 * DVec3::X;
+        let mut floor = body(2 * i, offset, 0., DVec3::ZERO);
+        floor.colliders = pads.clone();
+        scene.push(floor);
+        scene.push(body(2 * i + 1, offset + DVec3::Z, 1., -9.81 * DVec3::Z));
+    }
+    for tick in 0..5 {
+        if tick == 1 {
+            scene.retain(|b| b.id % 6 != 0);
+        }
+        if matches!(tick, 2 | 3) {
+            for floor in scene.iter_mut().filter(|b| b.id % 6 == 2) {
+                floor.colliders = if tick == 2 {
+                    [Collider::cuboid(-0.5 * DVec3::ONE, 0.5 * DVec3::ONE)].into()
+                } else {
+                    pads.clone()
+                };
+            }
+        }
+        scene.reverse();
+        let mut before = vec![0.; PAIRS];
+        for b in scene.iter().filter(|b| !b.prescribed) {
+            before[b.id as usize / 2] = b.linear.z;
+        }
+        let audit = broad.step_with_audit(&mut scene, DT).unwrap();
+        assert_eq!(broad.island_stats().retries, 0);
+        let mut loads = vec![[0.; 2]; PAIRS];
+        for row in audit.substeps.iter().flat_map(|s| &s.rows) {
+            let c = row.net;
+            assert_eq!(c.first ^ 1, c.second);
+            let floor = c.first as usize % 2;
+            assert_eq!(row.leaves[1 - floor], 0);
+            loads[c.first as usize / 2][row.leaves[floor]] += c.normal_impulse;
+        }
+        for b in scene.iter().filter(|b| !b.prescribed) {
+            let i = b.id as usize / 2;
+            let [left, right] = loads[i];
+            let supported = tick == 0 || i % 3 != 0;
+            assert_eq!(left > 0., supported, "tick={tick} pair={i}");
+            assert_eq!(right > 0., supported && !(tick == 2 && i % 3 == 1));
+            let external = b.gravity.z * DT;
+            assert!((b.linear.z - before[i] - external - left - right).abs() < 1e-10);
+        }
+    }
 }
 
 #[test]

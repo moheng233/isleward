@@ -1,12 +1,12 @@
 # 项目状态与实施路线
 
-2026-12-22 · [原生游戏内核](docs/GAME_CORE.md) · [四域与两个运行世界](docs/DESIGN.md#logic-domains) · [定义与实体](docs/CONTENT.md) · [专用物理路线](#physics-roadmap) · [玩家术式](docs/SPELLS.md) · [复测入口](#workshop) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
+2026-12-28 · [原生游戏内核](docs/GAME_CORE.md) · [四域与两个运行世界](docs/DESIGN.md#logic-domains) · [定义与实体](docs/CONTENT.md) · [专用物理路线](#physics-roadmap) · [玩家术式](docs/SPELLS.md) · [复测入口](#workshop) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
 
 **多岛工坊：** `cargo run --locked --release --example workshop`。左键捕获鼠标，`WASD` 行走，`Shift` 奔跑，空格跳跃，`F4` 切换玩家与调试自由相机。出生点右前方的橙色绑带箱可按 `Q` 用[重力枪](#workshop-gravity)搬运，或按 `E` 用[焊枪](#workshop-weld)并入甲板。中央甲板、六座草岛和林岛各自是独立空间实体。草岛共 23 棵[原版橡树](crates/isleward_defs/src/lib.rs#L37-L52)，林岛另有 118 棵。按 `B` 使用[部件工具](#workshop-parts)，`H` 切到林岛调试视点，原地再按一次进入林间空地。`--tree` 进入[单树近景](#first-tree)。[五档实测](#forest)覆盖一至十万棵，保留无树工坊与全精度编码对照。
 
 工坊默认开启[部件几何 LOD](#part-lod)，沿用 16 m 实例页以限制单次编辑上传。十万棵隔离负载的近景 GPU p50 从 22.155 降至 12.811 ms，全景从 66.427 降至 23.596 ms，后者仍超出 60 FPS 的帧预算。当前 `T` 是工坊编辑命令，不是伤害模拟。
 
-**[N2](#native-n2) 后已接通 [P0–P4：搭建、断开、落地与再编辑](#physics-p4)。** 工坊默认由实体玩家操作，断开的结构可以承载玩家，落地不焊接。[BP1–BP2 分层宽相](#bp-roadmap)已接入固定刻与场景查询；P5 机构与载荷前还要验证 BP3 相对运动筛选。N3 仍暂缓：橡树已有可查询的生命值和按期读数，尚无自动回血或伤害结算。工坊和森林基准共用 [N1 原生规格](#native-n1)；玩家术式的控制图编译与执行属于 N5。
+**[当前物理目标](#physics-roadmap)**　`isleward_physics` 已接管 Rapier 动力学，下一步处理体素接缝与接触归属，随后处理长期稳定性。保留 [P0–P4 工坊回放](#physics-p4)和[分层宽相](#bp-roadmap)作为历史对照。N3 仍暂缓，橡树已有可查询的生命值和按期读数，尚无自动回血或伤害结算。工坊和森林基准共用 [N1 原生规格](#native-n1)，玩家术式的控制图编译与执行属于 N5。
 
 <a id="native-roadmap"></a>
 
@@ -26,9 +26,27 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 ## 专用物理实施顺序
 
+**第一阶段已完成（2026-12-28）**　`feat/rapier-physics` 已从外部 Rapier 切到[包内动力学](docs/PHYSICS.md#kernel)。刚体和旋转关节[共同推进](crates/isleward_physics/src/solver/articulation/ship/group.rs)，沿用宿主线程池。对比 `a397cbd`，[三包原有 600 项](docs/PHYSICS_VALIDATION.md#kernel-parity)结果和失败诊断相同，325 项通过，275 项既有失败，新增 6 项通过。115,400 行逐刻输出相同。原版 Stress 和包内 Full 各有一次超时，保留退出 124，[按原输入补测](docs/PHYSICS_VALIDATION.md#kernel-rerun)后四档去重 6,438 组全部对齐，仍有 5,956 组失败。见[逐项失败清单](docs/PHYSICS_FAILURES.tsv)。
+
+**性能边界**　[三线程无诊断对照](docs/PHYSICS_VALIDATION.md#kernel-timings)中，稀疏万箱的批次 p50 中位数从 5.665 降至 4.656 ms。双垫和差速的 p99 升高，共同平移最大单刻达到 24.021 ms。接触路径改动后需复测长尾和超预算次数。
+
+**下一处玩法缺口**　[滑动组](crates/isleward_physics/src/solver/tests/sliding.rs)在 `master` 的 `e62cec4` 通过 14/14，`a397cbd` 通过 3/14。保留两条基线。合并几何前，先把接缝误碰、接触行数和冲量记账分开复现。下方 P0–P4、BP 与 [PVS 记录](docs/PHYSICS_VALIDATION.md)按原提交保留。
+
+### 近期目标
+
+| 顺序 | 工作 | 完成标准 |
+|---|---|---|
+| 1（已完成） | 把 Rapier 3D 双精度动力学按模块拆入 `isleward_physics`，以[对象关系](docs/PHYSICS.md#motion-ownership)组织逻辑输入与运动输出 | 保留上游出处、许可和同输入对照。迁入阶段不改玩法，休眠唤醒、冲量、关节和并行行为无新增回归，已知失败逐项列明 |
+| 2 | 恢复等形合并，统一[体素外表面与接触归属](docs/PHYSICS.md#local-data) | 整板、分片、不等厚同顶面在固定与运动甲板上无假侧撞。真实台阶、孔洞、斜坡、关节安装面和外部碰撞分别验收 |
+| 3 | 区分[稳定、休眠和静载](docs/PHYSICS.md#stability)，验证实际载荷和低速控制 | 临界微推可稳住，撤撑能落下，低速电机能持续转动，失重惯性不被抹去。长期静载不因休眠消失或重复计为撞击 |
+
+随后按[机构、场与规模](#physics-next)验证牵引、定着、稳定舱室、整船动量和跨场接触。多人预留[服务端权威、客户端非权威](docs/DESIGN.md#physics-replication)的输入与状态边界。当前不实施网络协议、客户端预测或全世界锁步。
+
+### 历史基线与回放
+
 **起点 `73526e3`。** [权威刻](crates/isleward_logic/src/logic.rs#L537-L592)在提交到期编辑时完成分区，随后用新结构处理读数与物理。`LogicWorld` 拥有身份、时钟和位姿，[物理包](crates/isleward_physics/src/lib.rs)只依赖 `glam` 与 `voxel`。[射线拾取](crates/isleward_logic/src/logic/pick.rs)负责选中目标，不代替体积碰撞。未启用物理的旧取景和基准保持原行为。
 
-### 第一轮交付：玩家亲手搭建、拆开、落地后再编辑（P0–P4 已完成）
+### P0–P4 历史验收 · 搭建、拆开、落地后再编辑
 
 | 顺序 | 实施内容 | 进入下一步前必须通过 |
 |---|---|---|
@@ -102,12 +120,14 @@ Apple M4 / 16 GiB，macOS 27.2.1，Rust 1.102.0-nightly `a27f10be2`，Release。
 
 [BP3](docs/BROAD_PHASE.md#later) 再验证相对运动、共同时间窗与旋转保守界。BP4 相对休眠和临时分组与 P5、P7 协调；[BP5 实验路线](docs/BROAD_PHASE.md#experiments)只在实测瓶颈下按项评估，不作为本次交付条件。
 
-### 第二轮交付：机构、补偿与规模
+<a id="physics-next"></a>
+
+### 后续验收 · 机构、场与规模
 
 | 顺序 | 实施内容 | 退出条件 |
 |---|---|---|
-| P5 · 机构与载荷 | 编译[刚接与活动轴](docs/PHYSICS.md#mechanisms)，驱动双轴炮塔和带载转台，核算堵转、轴负载和[传根余量](docs/PHYSICS.md#root-feedback) | 炮管撞舰桥当刻止动，轴当刻承载；只有未作用的余量下一刻施加一次。增加轴级、改变子步或中途拆轴均不漏算或重算 |
-| P6 · 人工场与运输 | 接入有限供能、线性与转动补偿、一致的能耗记账及[独立货物定着](docs/PHYSICS.md#fixed-cargo) | 对照无补偿、部分、足额、失能；直接接触与机构不能重复花费额度。转弯中释放单件、切开货物、交接与读档均保持身份、质量和速度正确 |
+| P5 · 机构与载荷 | 复核[刚接与活动轴](docs/PHYSICS.md#mechanisms)、带载转台、堵转、[机构反作用](docs/PHYSICS.md#root-feedback)和受限牵引 | 炮管撞舰桥当刻受阻，轴当刻承载。增加轴级、改变子步或中途拆轴均不漏算或重施冲量 |
+| P6 · 空间与运输 | 验证[封闭重力舱、场边界](docs/PHYSICS.md#spaces)、[定着交接](docs/PHYSICS.md#fixed-cargo)、[整船载荷与独立补偿](docs/PHYSICS.md#load) | 舱内跳跃随船，破舱独立失效，偏载改变操纵。转弯释放、子舰出舱和跨场碰撞核对运动与质量交接。补偿从足额到失能均不重复支出 |
 | P7 · 并行与规模 | 依据[实时接触依赖](docs/PHYSICS.md#parallel)拆分任务；对比联合参考解、局部响应归并和并行回代。分别测大量独立载荷、堆叠与多自由根 | 改变线程数、批宽、完成次序，与串行回放核对接触、轨迹、守恒和反馈次数。按[物理验收](docs/PHYSICS.md#verification)报告尾延迟、最大耦合组、重查与归并成本；结果不等价不采纳 |
 
 <a id="native-n1"></a>

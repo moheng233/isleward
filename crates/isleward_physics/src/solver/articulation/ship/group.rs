@@ -6,8 +6,8 @@ use crate::{
     solver::{
         ContactDiagnostic, ContactStep,
         articulation::{AxisStep, Limit},
-        rapier::contact_depth,
         revolute::{Drive, Error, Load},
+        simulation::contact_depth,
         small_steps::SmallSteps,
     },
 };

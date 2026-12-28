@@ -3,7 +3,7 @@ use glam::DVec3;
 use isleward_physics::{Body, Collider, DT, HZ, Mass, Pose, broad_phase::BroadPhase};
 use std::{hint::black_box, time::Instant};
 
-const CASES: [&str; 8] = [
+const CASES: [&str; 9] = [
     "drop100",
     "stack1000",
     "wake10",
@@ -12,6 +12,7 @@ const CASES: [&str; 8] = [
     "convoy10000",
     "split8192",
     "remote",
+    "pads1024",
 ];
 const WARMUP: usize = 4;
 const QUIET_TICKS: usize = (HZ / 2) as usize;
@@ -34,7 +35,7 @@ fn main() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if case == "--help" {
         println!(
-            "working_set [all|场景名] [重复轮数，默认 5] [任务池线程数，默认 0 串行]\n\
+            "working_set [all|场景名] [重复轮数，默认 5] [宿主线程数，默认 0 使用独立池，1 为单线程]\n\
              每轮重建，{HZ} Hz，塔群预热 {TOWER_WARMUP} 刻，其他场景预热 {WARMUP} 刻，连续采样 {TICKS} 刻。\n\
              drop100：100 箱从离地 0.125–0.35 m 开始自由下落，预热后仍在空中，采样后另核对休眠。\n\
              stack1000：250 座四层塔共用只读地板，首刻核对逐层承压，再核对静止等待期与休眠。\n\
@@ -43,6 +44,7 @@ fn main() -> Result<(), String> {
              sparse10000 / convoy10000：无重力，间距 4 m，水平初速分别为 0 / 80 m/s。\n\
              split8192：同 convoy10000，改为 8192 箱且首箱减速至 79 m/s。\n\
              remote：预热同 stack1000，每采样刻只重置远处三体，80 m/s 弹丸撞箱再撞墙。\n\
+             pads1024：1024 箱各由独立双垫支撑，每采样刻用竖直速度增量确认仍承压。\n\
              同场景两版先比 input（采样前状态），再比 trace（逐刻累积）：按数组顺序混合 ID、休眠位、位姿与线/角速度的原始浮点位。\n\
              时间为最近秩分位数。工作量为采样刻总和，peak_sweeps 取最大值，last_ 只计每刻末次宽相查询。"
         );
@@ -114,6 +116,27 @@ fn tower_boxes(name: &str) -> usize {
 }
 
 fn prepare(name: &str, warmup: usize, broad: &mut BroadPhase) -> Result<Vec<Body>, String> {
+    if name == "pads1024" {
+        let half = DVec3::splat(0.5);
+        let mut pad = cube(0, DVec3::ZERO, half, 0., DVec3::ZERO);
+        pad.colliders = [
+            Collider::cuboid(-half, DVec3::new(-0.125, 0.5, 0.5)),
+            Collider::cuboid(DVec3::new(0.125, -0.5, -0.5), half),
+        ]
+        .into();
+        let mut bodies = Vec::with_capacity(2048);
+        for i in 0..1024 {
+            let center = grid(i, 32) * 3.;
+            pad.id = (2 * i) as u64;
+            pad.pose.translation = center;
+            bodies.push(pad.clone());
+            bodies.push(cube(2 * i + 1, center + DVec3::Z, half, KG, GRAVITY));
+        }
+        for _ in 0..warmup {
+            broad.step(&mut bodies, DT)?;
+        }
+        return Ok(bodies);
+    }
     if matches!(name, "sparse10000" | "convoy10000" | "split8192") {
         let count = if name == "split8192" { 8192 } else { 10_000 };
         let mut bodies: Vec<_> = (0..count)
@@ -328,6 +351,14 @@ fn measure(name: &str, rounds: usize, executor: Option<&TaskExecutor>) -> Result
         let input = fingerprint(0xcbf29ce484222325, &bodies);
         let mut trace = input;
         let mut woken = [false; 10];
+        let mut vertical = (name == "pads1024").then(|| {
+            bodies
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .map(|b| b.linear.z)
+                .collect::<Vec<_>>()
+        });
         for tick in 1..=TICKS {
             if let Some(strike) = &remote {
                 bodies[1001..].clone_from_slice(strike);
@@ -352,7 +383,17 @@ fn measure(name: &str, rounds: usize, executor: Option<&TaskExecutor>) -> Result
             last_candidates += broad.stats().candidates;
             last_world_node_tests += broad.stats().world_node_tests;
             sleeping += bodies.iter().filter(|b| b.sleeping).count();
-            verify(name, &bodies, tick, &mut woken);
+            if let Some(previous) = &mut vertical {
+                for (b, velocity) in bodies.iter().skip(1).step_by(2).zip(previous) {
+                    assert!(
+                        !b.sleeping && b.linear.z - *velocity > GRAVITY.z * DT,
+                        "{tick} {b:?}"
+                    );
+                    *velocity = b.linear.z;
+                }
+            } else {
+                verify(name, &bodies, tick, &mut woken);
+            }
             trace = fingerprint(trace, &bodies);
         }
         let state = (

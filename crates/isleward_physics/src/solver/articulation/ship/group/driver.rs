@@ -3,11 +3,11 @@ use super::{AxisStep, Body, ContactDiagnostic, DT, Error, GroupStep, Limit, Load
 use crate::precision::OVERLAP_M;
 use crate::solver::{
     articulation::{Command, MountInterface, Node},
-    rapier::{JointDriver, quat, rotation, slot, vec3, vector},
+    kernel as r,
     revolute::{Motor, Mount, State, positive_work},
+    simulation::{JointDriver, quat, rotation, vec3, vector},
 };
 use glam::{DQuat, DVec3};
-use rapier3d_f64::prelude as r;
 use std::{
     collections::BTreeMap,
     f64::consts::{PI, TAU},
@@ -122,7 +122,7 @@ impl Driver {
         });
     }
 
-    fn contact(&mut self, world: &r::PhysicsWorld, contact: &ContactDiagnostic) {
+    fn contact(&mut self, world: &r::State, contact: &ContactDiagnostic) {
         let a = self.index[&contact.first];
         let b = self.index[&contact.second];
         let external = self.parts[a].root != self.parts[b].root;
@@ -266,7 +266,7 @@ impl Axis {
 
     fn observe(
         &mut self,
-        world: &r::PhysicsWorld,
+        world: &r::State,
         parts: &mut [Part],
         time: f64,
         dt: f64,
@@ -330,24 +330,16 @@ impl Axis {
 
 impl r::PhysicsHooks for Driver {
     fn modify_solver_contacts(&self, context: &mut r::ContactModificationContext<'_>) {
-        let (Some(a), Some(b), r::ModifiableContacts::Rigid(patch)) = (
-            context.rigid_body1,
-            context.rigid_body2,
-            &mut context.contacts,
-        ) else {
-            return;
-        };
-        let (a, b) = (slot(&context.bodies[a]), slot(&context.bodies[b]));
-        // 装配序中父体总在子体之前，Rapier 流形的两侧顺序则不固定。
+        let [a, b] = context.slots;
+        // 装配序中父体总在子体之前，接触流形的两侧顺序则不固定。
         let child = &self.parts[a.max(b)];
         let Some((parent, interface)) = child.interface else {
             return;
         };
-        let m = patch.manifold;
-        let (housing, head) = if a < b {
-            (m.subshape1, m.subshape2)
+        let [housing, head] = if a < b {
+            context.subshapes
         } else {
-            (m.subshape2, m.subshape1)
+            [context.subshapes[1], context.subshapes[0]]
         };
         if a.min(b) != parent || housing as usize != interface.housing {
             return;
@@ -360,8 +352,8 @@ impl r::PhysicsHooks for Driver {
         // 转盘与加装体素可能合并为同一凸块，按子形状局部锚点保留接口以外的接触。
         let center = (leaf.min + leaf.max) * 0.5;
         let region = region.expanded(OVERLAP_M);
-        patch.solver_contacts.retain(|c| {
-            let point = &m.points[c.contact_indices()[0] as usize];
+        context.solver_contacts.retain(|c| {
+            let point = &context.points[c.contact_indices()[0] as usize];
             let local = center
                 + vec3(if a < b {
                     point.local_p2
@@ -380,14 +372,17 @@ impl JointDriver for Driver {
 
     fn prepare(
         &mut self,
-        world: &mut r::PhysicsWorld,
-        handles: &BTreeMap<u64, r::RigidBodyHandle>,
+        world: &mut r::State,
+        handles: &[r::RigidBodyHandle],
     ) -> Result<(), String> {
-        for part in &mut self.parts {
-            part.handle = handles[&part.before.id];
+        assert_eq!(self.parts.len(), handles.len());
+        for (part, &handle) in self.parts.iter_mut().zip(handles) {
+            debug_assert_eq!(part.before.id, world.bodies[handle].id);
+            part.handle = handle;
         }
         let mut previous: BTreeMap<_, _> = world
-            .impulse_joints()
+            .impulse_joints
+            .iter()
             .map(|(h, joint)| (joint.body2().into_raw_parts(), h))
             .collect();
         for a in &mut self.axes {
@@ -405,21 +400,21 @@ impl JointDriver for Driver {
                     a.handle = handle;
                     continue;
                 }
-                world.remove_impulse_joint(handle);
+                world.impulse_joints.remove(handle, true);
             }
             if depth != 0. {
                 self.error = Some(Error::Interference);
                 return Err(format!("overlapping assembly at joint {}", a.cmd.id));
             }
-            a.handle = world.insert_impulse_joint(parent, child, desired);
+            a.handle = world.impulse_joints.insert(parent, child, desired, true);
         }
         for handle in previous.into_values() {
-            world.remove_impulse_joint(handle);
+            world.impulse_joints.remove(handle, true);
         }
         Ok(())
     }
 
-    fn before_step(&mut self, world: &mut r::PhysicsWorld, dt: f64) {
+    fn before_step(&mut self, world: &mut r::State, dt: f64) {
         for axis in &self.axes {
             let old = &world.impulse_joints.get(axis.handle).unwrap().data;
             let mut next = *old;
@@ -441,7 +436,7 @@ impl JointDriver for Driver {
         }
     }
 
-    fn after_step(&mut self, world: &r::PhysicsWorld, dt: f64, impulses: &[ContactDiagnostic]) {
+    fn after_step(&mut self, world: &r::State, dt: f64, impulses: &[ContactDiagnostic]) {
         for contact in impulses {
             self.contact(world, contact);
         }

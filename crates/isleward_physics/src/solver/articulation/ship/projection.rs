@@ -1,5 +1,5 @@
 use super::{DVec3, Error, Load, Ship, angular_momentum};
-use rapier3d_f64::na::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector};
 
 pub(super) struct Projection {
     pub velocities: Vec<(DVec3, DVec3)>,

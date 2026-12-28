@@ -1931,9 +1931,18 @@ dependencies = [
 name = "isleward_physics"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
+ "bitflags 2.13.2",
  "bootstarp_tasks",
  "glam 0.34.3",
- "rapier3d-f64",
+ "glamx",
+ "nalgebra",
+ "num-traits",
+ "parry3d-f64",
+ "profiling",
+ "rayon",
+ "simba",
+ "static_assertions",
  "voxel",
 ]
 
@@ -3355,27 +3364,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
 dependencies = [
  "rustversion",
-]
-
-[[package]]
-name = "rapier3d-f64"
-version = "0.36.1"
-source = "git+https://github.com/dimforge/rapier.git?rev=b0f27467a6d8ea03495bd96c5d0896bea19f9a2c#b0f27467a6d8ea03495bd96c5d0896bea19f9a2c"
-dependencies = [
- "approx",
- "arrayvec",
- "bitflags 2.13.2",
- "glamx",
- "log",
- "nalgebra",
- "num-traits",
- "parry3d-f64",
- "profiling",
- "rayon",
- "serde",
- "simba",
- "static_assertions",
- "thiserror 2.0.21",
 ]
 
 [[package]]

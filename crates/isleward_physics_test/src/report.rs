@@ -20,6 +20,7 @@ use std::{
 
 mod inventory;
 pub(crate) mod replay;
+mod results;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Tier {
@@ -93,16 +94,12 @@ pub(crate) struct Checks {
     trace: Option<BufWriter<File>>,
     playback: Option<Vec<replay::ReplayFrame>>,
     focus: usize,
-    solves: usize,
-    capped: usize,
+    convergence: results::Convergence,
     sweeps: usize,
     normal_blocks: [usize; 2],
     transfers: [usize; 2],
     friction: [usize; 2],
-    iterations: usize,
-    max_residual: f64,
     penetration: f64,
-    warm: usize,
 }
 
 impl Checks {
@@ -125,15 +122,8 @@ impl Checks {
         if let Some(frames) = &mut self.playback {
             replay::record(frames, self.tick, frame);
         }
-        self.solves += frame.solves.len();
-        self.capped += frame.solves.iter().filter(|s| !s.stopped_by_delta).count();
+        self.convergence.record(&frame.solves);
         self.sweeps += frame.stats.sweep_queries;
-        for solve in &frame.solves {
-            assert!(solve.last_delta_mps.is_finite() && solve.max_normal_error_mps.is_finite());
-            self.iterations += solve.iterations;
-            self.max_residual = self.max_residual.max(solve.max_normal_error_mps);
-            self.warm += solve.warm_rows;
-        }
         for sub in &frame.audit.substeps {
             for attempt in &sub.attempts {
                 let counter = match attempt.kind {
@@ -412,11 +402,7 @@ pub(crate) fn run(
         version("git", &["status", "--porcelain"])
     )
     .unwrap();
-    writeln!(
-        output,
-        "id\tparams\tstatus\tchecks\tcapped\tsolves\tsweeps\tblock_ok\tblock_rejected\twarm\tresidual_mps\tpenetration_m\tviolations\tfirst\ttransfer_ok\ttransfer_rejected\titerations\telapsed_us\tfriction_ok\tfriction_rejected"
-    )
-    .unwrap();
+    writeln!(output, "{}", results::HEADER).unwrap();
     let mut counts = [0usize; 3];
     let mut metric_count = 0;
     let mut by_case = BTreeMap::new();
@@ -507,25 +493,7 @@ pub(crate) fn run(
                 entry.1 = *error;
             }
         }
-        writeln!(
-            output,
-            "{}\t{}\t{status}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{:e}\t{:?}\t{:?}\t{}\t{}\t{}\t{elapsed}\t{}\t{}",
-            case.id,
-            case.params,
-            c.count,
-            c.capped,
-            c.solves,
-            c.sweeps,
-            c.normal_blocks[1],
-            c.normal_blocks[0],
-            c.warm,
-            c.max_residual,
-            c.penetration,
-            c.violations,
-            c.first.or(c.undecided),
-            c.transfers[1], c.transfers[0], c.iterations, c.friction[1], c.friction[0]
-        )
-        .unwrap();
+        c.write_result(&mut output, case, status, elapsed).unwrap();
         output.flush().unwrap();
         peaks.flush().unwrap();
     }

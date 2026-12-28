@@ -7,6 +7,9 @@ use bootstarp_tasks::{TaskError, TaskLimits, WORKER_STACK_BYTES, WorkerScope};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::{sync::LazyLock, thread};
 
+#[cfg(test)]
+mod atomic_tests;
+
 static STANDALONE_POOL: LazyLock<Result<ThreadPool, String>> = LazyLock::new(|| {
     let available = thread::available_parallelism().map_or(1, usize::from);
     physics_pool("standalone", TaskLimits::default().workers.min(available))

@@ -402,6 +402,9 @@ impl StagedIslandSolver {
 
         let vs = &mut self.velocity_solver;
         let js = &mut self.joint_constraints;
+        let (observations, warm_rows) =
+            self.diagnostics
+                .prepare(num_workers, island_bodies.len(), num_chunks, &self.groups);
         let ctx = SharedCtx {
             sync: &self.sync,
             chunk_segments: &self.chunk_segments,
@@ -428,6 +431,7 @@ impl StagedIslandSolver {
             gyro: slots(&mut vs.solver_gyro),
             coulomb_builders: slots(&mut set.simd_velocity_coulomb_constraints_builder),
             coulomb_constraints: slots(&mut set.simd_velocity_coulomb_constraints),
+            observations,
             bodies: bodies.bodies.slots(),
             any_gyroscopic: &self.any_gyroscopic,
             any_ccd_active: &self.any_ccd_active,
@@ -440,22 +444,20 @@ impl StagedIslandSolver {
         // inline. Non-parallel/wasm build: `num_workers == 1`, worker 0 runs inline and
         // `StageSync` advances every stage immediately (no spawning/stealing/spinning).
 
+        let (leader, workers) = warm_rows.split_first_mut().unwrap();
         rayon::in_place_scope(|scope| {
-            for worker_id in 1..num_workers {
+            for (index, rows) in workers.iter_mut().enumerate() {
                 scope.spawn(move |_| {
                     // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
-                    unsafe {
-                        run_worker(ctx_ref, worker_id);
-                    }
+                    *rows = unsafe { run_worker(ctx_ref, index + 1) };
                 });
             }
 
             // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
-            unsafe {
-                run_worker(ctx_ref, 0);
-            }
+            *leader = unsafe { run_worker(ctx_ref, 0) };
         });
 
+        self.diagnostics.finish();
         self.post_solve_ccd_active = self.any_ccd_active.load(Ordering::Relaxed);
     }
 }

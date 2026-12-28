@@ -1,5 +1,7 @@
 use glam::DVec3;
-use isleward_physics::{Body, Collider, DT, HZ, Mass, Pose, broad_phase::BroadPhase};
+use isleward_physics::{
+    Body, Collider, DT, HZ, Mass, Pose, broad_phase::BroadPhase, solver::SolveStop,
+};
 use std::sync::Arc;
 
 fn slab(id: u64, half: DVec3, z: f64, kg: f64) -> Body {
@@ -20,6 +22,21 @@ fn slab(id: u64, half: DVec3, z: f64, kg: f64) -> Body {
     }
 }
 
+#[derive(Default)]
+struct Exits {
+    count: usize,
+    peak_normal_error_mps: f64,
+}
+
+impl Exits {
+    fn peak_json(&self) -> String {
+        if self.count == 0 {
+            return "null".into();
+        }
+        format!("{:e}", self.peak_normal_error_mps)
+    }
+}
+
 fn stack(layers: u64, top_ratio: f64) -> Result<(), String> {
     let mut bodies = vec![slab(1, DVec3::new(5., 5., 0.5), -0.5, 1.)];
     for i in 1..=layers {
@@ -28,27 +45,60 @@ fn stack(layers: u64, top_ratio: f64) -> Result<(), String> {
     }
     let mut broad = BroadPhase::default();
     let mut solves = 0;
-    let mut capped = 0;
-    let mut rows = 0;
+    let mut fixed = Exits::default();
+    let mut delta = Exits::default();
+    let mut limit = Exits::default();
+    let mut unobserved = 0;
+    let mut biased_row_visits = 0;
+    let mut stabilization_row_visits = 0;
     let mut warm_rows = 0;
-    let mut peak_delta = 0_f64;
-    let mut peak_limit = 0_f64;
     for _ in 0..HZ {
         for s in broad.step_with_convergence(&mut bodies, DT)? {
             solves += 1;
-            rows += s.constraints * s.iterations;
+            let exits = match s.stop {
+                SolveStop::FixedBudget => &mut fixed,
+                SolveStop::Delta => &mut delta,
+                SolveStop::IterationLimit => &mut limit,
+                SolveStop::Unobserved => {
+                    unobserved += 1;
+                    continue;
+                }
+            };
+            assert!(s.max_normal_error_mps.is_finite());
+            exits.count += 1;
+            exits.peak_normal_error_mps = exits.peak_normal_error_mps.max(s.max_normal_error_mps);
+            // 此示例的有效接触行同轮求解，按实测轮数换算逻辑行次，不计 SIMD 补位。
+            biased_row_visits += s.constraints * s.iterations;
+            stabilization_row_visits += s.constraints * s.stabilization_iterations;
             warm_rows += s.warm_rows;
-            if s.stopped_by_delta {
-                peak_delta = peak_delta.max(s.max_normal_error_mps);
-            } else {
-                capped += 1;
-                peak_limit = peak_limit.max(s.max_normal_error_mps);
-            }
         }
     }
+    assert_eq!(solves, fixed.count + delta.count + limit.count + unobserved);
     let top_z = bodies[layers as usize].center().z;
     println!(
-        r#"{{"layers":{layers},"top_ratio":{top_ratio},"ticks":{HZ},"solves":{solves},"at_limit":{capped},"row_visits":{rows},"warm_rows":{warm_rows},"delta_exit_peak_normal_error_mps":{peak_delta:e},"limit_exit_peak_normal_error_mps":{peak_limit:e},"top_z_m":{top_z}}}"#
+        concat!(
+            r#"{{"layers":{},"top_ratio":{},"ticks":{},"solves":{},"at_limit":{},"#,
+            r#""row_visits":{},"warm_rows":{},"delta_exit_peak_normal_error_mps":{},"#,
+            r#""limit_exit_peak_normal_error_mps":{},"top_z_m":{},"fixed_budget":{},"#,
+            r#""stopped_by_delta":{},"unobserved":{},"fixed_budget_peak_normal_error_mps":{},"#,
+            r#""stabilization_row_visits":{},"total_row_visits":{}}}"#,
+        ),
+        layers,
+        top_ratio,
+        HZ,
+        solves,
+        limit.count,
+        biased_row_visits,
+        warm_rows,
+        delta.peak_json(),
+        limit.peak_json(),
+        top_z,
+        fixed.count,
+        delta.count,
+        unobserved,
+        fixed.peak_json(),
+        stabilization_row_visits,
+        biased_row_visits + stabilization_row_visits,
     );
     Ok(())
 }

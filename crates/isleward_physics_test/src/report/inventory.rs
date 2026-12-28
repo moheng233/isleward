@@ -1,4 +1,4 @@
-use super::{Case, Tier};
+use super::{Case, Tier, results::HEADER};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -108,16 +108,22 @@ pub(super) fn verify(dir: &Path, selected: &[Case], metrics: usize) -> Result<()
     let read = |name: &str| fs::read_to_string(dir.join(name)).map_err(|e| format!("{name}: {e}"));
     let results = read("results.tsv")?;
     let peaks = read("metrics.tsv")?;
+    let mut rows = results.lines();
     if read("manifest.tsv")? != manifest(selected)
         || !peaks.ends_with('\n')
         || peaks.lines().count() != metrics + 1
         || !results.ends_with('\n')
-        || results.lines().count() != selected.len() + 1
+        || rows.next() != Some(HEADER)
+        || rows.clone().count() != selected.len()
     {
         return Err("incomplete PVS report".into());
     }
-    for (i, (row, c)) in results.lines().skip(1).zip(selected).enumerate() {
+    let width = HEADER.split('\t').count();
+    for (i, (row, c)) in rows.zip(selected).enumerate() {
         let mut fields = row.split('\t');
+        if fields.clone().count() != width {
+            return Err(format!("incomplete result {i}"));
+        }
         if fields.next() != Some(c.id) || fields.next() != Some(&c.params) {
             return Err(format!("result {i} differs from manifest"));
         }
@@ -154,10 +160,24 @@ fn interrupted_report_is_not_a_pass() {
     fs::create_dir_all(&dir).unwrap();
     publish(&dir, &cases).unwrap();
     fs::write(dir.join("metrics.tsv"), "header\n").unwrap();
-    fs::write(dir.join("results.tsv"), "header\nPVS-BODY-001\t\tpass").unwrap();
+    let results = dir.join("results.tsv");
+    let mut checks = super::Checks::default();
+    checks.require("test", 0, true);
+    let mut valid = format!("{HEADER}\n").into_bytes();
+    checks
+        .write_result(&mut valid, &cases[0], "pass", 0)
+        .unwrap();
+    fs::write(&results, &valid[..valid.len() - 1]).unwrap();
     assert!(verify(&dir, &cases, 0).is_err());
-    fs::write(dir.join("results.tsv"), "header\nPVS-BODY-001\t\tpass\n").unwrap();
+    fs::write(&results, format!("{HEADER}\nPVS-BODY-001\t\tpass\n")).unwrap();
+    assert!(verify(&dir, &cases, 0).is_err());
+    fs::write(&results, &valid).unwrap();
+    verify(&dir, &cases, 0).unwrap();
     assert!(verify(&dir, &cases, 1).is_err());
-    fs::write(dir.join("results.tsv"), "header\nPVS-BODY-001\t\tfail\n").unwrap();
+    let mut failed = format!("{HEADER}\n").into_bytes();
+    checks
+        .write_result(&mut failed, &cases[0], "fail", 0)
+        .unwrap();
+    fs::write(&results, failed).unwrap();
     assert!(verify(&dir, &cases, 0).is_err());
 }

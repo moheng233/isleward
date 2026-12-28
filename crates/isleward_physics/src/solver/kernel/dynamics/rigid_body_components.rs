@@ -190,6 +190,15 @@ impl RigidBodyMassProps {
             .map(crate::solver::kernel::utils::inv)
     }
 
+    fn add_collider_mass(&mut self, props: &ColliderMassProps, shape: &ColliderShape, pose: &Pose) {
+        let mass = props.mass_properties(shape.as_ref());
+        // 零质量矩经偏移或旋转后不再等于 Parry 的零元，会触发多余的主轴分解。
+        if mass.inv_mass == 0.0 && mass.inv_principal_inertia == Vector::ZERO {
+            return;
+        }
+        self.local_mprops += mass.transform_by(pose);
+    }
+
     pub fn recompute_mass_properties_from_colliders(
         &mut self,
         colliders: &ColliderSet,
@@ -210,11 +219,7 @@ impl RigidBodyMassProps {
                 && co.is_enabled()
                 && let Some(co_parent) = co.parent
             {
-                let to_add = co
-                    .mprops
-                    .mass_properties(&*co.shape)
-                    .transform_by(&co_parent.pos_wrt_parent);
-                self.local_mprops += to_add;
+                self.add_collider_mass(&co.mprops, &co.shape, &co_parent.pos_wrt_parent);
             }
         }
 
@@ -612,10 +617,7 @@ impl RigidBodyColliders {
         }
 
         self.0.push(co_handle);
-        let mass_properties = co_mprops
-            .mass_properties(&**co_shape)
-            .transform_by(&co_parent.pos_wrt_parent);
-        rb_mprops.local_mprops += mass_properties;
+        rb_mprops.add_collider_mass(co_mprops, co_shape, &co_parent.pos_wrt_parent);
         rb_mprops.update_world_mass_properties(rb_type, &rb_pos.position);
     }
 

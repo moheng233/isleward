@@ -212,6 +212,17 @@ impl PhysicsPipeline {
         if let Some((_, island_id)) = split_bid {
             islands.persistent.schedule_split(island_id);
         }
+        self.sleep_candidates.clear();
+        if self.staged_solver.diagnostics.audit {
+            // sleep() 会把累积时间改写为阈值，必须在分岛决定休眠前取样。
+            self.sleep_candidates
+                .extend(self.active_body_handles.iter().filter_map(|&handle| {
+                    let activation = &bodies[handle].activation;
+                    activation
+                        .is_eligible_for_sleep()
+                        .then_some((handle, activation.time_since_can_sleep))
+                }));
+        }
         // NOTE: islands update must be done after the narrow-phase.
         islands.update_islands(
             bodies,
@@ -247,6 +258,7 @@ impl PhysicsPipeline {
         // Solve the single awake island. The staged solver is the only solver: a parallel
         // build fans the colored constraints across `num_threads` workers; otherwise
         // `num_threads` = 1 and it runs inline, skipping all cross-worker coordination.
+        self.staged_solver.diagnostics.clear();
         if let Some(island_id) = islands.awake_island {
             let num_threads = rayon::current_num_threads();
             let (graph, manifold_store, contact_color_masks) = narrow_phase.solver_data();

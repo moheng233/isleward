@@ -49,15 +49,43 @@ pub struct ContactStep {
 
 const CONTACT_DEBUG_LIMIT: usize = 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolveStop {
+    FixedBudget,
+    Delta,
+    IterationLimit,
+    Unobserved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolvePhase {
+    Biased,
+    Stabilization,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolveDiagnostic {
     pub time: f64,
     pub constraints: usize,
     pub warm_rows: usize,
     pub iterations: usize,
+    pub stabilization_iterations: usize,
+    pub stop: SolveStop,
     pub stopped_by_delta: bool,
     pub last_delta_mps: f64,
     pub max_normal_error_mps: f64,
+}
+
+impl SolveDiagnostic {
+    pub fn last_phase(&self) -> Option<SolvePhase> {
+        if self.stop == SolveStop::Unobserved {
+            return None;
+        }
+        if self.stabilization_iterations != 0 {
+            return Some(SolvePhase::Stabilization);
+        }
+        (self.iterations != 0).then_some(SolvePhase::Biased)
+    }
 }
 
 enum Report<'a> {

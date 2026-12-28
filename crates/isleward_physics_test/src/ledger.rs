@@ -4,10 +4,13 @@ use crate::{
 };
 use glam::{DMat3, DQuat, DVec3};
 use isleward_physics::{
-    Body, DT,
+    Body, DT, SolveStop,
     solver::audit::{AttemptKind, Substep},
 };
 use std::collections::BTreeMap;
+
+#[cfg(test)]
+mod free_motion;
 
 const ABS_NS: f64 = 1e-9;
 const ABS_NMS: f64 = 1e-9;
@@ -64,12 +67,11 @@ fn contact_totals(c: &mut Checks, s: &Substep, ids: &BTreeMap<u64, usize>) -> Ve
     sums
 }
 
-fn arrival(c: &mut Checks, body: &Body, i: usize, previous: Option<&Substep>, s: &Substep, h: f64) {
+fn arrival(c: &mut Checks, body: &Body, i: usize, previous: Option<&Substep>, s: &Substep) {
     let id = body.id;
     let at = format_args!("t={}:id={id}", s.time);
-    let before = s.before[i];
-    let incoming = s.fit_from.get(i).copied().unwrap_or(before);
-    let (linear, angular) = if let Some(prev) = previous {
+    let incoming = s.incoming[i];
+    let (linear, angular, sleeping) = if let Some(prev) = previous {
         let old = prev.after[i];
         let path = prev.path[i];
         let elapsed = s.time - prev.time;
@@ -95,29 +97,71 @@ fn arrival(c: &mut Checks, body: &Body, i: usize, previous: Option<&Substep>, s:
             1e-10,
         );
         // 纠偏只影响飞行轨迹，不给下一边界引入额外动量。
-        (old.linear, old.angular)
+        (old.linear, old.angular, old.sleeping)
     } else {
         c.require(
             "initial-pose",
             at,
             incoming.pose == body.pose && incoming.center == body.center(),
         );
-        if before.sleeping && !body.prescribed && !body.sleeping {
-            (DVec3::ZERO, DVec3::ZERO)
-        } else {
-            (body.linear, body.angular)
-        }
+        (body.linear, body.angular, body.sleeping)
     };
-    let dv = if body.prescribed {
-        DVec3::ZERO
+    c.require(
+        "motion-continuity",
+        at,
+        incoming.id == id
+            && incoming.linear == linear
+            && incoming.angular == angular
+            && incoming.sleeping == sleeping,
+    );
+    let fit = s.fit_from.get(i).copied().unwrap_or(s.before[i]);
+    c.require(
+        "pose-only-fit",
+        at,
+        fit.id == id
+            && fit.pose == incoming.pose
+            && fit.center == incoming.center
+            && (s.fit_from.is_empty() || (fit.linear == linear && fit.angular == angular)),
+    );
+}
+
+fn free_flight(c: &mut Checks, body: &Body, i: usize, s: &Substep, h: f64, inertia: DMat3) {
+    let at = format_args!("t={}:id={}", s.time, body.id);
+    let (incoming, free, before) = (s.incoming[i], s.free[i], s.before[i]);
+    let applied = h > 0. && !body.prescribed && !before.sleeping;
+    c.require(
+        "free-source",
+        at,
+        free.id == body.id
+            && free.applied == applied
+            && free.external_linear.is_finite()
+            && free.gyroscopic_angular.is_finite()
+            && (applied
+                || (free.external_linear == DVec3::ZERO && free.gyroscopic_angular == DVec3::ZERO)),
+    );
+    let (linear, angular) = if !incoming.sleeping && before.sleeping {
+        (DVec3::ZERO, DVec3::ZERO)
     } else {
-        body.gravity * h
+        (incoming.linear, incoming.angular)
     };
-    let impulse = body.mass.kg * dv;
     c.require(
         "free-flight",
         at,
-        before.linear == linear + dv && before.angular == angular,
+        before.linear == linear + free.external_linear
+            && before.angular - angular == free.gyroscopic_angular,
+    );
+    let dv = if applied {
+        body.gravity * h
+    } else {
+        DVec3::ZERO
+    };
+    let impulse = body.mass.kg * dv;
+    c.vector(
+        "applied[Ns]",
+        at,
+        body.mass.kg * free.external_linear,
+        impulse,
+        ABS_NS + REL * impulse.length(),
     );
     c.vector(
         "gravity[Ns]",
@@ -126,13 +170,23 @@ fn arrival(c: &mut Checks, body: &Body, i: usize, previous: Option<&Substep>, s:
         impulse,
         ABS_NS + REL * impulse.length(),
     );
-    c.require(
-        "pose-only-fit",
-        at,
-        incoming.id == id
-            && (incoming.linear == linear || incoming.linear == before.linear)
-            && incoming.angular == angular,
-    );
+    if applied {
+        // 世界系直接用原始张量验证显式陀螺步及角动量模长修正，不依赖内核主轴。
+        let momentum = inertia * angular;
+        let trial = momentum - angular.cross(momentum) * h;
+        let expected = if trial.length_squared() == 0. {
+            DVec3::ZERO
+        } else {
+            trial * (momentum.length() / trial.length()) - momentum
+        };
+        c.vector(
+            "gyroscopic[Nms]",
+            at,
+            inertia * free.gyroscopic_angular,
+            expected,
+            ABS_NMS + REL * expected.length(),
+        );
+    }
 }
 
 pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
@@ -157,25 +211,11 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
     assert_eq!(audit.substeps[0].time, 0.);
     assert_eq!(audit.substeps.last().unwrap().time, DT);
     let mut sleep = audit.sleep.iter();
-    let mut suspended = Vec::with_capacity(ids.len());
-    for (b, a) in frame.before.iter().zip(&audit.substeps[0].before) {
-        let frozen = a.sleeping && !b.prescribed;
-        suspended.push(frozen);
-        if frozen && !b.sleeping {
-            c.require(
-                "sleep-projection",
-                b.id,
-                sleep.next().is_some_and(|p| {
-                    p.id == b.id
-                        && p.quiet_seconds.is_finite()
-                        && p.quiet_seconds >= 0.5
-                        && p.linear == b.linear
-                        && p.angular == b.angular
-                }),
-            );
-        }
-    }
-    c.require("unused-sleep-projection", "all", sleep.next().is_none());
+    let mut suspended: Vec<_> = audit.substeps[0]
+        .before
+        .iter()
+        .map(|a| a.sleeping)
+        .collect();
     for (body, &(id, external)) in frame.before.iter().zip(&audit.external) {
         let expected = if body.prescribed {
             DVec3::ZERO
@@ -194,6 +234,8 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
     let mut kicks = 0;
     let mut solves = frame.solves.iter();
     for (step, s) in audit.substeps.iter().enumerate() {
+        assert_eq!(s.incoming.len(), ids.len());
+        assert_eq!(s.free.len(), ids.len());
         assert_eq!(s.before.len(), ids.len());
         assert_eq!(s.solved.len(), ids.len());
         assert_eq!(s.after.len(), ids.len());
@@ -213,27 +255,61 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
             let solve = solves.next().expect("missing solve diagnostic");
             c.require("solve-time", s.time, solve.time == s.time);
             c.require("row-count", s.time, solve.constraints == s.rows.len());
+            c.require(
+                "solve-observed",
+                s.time,
+                solve.stop != SolveStop::Unobserved,
+            );
             let mut warm_count = 0;
+            let mut warm = vec![false; s.rows.len()];
             for attempt in s
                 .attempts
                 .iter()
                 .filter(|a| a.kind == AttemptKind::Warm && a.accepted)
             {
                 warm_count += attempt.rows.len();
+                for &i in &attempt.rows {
+                    c.require(
+                        "warm-row",
+                        s.time,
+                        warm.get_mut(i)
+                            .is_some_and(|seen| !std::mem::replace(seen, true)),
+                    );
+                }
+            }
+            for (i, row) in s.rows.iter().enumerate() {
+                let at = format_args!("t={}:row={i}", s.time);
                 c.require(
                     "warm-seed",
-                    s.time,
-                    attempt
-                        .rows
-                        .iter()
-                        .all(|&i| s.rows.get(i).is_some_and(|r| r.seed_normal > 0.)),
+                    at,
+                    row.seed_normal.is_finite()
+                        && row.seed_normal >= 0.
+                        && row.seed_friction.is_finite()
+                        && warm[i] == (row.seed_normal > 0. || row.seed_friction != DVec3::ZERO),
                 );
+                if row.seed_normal.is_finite() {
+                    c.scalar(
+                        "warm-tangent[Ns]",
+                        at,
+                        row.seed_friction.dot(row.net.normal),
+                        0.,
+                        1e-12 * (1. + row.seed_normal.abs()),
+                    );
+                }
             }
             c.require("warm-count", s.time, solve.warm_rows == warm_count);
             c.require(
                 "warm-at-slice-start",
                 s.time,
                 slice_start || warm_count == 0,
+            );
+        } else {
+            c.require(
+                "warm-row",
+                s.time,
+                !s.attempts
+                    .iter()
+                    .any(|a| a.kind == AttemptKind::Warm && a.accepted && !a.rows.is_empty()),
             );
         }
         let sums = contact_totals(c, s, &ids);
@@ -242,6 +318,29 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
             let at = format_args!("t={}:id={id}", s.time);
             let (a, b, end) = (s.before[i], s.solved[i], s.after[i]);
             c.require("id", at, [a.id, b.id, end.id] == [id; 3]);
+            arrival(c, body, i, previous, s);
+            let incoming = s.incoming[i];
+            if a.sleeping && !incoming.sleeping {
+                c.require(
+                    "sleep-projection",
+                    at,
+                    !body.prescribed
+                        && h > 0.
+                        && sleep.next().is_some_and(|p| {
+                            p.id == id
+                                && p.time == s.time
+                                && p.quiet_seconds.is_finite()
+                                && p.quiet_seconds >= 0.5
+                                && p.linear == incoming.linear
+                                && p.angular == incoming.angular
+                        }),
+                );
+            }
+            c.require(
+                "sleep-state",
+                at,
+                a.sleeping == b.sleeping && b.sleeping == end.sleeping,
+            );
             c.require(
                 "fixed-contact-frame",
                 at,
@@ -250,18 +349,18 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
                     && b.pose == end.pose
                     && b.center == end.center,
             );
-            arrival(c, body, i, previous, s, h);
+            let r = DMat3::from_quat(a.pose.rotation);
+            let inertia = r * body.mass.inertia * r.transpose();
+            free_flight(c, body, i, s, h, inertia);
             if body.prescribed {
                 c.require(
                     "prescribed",
                     at,
-                    a.linear == end.linear && a.angular == end.angular,
+                    !a.sleeping && a.linear == end.linear && a.angular == end.angular,
                 );
                 continue;
             }
             let load = &sums[i];
-            let r = DMat3::from_quat(a.pose.rotation);
-            let inertia = r * body.mass.inertia * r.transpose();
             c.vector(
                 "balance[Ns]",
                 at,
@@ -281,7 +380,7 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
                     "suspended",
                     at,
                     a.sleeping
-                        && a.linear == body.gravity * h
+                        && a.linear == DVec3::ZERO
                         && a.angular == DVec3::ZERO
                         && end.angular == DVec3::ZERO
                         && end.pose == body.pose
@@ -306,6 +405,7 @@ pub(crate) fn reconcile(c: &mut Checks, frame: &Frame) {
             c.vector("sleep-w[rad/s]", at, end.angular, b.angular, projection);
         }
     }
+    c.require("unused-sleep-projection", "all", sleep.next().is_none());
     c.require("external-slices", kicks, kicks == SUBSTEPS);
     assert!(solves.next().is_none(), "missing audited substep");
     for (end, b) in audit

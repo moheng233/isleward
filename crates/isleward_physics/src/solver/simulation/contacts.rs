@@ -4,7 +4,9 @@ use crate::{
     precision::{REPORT_IMPULSE_NS, RIGID_CONTACT_M, SUPPORT_IMPULSE_NS},
     solver::{
         CONTACT_DEBUG_LIMIT, ContactDiagnostic, ContactSample, ContactStep, Report,
-        SolveDiagnostic, audit::ContactRow, small_steps::SmallStepStats,
+        SolveDiagnostic, SolveStop,
+        audit::{Attempt, AttemptKind, ContactRow},
+        small_steps::SmallStepStats,
     },
 };
 use glam::DVec3;
@@ -42,12 +44,14 @@ struct Row {
     end: DVec3,
     gap: f64,
     solved: bool,
+    seed_index: u32,
 }
 
 #[derive(Default)]
 pub(super) struct Contacts {
     starts: Vec<Start>,
     rows: Vec<Row>,
+    audit_seeds: Vec<(f64, DVec3)>,
     impulses: Vec<ContactDiagnostic>,
     sources: Vec<Source>,
     retention_m: f64,
@@ -84,7 +88,8 @@ impl Contacts {
         }
     }
 
-    pub(super) fn collect(
+    #[cfg(test)]
+    fn collect(
         &mut self,
         world: &r::State,
         time: f64,
@@ -92,13 +97,32 @@ impl Contacts {
         stats: &mut SmallStepStats,
         report: &mut Report<'_>,
     ) {
+        assert!(matches!(report, Report::Off));
+        self.collect_observed(world, &r::PhysicsPipeline::new(), time, dt, stats, report)
+            .unwrap();
+    }
+
+    pub(super) fn collect_observed(
+        &mut self,
+        world: &r::State,
+        pipeline: &r::PhysicsPipeline,
+        time: f64,
+        dt: f64,
+        stats: &mut SmallStepStats,
+        report: &mut Report<'_>,
+    ) -> Result<(), String> {
         self.rows.clear();
+        self.audit_seeds.clear();
+        let mut seeds = pipeline.seeds();
+        let mut sample = report.sample();
+        let iterations = pipeline.iterations()?;
+        let mut last_delta_mps = 0_f64;
         let tolerance = world
             .integration_parameters
             .allowed_linear_error()
             .max(RIGID_CONTACT_M);
         let mut error = 0_f64;
-        for pair in world.narrow_phase.contact_pairs() {
+        for (edge, pair) in world.narrow_phase.contact_pairs().enumerate() {
             let left = &world.colliders[pair.collider1];
             let right = &world.colliders[pair.collider2];
             let (Some(a), Some(b)) = (left.parent(), right.parent()) else {
@@ -108,10 +132,10 @@ impl Contacts {
             let (i, j) = (slot(a), slot(b));
             let (sa, sb) = (self.starts[i], self.starts[j]);
             let (first, second, sign) = if i < j { (a, b, 1.) } else { (b, a, -1.) };
-            // 休眠岛保留了上次求解的流形和冲量，不能把它再次记账。
-            let solved = [a, b].iter().any(|rb| rb.is_dynamic() && !rb.is_sleeping());
-            for m in pair.solver_manifolds() {
+            for (ordinal, m) in pair.solver_manifolds().iter().enumerate() {
                 let data = &m.data;
+                // 休眠或未入图的流形仍可能保留上次冲量。
+                let solved = data.graph_pos.is_some();
                 if data.solver_contacts.is_empty()
                     || !data
                         .solver_flags
@@ -138,7 +162,8 @@ impl Contacts {
                 let bitangent = (-data.normal).cross(tangent);
                 let mut impact = false;
                 for contact in &data.solver_contacts {
-                    let p = &m.points[contact.contact_indices()[0] as usize];
+                    let point_id = contact.contact_indices()[0];
+                    let p = &m.points[point_id as usize];
                     let point = if data.relative_dominance > 0 {
                         sb.center + p.data.solver_dp2
                     } else {
@@ -168,7 +193,43 @@ impl Contacts {
                         arm: vec3(point - self.starts[patch.bodies[0]].center),
                         impact: closing * dt > tolerance,
                     };
+                    let mut seed_index = 0;
                     if solved {
+                        if sample.is_some() {
+                            let Some((e, m, id, normal, friction)) = seeds.next() else {
+                                return Err(format!(
+                                    "missing contact seed at {time}: {edge}/{ordinal}/{point_id}"
+                                ));
+                            };
+                            if (e, m, u64::from(id)) != (edge, ordinal, point_id) {
+                                return Err(format!(
+                                    "wrong contact seed at {time}: {e}/{m}/{id} vs {edge}/{ordinal}/{point_id}"
+                                ));
+                            }
+                            seed_index = u32::try_from(self.audit_seeds.len())
+                                .map_err(|_| "too many audited rows")?;
+                            self.audit_seeds.push((normal, vec3(friction) * -sign));
+                        }
+                        if iterations.is_some() {
+                            let [a, b] = data.solver_body_ids;
+                            let dv1 = if data.relative_dominance <= 0 {
+                                pipeline.point_delta(a, p.data.solver_dp1)?
+                            } else {
+                                r::Vector::ZERO
+                            };
+                            let dv2 = if data.relative_dominance >= 0 {
+                                pipeline.point_delta(b, p.data.solver_dp2)?
+                            } else {
+                                r::Vector::ZERO
+                            };
+                            let change = (dv2 - dv1).length();
+                            if !change.is_finite() {
+                                return Err(format!(
+                                    "non-finite final sweep at {time}: {edge}/{ordinal}/{point_id}"
+                                ));
+                            }
+                            last_delta_mps = last_delta_mps.max(change);
+                        }
                         let speed =
                             (b.velocity_at_point(end) - a.velocity_at_point(end)).dot(data.normal);
                         let loaded = net.normal_impulse > REPORT_IMPULSE_NS;
@@ -186,6 +247,7 @@ impl Contacts {
                         end: vec3(end),
                         gap,
                         solved,
+                        seed_index,
                     });
                 }
                 stats.impacts += usize::from(impact);
@@ -193,24 +255,47 @@ impl Contacts {
         }
         self.rows.sort_by_key(|r| r.source.patch);
         let mut constraints = 0;
-        let mut sample = report.sample();
+        if let Some((e, m, id, ..)) = seeds.next() {
+            return Err(format!("unmatched contact seed at {time}: {e}/{m}/{id}"));
+        }
+        let mut warm = Vec::new();
         for row in self.rows.iter().filter(|row| row.solved) {
             constraints += 1;
             if let Some(s) = &mut sample {
                 let patch = row.source.patch;
+                let (seed_normal, seed_friction) = self.audit_seeds[row.seed_index as usize];
+                if seed_normal != 0. || seed_friction != DVec3::ZERO {
+                    warm.push(s.rows.len());
+                }
                 s.rows.push(ContactRow {
                     leaves: patch.leaves.map(|leaf| leaf as usize),
                     // 固定体在 Rapier 中没有质量矩，账本的力臂仍相对实体自身质心。
                     centers: patch.bodies.map(|i| s.before[i].center),
-                    // 求解结束后只有供下次使用的种子，不能反填为本次的初值。
-                    seed_normal: 0.,
-                    seed_friction: DVec3::ZERO,
+                    seed_normal,
+                    seed_friction,
                     net: row.net,
                 });
             }
             if row.net.normal_impulse > REPORT_IMPULSE_NS {
                 self.impulses.push(row.net);
                 self.sources.push(row.source);
+            }
+        }
+        let warm_rows = pipeline.warm_rows();
+        stats.warm_rows += warm_rows;
+        if let Some(s) = sample {
+            if warm.len() != warm_rows {
+                return Err(format!(
+                    "incomplete warmstart audit at {time}: {} vs {warm_rows}",
+                    warm.len()
+                ));
+            }
+            if !warm.is_empty() {
+                s.attempts.push(Attempt {
+                    kind: AttemptKind::Warm,
+                    accepted: true,
+                    rows: warm,
+                });
             }
         }
         self.rows.retain(|r| {
@@ -221,16 +306,27 @@ impl Contacts {
             stats.solves += 1;
             stats.contacts += constraints;
             stats.max_normal_error_mps = stats.max_normal_error_mps.max(error);
+            if !matches!(report, Report::Convergence(_)) {
+                return Ok(());
+            }
+            let (iterations, stabilization_iterations) = iterations
+                .ok_or_else(|| format!("unobserved contact solve at {time}: {constraints} rows"))?;
+            let stop = SolveStop::FixedBudget;
             report.convergence(SolveDiagnostic {
                 time,
                 constraints,
-                warm_rows: 0,
-                iterations: world.integration_parameters.num_internal_pgs_iterations,
-                stopped_by_delta: false,
-                last_delta_mps: 0.,
+                warm_rows,
+                iterations,
+                stabilization_iterations,
+                stop,
+                stopped_by_delta: stop == SolveStop::Delta,
+                last_delta_mps,
                 max_normal_error_mps: error,
             });
+        } else if iterations.is_some() {
+            return Err(format!("contact solve without contact rows at {time}"));
         }
+        Ok(())
     }
 
     pub(super) fn impulses(&self) -> &[ContactDiagnostic] {
@@ -311,6 +407,9 @@ fn sample(c: &ContactDiagnostic) -> ContactSample {
         supporting: false,
     }
 }
+
+#[cfg(test)]
+mod observation_tests;
 
 #[cfg(test)]
 mod tests {

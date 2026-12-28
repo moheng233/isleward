@@ -4,7 +4,7 @@ use super::{
     small_steps::{SmallStepConfig, SmallStepStats},
 };
 use crate::{Mass, precision::OVERLAP_M};
-use glam::{DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 use parry3d_f64::query;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,6 +12,8 @@ use std::{
 };
 
 mod contacts;
+#[cfg(test)]
+mod mass_tests;
 
 pub(super) fn vector(v: DVec3) -> r::Vector {
     r::Vector::from_array(v.to_array())
@@ -34,10 +36,23 @@ pub(crate) fn pose(p: Pose) -> r::Pose {
 }
 
 fn mass_properties(mass: Mass) -> r::MassProperties {
-    r::MassProperties::with_inertia_matrix(
+    let diagonal = mass.inertia.diagonal();
+    if mass.inertia == DMat3::from_diagonal(diagonal) {
+        return r::MassProperties::new(vector(mass.center), mass.kg, vector(diagonal));
+    }
+
+    let inertia = nalgebra::Matrix3::from_column_slice(&mass.inertia.to_cols_array());
+    let eigen = inertia.symmetric_eigen();
+    let mut axes = r::Matrix::from_cols_slice(eigen.eigenvectors.as_slice());
+    // 特征向量只确定轴线；转成四元数前必须选取右手基。
+    if axes.determinant() < 0. {
+        axes.z_axis = -axes.z_axis;
+    }
+    r::MassProperties::with_principal_inertia_frame(
         vector(mass.center),
         mass.kg,
-        r::Matrix::from_cols_array(&mass.inertia.to_cols_array()),
+        r::Vector::from_slice(eigen.eigenvalues.as_slice()),
+        r::Rotation::from_mat3(&axes).normalize(),
     )
 }
 
@@ -159,6 +174,8 @@ struct Binding {
 pub(super) struct Simulation {
     world: r::State,
     pipeline: r::PhysicsPipeline,
+    #[cfg(test)]
+    pub(super) before_collect: Option<fn(usize, &mut r::State, &mut r::PhysicsPipeline)>,
     bindings: BTreeMap<u64, Binding>,
     order: Vec<r::RigidBodyHandle>,
     forced: BTreeSet<u64>,
@@ -187,6 +204,8 @@ impl Simulation {
         Self {
             world,
             pipeline: r::PhysicsPipeline::new(),
+            #[cfg(test)]
+            before_collect: None,
             config,
             bindings: BTreeMap::new(),
             order: Vec::new(),
@@ -389,6 +408,8 @@ impl Simulation {
                 )
             }));
         }
+        self.pipeline
+            .set_diagnostics(matches!(report, Report::Convergence(_)), audit_motion);
         for i in 0..self.config.substeps {
             let time = i as f64 * h;
             joints.before_step(&mut self.world, h);
@@ -410,8 +431,21 @@ impl Simulation {
                     invalid.colliders()
                 ));
             }
-            self.contacts
-                .collect(&self.world, time, h, &mut self.stats, report);
+            if audit_motion {
+                report.free_motion(time, &self.world, &self.pipeline, &self.order, bodies)?;
+            }
+            #[cfg(test)]
+            if let Some(inject) = self.before_collect {
+                inject(i, &mut self.world, &mut self.pipeline);
+            }
+            self.contacts.collect_observed(
+                &self.world,
+                &self.pipeline,
+                time,
+                h,
+                &mut self.stats,
+                report,
+            )?;
             joints.after_step(&self.world, h, &self.contacts.impulses()[start..]);
             if i + 1 == self.config.substeps || audit_motion {
                 self.publish(bodies);

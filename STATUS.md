@@ -6,7 +6,7 @@
 
 工坊默认开启[部件几何 LOD](#part-lod)，沿用 16 m 实例页以限制单次编辑上传。十万棵隔离负载的近景 GPU p50 从 22.155 降至 12.811 ms，全景从 66.427 降至 23.596 ms，后者仍超出 60 FPS 的帧预算。当前 `T` 是工坊编辑命令，不是伤害模拟。
 
-**[当前物理目标](#physics-roadmap)**　`isleward_physics` 已接管 Rapier 动力学，下一步处理体素接缝与接触归属，随后处理长期稳定性。保留 [P0–P4 工坊回放](#physics-p4)和[分层宽相](#bp-roadmap)作为历史对照。N3 仍暂缓，橡树已有可查询的生命值和按期读数，尚无自动回血或伤害结算。工坊和森林基准共用 [N1 原生规格](#native-n1)，玩家术式的控制图编译与执行属于 N5。
+**[当前物理目标](#physics-roadmap)**　P1 已迁入内核（`21279a5`），P1.1 已修正惯量装配、分列自由运动与约束冲量、补齐求解观测。角冲量在本期复测中闭合，穿透和假侧撞仍在，下一步 P2 处理真实外表面与持续接触。保留[工坊回放](#physics-p4)和[分层宽相](#bp-roadmap)作为历史对照。N3 仍暂缓，橡树已有可查询的生命值和按期读数，尚无自动回血或伤害结算。工坊和森林基准共用 [N1 原生规格](#native-n1)，玩家术式的控制图编译与执行属于 N5。
 
 <a id="native-roadmap"></a>
 
@@ -26,21 +26,32 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 ## 专用物理实施顺序
 
-**第一阶段已完成（2026-12-28）**　`feat/rapier-physics` 已从外部 Rapier 切到[包内动力学](docs/PHYSICS.md#kernel)。刚体和旋转关节[共同推进](crates/isleward_physics/src/solver/articulation/ship/group.rs)，沿用宿主线程池。对比 `a397cbd`，[三包原有 600 项](docs/PHYSICS_VALIDATION.md#kernel-parity)结果和失败诊断相同，325 项通过，275 项既有失败，新增 6 项通过。115,400 行逐刻输出相同。原版 Stress 和包内 Full 各有一次超时，保留退出 124，[按原输入补测](docs/PHYSICS_VALIDATION.md#kernel-rerun)后四档去重 6,438 组全部对齐，仍有 5,956 组失败。见[逐项失败清单](docs/PHYSICS_FAILURES.tsv)。
+**P1 内核迁入已完成（2026-12-28，`21279a5`）**　`feat/rapier-physics` 已从外部 Rapier 切到[包内动力学](docs/PHYSICS.md#kernel)。刚体和旋转关节[共同推进](crates/isleward_physics/src/solver/articulation/ship/group.rs)，沿用宿主线程池。对比 `a397cbd`，[三包原有 600 项](docs/PHYSICS_VALIDATION.md#kernel-parity)结果和失败诊断相同，325 项通过，275 项既有失败，新增 6 项通过。115,400 行逐刻输出相同。原版 Stress 和包内 Full 各有一次超时，保留退出 124，[按原输入补测](docs/PHYSICS_VALIDATION.md#kernel-rerun)后四档去重 6,438 组全部对齐，仍有 5,956 组失败。见[逐项失败清单](docs/PHYSICS_FAILURES.tsv)。
 
-**性能边界**　[三线程无诊断对照](docs/PHYSICS_VALIDATION.md#kernel-timings)中，稀疏万箱的批次 p50 中位数从 5.665 降至 4.656 ms。双垫和差速的 p99 升高，共同平移最大单刻达到 24.021 ms。接触路径改动后需复测长尾和超预算次数。
+**P1 迁入计时**　[三线程无诊断对照](docs/PHYSICS_VALIDATION.md#kernel-timings)中，稀疏万箱的批次 p50 中位数从 5.665 降至 4.656 ms。双垫和差速的 p99 升高，共同平移最大单刻达到 24.021 ms。
 
-**下一处玩法缺口**　[滑动组](crates/isleward_physics/src/solver/tests/sliding.rs)在 `master` 的 `e62cec4` 通过 14/14，`a397cbd` 通过 3/14。保留两条基线。合并几何前，先把接缝误碰、接触行数和冲量记账分开复现。下方 P0–P4、BP 与 [PVS 记录](docs/PHYSICS_VALIDATION.md)按原提交保留。
+**P1.1 质量矩、冲量与观测（2026-12-28）**　[隔离诊断](docs/PHYSICS_VALIDATION.md#kernel-diagnosis)确认迁入版 2,702 组配对角冲量超差中，2,280 组同时有末态穿透。[同输入复测](docs/PHYSICS_VALIDATION.md#p11-checks)中，5,329 组配对的角冲量超差降至 0，末态穿透超差从 4,443 降至 4,427。PAIR 加 Quick 去重 5,437 组，418 组转为通过，仍有 4,546 组失败。无整例转红，但 [46 组已有失败新增 70 项超差](docs/PHYSICS_VALIDATION.md#p11-deltas)。三包 366 项通过、274 项失败；未跑完整 Full、Stress、Soak。
 
-### 近期目标
+**P1.1 性能边界**　[两轮无诊断对照](docs/PHYSICS_VALIDATION.md#p11-timings)中，双垫初始构形相同，预热后浮点末位差异使两轮轨迹相等检查均失败。共同平移轨迹和工作量相同，p99 两轮从 14.027、16.107 升至 15.217、17.949 ms，慢刻集中在少数批次，需分段定位。不能据此承诺提速或守住 60 Hz。
+
+**下一步 P2**　先用[滑动组](crates/isleward_physics/src/solver/tests/sliding.rs)区分共面承压、接缝误碰和真台阶。该组在 `master` 的 `e62cec4` 通过 14/14，`a397cbd` 和 `21279a5` 均为 3/14。保留两薄板对撞和异形跌落原例，逐片检查作用点、时刻与冲量来源。静载和长链传播由 P3 另验。
+
+### 包内动力学路线
+
+以下编号只用于本轮专用物理。原工坊 P0–P4、[旧 P5–P7](#physics-next)、BP 和 [PVS 的同名阶段](docs/PHYSICS_VALIDATION.md#statics)保留各自的提交和验收范围。
 
 | 顺序 | 工作 | 完成标准 |
 |---|---|---|
-| 1（已完成） | 把 Rapier 3D 双精度动力学按模块拆入 `isleward_physics`，以[对象关系](docs/PHYSICS.md#motion-ownership)组织逻辑输入与运动输出 | 保留上游出处、许可和同输入对照。迁入阶段不改玩法，休眠唤醒、冲量、关节和并行行为无新增回归，已知失败逐项列明 |
-| 2 | 恢复等形合并，统一[体素外表面与接触归属](docs/PHYSICS.md#local-data) | 整板、分片、不等厚同顶面在固定与运动甲板上无假侧撞。真实台阶、孔洞、斜坡、关节安装面和外部碰撞分别验收 |
-| 3 | 区分[稳定、休眠和静载](docs/PHYSICS.md#stability)，验证实际载荷和低速控制 | 临界微推可稳住，撤撑能落下，低速电机能持续转动，失重惯性不被抹去。长期静载不因休眠消失或重复计为撞击 |
+| P1（已完成） | 按模块迁入 Rapier 3D 双精度动力学 | 保留上游出处、许可、同输入对照及逐项失败记录 |
+| P1.1（已实现） | [质量矩、冲量与求解观测](docs/PHYSICS.md#physics-p11) | 入口、装配和旋转后按原张量核对；分列自由运动和约束响应，实测热启动与迭代状态。按[原输入与判据复验](docs/PHYSICS_VALIDATION.md#p11-checks)，未采集值不当作零 |
+| P2 | [真实外表面与持续接触](docs/PHYSICS.md#local-data) | 整板、分片、不等厚同顶面在固定与运动甲板上无假侧撞；等形合并保留承压来源，真实台阶、孔洞、斜坡、安装面和外部碰撞分别验收 |
+| P3 | [静载与约束传播](docs/PHYSICS.md#stability) | 核对堆塔底部承载、总动量和长链逐体响应。持续静载不消失、不重记为撞击，撤撑后及时下落 |
+| P4 | [分系统工作集与惯性休眠](docs/PHYSICS.md#physics-working-sets) | 同速甲板按相对运动验收；保留失重惯性、低速驱动及被动碰撞。与逐刻推进对照，验证跳过工作的时域和失效条件 |
+| P5 | [空间与交接](docs/PHYSICS.md#spaces) | 出入舱、换参考系、拆合都只转交一次位姿、点速、身份与待结算作用；跨空间碰撞不漏算、不重算 |
+| P6 | [机械约束](docs/PHYSICS.md#mechanisms) | 偏载、堵转、碰舰桥和拆轴时，轴心、轴载、能耗与基座当刻响应可核对，已施加反作用不跨刻重施 |
+| P7 | [整船载荷与场](docs/PHYSICS.md#load) | 偏载改变操纵；牵引、定着、场与补偿分别核对动量、能量、供能不足和释放交接 |
 
-随后按[机构、场与规模](#physics-next)验证牵引、定着、稳定舱室、整船动量和跨场接触。多人预留[服务端权威、客户端非权威](docs/DESIGN.md#physics-replication)的输入与状态边界。当前不实施网络协议、客户端预测或全世界锁步。
+各阶段保留[串并行与规模对照](docs/PHYSICS.md#verification)。多人预留[服务端权威、客户端非权威](docs/DESIGN.md#physics-replication)的输入与状态边界。当前不实施网络协议、客户端预测或全世界锁步。
 
 ### 历史基线与回放
 
@@ -81,11 +92,11 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 <a id="bp-roadmap"></a>
 
-### 机构之前：分层相对运动宽相
+### 历史路线 · 分层相对运动宽相
 
 以焊枪提交 `5c457cc` 为[扁平枚举基线](docs/BROAD_PHASE.md#bp0)，设计见 `68d0e2f`。**BP1–BP2 已接入**，保留原扫掠余量、叶序、接触求解与角色子步规则。
 
-**BP3 前的正确性验证（计划，未实现）。** `3edf1c6` 的隔离评估发现[长接触链求解失真与远处碰撞干扰](docs/PHYSICS_VALIDATION.md#repro)。下一步从 [PVS0 与首批反例](docs/PHYSICS_VALIDATION.md#start)开始，先建可独立复跑的判据，再分开修复求解问题；完整范围见 [PVS0–PVS8](docs/PHYSICS_VALIDATION.md#roadmap)。
+**BP3 前的正确性验证。** `3edf1c6` 的隔离评估发现[长接触链求解失真与远处碰撞干扰](docs/PHYSICS_VALIDATION.md#repro)。当时先建 [PVS0 与首批反例](docs/PHYSICS_VALIDATION.md#start)，再分开修复求解问题；完整范围见 [PVS0–PVS8](docs/PHYSICS_VALIDATION.md#roadmap)。
 
 - **[BP1](docs/BROAD_PHASE.md#bp1) · 先排除整艘船。** [局部树](crates/isleward_physics/src/broad_phase/local.rs)随几何编译。纯运动只更新运动代理，重叠的刚体才遍历两棵树；刚体的单叶根复用精确叶界。改造后复用未变 `32³` 块的子树，重建该刚体的块目录与扁平叶号映射，部件另挂分支。输出按输入刚体序和各自原叶序归并，不按空间访问次序施加冲量。
 - **[BP2](docs/BROAD_PHASE.md#bp2) · 持久世界索引。** [固定刻](crates/isleward_logic/src/logic/physics.rs#L386-L445)复用[动态二叉树](crates/isleward_physics/src/broad_phase/tree.rs)，按规定运动、活跃和稳定类别筛选。每次查询先同步当前时段，越出 0.125 m 预留盒立即重插；显著过宽时扫掠索引连续四次才收紧，瞬时场景一次收紧。重排按身份对齐，同 ID 换版须核对实际几何。
@@ -122,7 +133,7 @@ Apple M4 / 16 GiB，macOS 27.2.1，Rust 1.102.0-nightly `a27f10be2`，Release。
 
 <a id="physics-next"></a>
 
-### 后续验收 · 机构、场与规模
+### 历史路线 P5–P7 · 机构、场与规模
 
 | 顺序 | 实施内容 | 退出条件 |
 |---|---|---|
@@ -194,13 +205,13 @@ Apple M4、Release，每组独立进程一次，按每岛最多 4,096 棵默认�
 
 百万株静态结构及索引留存 1,617,856,670 B，建场 17.20–17.42 s；稀疏状态没有消除安装成本。十万项检查分散在 256 刻，不是同刻十万项。该段回执等共请求 2,048 次分配、12,533,760 B。后续集中到期与可复用回执缓冲须另测。纳秒级空刻计时受时钟粒度影响，不用来推算游戏帧率。
 
-后续负载按下表扩展；`forest-logic` 和 [P4 的 `physics`](#physics-p4) 已有可执行入口，其余为计划。
+后续负载按下表扩展；`forest-logic` 和[原工坊 P4 的 `physics`](#physics-p4) 已有可执行入口，其余为计划。
 
 | 负载 | 对照与必须核对的结果 |
 |---|---|
 | `entity`、`installation` | 身份创建、查找、回收和旧代拒绝；十万部件批装后只改一件，记录受影响的页、索引与重编范围 |
 | `forest-logic` | N2 固定活跃量增加总株数，再固定百万株改变活跃量；N3 加入真实受击与恢复，对照健康树无逐树轮询 |
-| `physics` | P4 逐刻记录断梁、着地与角色搭乘，区分提交刻与稳态刻的逻辑总耗时；P7 对比独立落箱、堆叠、旋转与二次碰撞，核对逐项反馈与串行参考 |
+| `physics` | 原工坊 P4 逐刻记录断梁、着地与角色搭乘，区分提交刻与稳态刻的逻辑总耗时；[旧 P7 规模计划](#physics-next)对比独立落箱、堆叠、旋转与二次碰撞，核对逐项反馈与串行参考 |
 | `motor`、`network` | 一万至十万台连续设备；局部增删机构、供能和物流连接，增量结果与全量重建对照，核对实际负载、能源与物资 |
 | `program`、`status` | 同图与异图、单实例与合批；附属贡献直接归并与缓存，集中到期与分散到期。核对程序记忆、计费和失效时序 |
 | `interaction`、`mixed` | 无争用与共享资源争用；工业、机械、术式与移动结构联合运行。比较逐次答复、事实顺序、守恒、终态与未完成义务 |

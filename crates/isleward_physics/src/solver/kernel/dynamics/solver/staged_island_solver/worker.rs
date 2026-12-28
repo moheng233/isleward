@@ -11,14 +11,16 @@ use crate::solver::kernel::geometry::ContactManifold;
 use crate::solver::kernel::math::Real;
 use parry3d_f64::math::SIMD_WIDTH;
 
+use super::diagnostics::{Rounds, warm_rows};
 use super::solve::solve_pass;
 use super::{BODY_BATCH, SharedCtx, chunk_at, claimed, stage_batch};
 
 const MAX_ROTATION: Real = core::f64::consts::FRAC_PI_4;
 
-pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
+pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
     let sync = ctx.sync;
     let solver_bodies = &ctx.solver_bodies;
+    let mut warm_count = 0;
     let num_chunks = ctx.num_chunks;
     let all_chunks = 0..num_chunks;
     let all_island_bodies = 0..ctx.island_bodies.len();
@@ -184,6 +186,9 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
         // then its SIMD joint chunks, then its scalar joint builders.
         let group_chunks_len = group.chunks.len();
         let all_updates = 0..group_chunks_len + num_joint_chunks + joint_builders.len();
+        let observe = !ctx.observations.rounds.is_empty() && group_chunks_len != 0;
+        let mut biased = 0;
+        let mut stabilization = 0;
 
         for substep_id in 0..num_substeps {
             let solved_dt = substep_id as Real * params.dt;
@@ -222,6 +227,10 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                                 );
                             }
                         }
+                        ctx.observations.free_motion(
+                            i,
+                            (ctx.island_bodies[i], incr.linear, vels.linear, vels.angular),
+                        );
                         solver_bodies.vels[i].set(vels);
                     }
                     done += claimed_len;
@@ -298,9 +307,10 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         let chunk_id = group.chunks.start + idx;
 
                         let builder = unsafe { &*ctx.coulomb_builders[chunk_id].as_ptr() };
-                        builder.update(params, solved_dt, solver_bodies, unsafe {
-                            &mut *ctx.coulomb_constraints[chunk_id].as_ptr()
-                        });
+                        let constraint =
+                            unsafe { &mut *ctx.coulomb_constraints[chunk_id].as_ptr() };
+                        builder.update(params, solved_dt, solver_bodies, constraint);
+                        ctx.observations.observe_seeds(chunk_id, constraint);
                     }
                     done += claimed_len;
                 }
@@ -315,6 +325,17 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
              * same color write disjoint solver bodies).
              */
             if params.warmstart_coefficient != 0.0 {
+                let mut warmstart = |chunk_id: usize| {
+                    // SAFETY: 同色按块独占；溢出只有 worker 0 执行。
+                    let builder = unsafe { &*ctx.coulomb_builders[chunk_id].as_ptr() };
+                    let constraint = unsafe { &mut *ctx.coulomb_constraints[chunk_id].as_ptr() };
+                    builder.update(params, solved_dt, solver_bodies, constraint);
+                    if substep_id == 0 {
+                        warm_count += warm_rows(constraint);
+                        ctx.observations.observe_seeds(chunk_id, constraint);
+                    }
+                    constraint.warmstart(solver_bodies);
+                };
                 for (_, color) in &ctx.color_ranges[group.colors.clone()] {
                     let mut done = 0;
                     while let Some(claimed) = sync.claim(
@@ -325,14 +346,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                     ) {
                         let claimed_len = claimed.len();
                         for chunk_id in claimed {
-                            // Fused per-substep constraint update + warmstart: one sweep
-                            // over the constraint memory instead of two.
-
-                            let builder = unsafe { &*ctx.coulomb_builders[chunk_id].as_ptr() };
-                            let constraint =
-                                unsafe { &mut *ctx.coulomb_constraints[chunk_id].as_ptr() };
-                            builder.update(params, solved_dt, solver_bodies, constraint);
-                            constraint.warmstart(solver_bodies);
+                            warmstart(chunk_id);
                         }
                         done += claimed_len;
                     }
@@ -346,11 +360,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 // (fused update + warmstart, like the colored chunks above).
                 if worker_id == 0 {
                     for chunk_id in group.overflow.clone() {
-                        let builder = unsafe { &*ctx.coulomb_builders[chunk_id].as_ptr() };
-                        let constraint =
-                            unsafe { &mut *ctx.coulomb_constraints[chunk_id].as_ptr() };
-                        builder.update(params, solved_dt, solver_bodies, constraint);
-                        constraint.warmstart(solver_bodies);
+                        warmstart(chunk_id);
                     }
                     sync.complete(stage, 1, 1);
                 }
@@ -366,6 +376,13 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 // Joint warm-starting is fused into the first biased pass: each claimed joint
                 // applies its warm impulse right before being solved.
                 let warmstart_joints = params.warmstart_joints && pgs_iter == 0;
+                let sample = observe
+                    && substep_id + 1 == num_substeps
+                    && params.num_internal_stabilization_iterations == 0
+                    && pgs_iter + 1 == group.num_pgs_iterations;
+                if sample {
+                    stage = ctx.sample_sweep(stage, worker_id, group);
+                }
                 stage = unsafe {
                     solve_pass(
                         ctx,
@@ -378,6 +395,10 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         solved_dt,
                     )
                 };
+                biased += 1;
+                if sample {
+                    stage = ctx.sample_sweep(stage, worker_id, group);
+                }
             }
 
             /*
@@ -437,7 +458,13 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
             /*
              * Stages: solve without bias.
              */
-            for _ in 0..params.num_internal_stabilization_iterations {
+            for iteration in 0..params.num_internal_stabilization_iterations {
+                let sample = observe
+                    && substep_id + 1 == num_substeps
+                    && iteration + 1 == params.num_internal_stabilization_iterations;
+                if sample {
+                    stage = ctx.sample_sweep(stage, worker_id, group);
+                }
                 stage = unsafe {
                     solve_pass(
                         ctx,
@@ -450,7 +477,14 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         solved_dt + params.dt,
                     )
                 };
+                stabilization += 1;
+                if sample {
+                    stage = ctx.sample_sweep(stage, worker_id, group);
+                }
             }
+        }
+        if observe && worker_id == 0 {
+            ctx.observations.rounds[group_index].set(Rounds::Observed(biased, stabilization));
         }
 
         /*
@@ -621,4 +655,5 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
         sync.complete(stage, done, all_island_bodies.end);
         sync.sync(stage, all_island_bodies.end);
     }
+    warm_count
 }

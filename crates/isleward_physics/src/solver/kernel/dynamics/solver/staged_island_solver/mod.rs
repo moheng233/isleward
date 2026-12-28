@@ -1,4 +1,5 @@
 // Adapted by Isleward from Rapier b0f27467, src/dynamics/solver/staged_island_solver/mod.rs (Apache-2.0, see LICENSE-RAPIER).
+mod diagnostics;
 mod helpers;
 mod init;
 mod joints;
@@ -143,6 +144,7 @@ struct SharedCtx<'a> {
     gyro: &'a [Cell<GyroParams>],
     coulomb_builders: &'a [Cell<ContactWithCoulombFrictionBuilder>],
     coulomb_constraints: &'a [Cell<ContactWithCoulombFriction<SimdReal>>],
+    observations: diagnostics::ObservationSlots<'a>,
     bodies: Claims<'a, RigidBody>,
     any_gyroscopic: &'a AtomicBool,
     any_ccd_active: &'a AtomicBool,
@@ -157,6 +159,7 @@ unsafe impl Sync for SharedCtx<'_> {}
 pub(crate) struct StagedIslandSolver {
     pub contact_constraints: ContactConstraintsSet,
     pub joint_constraints: JointConstraintsSet,
+    pub diagnostics: diagnostics::Diagnostics,
 
     pub velocity_solver: VelocitySolver,
     chunk_segments: Vec<ChunkSegment>,
@@ -195,6 +198,7 @@ impl StagedIslandSolver {
         Self {
             contact_constraints: ContactConstraintsSet::new(),
             joint_constraints: JointConstraintsSet::new(),
+            diagnostics: diagnostics::Diagnostics::default(),
 
             velocity_solver: VelocitySolver::new(),
             chunk_segments: Vec::new(),

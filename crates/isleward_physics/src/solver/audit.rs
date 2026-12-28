@@ -1,4 +1,7 @@
-use super::{Body, BroadPhase, ContactDiagnostic, DVec3, Pose, Report, SolveDiagnostic};
+use super::{
+    Body, BroadPhase, ContactDiagnostic, DVec3, Pose, Report, SolveDiagnostic, kernel as r,
+    simulation::{slot, vec3},
+};
 
 #[cfg(feature = "bench-narrow")]
 pub fn sweep_limit(bodies: &[Body], pairs: &[crate::broad_phase::Pair], horizon: f64) -> f64 {
@@ -72,10 +75,20 @@ pub struct ContactRow {
     pub net: ContactDiagnostic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreeMotion {
+    pub id: u64,
+    pub applied: bool,
+    pub external_linear: DVec3,
+    pub gyroscopic_angular: DVec3,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Substep {
     pub time: f64,
     pub external_dt: f64,
+    pub incoming: Vec<Motion>,
+    pub free: Vec<FreeMotion>,
     pub fit_from: Vec<Motion>,
     pub pose_trials: Vec<PoseTrial>,
     pub before: Vec<Motion>,
@@ -92,6 +105,7 @@ pub struct Substep {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SleepProjection {
     pub id: u64,
+    pub time: f64,
     pub quiet_seconds: f64,
     pub linear: DVec3,
     pub angular: DVec3,
@@ -107,20 +121,135 @@ pub struct StepAudit {
 impl Report<'_> {
     pub(super) fn begin(&mut self, time: f64, external_dt: f64, bodies: &[Body]) {
         if let Self::Audit(log) = self {
-            let mut before = Motion::snapshot(bodies);
-            // 对账采用子步起点的力臂，把 Rapier 在迭代中分摊的外力合成一个自由速度增量。
-            for (m, b) in before.iter_mut().zip(bodies) {
-                if !b.prescribed && !b.sleeping {
-                    m.linear += b.gravity * external_dt;
-                }
-            }
+            let incoming = Motion::snapshot(bodies);
             log.substeps.push(Substep {
                 time,
                 external_dt,
-                before,
+                before: incoming.clone(),
+                incoming,
+                free: bodies
+                    .iter()
+                    .map(|b| FreeMotion {
+                        id: b.id,
+                        applied: false,
+                        external_linear: DVec3::ZERO,
+                        gyroscopic_angular: DVec3::ZERO,
+                    })
+                    .collect(),
                 ..Default::default()
             });
         }
+    }
+
+    pub(super) fn free_motion(
+        &mut self,
+        time: f64,
+        world: &r::State,
+        pipeline: &r::PhysicsPipeline,
+        order: &[r::RigidBodyHandle],
+        bodies: &[Body],
+    ) -> Result<(), String> {
+        let Self::Audit(log) = self else {
+            return Ok(());
+        };
+        let s = log
+            .substeps
+            .last_mut()
+            .filter(|s| s.time == time)
+            .ok_or_else(|| format!("missing audit boundary at {time}"))?;
+        let sizes = [order.len(), s.incoming.len(), s.before.len(), s.free.len()];
+        if sizes != [bodies.len(); 4] {
+            return Err(format!(
+                "incomplete audit boundary at {time}: {sizes:?} vs {} bodies",
+                bodies.len()
+            ));
+        }
+        let lookup = |handle| {
+            let rb = world
+                .bodies
+                .get(handle)
+                .ok_or_else(|| format!("stale audit handle at {time}: {handle:?}"))?;
+            let i = slot(rb);
+            if order.get(i) != Some(&handle) {
+                return Err(format!("wrong audit slot at {time}: id={} slot={i}", rb.id));
+            }
+            Ok((i, rb))
+        };
+        for sample in pipeline.free_motion() {
+            let (handle, increment, linear, angular) = sample
+                .map_err(|slot| format!("missing free motion at {time}: solver slot={slot}"))?;
+            let (i, rb) = lookup(handle)?;
+            if !increment.is_finite() || !linear.is_finite() || !angular.is_finite() {
+                return Err(format!("non-finite free motion at {time}: id={}", rb.id));
+            }
+            if !rb.is_dynamic() {
+                continue;
+            }
+            let free = &mut s.free[i];
+            if free.applied {
+                return Err(format!("duplicate free motion at {time}: id={}", rb.id));
+            }
+            free.applied = true;
+            free.external_linear = vec3(increment);
+            // 此入口只在质心施加外力，约束热启动前的角速度变化全部来自陀螺项。
+            free.gyroscopic_angular = vec3(angular) - s.incoming[i].angular;
+            if !free.gyroscopic_angular.is_finite() {
+                return Err(format!(
+                    "non-finite gyroscopic increment at {time}: id={}",
+                    rb.id
+                ));
+            }
+            s.before[i].linear = vec3(linear);
+            s.before[i].angular = vec3(angular);
+        }
+        // 入睡会把计时器重置为阈值，必须使用分岛前的累计时间。
+        let mut quiet = std::collections::BTreeMap::new();
+        for (handle, seconds) in pipeline.sleep_candidates() {
+            let (i, rb) = lookup(handle)?;
+            if !seconds.is_finite() || seconds < 0. {
+                return Err(format!(
+                    "invalid sleep time at {time}: id={} seconds={seconds}",
+                    rb.id
+                ));
+            }
+            if rb.is_sleeping() && quiet.insert(i, seconds).is_some() {
+                return Err(format!("duplicate sleep time at {time}: id={}", rb.id));
+            }
+        }
+        for (i, (&handle, b)) in order.iter().zip(bodies).enumerate() {
+            let (index, rb) = lookup(handle)?;
+            if index != i || b.id != rb.id || b.prescribed == rb.is_dynamic() {
+                return Err(format!(
+                    "wrong audit body at {time}: slot={i} id={} vs {}",
+                    b.id, rb.id
+                ));
+            }
+            let sleeping = rb.is_dynamic() && rb.is_sleeping();
+            if s.free[i].applied != (!b.prescribed && !sleeping) {
+                let kind = if s.free[i].applied {
+                    "unexpected"
+                } else {
+                    "missing"
+                };
+                return Err(format!("{kind} free motion at {time}: id={}", b.id));
+            }
+            let before = &mut s.before[i];
+            before.sleeping = sleeping;
+            if sleeping && !b.sleeping {
+                log.sleep.push(SleepProjection {
+                    id: b.id,
+                    time: s.time,
+                    quiet_seconds: *quiet
+                        .get(&i)
+                        .ok_or_else(|| format!("missing sleep time at {time}: id={}", b.id))?,
+                    linear: b.linear,
+                    angular: b.angular,
+                });
+                before.linear = DVec3::ZERO;
+                before.angular = DVec3::ZERO;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn sample(&mut self) -> Option<&mut Substep> {
@@ -170,10 +299,31 @@ impl Report<'_> {
 
 impl BroadPhase {
     pub fn step_with_audit(&mut self, bodies: &mut [Body], dt: f64) -> Result<StepAudit, String> {
+        // 全规定体不生成审计子步，但末态校验前同样会发布运动。
+        let prescribed = bodies
+            .iter()
+            .all(|b| b.prescribed)
+            .then(|| Motion::snapshot(bodies));
         let mut audit = StepAudit::default();
-        self.with_solver(|solver, broad| {
+        let result = self.with_solver(|solver, broad| {
             solver.step_tracking(broad, bodies, dt, &mut Report::Audit(&mut audit))
-        })?;
+        });
+        if let Err(error) = result {
+            let original = audit
+                .substeps
+                .first()
+                .map(|s| &s.incoming)
+                .or(prescribed.as_ref());
+            if let Some(original) = original {
+                for (b, m) in bodies.iter_mut().zip(original) {
+                    b.pose = m.pose;
+                    b.linear = m.linear;
+                    b.angular = m.angular;
+                    b.sleeping = m.sleeping;
+                }
+            }
+            return Err(error);
+        }
         Ok(audit)
     }
 }

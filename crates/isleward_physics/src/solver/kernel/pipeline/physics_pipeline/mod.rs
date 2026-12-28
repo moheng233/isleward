@@ -1,7 +1,9 @@
 // Adapted by Isleward from Rapier b0f27467, src/pipeline/physics_pipeline/mod.rs (Apache-2.0, see LICENSE-RAPIER).
+use crate::solver::kernel::dynamics::RigidBodyHandle;
 use crate::solver::kernel::geometry::{
     BroadPhaseBvh, BroadPhasePairEvent, ColliderHandle, ContactManifoldIndex,
 };
+use crate::solver::kernel::math::Vector;
 mod quarantine;
 pub use quarantine::Quarantine;
 mod solve;
@@ -64,6 +66,7 @@ pub struct PhysicsPipeline {
 
     active_body_handles: Vec<crate::solver::kernel::dynamics::RigidBodyHandle>,
     sleep_observations: Vec<(u32, bool)>,
+    sleep_candidates: Vec<(RigidBodyHandle, f64)>,
     staged_solver: crate::solver::kernel::dynamics::StagedIslandSolver,
 
     deferred_bvh: std::sync::Mutex<
@@ -77,6 +80,7 @@ impl PhysicsPipeline {
         PhysicsPipeline {
             active_body_handles: vec![],
             sleep_observations: Vec::new(),
+            sleep_candidates: Vec::new(),
             staged_solver: crate::solver::kernel::dynamics::StagedIslandSolver::new(),
 
             deferred_bvh: std::sync::Mutex::new(None),
@@ -88,6 +92,38 @@ impl PhysicsPipeline {
             end_step_collider_aabbs: vec![],
             quarantine: Quarantine::default(),
         }
+    }
+
+    pub(crate) fn set_diagnostics(&mut self, convergence: bool, audit_motion: bool) {
+        self.staged_solver
+            .diagnostics
+            .configure(convergence, audit_motion);
+    }
+
+    pub(crate) fn free_motion(
+        &self,
+    ) -> impl Iterator<Item = Result<(RigidBodyHandle, Vector, Vector, Vector), usize>> + '_ {
+        self.staged_solver.diagnostics.free_motion()
+    }
+
+    pub(crate) fn warm_rows(&self) -> usize {
+        self.staged_solver.diagnostics.warm_rows()
+    }
+
+    pub(crate) fn sleep_candidates(&self) -> impl Iterator<Item = (RigidBodyHandle, f64)> + '_ {
+        self.sleep_candidates.iter().copied()
+    }
+
+    pub(crate) fn iterations(&self) -> Result<Option<(usize, usize)>, String> {
+        self.staged_solver.diagnostics.iterations()
+    }
+
+    pub(crate) fn point_delta(&self, slot: u32, arm: Vector) -> Result<Vector, String> {
+        self.staged_solver.diagnostics.point_delta(slot, arm)
+    }
+
+    pub(crate) fn seeds(&self) -> impl Iterator<Item = (usize, usize, u8, f64, Vector)> + '_ {
+        self.staged_solver.diagnostics.seeds()
     }
 
     fn join_deferred_bvh_optimize(&mut self, broad_phase: &mut BroadPhaseBvh) {
@@ -104,5 +140,7 @@ impl PhysicsPipeline {
     }
 }
 
+#[cfg(test)]
+mod observation_tests;
 #[cfg(test)]
 mod test;

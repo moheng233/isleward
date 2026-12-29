@@ -361,10 +361,6 @@ impl<N, E> Graph<N, E> {
     }
     */
 
-    pub fn find_edge(&self, a: NodeIndex, b: NodeIndex) -> Option<EdgeIndex> {
-        self.find_edge_undirected(a, b).map(|(ix, _)| ix)
-    }
-
     pub fn edges_between(
         &self,
         a: NodeIndex,
@@ -374,35 +370,6 @@ impl<N, E> Graph<N, E> {
             let node = self.edges[e.id().index()].node;
             (node == [a, b] || node == [b, a]).then_some(e.id())
         })
-    }
-
-    pub fn find_edge_undirected(
-        &self,
-        a: NodeIndex,
-        b: NodeIndex,
-    ) -> Option<(EdgeIndex, Direction)> {
-        match self.nodes.get(a.index()) {
-            None => None,
-            Some(node) => self.find_edge_undirected_from_node(node, b),
-        }
-    }
-
-    fn find_edge_undirected_from_node(
-        &self,
-        node: &Node<N>,
-        b: NodeIndex,
-    ) -> Option<(EdgeIndex, Direction)> {
-        for &d in &DIRECTIONS {
-            let k = d as usize;
-            let mut edix = node.next[k];
-            while let Some(edge) = self.edges.get(edix.index()) {
-                if edge.node[1 - k] == b {
-                    return Some((edix, d));
-                }
-                edix = edge.next[k];
-            }
-        }
-        None
     }
 
     pub fn raw_edges(&self) -> &[Edge<E>] {

@@ -10,7 +10,7 @@ use crate::solver::kernel::dynamics::{
 };
 use crate::solver::kernel::geometry::{
     BoundingVolume, ColliderChanges, ColliderSet, ContactData, ContactManifoldData, ContactPair,
-    SolverContact, SolverFlags,
+    SolverContact, SolverFlags, persistence::Publication,
 };
 use crate::solver::kernel::math::{MAX_MANIFOLD_POINTS, Real};
 use crate::solver::kernel::pipeline::PhysicsHooks;
@@ -35,13 +35,8 @@ pub(super) const OUTCOME_RECYCLED_REQUALIFIED: u8 = 3;
 // A full update whose solver-graph bucket membership provably didn't
 // change: counted as a full update, but not reconciled.
 pub(super) const OUTCOME_FULL_CLEAN: u8 = 4;
-// Full update of a composite pair (persistent workspace: heightfield/trimesh/
-// voxels/compound). Manifold ordinals are NOT stable across such updates (BVH-order
-// rebuild, dropped subshapes lose `graph_pos`), so force a full solver-graph rebuild.
+// Composite updates can drop ordinals. GraphEdits retires their old slots.
 pub(super) const OUTCOME_FULL_COMPOSITE: u8 = 5;
-// Pair cleared by a filter early-out while it still had manifolds in the solver
-// graph: `ContactPair::clear` destroys the `graph_pos` back-references the
-// incremental reconcile needs, so the graph must be rebuilt from scratch (rare).
 pub(super) const OUTCOME_CLEARED_IN_GRAPH: u8 = 6;
 
 #[allow(clippy::too_many_arguments)]
@@ -85,10 +80,22 @@ pub(super) fn process_pair(
         return OUTCOME_SKIPPED;
     }
 
+    let sides = co1
+        .geometry
+        .as_ref()
+        .zip(co2.geometry.as_ref())
+        .map(|(a, b)| [a.view(), b.view()]);
+    let rebound = pair
+        .contacts
+        .publication
+        .as_deref()
+        .is_some_and(|prior| sides.is_none_or(|views| !prior.current(views)));
+
     // Contact recycling: if the relative pose barely moved since the
     // last full update, skip contact determination entirely. Must run before the
     // `has_any_active_contact` walk below (whose result recycling cannot change).
     if contact_recycle_distance > 0.0
+        && !rebound
         && let Some(state) = pair.contacts.recycle_state.as_ref()
     {
         // Anything beyond a position change (shape, groups, type,
@@ -233,11 +240,21 @@ pub(super) fn process_pair(
 
         let rigid = &mut pair.contacts;
 
-        if co1.changes.contains(ColliderChanges::SHAPE)
-            || co2.changes.contains(ColliderChanges::SHAPE)
-        {
-            // The shape changed so the workspace is no longer valid.
+        if rebound || (co1.changes | co2.changes).contains(ColliderChanges::SHAPE) {
+            rigid.manifolds.clear();
+            rigid.solver_clusters.clear();
+            rigid.solver_clusters_prev.clear();
+            rigid.derived = None;
+            rigid.publication = None;
             rigid.workspace = None;
+            rigid.recycle_state = None;
+            #[cfg(test)]
+            if rebound {
+                rigid.revision_updates += 1;
+            }
+        }
+        if rigid.publication.is_none() {
+            rigid.publication = sides.and_then(Publication::record);
         }
 
         if let (Some(first), Some(second)) = (co1.shape.parry(), co2.shape.parry()) {
@@ -559,9 +576,7 @@ pub(super) fn process_pair(
         }
     }
 
-    // Composite pairs have unstable manifold ordinals (see `OUTCOME_FULL_COMPOSITE`),
-    // so signal a full rebuild. Must be checked before the `FULL_CLEAN` shortcut: a
-    // surviving manifold can look "clean" while a dropped sibling leaked its graph slot.
+    // A surviving manifold can look clean while a dropped sibling held a graph slot.
     if outcome == OUTCOME_FULL
         && pair.contacts.workspace.is_some()
         && pair.contacts.derived.is_none()

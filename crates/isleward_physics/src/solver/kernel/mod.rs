@@ -36,8 +36,10 @@ pub(super) use dynamics::{
     GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, MassProperties, RigidBody,
     RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
 };
+#[cfg(test)]
+pub(super) use geometry::ColliderHandle;
 pub(super) use geometry::{
-    CONTACT_BATCH, ColliderBuilder, ColliderShape, SharedShape, SolverFlags,
+    CONTACT_BATCH, ColliderBuilder, ColliderChanges, ColliderShape, SharedShape, SolverFlags,
 };
 pub(super) use math::{Matrix, Pose, Rotation, Vector};
 pub(super) use pipeline::{PhysicsHooks, PhysicsPipeline};

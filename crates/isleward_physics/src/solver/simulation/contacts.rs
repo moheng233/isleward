@@ -1,4 +1,4 @@
-use super::{slot, vec3};
+use super::{slot, vec3, vector};
 use crate::solver::kernel::{self as r, OrthonormalBasis};
 use crate::{
     precision::{REPORT_IMPULSE_NS, RIGID_CONTACT_M, SUPPORT_IMPULSE_NS},
@@ -132,6 +132,12 @@ impl Contacts {
             let (i, j) = (slot(a), slot(b));
             let (sa, sb) = (self.starts[i], self.starts[j]);
             let (first, second, sign) = if i < j { (a, b, 1.) } else { (b, a, -1.) };
+            let remap = left
+                .geometry
+                .as_ref()
+                .zip(right.geometry.as_ref())
+                .map(|(a, b)| [a.view(), b.view()])
+                .filter(|&views| pair.needs_remap(views));
             for (ordinal, m) in pair.solver_manifolds().iter().enumerate() {
                 let data = &m.data;
                 // 休眠或未入图的流形仍可能保留上次冲量。
@@ -155,18 +161,37 @@ impl Contacts {
                 let mut impact = false;
                 for contact in &data.solver_contacts {
                     let point_id = contact.contact_indices()[0];
-                    let [left, right] = pair.raw_leaves(ordinal, point_id as usize);
+                    let p = &m.points[point_id as usize];
+                    let ([left, right], p1, p2) = if let Some(views) = remap {
+                        let Some(key) = pair.current_row(views, ordinal, point_id as usize) else {
+                            if solved {
+                                return Err(format!(
+                                    "missing solved site at {time}: {edge}/{ordinal}/{point_id}"
+                                ));
+                            }
+                            continue;
+                        };
+                        (
+                            key.site.raw.map(|r| r.0),
+                            *a.position() * vector(key.site.point.local[0]),
+                            *b.position() * vector(key.site.point.local[1]),
+                        )
+                    } else {
+                        (
+                            pair.raw_leaves(ordinal, point_id as usize),
+                            pos1 * p.local_p1,
+                            pos2 * p.local_p2,
+                        )
+                    };
                     let patch = Patch {
                         bodies: [slot(first), slot(second)],
                         leaves: if i < j { [left, right] } else { [right, left] },
                     };
-                    let p = &m.points[point_id as usize];
                     let point = if data.relative_dominance > 0 {
                         sb.center + p.data.solver_dp2
                     } else {
                         sa.center + p.data.solver_dp1
                     };
-                    let (p1, p2) = (pos1 * p.local_p1, pos2 * p.local_p2);
                     let end = (p1 + p2) * 0.5;
                     let gap = (p2 - p1).dot(data.normal);
                     let t = p.data.tangent_impulse;

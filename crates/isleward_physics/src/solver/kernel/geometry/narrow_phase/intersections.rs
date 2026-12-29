@@ -17,7 +17,7 @@ impl NarrowPhase {
         bodies: &RigidBodySet,
         colliders: &ColliderSet,
         modified_colliders: &[ColliderHandle],
-
+        edited: &[(ColliderHandle, ColliderHandle)],
         events: &dyn EventHandler,
     ) {
         self.update_awake_body_mask(islands);
@@ -36,12 +36,23 @@ impl NarrowPhase {
             modified_colliders,
             |gid| gid.intersection_graph_index,
         );
+        let mut changed: Vec<_> = edited
+            .iter()
+            .filter_map(|&(a, b)| self.intersection_edge(a, b))
+            .collect();
+        if !changed.is_empty() {
+            changed.sort_unstable();
+            update_candidates.extend_from_slice(&changed);
+            update_candidates.sort_unstable();
+            update_candidates.dedup();
+        }
 
         let nodes = &self.intersection_graph.graph.nodes;
         let query_dispatcher = &*self.query_dispatcher;
 
         let process_pair =
-            |edge: &mut crate::solver::kernel::data::graph::Edge<IntersectionPair>| {
+            |edge: &mut crate::solver::kernel::data::graph::Edge<IntersectionPair>,
+             edited: bool| {
                 let handle1 = nodes[edge.source().index()].weight;
                 let handle2 = nodes[edge.target().index()].weight;
                 let had_intersection = edge.weight.intersecting;
@@ -59,7 +70,8 @@ impl NarrowPhase {
                                 .unwrap_or(false)
                         })
                     };
-                    if !co1.changes.needs_narrow_phase_update()
+                    if !edited
+                        && !co1.changes.needs_narrow_phase_update()
                         && !co2.changes.needs_narrow_phase_update()
                         && !body_awake(co1)
                         && !body_awake(co2)
@@ -121,7 +133,8 @@ impl NarrowPhase {
                     // SAFETY: `update_candidates` is deduplicated, so each edge is accessed
                     //         by exactly one iteration.
                     let edge = unsafe { &mut *edges_ptr.add(*id as usize) };
-                    process_pair(edge).map(|started| (*id, started))
+                    process_pair(edge, changed.binary_search(id).is_ok())
+                        .map(|started| (*id, started))
                 })
                 .collect();
 

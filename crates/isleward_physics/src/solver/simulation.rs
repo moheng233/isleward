@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod contacts;
 #[cfg(test)]
+mod history;
+#[cfg(test)]
 mod mass_tests;
 
 pub(super) fn vector(v: DVec3) -> r::Vector {
@@ -274,38 +276,85 @@ impl Simulation {
                 entry.filtered != filtered || !entry.geometry.matches(&b.colliders)
             });
             let geometry = changed.then(|| BoundGeometry::new(&b.colliders));
-            let shape = match &geometry {
-                Some(geometry) => collider(geometry)
+            let handle = match &old {
+                Some(entry) => entry.handle,
+                None => self.world.bodies.insert(r::RigidBodyBuilder::new(kind)),
+            };
+            self.order.push(handle);
+            let rb = &self.world.bodies[handle];
+            let type_changed = rb.body_type() != kind;
+            let mass_changed =
+                type_changed || old.as_ref().is_none_or(|entry| entry.mass != b.mass);
+            let force_changed =
+                mass_changed || old.as_ref().is_none_or(|entry| entry.gravity != b.gravity);
+            let pose_changed = *rb.position() != pose(b.pose);
+            let motion_changed =
+                rb.linvel() != vector(b.linear) || rb.angvel() != vector(b.angular);
+            let wake =
+                !b.prescribed && (self.forced.contains(&b.id) || (!b.sleeping && rb.is_sleeping()));
+            let previous = rb.colliders().first().copied();
+            let edit = previous.zip(geometry.as_ref()).filter(|(_, next)| {
+                !mass_changed
+                    && !pose_changed
+                    && !b.colliders.is_empty()
+                    && old.as_ref().is_some_and(|entry| {
+                        entry.filtered == filtered && next.change_from(&entry.geometry).is_some()
+                    })
+            });
+            let local = edit.is_some();
+            if let Some((collider, next)) = edit {
+                self.pipeline
+                    .replace_local(&mut self.world, collider, next.clone())?;
+            } else if let Some(geometry) = &geometry {
+                let shape = collider(geometry)
                     .map_err(|error| format!("body {}: {error}", b.id))?
                     .map(|mut shape| {
                         shape.filter_contacts = filtered.is_some();
                         let mut collider = shape.build();
                         collider.geometry = Some(geometry.clone());
                         collider
-                    }),
-                None => None,
-            };
-            let handle = match &old {
-                Some(entry) => entry.handle,
-                None => self.world.bodies.insert(r::RigidBodyBuilder::new(kind)),
-            };
-            self.order.push(handle);
-            if changed {
-                if let Some(&h) = self.world.bodies[handle].colliders().first() {
-                    self.world.remove_collider(h);
-                }
-                if let Some(shape) = shape {
-                    self.world
-                        .colliders
-                        .insert_with_parent(shape, handle, &mut self.world.bodies);
+                    });
+                match (previous, shape) {
+                    (Some(h), Some(shape)) => {
+                        let co = &mut self.world.colliders[h];
+                        let local = shape.pos.0;
+                        co.parent.as_mut().expect("bound collider").pos_wrt_parent = local;
+                        co.pos.0 = *self.world.bodies[handle].position() * local;
+                        co.shape = shape.shape;
+                        co.previous_geometry = None;
+                        co.geometry = shape.geometry;
+                        co.flags.filter_contacts = shape.flags.filter_contacts;
+                        co.changes |= r::ColliderChanges::SHAPE | r::ColliderChanges::POSITION;
+                    }
+                    (Some(h), None) => self.world.remove_collider(h),
+                    (None, Some(shape)) => {
+                        self.world.colliders.insert_with_parent(
+                            shape,
+                            handle,
+                            &mut self.world.bodies,
+                        );
+                    }
+                    (None, None) => {}
                 }
             }
-            let rb = &mut self.world.bodies[handle];
-            let type_changed = rb.body_type() != kind;
-            let mass_changed =
-                type_changed || old.as_ref().is_none_or(|entry| entry.mass != b.mass);
-            let force_changed =
-                mass_changed || old.as_ref().is_none_or(|entry| entry.gravity != b.gravity);
+            // 输入顺序不是运动变化，不能触发修改队列和全岛重建。
+            let rb =
+                if force_changed || motion_changed || pose_changed || wake || (changed && !local) {
+                    &mut self.world.bodies[handle]
+                } else {
+                    self.world.bodies.index_mut_internal(handle)
+                };
+            if changed && !local {
+                rb.ccd.ccd_thickness = rb
+                    .colliders()
+                    .first()
+                    .map_or(f64::MAX, |&h| self.world.colliders[h].shape.ccd_thickness());
+            } else if mass_changed && let Some(&h) = rb.colliders().first() {
+                self.world.colliders[h].previous_geometry = None;
+                self.world.colliders[h]
+                    .changes
+                    .insert(r::ColliderChanges::SHAPE);
+            }
             rb.id = b.id;
             rb.slot = slot;
             if type_changed {
@@ -322,7 +371,7 @@ impl Simulation {
                     true,
                 );
             }
-            if changed || mass_changed {
+            if changed && !local || mass_changed {
                 rb.recompute_mass_properties_from_colliders(&self.world.colliders);
             }
             if *rb.position() != pose(b.pose) {
@@ -340,9 +389,7 @@ impl Simulation {
                     rb.add_force(vector(b.gravity * b.mass.kg), true);
                 }
             }
-            if !b.prescribed
-                && (changed || self.forced.contains(&b.id) || (!b.sleeping && rb.is_sleeping()))
-            {
+            if wake || !b.prescribed && changed && !local {
                 rb.wake_up(true);
             }
             if let Some(entry) = old {

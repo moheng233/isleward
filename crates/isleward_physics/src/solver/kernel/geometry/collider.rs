@@ -14,6 +14,7 @@ use parry3d_f64::bounding_volume::{Aabb, BoundingVolume};
 pub struct Collider {
     pub(crate) coll_type: ColliderType,
     pub(crate) geometry: Option<crate::geometry::contact::BoundGeometry>,
+    pub(crate) previous_geometry: Option<crate::geometry::contact::BoundGeometry>,
     pub(crate) shape: ColliderShape,
     pub(crate) mprops: ColliderMassProps,
     pub(crate) changes: ColliderChanges,
@@ -215,6 +216,7 @@ impl ColliderBuilder {
         Collider {
             shape,
             geometry: None,
+            previous_geometry: None,
             mprops: self.mass_properties.clone(),
             material,
             parent: None,

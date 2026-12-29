@@ -1,6 +1,12 @@
 // Adapted by Isleward from Rapier b0f27467, src/geometry/contact_pair.rs (Apache-2.0, see LICENSE-RAPIER).
-use super::CollisionEvent;
-use crate::geometry::contact::{Exclusion, RowKey};
+use super::{
+    CollisionEvent,
+    persistence::{Publication, plain_key},
+};
+use crate::geometry::{
+    boundary::View,
+    contact::{Exclusion, RowKey},
+};
 
 use crate::solver::kernel::dynamics::{RigidBodyHandle, RigidBodySet};
 use crate::solver::kernel::geometry::CollisionEventFlags;
@@ -184,6 +190,9 @@ pub struct RigidPairContacts {
     pub(super) solver_clusters: Manifolds,
     pub(super) solver_clusters_prev: Manifolds,
     pub(super) derived: Option<Box<DerivedRows>>,
+    pub(super) publication: Option<Box<Publication>>,
+    #[cfg(test)]
+    pub(in crate::solver) revision_updates: usize,
 
     pub(crate) solver_color: u8,
 
@@ -199,6 +208,9 @@ impl RigidPairContacts {
             solver_clusters: Manifolds::default(),
             solver_clusters_prev: Manifolds::default(),
             derived: None,
+            publication: None,
+            #[cfg(test)]
+            revision_updates: 0,
             solver_color: SOLVER_COLOR_UNCOLORED,
             solver_color_bodies: [u32::MAX; 2],
             workspace: None,
@@ -235,6 +247,11 @@ impl RigidPairContacts {
         self.solver_clusters.clear();
         self.solver_clusters_prev.clear();
         self.derived = None;
+        self.publication = None;
+        #[cfg(test)]
+        {
+            self.revision_updates = 0;
+        }
         self.workspace = None;
         self.recycle_state = None;
     }
@@ -315,6 +332,40 @@ impl ContactPair {
         }
         let m = &self.solver_manifolds()[ordinal];
         [m.subshape1 as usize, m.subshape2 as usize]
+    }
+
+    pub(in crate::solver) fn needs_remap(&self, sides: [View<'_>; 2]) -> bool {
+        self.contacts
+            .publication
+            .as_deref()
+            .is_some_and(|p| !p.current(sides))
+    }
+
+    pub(in crate::solver) fn current_row(
+        &self,
+        sides: [View<'_>; 2],
+        ordinal: usize,
+        point: usize,
+    ) -> Option<RowKey> {
+        let contacts = &self.contacts;
+        let Some(prior) = contacts
+            .publication
+            .as_deref()
+            .filter(|p| !p.current(sides))
+        else {
+            return Some(match contacts.derived.as_deref() {
+                Some(table) => table.keys[table.starts[ordinal] + point],
+                None => plain_key(sides, &self.solver_manifolds()[ordinal], point),
+            });
+        };
+        let (mask, key) = match contacts.derived.as_deref() {
+            Some(rows) => (rows.mask.as_ref(), rows.keys[rows.starts[ordinal] + point]),
+            None => (
+                None,
+                prior.prior_plain(sides, &self.solver_manifolds()[ordinal], point)?,
+            ),
+        };
+        prior.remap(sides, mask, key)
     }
 
     // Single-threaded solver path.

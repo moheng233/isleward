@@ -1,5 +1,6 @@
 // Adapted by Isleward from Rapier b0f27467, src/geometry/narrow_phase/solver_graph.rs (Apache-2.0, see LICENSE-RAPIER).
 use super::{NarrowPhase, PAIR_HINT_COUNT_MASK, PAIR_HINT_DYN_BIT};
+use crate::solver::kernel::data::graph::Edge;
 
 use crate::solver::kernel::dynamics::solver::manifold_store::ManifoldStore;
 use crate::solver::kernel::dynamics::solver::solver_contact_graph::{
@@ -14,7 +15,97 @@ use crate::solver::kernel::math::Real;
 
 use crate::solver::kernel::pipeline::EventHandler;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Visits {
+    pub full: usize,
+    pub membership: usize,
+    pub force: usize,
+    pub removed: usize,
+    pub wake_checked: usize,
+    pub rank_checked: usize,
+    pub rank_edges: usize,
+    pub retired: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static VISITS: std::cell::Cell<Visits> = Default::default();
+}
+
+#[cfg(test)]
+pub(super) fn count(visit: impl FnOnce(&mut Visits)) {
+    VISITS.with(|cell| {
+        let mut visits = cell.get();
+        visit(&mut visits);
+        cell.set(visits);
+    });
+}
+
+#[derive(Default)]
+pub(super) struct GraphEdits {
+    extra: Vec<GraphPos>,
+    retired: Vec<GraphPos>,
+}
+
+impl GraphEdits {
+    pub(super) fn track(
+        &mut self,
+        edge: &mut Edge<ContactPair>,
+        update: impl FnOnce(&mut Edge<ContactPair>) -> u8,
+    ) -> u8 {
+        // 图槽归属流形序号，换形时窄相可能重排或删除流形。
+        let old = edge.weight.solver_manifolds();
+        let len = old.len();
+        let first = old.first().map_or(GraphPos::NONE, |m| m.data.graph_pos);
+        if len > 1 {
+            self.extra.clear();
+            self.extra.extend(old[1..].iter().map(|m| m.data.graph_pos));
+        }
+        let outcome = update(edge);
+        let current = edge.weight.solver_manifolds_mut();
+        if len <= 1
+            && current.len() == len
+            && current.first().is_none_or(|m| m.data.graph_pos == first)
+        {
+            return outcome;
+        }
+        let mut positions = core::iter::once(first)
+            .chain(self.extra.iter().copied())
+            .take(len);
+        for m in current {
+            m.data.graph_pos = positions.next().unwrap_or(GraphPos::NONE);
+        }
+        self.retired.extend(positions.filter(|pos| pos.is_some()));
+        if outcome == super::pair_update::OUTCOME_FULL_CLEAN {
+            super::pair_update::OUTCOME_FULL
+        } else {
+            outcome
+        }
+    }
+
+    pub(super) fn merge(&mut self, mut other: Self) {
+        self.retired.append(&mut other.retired);
+    }
+}
+
 impl NarrowPhase {
+    pub(super) fn retire_slots(&mut self, mut edits: GraphEdits) {
+        // Descending order ensures a swap source can never be another dropped ordinal.
+        edits
+            .retired
+            .sort_unstable_by_key(|pos| (pos.bucket(), pos.local()));
+        #[cfg(test)]
+        count(|v| v.retired += edits.retired.len());
+        for pos in edits.retired.into_iter().rev() {
+            Self::remove_and_fixup(
+                &mut self.solver_contact_graph,
+                &mut self.contact_graph.graph.edges,
+                pos,
+            );
+        }
+    }
+
     pub(crate) fn clear_asleep_pair_solver_hint_counts_of(&mut self, collider: ColliderHandle) {
         if let Some(gid) = self.graph_indices.get(collider.0) {
             if !InteractionGraph::<ColliderHandle, ContactPair>::is_graph_index_valid(
@@ -23,11 +114,6 @@ impl NarrowPhase {
                 return;
             }
 
-            // Falling asleep drops these pairs from the selection and shifts the awake
-            // set's solver-body indexing — neither goes through a full contact update,
-            // so the persistent solver contact graph must be rebuilt next step.
-            self.solver_graph_valid = false;
-
             let hints = &mut self.pair_solver_hints;
             let force_list = &mut self.force_event_pairs;
             let force_pos = &mut self.force_event_pos;
@@ -35,6 +121,7 @@ impl NarrowPhase {
                 if let Some(hint) = hints.get_mut(edge.id().index()) {
                     *hint &= PAIR_HINT_DYN_BIT;
                 }
+                self.solver_graph_dirty.push(edge.id().index() as u32);
                 // Count-cleared pairs leave the solver selection, so they
                 // leave the force-event list too (no full contact update will
                 // follow while both sides sleep).
@@ -43,39 +130,53 @@ impl NarrowPhase {
         }
     }
 
-    fn rebuild_body_qualify_info(&mut self, islands: &IslandManager, bodies: &RigidBodySet) {
-        let max_body_index = islands
-            .active_bodies()
-            .map(|h| h.into_raw_parts().0 as usize)
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(0);
-        self.body_qualify_info.clear();
-        self.body_qualify_info.resize(max_body_index, u64::MAX);
-
-        // Rebuilt on every sleep/wake epoch bump (every step on churn-heavy scenes):
-        // the O(active bodies) scatter is worth parallelizing (distinct handles map
-        // to distinct slots, so the writes are disjoint).
-
-        {
-            use rayon::prelude::*;
-            let info_ptr =
-                &crate::solver::kernel::utils::SyncPtr(self.body_qualify_info.as_mut_ptr());
-            for slice in islands.active_body_slices() {
-                slice.par_chunks(1024).for_each(|chunk| {
-                    for handle in chunk {
-                        if let Some(rb) = bodies.get(*handle) {
-                            // SAFETY: active handles are distinct, so the slots are disjoint.
-                            unsafe {
-                                *info_ptr.add(handle.into_raw_parts().0 as usize) =
-                                    ((rb.ids.active_set_id as u64) << 32)
-                                        | rb.body_type.is_dynamic() as u64;
-                            }
-                        }
+    fn sync_active(&mut self, islands: &IslandManager, bodies: &RigidBodySet) {
+        let active = islands.active_body_slices().next().unwrap_or(&[]);
+        let previous = &mut self.solver_active;
+        let bqi = &mut self.body_qualify_info;
+        #[cfg(test)]
+        count(|v| v.rank_checked += active.len() + previous.len());
+        let mut mark = |body: &crate::solver::kernel::dynamics::RigidBody| {
+            for co in body.colliders() {
+                if let Some(gid) = self.graph_indices.get(co.0) {
+                    for edge in self.contact_graph.graph.edges(gid.contact_graph_index) {
+                        #[cfg(test)]
+                        count(|v| v.rank_edges += 1);
+                        self.solver_graph_dirty.push(edge.id().index() as u32);
                     }
-                });
+                }
+            }
+        };
+        // Invalidate displaced generations first; the new occupant may have a lower rank.
+        for (rank, &old) in previous.iter().enumerate() {
+            if active.get(rank) != Some(&old) {
+                bqi[old.into_raw_parts().0 as usize] = u64::MAX;
+                if let Some(rb) = bodies.get(old)
+                    && !rb.is_sleeping()
+                    && active.get(rb.ids.active_set_id as usize) != Some(&old)
+                {
+                    mark(rb);
+                }
             }
         }
+        for (rank, &handle) in active.iter().enumerate() {
+            let rb = &bodies[handle];
+            debug_assert_eq!(rank, rb.ids.active_set_id as usize);
+            let slot = handle.into_raw_parts().0 as usize;
+            if slot >= bqi.len() {
+                bqi.resize(slot + 1, u64::MAX);
+            }
+            let info = ((rb.ids.active_set_id as u64) << 32) | rb.body_type.is_dynamic() as u64;
+            if bqi[slot] != info {
+                bqi[slot] = info;
+                if self.solver_graph_valid {
+                    mark(rb);
+                }
+            }
+        }
+        previous.clear();
+        previous.extend_from_slice(active);
+        self.solver_graph_epoch = islands.active_set_epoch;
     }
 
     #[inline]
@@ -110,14 +211,9 @@ impl NarrowPhase {
         bodies: &RigidBodySet,
         colliders: &ColliderSet,
     ) {
-        let epoch = islands.active_set_epoch;
-        let full_rebuild = !self.solver_graph_valid || epoch != self.solver_graph_epoch;
-
-        // The body qualification table stays exact while the active set is unchanged: every
-        // membership change bumps the island epoch or clears `solver_graph_valid` (both folded
-        // into `full_rebuild`), so it rebuilds on exactly the solver graph's rebuild condition.
-        if full_rebuild || self.body_qualify_info.is_empty() {
-            self.rebuild_body_qualify_info(islands, bodies);
+        let full_rebuild = !self.solver_graph_valid;
+        if full_rebuild || islands.active_set_epoch != self.solver_graph_epoch {
+            self.sync_active(islands, bodies);
         }
         #[cfg(debug_assertions)]
         self.debug_validate_body_qualify_info(islands, bodies);
@@ -128,6 +224,8 @@ impl NarrowPhase {
         let edges = &mut self.contact_graph.graph.edges;
 
         if full_rebuild {
+            #[cfg(test)]
+            count(|v| v.full += 2 * edges.len());
             // Buckets are cleared, so every stored `graph_pos` is stale: reconcile in "fresh" mode
             // (insert the qualified, reset the rest, never trust a prior position). Large parallel scenes
             // rebuild with two rayon passes (count -> prefix-sum -> scatter): a serial walk on every epoch bump would dwarf the collection stage.
@@ -220,18 +318,16 @@ impl NarrowPhase {
                     });
             }
 
-            self.solver_graph_epoch = epoch;
             self.solver_graph_valid = true;
-            // `solver_graph_dirty` is intentionally NOT cleared: the force-event reconcile
-            // below still needs this step's dirty edges, and the next contact update
-            // clears the list at its start anyway.
         } else {
-            let dirty = core::mem::take(&mut self.solver_graph_dirty);
-            for &edge in &dirty {
+            self.solver_graph_dirty.sort_unstable();
+            self.solver_graph_dirty.dedup();
+            for &edge in &self.solver_graph_dirty {
+                #[cfg(test)]
+                count(|v| v.membership += 1);
                 let hint = hints.get(edge as usize).copied().unwrap_or(0);
                 Self::reconcile_pair(graph, edges, bqi, hint, edge);
             }
-            self.solver_graph_dirty = dirty;
         }
 
         // Reconcile the persistent force-event pair list. Maintained incrementally through every
@@ -257,16 +353,12 @@ impl NarrowPhase {
                 if pos.len() < num_edges {
                     pos.resize(num_edges, u32::MAX);
                 }
-                for &edge in self
-                    .solver_graph_dirty
-                    .iter()
-                    .chain(self.force_event_flagged.iter())
-                {
+                for &edge in &self.solver_graph_dirty {
                     let hint = hints.get(edge as usize).copied().unwrap_or(0);
                     Self::reconcile_force_event_pair(list, pos, colliders, edges, hint, edge);
                 }
             }
-            self.force_event_flagged.clear();
+            self.solver_graph_dirty.clear();
         }
 
         #[cfg(debug_assertions)]
@@ -308,7 +400,7 @@ impl NarrowPhase {
         debug_assert_eq!(actual, expected, "force-event pair list diverged");
     }
 
-    fn force_event_remove(list: &mut Vec<u32>, pos: &mut [u32], edge: u32) {
+    pub(super) fn force_event_remove(list: &mut Vec<u32>, pos: &mut [u32], edge: u32) {
         if let Some(cur) = pos.get(edge as usize).copied()
             && cur != u32::MAX
         {
@@ -320,7 +412,7 @@ impl NarrowPhase {
         }
     }
 
-    fn reconcile_force_event_pair(
+    pub(super) fn reconcile_force_event_pair(
         list: &mut Vec<u32>,
         pos: &mut [u32],
         colliders: &ColliderSet,
@@ -328,12 +420,9 @@ impl NarrowPhase {
         hint: u16,
         edge: u32,
     ) {
-        // A user-change-flagged edge id can go stale if a pair removal swapped edges after
-        // the flagging; reconciling whatever pair lives there now is harmless (idempotent
-        // true-up), and out-of-range ids are skipped.
-        let Some(edge_ref) = edges.get(edge as usize) else {
-            return;
-        };
+        #[cfg(test)]
+        count(|v| v.force += 1);
+        let edge_ref = &edges[edge as usize];
         let selectable = hint & PAIR_HINT_DYN_BIT != 0 && hint & PAIR_HINT_COUNT_MASK != 0;
         let want = selectable && {
             let pair = &edge_ref.weight;
@@ -500,12 +589,18 @@ impl NarrowPhase {
     }
 
     #[cfg(debug_assertions)]
-    fn debug_validate_body_qualify_info(&mut self, islands: &IslandManager, bodies: &RigidBodySet) {
-        let cached = self.body_qualify_info.clone();
-        self.rebuild_body_qualify_info(islands, bodies);
+    fn debug_validate_body_qualify_info(&self, islands: &IslandManager, bodies: &RigidBodySet) {
+        let mut expected = vec![u64::MAX; self.body_qualify_info.len()];
+        for h in islands.active_bodies() {
+            let rb = &bodies[h];
+            expected[h.into_raw_parts().0 as usize] =
+                ((rb.ids.active_set_id as u64) << 32) | rb.body_type.is_dynamic() as u64;
+        }
+        debug_assert_eq!(expected, self.body_qualify_info);
         debug_assert!(
-            cached == self.body_qualify_info,
-            "stale cached body qualification table"
+            islands
+                .active_bodies()
+                .eq(self.solver_active.iter().copied())
         );
     }
 

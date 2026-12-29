@@ -1,4 +1,4 @@
-use super::boundary::{Raw, SourceKey, View};
+use super::boundary::{Change, Raw, SourceKey, View};
 use crate::{
     BodyGeometry, Collider, Pose,
     broad_phase::{Aabb, LocalTree},
@@ -37,6 +37,16 @@ impl BoundGeometry {
             Self::One(raw) => View::One(&raw[0]),
             Self::Tree(tree) => View::Tree(tree),
         }
+    }
+
+    pub(crate) fn change_from(&self, previous: &Self) -> Option<Change<'_>> {
+        let (Self::Tree(old), Self::Tree(next)) = (previous, self) else {
+            return None;
+        };
+        let (old, next) = (old.snapshot()?, next.snapshot()?);
+        next.change.filter(|delta| {
+            old.motion == next.motion && delta.base == old.revision && delta.next == next.revision
+        })
     }
 
     pub fn matches(&self, geometry: &impl BodyGeometry) -> bool {

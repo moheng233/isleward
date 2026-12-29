@@ -63,6 +63,7 @@ mod collider_components;
 mod collider_handle;
 
 pub(crate) mod contact_pair;
+pub(crate) mod persistence;
 
 mod interaction_graph;
 

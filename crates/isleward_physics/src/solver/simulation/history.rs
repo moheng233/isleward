@@ -1,0 +1,436 @@
+use super::{Simulation, r};
+use std::collections::HashSet;
+
+#[derive(Default)]
+struct Updates {
+    owners: HashSet<r::ColliderHandle>,
+    edges: Vec<[r::ColliderHandle; 2]>,
+}
+
+fn measured(s: &Simulation) -> Updates {
+    let mut updates = Updates::default();
+    for pair in s.world.narrow_phase.contact_pairs() {
+        for _ in 0..pair.contacts.revision_updates {
+            let endpoints = [pair.collider1, pair.collider2];
+            updates.owners.extend(endpoints);
+            updates.edges.push(endpoints);
+        }
+    }
+    updates
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::super::{Report, Simulation, SmallStepConfig};
+    use crate::{
+        Body, Collider, DT, Mass, Pose, TreeBody,
+        broad_phase::LocalTree,
+        geometry::{
+            Geometry,
+            boundary::{Generation, GridKey, Raw, Revision, SourceKey, View},
+        },
+        solver::audit::StepAudit,
+    };
+    use glam::DVec3;
+
+    const H: f64 = DT / 4.;
+
+    fn simulation() -> Simulation {
+        Simulation::new(SmallStepConfig {
+            substeps: 1,
+            ..Default::default()
+        })
+    }
+
+    fn support(thickness: f64) -> Collider {
+        Collider::cuboid(DVec3::new(-2., -2., -thickness), DVec3::new(2., 2., 0.))
+    }
+
+    fn remote(x: f64) -> Collider {
+        Collider::cuboid(DVec3::new(x, -1., -1.), DVec3::new(x + 1., 1., 0.))
+    }
+
+    fn plate(one: bool) -> LocalTree {
+        let mut pieces = vec![(10, 0, support(1.))];
+        if !one {
+            pieces.push((20, 0, remote(8.)));
+        }
+        Geometry::default().sourced_tree(GridKey(1), Revision::new(1), Generation(1), pieces, None)
+    }
+
+    fn scene(one: bool) -> [TreeBody; 2] {
+        let half = DVec3::splat(0.5);
+        let deck = TreeBody {
+            id: 1,
+            pose: Pose::IDENTITY,
+            linear: DVec3::ZERO,
+            angular: DVec3::ZERO,
+            mass: Mass::default(),
+            colliders: plate(one),
+            prescribed: true,
+            sleeping: false,
+            gravity: DVec3::ZERO,
+        };
+        let load = TreeBody {
+            id: 2,
+            pose: Pose {
+                translation: DVec3::Z * 0.5,
+                ..Pose::IDENTITY
+            },
+            linear: DVec3::ZERO,
+            angular: DVec3::ZERO,
+            mass: Mass::cuboid(-half, half, 1.),
+            colliders: Geometry::default().sourced_tree(
+                GridKey(2),
+                Revision::new(1),
+                Generation(2),
+                [(90, 0, Collider::cuboid(-half, half))],
+                None,
+            ),
+            prescribed: false,
+            sleeping: false,
+            gravity: -9.81 * DVec3::Z,
+        };
+        [deck, load]
+    }
+
+    fn step(s: &mut Simulation, bodies: &mut [TreeBody; 2]) -> StepAudit {
+        let mut audit = StepAudit::default();
+        s.advance(bodies, H, &mut (), &mut Report::Audit(&mut audit))
+            .unwrap();
+        let mut actual = DVec3::ZERO;
+        for substep in &audit.substeps {
+            for r in &substep.rows {
+                let j = r.net.normal * r.net.normal_impulse + r.net.friction_impulse;
+                actual += if r.net.second == 2 { j } else { -j };
+            }
+        }
+        let b = bodies.iter().find(|b| b.id == 2).unwrap();
+        let initial = audit.substeps[0]
+            .incoming
+            .iter()
+            .find(|b| b.id == 2)
+            .unwrap();
+        let measured = b.mass.kg * (b.linear - initial.linear - b.gravity * H);
+        assert!(
+            actual.distance(measured) < 1e-9,
+            "J={actual:?}, measured={measured:?}"
+        );
+        audit
+    }
+
+    fn sleep_loads(s: &mut Simulation, bodies: &mut [TreeBody]) {
+        for b in bodies.iter_mut().filter(|b| !b.prescribed) {
+            let handle = s.bindings[&b.id].handle;
+            s.world.bodies[handle].sleep();
+            b.linear = DVec3::ZERO;
+            b.angular = DVec3::ZERO;
+            b.sleeping = true;
+        }
+        s.advance(bodies, H, &mut (), &mut Report::Off).unwrap();
+        assert!(bodies.iter().all(|b| b.prescribed || b.sleeping));
+        assert!(s.impulses().is_empty());
+    }
+
+    #[test]
+    fn equal_raw_boxes_reallocated_in_a_new_arc_start_cold() {
+        let half = DVec3::splat(1. / 16.);
+        for changed in [false, true] {
+            let mut s = simulation();
+            let mut bodies: [Body; 2] = std::array::from_fn(|i| Body {
+                id: 3 + i as u64,
+                pose: Pose {
+                    translation: 30. * DVec3::Y + i as f64 * 0.125 * DVec3::Z,
+                    ..Pose::IDENTITY
+                },
+                linear: DVec3::ZERO,
+                angular: DVec3::ZERO,
+                mass: Mass::cuboid(-half, half, 1.),
+                colliders: [Collider::cuboid(-half, half)].into(),
+                prescribed: i == 0,
+                sleeping: false,
+                gravity: -9.81 * i as f64 * DVec3::Z,
+            });
+            s.advance(&mut bodies, H, &mut (), &mut Report::Off)
+                .unwrap();
+            let handle = s.world.bodies[s.order[0]].colliders()[0];
+            if changed {
+                bodies[0].colliders = bodies[0].colliders.to_vec().into();
+            }
+            let mut audit = StepAudit::default();
+            s.advance(&mut bodies, H, &mut (), &mut Report::Audit(&mut audit))
+                .unwrap();
+            assert_eq!(s.world.bodies[s.order[0]].colliders(), &[handle]);
+            let rows = &audit.substeps[0].rows;
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.iter().any(|r| r.seed_normal > 0.), !changed);
+            if changed {
+                assert!(
+                    rows.iter()
+                        .all(|r| r.seed_normal == 0. && r.seed_friction == DVec3::ZERO)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remote_edit_keeps_sleep_only_with_a_matching_predecessor_and_mass() {
+        for (revision, motion, mass_changed, asleep) in [
+            (2, 1, false, true),
+            (3, 1, false, false),
+            (2, 2, false, false),
+            (2, 1, true, false),
+        ] {
+            let mut s = simulation();
+            let mut bodies = scene(true);
+            step(&mut s, &mut bodies);
+            sleep_loads(&mut s, &mut bodies);
+            bodies[0].colliders = Geometry::default().sourced_tree(
+                GridKey(1),
+                Revision::new(revision),
+                Generation(motion),
+                [(10, 0, support(1.)), (20, 0, remote(8.))],
+                Some((&bodies[0].colliders, &[20])),
+            );
+            if mass_changed {
+                bodies[0].mass = Mass::cuboid(-DVec3::ONE, DVec3::ONE, 4.);
+            }
+            let mut audit = StepAudit::default();
+            s.advance(&mut bodies, H, &mut (), &mut Report::Audit(&mut audit))
+                .unwrap();
+            assert_eq!(
+                bodies[1].sleeping, asleep,
+                "{revision} {motion} {mass_changed}"
+            );
+            let rows = &audit.substeps[0].rows;
+            assert_eq!(rows.len(), if asleep { 0 } else { 4 });
+            assert!(
+                rows.iter()
+                    .all(|r| r.seed_normal == 0. && r.seed_friction == DVec3::ZERO)
+            );
+        }
+    }
+
+    #[test]
+    fn dormant_rows_follow_current_sources_across_two_edits_then_wake_cold() {
+        for one in [false, true] {
+            for reversed in [false, true] {
+                let mut bodies = scene(one);
+                let mut s = simulation();
+                if reversed {
+                    bodies.reverse();
+                }
+                let mut ground = usize::from(reversed);
+                let first =
+                    std::sync::Arc::downgrade(bodies[ground].colliders.sources.as_ref().unwrap());
+                let first_step = step(&mut s, &mut bodies);
+                assert_eq!(first_step.substeps[0].rows.len(), 4);
+                sleep_loads(&mut s, &mut bodies);
+                let owner = s.bindings[&1].handle;
+                let &[co] = s.world.bodies[owner].colliders() else {
+                    panic!()
+                };
+                for rank in 1..=2 {
+                    let mut parts = vec![(5, 0, remote(-8.)), (10, 0, support(1.))];
+                    if rank == 2 {
+                        parts.push((4, 0, remote(-12.)));
+                    }
+                    if !one {
+                        parts.push((20, 0, remote(8.)));
+                    }
+                    bodies[ground].colliders = Geometry::default().sourced_tree(
+                        GridKey(1),
+                        Revision::new(rank as u64 + 1),
+                        Generation(1),
+                        parts,
+                        Some((&bodies[ground].colliders, &[4, 5])),
+                    );
+                    bodies.reverse();
+                    ground = 1 - ground;
+                    let mut audit = StepAudit::default();
+                    s.advance(&mut bodies, H, &mut (), &mut Report::Audit(&mut audit))
+                        .unwrap();
+                    assert!(bodies[1 - ground].sleeping);
+                    assert!(audit.substeps.iter().all(|sub| sub.rows.is_empty()));
+                    assert!(s.impulses().is_empty());
+                    assert_eq!(s.order[ground], owner);
+                    assert_eq!(s.world.bodies[owner].colliders(), &[co]);
+                    let pair = s.world.narrow_phase.contact_pairs().next().unwrap();
+                    assert_eq!(pair.contacts.revision_updates, 0);
+                    let side = usize::from(pair.collider1 != co);
+                    let views = [pair.collider1, pair.collider2]
+                        .map(|h| s.world.colliders[h].geometry.as_ref().unwrap().view());
+                    let mut rows = 0;
+                    for (ordinal, m) in pair.solver_manifolds().iter().enumerate() {
+                        assert!(!m.data.graph_pos.is_some());
+                        for row in &m.data.solver_contacts {
+                            let point = row.contact_indices()[0] as usize;
+                            let key = pair.current_row(views, ordinal, point).unwrap();
+                            assert_eq!(key.site.raw[side], Raw(rank));
+                            assert_eq!(
+                                key.site.source[side],
+                                Some(SourceKey::Part { part: 10, piece: 0 })
+                            );
+                            assert!(key.site.point.local[side].z.abs() < 1e-12);
+                            rows += 1;
+                        }
+                    }
+                    assert_eq!(rows, 4);
+                    let frame = s.frame(H);
+                    assert_eq!(frame.final_contacts.len(), 4);
+                    assert!(
+                        frame
+                            .final_contacts
+                            .iter()
+                            .all(|c| c.normal_impulse == 0. && c.point.z.abs() < 1e-5)
+                    );
+                    assert!(frame.events.is_empty());
+                }
+                assert!(first.upgrade().is_none());
+                s.keep_awake(2);
+                let next = step(&mut s, &mut bodies);
+                let rows = &next.substeps[0].rows;
+                assert!(!bodies[1 - ground].sleeping);
+                assert_eq!(rows.len(), 4);
+                assert!(
+                    rows.iter()
+                        .all(|r| r.leaves[usize::from(r.net.first != 1)] == 2
+                            && r.seed_normal == 0.
+                            && r.seed_friction == DVec3::ZERO)
+                );
+                assert!(rows.iter().any(|r| r.net.normal_impulse > 0.));
+                assert_eq!(super::measured(&s).edges.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn sleeping_sources_cannot_resolve_to_a_reused_rank_or_to_a_new_owner() {
+        for one in [false, true] {
+            let mut bodies = scene(one);
+            let mut s = simulation();
+            let _ = step(&mut s, &mut bodies);
+            sleep_loads(&mut s, &mut bodies);
+            let pair = s.world.narrow_phase.contact_pairs().next().unwrap();
+            let side = usize::from(s.world.colliders[pair.collider1].parent() != Some(s.order[0]));
+            for (part, motion, lifted) in [(9, 1, false), (10, 2, false), (10, 1, true)] {
+                let leaf = if lifted { remote(5.) } else { support(1.) };
+                let current = Geometry::default().sourced_tree(
+                    GridKey(1),
+                    Revision::new(2),
+                    Generation(motion),
+                    [(part, 0, leaf)],
+                    Some((&bodies[0].colliders, &[9, 10, 20])),
+                );
+                let mut sides = [View::Tree(&bodies[1].colliders); 2];
+                sides[side] = View::Tree(&current);
+                let m = &pair.solver_manifolds()[0];
+                assert_eq!(m.data.solver_contacts.len(), 4);
+                for r in &m.data.solver_contacts {
+                    assert!(
+                        pair.current_row(sides, 0, r.contact_indices()[0] as usize)
+                            .is_none()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn removing_one_pad_does_not_rebind_sleepers_on_the_same_collider() {
+        for remote in [1_u64, 32] {
+            let mut s = simulation();
+            let [mut base, load] = scene(true);
+            let pad = |i: u64| {
+                let x = DVec3::X * (6. * i as f64);
+                let support = support(1.);
+                (
+                    100 + i,
+                    0,
+                    Collider::cuboid(support.min + x, support.max + x),
+                )
+            };
+            base.colliders = Geometry::default().sourced_tree(
+                GridKey(1),
+                Revision::new(1),
+                Generation(1),
+                (0..=remote).map(pad),
+                None,
+            );
+            let cargo = |i: u64| {
+                let mut b = load.clone();
+                b.id = 2 + i;
+                b.pose.translation.x = 6. * i as f64;
+                b.colliders = Geometry::default().sourced_tree(
+                    GridKey(b.id),
+                    Revision::new(1),
+                    Generation(b.id),
+                    [(90, 0, load.colliders.raw(Raw(0)).clone())],
+                    None,
+                );
+                b
+            };
+            let mut bodies = vec![base];
+            bodies.extend((0..=remote).map(cargo));
+            s.advance(&mut bodies, H, &mut (), &mut Report::Off)
+                .unwrap();
+            assert_eq!(s.impulses().len(), (remote as usize + 1) * 4);
+            sleep_loads(&mut s, &mut bodies);
+            bodies[0].colliders = Geometry::default().sourced_tree(
+                GridKey(1),
+                Revision::new(2),
+                Generation(1),
+                (1..=remote).map(pad),
+                Some((&bodies[0].colliders, &[100])),
+            );
+            let mut sentinel = cargo(remote + 1);
+            sentinel.gravity = DVec3::ZERO;
+            sentinel.linear = DVec3::Y;
+            bodies.push(sentinel);
+            bodies.rotate_left(1);
+            let mut audit = StepAudit::default();
+            s.advance(&mut bodies, H, &mut (), &mut Report::Audit(&mut audit))
+                .unwrap();
+            assert!(!bodies[0].sleeping);
+            assert!((bodies[0].linear.z + 9.81 * H).abs() < 1e-12);
+            assert!(bodies[1..=remote as usize].iter().all(|b| b.sleeping));
+            assert!(audit.substeps.iter().all(|sub| sub.rows.is_empty()));
+            let active = super::measured(&s);
+            let load = s.order[0];
+            assert!(active.edges.len() <= 1);
+            assert!(
+                active
+                    .edges
+                    .iter()
+                    .all(|edge| edge.contains(&s.world.bodies[load].colliders()[0]))
+            );
+            eprintln!(
+                "history edit sleeping={remote} rebindings={}",
+                active.edges.len()
+            );
+        }
+    }
+
+    #[test]
+    fn removed_support_cannot_bill_a_load_on_the_next_pass() {
+        let mut s = simulation();
+        let mut bodies = scene(false);
+        assert_eq!(step(&mut s, &mut bodies).substeps[0].rows.len(), 4);
+        bodies[0].colliders = Geometry::default().sourced_tree(
+            GridKey(1),
+            Revision::new(2),
+            Generation(1),
+            [(20, 0, remote(8.))],
+            Some((&bodies[0].colliders, &[10])),
+        );
+        let second = step(&mut s, &mut bodies);
+        assert!(second.substeps.iter().all(|s| s.rows.is_empty()));
+        assert!(
+            s.world
+                .narrow_phase
+                .contact_pairs()
+                .all(|p| p.total_impulse_magnitude() == 0.)
+        );
+    }
+}

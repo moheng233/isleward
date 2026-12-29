@@ -30,6 +30,13 @@ impl PhysicsPipeline {
 
         // Update broad-phase.
         self.broad_phase_events.clear();
+        self.edits.update_roots(
+            integration_parameters,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+        );
         broad_phase.update(
             integration_parameters,
             colliders,
@@ -38,6 +45,8 @@ impl PhysicsPipeline {
             removed_colliders,
             &mut self.broad_phase_events,
         );
+        self.edits
+            .finish(integration_parameters, broad_phase, bodies, colliders);
 
         // Run the update's deferred (quality-only) tree optimization on another thread
         // while the narrow phase and solver don't need the tree;
@@ -76,6 +85,7 @@ impl PhysicsPipeline {
             &self.broad_phase_events,
             events,
         );
+        narrow_phase.prewake_edit_pairs(islands, bodies, colliders, &self.edits.pairs);
         narrow_phase.compute_contacts(
             integration_parameters.prediction_distance(),
             integration_parameters.dt,
@@ -90,10 +100,18 @@ impl PhysicsPipeline {
             colliders,
             impulse_joints,
             modified_colliders,
+            &self.edits.pairs,
             hooks,
             events,
         );
-        narrow_phase.compute_intersections(islands, bodies, colliders, modified_colliders, events);
+        narrow_phase.compute_intersections(
+            islands,
+            bodies,
+            colliders,
+            modified_colliders,
+            &self.edits.pairs,
+            events,
+        );
     }
 
     pub(super) fn build_islands_and_solve_velocity_constraints(

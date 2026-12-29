@@ -4,6 +4,7 @@ use crate::solver::kernel::geometry::{
     BroadPhaseBvh, BroadPhasePairEvent, ColliderHandle, ContactManifoldIndex,
 };
 use crate::solver::kernel::math::Vector;
+mod edits;
 mod quarantine;
 pub use quarantine::Quarantine;
 mod solve;
@@ -61,6 +62,7 @@ pub struct PhysicsPipeline {
     joint_constraint_indices: Vec<ContactManifoldIndex>,
     joint_selection_primed: bool,
     broad_phase_events: Vec<BroadPhasePairEvent>,
+    edits: edits::LocalEdits,
     end_step_collider_aabbs: Vec<(ColliderHandle, crate::solver::kernel::geometry::Aabb)>,
     quarantine: Quarantine,
 
@@ -89,6 +91,7 @@ impl PhysicsPipeline {
             joint_constraint_indices: vec![],
             joint_selection_primed: false,
             broad_phase_events: vec![],
+            edits: edits::LocalEdits::default(),
             end_step_collider_aabbs: vec![],
             quarantine: Quarantine::default(),
         }

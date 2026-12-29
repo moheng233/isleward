@@ -7,7 +7,7 @@ use crate::solver::kernel::dynamics::{
     ImpulseJoint, ImpulseJointHandle, ImpulseJointSet, JointGraphEdge, JointIndex, RigidBodyHandle,
     RigidBodySet, RigidBodyVelocity,
 };
-use crate::solver::kernel::geometry::{ColliderSet, NarrowPhase};
+use crate::solver::kernel::geometry::{ColliderSet, ContactManifold, NarrowPhase, SolverFlags};
 use crate::solver::kernel::math::{AngVector, Vector};
 use crate::solver::kernel::{PhysicsHooks, State};
 
@@ -24,6 +24,11 @@ pub(crate) struct SolveSelection {
 
 fn passive(joint: &ImpulseJoint) -> bool {
     !(joint.data.locked_axes | joint.data.limit_axes).is_empty()
+}
+
+fn touching(m: &ContactManifold) -> bool {
+    !m.data.solver_contacts.is_empty()
+        && !m.data.solver_flags.contains(SolverFlags::PREDICTED_SUPPORT)
 }
 
 pub(crate) struct ImpactClosure {
@@ -137,7 +142,11 @@ impl SolveSelection {
         while let Some(&h) = queue.get(index) {
             index += 1;
             for &co in bodies[h].colliders() {
-                for (_, other) in narrow.touching_edges_with(co) {
+                for (edge, other) in narrow.touching_edges_with(co) {
+                    let pair = narrow.contact_pair_at(edge).expect("live contact edge");
+                    if !pair.solver_manifolds().iter().any(touching) {
+                        continue;
+                    }
                     if let Some(parent) = colliders[other].parent {
                         visit(parent.handle, &mut queue);
                     }
@@ -171,6 +180,9 @@ impl SolveSelection {
                 continue;
             }
             let closing = pair.solver_manifolds().iter().any(|m| {
+                if !touching(m) {
+                    return false;
+                }
                 let normal = m.data.normal;
                 let dom = m.data.relative_dominance;
                 m.data.solver_contacts.iter().any(|sc| {
@@ -201,7 +213,7 @@ impl SolveSelection {
     pub fn closure(
         &self,
         active: &[RigidBodyHandle],
-        bodies: &RigidBodySet,
+        bodies: &mut RigidBodySet,
         graph: &SolverContactGraph,
         store: &ManifoldStore<'_>,
         joints: &[JointGraphEdge],
@@ -211,7 +223,10 @@ impl SolveSelection {
         let mut groups = Components::new(active.iter().map(|&h| bodies[h].is_dynamic()));
         for (_, refs) in graph.buckets() {
             for &id in refs {
-                groups.connect(store.get(id).data.solver_body_ids);
+                let m = store.get(id);
+                if touching(m) {
+                    groups.connect(m.data.solver_body_ids);
+                }
             }
         }
         for &id in indices {
@@ -236,8 +251,18 @@ impl SolveSelection {
         let mut filtered = SolverContactGraph::new();
         for (color, refs) in graph.buckets() {
             for &id in refs {
-                if accepts(store.get(id).data.solver_body_ids) {
+                let m = store.get(id);
+                if touching(m) && accepts(m.data.solver_body_ids) {
                     filtered.insert(color, id);
+                    if m.data.restitution != 0. {
+                        for slot in m.data.solver_body_ids {
+                            if slot != u32::MAX && selected[slot as usize] {
+                                bodies
+                                    .index_mut_internal(active[slot as usize])
+                                    .drift_excluded = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -498,6 +523,38 @@ impl Clock {
         }
     }
 
+    fn capture_support(state: &mut State, pass: &SolvedPass) {
+        for row in &pass.rows {
+            let pair = state
+                .narrow_phase
+                .contact_pair_at(row.edge as u32)
+                .expect("live solved contact");
+            let m = &pair.solver_manifolds()[row.ordinal];
+            let point = &m.points[row.point as usize].data;
+            let loaded = touching(m)
+                && m.data.solver_contacts[row.row].dist <= 0.
+                && point.loaded
+                && point.impulse.is_finite();
+            for h in [m.data.rigid_body1, m.data.rigid_body2]
+                .into_iter()
+                .flatten()
+            {
+                let rb = state.bodies.index_mut_internal(h);
+                rb.drift_supported |= loaded && rb.is_dynamic();
+                rb.drift_excluded |= m.data.restitution != 0.;
+            }
+        }
+        for joint in &pass.joints {
+            let j = state
+                .impulse_joints
+                .get(joint.handle)
+                .expect("live solved joint");
+            for h in [j.body1, j.body2] {
+                state.bodies.index_mut_internal(h).drift_excluded = true;
+            }
+        }
+    }
+
     pub fn advance(
         &mut self,
         state: &mut State,
@@ -543,6 +600,9 @@ impl Clock {
             state.ccd_solver.query_continuous(scene, window, paths, out)
         })?;
         pass.window = window;
+        if pass.phase == Phase::Kick && !self.due.hits.is_empty() && self.time < self.end {
+            Self::capture_support(state, pass);
+        }
         #[cfg(test)]
         if let Some(&hit) = self.due.hits.first() {
             self.first_hit.get_or_insert(hit);

@@ -671,7 +671,29 @@ pub(crate) fn verify(
 }
 
 pub(crate) fn requires_motion(leaves: [&Collider; 2], b_in_a: Pose, raw: &[Witness]) -> bool {
-    Pair::new(leaves, b_in_a).raw_decision(raw, f64::INFINITY) != Some(Decision::Keep)
+    let pair = Pair::new(leaves, b_in_a);
+    if pair.raw_decision(raw, f64::INFINITY) == Some(Decision::Keep) {
+        return false;
+    }
+    let Some(n) = normal(raw) else { return true };
+    let gap = pair.gap(n);
+    // 倾斜入射面的各锚点深度不同，不能用最深支撑点替代整片流形。
+    if raw.len() < 3
+        || gap.abs() <= pair.tol
+        || pair
+            .face_axes()
+            .any(|m| pair.gap(m) > gap.max(0.) + pair.tol)
+    {
+        return true;
+    }
+    let origin = raw[0].local[0];
+    let edge = raw[1].local[0] - origin;
+    !raw[2..]
+        .iter()
+        .any(|w| edge.cross(w.local[0] - origin).length() > pair.tol * edge.length())
+        || raw.iter().any(|w| {
+            !w.gap.is_finite() || w.gap < gap - pair.tol || !w.local.iter().all(|x| x.is_finite())
+        })
 }
 
 fn normal(points: &[Witness]) -> Option<DVec3> {

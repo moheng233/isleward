@@ -599,6 +599,35 @@ fn make_site(pair: &PairView, raw: [Raw; 2], n_a: DVec3, local: Anchors) -> Site
     }
 }
 
+pub(crate) fn box_row(pair: &PairView, point: Witness) -> Option<RowKey> {
+    let n = normals(pair, point.n_a);
+    let mut best = None;
+    regions(
+        &pair.sides[0],
+        Merged(0),
+        0,
+        &[point.local],
+        n[0],
+        |a, anchors| {
+            regions(&pair.sides[1], Merged(0), 1, &anchors, n[1], |b, _| {
+                let mut site = make_site(pair, [a, b], point.n_a, point.local);
+                site.point.gap = point.gap;
+                if best
+                    .as_ref()
+                    .is_none_or(|s| site_order(pair, &site, s).is_lt())
+                {
+                    best = Some(site);
+                }
+            });
+        },
+    );
+    Some(RowKey {
+        site: best?,
+        normals: n,
+        response: pair.response,
+    })
+}
+
 fn append(
     pair: &PairView,
     members: [Raw; 2],

@@ -4,7 +4,7 @@ use super::{
     single_manifold_bucket_drift,
 };
 
-use super::surface::{self, Scratch, Surface, eligible};
+use super::surface::{self, Scratch, Surface, select_native};
 use crate::solver::kernel::dynamics::{
     ImpulseJointSet, RigidBodyDominance, RigidBodySet, RigidBodyType,
 };
@@ -50,6 +50,7 @@ pub(super) fn process_pair(
     edge_id: u32,
     prediction_distance: Real,
     horizon: Option<Real>,
+    support: Option<(Real, Real)>,
     contact_clustering: bool,
     // Contact-recycling drift threshold; `0.0` disables recycling.
     contact_recycle_distance: Real,
@@ -90,6 +91,7 @@ pub(super) fn process_pair(
     // last full update, skip contact determination entirely. Must run before the
     // `has_any_active_contact` walk below (whose result recycling cannot change).
     if contact_recycle_distance > 0.0
+        && support.is_none()
         && surface::is_current(&pair.contacts, [co1, co2])
         && let Some(state) = pair.contacts.recycle_state.as_ref()
     {
@@ -196,7 +198,7 @@ pub(super) fn process_pair(
             break 'emit_events;
         }
 
-        let solver_flags = SolverFlags::default();
+        let mut solver_flags = SolverFlags::default();
         let pos12 = co1.pos.inv_mul(&co2.pos);
 
         let contact_skin_sum = co1.contact_skin() + co2.contact_skin();
@@ -259,13 +261,41 @@ pub(super) fn process_pair(
             }
         }
 
+        let margin = support.map_or(effective_prediction_distance, |(_, limit)| {
+            effective_prediction_distance.max(limit + contact_skin_sum)
+        });
         if let (Some(first), Some(second)) = (co1.shape.parry(), co2.shape.parry()) {
             rigid.manifolds.edit(|manifolds| {
                 let _ = query_dispatcher.contact_manifolds(
                     &pos12,
                     first,
                     second,
-                    effective_prediction_distance,
+                    margin,
+                    manifolds,
+                    &mut rigid.workspace,
+                );
+            });
+        } else if !co1.flags.filter_contacts
+            && !co2.flags.filter_contacts
+            && let [Some(a), Some(b)] = [rb1, rb2]
+            && let [Some(left), Some(right)] = [co1, co2].map(|c| c.geometry.as_ref()?.single_box())
+        {
+            use crate::solver::{kernel::math::Pose, simulation::vector};
+            use parry3d_f64::shape::Cuboid;
+            let [(pa, first), (pb, second)] = [(a, left), (b, right)].map(|(body, c)| {
+                let center = vector((c.min + c.max) * 0.5);
+                let half = vector((c.max - c.min) * 0.5);
+                (
+                    *body.position() * Pose::from_translation(center),
+                    Cuboid::new(half),
+                )
+            });
+            rigid.manifolds.edit(|manifolds| {
+                let _ = query_dispatcher.contact_manifolds(
+                    &pa.inv_mul(&pb),
+                    &first,
+                    &second,
+                    margin,
                     manifolds,
                     &mut rigid.workspace,
                 );
@@ -284,6 +314,13 @@ pub(super) fn process_pair(
             scratch,
         );
         let derived = surface.is_some();
+        let predicted = surface.as_ref().is_none_or(|s| s.native)
+            && support.is_some_and(|(dt, limit)| {
+                scratch.predicts_support([rb1, rb2], [co1, co2], dt, limit)
+            });
+        if predicted {
+            solver_flags.insert(SolverFlags::PREDICTED_SUPPORT);
+        }
         if derived != rigid.derived.is_some() {
             if !rebound {
                 surface::switch(rigid, [co1, co2], scratch);
@@ -307,7 +344,13 @@ pub(super) fn process_pair(
         let use_clusters = contact_clustering && rigid.manifolds.as_slice().len() > 1;
 
         if let Some(surface) = surface {
-            if surface.derive(rigid, effective_prediction_distance, horizon, scratch) {
+            if surface.derive(
+                rigid,
+                effective_prediction_distance,
+                horizon,
+                predicted,
+                scratch,
+            ) {
                 outcome = OUTCOME_FULL_COMPOSITE;
             }
         } else if use_clusters {
@@ -363,49 +406,16 @@ pub(super) fn process_pair(
 
             if !derived {
                 manifold.data.solver_contacts.clear();
-                let mut selected = [0; MAX_MANIFOLD_POINTS];
-                let mut num_selected = 0;
-
-                crate::solver::kernel::geometry::manifold_reduction::reduce_manifold_naive(
+                let mut indices = [0; MAX_MANIFOLD_POINTS];
+                let selected = select_native(
+                    &mut indices,
                     manifold,
-                    &mut selected,
-                    &mut num_selected,
-                    |p| {
-                        eligible(
-                            p.dist - contact_skin_sum,
-                            horizon,
-                            || {
-                                use crate::geometry::{
-                                    boundary::Merged, contact::contact_roundoff,
-                                };
-                                use crate::solver::simulation::vec3;
-                                let (Some(a), Some(b)) = (&co1.geometry, &co2.geometry) else {
-                                    return 0.;
-                                };
-                                let origins = [rb1, rb2].map(|b| {
-                                    b.map(|b| vec3(b.position().translation))
-                                        .unwrap_or_default()
-                                });
-                                let leaves = [
-                                    a.view().leaf(Merged(manifold.subshape1 as usize)),
-                                    b.view().leaf(Merged(manifold.subshape2 as usize)),
-                                ];
-                                contact_roundoff(origins, leaves)
-                            },
-                            || {
-                                let v1 = rb1
-                                    .map(|b| b.velocity_at_point(world_pos1 * p.local_p1))
-                                    .unwrap_or_default();
-                                let v2 = rb2
-                                    .map(|b| b.velocity_at_point(world_pos2 * p.local_p2))
-                                    .unwrap_or_default();
-                                (v2 - v1).dot(manifold.data.normal)
-                            },
-                        )
-                    },
+                    [co1, co2],
+                    [rb1, rb2],
+                    [world_pos1, world_pos2],
+                    horizon,
+                    predicted,
                 );
-
-                let selected = &selected[..num_selected];
                 for &id in selected {
                     let contact = &mut manifold.points[id];
                     let new_bit = if contact.data.refresh_history() {
@@ -495,7 +505,9 @@ pub(super) fn process_pair(
 
         // Remember the relative configuration this full update ran at, so
         // subsequent steps can recycle the pair while it stays close to it.
-        if contact_recycle_distance > 0.0 {
+        if predicted {
+            rigid.recycle_state = None;
+        } else if contact_recycle_distance > 0.0 {
             // Computing the local AABBs goes through a dyn Shape call per
             // collider per full update; the extents only change when a
             // shape does, so reuse the previous full update's value.

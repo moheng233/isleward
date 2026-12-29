@@ -3,7 +3,7 @@ use crate::{
     geometry::{
         boundary::{Merged, View, candidates},
         contact::{
-            Decision, Exclusion, Housing, PairView, Patches, Response, RowKey, Witness,
+            Decision, Exclusion, Housing, PairView, Patches, Response, RowKey, Site, Witness,
             contact_roundoff,
         },
         convex, patch,
@@ -15,10 +15,10 @@ use crate::{
             geometry::{
                 Collider, ColliderChanges, Contact, ContactManifold, SolverContact,
                 contact_pair::{NEW_CONTACT_BIT, RigidPairContacts},
-                manifold_reduction::distinct_contacts,
+                manifold_reduction::reduce_manifold_naive,
                 persistence::{Publication, Seed, SolvedSite, centered_key, plain_key, transfer},
             },
-            math::{MAX_MANIFOLD_POINTS, Vector},
+            math::{MAX_MANIFOLD_POINTS, Pose as ShapePose, Vector},
             pipeline::PhysicsHooks,
         },
         simulation::{quat, vec3, vector},
@@ -39,6 +39,50 @@ pub(super) fn eligible(
     }
 }
 
+pub(super) fn select_native<'a>(
+    selected: &'a mut [usize; MAX_MANIFOLD_POINTS],
+    manifold: &ContactManifold,
+    colliders: [&Collider; 2],
+    bodies: [Option<&RigidBody>; 2],
+    poses: [ShapePose; 2],
+    horizon: Option<f64>,
+    predicted: bool,
+) -> &'a [usize] {
+    let skin = colliders[0].contact_skin() + colliders[1].contact_skin();
+    let mut count = 0;
+    reduce_manifold_naive(manifold, selected, &mut count, |p| {
+        predicted
+            || eligible(
+                p.dist - skin,
+                horizon,
+                || {
+                    let [Some(a), Some(b)] = colliders.map(|co| co.geometry.as_ref()) else {
+                        return 0.;
+                    };
+                    let origins = bodies.map(|b| {
+                        b.map(|b| vec3(b.position().translation))
+                            .unwrap_or_default()
+                    });
+                    let leaves = [
+                        a.view().leaf(Merged(manifold.subshape1 as usize)),
+                        b.view().leaf(Merged(manifold.subshape2 as usize)),
+                    ];
+                    contact_roundoff(origins, leaves)
+                },
+                || {
+                    let v1 = bodies[0]
+                        .map(|b| b.velocity_at_point(poses[0] * p.local_p1))
+                        .unwrap_or_default();
+                    let v2 = bodies[1]
+                        .map(|b| b.velocity_at_point(poses[1] * p.local_p2))
+                        .unwrap_or_default();
+                    (v2 - v1).dot(poses[0].rotation * manifold.local_n1)
+                },
+            )
+    });
+    &selected[..count]
+}
+
 struct PlainRow {
     centered: [Vector; 2],
     gap: f64,
@@ -57,6 +101,36 @@ pub(super) struct Scratch {
     old: Vec<SolvedSite>,
     next: Vec<RowKey>,
     seeds: Vec<Seed>,
+}
+
+impl Scratch {
+    pub(super) fn predicts_support(
+        &self,
+        bodies: [Option<&RigidBody>; 2],
+        colliders: [&Collider; 2],
+        dt: f64,
+        limit: f64,
+    ) -> bool {
+        let [Some(a), Some(b)] = bodies else {
+            return false;
+        };
+        let [Some(left), Some(right)] = colliders.map(|c| c.geometry.as_ref()?.single_box()) else {
+            return false;
+        };
+        let skin = colliders[0].contact_skin() + colliders[1].contact_skin();
+        let origins = [a, b].map(|body| vec3(body.position().translation));
+        let roundoff = contact_roundoff(origins, [left, right]);
+        !self.raw.is_empty()
+            && self.raw.iter().all(|w| {
+                let gap = w.gap - skin;
+                let x = *a.position() * vector(w.local[0]);
+                let y = *b.position() * vector(w.local[1]);
+                let v = b.velocity_at_point(y) - a.velocity_at_point(x);
+                gap > roundoff
+                    && gap <= limit
+                    && dt * v.dot(a.position().rotation * vector(w.n_a)).abs() <= limit
+            })
+    }
 }
 
 pub(super) fn is_current(rigid: &RigidPairContacts, colliders: [&Collider; 2]) -> bool {
@@ -275,6 +349,7 @@ pub(super) fn restore_plain(
 }
 
 pub(super) struct Surface<'a> {
+    pub(super) native: bool,
     pair: PairView<'a>,
     mask: Option<Exclusion>,
     bodies: [&'a RigidBody; 2],
@@ -289,6 +364,7 @@ impl<'a> Surface<'a> {
         manifolds: &[ContactManifold],
         scratch: &mut Scratch,
     ) -> Option<Self> {
+        scratch.raw.clear();
         let bodies = [a?, b?];
         let [left, right] = colliders;
         let shapes = [left.geometry.as_ref()?, right.geometry.as_ref()?];
@@ -299,25 +375,26 @@ impl<'a> Surface<'a> {
         };
         let poses = bodies.map(body_pose);
         let pair = PairView::new(shapes.map(|s| s.view()), poses, Response(0));
-        let mut indices = [0; MAX_MANIFOLD_POINTS];
+        let mut native = false;
         if mask.is_none()
-            && !shapes.iter().any(|s| s.needs_boundary())
+            && let [Some(left), Some(right)] = shapes.map(|s| s.single_box())
             && let [m] = manifolds
-            && let Some(count) = distinct_contacts(m, &mut indices, |_| true)
         {
-            let leaves = pair.sides.map(|v| v.leaf(Merged(0)));
-            scratch.raw.clear();
-            Self::append_raw(
-                &mut scratch.raw,
-                leaves,
-                m,
-                indices[..count].iter().copied(),
-            );
+            let leaves = [left, right];
+            Self::append_raw(&mut scratch.raw, leaves, m, 0..m.points.len());
             if !convex::requires_motion(leaves, pair.b_in_a, &scratch.raw) {
-                return None;
+                if !shapes.iter().any(|s| s.needs_boundary()) {
+                    return None;
+                }
+                scratch.next.clear();
+                scratch
+                    .next
+                    .extend(scratch.raw.iter().filter_map(|&w| patch::box_row(&pair, w)));
+                native = scratch.next.len() == m.points.len();
             }
         }
         Some(Self {
+            native,
             pair,
             mask,
             bodies,
@@ -400,9 +477,12 @@ impl<'a> Surface<'a> {
         rigid: &mut RigidPairContacts,
         margin: f64,
         horizon: Option<f64>,
+        predicted: bool,
         scratch: &mut Scratch,
     ) -> bool {
-        self.patches(rigid.manifolds.as_slice(), margin, scratch);
+        if !self.native {
+            self.patches(rigid.manifolds.as_slice(), margin, scratch);
+        }
         let pending = rigid.pending.take();
         let old: &[SolvedSite] = if scratch.previous_mask != self.mask {
             &[]
@@ -432,12 +512,10 @@ impl<'a> Surface<'a> {
                 *b.position() * vector(w.local[1]),
             ]
         };
-        patch::group(
-            &self.pair,
-            &scratch.patches,
-            |site| {
-                let p = &site.point;
-                eligible(
+        let keep = |site: &Site| {
+            let p = &site.point;
+            predicted
+                || eligible(
                     p.gap - skin,
                     horizon,
                     || {
@@ -451,13 +529,34 @@ impl<'a> Surface<'a> {
                         v.dot(a.position().rotation * vector(p.n_a))
                     },
                 )
-            },
-            |points| {
+        };
+        if self.native {
+            let poses = std::array::from_fn(|i| {
+                let c = self.pair.sides[i].leaf(Merged(0));
+                *self.bodies[i].position()
+                    * ShapePose::from_translation(vector((c.min + c.max) * 0.5))
+            });
+            let mut indices = [0; MAX_MANIFOLD_POINTS];
+            let selected = select_native(
+                &mut indices,
+                &rigid.manifolds.as_slice()[0],
+                self.colliders,
+                self.bodies.map(Some),
+                poses,
+                horizon,
+                predicted,
+            );
+            rows.keys.extend(selected.iter().map(|&i| scratch.next[i]));
+            if !rows.keys.is_empty() {
+                rows.starts.push(0);
+            }
+        } else {
+            patch::group(&self.pair, &scratch.patches, keep, |points| {
                 assert!((1..=MAX_MANIFOLD_POINTS).contains(&points.len()));
                 rows.starts.push(rows.keys.len());
                 rows.keys.extend_from_slice(points);
-            },
-        );
+            });
+        }
         reassign(
             &self.pair,
             self.mask.as_ref(),

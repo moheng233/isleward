@@ -7,7 +7,9 @@ use crate::solver::kernel::dynamics::solver::contact_constraint::ContactWithCoul
 
 use crate::solver::kernel::dynamics::solver::solver_body::SOLVER_BODY_ALLOW_FAST_ROTATION;
 use crate::solver::kernel::dynamics::solver::solver_contact_graph::ContactRef;
-use crate::solver::kernel::dynamics::{IntegrationParameters, RigidBodyType, RigidBodyVelocity};
+use crate::solver::kernel::dynamics::{
+    IntegrationParameters, RigidBody, RigidBodyType, RigidBodyVelocity,
+};
 use crate::solver::kernel::geometry::ContactManifold;
 use crate::solver::kernel::math::Real;
 use crate::solver::kernel::pipeline::toi::Phase;
@@ -40,6 +42,39 @@ fn bounded(
         }
     }
     velocity
+}
+
+fn supported_drift(
+    rb: &RigidBody,
+    solved: RigidBodyVelocity<Real>,
+    params: &IntegrationParameters,
+    remaining: Real,
+    flags: u8,
+) -> Option<RigidBodyVelocity<Real>> {
+    if !rb.drift_supported
+        || rb.drift_excluded
+        || remaining <= 0.
+        || remaining >= params.dt
+        || rb.ccd_vels == rb.vels
+        || bounded(rb.vels, params, params.dt, flags) != rb.vels
+        || bounded(solved, params, remaining, flags) != solved
+    {
+        return None;
+    }
+    let small = |v: RigidBodyVelocity<Real>| {
+        (v.linvel.length() + v.angvel.length() * rb.mprops.max_extent()) * params.dt
+            <= params.allowed_linear_error()
+    };
+    let change = solved - rb.vels;
+    if !small(rb.ccd_vels - rb.vels) || !small(change) {
+        return None;
+    }
+    if change == RigidBodyVelocity::zero() {
+        return Some(rb.ccd_vels);
+    }
+    // 片首已确定有偏积分轨迹，余程只追加本次实解的速度变化。
+    let drift = rb.ccd_vels + change;
+    (bounded(drift, params, remaining, flags) == drift).then_some(drift)
 }
 
 #[cfg(test)]
@@ -482,6 +517,9 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                             // SAFETY: body slots are owned by the corresponding group claims.
                             let rb = unsafe { ctx.bodies.claim(body.0) };
                             rb.ccd_vels = if rb.is_dynamic() { limited } else { rb.vels };
+                            rb.drift_supported = false;
+                            rb.drift_excluded =
+                                limited != new_vels || rb.damping != Default::default();
                             let path = Drift {
                                 body,
                                 time: 0.,
@@ -692,13 +730,12 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                     angvel: solver_vels.angular,
                 };
                 if impact {
+                    let flags = solver_bodies.flags[i].get();
+                    let drift = supported_drift(rb, new_vels, base_params, ctx.drift_dt, flags);
+                    rb.drift_supported = drift.is_some();
                     rb.vels = new_vels;
-                    rb.ccd_vels = bounded(
-                        new_vels,
-                        base_params,
-                        ctx.drift_dt,
-                        solver_bodies.flags[i].get(),
-                    );
+                    rb.ccd_vels = drift
+                        .unwrap_or_else(|| bounded(new_vels, base_params, ctx.drift_dt, flags));
                     continue;
                 }
                 if ctx.phase == Some(Phase::Kick) && !rb.is_dynamic() {

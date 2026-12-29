@@ -38,9 +38,11 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 **P2 已实现，玩法验收未通过（`306f1b8`，2026-12-29）。**　[外表面、换形与同钟响应](docs/PHYSICS.md#physics-p2)已接入普通刚体和关节路径。原平台宽限跳跃、真实台阶阻挡、倾斜落地不撞埋边通过。[滑动组](crates/isleward_physics/src/solver/tests/sliding.rs)通过 7/14，整板与分片的平射、微倾承压及转动余程仍有差异。`master` 的 `e62cec4` 通过 14/14，`a397cbd` 和 `21279a5` 均为 3/14。
 
-**P2 同输入复测。**　[Quick 与 PAIR](docs/PHYSICS_VALIDATION.md#p2-screen)均在原时限内完成，去重 5,437 组，1,044 过、4,393 败。相对 `8e30255` 恢复 527 组、[转为失败 374 组](docs/PHYSICS_P2_REGRESSIONS.tsv)。PAIR 末态穿透超差 4,427 → 4,250 组，支撑角冲量超差 1,484 → 2,340 组。薄板首次碰撞时刻与冲量正确，后续仍有微小冲量。未运行完整 Full、Stress 或 Soak。本轮止于 P2。
+**P2 同输入复测。**　[Quick 与 PAIR](docs/PHYSICS_VALIDATION.md#p2-screen)均在原时限内完成，去重 5,437 组，1,044 过、4,393 败。相对 `8e30255` 恢复 527 组、[转为失败 374 组](docs/PHYSICS_P2_REGRESSIONS.tsv)。PAIR 末态穿透超差 4,427 → 4,250 组，支撑角冲量超差 1,484 → 2,340 组。薄板首次碰撞时刻与冲量正确，后续仍有微小冲量。未运行完整 Full、Stress 或 Soak。
 
 **P2 工程与规模。**　[静态检查与示例](docs/PHYSICS_VALIDATION.md#p2-tests)通过。三包首跑物理超时，逻辑和验证器失败。同件逐项补测后 749 项通过、269 项失败、3 项仍超时，包含 11 项旧过转红。[工作集实测](docs/PHYSICS_VALIDATION.md#p2-timings)三工人稀疏万箱 p99 从 8.601 升至 12.410 ms。双垫 1,024 箱在预热后走出不同轨迹，p99 从 20.666 升至 168.410 ms，480 个采样全部超过 60 Hz 单刻预算。
+
+本轮止于 P2。以上验收数据保留 `306f1b8` 的完整记录。[同速版复测](docs/PHYSICS_VALIDATION.md#p2-post-check)中 Quick 与 PAIR 的非耗时结果不变，856 项旧测试逐名一致，新增 7 项通过，未重跑 165 项物理集成测试。有限棱滑入仍会漏检，玩法验收仍未通过。
 
 ### 包内动力学路线
 

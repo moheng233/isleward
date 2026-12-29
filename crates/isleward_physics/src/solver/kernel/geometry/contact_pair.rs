@@ -538,6 +538,7 @@ pub struct ContactManifoldData {
     // contact preparation method.
     pub solver_flags: SolverFlags,
 
+    pub(crate) continued_rows: u8,
     pub(crate) solver_color: u8,
     pub(crate) solver_body_ids: [u32; 2],
     // Single-threaded solver path.
@@ -706,6 +707,7 @@ impl ContactManifoldData {
             rigid_body1,
             rigid_body2,
             solver_flags,
+            continued_rows: 0,
             solver_color: SOLVER_COLOR_UNCOLORED,
             solver_body_ids: [u32::MAX; 2],
             graph_pos:

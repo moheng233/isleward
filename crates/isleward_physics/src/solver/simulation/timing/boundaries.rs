@@ -241,3 +241,59 @@ fn gravity_and_an_impact_on_the_same_clock_have_separate_impulse_ledgers() {
         }
     }
 }
+
+#[test]
+fn a_slow_strike_reaches_the_loaded_contact_before_the_first_kick() {
+    for speed in [0., 3e-5] {
+        let mut bodies = [
+            cube(1, ZERO, false),
+            cube(2, 0.125 * Z, false),
+            cube(3, -0.25 * Z, false),
+        ];
+        bodies[0].gravity = 8. * Z;
+        bodies[1].gravity = -8. * Z;
+        let mut world = BroadPhase::default();
+        let prior = world.step_with_audit(&mut bodies, DT).unwrap();
+        let last = prior.substeps.iter().rfind(|s| s.external_dt > 0.).unwrap();
+        assert!(
+            last.rows
+                .iter()
+                .any(|r| r.seed_normal > 0. && r.net.normal_impulse > 0.)
+        );
+
+        bodies[2].pose.translation = bodies[0].center() - 0.125 * Z;
+        bodies[2].linear = speed * Z;
+        let incoming = bodies.each_ref().map(|b| b.linear.z);
+        let shared = incoming.iter().sum::<f64>() / 3.;
+        let audit = world.step_with_audit(&mut bodies, DT).unwrap();
+        let s = &audit.substeps[0];
+        assert_eq!((s.time, s.external_dt), (0., H));
+        assert_eq!(s.impact.is_some(), speed > 0., "speed={speed}");
+        let mut impulses = [[0.; 2]; 2];
+        let mut seed = 0.;
+        for (i, row) in s.rows.iter().enumerate() {
+            let impact = s.impact.as_ref().is_some_and(|p| p.rows.contains(&i));
+            let c = row.net;
+            let loaded = c.first == 2 || c.second == 2;
+            impulses[usize::from(!impact)][usize::from(loaded)] += c.normal_impulse;
+            if loaded && !impact {
+                seed += row.seed_normal;
+            }
+        }
+        let [[strike, transmitted], [extra, support]] = impulses;
+        assert!((strike - (incoming[2] - shared)).abs() < 1e-12);
+        assert!((transmitted - (shared - incoming[1])).abs() < 1e-12);
+        assert!(extra.abs() < 1e-12 && (support - 8. * H).abs() < 1e-12);
+        assert_eq!(seed > 0., speed == 0.);
+        for (i, body) in bodies.iter().enumerate() {
+            let hit = s
+                .impact
+                .as_ref()
+                .map_or(incoming[i], |p| p.solved[i].linear.z);
+            assert!((hit - shared).abs() < 1e-12);
+            assert_eq!(s.free[i].external_linear, body.gravity * H);
+            assert!((s.before[i].linear.z - hit - body.gravity.z * H).abs() < 1e-12);
+            assert!((body.linear.z - shared).abs() < 1e-12);
+        }
+    }
+}

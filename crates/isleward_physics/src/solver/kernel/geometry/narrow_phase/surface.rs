@@ -104,6 +104,43 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
+    pub(super) fn continued_rows(&self, rigid: &RigidPairContacts, m: &ContactManifold) -> u8 {
+        const { assert!(MAX_MANIFOLD_POINTS <= u8::BITS as usize) };
+        let mut claimed = 0u8;
+        let mut continued = 0u8;
+        for (i, row) in m.data.solver_contacts.iter().enumerate() {
+            if row.dist > 0. {
+                continue;
+            }
+            let id = row.contact_indices()[0] as usize;
+            let old = if let Some(rows) = &rigid.derived {
+                let key = &rows.keys[id];
+                self.old.iter().position(|prev| {
+                    prev.seed.loaded
+                        && prev.key.response == key.response
+                        && prev.key.site.point.n_a == key.site.point.n_a
+                        && prev.key.site.point.feature == key.site.point.feature
+                        && prev.key.site.source == key.site.source
+                        && prev.key.site.raw == key.site.raw
+                        && prev.key.site.point.local == key.site.point.local
+                })
+            } else {
+                let point = &m.points[id];
+                self.plain.iter().position(|prev| {
+                    prev.seed.loaded && prev.centered == [point.local_p1, point.local_p2]
+                })
+            };
+            let Some(index) = old else { continue };
+            let bit = 1 << index;
+            if claimed & bit != 0 {
+                return 0;
+            }
+            claimed |= bit;
+            continued |= 1 << i;
+        }
+        continued
+    }
+
     pub(super) fn predicts_support(
         &self,
         bodies: [Option<&RigidBody>; 2],

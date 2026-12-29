@@ -11,14 +11,13 @@ use super::{
 use crate::solver::kernel::geometry::CONTACT_BATCH;
 
 use crate::solver::kernel::dynamics::{
-    ImpulseJointSet, IslandManager, RigidBodyHandle, RigidBodySet, ccd::ccd_solver::SweepBatch,
+    ImpulseJointSet, IslandManager, RigidBodyHandle, RigidBodySet,
 };
 use crate::solver::kernel::geometry::{ColliderChanges, ColliderHandle, ColliderSet, ContactPair};
 use crate::solver::kernel::math::Real;
 
 use crate::solver::kernel::pipeline::{
-    ActiveEvents, EventHandler, PhysicsHooks,
-    toi::{Phase, SolveSelection},
+    ActiveEvents, EventHandler, PhysicsHooks, toi::ContactQuery,
 };
 
 impl NarrowPhase {
@@ -38,11 +37,14 @@ impl NarrowPhase {
         edited: &[(ColliderHandle, ColliderHandle)],
         hooks: &dyn PhysicsHooks,
         events: &dyn EventHandler,
-        timed: Option<(&SolveSelection, &SweepBatch)>,
+        timed: Option<ContactQuery<'_>>,
     ) {
         let mut candidates = core::mem::take(&mut self.update_candidates);
         self.solver_graph_dirty.clear();
-        let impact = timed.filter(|(selection, _)| selection.phase == Phase::Impact);
+        let impact = match timed {
+            Some(ContactQuery::Impact(selection, due)) => Some((selection, due)),
+            _ => None,
+        };
         let mut visited = std::collections::HashSet::new();
         if impact.is_none() {
             collect_pairs_to_update(
@@ -84,9 +86,8 @@ impl NarrowPhase {
             self.update_batch(
                 prediction_distance,
                 timed.is_none().then_some(dt),
-                timed
-                    .filter(|(selection, _)| selection.phase == Phase::Kick)
-                    .map(|_| (dt, contact_arc)),
+                (timed.is_some() && impact.is_none()).then_some((dt, contact_arc)),
+                matches!(timed, Some(ContactQuery::Initial)),
                 contact_clustering,
                 contact_recycle_distance,
                 islands,
@@ -169,6 +170,7 @@ impl NarrowPhase {
         prediction_distance: Real,
         horizon: Option<Real>,
         support: Option<(Real, Real)>,
+        initial: bool,
         contact_clustering: bool,
         contact_recycle_distance: Real,
         islands: &mut IslandManager,
@@ -220,6 +222,7 @@ impl NarrowPhase {
                 prediction_distance,
                 horizon,
                 support,
+                initial,
                 contact_clustering,
                 contact_recycle_distance,
                 bodies,

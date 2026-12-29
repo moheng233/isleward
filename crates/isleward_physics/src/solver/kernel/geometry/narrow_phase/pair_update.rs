@@ -6,7 +6,7 @@ use super::{
 
 use super::surface::{self, Scratch, Surface, select_native};
 use crate::solver::kernel::dynamics::{
-    ImpulseJointSet, RigidBodyDominance, RigidBodySet, RigidBodyType,
+    ImpulseJointSet, RigidBodyChanges, RigidBodyDominance, RigidBodySet, RigidBodyType,
 };
 use crate::solver::kernel::geometry::{
     BoundingVolume, ColliderChanges, ColliderSet, ContactData, ContactManifoldData, ContactPair,
@@ -51,6 +51,7 @@ pub(super) fn process_pair(
     prediction_distance: Real,
     horizon: Option<Real>,
     support: Option<(Real, Real)>,
+    initial: bool,
     contact_clustering: bool,
     // Contact-recycling drift threshold; `0.0` disables recycling.
     contact_recycle_distance: Real,
@@ -237,6 +238,38 @@ pub(super) fn process_pair(
 
         let rigid = &mut pair.contacts;
         let rebound = surface::prepare(rigid, [co1, co2], scratch);
+        let prior_face = if initial
+            && support.is_some()
+            && contact_recycle_distance == 0.
+            && !contact_clustering
+            && !rebound
+            && rigid.pending.is_none()
+            && restitution == 0.
+            && let [raw] = rigid.manifolds.as_slice()
+            && let [old] = rigid.solver_manifolds()
+            && old.data.graph_pos.is_some()
+            && old.data.friction == friction
+            && old.data.restitution == restitution
+            && old.data.solver_contacts.iter().all(|sc| sc.dist <= 0.)
+            && !old
+                .data
+                .solver_flags
+                .contains(SolverFlags::PREDICTED_SUPPORT)
+            && let [Some(a), Some(b)] = [rb1, rb2]
+            && [a, b].iter().all(|rb| {
+                rb.body_type != RigidBodyType::KinematicPositionBased
+                    && (rb.changes - RigidBodyChanges::IN_MODIFIED_SET).is_empty()
+            })
+            && ((co1.changes | co2.changes) - ColliderChanges::IN_MODIFIED_SET).is_empty()
+            && [rb_handle1, rb_handle2]
+                .into_iter()
+                .flatten()
+                .all(|h| impulse_joints.attached_enabled_joints(h).next().is_none())
+        {
+            Some([raw.local_n1, raw.local_n2])
+        } else {
+            None
+        };
 
         if rebound
             || co1.changes.contains(ColliderChanges::SHAPE)
@@ -314,14 +347,16 @@ pub(super) fn process_pair(
             scratch,
         );
         let derived = surface.is_some();
-        let predicted = surface.as_ref().is_none_or(|s| s.native)
+        let native = surface.as_ref().is_none_or(|s| s.native);
+        let predicted = native
             && support.is_some_and(|(dt, limit)| {
                 scratch.predicts_support([rb1, rb2], [co1, co2], dt, limit)
             });
         if predicted {
             solver_flags.insert(SolverFlags::PREDICTED_SUPPORT);
         }
-        if derived != rigid.derived.is_some() {
+        let switched = derived != rigid.derived.is_some();
+        if switched {
             if !rebound {
                 surface::switch(rigid, [co1, co2], scratch);
             }
@@ -398,6 +433,7 @@ pub(super) fn process_pair(
             manifold.data.rigid_body1 = rb_handle1;
             manifold.data.rigid_body2 = rb_handle2;
             manifold.data.solver_flags = solver_flags;
+            manifold.data.continued_rows = 0;
             manifold.data.friction = friction;
             manifold.data.restitution = restitution;
             manifold.data.relative_dominance =
@@ -502,6 +538,17 @@ pub(super) fn process_pair(
         }
 
         surface::restore_plain(rigid, [rb1, rb2], [co1, co2], scratch);
+        if let Some(normals) = prior_face
+            && !predicted
+            && !switched
+            && native
+            && let [raw] = rigid.manifolds.as_slice()
+            && normals == [raw.local_n1, raw.local_n2]
+            && let [m] = rigid.solver_manifolds()
+        {
+            let rows = scratch.continued_rows(rigid, m);
+            rigid.solver_manifolds_mut()[0].data.continued_rows = rows;
+        }
 
         // Remember the relative configuration this full update ran at, so
         // subsequent steps can recycle the pair while it stays close to it.

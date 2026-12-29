@@ -1,15 +1,15 @@
 // Adapted by Isleward from Rapier b0f27467, src/pipeline/physics_pipeline/solve.rs (Apache-2.0, see LICENSE-RAPIER).
+use crate::solver::kernel::State;
 use crate::solver::kernel::dynamics::{
     ImpulseJointSet, IntegrationParameters, IslandManager, RigidBodySet,
 };
 use crate::solver::kernel::geometry::{BroadPhaseBvh, ColliderHandle, ColliderSet, NarrowPhase};
 use crate::solver::kernel::math::{Real, Vector};
 use crate::solver::kernel::pipeline::{EventHandler, PhysicsHooks};
-use crate::solver::kernel::{State, dynamics::ccd::ccd_solver::SweepBatch};
 
 use super::{
     PhysicsPipeline,
-    toi::{Phase, SolveSelection, SolvedPass},
+    toi::{ContactQuery, Phase, SolveSelection, SolvedPass},
 };
 
 type BodyUpdateChunkResult = (bool, Option<(Real, u32)>, Vec<(u32, bool)>);
@@ -28,7 +28,7 @@ impl PhysicsPipeline {
         removed_colliders: &[ColliderHandle],
         hooks: &dyn PhysicsHooks,
         events: &dyn EventHandler,
-        timed: Option<(&SolveSelection, &SweepBatch)>,
+        timed: Option<ContactQuery<'_>>,
     ) {
         // A tree-optimization pass from a previous call may still be pending.
         self.join_deferred_bvh_optimize(broad_phase);

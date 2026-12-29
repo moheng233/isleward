@@ -1,12 +1,12 @@
 # 项目状态与实施路线
 
-2026-12-28 · [原生游戏内核](docs/GAME_CORE.md) · [四域与两个运行世界](docs/DESIGN.md#logic-domains) · [定义与实体](docs/CONTENT.md) · [专用物理路线](#physics-roadmap) · [玩家术式](docs/SPELLS.md) · [复测入口](#workshop) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
+2026-12-29 · [原生游戏内核](docs/GAME_CORE.md) · [四域与两个运行世界](docs/DESIGN.md#logic-domains) · [定义与实体](docs/CONTENT.md) · [专用物理路线](#physics-roadmap) · [玩家术式](docs/SPELLS.md) · [复测入口](#workshop) · [渲染规范](docs/RENDERING.md) · [GS0–GS6 退出条件](docs/GPU_SCENE.md#gs-roadmap) · [Tracy 采集](docs/TRACY.md)
 
 **多岛工坊：** `cargo run --locked --release --example workshop`。左键捕获鼠标，`WASD` 行走，`Shift` 奔跑，空格跳跃，`F4` 切换玩家与调试自由相机。出生点右前方的橙色绑带箱可按 `Q` 用[重力枪](#workshop-gravity)搬运，或按 `E` 用[焊枪](#workshop-weld)并入甲板。中央甲板、六座草岛和林岛各自是独立空间实体。草岛共 23 棵[原版橡树](crates/isleward_defs/src/lib.rs#L37-L52)，林岛另有 118 棵。按 `B` 使用[部件工具](#workshop-parts)，`H` 切到林岛调试视点，原地再按一次进入林间空地。`--tree` 进入[单树近景](#first-tree)。[五档实测](#forest)覆盖一至十万棵，保留无树工坊与全精度编码对照。
 
 工坊默认开启[部件几何 LOD](#part-lod)，沿用 16 m 实例页以限制单次编辑上传。十万棵隔离负载的近景 GPU p50 从 22.155 降至 12.811 ms，全景从 66.427 降至 23.596 ms，后者仍超出 60 FPS 的帧预算。当前 `T` 是工坊编辑命令，不是伤害模拟。
 
-**[当前物理目标](#physics-roadmap)**　P1 已迁入内核（`21279a5`），P1.1 已修正惯量装配、分列自由运动与约束冲量、补齐求解观测。角冲量在本期复测中闭合，穿透和假侧撞仍在，下一步 P2 处理真实外表面与持续接触。保留[工坊回放](#physics-p4)和[分层宽相](#bp-roadmap)作为历史对照。N3 仍暂缓，橡树已有可查询的生命值和按期读数，尚无自动回血或伤害结算。工坊和森林基准共用 [N1 原生规格](#native-n1)，玩家术式的控制图编译与执行属于 N5。
+**[当前物理目标](#physics-roadmap)**　P1 已迁入内核（`21279a5`），P1.1 已修正惯量装配、分列自由运动与约束冲量、补齐求解观测（`8e30255`）。P2 已接入真实外表面、持续接触与到时响应，[玩法验收仍未通过](docs/PHYSICS_VALIDATION.md#p2-screen)。保留[工坊回放](#physics-p4)和[分层宽相](#bp-roadmap)作为历史对照。N3 仍暂缓，橡树已有可查询的生命值和按期读数，尚无自动回血或伤害结算。工坊和森林基准共用 [N1 原生规格](#native-n1)，玩家术式的控制图编译与执行属于 N5。
 
 <a id="native-roadmap"></a>
 
@@ -34,7 +34,13 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 
 **P1.1 性能边界**　[两轮无诊断对照](docs/PHYSICS_VALIDATION.md#p11-timings)中，双垫初始构形相同，预热后浮点末位差异使两轮轨迹相等检查均失败。共同平移轨迹和工作量相同，p99 两轮从 14.027、16.107 升至 15.217、17.949 ms，慢刻集中在少数批次，需分段定位。不能据此承诺提速或守住 60 Hz。
 
-**下一步 P2**　先用[滑动组](crates/isleward_physics/src/solver/tests/sliding.rs)区分共面承压、接缝误碰和真台阶。该组在 `master` 的 `e62cec4` 通过 14/14，`a397cbd` 和 `21279a5` 均为 3/14。保留两薄板对撞和异形跌落原例，逐片检查作用点、时刻与冲量来源。静载和长链传播由 P3 另验。
+**P2 首批 · 内核宽相（`467625c`）**　同批删插复用碰撞体槽位时，先清除旧代候选及反向邻接。双方记录邻接位置，4,096 度星形场景删除尾边的检查数从 4,097 降至 2；等容量候选表增加 32 KiB。[独立复测](docs/PHYSICS_VALIDATION.md#p2-bvh)新增 6 项通过，原有 217 项结果不变。未计整帧耗时。
+
+**P2 已实现，玩法验收未通过（`306f1b8`，2026-12-29）。**　[外表面、换形与同钟响应](docs/PHYSICS.md#physics-p2)已接入普通刚体和关节路径。原平台宽限跳跃、真实台阶阻挡、倾斜落地不撞埋边通过。[滑动组](crates/isleward_physics/src/solver/tests/sliding.rs)通过 7/14，整板与分片的平射、微倾承压及转动余程仍有差异。`master` 的 `e62cec4` 通过 14/14，`a397cbd` 和 `21279a5` 均为 3/14。
+
+**P2 同输入复测。**　[Quick 与 PAIR](docs/PHYSICS_VALIDATION.md#p2-screen)均在原时限内完成，去重 5,437 组，1,044 过、4,393 败。相对 `8e30255` 恢复 527 组、[转为失败 374 组](docs/PHYSICS_P2_REGRESSIONS.tsv)。PAIR 末态穿透超差 4,427 → 4,250 组，支撑角冲量超差 1,484 → 2,340 组。薄板首次碰撞时刻与冲量正确，后续仍有微小冲量。未运行完整 Full、Stress 或 Soak。本轮止于 P2。
+
+**P2 工程与规模。**　[静态检查与示例](docs/PHYSICS_VALIDATION.md#p2-tests)通过。三包首跑物理超时，逻辑和验证器失败。同件逐项补测后 749 项通过、269 项失败、3 项仍超时，包含 11 项旧过转红。[工作集实测](docs/PHYSICS_VALIDATION.md#p2-timings)三工人稀疏万箱 p99 从 8.601 升至 12.410 ms。双垫 1,024 箱在预热后走出不同轨迹，p99 从 20.666 升至 168.410 ms，480 个采样全部超过 60 Hz 单刻预算。
 
 ### 包内动力学路线
 
@@ -44,7 +50,7 @@ N1–N5 表示这次迁移的依赖顺序，不重编号已有的[空间实体 P
 |---|---|---|
 | P1（已完成） | 按模块迁入 Rapier 3D 双精度动力学 | 保留上游出处、许可、同输入对照及逐项失败记录 |
 | P1.1（已实现） | [质量矩、冲量与求解观测](docs/PHYSICS.md#physics-p11) | 入口、装配和旋转后按原张量核对；分列自由运动和约束响应，实测热启动与迭代状态。按[原输入与判据复验](docs/PHYSICS_VALIDATION.md#p11-checks)，未采集值不当作零 |
-| P2 | [真实外表面与持续接触](docs/PHYSICS.md#local-data) | 整板、分片、不等厚同顶面在固定与运动甲板上无假侧撞；等形合并保留承压来源，真实台阶、孔洞、斜坡、安装面和外部碰撞分别验收 |
+| P2（已实现，验收未过） | [真实外表面与持续接触](docs/PHYSICS.md#physics-p2) | 整板、分片、不等厚同顶面在固定与运动甲板上无假侧撞；等形合并保留承压来源，真实台阶、孔洞、斜坡、安装面和外部碰撞分别验收 |
 | P3 | [静载与约束传播](docs/PHYSICS.md#stability) | 核对堆塔底部承载、总动量和长链逐体响应。持续静载不消失、不重记为撞击，撤撑后及时下落 |
 | P4 | [分系统工作集与惯性休眠](docs/PHYSICS.md#physics-working-sets) | 同速甲板按相对运动验收；保留失重惯性、低速驱动及被动碰撞。与逐刻推进对照，验证跳过工作的时域和失效条件 |
 | P5 | [空间与交接](docs/PHYSICS.md#spaces) | 出入舱、换参考系、拆合都只转交一次位姿、点速、身份与待结算作用；跨空间碰撞不漏算、不重算 |

@@ -49,15 +49,29 @@
 - **自由运动与约束。** 在同一子步起点、同一世界系、以各自质心为参考，先分列外力和自由陀螺增量。仅有接触约束时，核对 `m (v_solved − v_free) = ΣJ`、`I_world (ω_solved − ω_free) = Σ(r × J)`；有轴或驱动时另计其实际作用。积分路径和稳定后的末速分别验，不能用末速乘整刻反推位移。
 - **观测。** 区分本片实际施加的热启动种子、最终累计冲量和下片缓存；种子已包含在累计值内。固定轮数不等于触顶未收敛，缺测时的占位零不代表实测零。开关观测不能改变运动、行顺序或结算次数。
 
-[逐体审计](../crates/isleward_physics/src/solver/audit.rs)中，`StepAudit.external` 保留整刻名义重力冲量。子步 `incoming` 是入片状态，`free` 标明是否实际推进及外力线速度增量、自由陀螺角速度增量。`before` 是约束热启动前的自由状态；`solved` 与它使用相同的起点姿态和力臂，只换成解后速度；`path` 由实际位姿变化折算。入睡清零另记投影时点、已累计静止时间及投影前速度，不得计作接触。见[独立验证与报告口径](PHYSICS_VALIDATION.md#p11-checks)。
+[逐体审计](../crates/isleward_physics/src/solver/audit.rs)中，`StepAudit.external` 保留整刻名义重力冲量。子步 `incoming` 是入片状态，`free` 标明是否实际推进及外力线速度增量、自由陀螺角速度增量。`before` 是约束热启动前的自由状态。`solved` 与它使用相同的起点姿态和力臂，只换成解后速度。P1.1 的 `path` 由实际位姿变化折算，P2 改为直接记录[该段推进所用角速度](#physics-p2)，线速度仍从质心位移折算。入睡清零另记投影时点、已累计静止时间及投影前速度，不得计作接触。见[独立验证与报告口径](PHYSICS_VALIDATION.md#p11-checks)。
 
 `BroadPhase::step_with_audit` 遇到缺失、重复、错槽或非有限的自由运动样本会返回错误，不补造数组。即使早先子步已经写回，也要[恢复调用者的位姿、线速度、角速度和睡眠状态](../crates/isleward_physics/src/solver/small_steps/atomic_tests.rs)。普通推进不收集这份逐体账本。[收敛观测](../crates/isleward_physics/src/solver/kernel/dynamics/solver/staged_island_solver/diagnostics.rs)按工作线程归约，区分固定预算、增量停止、迭代触顶和缺测；记录的是求解器实际执行的轮次，不把固定轮数当作收敛保证。
 
 `PVS-PAIR-001` 的 5,329 组角冲量在本期对照中均达标，仍有 4,427 组末态穿透超差。[原判据新增超差](PHYSICS_VALIDATION.md#p11-deltas)和[普通推进尾延迟](PHYSICS_VALIDATION.md#p11-timings)须分别跟进。位置、受力和代价不能由同一份冲量账本证明。
 
-### P2 真实外表面与持续接触（后续）
+<a id="physics-p2"></a>
 
-先在[滑动组](../crates/isleward_physics/src/solver/tests/sliding.rs)比较整板、分片、带缺口和真台阶，保留相同质量矩和两种体顺序。先查原始见证点、法线和局部深度，再查选中的约束、热启动和冲量归属。若只在回传时合并接触，求解时的假侧撞已经改变运动。等形合并还要能从合并面追溯到实际承压的源叶，局部编辑必须使受影响的旧接触失效。
+### P2 真实外表面与持续接触
+
+**已实现 · 候选身份。** 内核[宽相](../crates/isleward_physics/src/solver/kernel/geometry/broad_phase_bvh/update.rs)用双方带代句柄标识候选。拆掉一件构件又在同一槽位装上新件时，旧代先退出候选表及双方邻接，新代再登记；旧邻居不能继续指向已撤下的构件。每对保存两端邻接位置，删除时交换移入的邻边同步修正回指，不再线性寻找远端邻居。见[同槽复用、批量撤边和内存对照](PHYSICS_VALIDATION.md#p2-bvh)。候选存在不等于当前承压。
+
+**几何归属。** [逻辑层](../crates/isleward_logic/src/logic/physics.rs)按生效版本提交体素、部件和独立质量矩。[原叶](../crates/isleward_physics/src/geometry/boundary.rs)由体素半开区间或部件键与片号追溯，合并叶用于碰撞查询。两类叶序都只对当前快照有效。`TreeBody` 与 `TreeLink` 直接持有不可变 `LocalTree`，窄相、传感器和扫掠都下钻真实形状。原有 `Body` 与 `Link` 仍接收 `Arc<[Collider]>`，换数组后缺少同源依据，按冷建处理。
+
+**换形和唤醒。** [绑定](../crates/isleward_physics/src/solver/simulation.rs)检查前驱版本和运动代。两版均非空且体型类别、质量矩、位姿与安装过滤不变时，保留碰撞体句柄，更新相对位姿、厚度和最大半径。合并跨度改变只要求重验索引。真实占据范围改变时，[局部更新](../crates/isleward_physics/src/solver/kernel/pipeline/physics_pipeline/edits.rs)先用旧树和双方旧形状查撤撑，再用更新后的树与双方新形状查新增，按带代句柄去重，预唤醒相关动态体并刷新接触与传感器。质量矩改变仍走整形状更新。根包围盒扩张时，差集可能覆盖整排邻居，不能只用新增候选数估算工作量。
+
+**承压和历史。** 双方按同版安装关系裁出外露交片，逐点评估接触资格，再按[连通区域](../crates/isleward_physics/src/geometry/patch.rs)保留真实极点，每四点组成一批。共顶处须核对双方共同允许的方向，不能从不同叶片各借一个方向合成假支点。拆离的构件和无关第三体不沿用裁口。清空的派生行集保持为空。[热启动](../crates/isleward_physics/src/solver/kernel/geometry/persistence.rs)要求双局部锚、法线、来源和响应相容，按整对唯一认领。[末态载荷](../crates/isleward_physics/src/solver/simulation/contacts.rs)只归集从刻首开始、未混入冲击且能沿双方允许面匹配到末态的冲量。禁区隔开的旧点不能给另一端加压。
+
+**离台。** 角色支撑重验使用实际局部支点。`Walk::Striding` 新增 `pressure: Option<StridePressure>`，外部构造方须提供此字段，穷举解构方可用 `..` 接受其余字段。[宽限跳跃](../crates/isleward_physics/src/character/workshop.rs)仅在原平台仍在且角色确已走出边缘时成立。已有承压路径时还要核对当前版本的连续可行走面，不能隔着孔或遮挡重新认领支撑。
+
+**施力与推进。** [同一时钟](../crates/isleward_physics/src/solver/simulation/timing.rs)每刻执行四次片首外力。[双侧扫掠](../crates/isleward_physics/src/solver/kernel/dynamics/ccd/sweeps.rs)按绝对锚时评估轨迹，考虑规定运动、转动和同一体对另一端的有限棱入射。到时仅重解受影响的接触与关节，不重复积分外力、马达或热启动。改速后重查余程。平移闭窗端点和二分复核使用相同的源姿态。
+
+**观测。** `SolveDiagnostic.pass` 区分 `Impact` 和 `Kick`，与迭代阶段分开。[审计](../crates/isleward_physics/src/solver/audit.rs)在两者同刻时保留冲击前后状态和实解行范围，再记录片首自由运动及约束响应。`external_dt` 只计外力时长，`drift_dt` 对应实际漂移。正时长段直接取推进路径的角速度，避免由近乎相同的四元数之差除以极短时长产生非有限角速。[验证器](../crates/isleward_physics_test/src/ledger/view.rs)分别核对阶段收支与位姿连续性。候选、实解行、正载点和报告分别计数，微小实冲量也记入收支。收支闭合仍需配合[支撑、穿透和时序验收](PHYSICS_VALIDATION.md#p2-screen)。
 
 ### 后续约束与空间
 

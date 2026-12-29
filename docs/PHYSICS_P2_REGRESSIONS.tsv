@@ -1,0 +1,1725 @@
+kind	suite	ordinal	target	input	base	candidate	new_fail	absent_fail	first_fail	rerun
+pvs	pair	1	PVS-PAIR-001	lower=1,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	2	PVS-PAIR-001	lower=1,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	3	PVS-PAIR-001	lower=1,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	4	PVS-PAIR-001	lower=1,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	9	PVS-PAIR-001	lower=1,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	10	PVS-PAIR-001	lower=1,upper=11	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	13	PVS-PAIR-001	lower=1,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	14	PVS-PAIR-001	lower=1,upper=15	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	17	PVS-PAIR-001	lower=1,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	20	PVS-PAIR-001	lower=1,upper=21	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	21	PVS-PAIR-001	lower=1,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	24	PVS-PAIR-001	lower=1,upper=25	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	25	PVS-PAIR-001	lower=1,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	26	PVS-PAIR-001	lower=1,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	27	PVS-PAIR-001	lower=1,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	28	PVS-PAIR-001	lower=1,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	41	PVS-PAIR-001	lower=1,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	50	PVS-PAIR-001	lower=1,upper=51	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	51	PVS-PAIR-001	lower=1,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	52	PVS-PAIR-001	lower=1,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	54	PVS-PAIR-001	lower=1,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	55	PVS-PAIR-001	lower=1,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	57	PVS-PAIR-001	lower=1,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	60	PVS-PAIR-001	lower=1,upper=61	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	61	PVS-PAIR-001	lower=1,upper=62	fail	fail	bearing-L[Nms]			-
+pvs	pair	65	PVS-PAIR-001	lower=1,upper=66	fail	fail	bearing-v[m/s]			-
+pvs	pair	69	PVS-PAIR-001	lower=1,upper=70	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	72	PVS-PAIR-001	lower=1,upper=73	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	127	PVS-PAIR-001	lower=2,upper=55	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	136	PVS-PAIR-001	lower=2,upper=64	fail	fail	gravitational-release[W]			-
+pvs	pair	143	PVS-PAIR-001	lower=2,upper=71	fail	fail	gravitational-release[W]			-
+pvs	pair	199	PVS-PAIR-001	lower=3,upper=54	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	204	PVS-PAIR-001	lower=3,upper=59	fail	fail	gravitational-release[W]			-
+pvs	pair	217	PVS-PAIR-001	lower=3,upper=72	fail	fail	gravitational-release[W]			-
+pvs	pair	275	PVS-PAIR-001	lower=4,upper=57	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	282	PVS-PAIR-001	lower=4,upper=64	fail	fail	gravitational-release[W]			-
+pvs	pair	289	PVS-PAIR-001	lower=4,upper=71	fail	fail	gravitational-release[W]			-
+pvs	pair	338	PVS-PAIR-001	lower=5,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	345	PVS-PAIR-001	lower=5,upper=54	fail	fail	final-penetration[m]			-
+pvs	pair	347	PVS-PAIR-001	lower=5,upper=56	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	350	PVS-PAIR-001	lower=5,upper=59	fail	fail	gravitational-release[W]			-
+pvs	pair	363	PVS-PAIR-001	lower=5,upper=72	fail	fail	gravitational-release[W]			-
+pvs	pair	366	PVS-PAIR-001	lower=6,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	367	PVS-PAIR-001	lower=6,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	368	PVS-PAIR-001	lower=6,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	369	PVS-PAIR-001	lower=6,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	374	PVS-PAIR-001	lower=6,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	378	PVS-PAIR-001	lower=6,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	382	PVS-PAIR-001	lower=6,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	386	PVS-PAIR-001	lower=6,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	390	PVS-PAIR-001	lower=6,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	391	PVS-PAIR-001	lower=6,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	392	PVS-PAIR-001	lower=6,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	393	PVS-PAIR-001	lower=6,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	394	PVS-PAIR-001	lower=6,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	395	PVS-PAIR-001	lower=6,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	396	PVS-PAIR-001	lower=6,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	397	PVS-PAIR-001	lower=6,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	398	PVS-PAIR-001	lower=6,upper=34	fail	fail	bearing-L[Nms]			-
+pvs	pair	401	PVS-PAIR-001	lower=6,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	402	PVS-PAIR-001	lower=6,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	406	PVS-PAIR-001	lower=6,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	408	PVS-PAIR-001	lower=6,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	409	PVS-PAIR-001	lower=6,upper=45	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	410	PVS-PAIR-001	lower=6,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	411	PVS-PAIR-001	lower=6,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	413	PVS-PAIR-001	lower=6,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	414	PVS-PAIR-001	lower=6,upper=50	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	415	PVS-PAIR-001	lower=6,upper=51	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	417	PVS-PAIR-001	lower=6,upper=53	fail	fail	bearing-J[Ns]			-
+pvs	pair	419	PVS-PAIR-001	lower=6,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	420	PVS-PAIR-001	lower=6,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	422	PVS-PAIR-001	lower=6,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	425	PVS-PAIR-001	lower=6,upper=61	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	426	PVS-PAIR-001	lower=6,upper=62	fail	fail	bearing-L[Nms]			-
+pvs	pair	429	PVS-PAIR-001	lower=6,upper=65	fail	fail	bearing-w[rad/s]			-
+pvs	pair	434	PVS-PAIR-001	lower=6,upper=70	fail	fail	bearing-L[Nms]			-
+pvs	pair	439	PVS-PAIR-001	lower=7,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	440	PVS-PAIR-001	lower=7,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	441	PVS-PAIR-001	lower=7,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	442	PVS-PAIR-001	lower=7,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	447	PVS-PAIR-001	lower=7,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	448	PVS-PAIR-001	lower=7,upper=11	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	451	PVS-PAIR-001	lower=7,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	455	PVS-PAIR-001	lower=7,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	459	PVS-PAIR-001	lower=7,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	462	PVS-PAIR-001	lower=7,upper=25	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	463	PVS-PAIR-001	lower=7,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	464	PVS-PAIR-001	lower=7,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	465	PVS-PAIR-001	lower=7,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	466	PVS-PAIR-001	lower=7,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	467	PVS-PAIR-001	lower=7,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	468	PVS-PAIR-001	lower=7,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	469	PVS-PAIR-001	lower=7,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	470	PVS-PAIR-001	lower=7,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	473	PVS-PAIR-001	lower=7,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	474	PVS-PAIR-001	lower=7,upper=37	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	479	PVS-PAIR-001	lower=7,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	488	PVS-PAIR-001	lower=7,upper=51	fail	fail	bearing-J[Ns]			-
+pvs	pair	489	PVS-PAIR-001	lower=7,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	490	PVS-PAIR-001	lower=7,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	492	PVS-PAIR-001	lower=7,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	493	PVS-PAIR-001	lower=7,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	495	PVS-PAIR-001	lower=7,upper=58	fail	fail	bearing-L[Nms]			-
+pvs	pair	498	PVS-PAIR-001	lower=7,upper=61	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	499	PVS-PAIR-001	lower=7,upper=62	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	503	PVS-PAIR-001	lower=7,upper=66	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	505	PVS-PAIR-001	lower=7,upper=68	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	506	PVS-PAIR-001	lower=7,upper=69	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	507	PVS-PAIR-001	lower=7,upper=70	fail	fail	bearing-v[m/s]			-
+pvs	pair	510	PVS-PAIR-001	lower=7,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	512	PVS-PAIR-001	lower=8,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	513	PVS-PAIR-001	lower=8,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	514	PVS-PAIR-001	lower=8,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	515	PVS-PAIR-001	lower=8,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	520	PVS-PAIR-001	lower=8,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	524	PVS-PAIR-001	lower=8,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	528	PVS-PAIR-001	lower=8,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	532	PVS-PAIR-001	lower=8,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	536	PVS-PAIR-001	lower=8,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	537	PVS-PAIR-001	lower=8,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	538	PVS-PAIR-001	lower=8,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	539	PVS-PAIR-001	lower=8,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	540	PVS-PAIR-001	lower=8,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	541	PVS-PAIR-001	lower=8,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	542	PVS-PAIR-001	lower=8,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	543	PVS-PAIR-001	lower=8,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	544	PVS-PAIR-001	lower=8,upper=34	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	548	PVS-PAIR-001	lower=8,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	552	PVS-PAIR-001	lower=8,upper=42	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	553	PVS-PAIR-001	lower=8,upper=43	pass	fail	gravitational-release[W]			-
+pvs	pair	558	PVS-PAIR-001	lower=8,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	559	PVS-PAIR-001	lower=8,upper=49	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	560	PVS-PAIR-001	lower=8,upper=50	fail	fail	bearing-w[rad/s]			-
+pvs	pair	561	PVS-PAIR-001	lower=8,upper=51	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	562	PVS-PAIR-001	lower=8,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	563	PVS-PAIR-001	lower=8,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	565	PVS-PAIR-001	lower=8,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	566	PVS-PAIR-001	lower=8,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	568	PVS-PAIR-001	lower=8,upper=58	fail	fail	bearing-L[Nms]			-
+pvs	pair	572	PVS-PAIR-001	lower=8,upper=62	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	576	PVS-PAIR-001	lower=8,upper=66	fail	fail	bearing-L[Nms]			-
+pvs	pair	580	PVS-PAIR-001	lower=8,upper=70	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	583	PVS-PAIR-001	lower=8,upper=73	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	585	PVS-PAIR-001	lower=9,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	586	PVS-PAIR-001	lower=9,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	587	PVS-PAIR-001	lower=9,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	588	PVS-PAIR-001	lower=9,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	593	PVS-PAIR-001	lower=9,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	597	PVS-PAIR-001	lower=9,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	598	PVS-PAIR-001	lower=9,upper=15	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	601	PVS-PAIR-001	lower=9,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	604	PVS-PAIR-001	lower=9,upper=21	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	605	PVS-PAIR-001	lower=9,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	609	PVS-PAIR-001	lower=9,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	610	PVS-PAIR-001	lower=9,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	611	PVS-PAIR-001	lower=9,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	612	PVS-PAIR-001	lower=9,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	613	PVS-PAIR-001	lower=9,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	614	PVS-PAIR-001	lower=9,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	615	PVS-PAIR-001	lower=9,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	616	PVS-PAIR-001	lower=9,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	617	PVS-PAIR-001	lower=9,upper=34	fail	fail	bearing-v[m/s]			-
+pvs	pair	618	PVS-PAIR-001	lower=9,upper=35	pass	fail	gravitational-release[W]			-
+pvs	pair	620	PVS-PAIR-001	lower=9,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	623	PVS-PAIR-001	lower=9,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	624	PVS-PAIR-001	lower=9,upper=41	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	625	PVS-PAIR-001	lower=9,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	629	PVS-PAIR-001	lower=9,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	633	PVS-PAIR-001	lower=9,upper=50	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	634	PVS-PAIR-001	lower=9,upper=51	fail	fail	bearing-J[Ns]			-
+pvs	pair	636	PVS-PAIR-001	lower=9,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	638	PVS-PAIR-001	lower=9,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	639	PVS-PAIR-001	lower=9,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	641	PVS-PAIR-001	lower=9,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	644	PVS-PAIR-001	lower=9,upper=61	fail	fail	bearing-v[m/s]			-
+pvs	pair	648	PVS-PAIR-001	lower=9,upper=65	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	655	PVS-PAIR-001	lower=9,upper=72	fail	fail	bearing-L[Nms]			-
+pvs	pair	711	PVS-PAIR-001	lower=10,upper=55	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	720	PVS-PAIR-001	lower=10,upper=64	fail	fail	gravitational-release[W]			-
+pvs	pair	727	PVS-PAIR-001	lower=10,upper=71	fail	fail	gravitational-release[W]			-
+pvs	pair	731	PVS-PAIR-001	lower=11,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	732	PVS-PAIR-001	lower=11,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	733	PVS-PAIR-001	lower=11,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	734	PVS-PAIR-001	lower=11,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	739	PVS-PAIR-001	lower=11,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	743	PVS-PAIR-001	lower=11,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	744	PVS-PAIR-001	lower=11,upper=15	fail	fail	bearing-L[Nms]|bearing-angle[rad]|bearing-w[rad/s]			-
+pvs	pair	746	PVS-PAIR-001	lower=11,upper=17	fail	fail	bearing-L[Nms]|bearing-angle[rad]|bearing-w[rad/s]			-
+pvs	pair	747	PVS-PAIR-001	lower=11,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	750	PVS-PAIR-001	lower=11,upper=21	fail	fail	bearing-L[Nms]|bearing-angle[rad]|bearing-w[rad/s]			-
+pvs	pair	751	PVS-PAIR-001	lower=11,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	752	PVS-PAIR-001	lower=11,upper=23	fail	fail	bearing-L[Nms]|bearing-angle[rad]|bearing-w[rad/s]			-
+pvs	pair	755	PVS-PAIR-001	lower=11,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	756	PVS-PAIR-001	lower=11,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	757	PVS-PAIR-001	lower=11,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	758	PVS-PAIR-001	lower=11,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	759	PVS-PAIR-001	lower=11,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	760	PVS-PAIR-001	lower=11,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	761	PVS-PAIR-001	lower=11,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	762	PVS-PAIR-001	lower=11,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	766	PVS-PAIR-001	lower=11,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	771	PVS-PAIR-001	lower=11,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	773	PVS-PAIR-001	lower=11,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	776	PVS-PAIR-001	lower=11,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	778	PVS-PAIR-001	lower=11,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	780	PVS-PAIR-001	lower=11,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	781	PVS-PAIR-001	lower=11,upper=52	fail	fail	bearing-L[Nms]			-
+pvs	pair	782	PVS-PAIR-001	lower=11,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	784	PVS-PAIR-001	lower=11,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	785	PVS-PAIR-001	lower=11,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	798	PVS-PAIR-001	lower=11,upper=69	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	802	PVS-PAIR-001	lower=11,upper=73	fail	fail	bearing-v[m/s]			-
+pvs	pair	804	PVS-PAIR-001	lower=12,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	805	PVS-PAIR-001	lower=12,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	806	PVS-PAIR-001	lower=12,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	807	PVS-PAIR-001	lower=12,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	812	PVS-PAIR-001	lower=12,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	816	PVS-PAIR-001	lower=12,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	820	PVS-PAIR-001	lower=12,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	824	PVS-PAIR-001	lower=12,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	828	PVS-PAIR-001	lower=12,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	829	PVS-PAIR-001	lower=12,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	830	PVS-PAIR-001	lower=12,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	831	PVS-PAIR-001	lower=12,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	832	PVS-PAIR-001	lower=12,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	833	PVS-PAIR-001	lower=12,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	834	PVS-PAIR-001	lower=12,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	835	PVS-PAIR-001	lower=12,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	836	PVS-PAIR-001	lower=12,upper=34	fail	fail	bearing-L[Nms]			-
+pvs	pair	839	PVS-PAIR-001	lower=12,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	840	PVS-PAIR-001	lower=12,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	844	PVS-PAIR-001	lower=12,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	846	PVS-PAIR-001	lower=12,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	847	PVS-PAIR-001	lower=12,upper=45	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	848	PVS-PAIR-001	lower=12,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	849	PVS-PAIR-001	lower=12,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	851	PVS-PAIR-001	lower=12,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	852	PVS-PAIR-001	lower=12,upper=50	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	853	PVS-PAIR-001	lower=12,upper=51	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	855	PVS-PAIR-001	lower=12,upper=53	fail	fail	bearing-J[Ns]			-
+pvs	pair	857	PVS-PAIR-001	lower=12,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	858	PVS-PAIR-001	lower=12,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	860	PVS-PAIR-001	lower=12,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	863	PVS-PAIR-001	lower=12,upper=61	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	864	PVS-PAIR-001	lower=12,upper=62	fail	fail	bearing-L[Nms]			-
+pvs	pair	867	PVS-PAIR-001	lower=12,upper=65	fail	fail	bearing-w[rad/s]			-
+pvs	pair	872	PVS-PAIR-001	lower=12,upper=70	fail	fail	bearing-L[Nms]			-
+pvs	pair	877	PVS-PAIR-001	lower=13,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	878	PVS-PAIR-001	lower=13,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	880	PVS-PAIR-001	lower=13,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	885	PVS-PAIR-001	lower=13,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	893	PVS-PAIR-001	lower=13,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	897	PVS-PAIR-001	lower=13,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	901	PVS-PAIR-001	lower=13,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	902	PVS-PAIR-001	lower=13,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	904	PVS-PAIR-001	lower=13,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	905	PVS-PAIR-001	lower=13,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	906	PVS-PAIR-001	lower=13,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	907	PVS-PAIR-001	lower=13,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	908	PVS-PAIR-001	lower=13,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	910	PVS-PAIR-001	lower=13,upper=35	pass	fail	gravitational-release[W]			-
+pvs	pair	915	PVS-PAIR-001	lower=13,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	920	PVS-PAIR-001	lower=13,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	921	PVS-PAIR-001	lower=13,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	924	PVS-PAIR-001	lower=13,upper=49	fail	fail	bearing-v[m/s]			-
+pvs	pair	925	PVS-PAIR-001	lower=13,upper=50	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	926	PVS-PAIR-001	lower=13,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	927	PVS-PAIR-001	lower=13,upper=52	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	928	PVS-PAIR-001	lower=13,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	930	PVS-PAIR-001	lower=13,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	931	PVS-PAIR-001	lower=13,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	936	PVS-PAIR-001	lower=13,upper=61	fail	fail	bearing-L[Nms]			-
+pvs	pair	937	PVS-PAIR-001	lower=13,upper=62	fail	fail	bearing-L[Nms]			-
+pvs	pair	943	PVS-PAIR-001	lower=13,upper=68	fail	fail	bearing-L[Nms]			-
+pvs	pair	945	PVS-PAIR-001	lower=13,upper=70	fail	fail	bearing-v[m/s]			-
+pvs	pair	1005	PVS-PAIR-001	lower=14,upper=57	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	1012	PVS-PAIR-001	lower=14,upper=64	fail	fail	gravitational-release[W]			-
+pvs	pair	1019	PVS-PAIR-001	lower=14,upper=71	fail	fail	gravitational-release[W]			-
+pvs	pair	1022	PVS-PAIR-001	lower=15,upper=1	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1023	PVS-PAIR-001	lower=15,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1024	PVS-PAIR-001	lower=15,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1026	PVS-PAIR-001	lower=15,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	1027	PVS-PAIR-001	lower=15,upper=6	pass	fail	final-penetration[m]			-
+pvs	pair	1031	PVS-PAIR-001	lower=15,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1033	PVS-PAIR-001	lower=15,upper=12	pass	fail	final-penetration[m]			-
+pvs	pair	1038	PVS-PAIR-001	lower=15,upper=17	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1039	PVS-PAIR-001	lower=15,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1043	PVS-PAIR-001	lower=15,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	1044	PVS-PAIR-001	lower=15,upper=23	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1047	PVS-PAIR-001	lower=15,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	1048	PVS-PAIR-001	lower=15,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1049	PVS-PAIR-001	lower=15,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1050	PVS-PAIR-001	lower=15,upper=29	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1051	PVS-PAIR-001	lower=15,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	1052	PVS-PAIR-001	lower=15,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	1053	PVS-PAIR-001	lower=15,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	1054	PVS-PAIR-001	lower=15,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	1058	PVS-PAIR-001	lower=15,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	1059	PVS-PAIR-001	lower=15,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	1062	PVS-PAIR-001	lower=15,upper=41	fail	fail	bearing-L[Nms]			-
+pvs	pair	1064	PVS-PAIR-001	lower=15,upper=43	pass	fail	gravitational-release[W]			-
+pvs	pair	1066	PVS-PAIR-001	lower=15,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	1069	PVS-PAIR-001	lower=15,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	1070	PVS-PAIR-001	lower=15,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	1072	PVS-PAIR-001	lower=15,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1073	PVS-PAIR-001	lower=15,upper=52	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1074	PVS-PAIR-001	lower=15,upper=53	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1076	PVS-PAIR-001	lower=15,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	1077	PVS-PAIR-001	lower=15,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	1087	PVS-PAIR-001	lower=15,upper=66	fail	fail	bearing-L[Nms]			-
+pvs	pair	1091	PVS-PAIR-001	lower=15,upper=70	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1096	PVS-PAIR-001	lower=16,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1097	PVS-PAIR-001	lower=16,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	1098	PVS-PAIR-001	lower=16,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	1099	PVS-PAIR-001	lower=16,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1104	PVS-PAIR-001	lower=16,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1108	PVS-PAIR-001	lower=16,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	1112	PVS-PAIR-001	lower=16,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	1116	PVS-PAIR-001	lower=16,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1120	PVS-PAIR-001	lower=16,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1121	PVS-PAIR-001	lower=16,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1122	PVS-PAIR-001	lower=16,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	1123	PVS-PAIR-001	lower=16,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1124	PVS-PAIR-001	lower=16,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	1125	PVS-PAIR-001	lower=16,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	1126	PVS-PAIR-001	lower=16,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	1127	PVS-PAIR-001	lower=16,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	1128	PVS-PAIR-001	lower=16,upper=34	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1132	PVS-PAIR-001	lower=16,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	1136	PVS-PAIR-001	lower=16,upper=42	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1137	PVS-PAIR-001	lower=16,upper=43	pass	fail	gravitational-release[W]			-
+pvs	pair	1142	PVS-PAIR-001	lower=16,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	1143	PVS-PAIR-001	lower=16,upper=49	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1144	PVS-PAIR-001	lower=16,upper=50	fail	fail	bearing-w[rad/s]			-
+pvs	pair	1145	PVS-PAIR-001	lower=16,upper=51	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1146	PVS-PAIR-001	lower=16,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	1147	PVS-PAIR-001	lower=16,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1149	PVS-PAIR-001	lower=16,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	1150	PVS-PAIR-001	lower=16,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	1152	PVS-PAIR-001	lower=16,upper=58	fail	fail	bearing-L[Nms]			-
+pvs	pair	1156	PVS-PAIR-001	lower=16,upper=62	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1160	PVS-PAIR-001	lower=16,upper=66	fail	fail	bearing-L[Nms]			-
+pvs	pair	1164	PVS-PAIR-001	lower=16,upper=70	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1167	PVS-PAIR-001	lower=16,upper=73	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1169	PVS-PAIR-001	lower=17,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	1170	PVS-PAIR-001	lower=17,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1171	PVS-PAIR-001	lower=17,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	1172	PVS-PAIR-001	lower=17,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1177	PVS-PAIR-001	lower=17,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	1181	PVS-PAIR-001	lower=17,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	1185	PVS-PAIR-001	lower=17,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1189	PVS-PAIR-001	lower=17,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1193	PVS-PAIR-001	lower=17,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	1194	PVS-PAIR-001	lower=17,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	1195	PVS-PAIR-001	lower=17,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1196	PVS-PAIR-001	lower=17,upper=29	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1197	PVS-PAIR-001	lower=17,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	1198	PVS-PAIR-001	lower=17,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	1199	PVS-PAIR-001	lower=17,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	1200	PVS-PAIR-001	lower=17,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	1203	PVS-PAIR-001	lower=17,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	1209	PVS-PAIR-001	lower=17,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	1216	PVS-PAIR-001	lower=17,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	1218	PVS-PAIR-001	lower=17,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1219	PVS-PAIR-001	lower=17,upper=52	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1220	PVS-PAIR-001	lower=17,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1222	PVS-PAIR-001	lower=17,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	1223	PVS-PAIR-001	lower=17,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	1225	PVS-PAIR-001	lower=17,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1228	PVS-PAIR-001	lower=17,upper=61	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1229	PVS-PAIR-001	lower=17,upper=62	fail	fail	bearing-L[Nms]			-
+pvs	pair	1294	PVS-PAIR-001	lower=18,upper=54	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	1299	PVS-PAIR-001	lower=18,upper=59	fail	fail	gravitational-release[W]			-
+pvs	pair	1312	PVS-PAIR-001	lower=18,upper=72	fail	fail	gravitational-release[W]			-
+pvs	pair	1315	PVS-PAIR-001	lower=19,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1316	PVS-PAIR-001	lower=19,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	1318	PVS-PAIR-001	lower=19,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	1323	PVS-PAIR-001	lower=19,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1331	PVS-PAIR-001	lower=19,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	1335	PVS-PAIR-001	lower=19,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	1339	PVS-PAIR-001	lower=19,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1340	PVS-PAIR-001	lower=19,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	1342	PVS-PAIR-001	lower=19,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1343	PVS-PAIR-001	lower=19,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	1344	PVS-PAIR-001	lower=19,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	1345	PVS-PAIR-001	lower=19,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	1346	PVS-PAIR-001	lower=19,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	1348	PVS-PAIR-001	lower=19,upper=35	pass	fail	gravitational-release[W]			-
+pvs	pair	1353	PVS-PAIR-001	lower=19,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	1358	PVS-PAIR-001	lower=19,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	1359	PVS-PAIR-001	lower=19,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1362	PVS-PAIR-001	lower=19,upper=49	fail	fail	bearing-v[m/s]			-
+pvs	pair	1363	PVS-PAIR-001	lower=19,upper=50	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1364	PVS-PAIR-001	lower=19,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1365	PVS-PAIR-001	lower=19,upper=52	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	1366	PVS-PAIR-001	lower=19,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1368	PVS-PAIR-001	lower=19,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	1369	PVS-PAIR-001	lower=19,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	1374	PVS-PAIR-001	lower=19,upper=61	fail	fail	bearing-L[Nms]			-
+pvs	pair	1375	PVS-PAIR-001	lower=19,upper=62	fail	fail	bearing-L[Nms]			-
+pvs	pair	1381	PVS-PAIR-001	lower=19,upper=68	fail	fail	bearing-L[Nms]			-
+pvs	pair	1383	PVS-PAIR-001	lower=19,upper=70	fail	fail	bearing-v[m/s]			-
+pvs	pair	1388	PVS-PAIR-001	lower=20,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	1389	PVS-PAIR-001	lower=20,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1390	PVS-PAIR-001	lower=20,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	1391	PVS-PAIR-001	lower=20,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	1396	PVS-PAIR-001	lower=20,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	1400	PVS-PAIR-001	lower=20,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	1401	PVS-PAIR-001	lower=20,upper=15	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1404	PVS-PAIR-001	lower=20,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1407	PVS-PAIR-001	lower=20,upper=21	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1408	PVS-PAIR-001	lower=20,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	1412	PVS-PAIR-001	lower=20,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1413	PVS-PAIR-001	lower=20,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	1414	PVS-PAIR-001	lower=20,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1415	PVS-PAIR-001	lower=20,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1416	PVS-PAIR-001	lower=20,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	1417	PVS-PAIR-001	lower=20,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	1418	PVS-PAIR-001	lower=20,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	1419	PVS-PAIR-001	lower=20,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	1420	PVS-PAIR-001	lower=20,upper=34	fail	fail	bearing-v[m/s]			-
+pvs	pair	1421	PVS-PAIR-001	lower=20,upper=35	pass	fail	gravitational-release[W]			-
+pvs	pair	1423	PVS-PAIR-001	lower=20,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	1426	PVS-PAIR-001	lower=20,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	1427	PVS-PAIR-001	lower=20,upper=41	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1428	PVS-PAIR-001	lower=20,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	1432	PVS-PAIR-001	lower=20,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1436	PVS-PAIR-001	lower=20,upper=50	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1437	PVS-PAIR-001	lower=20,upper=51	fail	fail	bearing-J[Ns]			-
+pvs	pair	1439	PVS-PAIR-001	lower=20,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1441	PVS-PAIR-001	lower=20,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	1442	PVS-PAIR-001	lower=20,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	1444	PVS-PAIR-001	lower=20,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1447	PVS-PAIR-001	lower=20,upper=61	fail	fail	bearing-v[m/s]			-
+pvs	pair	1451	PVS-PAIR-001	lower=20,upper=65	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1458	PVS-PAIR-001	lower=20,upper=72	fail	fail	bearing-L[Nms]			-
+pvs	pair	1460	PVS-PAIR-001	lower=21,upper=1	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1461	PVS-PAIR-001	lower=21,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1462	PVS-PAIR-001	lower=21,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1464	PVS-PAIR-001	lower=21,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	1465	PVS-PAIR-001	lower=21,upper=6	pass	fail	final-penetration[m]			-
+pvs	pair	1469	PVS-PAIR-001	lower=21,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1471	PVS-PAIR-001	lower=21,upper=12	pass	fail	final-penetration[m]			-
+pvs	pair	1476	PVS-PAIR-001	lower=21,upper=17	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1477	PVS-PAIR-001	lower=21,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1481	PVS-PAIR-001	lower=21,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	1482	PVS-PAIR-001	lower=21,upper=23	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1485	PVS-PAIR-001	lower=21,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	1486	PVS-PAIR-001	lower=21,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1487	PVS-PAIR-001	lower=21,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1488	PVS-PAIR-001	lower=21,upper=29	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1489	PVS-PAIR-001	lower=21,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	1490	PVS-PAIR-001	lower=21,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	1491	PVS-PAIR-001	lower=21,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	1492	PVS-PAIR-001	lower=21,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	1496	PVS-PAIR-001	lower=21,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	1497	PVS-PAIR-001	lower=21,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	1500	PVS-PAIR-001	lower=21,upper=41	fail	fail	bearing-L[Nms]			-
+pvs	pair	1502	PVS-PAIR-001	lower=21,upper=43	pass	fail	gravitational-release[W]			-
+pvs	pair	1504	PVS-PAIR-001	lower=21,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	1507	PVS-PAIR-001	lower=21,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	1508	PVS-PAIR-001	lower=21,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	1510	PVS-PAIR-001	lower=21,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1511	PVS-PAIR-001	lower=21,upper=52	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1512	PVS-PAIR-001	lower=21,upper=53	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1514	PVS-PAIR-001	lower=21,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	1515	PVS-PAIR-001	lower=21,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	1525	PVS-PAIR-001	lower=21,upper=66	fail	fail	bearing-L[Nms]			-
+pvs	pair	1529	PVS-PAIR-001	lower=21,upper=70	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1579	PVS-PAIR-001	lower=22,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	1586	PVS-PAIR-001	lower=22,upper=54	fail	fail	final-penetration[m]			-
+pvs	pair	1588	PVS-PAIR-001	lower=22,upper=56	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	1591	PVS-PAIR-001	lower=22,upper=59	fail	fail	gravitational-release[W]			-
+pvs	pair	1604	PVS-PAIR-001	lower=22,upper=72	fail	fail	gravitational-release[W]			-
+pvs	pair	1607	PVS-PAIR-001	lower=23,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	1608	PVS-PAIR-001	lower=23,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1609	PVS-PAIR-001	lower=23,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	1610	PVS-PAIR-001	lower=23,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1615	PVS-PAIR-001	lower=23,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	1619	PVS-PAIR-001	lower=23,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	1623	PVS-PAIR-001	lower=23,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1627	PVS-PAIR-001	lower=23,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1631	PVS-PAIR-001	lower=23,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	1632	PVS-PAIR-001	lower=23,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	1633	PVS-PAIR-001	lower=23,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1634	PVS-PAIR-001	lower=23,upper=29	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1635	PVS-PAIR-001	lower=23,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	1636	PVS-PAIR-001	lower=23,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	1637	PVS-PAIR-001	lower=23,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	1638	PVS-PAIR-001	lower=23,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	1641	PVS-PAIR-001	lower=23,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	1647	PVS-PAIR-001	lower=23,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	1654	PVS-PAIR-001	lower=23,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	1656	PVS-PAIR-001	lower=23,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1657	PVS-PAIR-001	lower=23,upper=52	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1658	PVS-PAIR-001	lower=23,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1660	PVS-PAIR-001	lower=23,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	1661	PVS-PAIR-001	lower=23,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	1663	PVS-PAIR-001	lower=23,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1666	PVS-PAIR-001	lower=23,upper=61	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1667	PVS-PAIR-001	lower=23,upper=62	fail	fail	bearing-L[Nms]			-
+pvs	pair	1680	PVS-PAIR-001	lower=24,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1681	PVS-PAIR-001	lower=24,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	1682	PVS-PAIR-001	lower=24,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	1683	PVS-PAIR-001	lower=24,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1688	PVS-PAIR-001	lower=24,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1689	PVS-PAIR-001	lower=24,upper=11	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1692	PVS-PAIR-001	lower=24,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	1696	PVS-PAIR-001	lower=24,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	1700	PVS-PAIR-001	lower=24,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1703	PVS-PAIR-001	lower=24,upper=25	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1704	PVS-PAIR-001	lower=24,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1705	PVS-PAIR-001	lower=24,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	1706	PVS-PAIR-001	lower=24,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1707	PVS-PAIR-001	lower=24,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	1708	PVS-PAIR-001	lower=24,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	1709	PVS-PAIR-001	lower=24,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	1710	PVS-PAIR-001	lower=24,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	1711	PVS-PAIR-001	lower=24,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	1714	PVS-PAIR-001	lower=24,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	1715	PVS-PAIR-001	lower=24,upper=37	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1720	PVS-PAIR-001	lower=24,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	1729	PVS-PAIR-001	lower=24,upper=51	fail	fail	bearing-J[Ns]			-
+pvs	pair	1730	PVS-PAIR-001	lower=24,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	1731	PVS-PAIR-001	lower=24,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	1733	PVS-PAIR-001	lower=24,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	1734	PVS-PAIR-001	lower=24,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	1736	PVS-PAIR-001	lower=24,upper=58	fail	fail	bearing-L[Nms]			-
+pvs	pair	1739	PVS-PAIR-001	lower=24,upper=61	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1740	PVS-PAIR-001	lower=24,upper=62	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1744	PVS-PAIR-001	lower=24,upper=66	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1746	PVS-PAIR-001	lower=24,upper=68	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1747	PVS-PAIR-001	lower=24,upper=69	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	1748	PVS-PAIR-001	lower=24,upper=70	fail	fail	bearing-v[m/s]			-
+pvs	pair	1751	PVS-PAIR-001	lower=24,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1753	PVS-PAIR-001	lower=25,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	1754	PVS-PAIR-001	lower=25,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	1755	PVS-PAIR-001	lower=25,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1756	PVS-PAIR-001	lower=25,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1761	PVS-PAIR-001	lower=25,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	1765	PVS-PAIR-001	lower=25,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1766	PVS-PAIR-001	lower=25,upper=15	fail	fail	bearing-L[Nms]|bearing-angle[rad]|bearing-w[rad/s]			-
+pvs	pair	1768	PVS-PAIR-001	lower=25,upper=17	fail	fail	bearing-L[Nms]|bearing-angle[rad]|bearing-w[rad/s]			-
+pvs	pair	1769	PVS-PAIR-001	lower=25,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	1772	PVS-PAIR-001	lower=25,upper=21	fail	fail	bearing-L[Nms]|bearing-angle[rad]|bearing-w[rad/s]			-
+pvs	pair	1773	PVS-PAIR-001	lower=25,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1774	PVS-PAIR-001	lower=25,upper=23	fail	fail	bearing-L[Nms]|bearing-angle[rad]|bearing-w[rad/s]			-
+pvs	pair	1777	PVS-PAIR-001	lower=25,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	1778	PVS-PAIR-001	lower=25,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1779	PVS-PAIR-001	lower=25,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	1780	PVS-PAIR-001	lower=25,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	1781	PVS-PAIR-001	lower=25,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	1782	PVS-PAIR-001	lower=25,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	1783	PVS-PAIR-001	lower=25,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	1784	PVS-PAIR-001	lower=25,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	1788	PVS-PAIR-001	lower=25,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	1793	PVS-PAIR-001	lower=25,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	1795	PVS-PAIR-001	lower=25,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	1798	PVS-PAIR-001	lower=25,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	1800	PVS-PAIR-001	lower=25,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	1802	PVS-PAIR-001	lower=25,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1803	PVS-PAIR-001	lower=25,upper=52	fail	fail	bearing-L[Nms]			-
+pvs	pair	1804	PVS-PAIR-001	lower=25,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	1806	PVS-PAIR-001	lower=25,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	1807	PVS-PAIR-001	lower=25,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	1820	PVS-PAIR-001	lower=25,upper=69	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	1824	PVS-PAIR-001	lower=25,upper=73	fail	fail	bearing-v[m/s]			-
+pvs	pair	1977	PVS-PAIR-001	lower=28,upper=7	pass	fail	final-penetration[m]			-
+pvs	pair	1994	PVS-PAIR-001	lower=28,upper=24	pass	fail	final-penetration[m]			-
+pvs	pair	2017	PVS-PAIR-001	lower=28,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	2018	PVS-PAIR-001	lower=28,upper=48	pass	fail	final-penetration[m]			-
+pvs	pair	2050	PVS-PAIR-001	lower=29,upper=7	pass	fail	final-penetration[m]			-
+pvs	pair	2067	PVS-PAIR-001	lower=29,upper=24	pass	fail	final-penetration[m]			-
+pvs	pair	2117	PVS-PAIR-001	lower=30,upper=1	fail	fail	bearing-L[Nms]			-
+pvs	pair	2118	PVS-PAIR-001	lower=30,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	2119	PVS-PAIR-001	lower=30,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2120	PVS-PAIR-001	lower=30,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2121	PVS-PAIR-001	lower=30,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2126	PVS-PAIR-001	lower=30,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	2130	PVS-PAIR-001	lower=30,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2134	PVS-PAIR-001	lower=30,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2138	PVS-PAIR-001	lower=30,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2142	PVS-PAIR-001	lower=30,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	2143	PVS-PAIR-001	lower=30,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2144	PVS-PAIR-001	lower=30,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2145	PVS-PAIR-001	lower=30,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2147	PVS-PAIR-001	lower=30,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	2149	PVS-PAIR-001	lower=30,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	2152	PVS-PAIR-001	lower=30,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	2153	PVS-PAIR-001	lower=30,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	2157	PVS-PAIR-001	lower=30,upper=41	fail	fail	bearing-L[Nms]			-
+pvs	pair	2160	PVS-PAIR-001	lower=30,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	2161	PVS-PAIR-001	lower=30,upper=45	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2167	PVS-PAIR-001	lower=30,upper=51	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	2169	PVS-PAIR-001	lower=30,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	2170	PVS-PAIR-001	lower=30,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	2171	PVS-PAIR-001	lower=30,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	2172	PVS-PAIR-001	lower=30,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	2174	PVS-PAIR-001	lower=30,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2177	PVS-PAIR-001	lower=30,upper=61	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2178	PVS-PAIR-001	lower=30,upper=62	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2181	PVS-PAIR-001	lower=30,upper=65	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2184	PVS-PAIR-001	lower=30,upper=68	fail	fail	bearing-L[Nms]			-
+pvs	pair	2186	PVS-PAIR-001	lower=30,upper=70	fail	fail	bearing-v[m/s]			-
+pvs	pair	2187	PVS-PAIR-001	lower=30,upper=71	fail	fail	bearing-L[Nms]			-
+pvs	pair	2189	PVS-PAIR-001	lower=30,upper=73	fail	fail	bearing-v[m/s]			-
+pvs	pair	2191	PVS-PAIR-001	lower=31,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2192	PVS-PAIR-001	lower=31,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2193	PVS-PAIR-001	lower=31,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	2194	PVS-PAIR-001	lower=31,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	2199	PVS-PAIR-001	lower=31,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2203	PVS-PAIR-001	lower=31,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	2207	PVS-PAIR-001	lower=31,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2211	PVS-PAIR-001	lower=31,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	2215	PVS-PAIR-001	lower=31,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2216	PVS-PAIR-001	lower=31,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2217	PVS-PAIR-001	lower=31,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2218	PVS-PAIR-001	lower=31,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2219	PVS-PAIR-001	lower=31,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	2221	PVS-PAIR-001	lower=31,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	2223	PVS-PAIR-001	lower=31,upper=34	fail	fail	bearing-L[Nms]			-
+pvs	pair	2225	PVS-PAIR-001	lower=31,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	2226	PVS-PAIR-001	lower=31,upper=37	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2227	PVS-PAIR-001	lower=31,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	2231	PVS-PAIR-001	lower=31,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	2232	PVS-PAIR-001	lower=31,upper=43	pass	fail	final-penetration[m]			-
+pvs	pair	2234	PVS-PAIR-001	lower=31,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	2237	PVS-PAIR-001	lower=31,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	2241	PVS-PAIR-001	lower=31,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	2242	PVS-PAIR-001	lower=31,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2244	PVS-PAIR-001	lower=31,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	2245	PVS-PAIR-001	lower=31,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	2247	PVS-PAIR-001	lower=31,upper=58	fail	fail	bearing-L[Nms]			-
+pvs	pair	2251	PVS-PAIR-001	lower=31,upper=62	fail	fail	bearing-v[m/s]			-
+pvs	pair	2255	PVS-PAIR-001	lower=31,upper=66	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2257	PVS-PAIR-001	lower=31,upper=68	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2258	PVS-PAIR-001	lower=31,upper=69	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2262	PVS-PAIR-001	lower=31,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2264	PVS-PAIR-001	lower=32,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2265	PVS-PAIR-001	lower=32,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2266	PVS-PAIR-001	lower=32,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	2267	PVS-PAIR-001	lower=32,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2272	PVS-PAIR-001	lower=32,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2276	PVS-PAIR-001	lower=32,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	2280	PVS-PAIR-001	lower=32,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2284	PVS-PAIR-001	lower=32,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2288	PVS-PAIR-001	lower=32,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2289	PVS-PAIR-001	lower=32,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2290	PVS-PAIR-001	lower=32,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	2291	PVS-PAIR-001	lower=32,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2293	PVS-PAIR-001	lower=32,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	2295	PVS-PAIR-001	lower=32,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	2297	PVS-PAIR-001	lower=32,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	2299	PVS-PAIR-001	lower=32,upper=37	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2302	PVS-PAIR-001	lower=32,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	2310	PVS-PAIR-001	lower=32,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	2311	PVS-PAIR-001	lower=32,upper=49	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2312	PVS-PAIR-001	lower=32,upper=50	fail	fail	bearing-J[Ns]			-
+pvs	pair	2313	PVS-PAIR-001	lower=32,upper=51	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	2314	PVS-PAIR-001	lower=32,upper=52	fail	fail	bearing-w[rad/s]			-
+pvs	pair	2315	PVS-PAIR-001	lower=32,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2317	PVS-PAIR-001	lower=32,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	2318	PVS-PAIR-001	lower=32,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	2320	PVS-PAIR-001	lower=32,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2323	PVS-PAIR-001	lower=32,upper=61	fail	fail	bearing-L[Nms]			-
+pvs	pair	2324	PVS-PAIR-001	lower=32,upper=62	fail	fail	bearing-L[Nms]			-
+pvs	pair	2332	PVS-PAIR-001	lower=32,upper=70	fail	fail	bearing-L[Nms]			-
+pvs	pair	2335	PVS-PAIR-001	lower=32,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2337	PVS-PAIR-001	lower=33,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2338	PVS-PAIR-001	lower=33,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	2339	PVS-PAIR-001	lower=33,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2340	PVS-PAIR-001	lower=33,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2345	PVS-PAIR-001	lower=33,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2349	PVS-PAIR-001	lower=33,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2353	PVS-PAIR-001	lower=33,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	2357	PVS-PAIR-001	lower=33,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2361	PVS-PAIR-001	lower=33,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2362	PVS-PAIR-001	lower=33,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2363	PVS-PAIR-001	lower=33,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2364	PVS-PAIR-001	lower=33,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2365	PVS-PAIR-001	lower=33,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	2367	PVS-PAIR-001	lower=33,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	2369	PVS-PAIR-001	lower=33,upper=34	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2372	PVS-PAIR-001	lower=33,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	2375	PVS-PAIR-001	lower=33,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	2376	PVS-PAIR-001	lower=33,upper=41	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2379	PVS-PAIR-001	lower=33,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	2380	PVS-PAIR-001	lower=33,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	2385	PVS-PAIR-001	lower=33,upper=50	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2386	PVS-PAIR-001	lower=33,upper=51	fail	fail	bearing-J[Ns]			-
+pvs	pair	2387	PVS-PAIR-001	lower=33,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	2388	PVS-PAIR-001	lower=33,upper=53	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2389	PVS-PAIR-001	lower=33,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	2390	PVS-PAIR-001	lower=33,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	2391	PVS-PAIR-001	lower=33,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	2393	PVS-PAIR-001	lower=33,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2396	PVS-PAIR-001	lower=33,upper=61	fail	fail	bearing-v[m/s]			-
+pvs	pair	2400	PVS-PAIR-001	lower=33,upper=65	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2405	PVS-PAIR-001	lower=33,upper=70	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2408	PVS-PAIR-001	lower=33,upper=73	fail	fail	bearing-L[Nms]			-
+pvs	pair	2463	PVS-PAIR-001	lower=34,upper=55	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	2472	PVS-PAIR-001	lower=34,upper=64	fail	fail	gravitational-release[W]			-
+pvs	pair	2479	PVS-PAIR-001	lower=34,upper=71	fail	fail	gravitational-release[W]			-
+pvs	pair	2483	PVS-PAIR-001	lower=35,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2484	PVS-PAIR-001	lower=35,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	2485	PVS-PAIR-001	lower=35,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	2486	PVS-PAIR-001	lower=35,upper=5	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2491	PVS-PAIR-001	lower=35,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2495	PVS-PAIR-001	lower=35,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	2499	PVS-PAIR-001	lower=35,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	2503	PVS-PAIR-001	lower=35,upper=22	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2507	PVS-PAIR-001	lower=35,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	2508	PVS-PAIR-001	lower=35,upper=27	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2509	PVS-PAIR-001	lower=35,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	2510	PVS-PAIR-001	lower=35,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2511	PVS-PAIR-001	lower=35,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	2512	PVS-PAIR-001	lower=35,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	2513	PVS-PAIR-001	lower=35,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	2514	PVS-PAIR-001	lower=35,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	2525	PVS-PAIR-001	lower=35,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	2528	PVS-PAIR-001	lower=35,upper=47	pass	fail	gravitational-release[W]			-
+pvs	pair	2531	PVS-PAIR-001	lower=35,upper=50	fail	fail	bearing-J[Ns]			-
+pvs	pair	2534	PVS-PAIR-001	lower=35,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	2535	PVS-PAIR-001	lower=35,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	2536	PVS-PAIR-001	lower=35,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	2537	PVS-PAIR-001	lower=35,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	2542	PVS-PAIR-001	lower=35,upper=61	fail	fail	bearing-v[m/s]			-
+pvs	pair	2543	PVS-PAIR-001	lower=35,upper=62	fail	fail	bearing-v[m/s]			-
+pvs	pair	2547	PVS-PAIR-001	lower=35,upper=66	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2554	PVS-PAIR-001	lower=35,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2556	PVS-PAIR-001	lower=36,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	2557	PVS-PAIR-001	lower=36,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	2558	PVS-PAIR-001	lower=36,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	2559	PVS-PAIR-001	lower=36,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	2564	PVS-PAIR-001	lower=36,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	2568	PVS-PAIR-001	lower=36,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	2569	PVS-PAIR-001	lower=36,upper=15	fail	fail	bearing-L[Nms]			-
+pvs	pair	2572	PVS-PAIR-001	lower=36,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	2575	PVS-PAIR-001	lower=36,upper=21	fail	fail	bearing-L[Nms]			-
+pvs	pair	2576	PVS-PAIR-001	lower=36,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	2580	PVS-PAIR-001	lower=36,upper=26	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2581	PVS-PAIR-001	lower=36,upper=27	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2583	PVS-PAIR-001	lower=36,upper=29	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	2584	PVS-PAIR-001	lower=36,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	2585	PVS-PAIR-001	lower=36,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	2586	PVS-PAIR-001	lower=36,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	2587	PVS-PAIR-001	lower=36,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	2594	PVS-PAIR-001	lower=36,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	2604	PVS-PAIR-001	lower=36,upper=50	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2605	PVS-PAIR-001	lower=36,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2606	PVS-PAIR-001	lower=36,upper=52	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	2607	PVS-PAIR-001	lower=36,upper=53	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2608	PVS-PAIR-001	lower=36,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	2609	PVS-PAIR-001	lower=36,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	2610	PVS-PAIR-001	lower=36,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	2623	PVS-PAIR-001	lower=36,upper=69	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2675	PVS-PAIR-001	lower=37,upper=48	pass	fail	final-penetration[m]			-
+pvs	pair	2682	PVS-PAIR-001	lower=37,upper=55	fail	fail	initial-bearing			-
+pvs	pair	2691	PVS-PAIR-001	lower=37,upper=64	fail	fail	gravitational-release[W]			-
+pvs	pair	2698	PVS-PAIR-001	lower=37,upper=71	fail	fail	gravitational-release[W]			-
+pvs	pair	2757	PVS-PAIR-001	lower=38,upper=57	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	2764	PVS-PAIR-001	lower=38,upper=64	fail	fail	gravitational-release[W]			-
+pvs	pair	2771	PVS-PAIR-001	lower=38,upper=71	fail	fail	gravitational-release[W]			-
+pvs	pair	2775	PVS-PAIR-001	lower=39,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	2776	PVS-PAIR-001	lower=39,upper=3	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2777	PVS-PAIR-001	lower=39,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	2778	PVS-PAIR-001	lower=39,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	2783	PVS-PAIR-001	lower=39,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	2787	PVS-PAIR-001	lower=39,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	2791	PVS-PAIR-001	lower=39,upper=18	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2795	PVS-PAIR-001	lower=39,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	2799	PVS-PAIR-001	lower=39,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	2800	PVS-PAIR-001	lower=39,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2801	PVS-PAIR-001	lower=39,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	2802	PVS-PAIR-001	lower=39,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	2803	PVS-PAIR-001	lower=39,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	2804	PVS-PAIR-001	lower=39,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	2805	PVS-PAIR-001	lower=39,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	2806	PVS-PAIR-001	lower=39,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	2808	PVS-PAIR-001	lower=39,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	2816	PVS-PAIR-001	lower=39,upper=43	pass	fail	gravitational-release[W]			-
+pvs	pair	2821	PVS-PAIR-001	lower=39,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	2825	PVS-PAIR-001	lower=39,upper=52	fail	fail	bearing-w[rad/s]			-
+pvs	pair	2826	PVS-PAIR-001	lower=39,upper=53	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2828	PVS-PAIR-001	lower=39,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	2829	PVS-PAIR-001	lower=39,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	2831	PVS-PAIR-001	lower=39,upper=58	fail	fail	bearing-v[m/s]			-
+pvs	pair	2835	PVS-PAIR-001	lower=39,upper=62	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2838	PVS-PAIR-001	lower=39,upper=65	fail	fail	bearing-v[m/s]			-
+pvs	pair	2850	PVS-PAIR-001	lower=40,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	2851	PVS-PAIR-001	lower=40,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	2860	PVS-PAIR-001	lower=40,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	2868	PVS-PAIR-001	lower=40,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	2872	PVS-PAIR-001	lower=40,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	2873	PVS-PAIR-001	lower=40,upper=27	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	2874	PVS-PAIR-001	lower=40,upper=28	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2875	PVS-PAIR-001	lower=40,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	2876	PVS-PAIR-001	lower=40,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	2877	PVS-PAIR-001	lower=40,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	2878	PVS-PAIR-001	lower=40,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	2879	PVS-PAIR-001	lower=40,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	2882	PVS-PAIR-001	lower=40,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	2897	PVS-PAIR-001	lower=40,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2898	PVS-PAIR-001	lower=40,upper=52	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	2899	PVS-PAIR-001	lower=40,upper=53	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2901	PVS-PAIR-001	lower=40,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	2902	PVS-PAIR-001	lower=40,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	2904	PVS-PAIR-001	lower=40,upper=58	fail	fail	bearing-v[m/s]			-
+pvs	pair	2907	PVS-PAIR-001	lower=40,upper=61	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	2908	PVS-PAIR-001	lower=40,upper=62	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	2976	PVS-PAIR-001	lower=41,upper=57	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	2983	PVS-PAIR-001	lower=41,upper=64	fail	fail	gravitational-release[W]			-
+pvs	pair	2990	PVS-PAIR-001	lower=41,upper=71	fail	fail	gravitational-release[W]			-
+pvs	pair	3046	PVS-PAIR-001	lower=42,upper=54	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	3051	PVS-PAIR-001	lower=42,upper=59	fail	fail	gravitational-release[W]			-
+pvs	pair	3064	PVS-PAIR-001	lower=42,upper=72	fail	fail	gravitational-release[W]			-
+pvs	pair	3067	PVS-PAIR-001	lower=43,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3068	PVS-PAIR-001	lower=43,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3069	PVS-PAIR-001	lower=43,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	3070	PVS-PAIR-001	lower=43,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	3075	PVS-PAIR-001	lower=43,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3079	PVS-PAIR-001	lower=43,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	3080	PVS-PAIR-001	lower=43,upper=15	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3083	PVS-PAIR-001	lower=43,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3086	PVS-PAIR-001	lower=43,upper=21	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3087	PVS-PAIR-001	lower=43,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	3091	PVS-PAIR-001	lower=43,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3092	PVS-PAIR-001	lower=43,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	3093	PVS-PAIR-001	lower=43,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	3094	PVS-PAIR-001	lower=43,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3095	PVS-PAIR-001	lower=43,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	3096	PVS-PAIR-001	lower=43,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	3097	PVS-PAIR-001	lower=43,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	3098	PVS-PAIR-001	lower=43,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	3100	PVS-PAIR-001	lower=43,upper=35	pass	fail	gravitational-release[W]			-
+pvs	pair	3101	PVS-PAIR-001	lower=43,upper=36	pass	fail	final-penetration[m]			-
+pvs	pair	3103	PVS-PAIR-001	lower=43,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	3105	PVS-PAIR-001	lower=43,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	3106	PVS-PAIR-001	lower=43,upper=41	fail	fail	bearing-L[Nms]|bearing-angle[rad]|bearing-w[rad/s]			-
+pvs	pair	3107	PVS-PAIR-001	lower=43,upper=42	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3115	PVS-PAIR-001	lower=43,upper=50	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3116	PVS-PAIR-001	lower=43,upper=51	fail	fail	bearing-L[Nms]			-
+pvs	pair	3118	PVS-PAIR-001	lower=43,upper=53	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3119	PVS-PAIR-001	lower=43,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	3120	PVS-PAIR-001	lower=43,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	3121	PVS-PAIR-001	lower=43,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	3126	PVS-PAIR-001	lower=43,upper=61	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3127	PVS-PAIR-001	lower=43,upper=62	fail	fail	bearing-L[Nms]			-
+pvs	pair	3131	PVS-PAIR-001	lower=43,upper=66	fail	fail	bearing-L[Nms]			-
+pvs	pair	3133	PVS-PAIR-001	lower=43,upper=68	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3134	PVS-PAIR-001	lower=43,upper=69	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3140	PVS-PAIR-001	lower=44,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3141	PVS-PAIR-001	lower=44,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3142	PVS-PAIR-001	lower=44,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	3148	PVS-PAIR-001	lower=44,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3152	PVS-PAIR-001	lower=44,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	3155	PVS-PAIR-001	lower=44,upper=17	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3156	PVS-PAIR-001	lower=44,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3161	PVS-PAIR-001	lower=44,upper=23	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3164	PVS-PAIR-001	lower=44,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	3165	PVS-PAIR-001	lower=44,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	3166	PVS-PAIR-001	lower=44,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3167	PVS-PAIR-001	lower=44,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	3168	PVS-PAIR-001	lower=44,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	3169	PVS-PAIR-001	lower=44,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	3170	PVS-PAIR-001	lower=44,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	3171	PVS-PAIR-001	lower=44,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	3175	PVS-PAIR-001	lower=44,upper=37	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3184	PVS-PAIR-001	lower=44,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3186	PVS-PAIR-001	lower=44,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	3189	PVS-PAIR-001	lower=44,upper=51	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	3190	PVS-PAIR-001	lower=44,upper=52	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3191	PVS-PAIR-001	lower=44,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	3193	PVS-PAIR-001	lower=44,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	3194	PVS-PAIR-001	lower=44,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	3199	PVS-PAIR-001	lower=44,upper=61	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3203	PVS-PAIR-001	lower=44,upper=65	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3204	PVS-PAIR-001	lower=44,upper=66	fail	fail	bearing-L[Nms]			-
+pvs	pair	3211	PVS-PAIR-001	lower=44,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3265	PVS-PAIR-001	lower=45,upper=54	fail	fail	initial-bearing			-
+pvs	pair	3270	PVS-PAIR-001	lower=45,upper=59	fail	fail	gravitational-release[W]			-
+pvs	pair	3283	PVS-PAIR-001	lower=45,upper=72	fail	fail	gravitational-release[W]			-
+pvs	pair	3331	PVS-PAIR-001	lower=46,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	3338	PVS-PAIR-001	lower=46,upper=54	fail	fail	final-penetration[m]			-
+pvs	pair	3340	PVS-PAIR-001	lower=46,upper=56	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	3343	PVS-PAIR-001	lower=46,upper=59	fail	fail	gravitational-release[W]			-
+pvs	pair	3356	PVS-PAIR-001	lower=46,upper=72	fail	fail	gravitational-release[W]			-
+pvs	pair	3359	PVS-PAIR-001	lower=47,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	3360	PVS-PAIR-001	lower=47,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	3361	PVS-PAIR-001	lower=47,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	3362	PVS-PAIR-001	lower=47,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3367	PVS-PAIR-001	lower=47,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	3368	PVS-PAIR-001	lower=47,upper=11	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3371	PVS-PAIR-001	lower=47,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	3375	PVS-PAIR-001	lower=47,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	3379	PVS-PAIR-001	lower=47,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3382	PVS-PAIR-001	lower=47,upper=25	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3383	PVS-PAIR-001	lower=47,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	3384	PVS-PAIR-001	lower=47,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	3385	PVS-PAIR-001	lower=47,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3386	PVS-PAIR-001	lower=47,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	3387	PVS-PAIR-001	lower=47,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	3388	PVS-PAIR-001	lower=47,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	3389	PVS-PAIR-001	lower=47,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	3390	PVS-PAIR-001	lower=47,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	3392	PVS-PAIR-001	lower=47,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	3393	PVS-PAIR-001	lower=47,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	3394	PVS-PAIR-001	lower=47,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	3396	PVS-PAIR-001	lower=47,upper=39	fail	fail	gravitational-release[W]			-
+pvs	pair	3400	PVS-PAIR-001	lower=47,upper=43	pass	fail	final-penetration[m]			-
+pvs	pair	3409	PVS-PAIR-001	lower=47,upper=52	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3410	PVS-PAIR-001	lower=47,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	3412	PVS-PAIR-001	lower=47,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	3413	PVS-PAIR-001	lower=47,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	3415	PVS-PAIR-001	lower=47,upper=58	fail	fail	bearing-L[Nms]			-
+pvs	pair	3418	PVS-PAIR-001	lower=47,upper=61	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3430	PVS-PAIR-001	lower=47,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3432	PVS-PAIR-001	lower=48,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3433	PVS-PAIR-001	lower=48,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	3434	PVS-PAIR-001	lower=48,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3435	PVS-PAIR-001	lower=48,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3440	PVS-PAIR-001	lower=48,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3443	PVS-PAIR-001	lower=48,upper=13	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3444	PVS-PAIR-001	lower=48,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3448	PVS-PAIR-001	lower=48,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	3449	PVS-PAIR-001	lower=48,upper=19	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3452	PVS-PAIR-001	lower=48,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3456	PVS-PAIR-001	lower=48,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	3457	PVS-PAIR-001	lower=48,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	3458	PVS-PAIR-001	lower=48,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	3459	PVS-PAIR-001	lower=48,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3460	PVS-PAIR-001	lower=48,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	3461	PVS-PAIR-001	lower=48,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	3462	PVS-PAIR-001	lower=48,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	3463	PVS-PAIR-001	lower=48,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	3465	PVS-PAIR-001	lower=48,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	3467	PVS-PAIR-001	lower=48,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	3468	PVS-PAIR-001	lower=48,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	3472	PVS-PAIR-001	lower=48,upper=42	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3474	PVS-PAIR-001	lower=48,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	3481	PVS-PAIR-001	lower=48,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	3482	PVS-PAIR-001	lower=48,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	3483	PVS-PAIR-001	lower=48,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	3484	PVS-PAIR-001	lower=48,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	3485	PVS-PAIR-001	lower=48,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	3486	PVS-PAIR-001	lower=48,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	3495	PVS-PAIR-001	lower=48,upper=65	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3498	PVS-PAIR-001	lower=48,upper=68	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3499	PVS-PAIR-001	lower=48,upper=69	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3503	PVS-PAIR-001	lower=48,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3550	PVS-PAIR-001	lower=49,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	3557	PVS-PAIR-001	lower=49,upper=54	fail	fail	final-penetration[m]			-
+pvs	pair	3559	PVS-PAIR-001	lower=49,upper=56	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	3562	PVS-PAIR-001	lower=49,upper=59	fail	fail	gravitational-release[W]			-
+pvs	pair	3575	PVS-PAIR-001	lower=49,upper=72	fail	fail	gravitational-release[W]			-
+pvs	pair	3583	PVS-PAIR-001	lower=50,upper=7	pass	fail	final-penetration[m]|initial-bearing			-
+pvs	pair	3600	PVS-PAIR-001	lower=50,upper=24	pass	fail	final-penetration[m]|initial-bearing			-
+pvs	pair	3616	PVS-PAIR-001	lower=50,upper=40	pass	fail	final-penetration[m]			-
+pvs	pair	3623	PVS-PAIR-001	lower=50,upper=47	fail	fail	initial-bearing			-
+pvs	pair	3624	PVS-PAIR-001	lower=50,upper=48	fail	fail	initial-bearing			-
+pvs	pair	3633	PVS-PAIR-001	lower=50,upper=57	fail	fail	final-penetration[m]			-
+pvs	pair	3655	PVS-PAIR-001	lower=51,upper=6	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	3661	PVS-PAIR-001	lower=51,upper=12	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	3684	PVS-PAIR-001	lower=51,upper=35	pass	fail	initial-bearing			-
+pvs	pair	3685	PVS-PAIR-001	lower=51,upper=36	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	3696	PVS-PAIR-001	lower=51,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	3697	PVS-PAIR-001	lower=51,upper=48	pass	fail	final-penetration[m]			-
+pvs	pair	3731	PVS-PAIR-001	lower=52,upper=9	pass	fail	final-penetration[m]|initial-bearing			-
+pvs	pair	3742	PVS-PAIR-001	lower=52,upper=20	pass	fail	final-penetration[m]|initial-bearing			-
+pvs	pair	3757	PVS-PAIR-001	lower=52,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	3765	PVS-PAIR-001	lower=52,upper=43	fail	fail	initial-bearing			-
+pvs	pair	3766	PVS-PAIR-001	lower=52,upper=44	pass	fail	initial-bearing			-
+pvs	pair	3803	PVS-PAIR-001	lower=53,upper=8	fail	fail	initial-bearing			-
+pvs	pair	3811	PVS-PAIR-001	lower=53,upper=16	fail	fail	initial-bearing			-
+pvs	pair	3834	PVS-PAIR-001	lower=53,upper=39	fail	fail	initial-bearing			-
+pvs	pair	3835	PVS-PAIR-001	lower=53,upper=40	fail	fail	initial-bearing	loaded-surface[m]		-
+pvs	pair	3838	PVS-PAIR-001	lower=53,upper=43	pass	fail	final-penetration[m]			-
+pvs	pair	3869	PVS-PAIR-001	lower=54,upper=1	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3870	PVS-PAIR-001	lower=54,upper=2	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	3871	PVS-PAIR-001	lower=54,upper=3	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	3872	PVS-PAIR-001	lower=54,upper=4	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	3873	PVS-PAIR-001	lower=54,upper=5	fail	fail	bearing-J[Ns]			-
+pvs	pair	3878	PVS-PAIR-001	lower=54,upper=10	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	3882	PVS-PAIR-001	lower=54,upper=14	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	3885	PVS-PAIR-001	lower=54,upper=17	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3886	PVS-PAIR-001	lower=54,upper=18	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	3890	PVS-PAIR-001	lower=54,upper=22	fail	fail	bearing-J[Ns]			-
+pvs	pair	3891	PVS-PAIR-001	lower=54,upper=23	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3894	PVS-PAIR-001	lower=54,upper=26	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	3895	PVS-PAIR-001	lower=54,upper=27	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	3896	PVS-PAIR-001	lower=54,upper=28	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3901	PVS-PAIR-001	lower=54,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	3902	PVS-PAIR-001	lower=54,upper=34	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3903	PVS-PAIR-001	lower=54,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	3905	PVS-PAIR-001	lower=54,upper=37	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3906	PVS-PAIR-001	lower=54,upper=38	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3909	PVS-PAIR-001	lower=54,upper=41	fail	fail	bearing-v[m/s]			-
+pvs	pair	3913	PVS-PAIR-001	lower=54,upper=45	fail	fail	bearing-v[m/s]			-
+pvs	pair	3914	PVS-PAIR-001	lower=54,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3917	PVS-PAIR-001	lower=54,upper=49	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3928	PVS-PAIR-001	lower=54,upper=60	fail	fail	bearing-v[m/s]			-
+pvs	pair	3931	PVS-PAIR-001	lower=54,upper=63	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3933	PVS-PAIR-001	lower=54,upper=65	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3944	PVS-PAIR-001	lower=55,upper=3	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	3945	PVS-PAIR-001	lower=55,upper=4	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3946	PVS-PAIR-001	lower=55,upper=5	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	3954	PVS-PAIR-001	lower=55,upper=13	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3955	PVS-PAIR-001	lower=55,upper=14	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3959	PVS-PAIR-001	lower=55,upper=18	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	3960	PVS-PAIR-001	lower=55,upper=19	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	3963	PVS-PAIR-001	lower=55,upper=22	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	3967	PVS-PAIR-001	lower=55,upper=26	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	3968	PVS-PAIR-001	lower=55,upper=27	fail	fail	bearing-J[Ns]			-
+pvs	pair	3969	PVS-PAIR-001	lower=55,upper=28	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3970	PVS-PAIR-001	lower=55,upper=29	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	3975	PVS-PAIR-001	lower=55,upper=34	fail	fail	bearing-v[m/s]			-
+pvs	pair	3978	PVS-PAIR-001	lower=55,upper=37	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3979	PVS-PAIR-001	lower=55,upper=38	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3982	PVS-PAIR-001	lower=55,upper=41	fail	fail	bearing-v[m/s]			-
+pvs	pair	3983	PVS-PAIR-001	lower=55,upper=42	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3986	PVS-PAIR-001	lower=55,upper=45	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3987	PVS-PAIR-001	lower=55,upper=46	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3988	PVS-PAIR-001	lower=55,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	3990	PVS-PAIR-001	lower=55,upper=49	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	3996	PVS-PAIR-001	lower=55,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4003	PVS-PAIR-001	lower=55,upper=62	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4008	PVS-PAIR-001	lower=55,upper=67	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4014	PVS-PAIR-001	lower=55,upper=73	fail	fail	bearing-w[rad/s]			-
+pvs	pair	4015	PVS-PAIR-001	lower=56,upper=1	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4017	PVS-PAIR-001	lower=56,upper=3	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4018	PVS-PAIR-001	lower=56,upper=4	fail	fail	bearing-J[Ns]			-
+pvs	pair	4019	PVS-PAIR-001	lower=56,upper=5	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4027	PVS-PAIR-001	lower=56,upper=13	fail	fail	bearing-v[m/s]			-
+pvs	pair	4028	PVS-PAIR-001	lower=56,upper=14	fail	fail	bearing-J[Ns]			-
+pvs	pair	4029	PVS-PAIR-001	lower=56,upper=15	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4032	PVS-PAIR-001	lower=56,upper=18	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4033	PVS-PAIR-001	lower=56,upper=19	fail	fail	bearing-v[m/s]			-
+pvs	pair	4035	PVS-PAIR-001	lower=56,upper=21	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4036	PVS-PAIR-001	lower=56,upper=22	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4040	PVS-PAIR-001	lower=56,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	4041	PVS-PAIR-001	lower=56,upper=27	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4042	PVS-PAIR-001	lower=56,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	4048	PVS-PAIR-001	lower=56,upper=34	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4051	PVS-PAIR-001	lower=56,upper=37	fail	fail	bearing-v[m/s]			-
+pvs	pair	4055	PVS-PAIR-001	lower=56,upper=41	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4056	PVS-PAIR-001	lower=56,upper=42	fail	fail	bearing-v[m/s]			-
+pvs	pair	4059	PVS-PAIR-001	lower=56,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	4060	PVS-PAIR-001	lower=56,upper=46	fail	fail	bearing-v[m/s]			-
+pvs	pair	4063	PVS-PAIR-001	lower=56,upper=49	fail	fail	bearing-v[m/s]			-
+pvs	pair	4070	PVS-PAIR-001	lower=56,upper=56	fail	fail	final-penetration[m]			-
+pvs	pair	4072	PVS-PAIR-001	lower=56,upper=58	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	4076	PVS-PAIR-001	lower=56,upper=62	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4078	PVS-PAIR-001	lower=56,upper=64	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4083	PVS-PAIR-001	lower=56,upper=69	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4086	PVS-PAIR-001	lower=56,upper=72	fail	fail	bearing-v[m/s]			-
+pvs	pair	4088	PVS-PAIR-001	lower=57,upper=1	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4089	PVS-PAIR-001	lower=57,upper=2	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4091	PVS-PAIR-001	lower=57,upper=4	fail	fail	bearing-J[Ns]			-
+pvs	pair	4092	PVS-PAIR-001	lower=57,upper=5	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	4097	PVS-PAIR-001	lower=57,upper=10	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4100	PVS-PAIR-001	lower=57,upper=13	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4101	PVS-PAIR-001	lower=57,upper=14	fail	fail	bearing-J[Ns]			-
+pvs	pair	4102	PVS-PAIR-001	lower=57,upper=15	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4106	PVS-PAIR-001	lower=57,upper=19	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4108	PVS-PAIR-001	lower=57,upper=21	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4109	PVS-PAIR-001	lower=57,upper=22	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	4113	PVS-PAIR-001	lower=57,upper=26	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4115	PVS-PAIR-001	lower=57,upper=28	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	4116	PVS-PAIR-001	lower=57,upper=29	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4121	PVS-PAIR-001	lower=57,upper=34	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4124	PVS-PAIR-001	lower=57,upper=37	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4125	PVS-PAIR-001	lower=57,upper=38	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4128	PVS-PAIR-001	lower=57,upper=41	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4129	PVS-PAIR-001	lower=57,upper=42	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4132	PVS-PAIR-001	lower=57,upper=45	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4133	PVS-PAIR-001	lower=57,upper=46	fail	fail	bearing-v[m/s]			-
+pvs	pair	4136	PVS-PAIR-001	lower=57,upper=49	fail	fail	bearing-v[m/s]			-
+pvs	pair	4141	PVS-PAIR-001	lower=57,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	4142	PVS-PAIR-001	lower=57,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4143	PVS-PAIR-001	lower=57,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4145	PVS-PAIR-001	lower=57,upper=58	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4150	PVS-PAIR-001	lower=57,upper=63	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4151	PVS-PAIR-001	lower=57,upper=64	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4152	PVS-PAIR-001	lower=57,upper=65	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4155	PVS-PAIR-001	lower=57,upper=68	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4157	PVS-PAIR-001	lower=57,upper=70	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	4158	PVS-PAIR-001	lower=57,upper=71	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4162	PVS-PAIR-001	lower=58,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	4165	PVS-PAIR-001	lower=58,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4170	PVS-PAIR-001	lower=58,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	4177	PVS-PAIR-001	lower=58,upper=17	fail	fail	bearing-v[m/s]			-
+pvs	pair	4182	PVS-PAIR-001	lower=58,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4183	PVS-PAIR-001	lower=58,upper=23	fail	fail	bearing-v[m/s]			-
+pvs	pair	4186	PVS-PAIR-001	lower=58,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4187	PVS-PAIR-001	lower=58,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4188	PVS-PAIR-001	lower=58,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	4189	PVS-PAIR-001	lower=58,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4190	PVS-PAIR-001	lower=58,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4191	PVS-PAIR-001	lower=58,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4192	PVS-PAIR-001	lower=58,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4193	PVS-PAIR-001	lower=58,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4195	PVS-PAIR-001	lower=58,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	4203	PVS-PAIR-001	lower=58,upper=43	pass	fail	final-penetration[m]			-
+pvs	pair	4205	PVS-PAIR-001	lower=58,upper=45	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4210	PVS-PAIR-001	lower=58,upper=50	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4212	PVS-PAIR-001	lower=58,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	4214	PVS-PAIR-001	lower=58,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	4215	PVS-PAIR-001	lower=58,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4216	PVS-PAIR-001	lower=58,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4234	PVS-PAIR-001	lower=59,upper=1	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4235	PVS-PAIR-001	lower=59,upper=2	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4236	PVS-PAIR-001	lower=59,upper=3	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4237	PVS-PAIR-001	lower=59,upper=4	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4238	PVS-PAIR-001	lower=59,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4243	PVS-PAIR-001	lower=59,upper=10	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4244	PVS-PAIR-001	lower=59,upper=11	fail	fail	bearing-L[Nms]			-
+pvs	pair	4247	PVS-PAIR-001	lower=59,upper=14	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4251	PVS-PAIR-001	lower=59,upper=18	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4255	PVS-PAIR-001	lower=59,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4258	PVS-PAIR-001	lower=59,upper=25	fail	fail	bearing-L[Nms]			-
+pvs	pair	4259	PVS-PAIR-001	lower=59,upper=26	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	4260	PVS-PAIR-001	lower=59,upper=27	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4261	PVS-PAIR-001	lower=59,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	4262	PVS-PAIR-001	lower=59,upper=29	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4263	PVS-PAIR-001	lower=59,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4264	PVS-PAIR-001	lower=59,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4265	PVS-PAIR-001	lower=59,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4266	PVS-PAIR-001	lower=59,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4268	PVS-PAIR-001	lower=59,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	4271	PVS-PAIR-001	lower=59,upper=38	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4274	PVS-PAIR-001	lower=59,upper=41	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4275	PVS-PAIR-001	lower=59,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	4277	PVS-PAIR-001	lower=59,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	4279	PVS-PAIR-001	lower=59,upper=46	fail	fail	bearing-L[Nms]			-
+pvs	pair	4282	PVS-PAIR-001	lower=59,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	4285	PVS-PAIR-001	lower=59,upper=52	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4287	PVS-PAIR-001	lower=59,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	4288	PVS-PAIR-001	lower=59,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4289	PVS-PAIR-001	lower=59,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4291	PVS-PAIR-001	lower=59,upper=58	fail	fail	bearing-v[m/s]			-
+pvs	pair	4294	PVS-PAIR-001	lower=59,upper=61	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	4295	PVS-PAIR-001	lower=59,upper=62	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4301	PVS-PAIR-001	lower=59,upper=68	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4304	PVS-PAIR-001	lower=59,upper=71	fail	fail	bearing-L[Nms]			-
+pvs	pair	4306	PVS-PAIR-001	lower=59,upper=73	fail	fail	bearing-v[m/s]			-
+pvs	pair	4308	PVS-PAIR-001	lower=60,upper=2	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4309	PVS-PAIR-001	lower=60,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	4310	PVS-PAIR-001	lower=60,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	4311	PVS-PAIR-001	lower=60,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	4316	PVS-PAIR-001	lower=60,upper=10	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4320	PVS-PAIR-001	lower=60,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	4324	PVS-PAIR-001	lower=60,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	4328	PVS-PAIR-001	lower=60,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	4332	PVS-PAIR-001	lower=60,upper=26	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4333	PVS-PAIR-001	lower=60,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	4334	PVS-PAIR-001	lower=60,upper=28	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4336	PVS-PAIR-001	lower=60,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4337	PVS-PAIR-001	lower=60,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4338	PVS-PAIR-001	lower=60,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4339	PVS-PAIR-001	lower=60,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4343	PVS-PAIR-001	lower=60,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	4347	PVS-PAIR-001	lower=60,upper=41	fail	fail	bearing-v[m/s]			-
+pvs	pair	4350	PVS-PAIR-001	lower=60,upper=44	pass	fail	gravitational-release[W]			-
+pvs	pair	4351	PVS-PAIR-001	lower=60,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	4356	PVS-PAIR-001	lower=60,upper=50	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4358	PVS-PAIR-001	lower=60,upper=52	fail	fail	bearing-J[Ns]			-
+pvs	pair	4360	PVS-PAIR-001	lower=60,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	4361	PVS-PAIR-001	lower=60,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4362	PVS-PAIR-001	lower=60,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4364	PVS-PAIR-001	lower=60,upper=58	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4367	PVS-PAIR-001	lower=60,upper=61	fail	fail	bearing-v[m/s]			-
+pvs	pair	4368	PVS-PAIR-001	lower=60,upper=62	fail	fail	bearing-v[m/s]			-
+pvs	pair	4371	PVS-PAIR-001	lower=60,upper=65	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4372	PVS-PAIR-001	lower=60,upper=66	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4375	PVS-PAIR-001	lower=60,upper=69	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4376	PVS-PAIR-001	lower=60,upper=70	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4381	PVS-PAIR-001	lower=61,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4389	PVS-PAIR-001	lower=61,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4406	PVS-PAIR-001	lower=61,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	4407	PVS-PAIR-001	lower=61,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4409	PVS-PAIR-001	lower=61,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4410	PVS-PAIR-001	lower=61,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4411	PVS-PAIR-001	lower=61,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4412	PVS-PAIR-001	lower=61,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4417	PVS-PAIR-001	lower=61,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	4420	PVS-PAIR-001	lower=61,upper=41	fail	fail	bearing-L[Nms]			-
+pvs	pair	4425	PVS-PAIR-001	lower=61,upper=46	fail	fail	bearing-L[Nms]			-
+pvs	pair	4431	PVS-PAIR-001	lower=61,upper=52	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4433	PVS-PAIR-001	lower=61,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	4434	PVS-PAIR-001	lower=61,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4435	PVS-PAIR-001	lower=61,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4454	PVS-PAIR-001	lower=62,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	4455	PVS-PAIR-001	lower=62,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4456	PVS-PAIR-001	lower=62,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	4457	PVS-PAIR-001	lower=62,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4462	PVS-PAIR-001	lower=62,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	4465	PVS-PAIR-001	lower=62,upper=13	fail	fail	bearing-v[m/s]			-
+pvs	pair	4466	PVS-PAIR-001	lower=62,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	4470	PVS-PAIR-001	lower=62,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4471	PVS-PAIR-001	lower=62,upper=19	fail	fail	bearing-v[m/s]			-
+pvs	pair	4474	PVS-PAIR-001	lower=62,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4478	PVS-PAIR-001	lower=62,upper=26	fail	fail	bearing-L[Nms]			-
+pvs	pair	4479	PVS-PAIR-001	lower=62,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4480	PVS-PAIR-001	lower=62,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4481	PVS-PAIR-001	lower=62,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4482	PVS-PAIR-001	lower=62,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4483	PVS-PAIR-001	lower=62,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4484	PVS-PAIR-001	lower=62,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4485	PVS-PAIR-001	lower=62,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4493	PVS-PAIR-001	lower=62,upper=41	fail	fail	bearing-L[Nms]			-
+pvs	pair	4494	PVS-PAIR-001	lower=62,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	4495	PVS-PAIR-001	lower=62,upper=43	pass	fail	final-penetration[m]			-
+pvs	pair	4497	PVS-PAIR-001	lower=62,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	4499	PVS-PAIR-001	lower=62,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	4501	PVS-PAIR-001	lower=62,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	4503	PVS-PAIR-001	lower=62,upper=51	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4504	PVS-PAIR-001	lower=62,upper=52	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4505	PVS-PAIR-001	lower=62,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4507	PVS-PAIR-001	lower=62,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4508	PVS-PAIR-001	lower=62,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4518	PVS-PAIR-001	lower=62,upper=66	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4522	PVS-PAIR-001	lower=62,upper=70	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4527	PVS-PAIR-001	lower=63,upper=2	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	4529	PVS-PAIR-001	lower=63,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4535	PVS-PAIR-001	lower=63,upper=10	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	4539	PVS-PAIR-001	lower=63,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4551	PVS-PAIR-001	lower=63,upper=26	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	4553	PVS-PAIR-001	lower=63,upper=28	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4555	PVS-PAIR-001	lower=63,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4556	PVS-PAIR-001	lower=63,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4557	PVS-PAIR-001	lower=63,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4558	PVS-PAIR-001	lower=63,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4562	PVS-PAIR-001	lower=63,upper=37	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4567	PVS-PAIR-001	lower=63,upper=42	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4568	PVS-PAIR-001	lower=63,upper=43	pass	fail	final-penetration[m]			-
+pvs	pair	4573	PVS-PAIR-001	lower=63,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	4576	PVS-PAIR-001	lower=63,upper=51	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4580	PVS-PAIR-001	lower=63,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4581	PVS-PAIR-001	lower=63,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4586	PVS-PAIR-001	lower=63,upper=61	fail	fail	bearing-v[m/s]			-
+pvs	pair	4592	PVS-PAIR-001	lower=63,upper=67	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4595	PVS-PAIR-001	lower=63,upper=70	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4600	PVS-PAIR-001	lower=64,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	4601	PVS-PAIR-001	lower=64,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4602	PVS-PAIR-001	lower=64,upper=4	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4603	PVS-PAIR-001	lower=64,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4608	PVS-PAIR-001	lower=64,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	4612	PVS-PAIR-001	lower=64,upper=14	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4616	PVS-PAIR-001	lower=64,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4620	PVS-PAIR-001	lower=64,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4624	PVS-PAIR-001	lower=64,upper=26	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4625	PVS-PAIR-001	lower=64,upper=27	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4626	PVS-PAIR-001	lower=64,upper=28	fail	fail	bearing-v[m/s]			-
+pvs	pair	4627	PVS-PAIR-001	lower=64,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	4628	PVS-PAIR-001	lower=64,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4629	PVS-PAIR-001	lower=64,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4630	PVS-PAIR-001	lower=64,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4631	PVS-PAIR-001	lower=64,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4636	PVS-PAIR-001	lower=64,upper=38	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4646	PVS-PAIR-001	lower=64,upper=48	pass	fail	gravitational-release[W]			-
+pvs	pair	4647	PVS-PAIR-001	lower=64,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	4653	PVS-PAIR-001	lower=64,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4654	PVS-PAIR-001	lower=64,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4656	PVS-PAIR-001	lower=64,upper=58	fail	fail	bearing-v[m/s]			-
+pvs	pair	4659	PVS-PAIR-001	lower=64,upper=61	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4660	PVS-PAIR-001	lower=64,upper=62	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4664	PVS-PAIR-001	lower=64,upper=66	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4665	PVS-PAIR-001	lower=64,upper=67	fail	fail	bearing-L[Nms]			-
+pvs	pair	4672	PVS-PAIR-001	lower=65,upper=1	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4673	PVS-PAIR-001	lower=65,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4674	PVS-PAIR-001	lower=65,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	4675	PVS-PAIR-001	lower=65,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4676	PVS-PAIR-001	lower=65,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	4681	PVS-PAIR-001	lower=65,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4685	PVS-PAIR-001	lower=65,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4689	PVS-PAIR-001	lower=65,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	4693	PVS-PAIR-001	lower=65,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	4697	PVS-PAIR-001	lower=65,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4698	PVS-PAIR-001	lower=65,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4699	PVS-PAIR-001	lower=65,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	4700	PVS-PAIR-001	lower=65,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4701	PVS-PAIR-001	lower=65,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4702	PVS-PAIR-001	lower=65,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4703	PVS-PAIR-001	lower=65,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4704	PVS-PAIR-001	lower=65,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4705	PVS-PAIR-001	lower=65,upper=34	fail	fail	bearing-L[Nms]			-
+pvs	pair	4706	PVS-PAIR-001	lower=65,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	4708	PVS-PAIR-001	lower=65,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	4713	PVS-PAIR-001	lower=65,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	4720	PVS-PAIR-001	lower=65,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	4721	PVS-PAIR-001	lower=65,upper=50	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4723	PVS-PAIR-001	lower=65,upper=52	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4724	PVS-PAIR-001	lower=65,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4726	PVS-PAIR-001	lower=65,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4727	PVS-PAIR-001	lower=65,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4729	PVS-PAIR-001	lower=65,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4732	PVS-PAIR-001	lower=65,upper=61	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4736	PVS-PAIR-001	lower=65,upper=65	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4744	PVS-PAIR-001	lower=65,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4746	PVS-PAIR-001	lower=66,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4748	PVS-PAIR-001	lower=66,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4749	PVS-PAIR-001	lower=66,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4754	PVS-PAIR-001	lower=66,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4755	PVS-PAIR-001	lower=66,upper=11	fail	fail	bearing-v[m/s]			-
+pvs	pair	4758	PVS-PAIR-001	lower=66,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4766	PVS-PAIR-001	lower=66,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4769	PVS-PAIR-001	lower=66,upper=25	fail	fail	bearing-v[m/s]			-
+pvs	pair	4770	PVS-PAIR-001	lower=66,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4771	PVS-PAIR-001	lower=66,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4772	PVS-PAIR-001	lower=66,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4774	PVS-PAIR-001	lower=66,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4775	PVS-PAIR-001	lower=66,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4776	PVS-PAIR-001	lower=66,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4777	PVS-PAIR-001	lower=66,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4779	PVS-PAIR-001	lower=66,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	4781	PVS-PAIR-001	lower=66,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	4782	PVS-PAIR-001	lower=66,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	4785	PVS-PAIR-001	lower=66,upper=41	fail	fail	bearing-L[Nms]			-
+pvs	pair	4795	PVS-PAIR-001	lower=66,upper=51	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	4796	PVS-PAIR-001	lower=66,upper=52	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4797	PVS-PAIR-001	lower=66,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4798	PVS-PAIR-001	lower=66,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	4799	PVS-PAIR-001	lower=66,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4800	PVS-PAIR-001	lower=66,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4802	PVS-PAIR-001	lower=66,upper=58	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4807	PVS-PAIR-001	lower=66,upper=63	fail	fail	bearing-L[Nms]			-
+pvs	pair	4818	PVS-PAIR-001	lower=67,upper=1	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4819	PVS-PAIR-001	lower=67,upper=2	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4820	PVS-PAIR-001	lower=67,upper=3	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4821	PVS-PAIR-001	lower=67,upper=4	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4822	PVS-PAIR-001	lower=67,upper=5	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	4827	PVS-PAIR-001	lower=67,upper=10	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4830	PVS-PAIR-001	lower=67,upper=13	fail	fail	bearing-v[m/s]			-
+pvs	pair	4831	PVS-PAIR-001	lower=67,upper=14	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4832	PVS-PAIR-001	lower=67,upper=15	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4835	PVS-PAIR-001	lower=67,upper=18	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4836	PVS-PAIR-001	lower=67,upper=19	fail	fail	bearing-v[m/s]			-
+pvs	pair	4838	PVS-PAIR-001	lower=67,upper=21	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4839	PVS-PAIR-001	lower=67,upper=22	fail	fail	bearing-J[Ns]|bearing-L[Nms]			-
+pvs	pair	4843	PVS-PAIR-001	lower=67,upper=26	fail	fail	bearing-v[m/s]			-
+pvs	pair	4844	PVS-PAIR-001	lower=67,upper=27	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4845	PVS-PAIR-001	lower=67,upper=28	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4846	PVS-PAIR-001	lower=67,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	4847	PVS-PAIR-001	lower=67,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4848	PVS-PAIR-001	lower=67,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4849	PVS-PAIR-001	lower=67,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4850	PVS-PAIR-001	lower=67,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4852	PVS-PAIR-001	lower=67,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	4854	PVS-PAIR-001	lower=67,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	4855	PVS-PAIR-001	lower=67,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	4857	PVS-PAIR-001	lower=67,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	4859	PVS-PAIR-001	lower=67,upper=42	fail	fail	bearing-L[Nms]			-
+pvs	pair	4862	PVS-PAIR-001	lower=67,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	4863	PVS-PAIR-001	lower=67,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4866	PVS-PAIR-001	lower=67,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	4871	PVS-PAIR-001	lower=67,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	4872	PVS-PAIR-001	lower=67,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4873	PVS-PAIR-001	lower=67,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4878	PVS-PAIR-001	lower=67,upper=61	fail	fail	bearing-v[m/s]			-
+pvs	pair	4887	PVS-PAIR-001	lower=67,upper=70	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4888	PVS-PAIR-001	lower=67,upper=71	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4892	PVS-PAIR-001	lower=68,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	4893	PVS-PAIR-001	lower=68,upper=3	fail	fail	bearing-v[m/s]			-
+pvs	pair	4894	PVS-PAIR-001	lower=68,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	4895	PVS-PAIR-001	lower=68,upper=5	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	4900	PVS-PAIR-001	lower=68,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	4904	PVS-PAIR-001	lower=68,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	4905	PVS-PAIR-001	lower=68,upper=15	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4908	PVS-PAIR-001	lower=68,upper=18	fail	fail	bearing-v[m/s]			-
+pvs	pair	4911	PVS-PAIR-001	lower=68,upper=21	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4912	PVS-PAIR-001	lower=68,upper=22	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	4916	PVS-PAIR-001	lower=68,upper=26	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4917	PVS-PAIR-001	lower=68,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4918	PVS-PAIR-001	lower=68,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	4919	PVS-PAIR-001	lower=68,upper=29	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4920	PVS-PAIR-001	lower=68,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4921	PVS-PAIR-001	lower=68,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4922	PVS-PAIR-001	lower=68,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4923	PVS-PAIR-001	lower=68,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4927	PVS-PAIR-001	lower=68,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	4930	PVS-PAIR-001	lower=68,upper=40	fail	fail	gravitational-release[W]			-
+pvs	pair	4931	PVS-PAIR-001	lower=68,upper=41	fail	fail	bearing-L[Nms]			-
+pvs	pair	4935	PVS-PAIR-001	lower=68,upper=45	fail	fail	bearing-L[Nms]			-
+pvs	pair	4943	PVS-PAIR-001	lower=68,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4945	PVS-PAIR-001	lower=68,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	4946	PVS-PAIR-001	lower=68,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	4948	PVS-PAIR-001	lower=68,upper=58	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4956	PVS-PAIR-001	lower=68,upper=66	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4959	PVS-PAIR-001	lower=68,upper=69	fail	fail	bearing-v[m/s]			-
+pvs	pair	4963	PVS-PAIR-001	lower=68,upper=73	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4965	PVS-PAIR-001	lower=69,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	4966	PVS-PAIR-001	lower=69,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4967	PVS-PAIR-001	lower=69,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4968	PVS-PAIR-001	lower=69,upper=5	fail	fail	bearing-L[Nms]			-
+pvs	pair	4973	PVS-PAIR-001	lower=69,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	4977	PVS-PAIR-001	lower=69,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4978	PVS-PAIR-001	lower=69,upper=15	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4981	PVS-PAIR-001	lower=69,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4984	PVS-PAIR-001	lower=69,upper=21	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	4985	PVS-PAIR-001	lower=69,upper=22	fail	fail	bearing-L[Nms]			-
+pvs	pair	4989	PVS-PAIR-001	lower=69,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4991	PVS-PAIR-001	lower=69,upper=28	fail	fail	bearing-L[Nms]			-
+pvs	pair	4992	PVS-PAIR-001	lower=69,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	4993	PVS-PAIR-001	lower=69,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	4994	PVS-PAIR-001	lower=69,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	4995	PVS-PAIR-001	lower=69,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	4996	PVS-PAIR-001	lower=69,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	4997	PVS-PAIR-001	lower=69,upper=34	fail	fail	bearing-L[Nms]			-
+pvs	pair	5004	PVS-PAIR-001	lower=69,upper=41	fail	fail	bearing-L[Nms]			-
+pvs	pair	5010	PVS-PAIR-001	lower=69,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	5012	PVS-PAIR-001	lower=69,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	5014	PVS-PAIR-001	lower=69,upper=51	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5015	PVS-PAIR-001	lower=69,upper=52	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	5016	PVS-PAIR-001	lower=69,upper=53	fail	fail	bearing-w[rad/s]			-
+pvs	pair	5018	PVS-PAIR-001	lower=69,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	5019	PVS-PAIR-001	lower=69,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	5024	PVS-PAIR-001	lower=69,upper=61	fail	fail	bearing-L[Nms]			-
+pvs	pair	5029	PVS-PAIR-001	lower=69,upper=66	fail	fail	bearing-v[m/s]			-
+pvs	pair	5032	PVS-PAIR-001	lower=69,upper=69	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5033	PVS-PAIR-001	lower=69,upper=70	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5034	PVS-PAIR-001	lower=69,upper=71	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5036	PVS-PAIR-001	lower=69,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5039	PVS-PAIR-001	lower=70,upper=3	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	5040	PVS-PAIR-001	lower=70,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5041	PVS-PAIR-001	lower=70,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5047	PVS-PAIR-001	lower=70,upper=11	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5049	PVS-PAIR-001	lower=70,upper=13	fail	fail	bearing-L[Nms]			-
+pvs	pair	5050	PVS-PAIR-001	lower=70,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5051	PVS-PAIR-001	lower=70,upper=15	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5054	PVS-PAIR-001	lower=70,upper=18	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	5055	PVS-PAIR-001	lower=70,upper=19	fail	fail	bearing-L[Nms]			-
+pvs	pair	5057	PVS-PAIR-001	lower=70,upper=21	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5058	PVS-PAIR-001	lower=70,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5061	PVS-PAIR-001	lower=70,upper=25	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5062	PVS-PAIR-001	lower=70,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5063	PVS-PAIR-001	lower=70,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	5064	PVS-PAIR-001	lower=70,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5065	PVS-PAIR-001	lower=70,upper=29	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5066	PVS-PAIR-001	lower=70,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	5067	PVS-PAIR-001	lower=70,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	5068	PVS-PAIR-001	lower=70,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	5069	PVS-PAIR-001	lower=70,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	5071	PVS-PAIR-001	lower=70,upper=35	pass	fail	final-penetration[m]			-
+pvs	pair	5073	PVS-PAIR-001	lower=70,upper=37	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5078	PVS-PAIR-001	lower=70,upper=42	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5083	PVS-PAIR-001	lower=70,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	5085	PVS-PAIR-001	lower=70,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	5089	PVS-PAIR-001	lower=70,upper=53	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5091	PVS-PAIR-001	lower=70,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	5092	PVS-PAIR-001	lower=70,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	5094	PVS-PAIR-001	lower=70,upper=58	fail	fail	bearing-v[m/s]			-
+pvs	pair	5102	PVS-PAIR-001	lower=70,upper=66	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	5109	PVS-PAIR-001	lower=70,upper=73	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5113	PVS-PAIR-001	lower=71,upper=4	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5114	PVS-PAIR-001	lower=71,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5120	PVS-PAIR-001	lower=71,upper=11	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5122	PVS-PAIR-001	lower=71,upper=13	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5123	PVS-PAIR-001	lower=71,upper=14	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5126	PVS-PAIR-001	lower=71,upper=17	fail	fail	bearing-L[Nms]			-
+pvs	pair	5128	PVS-PAIR-001	lower=71,upper=19	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5131	PVS-PAIR-001	lower=71,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5132	PVS-PAIR-001	lower=71,upper=23	fail	fail	bearing-L[Nms]			-
+pvs	pair	5134	PVS-PAIR-001	lower=71,upper=25	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5136	PVS-PAIR-001	lower=71,upper=27	fail	fail	bearing-L[Nms]			-
+pvs	pair	5139	PVS-PAIR-001	lower=71,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	5140	PVS-PAIR-001	lower=71,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	5141	PVS-PAIR-001	lower=71,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	5142	PVS-PAIR-001	lower=71,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	5143	PVS-PAIR-001	lower=71,upper=34	fail	fail	bearing-L[Nms]			-
+pvs	pair	5145	PVS-PAIR-001	lower=71,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	5146	PVS-PAIR-001	lower=71,upper=37	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5147	PVS-PAIR-001	lower=71,upper=38	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5151	PVS-PAIR-001	lower=71,upper=42	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5156	PVS-PAIR-001	lower=71,upper=47	pass	fail	final-penetration[m]			-
+pvs	pair	5161	PVS-PAIR-001	lower=71,upper=52	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5164	PVS-PAIR-001	lower=71,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	5165	PVS-PAIR-001	lower=71,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	5167	PVS-PAIR-001	lower=71,upper=58	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	5180	PVS-PAIR-001	lower=71,upper=71	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5184	PVS-PAIR-001	lower=72,upper=2	fail	fail	bearing-L[Nms]			-
+pvs	pair	5185	PVS-PAIR-001	lower=72,upper=3	fail	fail	bearing-L[Nms]			-
+pvs	pair	5186	PVS-PAIR-001	lower=72,upper=4	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	5187	PVS-PAIR-001	lower=72,upper=5	fail	fail	bearing-v[m/s]			-
+pvs	pair	5192	PVS-PAIR-001	lower=72,upper=10	fail	fail	bearing-L[Nms]			-
+pvs	pair	5193	PVS-PAIR-001	lower=72,upper=11	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5196	PVS-PAIR-001	lower=72,upper=14	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	5200	PVS-PAIR-001	lower=72,upper=18	fail	fail	bearing-L[Nms]			-
+pvs	pair	5204	PVS-PAIR-001	lower=72,upper=22	fail	fail	bearing-v[m/s]			-
+pvs	pair	5207	PVS-PAIR-001	lower=72,upper=25	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5208	PVS-PAIR-001	lower=72,upper=26	fail	fail	bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	5209	PVS-PAIR-001	lower=72,upper=27	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5210	PVS-PAIR-001	lower=72,upper=28	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5211	PVS-PAIR-001	lower=72,upper=29	fail	fail	bearing-v[m/s]			-
+pvs	pair	5212	PVS-PAIR-001	lower=72,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	5213	PVS-PAIR-001	lower=72,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	5214	PVS-PAIR-001	lower=72,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	5215	PVS-PAIR-001	lower=72,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	5218	PVS-PAIR-001	lower=72,upper=36	pass	fail	gravitational-release[W]			-
+pvs	pair	5219	PVS-PAIR-001	lower=72,upper=37	fail	fail	bearing-L[Nms]			-
+pvs	pair	5228	PVS-PAIR-001	lower=72,upper=46	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5231	PVS-PAIR-001	lower=72,upper=49	fail	fail	bearing-L[Nms]			-
+pvs	pair	5233	PVS-PAIR-001	lower=72,upper=51	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-w[rad/s]			-
+pvs	pair	5235	PVS-PAIR-001	lower=72,upper=53	fail	fail	bearing-J[Ns]|bearing-w[rad/s]			-
+pvs	pair	5236	PVS-PAIR-001	lower=72,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	5237	PVS-PAIR-001	lower=72,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	5238	PVS-PAIR-001	lower=72,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	5240	PVS-PAIR-001	lower=72,upper=58	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5244	PVS-PAIR-001	lower=72,upper=62	fail	fail	bearing-J[Ns]|bearing-L[Nms]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5250	PVS-PAIR-001	lower=72,upper=68	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5252	PVS-PAIR-001	lower=72,upper=70	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5255	PVS-PAIR-001	lower=72,upper=73	fail	fail	bearing-v[m/s]			-
+pvs	pair	5257	PVS-PAIR-001	lower=73,upper=2	fail	fail	bearing-v[m/s]			-
+pvs	pair	5258	PVS-PAIR-001	lower=73,upper=3	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5259	PVS-PAIR-001	lower=73,upper=4	fail	fail	bearing-L[Nms]			-
+pvs	pair	5260	PVS-PAIR-001	lower=73,upper=5	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5262	PVS-PAIR-001	lower=73,upper=7	pass	fail	final-penetration[m]			-
+pvs	pair	5265	PVS-PAIR-001	lower=73,upper=10	fail	fail	bearing-v[m/s]			-
+pvs	pair	5266	PVS-PAIR-001	lower=73,upper=11	fail	fail	bearing-v[m/s]			-
+pvs	pair	5269	PVS-PAIR-001	lower=73,upper=14	fail	fail	bearing-L[Nms]			-
+pvs	pair	5273	PVS-PAIR-001	lower=73,upper=18	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5277	PVS-PAIR-001	lower=73,upper=22	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5279	PVS-PAIR-001	lower=73,upper=24	pass	fail	final-penetration[m]			-
+pvs	pair	5280	PVS-PAIR-001	lower=73,upper=25	fail	fail	bearing-v[m/s]			-
+pvs	pair	5281	PVS-PAIR-001	lower=73,upper=26	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5282	PVS-PAIR-001	lower=73,upper=27	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5283	PVS-PAIR-001	lower=73,upper=28	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5284	PVS-PAIR-001	lower=73,upper=29	fail	fail	bearing-L[Nms]			-
+pvs	pair	5285	PVS-PAIR-001	lower=73,upper=30	pass	fail	final-penetration[m]			-
+pvs	pair	5286	PVS-PAIR-001	lower=73,upper=31	pass	fail	final-penetration[m]			-
+pvs	pair	5287	PVS-PAIR-001	lower=73,upper=32	pass	fail	final-penetration[m]			-
+pvs	pair	5288	PVS-PAIR-001	lower=73,upper=33	pass	fail	final-penetration[m]			-
+pvs	pair	5289	PVS-PAIR-001	lower=73,upper=34	fail	fail	bearing-L[Nms]			-
+pvs	pair	5293	PVS-PAIR-001	lower=73,upper=38	fail	fail	bearing-L[Nms]			-
+pvs	pair	5300	PVS-PAIR-001	lower=73,upper=45	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	pair	5303	PVS-PAIR-001	lower=73,upper=48	pass	fail	final-penetration[m]			-
+pvs	pair	5306	PVS-PAIR-001	lower=73,upper=51	fail	fail	bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	pair	5307	PVS-PAIR-001	lower=73,upper=52	fail	fail	bearing-v[m/s]			-
+pvs	pair	5309	PVS-PAIR-001	lower=73,upper=54	pass	fail	final-penetration[m]			-
+pvs	pair	5310	PVS-PAIR-001	lower=73,upper=55	pass	fail	final-penetration[m]			-
+pvs	pair	5311	PVS-PAIR-001	lower=73,upper=56	pass	fail	final-penetration[m]			-
+pvs	pair	5320	PVS-PAIR-001	lower=73,upper=65	fail	fail	bearing-L[Nms]|bearing-v[m/s]			-
+pvs	quick	7	PVS-ISO-001	n=65,remote=static	fail	fail	iso-J[Ns]|iso-omega[rad/s]|iso-v[m/s]			-
+pvs	quick	8	PVS-ISO-001	n=65,remote=0.5	fail	fail	iso-J[Ns]|iso-omega[rad/s]|iso-v[m/s]			-
+pvs	quick	10	PVS-ISO-001	n=66,remote=static	fail	fail	iso-J[Ns]|iso-omega[rad/s]|iso-v[m/s]			-
+pvs	quick	11	PVS-ISO-001	n=66,remote=0.5	fail	fail	iso-J[Ns]|iso-omega[rad/s]|iso-v[m/s]			-
+pvs	quick	20	PVS-CCD-001	scene=rod,rpm=300,dual=false,miss=false	fail	fail		outside-stage-Jn[Ns]		-
+pvs	quick	22	PVS-CCD-001	scene=rod,rpm=300,dual=true,miss=false	fail	pass		outside-stage-Jn[Ns]		-
+pvs	quick	28	PVS-CCD-001	scene=wake	fail	fail	both-supported|no-extra-slide-impulses		stage-impact	-
+pvs	quick	62	PVS-IMPACT-001	motion=stick-slip-cycle,ticks=12	fail	fail			point-net[m/s]	-
+pvs	quick	77	PVS-BRIDGE-001	n=2,mode=points,x=0.75	pass	fail	cut-J[Ns]|cut-L[Nms]|omega[rad/s]|reaction[N]|turn[rad]|upward-J[Ns]|v[m/s]			-
+pvs	quick	81	PVS-STACK-001	shape=column,n=2,top=1,mode=withdraw	fail	fail	turn[rad]			-
+pvs	quick	86	PVS-FRICTION-001	branch=true	fail	fail			reference-v[m/s]|reference-w[rad/s]	-
+pvs	quick	89	PVS-RECOIL-001	arm=0.2,fixed=false,reverse=false	fail	fail		stick[m/s]		-
+pvs	quick	102	PVS-ORIENT-001	state=50,lower=false	fail	fail	bearing-J[Ns]|bearing-v[m/s]|bearing-w[rad/s]			-
+pvs	quick	106	PVS-TERRAIN-001	surface=ridge,reverse=false	fail	fail	ridge-tip			-
+pvs	quick	108	PVS-GEN-002	gen=1,seed=0,mode=drop,keep=2fffff	fail	fail	no-midstep-sleep			-
+coverage	pair	0-5328	boundary[Nms]	-	no	yes	-	-	-	-
+coverage	pair	0-5328	boundary[Ns]	-	no	yes	-	-	-	-
+coverage	pair	0-5328	committed-rows	-	no	yes	-	-	-	-
+coverage	pair	0-5328	drift-dt[s]	-	no	yes	-	-	-	-
+coverage	pair	5-8,11,15,19,23,27,34-35,38-39,42-43,45-47,49-53,56,78,80-81,84,88,92,102-105,107,111,115-116,126,128-129,151,153-154,157,161,165,175-178,180-181,184-185,188,192,200,202,225-227,234,238,242,248-251,257,261-262,265-266,274,297,299,303,307,321-324,326-327,330-331,346,348,370-373,376,380,384,388,399-400,403-404,407-408,412,414,418,421,443-446,449,453,457,461,472-473,477,480-481,484-485,489,491,494,496,500,505,516-519,522,526,530,534,545-546,549-550,553-554,557-558,561-562,564,567,581,589-592,595,599,603,607,618-619,622-623,626-627,630-631,633,637,640-642,655,662,664-665,668,672,676,686-689,691,695,699-700,710,712-713,735-736,738,741,749,753,764-765,769,772-773,777,783,786,799,808-811,814,818,822,826,837-838,841-842,845-846,850,852,856,859,881,883-884,887,891,895,910-911,914-915,918-919,929,932,955-957,964,968,972,978-981,987,991-992,995-996,1004,1028-1030,1037,1041,1045,1056-1057,1060-1061,1064-1065,1068-1069,1075,1078,1100-1103,1106,1110,1114,1118,1129-1130,1133-1134,1137-1138,1141-1142,1145-1146,1148,1151,1165,1173-1176,1179,1183,1187,1191,1202-1203,1207,1210-1211,1214-1215,1221,1224,1246,1248-1249,1252,1256,1260,1270-1273,1275-1276,1279-1280,1283,1287,1295,1297,1319,1321-1322,1325,1329,1333,1348-1349,1352-1353,1356-1357,1367,1370,1392-1395,1398,1402,1406,1410,1421-1422,1425-1426,1429-1430,1433-1434,1436,1440,1443-1445,1458,1466-1468,1475,1479,1483,1494-1495,1498-1499,1502-1503,1506-1507,1513,1516,1538,1540,1544,1548,1562-1565,1567-1568,1571-1572,1587,1589,1611-1614,1617,1621,1625,1629,1640-1641,1645,1648-1649,1652-1653,1659,1662,1684-1687,1690,1694,1698,1702,1713-1714,1718,1721-1722,1725-1726,1730,1732,1735,1737,1741,1746,1757-1758,1760,1763,1771,1775,1786-1787,1791,1794-1795,1799,1805,1808,1821,1830-1833,1836,1840,1844,1848,1854-1857,1859-1860,1863-1864,1867-1868,1871-1872,1878-1881,1903-1906,1909,1913,1917,1921,1927-1930,1932-1933,1936-1937,1940-1941,1944-1945,1951-1954,1976-1979,1982,1986,1990,1994,2000-2003,2005-2006,2009-2010,2013-2014,2017-2018,2024-2027,2049-2052,2055,2059,2063,2067,2073-2076,2078-2079,2082-2083,2086-2087,2090-2091,2097-2100,2122-2125,2128,2132,2136,2140,2151-2152,2156,2159-2160,2163-2164,2169,2173,2195-2198,2201,2205,2209,2213,2224-2225,2229,2233,2236-2237,2239,2241,2243,2246,2263,2268-2271,2274,2278-2279,2282,2285-2286,2298,2301-2302,2306,2309-2310,2313,2316,2319,2341-2344,2347,2351,2355,2359,2371,2374-2375,2378-2379,2382-2383,2388,2392,2407,2414,2416-2417,2420,2424,2428,2438-2441,2443,2447,2451-2452,2462,2464-2465,2487-2490,2493,2497,2501,2505,2516-2517,2521,2524-2525,2528-2529,2538,2560-2563,2566,2570,2574,2578,2590,2593-2594,2597-2598,2601-2602,2611,2633,2635-2636,2639,2643,2647,2657-2660,2662,2666,2670-2671,2681,2683-2684,2707-2709,2716,2720,2724,2730-2733,2739,2743-2744,2747-2748,2756,2779-2782,2785,2789,2793,2797,2809,2812-2813,2816-2817,2820-2821,2827,2830,2852-2855,2858,2862,2866,2870,2881-2882,2886,2889-2890,2893-2894,2900,2903,2919,2926-2928,2935,2939,2943,2949-2952,2958,2962-2963,2966-2967,2975,2998,3000-3001,3004,3008,3012,3022-3025,3027-3028,3031-3032,3035,3039,3047,3049,3071-3074,3077,3081,3085,3089,3100,3104-3105,3108-3109,3112-3113,3122,3144-3147,3150,3154,3158,3162,3177-3178,3182,3185-3186,3192,3195,3217,3219-3220,3223,3227,3231,3241-3244,3246-3247,3250-3251,3254,3258,3266,3268,3290,3292,3296,3300,3314-3317,3319-3320,3323-3324,3339,3341,3361,3363-3364,3366,3369,3371,3377,3381,3393,3396,3401,3404-3405,3411,3414,3419,3436-3437,3439,3442,3450,3454,3466,3469-3470,3473-3474,3477-3478,3487,3509,3511,3515,3519,3533-3536,3538-3539,3542-3543,3558,3560,3582-3585,3588,3592,3596,3600,3606-3609,3611-3612,3615,3619-3620,3623-3624,3630-3633,3655-3658,3661,3665,3669,3673,3679-3682,3684-3685,3688-3689,3692-3693,3703-3706,3728-3731,3734,3738,3742,3746,3752-3755,3757-3758,3761-3762,3765-3766,3769-3770,3776-3779,3801-3804,3807,3811,3815,3819,3825-3828,3830-3831,3834-3835,3838-3839,3842-3843,3849-3852,3869-3870,3874-3878,3880,3884,3888,3892,3898,3900,3903-3904,3907-3908,3911-3912,3915-3916,3918-3919,3922,3924-3927,3940,3942,3945,3947-3950,3953,3955,3957,3961,3965,3969,3976-3977,3980-3981,3984-3985,3988-3989,3991,3993-3995,3998,4003,4006,4009,4015,4017,4020-4023,4026,4030-4032,4034,4037-4038,4041,4049-4050,4053-4054,4057-4058,4060-4062,4064,4066,4068,4071,4076,4079-4080,4083,4093-4096,4099,4103,4107,4111,4116,4118,4122-4123,4126-4127,4130-4131,4134-4135,4144-4145,4147,4153,4159,4164,4166-4169,4172,4174,4176,4180,4184,4196,4199-4200,4204,4207-4208,4212,4217,4225,4230,4239-4242,4245,4249,4253,4257,4269,4272-4273,4276-4277,4280-4281,4290,4312-4315,4318,4322,4326,4330,4341-4342,4345-4346,4349-4350,4353-4354,4356,4359,4363,4378-4379,4382,4385-4388,4391,4395,4397,4399,4403,4414-4415,4419,4422-4423,4426-4427,4436,4458-4461,4464,4468,4472,4476,4487-4488,4491-4492,4496,4500,4503,4506,4509,4531-4534,4537,4541,4545,4549,4560-4561,4564-4565,4569,4571-4573,4576-4577,4579,4582,4601,4604-4607,4610,4614,4616,4618,4622,4634,4637-4638,4642,4645-4646,4649-4650,4652,4655,4677-4678,4680,4683,4691,4695,4707,4710-4711,4715,4718-4719,4725,4728,4750-4753,4756,4760,4764,4768,4780,4784,4787-4788,4791-4792,4794,4797,4801,4817,4823-4826,4829,4833,4837,4841,4853,4856-4857,4860-4861,4864-4866,4870,4874-4875,4889,4896-4899,4902,4906,4910,4914,4926,4929-4930,4933-4934,4936,4938,4943-4944,4947,4969-4972,4975,4979,4983,4987,4999,5002-5003,5006-5007,5011,5014,5017,5020,5042-5045,5048,5052,5056,5060,5072,5076,5079-5080,5084,5090,5093,5115-5118,5121,5125,5129,5133,5144-5145,5149,5152-5153,5157,5161,5163,5166,5177,5188-5191,5194,5198,5202,5206,5217-5218,5222,5225-5226,5229-5230,5234,5239,5247,5259,5261,5263-5264,5267,5269,5271,5275,5290-5291,5295,5298-5299,5302,5307,5312	impact-cold	-	no	yes	-	-	-	-
+coverage	pair	5-8,11,15,19,23,27,34-35,38-39,42-43,45-47,49-53,56,78,80-81,84,88,92,102-105,107,111,115-116,126,128-129,151,153-154,157,161,165,175-178,180-181,184-185,188,192,200,202,225-227,234,238,242,248-251,257,261-262,265-266,274,297,299,303,307,321-324,326-327,330-331,346,348,370-373,376,380,384,388,399-400,403-404,407-408,412,414,418,421,443-446,449,453,457,461,472-473,477,480-481,484-485,489,491,494,496,500,505,516-519,522,526,530,534,545-546,549-550,553-554,557-558,561-562,564,567,581,589-592,595,599,603,607,618-619,622-623,626-627,630-631,633,637,640-642,655,662,664-665,668,672,676,686-689,691,695,699-700,710,712-713,735-736,738,741,749,753,764-765,769,772-773,777,783,786,799,808-811,814,818,822,826,837-838,841-842,845-846,850,852,856,859,881,883-884,887,891,895,910-911,914-915,918-919,929,932,955-957,964,968,972,978-981,987,991-992,995-996,1004,1028-1030,1037,1041,1045,1056-1057,1060-1061,1064-1065,1068-1069,1075,1078,1100-1103,1106,1110,1114,1118,1129-1130,1133-1134,1137-1138,1141-1142,1145-1146,1148,1151,1165,1173-1176,1179,1183,1187,1191,1202-1203,1207,1210-1211,1214-1215,1221,1224,1246,1248-1249,1252,1256,1260,1270-1273,1275-1276,1279-1280,1283,1287,1295,1297,1319,1321-1322,1325,1329,1333,1348-1349,1352-1353,1356-1357,1367,1370,1392-1395,1398,1402,1406,1410,1421-1422,1425-1426,1429-1430,1433-1434,1436,1440,1443-1445,1458,1466-1468,1475,1479,1483,1494-1495,1498-1499,1502-1503,1506-1507,1513,1516,1538,1540,1544,1548,1562-1565,1567-1568,1571-1572,1587,1589,1611-1614,1617,1621,1625,1629,1640-1641,1645,1648-1649,1652-1653,1659,1662,1684-1687,1690,1694,1698,1702,1713-1714,1718,1721-1722,1725-1726,1730,1732,1735,1737,1741,1746,1757-1758,1760,1763,1771,1775,1786-1787,1791,1794-1795,1799,1805,1808,1821,1830-1833,1836,1840,1844,1848,1854-1857,1859-1860,1863-1864,1867-1868,1871-1872,1878-1881,1903-1906,1909,1913,1917,1921,1927-1930,1932-1933,1936-1937,1940-1941,1944-1945,1951-1954,1976-1979,1982,1986,1990,1994,2000-2003,2005-2006,2009-2010,2013-2014,2017-2018,2024-2027,2049-2052,2055,2059,2063,2067,2073-2076,2078-2079,2082-2083,2086-2087,2090-2091,2097-2100,2122-2125,2128,2132,2136,2140,2151-2152,2156,2159-2160,2163-2164,2169,2173,2195-2198,2201,2205,2209,2213,2224-2225,2229,2233,2236-2237,2239,2241,2243,2246,2263,2268-2271,2274,2278-2279,2282,2285-2286,2298,2301-2302,2306,2309-2310,2313,2316,2319,2341-2344,2347,2351,2355,2359,2371,2374-2375,2378-2379,2382-2383,2388,2392,2407,2414,2416-2417,2420,2424,2428,2438-2441,2443,2447,2451-2452,2462,2464-2465,2487-2490,2493,2497,2501,2505,2516-2517,2521,2524-2525,2528-2529,2538,2560-2563,2566,2570,2574,2578,2590,2593-2594,2597-2598,2601-2602,2611,2633,2635-2636,2639,2643,2647,2657-2660,2662,2666,2670-2671,2681,2683-2684,2707-2709,2716,2720,2724,2730-2733,2739,2743-2744,2747-2748,2756,2779-2782,2785,2789,2793,2797,2809,2812-2813,2816-2817,2820-2821,2827,2830,2852-2855,2858,2862,2866,2870,2881-2882,2886,2889-2890,2893-2894,2900,2903,2919,2926-2928,2935,2939,2943,2949-2952,2958,2962-2963,2966-2967,2975,2998,3000-3001,3004,3008,3012,3022-3025,3027-3028,3031-3032,3035,3039,3047,3049,3071-3074,3077,3081,3085,3089,3100,3104-3105,3108-3109,3112-3113,3122,3144-3147,3150,3154,3158,3162,3177-3178,3182,3185-3186,3192,3195,3217,3219-3220,3223,3227,3231,3241-3244,3246-3247,3250-3251,3254,3258,3266,3268,3290,3292,3296,3300,3314-3317,3319-3320,3323-3324,3339,3341,3361,3363-3364,3366,3369,3371,3377,3381,3393,3396,3401,3404-3405,3411,3414,3419,3436-3437,3439,3442,3450,3454,3466,3469-3470,3473-3474,3477-3478,3487,3509,3511,3515,3519,3533-3536,3538-3539,3542-3543,3558,3560,3582-3585,3588,3592,3596,3600,3606-3609,3611-3612,3615,3619-3620,3623-3624,3630-3633,3655-3658,3661,3665,3669,3673,3679-3682,3684-3685,3688-3689,3692-3693,3703-3706,3728-3731,3734,3738,3742,3746,3752-3755,3757-3758,3761-3762,3765-3766,3769-3770,3776-3779,3801-3804,3807,3811,3815,3819,3825-3828,3830-3831,3834-3835,3838-3839,3842-3843,3849-3852,3869-3870,3874-3878,3880,3884,3888,3892,3898,3900,3903-3904,3907-3908,3911-3912,3915-3916,3918-3919,3922,3924-3927,3940,3942,3945,3947-3950,3953,3955,3957,3961,3965,3969,3976-3977,3980-3981,3984-3985,3988-3989,3991,3993-3995,3998,4003,4006,4009,4015,4017,4020-4023,4026,4030-4032,4034,4037-4038,4041,4049-4050,4053-4054,4057-4058,4060-4062,4064,4066,4068,4071,4076,4079-4080,4083,4093-4096,4099,4103,4107,4111,4116,4118,4122-4123,4126-4127,4130-4131,4134-4135,4144-4145,4147,4153,4159,4164,4166-4169,4172,4174,4176,4180,4184,4196,4199-4200,4204,4207-4208,4212,4217,4225,4230,4239-4242,4245,4249,4253,4257,4269,4272-4273,4276-4277,4280-4281,4290,4312-4315,4318,4322,4326,4330,4341-4342,4345-4346,4349-4350,4353-4354,4356,4359,4363,4378-4379,4382,4385-4388,4391,4395,4397,4399,4403,4414-4415,4419,4422-4423,4426-4427,4436,4458-4461,4464,4468,4472,4476,4487-4488,4491-4492,4496,4500,4503,4506,4509,4531-4534,4537,4541,4545,4549,4560-4561,4564-4565,4569,4571-4573,4576-4577,4579,4582,4601,4604-4607,4610,4614,4616,4618,4622,4634,4637-4638,4642,4645-4646,4649-4650,4652,4655,4677-4678,4680,4683,4691,4695,4707,4710-4711,4715,4718-4719,4725,4728,4750-4753,4756,4760,4764,4768,4780,4784,4787-4788,4791-4792,4794,4797,4801,4817,4823-4826,4829,4833,4837,4841,4853,4856-4857,4860-4861,4864-4866,4870,4874-4875,4889,4896-4899,4902,4906,4910,4914,4926,4929-4930,4933-4934,4936,4938,4943-4944,4947,4969-4972,4975,4979,4983,4987,4999,5002-5003,5006-5007,5011,5014,5017,5020,5042-5045,5048,5052,5056,5060,5072,5076,5079-5080,5084,5090,5093,5115-5118,5121,5125,5129,5133,5144-5145,5149,5152-5153,5157,5161,5163,5166,5177,5188-5191,5194,5198,5202,5206,5217-5218,5222,5225-5226,5229-5230,5234,5239,5247,5259,5261,5263-5264,5267,5269,5271,5275,5290-5291,5295,5298-5299,5302,5307,5312	impact-entry	-	no	yes	-	-	-	-
+coverage	pair	5-8,11,15,19,23,27,34-35,38-39,42-43,45-47,49-53,56,78,80-81,84,88,92,102-105,107,111,115-116,126,128-129,151,153-154,157,161,165,175-178,180-181,184-185,188,192,200,202,225-227,234,238,242,248-251,257,261-262,265-266,274,297,299,303,307,321-324,326-327,330-331,346,348,370-373,376,380,384,388,399-400,403-404,407-408,412,414,418,421,443-446,449,453,457,461,472-473,477,480-481,484-485,489,491,494,496,500,505,516-519,522,526,530,534,545-546,549-550,553-554,557-558,561-562,564,567,581,589-592,595,599,603,607,618-619,622-623,626-627,630-631,633,637,640-642,655,662,664-665,668,672,676,686-689,691,695,699-700,710,712-713,735-736,738,741,749,753,764-765,769,772-773,777,783,786,799,808-811,814,818,822,826,837-838,841-842,845-846,850,852,856,859,881,883-884,887,891,895,910-911,914-915,918-919,929,932,955-957,964,968,972,978-981,987,991-992,995-996,1004,1028-1030,1037,1041,1045,1056-1057,1060-1061,1064-1065,1068-1069,1075,1078,1100-1103,1106,1110,1114,1118,1129-1130,1133-1134,1137-1138,1141-1142,1145-1146,1148,1151,1165,1173-1176,1179,1183,1187,1191,1202-1203,1207,1210-1211,1214-1215,1221,1224,1246,1248-1249,1252,1256,1260,1270-1273,1275-1276,1279-1280,1283,1287,1295,1297,1319,1321-1322,1325,1329,1333,1348-1349,1352-1353,1356-1357,1367,1370,1392-1395,1398,1402,1406,1410,1421-1422,1425-1426,1429-1430,1433-1434,1436,1440,1443-1445,1458,1466-1468,1475,1479,1483,1494-1495,1498-1499,1502-1503,1506-1507,1513,1516,1538,1540,1544,1548,1562-1565,1567-1568,1571-1572,1587,1589,1611-1614,1617,1621,1625,1629,1640-1641,1645,1648-1649,1652-1653,1659,1662,1684-1687,1690,1694,1698,1702,1713-1714,1718,1721-1722,1725-1726,1730,1732,1735,1737,1741,1746,1757-1758,1760,1763,1771,1775,1786-1787,1791,1794-1795,1799,1805,1808,1821,1830-1833,1836,1840,1844,1848,1854-1857,1859-1860,1863-1864,1867-1868,1871-1872,1878-1881,1903-1906,1909,1913,1917,1921,1927-1930,1932-1933,1936-1937,1940-1941,1944-1945,1951-1954,1976-1979,1982,1986,1990,1994,2000-2003,2005-2006,2009-2010,2013-2014,2017-2018,2024-2027,2049-2052,2055,2059,2063,2067,2073-2076,2078-2079,2082-2083,2086-2087,2090-2091,2097-2100,2122-2125,2128,2132,2136,2140,2151-2152,2156,2159-2160,2163-2164,2169,2173,2195-2198,2201,2205,2209,2213,2224-2225,2229,2233,2236-2237,2239,2241,2243,2246,2263,2268-2271,2274,2278-2279,2282,2285-2286,2298,2301-2302,2306,2309-2310,2313,2316,2319,2341-2344,2347,2351,2355,2359,2371,2374-2375,2378-2379,2382-2383,2388,2392,2407,2414,2416-2417,2420,2424,2428,2438-2441,2443,2447,2451-2452,2462,2464-2465,2487-2490,2493,2497,2501,2505,2516-2517,2521,2524-2525,2528-2529,2538,2560-2563,2566,2570,2574,2578,2590,2593-2594,2597-2598,2601-2602,2611,2633,2635-2636,2639,2643,2647,2657-2660,2662,2666,2670-2671,2681,2683-2684,2707-2709,2716,2720,2724,2730-2733,2739,2743-2744,2747-2748,2756,2779-2782,2785,2789,2793,2797,2809,2812-2813,2816-2817,2820-2821,2827,2830,2852-2855,2858,2862,2866,2870,2881-2882,2886,2889-2890,2893-2894,2900,2903,2919,2926-2928,2935,2939,2943,2949-2952,2958,2962-2963,2966-2967,2975,2998,3000-3001,3004,3008,3012,3022-3025,3027-3028,3031-3032,3035,3039,3047,3049,3071-3074,3077,3081,3085,3089,3100,3104-3105,3108-3109,3112-3113,3122,3144-3147,3150,3154,3158,3162,3177-3178,3182,3185-3186,3192,3195,3217,3219-3220,3223,3227,3231,3241-3244,3246-3247,3250-3251,3254,3258,3266,3268,3290,3292,3296,3300,3314-3317,3319-3320,3323-3324,3339,3341,3361,3363-3364,3366,3369,3371,3377,3381,3393,3396,3401,3404-3405,3411,3414,3419,3436-3437,3439,3442,3450,3454,3466,3469-3470,3473-3474,3477-3478,3487,3509,3511,3515,3519,3533-3536,3538-3539,3542-3543,3558,3560,3582-3585,3588,3592,3596,3600,3606-3609,3611-3612,3615,3619-3620,3623-3624,3630-3633,3655-3658,3661,3665,3669,3673,3679-3682,3684-3685,3688-3689,3692-3693,3703-3706,3728-3731,3734,3738,3742,3746,3752-3755,3757-3758,3761-3762,3765-3766,3769-3770,3776-3779,3801-3804,3807,3811,3815,3819,3825-3828,3830-3831,3834-3835,3838-3839,3842-3843,3849-3852,3869-3870,3874-3878,3880,3884,3888,3892,3898,3900,3903-3904,3907-3908,3911-3912,3915-3916,3918-3919,3922,3924-3927,3940,3942,3945,3947-3950,3953,3955,3957,3961,3965,3969,3976-3977,3980-3981,3984-3985,3988-3989,3991,3993-3995,3998,4003,4006,4009,4015,4017,4020-4023,4026,4030-4032,4034,4037-4038,4041,4049-4050,4053-4054,4057-4058,4060-4062,4064,4066,4068,4071,4076,4079-4080,4083,4093-4096,4099,4103,4107,4111,4116,4118,4122-4123,4126-4127,4130-4131,4134-4135,4144-4145,4147,4153,4159,4164,4166-4169,4172,4174,4176,4180,4184,4196,4199-4200,4204,4207-4208,4212,4217,4225,4230,4239-4242,4245,4249,4253,4257,4269,4272-4273,4276-4277,4280-4281,4290,4312-4315,4318,4322,4326,4330,4341-4342,4345-4346,4349-4350,4353-4354,4356,4359,4363,4378-4379,4382,4385-4388,4391,4395,4397,4399,4403,4414-4415,4419,4422-4423,4426-4427,4436,4458-4461,4464,4468,4472,4476,4487-4488,4491-4492,4496,4500,4503,4506,4509,4531-4534,4537,4541,4545,4549,4560-4561,4564-4565,4569,4571-4573,4576-4577,4579,4582,4601,4604-4607,4610,4614,4616,4618,4622,4634,4637-4638,4642,4645-4646,4649-4650,4652,4655,4677-4678,4680,4683,4691,4695,4707,4710-4711,4715,4718-4719,4725,4728,4750-4753,4756,4760,4764,4768,4780,4784,4787-4788,4791-4792,4794,4797,4801,4817,4823-4826,4829,4833,4837,4841,4853,4856-4857,4860-4861,4864-4866,4870,4874-4875,4889,4896-4899,4902,4906,4910,4914,4926,4929-4930,4933-4934,4936,4938,4943-4944,4947,4969-4972,4975,4979,4983,4987,4999,5002-5003,5006-5007,5011,5014,5017,5020,5042-5045,5048,5052,5056,5060,5072,5076,5079-5080,5084,5090,5093,5115-5118,5121,5125,5129,5133,5144-5145,5149,5152-5153,5157,5161,5163,5166,5177,5188-5191,5194,5198,5202,5206,5217-5218,5222,5225-5226,5229-5230,5234,5239,5247,5259,5261,5263-5264,5267,5269,5271,5275,5290-5291,5295,5298-5299,5302,5307,5312	impact-frame	-	no	yes	-	-	-	-
+coverage	pair	127,199,275,347,711,1005,1294,1588,2463,2682,2757,2976,3046,3265,3340,3559,3583,3600,3623-3624,3655,3661,3684-3685,3731,3742,3765-3766,3803,3811,3834-3835	loaded-surface[m]	-	yes	no	-	-	-	-
+coverage	pair	78,84,102-103,107-108,154,165,178,188-189,200,226,234,249-250,257-258,273,321,345,662,668,686-687,691-692,740,742,744,746,748,750,752,754,886,888,890,894,896,900,956,964,979-980,987-988,1003,1178,1192,1249,1260,1273,1283-1284,1295,1324,1326,1328,1332,1334,1338,1562,1586,1616,1630,1762,1764,1766,1768,1770,1772,1774,1776,1856,1871-1872,1903,1906,1909,1917,1929,1932-1933,1940-1941,2000-2003,2013-2014,2075,2438-2439,2444,2522,2592,2633,2639,2657-2658,2662-2663,2731-2732,2735,2740,2755,2927,2935,2950-2951,2958-2959,2974,3025,3036,3039,3047,3106,3110,3114,3172,3220,3231,3244,3254-3255,3266,3314,3327,3338,3402,3406,3533,3557,3609,3680,3682,3704,3752,3755,3827-3828,4220,4224,4232,4305,4438,4442,4450,4512,4593,4730,4734,4804-4805,4808,4812,5025,5104,5318,5322,5326	loaded-surface[m]	-	no	yes	-	-	-	-
+coverage	pair	0-5328	motion-center	-	no	yes	-	-	-	-
+coverage	pair	0-5328	solve-pass	-	no	yes	-	-	-	-
+coverage	pair	0-5328	solve-stop	-	no	yes	-	-	-	-
+coverage	pair	0-5328	sweep-origin	-	no	yes	-	-	-	-
+coverage	pair	5-8,11,15,19,23,27,34-35,38-39,42-43,45-47,49-53,56,78,80-81,84,88,92,102-105,107,111,115-116,126,128-129,151,153-154,157,161,165,175-178,180-181,184-185,188,192,200,202,225-227,234,238,242,248-251,257,261-262,265-266,274,297,299,303,307,321-324,326-327,330-331,346,348,370-373,376,380,384,388,399-400,403-404,407-408,412,414,418,421,443-446,449,453,457,461,472-473,477,480-481,484-485,489,491,494,496,500,505,516-519,522,526,530,534,545-546,549-550,553-554,557-558,561-562,564,567,581,589-592,595,599,603,607,618-619,622-623,626-627,630-631,633,637,640-642,655,662,664-665,668,672,676,686-689,691,695,699-700,710,712-713,735-736,738,741,749,753,764-765,769,772-773,777,783,786,799,808-811,814,818,822,826,837-838,841-842,845-846,850,852,856,859,881,883-884,887,891,895,910-911,914-915,918-919,929,932,955-957,964,968,972,978-981,987,991-992,995-996,1004,1028-1030,1037,1041,1045,1056-1057,1060-1061,1064-1065,1068-1069,1075,1078,1100-1103,1106,1110,1114,1118,1129-1130,1133-1134,1137-1138,1141-1142,1145-1146,1148,1151,1165,1173-1176,1179,1183,1187,1191,1202-1203,1207,1210-1211,1214-1215,1221,1224,1246,1248-1249,1252,1256,1260,1270-1273,1275-1276,1279-1280,1283,1287,1295,1297,1319,1321-1322,1325,1329,1333,1348-1349,1352-1353,1356-1357,1367,1370,1392-1395,1398,1402,1406,1410,1421-1422,1425-1426,1429-1430,1433-1434,1436,1440,1443-1445,1458,1466-1468,1475,1479,1483,1494-1495,1498-1499,1502-1503,1506-1507,1513,1516,1538,1540,1544,1548,1562-1565,1567-1568,1571-1572,1587,1589,1611-1614,1617,1621,1625,1629,1640-1641,1645,1648-1649,1652-1653,1659,1662,1684-1687,1690,1694,1698,1702,1713-1714,1718,1721-1722,1725-1726,1730,1732,1735,1737,1741,1746,1757-1758,1760,1763,1771,1775,1786-1787,1791,1794-1795,1799,1805,1808,1821,1830-1833,1836,1840,1844,1848,1854-1857,1859-1860,1863-1864,1867-1868,1871-1872,1878-1881,1903-1906,1909,1913,1917,1921,1927-1930,1932-1933,1936-1937,1940-1941,1944-1945,1951-1954,1976-1979,1982,1986,1990,1994,2000-2003,2005-2006,2009-2010,2013-2014,2017-2018,2024-2027,2049-2052,2055,2059,2063,2067,2073-2076,2078-2079,2082-2083,2086-2087,2090-2091,2097-2100,2122-2125,2128,2132,2136,2140,2151-2152,2156,2159-2160,2163-2164,2169,2173,2195-2198,2201,2205,2209,2213,2224-2225,2229,2233,2236-2237,2239,2241,2243,2246,2263,2268-2271,2274,2278-2279,2282,2285-2286,2298,2301-2302,2306,2309-2310,2313,2316,2319,2341-2344,2347,2351,2355,2359,2371,2374-2375,2378-2379,2382-2383,2388,2392,2407,2414,2416-2417,2420,2424,2428,2438-2441,2443,2447,2451-2452,2462,2464-2465,2487-2490,2493,2497,2501,2505,2516-2517,2521,2524-2525,2528-2529,2538,2560-2563,2566,2570,2574,2578,2590,2593-2594,2597-2598,2601-2602,2611,2633,2635-2636,2639,2643,2647,2657-2660,2662,2666,2670-2671,2681,2683-2684,2707-2709,2716,2720,2724,2730-2733,2739,2743-2744,2747-2748,2756,2779-2782,2785,2789,2793,2797,2809,2812-2813,2816-2817,2820-2821,2827,2830,2852-2855,2858,2862,2866,2870,2881-2882,2886,2889-2890,2893-2894,2900,2903,2919,2926-2928,2935,2939,2943,2949-2952,2958,2962-2963,2966-2967,2975,2998,3000-3001,3004,3008,3012,3022-3025,3027-3028,3031-3032,3035,3039,3047,3049,3071-3074,3077,3081,3085,3089,3100,3104-3105,3108-3109,3112-3113,3122,3144-3147,3150,3154,3158,3162,3177-3178,3182,3185-3186,3192,3195,3217,3219-3220,3223,3227,3231,3241-3244,3246-3247,3250-3251,3254,3258,3266,3268,3290,3292,3296,3300,3314-3317,3319-3320,3323-3324,3339,3341,3361,3363-3364,3366,3369,3371,3377,3381,3393,3396,3401,3404-3405,3411,3414,3419,3436-3437,3439,3442,3450,3454,3466,3469-3470,3473-3474,3477-3478,3487,3509,3511,3515,3519,3533-3536,3538-3539,3542-3543,3558,3560,3582-3585,3588,3592,3596,3600,3606-3609,3611-3612,3615,3619-3620,3623-3624,3630-3633,3655-3658,3661,3665,3669,3673,3679-3682,3684-3685,3688-3689,3692-3693,3703-3706,3728-3731,3734,3738,3742,3746,3752-3755,3757-3758,3761-3762,3765-3766,3769-3770,3776-3779,3801-3804,3807,3811,3815,3819,3825-3828,3830-3831,3834-3835,3838-3839,3842-3843,3849-3852,3869-3870,3874-3878,3880,3884,3888,3892,3898,3900,3903-3904,3907-3908,3911-3912,3915-3916,3918-3919,3922,3924-3927,3940,3942,3945,3947-3950,3953,3955,3957,3961,3965,3969,3976-3977,3980-3981,3984-3985,3988-3989,3991,3993-3995,3998,4003,4006,4009,4015,4017,4020-4023,4026,4030-4032,4034,4037-4038,4041,4049-4050,4053-4054,4057-4058,4060-4062,4064,4066,4068,4071,4076,4079-4080,4083,4093-4096,4099,4103,4107,4111,4116,4118,4122-4123,4126-4127,4130-4131,4134-4135,4144-4145,4147,4153,4159,4164,4166-4169,4172,4174,4176,4180,4184,4196,4199-4200,4204,4207-4208,4212,4217,4225,4230,4239-4242,4245,4249,4253,4257,4269,4272-4273,4276-4277,4280-4281,4290,4312-4315,4318,4322,4326,4330,4341-4342,4345-4346,4349-4350,4353-4354,4356,4359,4363,4378-4379,4382,4385-4388,4391,4395,4397,4399,4403,4414-4415,4419,4422-4423,4426-4427,4436,4458-4461,4464,4468,4472,4476,4487-4488,4491-4492,4496,4500,4503,4506,4509,4531-4534,4537,4541,4545,4549,4560-4561,4564-4565,4569,4571-4573,4576-4577,4579,4582,4601,4604-4607,4610,4614,4616,4618,4622,4634,4637-4638,4642,4645-4646,4649-4650,4652,4655,4677-4678,4680,4683,4691,4695,4707,4710-4711,4715,4718-4719,4725,4728,4750-4753,4756,4760,4764,4768,4780,4784,4787-4788,4791-4792,4794,4797,4801,4817,4823-4826,4829,4833,4837,4841,4853,4856-4857,4860-4861,4864-4866,4870,4874-4875,4889,4896-4899,4902,4906,4910,4914,4926,4929-4930,4933-4934,4936,4938,4943-4944,4947,4969-4972,4975,4979,4983,4987,4999,5002-5003,5006-5007,5011,5014,5017,5020,5042-5045,5048,5052,5056,5060,5072,5076,5079-5080,5084,5090,5093,5115-5118,5121,5125,5129,5133,5144-5145,5149,5152-5153,5157,5161,5163,5166,5177,5188-5191,5194,5198,5202,5206,5217-5218,5222,5225-5226,5229-5230,5234,5239,5247,5259,5261,5263-5264,5267,5269,5271,5275,5290-5291,5295,5298-5299,5302,5307,5312	sweep-source	-	no	yes	-	-	-	-
+coverage	pair	0-5328	terminal	-	no	yes	-	-	-	-
+coverage	pair	0-5328	tick[Nms]	-	no	yes	-	-	-	-
+coverage	pair	0-5328	tick[Ns]	-	no	yes	-	-	-	-
+coverage	pair	0-5328	unused-solve	-	no	yes	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	boundary[Nms]	-	no	yes	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	boundary[Ns]	-	no	yes	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	committed-rows	-	no	yes	-	-	-	-
+coverage	quick	21,23	compression	-	yes	no	-	-	-	-
+coverage	quick	21,23	cone[Ns]	-	yes	no	-	-	-	-
+coverage	quick	21,23	contact-center	-	yes	no	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	drift-dt[s]	-	no	yes	-	-	-	-
+coverage	quick	24-26	frontier-time[s]	-	no	yes	-	-	-	-
+coverage	quick	2-17,20,22,24-28,34-40,43-46,48-67,70-73,75-77,80-81,83-92,105-106,108-111	impact-cold	-	no	yes	-	-	-	-
+coverage	quick	2-17,20,22,24-28,34-40,43-46,48-67,70-73,75-77,80-81,83-92,105-106,108-111	impact-entry	-	no	yes	-	-	-	-
+coverage	quick	2-17,20,22,24-28,34-40,43-46,48-67,70-73,75-77,80-81,83-92,105-106,108-111	impact-frame	-	no	yes	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	motion-center	-	no	yes	-	-	-	-
+coverage	quick	92	multiple-responses-certified	-	yes	no	-	-	-	-
+coverage	quick	105	multiple-responses-certified	-	no	yes	-	-	-	-
+coverage	quick	21,23	normal-length	-	yes	no	-	-	-	-
+coverage	quick	20,22	outside-stage-Jn[Ns]	-	yes	no	-	-	-	-
+coverage	quick	62	point-net[m/s]	-	no	yes	-	-	-	-
+coverage	quick	85-86	reference-v[m/s]	-	no	yes	-	-	-	-
+coverage	quick	85-86	reference-w[rad/s]	-	no	yes	-	-	-	-
+coverage	quick	21,23	row-count	-	yes	no	-	-	-	-
+coverage	quick	21,23	solve-observed	-	yes	no	-	-	-	-
+coverage	quick	2-17,20,22,24-28,34-46,48-67,70-96,99-100,102-103,105-111	solve-pass	-	no	yes	-	-	-	-
+coverage	quick	2-17,20,22,24-28,34-46,48-67,70-96,99-100,102-103,105-111	solve-stop	-	no	yes	-	-	-	-
+coverage	quick	21,23	solve-time	-	yes	no	-	-	-	-
+coverage	quick	21,23	source	-	yes	no	-	-	-	-
+coverage	quick	28	stage-impact	-	no	yes	-	-	-	-
+coverage	quick	24-26	stage-net-omega[rad/s]	-	no	yes	-	-	-	-
+coverage	quick	24-26	stage-net[m/s]	-	no	yes	-	-	-	-
+coverage	quick	24-26	stage-omega[rad/s]	-	no	yes	-	-	-	-
+coverage	quick	24-26	stage-post[m/s]	-	no	yes	-	-	-	-
+coverage	quick	24-26	stage-pre[m/s]	-	no	yes	-	-	-	-
+coverage	quick	89	stick[m/s]	-	yes	no	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	sweep-origin	-	no	yes	-	-	-	-
+coverage	quick	2-11,16-17,20,22,24-28,43-46,77,83-84,86-92,105-106,108-109,111	sweep-source	-	no	yes	-	-	-	-
+coverage	quick	21,23	tangent[Ns]	-	yes	no	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	terminal	-	no	yes	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	tick[Nms]	-	no	yes	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	tick[Ns]	-	no	yes	-	-	-	-
+coverage	quick	91	toe-impact	-	no	yes	-	-	-	-
+coverage	quick	1-67,70-96,99-100,102-103,105-111	unused-solve	-	no	yes	-	-	-	-
+coverage	quick	21,23	warm-at-slice-start	-	yes	no	-	-	-	-
+coverage	quick	21,23	warm-count	-	yes	no	-	-	-	-
+coverage	quick	21,23	warm-seed	-	yes	no	-	-	-	-
+coverage	quick	21,23	warm-tangent[Ns]	-	yes	no	-	-	-	-
+coverage	quick	89	wedge-impact	-	no	yes	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::articulation::ship::group::driver::tests::locked_gravity_double_hit_closes_each_stage_on_the_moving_pivot	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::articulation::ship::group::driver::tests::locked_reactions_use_the_instantaneous_lever_at_start_inside_and_at_the_boundary	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::articulation::ship::group::mount_tests::offset_axis_loads_the_cut_endpoints_as_on_a_physical_half_disk	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::articulation::tests::a_merged_leaf_keeps_contacts_outside_the_declared_interface	ok	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::audit::convergence_tests::remote_support_is_in_the_kick_but_outside_the_impact_closure	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::kernel::dynamics::ccd::ccd_solver::tests::clipped_edges_distinguish_a_hole_from_an_internal_seam_and_a_sliding_exit	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::kernel::geometry::narrow_phase::pair_management::tests::compound_reorder_shrink_drop_and_recontact_fix_every_bucket_before_solve	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::kernel::geometry::narrow_phase::pair_management::tests::reparenting_a_loaded_collider_changes_its_solver_rank_even_in_the_same_bucket	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::kernel::pipeline::physics_pipeline::observation_tests::mixed_lanes_padding_and_second_manifold_match_with_one_and_three_workers	ok	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::kernel::pipeline::physics_pipeline::observation_tests::swept_simd_tests::simultaneous_feet_match_ledger_in_mixed_lanes_both_orders	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::kernel::pipeline::physics_pipeline::observation_tests::swept_simd_tests::timed_replay_of_the_second_slice_rechecks_left_corners_after_each_impact	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::simulation::contacts::observation_tests::one_instance_can_switch_modes_sleep_wake_and_reuse_slots_without_stale_seeds	ok	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::simulation::contacts::tests::compound_support_keeps_leaf_order_and_counts_each_substep_once	ok	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::simulation::timing::boundaries::gravity_and_an_impact_on_the_same_clock_have_separate_impulse_ledgers	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::simulation::timing::tests::crossing_does_not_shorten_the_path_or_charge_the_far_bank_at_departure	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::simulation::timing::tests::redirected_compound_finds_a_wall_beyond_the_first_sweep	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::simulation::timing::tests::two_impacts_in_the_first_slice_reactivate_the_complete_chain	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::backend::parallel_compound_contacts_follow_each_leaf_across_removal_and_reuse	ok	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::backend::reused_handles_switch_between_fast_translation_and_rotation	ok	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::p2::patches::open_hole_passes_a_narrow_insert_but_its_floor_supports_the_same_insert	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::p2::patches::sloping_edge_keeps_both_local_depths_and_no_buried_seam_vertex	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::p2::seams::a_slot_interrupts_the_same_66mm_slide	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::p2::seams::free_deck_and_cargo_keep_the_same_recoil_across_seams	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::p2::seams::split_cargo_crosses_a_fixed_deck_like_a_solid_box	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::p2::seams::split_cargo_crosses_a_moving_deck_like_a_solid_box	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::p2::tangent::a_supported_interior_patch_cannot_sink_after_the_first_tick	new	FAILED	-	-	-	-
+test	isleward_physics	-	src/lib.rs	solver::tests::sliding::nearly_flush_box_keeps_the_far_edge_across_unequal_tiles	ok	FAILED	-	-	-	-
+test	isleward_physics	-	tests/balance.rs	balanced_125kg_crates	ok	FAILED	-	-	-	-
+test	isleward_physics	-	tests/balance.rs	light_bias_inside_support_remains_balanced	ok	FAILED	-	-	-	-
+test	isleward_physics	-	tests/balance.rs	reversed_crates_on_translating_base	ok	FAILED	-	-	-	-
+test	isleward_physics	-	tests/impact_sweep.rs	held_out_gaps	FAILED	timeout	-	-	-	120s=timeout|360s=timeout
+test	isleward_physics	-	tests/impact_sweep.rs	heterogeneous_gaps	FAILED	missing	-	-	-	20s=timeout|360s=timeout
+test	isleward_physics	-	tests/impact_sweep.rs	independent_remote_fronts	FAILED	missing	-	-	-	20s=timeout|360s=FAILED
+test	isleward_physics	-	tests/impact_sweep.rs	opposed_fronts_in_long_trains	FAILED	missing	-	-	-	20s=timeout|360s=timeout
+test	isleward_physics	-	tests/impact_sweep.rs	reference_matches_closed_form	ok	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/impact_sweep.rs	releasing_middle_box	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/impact_sweep.rs	separating_then_rejoining	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/impact_sweep.rs	slow_four_fronts_37	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/impact_sweep.rs	slow_four_fronts_64	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/impact_sweep.rs	tilted_train_does_not_concentrate_moment_at_the_middle	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	a_bridge_joins_sleeping_stacks_and_unloads_both_when_removed	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	changed_support_or_external_impulse_wakes_the_affected_cargo_immediately	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	convoy_translates_the_index_until_relative_motion_requires_a_sweep	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	drift_rechecks_forces_spin_and_body_indices_every_tick	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	fixed_stack_skips_the_solver_but_preserves_warm_start_and_wakes_on_any_change	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	impact_exiting_the_original_sweep_joins_a_previously_unreachable_third_body	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	independent_impacts_match_the_common_clock_including_simultaneous_limits	FAILED	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/local_motion.rs	inserted_projectile_reaches_two_sleeping_targets_in_one_tick	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	isolated_fast_impacts_include_distant_prescribed_stops_without_a_global_retry	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	last_instant_impact_rechecks_the_whole_stack_but_not_the_other_stack	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	local_time_only_visits_the_impacted_lanes	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	moving_stack_rechecks_levers_before_reusing_the_solution	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	parallel_islands_commit_in_order_or_retry_from_the_shared_boundary	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	projectile_and_two_targets_preserve_the_analytic_solution_without_floor_friction	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	relative_drift_keeps_substep_rounding_and_rechecks_an_approaching_pair	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	releasing_the_deck_couples_both_sleeping_stacks_through_one_ship_mass	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	remote_impact_and_translating_stacks_match_separate_ticks	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	resting_rows_require_a_fixed_point_and_rejoin_the_active_set_before_impact	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/local_motion.rs	small_batches_of_simple_impacts_avoid_worker_dispatch	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/orbit_sweep.rs	simultaneous_rotors_dispatch_and_closed_pool_replays_the_same_boundary	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/orbit_sweep.rs	tilted_counterweighted_rotors_keep_the_first_impact_on_parallel_clocks	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	a_new_voxel_can_stop_the_fitting_without_blocking_the_underlying_arm	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	a_skew_inertia_cannot_model_a_rigid_member	ok	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/revolute.rs	an_overflowing_spin_cannot_publish_a_nonfinite_reaction	ok	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/revolute.rs	axial_tangency_does_not_hide_a_thin_overlapping_stop	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	invalid_geometry_identity_and_unsupported_roots_fail_before_advancing	ok	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/revolute.rs	limited_power_braking_reversal_and_counter_rotation_do_not_share_a_motor	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	mechanical_stops_are_unilateral_and_do_not_replay_the_impact	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	midway_self_collision_blocks_the_joint_but_does_not_launch_its_island	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	only_a_crossing_of_the_radial_extremum_can_stop_the_arm	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	shifting_the_mount_along_the_same_shaft_only_transports_the_bearing_moment	ok	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	spinning_tangent_to_a_voxel_ramp_has_no_normal_approach	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	the_mounted_workpiece_contributes_mass_moments_and_bearing_load	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	tilted_axis_feels_gravity_and_holding_is_not_free	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/revolute.rs	voxel_arm_with_a_metric_fitting_balances_thirty_start_stop_cycles	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/shaft_inputs.rs	off_axis_pull_rotates_the_mount_and_only_the_bearing_takes_the_remainder	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/shaft_inputs.rs	prescribed_base_reports_blocked_loads_even_for_the_single_ship_entry	ok	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/shaft_inputs.rs	repeated_inputs_sum_and_invalid_batches_never_partially_change_the_state	ok	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/shaft_inputs.rs	rotated_anisotropic_tip_impulse_drives_both_parent_and_child	ok	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/shaft_inputs.rs	separate_gravity_falls_once_and_the_bearing_carries_only_the_field_difference	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/shaft_inputs.rs	waiting_character_reaction_preserves_the_exact_pending_motor_receipt	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/stacking.rs	gravity_seed_cannot_hold_a_stack_beyond_the_friction_cone	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/stacking.rs	heavy_crate_dropped_on_narrow_movable_post_settles	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/stacking.rs	offset_and_rotated_boxes_stop_exchanging_corner_impacts	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/stacking.rs	small_interface_slips_must_not_accumulate_up_a_supported_column	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/stacking.rs	tilted_crate_across_two_stem_sections_balances_on_actual_contacts	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/stacking.rs	unsupported_center_of_mass_still_tips_off_the_edge	ok	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/surface_boundary.rs	a_one_cell_step_keeps_its_lower_tread_and_vertical_riser	FAILED	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/surface_boundary.rs	only_the_missing_cell_allows_passage_across_the_chunked_floor	FAILED	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/surface_boundary.rs	only_the_thin_ramp_has_a_transverse_passage_above_its_floor	FAILED	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/surface_boundary.rs	prescribed_thin_plate_sweeps_into_a_stationary_probe	FAILED	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/surface_motion.rs	a_bridge_on_two_rotated_boxes_sleeps_as_one_and_wakes_on_release	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	lateral_roll_is_independent_of_both_partitions	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	moving_deck_preserves_relative_slide_and_roll	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	partitioned_roll_mirrors_lateral_push	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	prism_mirrors_lateral_push_on_wedge	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	prism_rolls_over_successive_edges_then_clears_toe	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	ramps_share_surface_but_only_thin_allows_passage	ok	missing	-	-	-	20s=ok
+test	isleward_physics	-	tests/surface_motion.rs	roll_is_independent_of_both_partitions	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	rolling_off_unloads_the_box_without_hiding_the_landing_on_the_same_deck	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	slide_is_independent_of_ramp_partition	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	slider_follows_coulomb_acceleration_then_clears_toe	FAILED	missing	-	-	-	20s=FAILED
+test	isleward_physics	-	tests/surface_motion.rs	voxel_drum_matches_clipped_prism	ok	missing	-	-	-	20s=ok
+test	isleward_physics_test	-	src/lib.rs	dynamics::phase_tests::touching_pair_uses_the_incident_speed	new	FAILED	-	-	-	-

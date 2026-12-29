@@ -498,7 +498,7 @@ fn subtract(pieces: &mut Vec<Region>, side: usize, shape: &Convex) {
 }
 
 #[cfg(test)]
-fn permitted_faces(shape: &Collider, head: Aabb, mut emit: impl FnMut(DVec3, &[DVec3])) {
+pub(crate) fn permitted_faces(shape: &Collider, head: Aabb, mut emit: impl FnMut(DVec3, &[DVec3])) {
     let shape = Convex::new(shape);
     let cutout = Collider::cuboid(head.min, head.max);
     let mask = Convex::new(&cutout);

@@ -9,6 +9,8 @@ mod quarantine;
 pub use quarantine::Quarantine;
 mod solve;
 mod substep;
+#[cfg(test)]
+pub(crate) mod toi;
 
 struct DeferredBvhOptimizeJob<T> {
     pending: std::sync::Arc<std::sync::Mutex<Option<T>>>,

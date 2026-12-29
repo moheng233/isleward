@@ -24,7 +24,7 @@ pub use self::rigid_body::{RigidBody, RigidBodyBuilder};
 
 pub use self::rigid_body_set::RigidBodySet;
 
-mod ccd;
+pub(crate) mod ccd;
 mod integration_parameters;
 
 mod island_manager;

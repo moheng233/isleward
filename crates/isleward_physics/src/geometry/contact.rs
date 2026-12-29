@@ -60,6 +60,14 @@ impl BoundGeometry {
         }
     }
 
+    #[cfg(test)]
+    pub fn surface_len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Tree(tree) => tree.surface_len(),
+        }
+    }
+
     pub fn needs_boundary(&self) -> bool {
         match self {
             Self::One(raw) => raw[0].hull.is_some(),

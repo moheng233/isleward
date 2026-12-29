@@ -1,4 +1,4 @@
-use super::{Articulation, Command, DVec3, Drive, Error, Load, State, Step};
+use super::{Articulation, Command, DVec3, Drive, Error, Load, PointResponse, State, Step};
 use crate::{
     BodyGeometry, BodyOf, Collider, Pose,
     broad_phase::{Aabb, LocalTree},
@@ -8,12 +8,14 @@ use crate::{
     },
 };
 use glam::DQuat;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
 mod geometry_tests;
 mod group;
 mod projection;
+#[cfg(test)]
+mod recoil_tests;
 pub use group::{GroupStep, RootStep, advance_group, advance_mixed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +41,10 @@ struct Kick {
 
 enum Phase {
     Waiting,
-    Ready(Vec<Kick>),
+    Ready {
+        kicks: Vec<Kick>,
+        basis: OnceLock<Result<Box<projection::Basis>, Error>>,
+    },
 }
 
 pub struct Ship<G = Arc<[Collider]>> {
@@ -277,6 +282,74 @@ impl<G: BodyGeometry> Ship<G> {
         Ok(())
     }
 
+    pub fn point_response(
+        &self,
+        id: u64,
+        point: DVec3,
+        axis: DVec3,
+        bodies_by_id: &[BodyOf<G>],
+    ) -> Result<PointResponse, Error> {
+        let Phase::Ready { basis, .. } = &self.phase else {
+            return Err(Error::Input);
+        };
+        if self.members.is_empty() || !point.is_finite() || !axis.is_normalized() {
+            return Err(Error::Input);
+        }
+        let &slot = self.rig.slots.get(&id).ok_or(Error::Input)?;
+        let mut prior = Vec::new();
+        for (i, body) in std::iter::once(&self.hull).chain(&self.members).enumerate() {
+            let index = bodies_by_id
+                .binary_search_by_key(&body.id, |b| b.id)
+                .map_err(|_| Error::Input)?;
+            let staged = &bodies_by_id[index];
+            if body.pose != staged.pose
+                || body.mass != staged.mass
+                || body.prescribed != staged.prescribed
+                || !body.colliders.same(&staged.colliders)
+            {
+                return Err(Error::Input);
+            }
+            if body.linear != staged.linear || body.angular != staged.angular {
+                let load = Load {
+                    linear: body.mass.kg * (staged.linear - body.linear),
+                    angular: angular_momentum(body, staged.angular - body.angular),
+                };
+                if !load.is_finite() {
+                    return Err(Error::Input);
+                }
+                prior.push((i, load));
+            }
+        }
+        #[cfg(test)]
+        recoil_tests::prior_capacity(prior.capacity() * size_of::<(usize, Load)>());
+        let body = self.body(slot);
+        let arm = point - body.center();
+        let unit = Load {
+            linear: axis,
+            angular: arm.cross(axis),
+        };
+        let basis = basis
+            .get_or_init(|| projection::Basis::factor(self).map(Box::new))
+            .as_deref()
+            .map_err(|&e| e)?;
+        let projected = basis.solve(|i| if i == slot { unit } else { Load::ZERO });
+        let (dv, dw) = projected.velocities[slot];
+        let inverse_mass = axis.dot(dv + dw.cross(arm));
+        let mut speed = axis.dot(body.velocity_at(point));
+        // 广义质量矩阵对称。用同一单位响应回算暂存外力在支点上的速度增量。
+        for (i, load) in prior {
+            let (v, w) = projected.velocities[i];
+            speed += load.linear.dot(v) + load.angular.dot(w);
+        }
+        if !speed.is_finite() || !inverse_mass.is_finite() || inverse_mass < 0. {
+            return Err(Error::UnsafeStep);
+        }
+        Ok(PointResponse {
+            speed,
+            inverse_mass,
+        })
+    }
+
     pub fn apply_kicks(&mut self, kicks: &[(u64, DVec3, DVec3)]) -> Result<(), Error> {
         if kicks.is_empty() {
             return Ok(());
@@ -306,7 +379,10 @@ impl<G: BodyGeometry> Ship<G> {
             .zip(&mut projection.velocities)
             .enumerate()
         {
-            if let Phase::Ready(previous) = &self.phase {
+            if let Phase::Ready {
+                kicks: previous, ..
+            } = &self.phase
+            {
                 let mut kick = Kick {
                     external: loads[slot],
                     applied: Load {
@@ -348,7 +424,7 @@ impl<G: BodyGeometry> Ship<G> {
         for (c, speed) in self.commands.iter_mut().zip(projection.rates) {
             c.state.speed = speed;
         }
-        if let Phase::Ready(entries) = &mut self.phase {
+        if let Phase::Ready { kicks: entries, .. } = &mut self.phase {
             *entries = ledger;
         }
         Ok(())
@@ -415,7 +491,10 @@ impl<G: BodyGeometry> Ship<G> {
         {
             return Err(Error::Input);
         }
-        self.phase = Phase::Ready(Vec::new());
+        self.phase = Phase::Ready {
+            kicks: Vec::new(),
+            basis: OnceLock::new(),
+        };
         Ok(None)
     }
 

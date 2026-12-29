@@ -5,7 +5,7 @@ use isleward_defs::ROTOR_WIDTH;
 use isleward_physics::broad_phase::Aabb;
 use isleward_physics::geometry::boundary::SourceKey;
 use isleward_physics::solver::{
-    articulation::{Articulation, Joint, Ship, Stamp},
+    articulation::{Articulation, Joint, PointResponse, Ship, Stamp},
     revolute::{Drive, Error, Mount, State, TreeLink},
 };
 #[cfg(test)]
@@ -15,6 +15,8 @@ use std::sync::LazyLock;
 use voxel::Shape;
 
 mod diagnostic;
+#[cfg(test)]
+mod recoil;
 #[cfg(test)]
 mod tests;
 
@@ -196,6 +198,41 @@ impl Shafts {
         self.ships.is_empty()
     }
 
+    pub(super) fn point_response(
+        &self,
+        rotors: &Rotors,
+        member: SpatialId,
+        point: DVec3,
+        axis: DVec3,
+        bodies: &[TreeBody],
+    ) -> Result<Option<PointResponse>, String> {
+        let mut root = member;
+        while let Some(key) = rotors.heads.get(&root) {
+            root = rotors.axes[key].base;
+        }
+        // assemblies 按有序根创建，单独的动态体不在船表中。
+        let ship = self
+            .ships
+            .binary_search_by_key(&root.local, |ship| ship.hull().id)
+            .ok()
+            .map(|slot| &self.ships[slot])
+            .filter(|ship| !ship.members().is_empty());
+        match ship {
+            Some(ship) => {
+                #[cfg(test)]
+                let observe = recoil::observe(ship, bodies, member.local, point);
+                let response = ship
+                    .point_response(member.local, point, axis, bodies)
+                    .map_err(fail)?;
+                #[cfg(test)]
+                observe(response);
+                Ok(Some(response))
+            }
+            None if root == member => Ok(None),
+            None => Err("missing rotor assembly".into()),
+        }
+    }
+
     fn receive(&mut self, tick: u64) -> Result<(), String> {
         for s in &mut self.ships {
             let stamp = s.stamp();
@@ -228,6 +265,10 @@ impl Shafts {
                 ship.set_gravity(id, acceleration).map_err(fail)?;
             }
             ship.apply_kicks(&kicks).map_err(fail)?;
+            #[cfg(test)]
+            if sample_gravity {
+                recoil::projected(ship);
+            }
         }
         Ok(())
     }

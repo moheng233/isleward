@@ -120,7 +120,9 @@ fn jump_impulse(world: &mut LogicWorld, pair: &[TreeBody]) -> f64 {
         jump: true,
         ..Default::default()
     });
-    world.move_player(&mut player, &mut bodies).unwrap();
+    world
+        .move_player(&mut player, &mut bodies, |_, _, _, _, _, _| Ok(None))
+        .unwrap();
     assert!(player.support.is_none() && player.feet.z > feet.z);
     let recoil = (before.0 - bodies[1].linear.z) * bodies[1].mass.kg;
     let impulse = (player.velocity.z - before.1 - gravity * DT) * player.mass;
@@ -195,6 +197,44 @@ fn changed_mount_rejects_stale_parent_and_empty_set_retires_the_pair() {
         let replay = jump_impulse(&mut world, &old);
         assert!((replay - 7. * 80.).abs() < 1e-8, "{remove} {replay}");
     }
+}
+
+#[test]
+fn mounted_jump_load_reaches_the_axis_once_in_the_same_tick() {
+    let (mut world, rotor) = mounted_island();
+    let disk = world.snapshot(rotor.head).unwrap();
+    let mass = disk.free_mass.unwrap();
+    let weight = mass * 9.81 * DT;
+    let feet = disk.pose.point(DVec3::new(2., 2., 1.) * CELL);
+    world.spawn_player(feet).unwrap();
+    world.step([]).unwrap();
+    let player = world.player().unwrap();
+    assert_eq!(player.support.unwrap().body, rotor.head.local);
+    let before = world.snapshot(rotor.head).unwrap();
+    world.control(Control {
+        jump: true,
+        ..Default::default()
+    });
+    world.step([]).unwrap();
+    let jumping = world.player().unwrap();
+    assert!(jumping.support.is_none() && jumping.feet.z > feet.z);
+    let impulse = (jumping.velocity.z - player.velocity.z + 9.81 * DT) * player.mass;
+    let after = world.snapshot(rotor.head).unwrap();
+    let net = mass * (after.linear.z - before.linear.z);
+    let axis = after.rotor_head().unwrap().load_n * DT;
+    assert!(impulse > 0. && net.abs() < 1e-8, "{impulse} {net}");
+    assert!(
+        (axis - impulse - weight - net).abs() < 1e-8,
+        "{axis} {impulse} {weight} {net}"
+    );
+    eprintln!(
+        "mounted_jump initial_z={} final_z={} disk_dp={net} impulse={impulse} axis={axis} weight={weight}",
+        player.velocity.z, jumping.velocity.z
+    );
+    world.step([]).unwrap();
+    let next = world.snapshot(rotor.head).unwrap().rotor_head().unwrap();
+    assert!((next.load_n * DT - weight).abs() < 1e-8);
+    assert!((world.player().unwrap().velocity.z - jumping.velocity.z + 9.81 * DT).abs() < 1e-8);
 }
 
 fn tree(s: &SpatialSnapshot) -> &LocalTree {

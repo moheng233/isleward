@@ -6,12 +6,15 @@ use crate::{
     BodyGeometry, BodyOf, Collider, Pose,
     broad_phase::{Aabb, BroadPhase},
     geometry::boundary::Raw,
+    solver::articulation::PointResponse,
 };
 
 mod bearing;
 mod collision;
 #[cfg(test)]
 mod departure_tests;
+#[cfg(test)]
+mod launch_tests;
 mod sweep;
 #[cfg(test)]
 mod tests;
@@ -55,11 +58,24 @@ pub struct Control {
 }
 
 #[derive(Clone, Copy)]
-struct Drive {
+pub struct Drive {
     control: Control,
+    dt: f64,
     jump_speed: f64,
     air_force_fraction: f64,
     late_jump: bool,
+}
+
+impl Drive {
+    pub fn new(control: Control, dt: f64) -> Self {
+        Self {
+            control,
+            dt,
+            jump_speed: JUMP_SPEED,
+            air_force_fraction: 0.1,
+            late_jump: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,25 +188,25 @@ impl Character {
         gravity: DVec3,
         dt: f64,
     ) -> Result<(), String> {
-        let drive = Drive {
-            control,
-            jump_speed: JUMP_SPEED,
-            air_force_fraction: 0.1,
-            late_jump: false,
-        };
-        self.move_indexed(broad, bodies, drive, gravity, dt)
-            .map(|_| ())
+        self.move_indexed(
+            broad,
+            bodies,
+            Drive::new(control, dt),
+            gravity,
+            |_, _, _, _| Ok(None),
+        )
+        .map(|_| ())
     }
 
-    fn move_indexed(
+    pub fn move_indexed<G: BodyGeometry>(
         &mut self,
         broad: &mut BroadPhase,
-        bodies: &mut [BodyOf<impl BodyGeometry>],
+        bodies: &mut [BodyOf<G>],
         drive: Drive,
         gravity: DVec3,
-        dt: f64,
+        response: impl FnOnce(&[BodyOf<G>], u64, DVec3, DVec3) -> Result<Option<PointResponse>, String>,
     ) -> Result<Walk, String> {
-        let control = drive.control;
+        let Drive { control, dt, .. } = drive;
         self.validate()?;
         if !dt.is_finite() || dt < 0.0 || !gravity.is_finite() || !control.direction.is_finite() {
             return Err("invalid character step input".into());
@@ -222,11 +238,26 @@ impl Character {
                 .position(|body| body.id == support.body)
                 .unwrap();
             let point = bodies[index].pose.point(support.point);
-            // 横向蹬力会暂时转动脚下刚体。以施力前的支撑点速度限制起跳冲量。
-            let relative = self.velocity.z - self.takeoff_velocity.z;
-            let recoil = bearing::reaction(broad, bodies, index, point)?.inverse_mass();
-            let impulse = (drive.jump_speed - relative).max(0.) / (self.mass.recip() + recoil);
-            self.apply_impulse(&mut bodies[index], point, DVec3::Z * impulse);
+            // 机构在本刻稍后才投影，当前支点响应已计入横蹬和同船其他增量。
+            let support = match response(bodies, support.body, point, DVec3::Z)? {
+                Some(value) => value,
+                None => PointResponse {
+                    speed: self.takeoff_velocity.z,
+                    inverse_mass: bearing::reaction(broad, bodies, index, point)?.inverse_mass(),
+                },
+            };
+            if !support.speed.is_finite()
+                || !support.inverse_mass.is_finite()
+                || support.inverse_mass < 0.
+            {
+                return Err("invalid jump support response".into());
+            }
+            let relative = self.velocity.z - support.speed;
+            let impulse =
+                (drive.jump_speed - relative).max(0.) / (self.mass.recip() + support.inverse_mass);
+            if impulse > 0. {
+                self.apply_impulse(&mut bodies[index], point, DVec3::Z * impulse);
+            }
             self.support = None;
             self.support_load = 0.0;
             Walk::Jumped

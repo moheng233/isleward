@@ -31,6 +31,18 @@ pub(super) struct Flight {
     blocked: u8,
 }
 
+impl Drive {
+    pub fn workshop(control: Control, late_jump: bool) -> Self {
+        Self {
+            control,
+            dt: DT,
+            jump_speed: WORKSHOP_JUMP_SPEED,
+            air_force_fraction: WORKSHOP_AIR_FORCE,
+            late_jump,
+        }
+    }
+}
+
 impl Character {
     pub fn flying(&self) -> bool {
         self.flight.is_some()
@@ -80,14 +92,9 @@ impl Character {
         self.move_indexed(
             broad,
             bodies,
-            Drive {
-                control,
-                jump_speed: WORKSHOP_JUMP_SPEED,
-                air_force_fraction: WORKSHOP_AIR_FORCE,
-                late_jump,
-            },
+            Drive::workshop(control, late_jump),
             gravity,
-            DT,
+            |_, _, _, _| Ok(None),
         )
     }
 

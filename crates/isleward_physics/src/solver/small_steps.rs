@@ -176,6 +176,19 @@ impl SmallSteps {
         self.run(broad, bodies, dt, joints, &mut Report::Off)
     }
 
+    #[cfg(test)]
+    pub(super) fn step_jointed_audit(
+        &mut self,
+        broad: &mut BroadPhase,
+        bodies: &mut [BodyOf<impl BodyGeometry>],
+        dt: f64,
+        joints: &mut impl JointDriver,
+    ) -> Result<super::audit::StepAudit, String> {
+        let mut audit = super::audit::StepAudit::default();
+        self.run(broad, bodies, dt, joints, &mut Report::Audit(&mut audit))?;
+        Ok(audit)
+    }
+
     fn run(
         &mut self,
         broad: &mut BroadPhase,

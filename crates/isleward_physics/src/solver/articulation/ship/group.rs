@@ -15,6 +15,8 @@ use crate::{
 use std::{collections::BTreeMap, sync::Arc};
 
 mod driver;
+#[cfg(test)]
+mod mount_tests;
 use driver::Driver;
 
 #[derive(Debug)]
@@ -125,7 +127,7 @@ impl SmallSteps {
         let mut driver = Driver::new();
         for &i in &order {
             let ship = &ships[i];
-            let Phase::Ready(kicks) = &ship.phase else {
+            let Phase::Ready { kicks, .. } = &ship.phase else {
                 return Err(Error::Input);
             };
             if ship.stamp.tick != tick {

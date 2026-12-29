@@ -572,7 +572,7 @@ impl LogicWorld {
             self.physics.small_steps.keep_awake(bodies[applied.slot].id);
         }
         let walk = if let Some(player) = actor.as_mut() {
-            self.move_player(player, &mut bodies)?
+            self.move_player(player, &mut bodies, rotor::Shafts::point_response)?
         } else {
             Walk::Other
         };

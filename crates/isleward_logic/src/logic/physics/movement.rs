@@ -1,7 +1,11 @@
 use super::*;
+use isleward_physics::{character::Drive, solver::articulation::PointResponse};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod coyote;
 
 const DOUBLE_TAP: u64 = 15;
 const JUMP_BUFFER: u64 = 6;
@@ -65,13 +69,38 @@ impl LogicWorld {
         &mut self,
         player: &mut Character,
         bodies: &mut [TreeBody],
+        response: impl FnOnce(
+            &rotor::Shafts,
+            &rotor::Rotors,
+            SpatialId,
+            DVec3,
+            DVec3,
+            &[TreeBody],
+        ) -> Result<Option<PointResponse>, String>,
     ) -> Result<Walk, String> {
         let tick = self.next_tick;
         let gravity = self.gravity(player.feet);
+        let scope = self.ids.scope();
+        let response = |staged: &[TreeBody], local, point, axis| {
+            response(
+                &self.physics.shafts,
+                &self.physics.rotors,
+                SpatialId { scope, local },
+                point,
+                axis,
+                staged,
+            )
+        };
         let mut input = self.physics.input;
         let mut control = input.movement;
         let Some(motion) = self.physics.workshop.as_mut() else {
-            player.step_indexed(&mut self.physics.broad, bodies, control, gravity, DT)?;
+            player.move_indexed(
+                &mut self.physics.broad,
+                bodies,
+                Drive::new(control, DT),
+                gravity,
+                response,
+            )?;
             return Ok(Walk::Other);
         };
         let toggle = motion.toggle(tick, control.jump);
@@ -98,8 +127,13 @@ impl LogicWorld {
             });
         control.jump = (input.jump_held && !motion.ignore_hold)
             || motion.buffered.is_some_and(|at| tick - at <= JUMP_BUFFER);
-        let walk =
-            player.workshop_walk(&mut self.physics.broad, bodies, control, late_jump, gravity)?;
+        let walk = player.move_indexed(
+            &mut self.physics.broad,
+            bodies,
+            Drive::workshop(control, late_jump),
+            gravity,
+            response,
+        )?;
         if walk == Walk::Jumped {
             motion.buffered = None;
             motion.grace = None;

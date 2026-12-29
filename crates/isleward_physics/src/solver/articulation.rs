@@ -14,6 +14,12 @@ mod tests;
 
 pub use ship::{GroupStep, Receipt, RootStep, Ship, Stamp, advance_group, advance_mixed};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointResponse {
+    pub speed: f64,
+    pub inverse_mass: f64,
+}
+
 #[derive(Clone)]
 pub struct Joint<G = Arc<[Collider]>> {
     pub mount: Mount,

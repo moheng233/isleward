@@ -2,23 +2,21 @@ use super::*;
 use isleward_physics::broad_phase::{Aabb, DynamicTree, Leaf};
 use std::collections::HashMap;
 
+#[cfg(test)]
+mod tests;
+
 const PICK: u8 = 1;
 const COLLISION: u8 = 2;
 const FIELD: u8 = 4;
 
 #[derive(Clone)]
 pub(in crate::logic) struct Boundary {
-    pub body: Body,
-    local: LocalTree,
+    pub body: TreeBody,
     family: SpatialId,
     pub(in crate::logic) voxel_colliders: usize,
 }
 
 impl Boundary {
-    pub(in crate::logic) fn local(&self) -> &LocalTree {
-        &self.local
-    }
-
     fn intersects(&self, pose: Pose, shape: &Collider) -> bool {
         let body = &self.body;
         let center = body.pose.local(pose.point((shape.min + shape.max) * 0.5));
@@ -27,11 +25,16 @@ impl Boundary {
             min: center - r,
             max: center + r,
         };
-        self.local.any(query, |ci| {
-            let other = &body.colliders[ci];
-            query.max.cmpgt(other.min).all()
-                && query.min.cmplt(other.max).all()
-                && solver::overlaps(pose, shape, body.pose, other)
+        body.colliders.visit_raw(query, |ci| {
+            #[cfg(test)]
+            tests::VISITS.with_borrow_mut(|v| v.fixed += 1);
+            let other = body.colliders.raw(ci);
+            if !query.max.cmpgt(other.min).all() || !query.min.cmplt(other.max).all() {
+                return false;
+            }
+            #[cfg(test)]
+            tests::VISITS.with_borrow_mut(|v| v.overlaps += 1);
+            solver::overlaps(pose, shape, body.pose, other)
         })
     }
 }
@@ -62,7 +65,7 @@ impl Object {
         });
         let pick = voxels.into_iter().chain(pickup).reduce(Aabb::union);
         let rigid = entity.simulation.rigid.as_ref();
-        let colliders = rigid.and_then(|r| r.local.bounds());
+        let colliders = rigid.and_then(|r| r.body.colliders.bounds());
         let field = rigid.and_then(|r| r.field);
         let local = [
             pick,
@@ -129,7 +132,7 @@ impl Projection {
         self.bodies.is_empty()
     }
 
-    pub(super) fn body(&self, id: SpatialId) -> Option<&Body> {
+    pub(super) fn body(&self, id: SpatialId) -> Option<&TreeBody> {
         self.bodies.get(&id).map(|b| &b.body)
     }
 
@@ -165,26 +168,40 @@ impl Projection {
     }
 
     pub(super) fn copy_blocked(&self, source: SpatialId, pose: Pose, player: &Character) -> bool {
-        let moved = &self.bodies[&source];
-        let shapes = &moved.body.colliders;
-        if moved.local.any(player.bounds_in(pose), |i| {
-            player.overlaps(pose, &shapes[i])
-        }) {
+        let shapes = &self.bodies[&source].body.colliders;
+        shapes.is_empty() || self.blocked(shapes, pose, Some(player), &[])
+    }
+
+    pub(super) fn blocked(
+        &self,
+        shapes: &LocalTree,
+        pose: Pose,
+        player: Option<&Character>,
+        excluded: &[SpatialId],
+    ) -> bool {
+        let Some(bounds) = shapes.bounds() else {
+            return false;
+        };
+        if player.is_some_and(|player| overlaps_player(shapes, pose, player)) {
             return true;
         }
-        let Some(bounds) = moved.local.bounds() else {
-            return true;
-        };
         self.tree.any(bounds.world(pose), COLLISION, |id| {
+            #[cfg(test)]
+            tests::VISITS.with_borrow_mut(|v| v.scene += 1);
+            if excluded.contains(&id) {
+                return false;
+            }
             let other = &self.bodies[&id];
             let relative = Pose {
                 translation: pose.local(other.body.pose.translation),
                 rotation: pose.rotation.conjugate() * other.body.pose.rotation,
             };
-            other.local.bounds().is_some_and(|b| {
-                moved
-                    .local
-                    .any(b.world(relative), |i| other.intersects(pose, &shapes[i]))
+            other.body.colliders.bounds().is_some_and(|b| {
+                shapes.visit_raw(b.world(relative), |i| {
+                    #[cfg(test)]
+                    tests::VISITS.with_borrow_mut(|v| v.moved += 1);
+                    other.intersects(pose, shapes.raw(i))
+                })
             })
         })
     }
@@ -192,17 +209,14 @@ impl Projection {
     pub(super) fn overlaps_player(&self, player: &Character) -> bool {
         self.tree
             .any(player.bounds_in(Pose::IDENTITY), COLLISION, |id| {
-                let boundary = &self.bodies[&id];
-                let pose = boundary.body.pose;
-                boundary.local.any(player.bounds_in(pose), |i| {
-                    player.overlaps(pose, &boundary.body.colliders[i])
-                })
+                let body = &self.bodies[&id].body;
+                overlaps_player(&body.colliders, body.pose, player)
             })
     }
 
-    pub(super) fn field_at(&self, point: DVec3) -> Option<&Body> {
-        let mut best: Option<&Body> = None;
-        let distance = |b: &Body| b.center().distance_squared(point);
+    pub(super) fn field_at(&self, point: DVec3) -> Option<&TreeBody> {
+        let mut best: Option<&TreeBody> = None;
+        let distance = |b: &TreeBody| b.center().distance_squared(point);
         self.tree.any(
             Aabb {
                 min: point,
@@ -256,7 +270,7 @@ impl Projection {
         ids
     }
 
-    pub(super) fn moved(&mut self, id: SpatialId, body: &Body) {
+    pub(super) fn moved(&mut self, id: SpatialId, body: &TreeBody) {
         let old = &mut self.bodies.get_mut(&id).unwrap().body;
         if old.pose != body.pose {
             let object = self.objects.get_mut(&id).unwrap();
@@ -265,6 +279,14 @@ impl Projection {
         }
         old.clone_from(body);
     }
+}
+
+fn overlaps_player(tree: &LocalTree, pose: Pose, player: &Character) -> bool {
+    tree.visit_raw(player.bounds_in(pose), |i| {
+        #[cfg(test)]
+        tests::VISITS.with_borrow_mut(|v| v.player += 1);
+        player.overlaps(pose, tree.raw(i))
+    })
 }
 
 impl Physics {
@@ -281,7 +303,6 @@ impl Physics {
         let leaf = scene.objects.remove(&id).and_then(|o| o.leaf);
         if let Some(old) = scene.bodies.remove(&id) {
             self.balanced = false;
-            self.broad.set_local(id.local, None);
             let count = self.family_sizes.get_mut(&old.family).unwrap();
             *count -= 1;
             if *count == 0 {
@@ -309,15 +330,13 @@ impl Physics {
         scene.objects.insert(id, object);
         if let Some(rigid) = &entity.simulation.rigid {
             self.balanced = false;
-            self.broad.set_local(id.local, Some(rigid.local.clone()));
             *self.family_sizes.entry(entity.family).or_default() += 1;
             scene.bodies.insert(
                 id,
                 Boundary {
                     body: rigid.body.clone(),
-                    local: rigid.local.clone(),
                     family: entity.family,
-                    voxel_colliders: rigid.geometry.colliders().len(),
+                    voxel_colliders: rigid.geometry.voxel_count(),
                 },
             );
         }

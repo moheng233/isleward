@@ -2,8 +2,9 @@ use super::{
     CONTACT_MARGIN, Character, Contact, HEIGHT, MAX_TRAVEL, RADIUS, SKIN, contact, surface_contact,
 };
 use crate::{
-    Body, Pose,
+    BodyGeometry, BodyOf, Pose,
     broad_phase::{Aabb, BroadPhase},
+    geometry::boundary::Raw,
 };
 use glam::DVec3;
 
@@ -56,12 +57,12 @@ impl<'a> Sweep<'a> {
         self.broad.local(i).ordered(query, start, &mut self.shapes);
     }
 
-    pub fn contacts(
+    pub fn contacts<G: BodyGeometry>(
         &mut self,
         player: &mut Character,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<G>],
         t: Option<f64>,
-        mut visit: impl FnMut(&mut Character, usize, &mut Body, Pose, Contact),
+        mut visit: impl FnMut(&mut Character, usize, &mut BodyOf<G>, Pose, Contact),
     ) -> f64 {
         let mut deepest = 0.0_f64;
         self.bodies(player.feet, 0);
@@ -97,7 +98,13 @@ impl<'a> Sweep<'a> {
         deepest
     }
 
-    pub fn path_clear(&self, a: DVec3, b: DVec3, bodies: &[Body], t: f64) -> bool {
+    pub fn path_clear(
+        &self,
+        a: DVec3,
+        b: DVec3,
+        bodies: &[BodyOf<impl BodyGeometry>],
+        t: f64,
+    ) -> bool {
         let n = ((b - a).length() / MAX_TRAVEL).ceil().max(1.0) as usize;
         !self.broad.any(world(a).union(world(b)), |i| {
             let body = &bodies[i];
@@ -106,7 +113,8 @@ impl<'a> Sweep<'a> {
             self.broad.local(i).any(query, |ci| {
                 (1..=n).any(|k| {
                     let feet = a.lerp(b, k as f64 / n as f64);
-                    contact(feet, pose, &body.colliders[ci], 0.).is_some_and(|hit| hit.depth > SKIN)
+                    contact(feet, pose, body.colliders.raw(Raw(ci)), 0.)
+                        .is_some_and(|hit| hit.depth > SKIN)
                 })
             })
         })

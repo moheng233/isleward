@@ -3,15 +3,20 @@ use crate::material::STEEL_PANEL;
 use glam::{DMat3, DQuat};
 use isleward_defs::ROTOR_WIDTH;
 use isleward_physics::broad_phase::Aabb;
+use isleward_physics::geometry::boundary::SourceKey;
 use isleward_physics::solver::{
-    articulation::{Articulation, Joint, Ship, Stamp},
-    revolute::{Drive, Error, Link, Mount, State},
+    articulation::{Articulation, Joint, PointResponse, Ship, Stamp},
+    revolute::{Drive, Error, Mount, State, TreeLink},
 };
+#[cfg(test)]
+use isleward_physics::{Body, solver::revolute::Link};
 use std::f64::consts::TAU;
 use std::sync::LazyLock;
 use voxel::Shape;
 
 mod diagnostic;
+#[cfg(test)]
+mod recoil;
 #[cfg(test)]
 mod tests;
 
@@ -142,10 +147,11 @@ pub(super) fn disk() -> VoxelModel {
     model
 }
 
-pub(super) fn disk_colliders() -> &'static [Collider] {
-    static SURFACE: LazyLock<Vec<Collider>> =
-        LazyLock::new(|| Geometry::compile(&disk().snapshot(), None, density).colliders());
-    &SURFACE
+pub(super) fn disk_colliders() -> &'static LocalTree {
+    static DISK: LazyLock<LocalTree> = LazyLock::new(|| {
+        Geometry::compile(&disk().snapshot(), None, density).collision_tree(std::iter::empty())
+    });
+    &DISK
 }
 
 fn rest(p: &ResolvedPlacement) -> Pose {
@@ -170,10 +176,10 @@ pub(super) fn mounted_pose(base: Pose, p: &ResolvedPlacement) -> Pose {
 #[derive(Default)]
 pub(super) struct Shafts {
     pub(super) changed: bool,
-    ships: Vec<Ship>,
+    ships: Vec<Ship<LocalTree>>,
 }
 
-fn slot(bodies: &[Body], id: u64) -> usize {
+fn slot(bodies: &[TreeBody], id: u64) -> usize {
     bodies
         .binary_search_by_key(&id, |b| b.id)
         .expect("live shaft member")
@@ -183,13 +189,48 @@ fn fail(e: Error) -> String {
     format!("旋转轴求解失败 {e:?}")
 }
 
-fn assembly(ship: &Ship) -> impl Iterator<Item = &Body> {
+fn assembly(ship: &Ship<LocalTree>) -> impl Iterator<Item = &TreeBody> {
     std::iter::once(ship.hull()).chain(ship.members())
 }
 
 impl Shafts {
     pub(super) fn is_empty(&self) -> bool {
         self.ships.is_empty()
+    }
+
+    pub(super) fn point_response(
+        &self,
+        rotors: &Rotors,
+        member: SpatialId,
+        point: DVec3,
+        axis: DVec3,
+        bodies: &[TreeBody],
+    ) -> Result<Option<PointResponse>, String> {
+        let mut root = member;
+        while let Some(key) = rotors.heads.get(&root) {
+            root = rotors.axes[key].base;
+        }
+        // assemblies 按有序根创建，单独的动态体不在船表中。
+        let ship = self
+            .ships
+            .binary_search_by_key(&root.local, |ship| ship.hull().id)
+            .ok()
+            .map(|slot| &self.ships[slot])
+            .filter(|ship| !ship.members().is_empty());
+        match ship {
+            Some(ship) => {
+                #[cfg(test)]
+                let observe = recoil::observe(ship, bodies, member.local, point);
+                let response = ship
+                    .point_response(member.local, point, axis, bodies)
+                    .map_err(fail)?;
+                #[cfg(test)]
+                observe(response);
+                Ok(Some(response))
+            }
+            None if root == member => Ok(None),
+            None => Err("missing rotor assembly".into()),
+        }
     }
 
     fn receive(&mut self, tick: u64) -> Result<(), String> {
@@ -203,7 +244,7 @@ impl Shafts {
         Ok(())
     }
 
-    fn project(&mut self, bodies: &mut [Body], sample_gravity: bool) -> Result<(), String> {
+    fn project(&mut self, bodies: &mut [TreeBody], sample_gravity: bool) -> Result<(), String> {
         let mut kicks = Vec::new();
         let mut gravity = Vec::new();
         for ship in &mut self.ships {
@@ -224,11 +265,15 @@ impl Shafts {
                 ship.set_gravity(id, acceleration).map_err(fail)?;
             }
             ship.apply_kicks(&kicks).map_err(fail)?;
+            #[cfg(test)]
+            if sample_gravity {
+                recoil::projected(ship);
+            }
         }
         Ok(())
     }
 
-    fn copy_motion(&self, bodies: &mut [Body]) {
+    fn copy_motion(&self, bodies: &mut [TreeBody]) {
         for member in self.ships.iter().flat_map(assembly) {
             let b = &mut bodies[slot(bodies, member.id)];
             b.pose = member.pose;
@@ -240,7 +285,7 @@ impl Shafts {
 }
 
 impl LogicWorld {
-    fn assemblies(&self, bodies: &[Body]) -> Result<Vec<Ship>, String> {
+    fn assemblies(&self, bodies: &[TreeBody]) -> Result<Vec<Ship<LocalTree>>, String> {
         let rotors = &self.physics.rotors;
         let mut links = BTreeMap::new();
         for r in rotors.axes.values() {
@@ -252,7 +297,17 @@ impl LogicWorld {
                 .get(r.key)
                 .ok_or("missing rotor base")?;
             let home = rest(part.resolved());
-            let housing = part_shape(part.collision().next().ok_or("missing rotor housing")?);
+            let parent = &base
+                .simulation
+                .rigid
+                .as_ref()
+                .ok_or("missing rotor body")?
+                .body
+                .colliders;
+            let housing = SourceKey::Part {
+                part: r.key.as_u64(),
+                piece: 0,
+            };
             let head = &bodies[slot(bodies, r.head.local)];
             let axis = part.resolved().orientation().axes()[2];
             let joint = Joint {
@@ -264,7 +319,7 @@ impl LogicWorld {
                     limits: None,
                 },
                 motor: mechanisms::MOTOR,
-                link: Link {
+                link: TreeLink {
                     id: head.id,
                     mass: head.mass,
                     colliders: head.colliders.clone(),
@@ -278,7 +333,7 @@ impl LogicWorld {
             links
                 .entry(r.base.local)
                 .or_insert_with(Vec::new)
-                .push((joint, state, housing));
+                .push((joint, state, parent, housing));
         }
         let mut result = Vec::new();
         for b in bodies {
@@ -299,10 +354,10 @@ impl LogicWorld {
             let mut housings = Vec::new();
             let mut parents = vec![b.id];
             while let Some(parent) = parents.pop() {
-                for (joint, state, housing) in links.remove(&parent).into_iter().flatten() {
+                for (joint, state, tree, housing) in links.remove(&parent).into_iter().flatten() {
                     parents.push(joint.link.id);
                     states.push((joint.link.id, state));
-                    housings.push((joint.link.id, housing));
+                    housings.push((joint.link.id, tree, housing));
                     joints.push(joint);
                 }
             }
@@ -324,8 +379,9 @@ impl LogicWorld {
                 min: DVec3::ZERO,
                 max: IVec3::new(ROTOR_WIDTH, ROTOR_WIDTH, 1).as_dvec3() * CELL,
             };
-            for (id, housing) in housings {
-                ship.set_mount_interface(id, &housing, disk).map_err(fail)?;
+            for (id, tree, housing) in housings {
+                ship.set_sourced_mount_interface(id, tree, housing, disk)
+                    .map_err(fail)?;
             }
             ship.begin(stamp).map_err(fail)?;
             result.push(ship);
@@ -336,7 +392,7 @@ impl LogicWorld {
         Ok(result)
     }
 
-    pub(super) fn receive_shafts(&mut self, bodies: &[Body]) -> Result<(), String> {
+    pub(super) fn receive_shafts(&mut self, bodies: &[TreeBody]) -> Result<(), String> {
         self.physics
             .shafts
             .receive(self.next_tick)
@@ -346,13 +402,10 @@ impl LogicWorld {
             })
     }
 
-    pub(super) fn prepare_shafts(&mut self, bodies: &mut [Body]) -> Result<(), String> {
-        let shafts = &mut self.physics.shafts;
+    pub(super) fn prepare_shafts(&mut self, bodies: &mut [TreeBody]) -> Result<(), String> {
         if self.physics.rotors.axes.is_empty() {
-            shafts.ships.clear();
-            return Ok(());
-        }
-        if shafts.changed {
+            self.physics.shafts.ships.clear();
+        } else if self.physics.shafts.changed {
             let ships = self.assemblies(bodies).inspect_err(|e| {
                 self.physics
                     .log_failure(Stage::Assemble(self.next_tick), bodies, e)
@@ -363,6 +416,7 @@ impl LogicWorld {
             };
             self.physics.shafts.copy_motion(bodies);
         }
+        self.physics.broad.set_mounts(&self.physics.shafts.ships);
         Ok(())
     }
 }
@@ -370,7 +424,7 @@ impl LogicWorld {
 impl Physics {
     pub(super) fn advance_shafts(
         &mut self,
-        bodies: &mut [Body],
+        bodies: &mut [TreeBody],
         scope: WorldId,
     ) -> Result<AdvanceResult, String> {
         self.balanced = false;
@@ -445,7 +499,7 @@ impl Physics {
 
     pub(super) fn finish_shafts(
         &mut self,
-        bodies: &mut [Body],
+        bodies: &mut [TreeBody],
         scope: WorldId,
     ) -> Result<(), String> {
         if self.shafts.is_empty() {

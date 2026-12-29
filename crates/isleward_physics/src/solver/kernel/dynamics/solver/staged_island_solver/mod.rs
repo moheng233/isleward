@@ -26,6 +26,7 @@ use crate::solver::kernel::dynamics::{
     IntegrationParameters, JointGraphEdge, JointIndex, RigidBody, RigidBodyHandle,
 };
 use crate::solver::kernel::math::Real;
+use crate::solver::kernel::pipeline::toi::{JointFreeVelocity, Phase};
 use parry3d_f64::math::SIMD_WIDTH;
 
 use crate::solver::kernel::dynamics::solver::contact_constraint::{
@@ -122,8 +123,34 @@ unsafe fn claimed<T>(rows: &[Cell<T>]) -> &mut [T] {
     unsafe { core::slice::from_raw_parts_mut(rows.as_ptr().cast_mut().cast(), rows.len()) }
 }
 
+#[derive(Default)]
+struct JointSamples<'a> {
+    slots: &'a [u32],
+    values: &'a [Cell<Option<JointFreeVelocity>>],
+}
+
+impl JointSamples<'_> {
+    fn record(&self, batch: Range<usize>, vels: &[Cell<SolverVel<Real>>]) {
+        let first = self
+            .slots
+            .partition_point(|&slot| (slot as usize) < batch.start);
+        for (i, &slot) in self.slots.iter().enumerate().skip(first) {
+            if slot as usize >= batch.end {
+                break;
+            }
+            // 去重后的键只读，写槽与本阶段独占的刚体批次一一对应。
+            let v = vels[slot as usize].get();
+            self.values[i].set(Some((v.linear, v.angular)));
+        }
+    }
+}
+
 struct SharedCtx<'a> {
     sync: &'a StageSync,
+    phase: Option<Phase>,
+    drift_dt: Real,
+    joint_samples: JointSamples<'a>,
+    selected: &'a [bool],
     chunk_segments: &'a [ChunkSegment],
     num_chunks: usize,
     groups: &'a [GroupLayout],

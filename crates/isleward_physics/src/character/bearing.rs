@@ -1,19 +1,23 @@
 use super::{INERTIA_DET_MIN, SUPPORT_SEPARATION_SPEED, WALKABLE};
 use crate::{
-    Body, Mass, Pose,
+    BodyGeometry, BodyOf, Mass,
     broad_phase::BroadPhase,
-    solver::{leaf, pose},
+    geometry::{
+        boundary::{View, candidates},
+        contact::{Decision, PairView, Patches, Response, contact_roundoff},
+        convex, patch,
+    },
 };
 use glam::{DMat3, DVec3};
 use parry3d_f64::{
     math::Vector,
-    query::{
-        ContactManifold, DefaultQueryDispatcher, PersistentQueryDispatcher, gjk::VoronoiSimplex,
-        point::local_point_projection_on_support_map,
-    },
+    query::{gjk::VoronoiSimplex, point::local_point_projection_on_support_map},
     shape::SupportMap,
     utils::point_cloud_support_point,
 };
+
+#[cfg(test)]
+mod tests;
 
 const BEARING_MARGIN: f64 = 0.0005;
 
@@ -43,7 +47,7 @@ impl Reaction {
 // 只估计脚下施力点的退让，实际反冲由联立求解从顶层传递。
 pub(super) fn reaction(
     broad: &BroadPhase,
-    bodies: &[Body],
+    bodies: &[BodyOf<impl BodyGeometry>],
     foot: usize,
     point: DVec3,
 ) -> Result<Reaction, String> {
@@ -89,7 +93,7 @@ pub(super) fn reaction(
 
 fn bearing(
     broad: &BroadPhase,
-    bodies: &[Body],
+    bodies: &[BodyOf<impl BodyGeometry>],
     index: usize,
     load: DVec3,
     visited: &[usize],
@@ -99,57 +103,76 @@ fn bearing(
     let Some(bounds) = tree.bounds() else {
         return Ok(None);
     };
-    let mut candidates = Vec::new();
+    let mut supports = Vec::new();
     broad.any(bounds.world(base.pose).expanded(BEARING_MARGIN), |i| {
         if !visited.contains(&i) {
-            candidates.push(i);
+            supports.push(i);
         }
         false
     });
-    candidates.sort_unstable_by_key(|&i| bodies[i].id);
+    supports.sort_unstable_by_key(|&i| bodies[i].id);
     let mut footprint = Footprint::default();
     let mut owners = Vec::new();
-    let mut pairs = Vec::new();
-    let frame = pose(Pose {
-        translation: base.pose.translation - load,
-        ..base.pose
-    });
-    for i in candidates {
+    let mut patches = Patches::default();
+    let mut verified = Vec::new();
+    for i in supports {
         let lower = &bodies[i];
-        let relative = pose(Pose {
-            translation: base.pose.local(lower.pose.translation),
-            rotation: base.pose.rotation.conjugate() * lower.pose.rotation,
+        let pair = PairView::new(
+            [View::Tree(tree), View::Tree(broad.local(i))],
+            [base.pose, lower.pose],
+            Response(0),
+        );
+        let mask = broad.exclusion([index, i]);
+        let origins = [base.pose.translation, lower.pose.translation];
+        patches.pieces.clear();
+        patches.vertices.clear();
+        candidates(&pair, BEARING_MARGIN, |ids| {
+            let leaves = [pair.sides[0].leaf(ids[0]), pair.sides[1].leaf(ids[1])];
+            let relative_velocity = |local| {
+                let p = base.pose.point(local);
+                base.pose.rotation.conjugate() * (lower.velocity_at(p) - base.velocity_at(p))
+            };
+            if convex::verify_motion(
+                leaves,
+                pair.b_in_a,
+                contact_roundoff(origins, leaves),
+                &[],
+                &mut verified,
+                relative_velocity,
+            ) == Decision::Replace
+            {
+                patch::exposed_motion(
+                    &pair,
+                    ids,
+                    &verified,
+                    mask.as_ref(),
+                    &mut patches,
+                    relative_velocity,
+                );
+            }
         });
-        broad.support_pairs(bodies, [index, i], BEARING_MARGIN, &mut pairs);
-        for pair in &pairs {
-            let (pa, a) = leaf(&tree.surface().colliders()[pair.ca])?;
-            let (pb, b) = leaf(&broad.local(i).surface().colliders()[pair.cb])?;
-            let mut patch = ContactManifold::<(), ()>::new();
-            DefaultQueryDispatcher
-                .contact_manifold_convex_convex(
-                    &(pa.inverse() * relative * pb),
-                    a.as_ref(),
-                    b.as_ref(),
-                    None,
-                    None,
-                    BEARING_MARGIN,
-                    &mut patch,
-                )
-                .map_err(|_| "unsupported bearing shape pair")?;
-            let local = frame * pa;
-            if (local.rotation * patch.local_n1).z > -WALKABLE {
+        for site in &patches.vertices {
+            let normal = base.pose.rotation * site.point.n_a;
+            if normal.z > -WALKABLE {
                 continue;
             }
-            for c in patch.points {
-                let offset = local * c.local_p1;
-                let p = load + DVec3::from_array(offset.to_array());
-                if offset.z < 0.
-                    && c.dist <= BEARING_MARGIN
-                    && base.velocity_at(p).z - lower.velocity_at(p).z <= SUPPORT_SEPARATION_SPEED
-                {
-                    footprint.0.push(offset);
-                    owners.push(i);
-                }
+            if site.point.gap > 0.
+                && site.point.gap
+                    > contact_roundoff(
+                        origins,
+                        std::array::from_fn(|i| pair.sides[i].raw(site.raw[i])),
+                    )
+            {
+                continue;
+            }
+            let offset = (base.pose.translation - load) + base.pose.rotation * site.point.local[0];
+            let p = load + offset;
+            if offset.z < 0.
+                && (lower.velocity_at(p) - base.velocity_at(p)).dot(normal)
+                    <= SUPPORT_SEPARATION_SPEED
+            {
+                footprint.0.push(Vector::from_array(offset.to_array()));
+                owners.push(i);
             }
         }
     }

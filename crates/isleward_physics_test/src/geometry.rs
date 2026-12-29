@@ -2,7 +2,7 @@ use glam::{DMat3, DQuat, DVec3, IVec3};
 use isleward_physics::{
     CELL, Collider, Mass, Pose,
     broad_phase::{Aabb, LocalTree},
-    geometry::Geometry,
+    geometry::{Geometry, boundary::Raw},
     solver::overlaps,
 };
 use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId, Symbol, VoxelModel};
@@ -227,18 +227,14 @@ fn check_probe(
     let mut raw = [false; 2];
     tree.any(Aabb::from(&probe), |i| {
         visited.push(i);
-        raw[usize::from(i >= part_start)] |= hit(&tree.colliders()[i]);
+        raw[usize::from(i >= part_start)] |= hit(tree.raw(Raw(i)));
         false
     });
     visited.sort_unstable();
-    let all = tree
-        .colliders()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            (0..3)
-                .all(|axis| probe.min[axis] <= c.max[axis] && probe.max[axis] >= c.min[axis])
-                .then_some(i)
+    let all = (0..tree.len())
+        .filter(|&i| {
+            let c = tree.raw(Raw(i));
+            (0..3).all(|axis| probe.min[axis] <= c.max[axis] && probe.max[axis] >= c.min[axis])
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -270,13 +266,7 @@ fn check_single(kind: ShapeKind, orientation: Orientation, frame: DMat3) {
     for p in SAMPLES {
         let center = (cell.as_dvec3() + middle + frame * (p - middle)) * EDGE_M;
         let expected = cell_hit(kind, p - half, p + half);
-        check_probe(
-            &object,
-            &tree,
-            tree.colliders().len(),
-            center,
-            [expected, false],
-        );
+        check_probe(&object, &tree, tree.len(), center, [expected, false]);
     }
 }
 

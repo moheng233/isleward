@@ -1,5 +1,12 @@
 // Adapted by Isleward from Rapier b0f27467, src/geometry/contact_pair.rs (Apache-2.0, see LICENSE-RAPIER).
-use super::CollisionEvent;
+use super::{
+    CollisionEvent,
+    persistence::{Publication, Seed, SolvedSite, plain_key},
+};
+use crate::geometry::{
+    boundary::View,
+    contact::{Exclusion, RowKey},
+};
 
 use crate::solver::kernel::dynamics::{RigidBodyHandle, RigidBodySet};
 use crate::solver::kernel::geometry::CollisionEventFlags;
@@ -37,6 +44,7 @@ bitflags::bitflags! {
 
 #[derive(Copy, Clone, Debug)]
 pub struct ContactData {
+    pub loaded: bool,
     pub impulse: Real,
     pub tangent_impulse: TangentImpulse<Real>,
     pub warmstart_impulse: Real,
@@ -52,6 +60,7 @@ pub struct ContactData {
 impl Default for ContactData {
     fn default() -> Self {
         Self {
+            loaded: false,
             impulse: 0.0,
             tangent_impulse: nalgebra::zero(),
             warmstart_impulse: 0.0,
@@ -61,6 +70,22 @@ impl Default for ContactData {
             solver_dp1: Vector::ZERO,
             solver_dp2: Vector::ZERO,
         }
+    }
+}
+
+impl ContactData {
+    pub(crate) fn refresh_history(&mut self) -> bool {
+        let seed = Seed::from_solved(self);
+        self.install(seed);
+        seed.loaded
+    }
+
+    pub(super) fn install(&mut self, seed: Seed) {
+        *self = Self {
+            solver_dp1: self.solver_dp1,
+            solver_dp2: self.solver_dp2,
+            ..seed.contact_data()
+        };
     }
 }
 
@@ -170,11 +195,23 @@ impl Manifolds {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct DerivedRows {
+    pub keys: Vec<RowKey>,
+    pub starts: Vec<usize>,
+    pub mask: Option<Exclusion>,
+}
+
 #[derive(Clone)]
 pub struct RigidPairContacts {
     pub(super) manifolds: Manifolds,
     pub(super) solver_clusters: Manifolds,
     pub(super) solver_clusters_prev: Manifolds,
+    pub(super) derived: Option<Box<DerivedRows>>,
+    pub(super) pending: Option<Box<[SolvedSite]>>,
+    pub(super) publication: Option<Box<Publication>>,
+    #[cfg(test)]
+    pub(in crate::solver) revision_updates: usize,
 
     pub(crate) solver_color: u8,
 
@@ -189,6 +226,11 @@ impl RigidPairContacts {
             manifolds: Manifolds::default(),
             solver_clusters: Manifolds::default(),
             solver_clusters_prev: Manifolds::default(),
+            derived: None,
+            pending: None,
+            publication: None,
+            #[cfg(test)]
+            revision_updates: 0,
             solver_color: SOLVER_COLOR_UNCOLORED,
             solver_color_bodies: [u32::MAX; 2],
             workspace: None,
@@ -197,7 +239,7 @@ impl RigidPairContacts {
     }
 
     fn active(&self) -> &Manifolds {
-        if self.solver_clusters.0.is_empty() {
+        if self.derived.is_none() && self.solver_clusters.0.is_empty() {
             &self.manifolds
         } else {
             &self.solver_clusters
@@ -213,7 +255,7 @@ impl RigidPairContacts {
     }
 
     pub(crate) fn solver_manifolds_mut(&mut self) -> &mut [ContactManifold] {
-        if self.solver_clusters.0.is_empty() {
+        if self.derived.is_none() && self.solver_clusters.0.is_empty() {
             self.manifolds.as_mut_slice()
         } else {
             self.solver_clusters.as_mut_slice()
@@ -224,7 +266,62 @@ impl RigidPairContacts {
         self.manifolds.clear();
         self.solver_clusters.clear();
         self.solver_clusters_prev.clear();
+        self.derived = None;
+        self.discard_pending();
+        self.publication = None;
+        #[cfg(test)]
+        {
+            self.revision_updates = 0;
+        }
         self.workspace = None;
+        self.recycle_state = None;
+    }
+
+    pub(super) fn discard_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub(super) fn invalidate_unbound(&mut self) {
+        if self.derived.is_some() {
+            return;
+        }
+        for m in self.manifolds.as_mut_slice() {
+            if !m.data.graph_pos.is_some() {
+                for p in &mut m.points {
+                    p.data = ContactData::default();
+                }
+            }
+        }
+    }
+
+    fn row_key(&self, sides: [View<'_>; 2], ordinal: usize, point: usize) -> RowKey {
+        match self.derived.as_deref() {
+            Some(table) => table.keys[table.starts[ordinal] + point],
+            None => plain_key(sides, &self.solver_manifolds()[ordinal], point),
+        }
+    }
+
+    pub(in crate::solver) fn capture(&self, sides: [View<'_>; 2], out: &mut Vec<SolvedSite>) {
+        out.clear();
+        if self.pending.is_some() {
+            return;
+        }
+        for (i, m) in self.solver_manifolds().iter().enumerate() {
+            if !m.data.graph_pos.is_some() {
+                continue;
+            }
+            for row in &m.data.solver_contacts {
+                let point = row.contact_indices()[0] as usize;
+                out.push(SolvedSite {
+                    key: self.row_key(sides, i, point),
+                    seed: Seed::from_solved(&m.points[point].data),
+                });
+            }
+        }
+    }
+
+    pub(in crate::solver) fn stage(&mut self, history: Vec<SolvedSite>) {
+        self.pending = Some(history.into_boxed_slice());
         self.recycle_state = None;
     }
 
@@ -291,12 +388,48 @@ impl ContactPair {
         self.contacts.solver_color = SOLVER_COLOR_UNCOLORED;
         self.contacts.solver_color_bodies = [u32::MAX; 2];
     }
-    pub fn manifolds(&self) -> &[ContactManifold] {
+    pub fn solver_manifolds(&self) -> &[ContactManifold] {
+        self.contacts.solver_manifolds()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidates(&self) -> &[ContactManifold] {
         self.contacts.manifolds.as_slice()
     }
 
-    pub fn solver_manifolds(&self) -> &[ContactManifold] {
-        self.contacts.solver_manifolds()
+    pub(crate) fn raw_leaves(&self, ordinal: usize, point: usize) -> [usize; 2] {
+        if let Some(rows) = &self.contacts.derived {
+            return rows.keys[rows.starts[ordinal] + point]
+                .site
+                .raw
+                .map(|raw| raw.0);
+        }
+        let m = &self.solver_manifolds()[ordinal];
+        [m.subshape1 as usize, m.subshape2 as usize]
+    }
+
+    pub(in crate::solver) fn current_row(
+        &self,
+        sides: [View<'_>; 2],
+        ordinal: usize,
+        point: usize,
+    ) -> Option<RowKey> {
+        let contacts = &self.contacts;
+        let Some(prior) = contacts
+            .publication
+            .as_deref()
+            .filter(|p| !p.current(sides))
+        else {
+            return Some(contacts.row_key(sides, ordinal, point));
+        };
+        let (mask, key) = match contacts.derived.as_deref() {
+            Some(rows) => (rows.mask.as_ref(), rows.keys[rows.starts[ordinal] + point]),
+            None => (
+                None,
+                prior.prior_plain(sides, &self.solver_manifolds()[ordinal], point)?,
+            ),
+        };
+        prior.remap(sides, mask, key)
     }
 
     // Single-threaded solver path.
@@ -349,25 +482,15 @@ impl ContactPair {
 
     #[profiling::function]
     pub fn find_deepest_contact(&self) -> Option<(&ContactManifold, &Contact)> {
-        let mut deepest = None;
-
-        for m2 in self.manifolds() {
-            let deepest_candidate = m2.find_deepest_contact();
-
-            deepest = match (deepest, deepest_candidate) {
-                (_, None) => deepest,
-                (None, Some(c2)) => Some((m2, c2)),
-                (Some((m1, c1)), Some(c2)) => {
-                    if c1.dist <= c2.dist {
-                        Some((m1, c1))
-                    } else {
-                        Some((m2, c2))
-                    }
-                }
-            }
-        }
-
-        deepest
+        self.solver_manifolds()
+            .iter()
+            .flat_map(|m| {
+                m.data
+                    .solver_contacts
+                    .iter()
+                    .map(move |row| (m, &m.points[row.contact_indices()[0] as usize]))
+            })
+            .min_by(|a, b| a.1.dist.total_cmp(&b.1.dist))
     }
 
     pub(crate) fn emit_start_event(
@@ -469,6 +592,13 @@ pub struct SolverContactGeneric<N: ScalarType, const LANES: usize> {
 pub type ContactId = u64;
 
 pub const NEW_CONTACT_BIT: ContactId = 1 << 31;
+
+#[cfg(test)]
+impl SolverContact {
+    pub(crate) fn was_loaded(&self) -> bool {
+        self.contact_id[0] & NEW_CONTACT_BIT == 0
+    }
+}
 
 // One scalar `SolverContact` reinterpreted as fixed 128-bit blocks for the
 // AoS↔SoA gather. The blocks are always 4-wide (`SolverBlock`), independent of
@@ -600,6 +730,13 @@ pub trait ContactManifoldExt {
 
 impl ContactManifoldExt for ContactManifold {
     fn total_impulse(&self) -> Real {
-        self.points.iter().map(|pt| pt.data.impulse).sum()
+        if !self.data.graph_pos.is_some() {
+            return 0.;
+        }
+        self.data
+            .solver_contacts
+            .iter()
+            .map(|row| self.points[row.contact_indices()[0] as usize].data.impulse)
+            .sum()
     }
 }

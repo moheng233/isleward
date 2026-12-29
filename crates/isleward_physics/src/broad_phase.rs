@@ -1,9 +1,16 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
+#[cfg(test)]
 use crate::Body;
+use crate::{
+    BodyGeometry, BodyOf, Collider,
+    geometry::{boundary::Raw, contact::Exclusion},
+    solver::articulation::Ship,
+};
 use bounds::{Sweep, Window};
 use glam::DVec3;
 use local::Traversal;
+use std::sync::Arc;
 
 mod bounds;
 mod local;
@@ -82,7 +89,7 @@ struct Proxy {
 }
 
 impl Proxy {
-    fn update(&mut self, body: &Body, motion: Motion) {
+    fn update(&mut self, body: &BodyOf<impl BodyGeometry>, motion: Motion) {
         self.mask = if body.prescribed {
             PRESCRIBED
         } else if body.sleeping {
@@ -96,7 +103,7 @@ impl Proxy {
         };
         self.root_is_leaf = matches!(motion, Motion::Segment(_)) && body.colliders.len() == 1;
         self.bounds = if self.root_is_leaf {
-            Some(self.sweep.leaf((&body.colliders[0]).into()))
+            Some(self.sweep.leaf(body.colliders.raw(Raw(0)).into()))
         } else {
             self.local.bounds().map(|b| self.sweep.node(b))
         };
@@ -121,11 +128,39 @@ impl Proxy {
     }
 }
 
+enum MountVersion {
+    Raw(Arc<[Collider]>),
+    Compiled(LocalTree),
+}
+
+impl MountVersion {
+    fn from_geometry(geometry: &impl BodyGeometry) -> Self {
+        match geometry.local_tree() {
+            Some(tree) => Self::Compiled(tree.clone()),
+            None => Self::Raw(geometry.raw_arc().expect("raw geometry").clone()),
+        }
+    }
+
+    fn matches(&self, tree: &LocalTree) -> bool {
+        match self {
+            Self::Raw(raw) => tree.snapshot().is_none() && tree.matches(raw),
+            Self::Compiled(current) => tree.same(current),
+        }
+    }
+}
+
+struct Mount {
+    parent: u64,
+    versions: [MountVersion; 2],
+    exclusion: Exclusion,
+}
+
 #[derive(Default)]
 pub struct BroadPhase {
     spatial_only: bool,
     proxies: Vec<Proxy>,
-    compiled: HashMap<u64, LocalTree>,
+    mounts: HashMap<u64, Mount>,
+    spatial_trees: HashMap<u64, LocalTree>,
     tree: DynamicTree<usize>,
     indexed: bool,
     roots: Vec<(usize, usize)>,
@@ -169,11 +204,46 @@ impl BroadPhase {
         &self.roots
     }
 
+    pub fn set_mounts<G: BodyGeometry>(&mut self, ships: &[Ship<G>]) {
+        self.mounts.clear();
+        for (pair, housing, head_local) in ships.iter().flat_map(Ship::mount_pairs) {
+            let mount = Mount {
+                parent: pair[0].id,
+                versions: pair.map(|b| MountVersion::from_geometry(&b.colliders)),
+                exclusion: Exclusion {
+                    parent: 0,
+                    housing,
+                    head_local,
+                },
+            };
+            self.mounts.insert(pair[1].id, mount);
+        }
+    }
+
+    pub(crate) fn clear_mounts(&mut self) {
+        self.mounts.clear();
+    }
+
+    pub(crate) fn exclusion(&self, slots: [usize; 2]) -> Option<Exclusion> {
+        let pair = slots.map(|i| &self.proxies[i]);
+        (0..2).find_map(|parent| {
+            let child = 1 - parent;
+            let mount = self.mounts.get(&pair[child].id)?;
+            (mount.parent == pair[parent].id
+                && mount.versions[0].matches(&pair[parent].local)
+                && mount.versions[1].matches(&pair[child].local))
+            .then_some(Exclusion {
+                parent,
+                ..mount.exclusion
+            })
+        })
+    }
+
     pub fn set_local(&mut self, id: u64, local: Option<LocalTree>) {
         if let Some(local) = local {
-            self.compiled.insert(id, local);
+            self.spatial_trees.insert(id, local);
         } else {
-            self.compiled.remove(&id);
+            self.spatial_trees.remove(&id);
         }
     }
 
@@ -184,7 +254,7 @@ impl BroadPhase {
         }
     }
 
-    fn align(&mut self, bodies: &[Body]) {
+    fn align(&mut self, bodies: &[BodyOf<impl BodyGeometry>]) {
         let prefix = self
             .proxies
             .iter()
@@ -220,24 +290,31 @@ impl BroadPhase {
         }
     }
 
-    fn prepare(&mut self, bodies: &[Body], motion: Motion) {
+    fn prepare(&mut self, bodies: &[BodyOf<impl BodyGeometry>], motion: Motion) {
         self.stats = Stats::default();
         self.roots.clear();
         self.pairs.clear();
         self.indexed = false;
         self.align(bodies);
         for (p, b) in self.proxies.iter_mut().zip(bodies) {
-            if !Arc::ptr_eq(p.local.colliders(), &b.colliders) {
+            if let Some(tree) = b.colliders.local_tree() {
+                if !p.local.same(tree) {
+                    p.reach = None;
+                    p.local = tree.clone();
+                }
+            } else if let Some(raw) = b.colliders.raw_arc()
+                && (!p.local.matches(raw) || p.local.snapshot().is_some())
+            {
                 p.reach = None;
                 p.local = match self
-                    .compiled
+                    .spatial_trees
                     .get(&b.id)
-                    .filter(|t| Arc::ptr_eq(t.colliders(), &b.colliders))
+                    .filter(|t| t.matches(raw) && t.snapshot().is_none())
                 {
                     Some(local) => local.clone(),
                     None => {
-                        self.stats.local_builds += usize::from(!b.colliders.is_empty());
-                        LocalTree::new(b.colliders.clone())
+                        self.stats.local_builds += usize::from(!raw.is_empty());
+                        LocalTree::new(raw.clone())
                     }
                 };
             }
@@ -254,17 +331,17 @@ impl BroadPhase {
         self.indexed = true;
     }
 
-    pub fn sync(&mut self, bodies: &[Body], dt: f64) {
+    pub fn sync(&mut self, bodies: &[BodyOf<impl BodyGeometry>], dt: f64) {
         self.prepare(bodies, Motion::Segment(dt));
         self.publish();
     }
 
-    pub(crate) fn predict(&mut self, bodies: &[Body], dt: f64) {
+    pub(crate) fn predict(&mut self, bodies: &[BodyOf<impl BodyGeometry>], dt: f64) {
         self.prepare(bodies, Motion::CharacterPrediction(dt));
         self.publish();
     }
 
-    pub(crate) fn repredict(&mut self, i: usize, b: &Body, dt: f64) {
+    pub(crate) fn repredict(&mut self, i: usize, b: &BodyOf<impl BodyGeometry>, dt: f64) {
         let p = &mut self.proxies[i];
         p.update(b, Motion::CharacterPrediction(dt));
         p.publish(i, &mut self.tree, &mut self.stats);
@@ -277,12 +354,13 @@ impl BroadPhase {
         {
             return r;
         }
-        let radius = p
-            .local
-            .colliders()
-            .iter()
-            .map(|c| Aabb::from(c).radius(center))
-            .fold(0., f64::max);
+        let mut radius = 0.0_f64;
+        if let Some(bounds) = p.local.bounds() {
+            p.local.visit_raw(bounds, |raw| {
+                radius = radius.max(Aabb::from(p.local.raw(raw)).radius(center));
+                false
+            });
+        }
         p.reach = Some((center, radius));
         radius
     }
@@ -298,7 +376,7 @@ impl BroadPhase {
         })
     }
 
-    pub fn pairs(&mut self, bodies: &[Body], dt: f64) -> &[Pair] {
+    pub fn pairs(&mut self, bodies: &[BodyOf<impl BodyGeometry>], dt: f64) -> &[Pair] {
         self.sync(bodies, dt);
         self.query_pairs()
     }
@@ -306,26 +384,6 @@ impl BroadPhase {
     pub fn query_pairs(&mut self) -> &[Pair] {
         self.find_roots();
         self.expand(|tree| tree, !self.spatial_only)
-    }
-
-    pub(crate) fn support_pairs(
-        &self,
-        bodies: &[Body],
-        [a, b]: [usize; 2],
-        margin: f64,
-        pairs: &mut Vec<Pair>,
-    ) {
-        pairs.clear();
-        let x = Sweep::neighbourhood(&bodies[a], margin);
-        let y = Sweep::new(&bodies[b], DVec3::ZERO, 0.);
-        Traversal {
-            trees: [self.local(a).surface(), self.local(b).surface()],
-            sweeps: [&x, &y],
-            bodies: (a, b),
-            stats: &mut Stats::default(),
-            output: pairs,
-        }
-        .run(Window::Spatial);
     }
 
     #[cfg(test)]
@@ -414,7 +472,7 @@ impl BroadPhase {
         self.roots.dedup();
     }
 
-    pub fn pairs_linear(&mut self, bodies: &[Body], dt: f64) -> &[Pair] {
+    pub fn pairs_linear(&mut self, bodies: &[BodyOf<impl BodyGeometry>], dt: f64) -> &[Pair] {
         self.prepare(bodies, Motion::Segment(dt));
         for (i, a) in self.proxies.iter().enumerate() {
             let Some(left) = a.bounds else { continue };

@@ -191,7 +191,7 @@ fn pair_bodies(
     pair: &ContactPair,
     colliders: &ColliderSet,
 ) -> (Option<RigidBodyHandle>, Option<RigidBodyHandle>) {
-    match pair.manifolds().first() {
+    match pair.solver_manifolds().first() {
         Some(manifold) => (manifold.data.rigid_body1, manifold.data.rigid_body2),
         None => (
             colliders.get(pair.collider1).and_then(|c| c.parent()),

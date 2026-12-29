@@ -3,14 +3,23 @@ use crate::solver::kernel::dynamics::{
     IntegrationParameters, IslandManager, RigidBodyChanges, RigidBodySet, RigidBodyType,
 };
 
+use crate::solver::kernel::State;
 use crate::solver::kernel::dynamics::ModifiedRigidBodies;
+use crate::solver::kernel::dynamics::ccd::ccd_solver::SweepBatch;
+use crate::solver::kernel::dynamics::solver::solver_contact_graph::ContactRef;
 use crate::solver::kernel::geometry::ColliderHandle;
 use crate::solver::kernel::geometry::{
     BroadPhaseBvh, ColliderChanges, ColliderSet, ModifiedColliders,
 };
-use crate::solver::kernel::pipeline::PhysicsHooks;
+use crate::solver::kernel::geometry::{
+    CollisionEvent, CollisionEventFlags, contact_pair::NEW_CONTACT_BIT,
+};
+use crate::solver::kernel::pipeline::{ActiveEvents, EventHandler, PhysicsHooks};
 
-use super::PhysicsPipeline;
+use super::{
+    PhysicsPipeline,
+    toi::{Clock, Phase, SolveSelection, SolvedPass},
+};
 
 impl PhysicsPipeline {
     fn clear_modified_colliders(
@@ -182,13 +191,220 @@ impl PhysicsPipeline {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         state: &mut crate::solver::kernel::State,
         hooks: &dyn PhysicsHooks,
     ) -> bool {
-        let crate::solver::kernel::State {
-            gravity,
+        self.step_with_events(state, hooks, &())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn step_with_events(
+        &mut self,
+        state: &mut crate::solver::kernel::State,
+        hooks: &dyn PhysicsHooks,
+        events: &dyn crate::solver::kernel::pipeline::EventHandler,
+    ) -> bool {
+        self.refresh(state, hooks, events, None);
+        self.build_islands_and_solve_velocity_constraints(state, events, None);
+        let swept = self.staged_solver.post_solve_ccd_active;
+        if swept {
+            self.join_deferred_bvh_optimize(&mut state.broad_phase);
+            state.ccd_solver.solve_continuous(
+                &state.integration_parameters,
+                &state.islands,
+                &mut state.bodies,
+                &state.colliders,
+                &mut state.broad_phase,
+                &state.narrow_phase,
+                events,
+            );
+        }
+        self.commit_drift(state);
+        swept
+    }
+
+    pub(crate) fn wake_due(&mut self, state: &mut State, due: &SweepBatch) {
+        for h in due.hits.iter().flat_map(|hit| hit.bodies) {
+            let body = &state.bodies[h];
+            if body.is_dynamic() && body.is_sleeping() {
+                state.islands.wake_up(&mut state.bodies, h, true);
+            }
+        }
+    }
+
+    pub(crate) fn initial_due(
+        &mut self,
+        state: &mut State,
+        hooks: &dyn PhysicsHooks,
+        clock: &mut Clock,
+    ) -> Option<SolveSelection> {
+        debug_assert_eq!(clock.time, 0.);
+        self.refresh(
+            state,
+            hooks,
+            &(),
+            Some((&SolveSelection::kick(), &clock.due)),
+        );
+        clock.prepared = true;
+        SolveSelection::initial(state)
+    }
+
+    pub(crate) fn refresh_history(&mut self, state: &mut State, pass: &SolvedPass) {
+        debug_assert_eq!(pass.phase, Phase::Impact);
+        debug_assert_eq!(pass.window.drift_dt, 0.);
+        let (_, store, _) = state.narrow_phase.solver_data();
+        for row in &pass.rows {
+            let id = ContactRef {
+                edge: row.edge as u32,
+                manifold: row.ordinal as u32,
+            };
+            // SAFETY: no worker or event reader survives collection of the preceding pass.
+            let manifold = unsafe { store.get_mut(id) };
+            let sc = &mut manifold.data.solver_contacts[row.row];
+            assert_eq!(sc.contact_indices()[0], u64::from(row.point));
+            let loaded = manifold.points[row.point as usize].data.refresh_history();
+            sc.contact_id[0] = u64::from(row.point) | if loaded { 0 } else { NEW_CONTACT_BIT };
+        }
+    }
+
+    pub(crate) fn step_pass(
+        &mut self,
+        state: &mut State,
+        hooks: &dyn PhysicsHooks,
+        clock: &mut Clock,
+        selection: &SolveSelection,
+        pass: &mut SolvedPass,
+    ) -> Result<(), String> {
+        self.step_pass_with_events(state, hooks, clock, selection, pass, &())
+    }
+
+    pub(in crate::solver) fn step_pass_with_events(
+        &mut self,
+        state: &mut State,
+        hooks: &dyn PhysicsHooks,
+        clock: &mut Clock,
+        selection: &SolveSelection,
+        pass: &mut SolvedPass,
+        events: &dyn EventHandler,
+    ) -> Result<(), String> {
+        debug_assert_eq!(clock.time, pass.window.time);
+        if !clock.prepared {
+            self.refresh(state, hooks, events, Some((selection, &clock.due)));
+        }
+        #[cfg(test)]
+        if std::env::var_os("ISLEWARD_TOI_DETAIL").is_some() {
+            Self::trace_contacts(state, pass, "before");
+        }
+        self.build_islands_and_solve_velocity_constraints(state, events, Some((selection, pass)));
+        #[cfg(test)]
+        if std::env::var_os("ISLEWARD_TOI_DETAIL").is_some() {
+            Self::trace_contacts(state, pass, "after");
+        }
+        // 首时已贴合的冲击先单独采集；本时点的片首沿用同一有效行图。
+        if clock.prepared && selection.phase == Phase::Impact {
+            pass.window.drift_dt = 0.;
+            return Ok(());
+        }
+        clock.prepared = false;
+        clock.advance(state, hooks, pass)?;
+        if pass.window.drift_dt > 0. {
+            Self::emit_sensor_crossings(state, &clock.due, events);
+            self.commit_drift(state);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn trace_contacts(state: &State, pass: &SolvedPass, when: &str) {
+        for (edge, pair) in state.narrow_phase.contact_pairs().enumerate() {
+            let [Some(a), Some(b)] = [pair.collider1, pair.collider2]
+                .map(|h| state.colliders[h].parent().map(|h| &state.bodies[h]))
+            else {
+                continue;
+            };
+            for (ordinal, m) in pair.solver_manifolds().iter().enumerate() {
+                let rows = m
+                    .data
+                    .solver_contacts
+                    .iter()
+                    .map(|s| {
+                        let id = s.contact_indices()[0] as usize;
+                        let p = &m.points[id];
+                        let d = p.data;
+                        let arm = if m.data.relative_dominance <= 0 {
+                            a.center_of_mass() + d.solver_dp1
+                        } else {
+                            d.solver_dp1
+                        };
+                        let vn = (b.velocity_at_point(arm) - a.velocity_at_point(arm))
+                            .dot(m.data.normal);
+                        (
+                            id,
+                            p.fid1,
+                            p.fid2,
+                            p.dist,
+                            vn,
+                            d.impulse,
+                            d.loaded,
+                            s.was_loaded(),
+                            d.warmstart_impulse,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "TOI detail {:.17e} {:?} {when} body={:?} e={edge}/{ordinal} graph={} solved={} n={:?} (id,f1,f2,dist,vn,J,loaded,was,W)={rows:?}",
+                    pass.window.time,
+                    pass.phase,
+                    [a.id, b.id],
+                    m.data.graph_pos.is_some(),
+                    pass.solved(edge, ordinal),
+                    m.local_n1
+                );
+            }
+        }
+    }
+
+    fn emit_sensor_crossings(state: &State, due: &SweepBatch, events: &dyn EventHandler) {
+        for hit in &due.sensors {
+            let [a, b] = hit.colliders;
+            let [first, second] = hit.colliders.map(|h| &state.colliders[h]);
+            if !(first.flags.active_events | second.flags.active_events)
+                .contains(ActiveEvents::COLLISION_EVENTS)
+            {
+                continue;
+            }
+            let next = [first, second].map(|co| {
+                co.parent.map_or(co.pos.0, |parent| {
+                    state.bodies[parent.handle].pos.next_position * parent.pos_wrt_parent
+                })
+            });
+            let dispatcher = state.narrow_phase.query_dispatcher();
+            let outside = [first.pos.inv_mul(&second.pos), next[0].inv_mul(&next[1])]
+                .iter()
+                .all(|relative| !first.shape.intersects(&second.shape, relative, dispatcher));
+            if !outside {
+                continue;
+            }
+            for event in [
+                CollisionEvent::Started(a, b, CollisionEventFlags::SENSOR),
+                CollisionEvent::Stopped(a, b, CollisionEventFlags::SENSOR),
+            ] {
+                events.handle_collision_event(&state.bodies, &state.colliders, event, None);
+            }
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        state: &mut State,
+        hooks: &dyn PhysicsHooks,
+        events: &dyn EventHandler,
+        timed: Option<(&SolveSelection, &SweepBatch)>,
+    ) {
+        let State {
             integration_parameters,
             islands,
             broad_phase,
@@ -196,12 +412,29 @@ impl PhysicsPipeline {
             bodies,
             colliders,
             impulse_joints,
+            #[cfg(test)]
             ccd_solver,
+            ..
         } = state;
         debug_assert!(integration_parameters.dt > 0.0);
-        let gravity = *gravity;
-        let events = &();
         self.quarantine.clear();
+        if timed.is_some_and(|(selection, _)| selection.phase == Phase::Impact) {
+            self.detect_collisions(
+                integration_parameters,
+                islands,
+                broad_phase,
+                narrow_phase,
+                bodies,
+                colliders,
+                impulse_joints,
+                &[],
+                &[],
+                hooks,
+                events,
+                timed,
+            );
+            return;
+        }
 
         for handle in impulse_joints.to_wake_up.drain() {
             islands.wake_up(bodies, handle, true);
@@ -241,6 +474,7 @@ impl PhysicsPipeline {
         // If a user change could have added, removed, or moved a FIXED
         // collider this step, invalidate the cache.
         // (internal motion never touches fixed colliders nor these lists).
+        #[cfg(test)]
         if !modified_colliders.is_empty()
             || !removed_colliders.is_empty()
             || !modified_bodies.is_empty()
@@ -267,41 +501,26 @@ impl PhysicsPipeline {
             &removed_colliders,
             hooks,
             events,
+            timed,
         );
 
         self.clear_modified_colliders(colliders, &mut modified_colliders);
         self.clear_modified_bodies(bodies, &mut modified_bodies);
-
+        colliders.set_modified(modified_colliders);
         self.interpolate_kinematic_velocities(integration_parameters, islands, bodies);
-        self.build_islands_and_solve_velocity_constraints(
-            gravity,
+    }
+
+    fn commit_drift(&mut self, state: &mut State) {
+        let State {
             integration_parameters,
             islands,
-            narrow_phase,
+            broad_phase,
             bodies,
             colliders,
-            impulse_joints,
-            events,
-        );
-
-        // 每个外层子步只回写一次冲量。CCD 只截断本次位移，保留解出的速度。
-        let swept = self.staged_solver.post_solve_ccd_active;
-        if swept {
-            self.join_deferred_bvh_optimize(broad_phase);
-            ccd_solver.solve_continuous(
-                integration_parameters,
-                islands,
-                bodies,
-                colliders,
-                broad_phase,
-                narrow_phase,
-                events,
-            );
-        }
+            ..
+        } = state;
         self.advance_to_final_positions(integration_parameters, islands, bodies, colliders);
         self.quarantine.apply_end_step(bodies, colliders);
         self.update_moved_collider_aabbs(integration_parameters, broad_phase);
-        colliders.set_modified(modified_colliders);
-        swept
     }
 }

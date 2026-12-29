@@ -1,0 +1,100 @@
+use super::*;
+use crate::solver::kernel::{
+    ColliderBuilder, PhysicsPipeline, RigidBodyBuilder, State, Vector,
+    dynamics::solver::reset_buffer,
+    geometry::{contact_pair::NEW_CONTACT_BIT, persistence::Seed},
+};
+use std::cell::Cell;
+
+#[test]
+fn impacts_do_not_replay_the_last_kick_as_a_load() {
+    let mut state = State::default();
+    state.integration_parameters.dt = 1. / 240.;
+    let mut shape = ColliderBuilder::cuboid(0.5, 0.5, 0.5).density(1.);
+    shape.restitution = 0.5;
+    state.insert(RigidBodyBuilder::fixed(), shape.clone());
+    let (id, _) = state.insert(RigidBodyBuilder::dynamic().translation(Vector::Z), shape);
+    PhysicsPipeline::new().step(&mut state, &());
+    state.bodies[id].set_linvel(-Vector::Z, true);
+    let bodies = SolverBodies {
+        vels: &[Cell::default()],
+        poses: &[Cell::default()],
+        flags: &[Cell::default()],
+    };
+    bodies.copy_from(0, &state.bodies[id]);
+    let (graph, store, _) = state.narrow_phase.solver_data();
+    let mut refs = graph.buckets().flat_map(|(_, bucket)| bucket);
+    let key = *refs.next().unwrap();
+    assert!(refs.next().is_none());
+    let mut lanes = [ContactRef::PADDING; SIMD_WIDTH];
+    lanes[0] = key;
+    let mut builders = Vec::new();
+    let mut constraints = Vec::new();
+    // 与 staged 解算器相同，数值约束和索引字段允许全零初始化。
+    unsafe {
+        reset_buffer(&mut builders, 1);
+        reset_buffer(&mut constraints, 1);
+    }
+    let mut snapshots = Vec::new();
+    for (step, (kick, j)) in [
+        (true, 2.),
+        (false, 0.),
+        (false, 0.),
+        (true, 0.),
+        (false, 3.),
+        (true, 0.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // 整个夹具只有一个独占图槽；重组与写回之间不保留任何借用。
+        let manifold = unsafe { store.get_mut(key) };
+        let sc = &mut manifold.data.solver_contacts[0];
+        let index = sc.contact_indices()[0] as usize;
+        let point = &mut manifold.points[index].data;
+        let seed = if step == 0 {
+            Seed::default()
+        } else {
+            Seed::from_solved(point)
+        };
+        let (a, b) = (point.solver_dp1, point.solver_dp2);
+        *point = seed.contact_data();
+        (point.solver_dp1, point.solver_dp2) = (a, b);
+        sc.contact_id[0] = index as u64 | if seed.loaded { 0 } else { NEW_CONTACT_BIT };
+        let constraint = &mut constraints[0];
+        ContactWithCoulombFrictionBuilder::generate(
+            lanes,
+            [&*manifold; SIMD_WIDTH],
+            &bodies,
+            &mut builders[0],
+            constraint,
+        );
+        let bounce = builders[0].infos[0].restitution_seed.extract(0);
+        constraint.num_contacts = 1;
+        let normal = &mut constraint.normal_part[0];
+        normal.impulse = SimdReal::splat(j);
+        normal.impulse_accumulator = SimdReal::zero();
+        constraint.writeback_impulses(&store, kick);
+        let data = store.get(key).points[index].data;
+        eprintln!(
+            "{step} kick={kick} J={} W={} was={} loaded={} e½={bounce}",
+            data.impulse,
+            data.warmstart_impulse,
+            store.get(key).data.solver_contacts[0].was_loaded(),
+            data.loaded
+        );
+        assert_eq!(data.impulse, j);
+        snapshots.push((data.loaded, data.warmstart_impulse, bounce));
+    }
+    assert_eq!(
+        snapshots,
+        [
+            (true, 2., -0.5),
+            (false, 0., 0.),
+            (false, 0., -0.5),
+            (false, 0., -0.5),
+            (true, 0., -0.5),
+            (false, 0., 0.)
+        ]
+    );
+}

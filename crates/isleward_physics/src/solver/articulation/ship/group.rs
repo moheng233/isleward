@@ -1,7 +1,8 @@
 use super::{Phase, Ship};
 use crate::{
-    Body, DT,
+    BodyGeometry, BodyOf, Collider, DT,
     broad_phase::BroadPhase,
+    geometry::boundary::Raw,
     precision::OVERLAP_M,
     solver::{
         ContactDiagnostic, ContactStep,
@@ -11,9 +12,11 @@ use crate::{
         small_steps::SmallSteps,
     },
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 mod driver;
+#[cfg(test)]
+mod mount_tests;
 use driver::Driver;
 
 #[derive(Debug)]
@@ -24,42 +27,62 @@ pub struct RootStep {
     pub direct: Load,
 }
 
-#[derive(Debug, Default)]
-pub struct GroupStep {
+#[derive(Debug)]
+pub struct GroupStep<G = Arc<[Collider]>> {
     pub roots: Vec<RootStep>,
-    pub axes: Vec<AxisStep>,
+    pub axes: Vec<AxisStep<G>>,
     pub contacts: Vec<ContactDiagnostic>,
     pub limits: Vec<Limit>,
     pub impact_j: f64,
 }
 
-pub fn advance_group(ships: &mut [Ship], drives: &[(u64, Drive)]) -> Result<GroupStep, Error> {
+impl<G> Default for GroupStep<G> {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            axes: Vec::new(),
+            contacts: Vec::new(),
+            limits: Vec::new(),
+            impact_j: 0.,
+        }
+    }
+}
+
+pub fn advance_group<G: BodyGeometry>(
+    ships: &mut [Ship<G>],
+    drives: &[(u64, Drive)],
+) -> Result<GroupStep<G>, Error> {
     advance_mixed(ships, drives, &mut [], &mut BroadPhase::default(), false).map(|p| p.0)
 }
 
-pub fn advance_mixed(
-    ships: &mut [Ship],
+pub fn advance_mixed<G: BodyGeometry>(
+    ships: &mut [Ship<G>],
     drives: &[(u64, Drive)],
-    loose: &mut [Body],
+    loose: &mut [BodyOf<G>],
     broad: &mut BroadPhase,
     debug_contacts: bool,
-) -> Result<(GroupStep, ContactStep), Error> {
+) -> Result<(GroupStep<G>, ContactStep), Error> {
     broad.with_solver(|solver, broad| {
         solver.advance_mixed(ships, drives, loose, broad, debug_contacts)
     })
 }
 
-fn validate_mount(
+fn validate_mount<G: BodyGeometry>(
     solver: &SmallSteps,
-    ship: &Ship,
-    bodies: &[Body],
-    driver: &mut Driver,
+    ship: &Ship<G>,
+    bodies: &[BodyOf<G>],
+    driver: &mut Driver<G>,
 ) -> Result<(), Error> {
     let mut broad = BroadPhase::default();
     for pair in broad.pairs(bodies, 0.) {
         let a = &bodies[pair.a];
         let b = &bodies[pair.b];
-        let depth = contact_depth(a.pose, &a.colliders[pair.ca], b.pose, &b.colliders[pair.cb]);
+        let depth = contact_depth(
+            a.pose,
+            a.colliders.raw(Raw(pair.ca)),
+            b.pose,
+            b.colliders.raw(Raw(pair.cb)),
+        );
         if depth <= OVERLAP_M {
             continue;
         }
@@ -81,14 +104,14 @@ fn validate_mount(
 }
 
 impl SmallSteps {
-    pub fn advance_mixed(
+    pub fn advance_mixed<G: BodyGeometry>(
         &mut self,
-        ships: &mut [Ship],
+        ships: &mut [Ship<G>],
         drives: &[(u64, Drive)],
-        loose: &mut [Body],
+        loose: &mut [BodyOf<G>],
         broad: &mut BroadPhase,
         debug_contacts: bool,
-    ) -> Result<(GroupStep, ContactStep), Error> {
+    ) -> Result<(GroupStep<G>, ContactStep), Error> {
         let tick = ships.first().ok_or(Error::Input)?.stamp.tick;
         let due = tick.checked_add(1).ok_or(Error::Input)?;
         let mut inputs: BTreeMap<_, _> = drives.iter().copied().collect();
@@ -101,10 +124,10 @@ impl SmallSteps {
         let mut order: Vec<_> = (0..ships.len()).collect();
         order.sort_unstable_by_key(|&i| ships[i].hull.id);
         let mut bodies = Vec::with_capacity(ships.len() + drives.len() + loose.len());
-        let mut driver = Driver::default();
+        let mut driver = Driver::new();
         for &i in &order {
             let ship = &ships[i];
-            let Phase::Ready(kicks) = &ship.phase else {
+            let Phase::Ready { kicks, .. } = &ship.phase else {
                 return Err(Error::Input);
             };
             if ship.stamp.tick != tick {
@@ -164,6 +187,7 @@ impl SmallSteps {
             ship.phase = Phase::Waiting;
         }
         loose.clone_from_slice(&bodies[attached..]);
+        broad.set_mounts(ships);
         self.sync_broad(broad, &bodies);
         Ok((step, frame))
     }

@@ -1,12 +1,20 @@
 use glam::{DMat3, DVec3};
 
+#[cfg(test)]
+use crate::Body;
 use crate::{
-    Body, Collider, Pose,
+    BodyGeometry, BodyOf, Collider, Pose,
     broad_phase::{Aabb, BroadPhase},
+    geometry::boundary::Raw,
+    solver::articulation::PointResponse,
 };
 
 mod bearing;
 mod collision;
+#[cfg(test)]
+mod departure_tests;
+#[cfg(test)]
+mod launch_tests;
 mod sweep;
 #[cfg(test)]
 mod tests;
@@ -50,11 +58,24 @@ pub struct Control {
 }
 
 #[derive(Clone, Copy)]
-struct Drive {
+pub struct Drive {
     control: Control,
+    dt: f64,
     jump_speed: f64,
     air_force_fraction: f64,
     late_jump: bool,
+}
+
+impl Drive {
+    pub fn new(control: Control, dt: f64) -> Self {
+        Self {
+            control,
+            dt,
+            jump_speed: JUMP_SPEED,
+            air_force_fraction: 0.1,
+            late_jump: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,6 +92,20 @@ enum Stride {
     Crossing { body: u64, local: DVec3 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StridePressure {
+    path: [DVec3; 2],
+    normal: DVec3,
+}
+
+struct StrideLoad {
+    body: usize,
+    point: DVec3,
+    normal: DVec3,
+    closing: f64,
+    impulse: f64,
+}
+
 struct Landing {
     body: usize,
     hit: Contact,
@@ -78,7 +113,7 @@ struct Landing {
 }
 
 impl Landing {
-    fn solve(&mut self, player: &mut Character, bodies: &mut [Body]) -> f64 {
+    fn solve(&mut self, player: &mut Character, bodies: &mut [BodyOf<impl BodyGeometry>]) -> f64 {
         let body = &mut bodies[self.body];
         let Contact { point, normal, .. } = self.hit;
         let inverse = effective_inverse_mass(body, point, normal, player.mass);
@@ -137,7 +172,7 @@ impl Character {
 
     pub fn step(
         &mut self,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         control: Control,
         gravity: DVec3,
         dt: f64,
@@ -148,30 +183,30 @@ impl Character {
     pub fn step_indexed(
         &mut self,
         broad: &mut BroadPhase,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         control: Control,
         gravity: DVec3,
         dt: f64,
     ) -> Result<(), String> {
-        let drive = Drive {
-            control,
-            jump_speed: JUMP_SPEED,
-            air_force_fraction: 0.1,
-            late_jump: false,
-        };
-        self.move_indexed(broad, bodies, drive, gravity, dt)
-            .map(|_| ())
+        self.move_indexed(
+            broad,
+            bodies,
+            Drive::new(control, dt),
+            gravity,
+            |_, _, _, _| Ok(None),
+        )
+        .map(|_| ())
     }
 
-    fn move_indexed(
+    pub fn move_indexed<G: BodyGeometry>(
         &mut self,
         broad: &mut BroadPhase,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<G>],
         drive: Drive,
         gravity: DVec3,
-        dt: f64,
+        response: impl FnOnce(&[BodyOf<G>], u64, DVec3, DVec3) -> Result<Option<PointResponse>, String>,
     ) -> Result<Walk, String> {
-        let control = drive.control;
+        let Drive { control, dt, .. } = drive;
         self.validate()?;
         if !dt.is_finite() || dt < 0.0 || !gravity.is_finite() || !control.direction.is_finite() {
             return Err("invalid character step input".into());
@@ -196,18 +231,33 @@ impl Character {
         let mut direction = DVec3::new(control.direction.x, control.direction.y, 0.0);
         direction = direction.clamp_length_max(1.0);
         self.drive(bodies, direction, drive, grounded, dt);
-        let result = if control.jump && grounded {
+        let mut result = if control.jump && grounded {
             let support = self.support.unwrap();
             let index = bodies
                 .iter()
                 .position(|body| body.id == support.body)
                 .unwrap();
             let point = bodies[index].pose.point(support.point);
-            // 横向蹬力会暂时转动脚下刚体。以施力前的支撑点速度限制起跳冲量。
-            let relative = self.velocity.z - self.takeoff_velocity.z;
-            let recoil = bearing::reaction(broad, bodies, index, point)?.inverse_mass();
-            let impulse = (drive.jump_speed - relative).max(0.) / (self.mass.recip() + recoil);
-            self.apply_impulse(&mut bodies[index], point, DVec3::Z * impulse);
+            // 机构在本刻稍后才投影，当前支点响应已计入横蹬和同船其他增量。
+            let support = match response(bodies, support.body, point, DVec3::Z)? {
+                Some(value) => value,
+                None => PointResponse {
+                    speed: self.takeoff_velocity.z,
+                    inverse_mass: bearing::reaction(broad, bodies, index, point)?.inverse_mass(),
+                },
+            };
+            if !support.speed.is_finite()
+                || !support.inverse_mass.is_finite()
+                || support.inverse_mass < 0.
+            {
+                return Err("invalid jump support response".into());
+            }
+            let relative = self.velocity.z - support.speed;
+            let impulse =
+                (drive.jump_speed - relative).max(0.) / (self.mass.recip() + support.inverse_mass);
+            if impulse > 0. {
+                self.apply_impulse(&mut bodies[index], point, DVec3::Z * impulse);
+            }
             self.support = None;
             self.support_load = 0.0;
             Walk::Jumped
@@ -224,6 +274,7 @@ impl Character {
             Walk::Striding {
                 body: self.support.unwrap().body,
                 free_velocity: self.velocity + gravity * dt,
+                pressure: None,
             }
         } else {
             Walk::Other
@@ -272,7 +323,26 @@ impl Character {
             if self.stride != Stride::Idle {
                 self.try_step(&mut sweep, original, bodies, t, h);
             }
-            let (support, impulse) = self.resolve(&mut sweep, bodies, t);
+            let (support, impulse, reaction) = self.resolve(&mut sweep, bodies, t);
+            // 整刻重力可能在走出边缘前就被原脚面抵消；其他碰撞仍须通过离台速度复核。
+            if loaded.is_none()
+                && let Walk::Striding {
+                    free_velocity,
+                    pressure,
+                    ..
+                } = &mut result
+                && let Some(reaction) = reaction
+                && let Some(base) = base
+            {
+                let body = &bodies[reaction.body];
+                let falling = gravity * dt - (body.linear_after_gravity(dt) - body.linear);
+                let fraction = (-falling.dot(reaction.normal) / reaction.closing).clamp(0., 1.);
+                *free_velocity += reaction.normal * (reaction.impulse * fraction / self.mass);
+                *pressure = Some(StridePressure {
+                    path: [base.point, reaction.point],
+                    normal: base.normal,
+                });
+            }
             if support.is_some() && impulse > SUPPORT_IMPULSE_NS {
                 loaded = support;
                 load += impulse;
@@ -283,14 +353,14 @@ impl Character {
         Ok(result)
     }
 
-    pub fn finish(&mut self, bodies: &mut [Body]) -> Result<(), String> {
+    pub fn finish(&mut self, bodies: &mut [BodyOf<impl BodyGeometry>]) -> Result<(), String> {
         self.finish_indexed(&mut BroadPhase::default(), bodies)
     }
 
     pub fn finish_indexed(
         &mut self,
         broad: &mut BroadPhase,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
     ) -> Result<(), String> {
         self.validate()?;
         broad.sync(bodies, 0.);
@@ -350,26 +420,19 @@ impl Character {
         Ok(())
     }
 
-    fn validate_support(&mut self, broad: &BroadPhase, bodies: &[Body]) {
-        let valid = self.support.is_some_and(|support| {
-            bodies
-                .iter()
-                .position(|body| body.id == support.body)
-                .is_some_and(|i| {
-                    let body = &bodies[i];
-                    let bounds = capsule(self.feet, body.pose, SUPPORT_GAP);
-                    broad.local(i).any(bounds, |ci| {
-                        surface_contact(self.feet, body.pose, broad.local(i), ci, SUPPORT_GAP)
-                            .is_some_and(|hit| {
-                                hit.normal.z >= WALKABLE
-                                    && (self.velocity - body.velocity_at(hit.point)).dot(hit.normal)
-                                        <= SUPPORT_SEPARATION_SPEED
-                            })
-                    })
-                })
+    fn validate_support(&mut self, broad: &BroadPhase, bodies: &[BodyOf<impl BodyGeometry>]) {
+        self.support = self.support.and_then(|support| {
+            let i = bodies.iter().position(|body| body.id == support.body)?;
+            collision::support_contact(
+                self.feet,
+                self.velocity,
+                &bodies[i],
+                broad.local(i),
+                support,
+            )
         });
+        let valid = self.support.is_some();
         if !valid {
-            self.support = None;
             self.support_load = 0.0;
         }
         // 抬脚后腿部暂时离开台沿，保留本次跨步目标而非承载或起跳资格。
@@ -392,7 +455,7 @@ impl Character {
 
     fn drive(
         &mut self,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         direction: DVec3,
         drive: Drive,
         grounded: bool,
@@ -436,7 +499,7 @@ impl Character {
         }
     }
 
-    fn apply_impulse(&mut self, body: &mut Body, point: DVec3, impulse: DVec3) {
+    fn apply_impulse<G>(&mut self, body: &mut BodyOf<G>, point: DVec3, impulse: DVec3) {
         self.velocity += impulse / self.mass;
         if inverse_mass(body) == 0.0 {
             return;
@@ -451,7 +514,7 @@ impl Character {
     fn standing_load(
         &mut self,
         broad: &BroadPhase,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         gravity_delta: DVec3,
     ) -> Result<f64, String> {
         let support = self.support.unwrap();
@@ -492,41 +555,66 @@ impl Character {
     fn resolve(
         &mut self,
         sweep: &mut Sweep,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         t: f64,
-    ) -> (Option<Support>, f64) {
+    ) -> (Option<Support>, f64, Option<StrideLoad>) {
         let mut support = None;
         let mut total = 0.0;
+        let mut pressure = None;
         let dt = sweep.dt;
         for _ in 0..8 {
-            let deepest = sweep.contacts(self, bodies, Some(t), |player, _, body, pose, hit| {
-                let surface = predicted_velocity(body, pose, hit.point, dt);
-                let normal = hit.normal;
-                let closing = (player.velocity - surface).dot(normal);
-                if closing >= -CLOSING_MPS {
-                    return;
-                }
-                let impulse = -closing
-                    / effective_inverse_mass_at(body, pose, hit.point, normal, player.mass);
-                let local_point = pose.local(hit.point);
-                player.apply_impulse(body, body.pose.point(local_point), normal * impulse);
-                if normal.z >= WALKABLE {
-                    support = Some(Support {
-                        body: body.id,
-                        point: local_point,
-                        normal: pose.rotation.conjugate() * normal,
-                    });
-                    total += impulse;
-                }
-            });
+            let deepest =
+                sweep.contacts(self, bodies, Some(t), |player, index, body, pose, hit| {
+                    let surface = predicted_velocity(body, pose, hit.point, dt);
+                    let normal = hit.normal;
+                    let closing = (player.velocity - surface).dot(normal);
+                    if closing >= -CLOSING_MPS {
+                        return;
+                    }
+                    let impulse = -closing
+                        / effective_inverse_mass_at(body, pose, hit.point, normal, player.mass);
+                    let local_point = pose.local(hit.point);
+                    player.apply_impulse(body, body.pose.point(local_point), normal * impulse);
+                    if normal.z >= WALKABLE {
+                        let local_normal = pose.rotation.conjugate() * normal;
+                        if support.is_none()
+                            && impulse > SUPPORT_IMPULSE_NS
+                            && player.stride == Stride::Walking
+                            && let Some(base) = player.support
+                            && base.body == body.id
+                            && local_normal.abs_diff_eq(base.normal, CONTACT_MARGIN)
+                        {
+                            pressure = Some(StrideLoad {
+                                body: index,
+                                point: local_point,
+                                normal,
+                                closing: -closing,
+                                impulse,
+                            });
+                        }
+                        support = Some(Support {
+                            body: body.id,
+                            point: local_point,
+                            normal: local_normal,
+                        });
+                        total += impulse;
+                    }
+                });
             if deepest <= SKIN {
                 break;
             }
         }
-        (support, total)
+        (support, total, pressure)
     }
 
-    fn try_step(&mut self, sweep: &mut Sweep, original: DVec3, bodies: &[Body], t: f64, h: f64) {
+    fn try_step(
+        &mut self,
+        sweep: &mut Sweep,
+        original: DVec3,
+        bodies: &[BodyOf<impl BodyGeometry>],
+        t: f64,
+        h: f64,
+    ) {
         let dt = sweep.dt;
         sweep.bodies(self.feet, 0);
         while let Some(i) = sweep.nearby.pop() {
@@ -537,7 +625,7 @@ impl Character {
             let pose = body.project(body.linear_after_gravity(dt), t);
             sweep.leaves(self.feet, i, pose, 0);
             while let Some(ci) = sweep.shapes.pop() {
-                let collider = &body.colliders[ci];
+                let collider = body.colliders.raw(Raw(ci));
                 let Some(hit) =
                     surface_contact(self.feet, pose, sweep.broad.local(i), ci, CONTACT_MARGIN)
                 else {
@@ -606,11 +694,11 @@ impl Character {
     }
 }
 
-fn predicted_velocity(body: &Body, pose: Pose, point: DVec3, dt: f64) -> DVec3 {
+fn predicted_velocity<G>(body: &BodyOf<G>, pose: Pose, point: DVec3, dt: f64) -> DVec3 {
     body.linear_after_gravity(dt) + body.angular.cross(point - pose.point(body.mass.center))
 }
 
-fn inverse_mass(body: &Body) -> f64 {
+fn inverse_mass<G>(body: &BodyOf<G>) -> f64 {
     if body.prescribed || body.mass.kg <= 0.0 {
         0.0
     } else {
@@ -618,7 +706,7 @@ fn inverse_mass(body: &Body) -> f64 {
     }
 }
 
-fn inverse_inertia_at(body: &Body, pose: Pose) -> DMat3 {
+fn inverse_inertia_at<G>(body: &BodyOf<G>, pose: Pose) -> DMat3 {
     if inverse_mass(body) == 0.0 || body.mass.inertia.determinant().abs() <= INERTIA_DET_MIN {
         return DMat3::ZERO;
     }
@@ -626,16 +714,16 @@ fn inverse_inertia_at(body: &Body, pose: Pose) -> DMat3 {
     rotation * body.mass.inertia.inverse() * rotation.transpose()
 }
 
-fn inverse_inertia(body: &Body) -> DMat3 {
+fn inverse_inertia<G>(body: &BodyOf<G>) -> DMat3 {
     inverse_inertia_at(body, body.pose)
 }
 
-fn effective_inverse_mass(body: &Body, point: DVec3, normal: DVec3, mass: f64) -> f64 {
+fn effective_inverse_mass<G>(body: &BodyOf<G>, point: DVec3, normal: DVec3, mass: f64) -> f64 {
     effective_inverse_mass_at(body, body.pose, point, normal, mass)
 }
 
-fn effective_inverse_mass_at(
-    body: &Body,
+fn effective_inverse_mass_at<G>(
+    body: &BodyOf<G>,
     pose: Pose,
     point: DVec3,
     normal: DVec3,

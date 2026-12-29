@@ -10,12 +10,15 @@ use crate::solver::kernel::dynamics::{
     IntegrationParameters, IslandManager, JointGraphEdge, JointIndex, RigidBodySet,
 };
 use crate::solver::kernel::math::Real;
+use crate::solver::kernel::pipeline::toi::{Phase, SolveSelection, SolvedPass};
 use parry3d_f64::math::SIMD_WIDTH;
 
+use super::joints::ImpactJoints;
 use super::sync::StageSync;
 use super::worker::run_worker;
 use super::{
-    CHUNK_BATCH, ChunkSegment, GroupLayout, LAYOUT_REF_WORKERS, SharedCtx, StagedIslandSolver,
+    CHUNK_BATCH, ChunkSegment, GroupLayout, JointSamples, LAYOUT_REF_WORKERS, SharedCtx,
+    StagedIslandSolver,
 };
 use super::{SolverBodies, slots};
 
@@ -39,12 +42,135 @@ impl StagedIslandSolver {
         // used to color the joints in the same color space as the contacts.
         contact_color_masks: &[u128],
     ) {
+        self.run_groups(
+            num_workers,
+            island_id,
+            base_params,
+            islands,
+            bodies,
+            graph,
+            store,
+            impulse_joints,
+            joint_indices,
+            joint_assembly_epoch,
+            contact_color_masks,
+            None,
+            base_params.dt,
+            &[],
+            JointSamples::default(),
+        );
+    }
+
+    pub fn init_and_solve_pass(
+        &mut self,
+        num_workers: usize,
+        island_id: usize,
+        base_params: &IntegrationParameters,
+        islands: &IslandManager,
+        bodies: &mut RigidBodySet,
+        graph: &SolverContactGraph,
+        store: &ManifoldStore,
+        impulse_joints: &mut [JointGraphEdge],
+        joint_indices: &[JointIndex],
+        joint_assembly_epoch: u32,
+        contact_color_masks: &[u128],
+        selection: &SolveSelection,
+        pass: &mut SolvedPass,
+    ) {
+        assert_eq!(pass.phase, selection.phase);
+        pass.affected.clear();
+        if selection.phase == Phase::Kick {
+            pass.freeze(graph, store, impulse_joints, joint_indices);
+            let (keys, values) =
+                pass.prepare_joint_free(islands.island(island_id).bodies(), bodies);
+            self.run_groups(
+                num_workers,
+                island_id,
+                base_params,
+                islands,
+                bodies,
+                graph,
+                store,
+                impulse_joints,
+                joint_indices,
+                joint_assembly_epoch,
+                contact_color_masks,
+                Some(Phase::Kick),
+                base_params.dt,
+                &[],
+                JointSamples {
+                    slots: keys,
+                    values: slots(values),
+                },
+            );
+            return;
+        }
+
+        let active = islands.island(island_id).bodies();
+        let closure =
+            selection.closure(active, bodies, graph, store, impulse_joints, joint_indices);
+        pass.affected.extend(
+            active
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &h)| closure.selected[i].then_some(h)),
+        );
+        pass.freeze(&closure.graph, store, impulse_joints, &closure.joints);
+        let mut joints = ImpactJoints::new(impulse_joints, &closure.joints);
+        let mut params = *base_params;
+        params.warmstart_coefficient = 0.;
+        params.warmstart_joints = false;
+        // 碰撞只在到达姿态上平衡速度，不能引入一次完整片长的稳定化位移。
+        params.num_internal_pgs_iterations = 0;
+        params.num_internal_stabilization_iterations =
+            params.num_internal_stabilization_iterations.max(128);
+        self.staged_joints_valid = false;
+        self.run_groups(
+            num_workers,
+            island_id,
+            &params,
+            islands,
+            bodies,
+            &closure.graph,
+            store,
+            &mut joints.edges,
+            &joints.indices,
+            joint_assembly_epoch,
+            contact_color_masks,
+            Some(Phase::Impact),
+            pass.window.drift_dt,
+            &closure.selected,
+            JointSamples::default(),
+        );
+        self.staged_joints_valid = false;
+        joints.write_back(impulse_joints, &closure.joints);
+    }
+
+    fn run_groups(
+        &mut self,
+        num_workers: usize,
+        island_id: usize,
+        base_params: &IntegrationParameters,
+        islands: &IslandManager,
+        bodies: &mut RigidBodySet,
+        graph: &SolverContactGraph,
+        store: &ManifoldStore,
+        impulse_joints: &mut [JointGraphEdge],
+        joint_indices: &[JointIndex],
+        joint_assembly_epoch: u32,
+        contact_color_masks: &[u128],
+        phase: Option<Phase>,
+        drift_dt: Real,
+        selected: &[bool],
+        joint_samples: JointSamples<'_>,
+    ) {
         // Substep solve-groups: each group (contiguous constraint-closed awake-body range, keyed
         // by max `additional_solver_iterations`) runs `base + extra` substeps at smaller dt —
         // real substeps buy convergence on high mass ratios, unlike the flat PGS sweeps they
         // replaced.
         let island_bodies = islands.island(island_id).bodies();
-        let multi_group = islands.solve_groups.len() >= 2;
+        let impact = phase == Some(Phase::Impact);
+        let multi_group = !impact && islands.solve_groups.len() >= 2;
         let max_extra = islands
             .solve_groups
             .first()
@@ -77,8 +203,16 @@ impl StagedIslandSolver {
                 });
             }
         } else {
-            let num_substeps = base_params.num_solver_iterations + max_extra;
-            let num_pgs_iterations = base_params.num_internal_pgs_iterations + max_extra_pgs;
+            let num_substeps = if impact {
+                1
+            } else {
+                base_params.num_solver_iterations + max_extra
+            };
+            let num_pgs_iterations = if impact {
+                0
+            } else {
+                base_params.num_internal_pgs_iterations + max_extra_pgs
+            };
             self.groups.push(GroupLayout {
                 bodies: 0..island_bodies.len(),
                 chunks: 0..0,
@@ -402,11 +536,19 @@ impl StagedIslandSolver {
 
         let vs = &mut self.velocity_solver;
         let js = &mut self.joint_constraints;
-        let (observations, warm_rows) =
-            self.diagnostics
-                .prepare(num_workers, island_bodies.len(), num_chunks, &self.groups);
+        let (observations, warm_rows) = self.diagnostics.prepare(
+            num_workers,
+            island_bodies.len(),
+            num_chunks,
+            &self.groups,
+            !impact,
+        );
         let ctx = SharedCtx {
             sync: &self.sync,
+            phase,
+            drift_dt,
+            joint_samples,
+            selected,
             chunk_segments: &self.chunk_segments,
             num_chunks,
             groups: &self.groups,

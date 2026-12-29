@@ -1,6 +1,7 @@
 use super::*;
-use crate::{CELL, geometry::Geometry};
+use crate::{Body, CELL, geometry::Geometry};
 use glam::IVec3;
+use std::sync::Arc;
 use voxel::{MaterialId, StateId, Symbol, VoxelModel};
 
 fn voxel_body(state: StateId) -> Body {

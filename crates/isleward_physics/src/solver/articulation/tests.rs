@@ -147,6 +147,48 @@ fn disk_on_housing() -> (Ship, Collider, Aabb) {
 }
 
 #[test]
+fn bearing_lookup_tracks_the_bound_pair_across_reordering_and_detachment() {
+    let (mut ship, housing, face) = disk_on_housing();
+    ship.set_mount_interface(2, &housing, face).unwrap();
+    ship.begin(STAMP).unwrap();
+    let mut broad = BroadPhase::default();
+    let mut third = ship.members()[0].clone();
+    third.id = 3;
+    let preview = [ship.hull().clone(), ship.members()[0].clone(), third];
+    broad.sync(&preview, 0.);
+    assert!(broad.exclusion([0, 1]).is_none());
+    broad.set_mounts(std::slice::from_ref(&ship));
+    assert_eq!(broad.exclusion([0, 1]).unwrap().head_local, face);
+    assert!(broad.exclusion([0, 2]).is_none());
+    assert!(broad.exclusion([1, 2]).is_none());
+    broad.set_mounts(&[] as &[Ship]);
+    assert!(broad.exclusion([0, 1]).is_none());
+    advance_mixed(
+        std::slice::from_mut(&mut ship),
+        &[(2, OFF)],
+        &mut [],
+        &mut broad,
+        false,
+    )
+    .unwrap();
+    assert_eq!(broad.exclusion([0, 1]).unwrap().parent, 0);
+    let mut pair = [ship.members()[0].clone(), ship.hull().clone()];
+    broad.sync(&pair, 0.);
+    let mask = broad.exclusion([0, 1]).unwrap();
+    assert_eq!((mask.parent, mask.head_local), (1, face));
+    pair[1].colliders = pair[1].colliders.to_vec().into();
+    broad.sync(&pair, 0.);
+    assert_eq!(broad.exclusion([0, 1]), None);
+    let detached = ship.detach(ship.stamp(), 2).unwrap();
+    let mut ships = [ship, detached];
+    for s in &mut ships {
+        s.begin(s.stamp()).unwrap();
+    }
+    advance_mixed(&mut ships, &[], &mut [], &mut broad, false).unwrap();
+    assert_eq!(broad.exclusion([1, 0]), None);
+}
+
+#[test]
 fn a_merged_leaf_keeps_contacts_outside_the_declared_interface() {
     let (mut ship, housing, mut face) = disk_on_housing();
     face.max.x = 0.;

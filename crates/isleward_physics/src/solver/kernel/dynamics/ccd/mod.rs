@@ -2,5 +2,7 @@
 pub use self::ccd_solver::CCDSolver;
 pub(crate) use self::sweeps::shape_never_ccd_swept;
 
-mod ccd_solver;
+pub(crate) mod ccd_solver;
+#[cfg(test)]
+mod reference;
 mod sweeps;

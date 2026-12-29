@@ -1,6 +1,9 @@
 use glam::{DMat3, DQuat, DVec3};
 use std::sync::Arc;
 
+use broad_phase::LocalTree;
+use geometry::boundary::Raw;
+
 pub mod broad_phase;
 pub mod character;
 pub mod geometry;
@@ -9,7 +12,7 @@ pub mod solver;
 pub mod topology;
 pub mod traction;
 
-pub use solver::{SolveDiagnostic, SolvePhase, SolveStop};
+pub use solver::{SolveDiagnostic, SolvePass, SolvePhase, SolveStop};
 
 pub const CELL: f64 = 0.125;
 pub const HZ: u64 = 60;
@@ -82,20 +85,80 @@ impl Collider {
     }
 }
 
+mod sealed {
+    pub trait Geometry {}
+    impl Geometry for super::LocalTree {}
+    impl Geometry for std::sync::Arc<[super::Collider]> {}
+}
+
+pub trait BodyGeometry: sealed::Geometry + Clone + Send + Sync + std::fmt::Debug {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool;
+    fn raw(&self, index: Raw) -> &Collider;
+    fn local_tree(&self) -> Option<&LocalTree>;
+    fn raw_arc(&self) -> Option<&Arc<[Collider]>>;
+    fn same(&self, other: &Self) -> bool;
+}
+
+impl BodyGeometry for Arc<[Collider]> {
+    fn len(&self) -> usize {
+        self.as_ref().len()
+    }
+    fn is_empty(&self) -> bool {
+        self.as_ref().is_empty()
+    }
+    fn raw(&self, Raw(index): Raw) -> &Collider {
+        &self[index]
+    }
+    fn local_tree(&self) -> Option<&LocalTree> {
+        None
+    }
+    fn raw_arc(&self) -> Option<&Arc<[Collider]>> {
+        Some(self)
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self, other)
+    }
+}
+
+impl BodyGeometry for LocalTree {
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+    fn raw(&self, index: Raw) -> &Collider {
+        self.raw(index)
+    }
+    fn local_tree(&self) -> Option<&LocalTree> {
+        Some(self)
+    }
+    fn raw_arc(&self) -> Option<&Arc<[Collider]>> {
+        None
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.same(other)
+    }
+}
+
+pub type Body = BodyOf<Arc<[Collider]>>;
+pub type TreeBody = BodyOf<LocalTree>;
+
 #[derive(Clone, Debug)]
-pub struct Body {
+pub struct BodyOf<G> {
     pub id: u64,
     pub pose: Pose,
     pub linear: DVec3,
     pub angular: DVec3,
     pub mass: Mass,
-    pub colliders: Arc<[Collider]>,
+    pub colliders: G,
     pub prescribed: bool,
     pub sleeping: bool,
     pub gravity: DVec3,
 }
 
-impl Body {
+impl<G> BodyOf<G> {
     pub fn center(&self) -> DVec3 {
         self.pose.point(self.mass.center)
     }

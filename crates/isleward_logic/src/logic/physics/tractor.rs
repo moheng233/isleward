@@ -68,7 +68,7 @@ pub(super) struct Hold {
 
 fn aimed_hit(
     world: &LogicWorld,
-    bodies: &[Body],
+    bodies: &[TreeBody],
     eye: DVec3,
     target: SpatialId,
     revision: u64,
@@ -86,7 +86,7 @@ fn aimed_hit(
 impl Hold {
     fn acquire(
         world: &LogicWorld,
-        bodies: &[Body],
+        bodies: &[TreeBody],
         eye: DVec3,
         target: SpatialId,
         revision: u64,
@@ -121,7 +121,7 @@ impl Hold {
         Some(())
     }
 
-    fn visible(self, world: &LogicWorld, eye: DVec3, body: &Body) -> bool {
+    fn visible(self, world: &LogicWorld, eye: DVec3, body: &TreeBody) -> bool {
         world.physics.projection.grip_visible(
             eye,
             self.target,
@@ -129,7 +129,7 @@ impl Hold {
         )
     }
 
-    fn resolve(self, world: &LogicWorld, bodies: &[Body], player: Character) -> Option<usize> {
+    fn resolve(self, world: &LogicWorld, bodies: &[TreeBody], player: Character) -> Option<usize> {
         if world.entities.get(&self.target)?.config.revision != self.revision
             || player.support.is_some_and(|s| s.body == self.target.local)
         {
@@ -150,7 +150,7 @@ pub(super) struct Applied {
 }
 
 impl Applied {
-    pub(super) fn restore(self, bodies: &mut [Body]) -> Hold {
+    pub(super) fn restore(self, bodies: &mut [TreeBody]) -> Hold {
         bodies[self.slot].gravity = self.gravity;
         self.hold
     }
@@ -208,7 +208,7 @@ impl Tractor {
             .is_some_and(|(player, body)| hold.visible(world, player.eye(), body))
     }
 
-    pub(super) fn resolve(&self, world: &LogicWorld, bodies: &mut [Body]) -> Actions {
+    pub(super) fn resolve(&self, world: &LogicWorld, bodies: &mut [TreeBody]) -> Actions {
         let Some(player) = world.player() else {
             return Actions::default();
         };
@@ -290,7 +290,7 @@ impl Actions {
     fn set_locked(
         &mut self,
         world: &LogicWorld,
-        bodies: &mut [Body],
+        bodies: &mut [TreeBody],
         target: SpatialId,
         slot: usize,
         locked: bool,
@@ -321,7 +321,7 @@ impl Actions {
         self.lock_changed = true;
     }
 
-    pub(super) fn apply(self, world: &LogicWorld, bodies: &mut [Body]) -> Option<Applied> {
+    pub(super) fn apply(self, world: &LogicWorld, bodies: &mut [TreeBody]) -> Option<Applied> {
         // 基座固定方式改变时先重建机构，再施加本刻的外力，避免覆盖对转盘的推射。
         for (slot, direction) in self.launches {
             let body = &mut bodies[slot];

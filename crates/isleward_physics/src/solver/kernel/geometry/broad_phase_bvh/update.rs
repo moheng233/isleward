@@ -1,5 +1,5 @@
 // Adapted by Isleward from Rapier b0f27467, src/geometry/broad_phase_bvh/update.rs (Apache-2.0, see LICENSE-RAPIER).
-use super::BroadPhaseBvh;
+use super::{BroadPhaseBvh, EditedRoot};
 
 use crate::solver::kernel::dynamics::{IntegrationParameters, RigidBodySet, RigidBodyType};
 use crate::solver::kernel::geometry::Collider;
@@ -7,9 +7,156 @@ use crate::solver::kernel::geometry::{
     Aabb, BroadPhasePairEvent, ColliderChanges, ColliderHandle, ColliderPair, ColliderSet,
 };
 use crate::solver::kernel::math::Real;
-use parry3d_f64::partitioning::BvhLeafUpdateStatus;
+use parry3d_f64::bounding_volume::BoundingVolume;
+use parry3d_f64::partitioning::{Bvh, BvhLeafUpdateStatus, BvhNode, TraversalAction};
+
+pub(super) fn visit_difference(
+    tree: &Bvh,
+    edit: &EditedRoot,
+    after: bool,
+    mut visit: impl FnMut(u32),
+) {
+    let (source, exclude) = if after {
+        (edit.after, edit.before)
+    } else {
+        (edit.before, edit.after)
+    };
+    if exclude.contains(&source) {
+        return;
+    }
+    let root = BvhNode::leaf(source, 0);
+    #[cfg(test)]
+    let mut counts = [0; 3];
+    tree.traverse(|node| {
+        #[cfg(test)]
+        {
+            counts[0] += 1;
+            counts[1] += usize::from(node.is_leaf());
+        }
+        if !node.intersects(&root) {
+            return TraversalAction::Prune;
+        }
+        // 两根同时改动时，交集仅部分落在差界内也要检查；不能只问另一根是否相交。
+        let overlap = Aabb::new(node.mins().max(source.mins), node.maxs().min(source.maxs));
+        if exclude.contains(&overlap) {
+            return TraversalAction::Prune;
+        }
+        if let Some(slot) = node.leaf_data()
+            && slot != edit.handle.into_raw_parts().0
+        {
+            #[cfg(test)]
+            {
+                counts[2] += 1;
+            }
+            if !after || node.is_changed() || !exclude.intersects(&node.aabb()) {
+                visit(slot);
+            }
+        }
+        TraversalAction::Continue
+    });
+    #[cfg(test)]
+    super::LOCAL_VISITS.with(|cell| {
+        let mut work = cell.get();
+        let side = usize::from(after);
+        work.difference_nodes[side] += counts[0];
+        work.difference_leaves[side] += counts[1];
+        work.difference_hits[side] += counts[2];
+        cell.set(work);
+    });
+}
 
 impl BroadPhaseBvh {
+    pub(crate) fn set_edited_aabbs(
+        &mut self,
+        params: &IntegrationParameters,
+        bodies: &RigidBodySet,
+        colliders: &ColliderSet,
+        roots: &[ColliderHandle],
+    ) {
+        if roots.is_empty() {
+            return;
+        }
+        self.edited_roots.clear();
+        let mut local = self.pending_set_aabb.is_empty() && !self.deferred_optimize_pending;
+        for &handle in roots {
+            let Some(co) = colliders.get(handle).filter(|co| co.is_enabled()) else {
+                local = false;
+                break;
+            };
+            let Some(node) = self.tree.leaf_node(handle.into_raw_parts().0) else {
+                local = false;
+                break;
+            };
+            let input = co.compute_broad_phase_aabb(params, bodies);
+            let skin = self.change_detection_skin(params, &input);
+            if !local
+                || !co
+                    .parent()
+                    .and_then(|p| bodies.get(p))
+                    .is_some_and(|rb| rb.is_fixed())
+                || !input.mins.is_finite()
+                || !input.maxs.is_finite()
+                || skin <= 0.
+            {
+                local = false;
+                break;
+            }
+            if !node.contains_aabb(&input) {
+                self.edited_roots.push(EditedRoot {
+                    handle,
+                    input,
+                    before: node.aabb(),
+                    after: input.loosened(skin),
+                });
+            }
+        }
+        if !local {
+            self.edited_roots.clear();
+            for &handle in roots {
+                if let Some(co) = colliders.get(handle).filter(|co| co.is_enabled()) {
+                    self.set_aabb(params, handle, co.compute_broad_phase_aabb(params, bodies));
+                }
+            }
+            return;
+        }
+
+        self.stale_pairs.clear();
+        for edit in &self.edited_roots {
+            visit_difference(&self.tree, edit, false, |slot| {
+                if let Some((_, other)) = colliders.get_unknown_gen(slot) {
+                    self.stale_pairs.push((edit.handle, other, true));
+                }
+            });
+        }
+        for index in 0..self.edited_roots.len() {
+            let edit = &self.edited_roots[index];
+            self.set_aabb(params, edit.handle, edit.input);
+        }
+    }
+
+    fn edited_candidates(&self) -> Option<Vec<(u32, u32)>> {
+        let mut candidate = None;
+        let mut multiple = false;
+        for edit in &self.edited_roots {
+            let slot = edit.handle.into_raw_parts().0;
+            visit_difference(&self.tree, edit, true, |other| {
+                let key = (slot.min(other), slot.max(other));
+                multiple |= candidate.replace(key).is_some_and(|old| old != key);
+            });
+            if multiple {
+                // AddPair 顺序影响窄相边号；多个新增仍由原 BVTT 确定顺序。
+                #[cfg(test)]
+                super::LOCAL_VISITS.with(|cell| {
+                    let mut work = cell.get();
+                    work.ordered_fallbacks += 1;
+                    cell.set(work);
+                });
+                return None;
+            }
+        }
+        Some(candidate.into_iter().collect())
+    }
+
     pub fn update(
         &mut self,
         params: &IntegrationParameters,
@@ -28,8 +175,26 @@ impl BroadPhaseBvh {
             super::run_bvh_optimize(&mut self.tree, &mut self.workspace);
         }
 
+        let edited = !self.edited_roots.is_empty()
+            && removed_colliders.is_empty()
+            && modified_colliders.is_empty()
+            && self.pending_set_aabb.len() == self.edited_roots.len()
+            && self
+                .pending_set_aabb
+                .iter()
+                .zip(&self.edited_roots)
+                .all(|(&id, edit)| {
+                    id == edit.handle
+                        && colliders.contains(id)
+                        && self
+                            .tree
+                            .leaf_node(id.into_raw_parts().0)
+                            .is_some_and(|leaf| leaf.aabb() == edit.after)
+                });
+        if !edited {
+            self.stale_pairs.clear();
+        }
         // 同槽新代写入邻接前摘下旧表。窄相自行处理删体，旧边不发删除事件。
-        self.stale_pairs.clear();
         for handle in removed_colliders {
             self.tree.remove(handle.into_raw_parts().0);
             if let Some(others) = self.pair_adjacency.remove(handle.0, Vec::new()) {
@@ -39,6 +204,9 @@ impl BroadPhaseBvh {
         }
 
         let first_pass = self.tree.is_empty();
+
+        #[cfg(test)]
+        let mut inserted = 0;
 
         self.updated_colliders.clear();
         self.curr_updated_leaves.clear();
@@ -147,6 +315,10 @@ impl BroadPhaseBvh {
                 match status {
                     BvhLeafUpdateStatus::Unchanged => {}
                     BvhLeafUpdateStatus::UpdatedInPlace | BvhLeafUpdateStatus::Inserted => {
+                        #[cfg(test)]
+                        {
+                            inserted += usize::from(*status == BvhLeafUpdateStatus::Inserted);
+                        }
                         if *status == BvhLeafUpdateStatus::UpdatedInPlace {
                             self.changes_since_optimize =
                                 self.changes_since_optimize.saturating_add(1);
@@ -218,6 +390,10 @@ impl BroadPhaseBvh {
                     self.tree
                         .insert_or_update_partially(*aabb, leaf_index, *change_detection_skin);
                 debug_assert_eq!(status, BvhLeafUpdateStatus::Inserted);
+                #[cfg(test)]
+                {
+                    inserted += 1;
+                }
                 self.updated_colliders.push(*modified);
                 self.curr_updated_leaves.push(leaf_index);
             }
@@ -264,6 +440,12 @@ impl BroadPhaseBvh {
             (num_updated + self.prev_updated_leaves.len()) * 16 >= self.tree.leaf_count() as usize;
         let full_refit =
             must_full_refit || (run_optimizer && !defer_optimize) || partial_refit_too_expensive;
+        #[cfg(test)]
+        let refit_inputs = if full_refit {
+            self.tree.leaf_count() as usize
+        } else {
+            self.prev_updated_leaves.len() + self.curr_updated_leaves.len()
+        };
         if full_refit {
             self.tree.refit_parallel(&mut self.workspace);
         } else {
@@ -285,9 +467,21 @@ impl BroadPhaseBvh {
         // the serialized broad-phase state: keeping it would make the two builds' snapshots
         // differ even on an identical simulation.
 
-        let candidates = self
-            .tree
-            .traverse_bvtt_single_tree_parallel::<{ Self::CHANGE_DETECTION_ENABLED }>();
+        let candidates = if edited {
+            self.stale_pairs.retain(|(a, b, _)| {
+                let left = self.tree.leaf_node(a.into_raw_parts().0).unwrap();
+                let right = self.tree.leaf_node(b.into_raw_parts().0).unwrap();
+                !left.intersects(right)
+            });
+            self.edited_candidates()
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            self.tree
+                .traverse_bvtt_single_tree_parallel::<{ Self::CHANGE_DETECTION_ENABLED }>()
+        });
+        self.edited_roots.clear();
 
         {
             let filter_new =
@@ -394,19 +588,26 @@ impl BroadPhaseBvh {
         // lower-index side only. Pairs with one static side keep being visited from their
         // moving side. (Duplicates were harmless — the application loop dedups through
         // `pairs.remove` — so dropping them changes no result.)
+        let scan_roots = if edited {
+            &[][..]
+        } else {
+            self.updated_colliders.as_slice()
+        };
         self.updated_mask.clear();
         self.updated_mask.resize(
-            self.updated_colliders
+            scan_roots
                 .iter()
                 .map(|h| h.into_raw_parts().0 as usize + 1)
                 .max()
                 .unwrap_or(0),
             false,
         );
-        for handle in &self.updated_colliders {
+        for handle in scan_roots {
             self.updated_mask[handle.into_raw_parts().0 as usize] = true;
         }
 
+        #[cfg(test)]
+        let adjacency = std::sync::atomic::AtomicUsize::new(0);
         {
             let tree = &self.tree;
             let pair_adjacency = &self.pair_adjacency;
@@ -416,6 +617,8 @@ impl BroadPhaseBvh {
                     let Some(others) = pair_adjacency.get(handle.0) else {
                         return;
                     };
+                    #[cfg(test)]
+                    adjacency.fetch_add(others.len(), std::sync::atomic::Ordering::Relaxed);
 
                     // Fetched once for the whole adjacency list: the per-pair lookups
                     // are random accesses into the node array, and half of them are this
@@ -468,19 +671,32 @@ impl BroadPhaseBvh {
             {
                 use rayon::prelude::*;
                 let mut stale_pairs = core::mem::take(&mut self.stale_pairs);
-                stale_pairs.par_extend(self.updated_colliders.par_chunks(256).flat_map_iter(
-                    |chunk| {
-                        // TODO(perf): avoid these Vec allocations?
-                        let mut out = Vec::new();
-                        for handle in chunk {
-                            scan(handle, &mut out);
-                        }
-                        out
-                    },
-                ));
+                stale_pairs.par_extend(scan_roots.par_chunks(256).flat_map_iter(|chunk| {
+                    // TODO(perf): avoid these Vec allocations?
+                    let mut out = Vec::new();
+                    for handle in chunk {
+                        scan(handle, &mut out);
+                    }
+                    out
+                }));
                 self.stale_pairs = stale_pairs;
             }
         }
+        #[cfg(test)]
+        super::LOCAL_VISITS.with(|cell| {
+            let mut work = cell.get();
+            work.full_refits += usize::from(full_refit);
+            work.partial_refits += usize::from(!full_refit);
+            work.refit_inputs += refit_inputs;
+            work.previous_inputs += self.curr_updated_leaves.len();
+            work.deferred_refits += usize::from(defer_optimize);
+            work.inserted += inserted;
+            work.edit_batches += usize::from(edited);
+            work.root_updates += num_updated;
+            work.root_candidates += candidates.len();
+            work.adjacency += adjacency.into_inner();
+            cell.set(work);
+        });
 
         // Canonical order: which detection variant ran (and its iteration order —
         // hash-map order for the full scan) must not leak into the `DeletePair`

@@ -11,6 +11,7 @@ fn solve(
     error: f64,
 ) -> SolveDiagnostic {
     SolveDiagnostic {
+        pass: isleward_physics::solver::SolvePass::Kick,
         time: 0.,
         constraints: 4,
         warm_rows: warm,

@@ -1,4 +1,4 @@
-use super::{BroadPhaseBvh, ColliderHandle};
+use super::{Aabb, BroadPhaseBvh, ColliderHandle};
 use crate::solver::kernel::data::Key;
 use crate::solver::kernel::geometry::BroadPhasePairEvent;
 use crate::solver::kernel::{
@@ -353,4 +353,336 @@ fn swaps_on_both_ends_survive_mixed_deletions_and_reordering() {
     assert!(events.is_empty());
     assert_eq!(world.broad_phase.pairs, before);
     check_index(&world, &world.broad_phase, &pairs);
+}
+
+fn refresh(world: &mut State) -> Vec<BroadPhasePairEvent> {
+    let mut events = Vec::new();
+    let modified = world.colliders.take_modified();
+    let removed = world.colliders.take_removed();
+    world.broad_phase.update(
+        &world.integration_parameters,
+        &world.colliders,
+        &world.bodies,
+        &modified,
+        &removed,
+        &mut events,
+    );
+    events
+}
+
+fn at(world: &State, x: f64, z: f64) -> BTreeSet<Key> {
+    let p = Vector::new(x, 0., z);
+    let mut keys = BTreeSet::new();
+    world.broad_phase.visit_local(&Aabb::new(p, p), |slot| {
+        let (_, handle) = world.colliders.get_unknown_gen(slot).unwrap();
+        assert!(keys.insert(handle.0));
+    });
+    keys
+}
+
+#[test]
+fn local_queries_prune_the_gap_between_edits_on_one_shared_floor() {
+    for workers in [1, 3] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap()
+            .install(|| {
+                for remote in [0, 64, 1031, 4096] {
+                    let n = remote + 2;
+                    let (mut w, floor, boxes) = star(n, true);
+                    assert_eq!(refresh(&mut w).len(), n);
+                    assert!(refresh(&mut w).is_empty());
+                    BroadPhaseBvh::take_local_visits();
+                    let params = &w.integration_parameters;
+                    let same = w.colliders[floor].compute_broad_phase_aabb(params, &w.bodies);
+                    w.broad_phase.set_aabb(params, floor, same);
+                    assert!(refresh(&mut w).is_empty());
+                    let x = (n - 1) as f64;
+                    assert_eq!(at(&w, -x, 0.5), BTreeSet::from([floor.0, boxes[0].0]));
+                    assert_eq!(at(&w, x, 0.5), BTreeSet::from([floor.0, boxes[n - 1].0]));
+                    let work = BroadPhaseBvh::take_local_visits();
+                    eprintln!("local workers={workers} remote={remote} {work:?}");
+                    assert_eq!((work.queries, work.slots), (2, 4));
+                    assert_eq!(
+                        (work.full_refits, work.partial_refits, work.refit_inputs),
+                        (0, 1, 0)
+                    );
+                    assert_eq!(
+                        (work.root_updates, work.root_candidates, work.adjacency),
+                        (0, 0, 0)
+                    );
+                    if remote >= 64 {
+                        assert!(work.leaf_tests < remote && work.nodes < 2 * remote);
+                    }
+                }
+            });
+    }
+}
+
+#[test]
+fn local_queries_resolve_only_the_replacement_generation_and_include_sensors() {
+    use crate::solver::kernel::geometry::ColliderType;
+
+    for first in [true, false] {
+        let (mut w, floor, boxes) = star(1, first);
+        let mut moving = boxes[0];
+        assert_eq!(refresh(&mut w).len(), 1);
+        for dz in [4., 0., 4., 0.] {
+            let old = moving;
+            move_z(&mut w, old, 2.);
+            moving = replace(&mut w, old, dz);
+            w.colliders.index_mut_internal(moving).coll_type = ColliderType::Sensor;
+            let events = refresh(&mut w);
+            assert!(!w.colliders.contains(old));
+            assert!(at(&w, 0., 3.).is_empty());
+            assert_eq!(at(&w, 0., 1. + dz), BTreeSet::from([moving.0]));
+            let mut expected = BTreeSet::from([floor.0]);
+            if dz == 0. {
+                expected.insert(moving.0);
+                let [BroadPhasePairEvent::AddPair(p)] = events.as_slice() else {
+                    panic!("expected the current sensor pair");
+                };
+                assert_eq!(pair(p.collider1, p.collider2), pair(floor, moving));
+            } else {
+                assert!(events.is_empty());
+            }
+            assert_eq!(at(&w, 0., 0.5), expected);
+        }
+    }
+}
+
+#[test]
+fn local_queries_see_refitted_root_before_deferred_optimization() {
+    for n in [3, 64, 1031] {
+        let (mut w, floor, boxes) = star(n, true);
+        let x = n as f64 + 1.;
+        let (_, next) = w.insert(
+            RigidBodyBuilder::dynamic().translation(Vector::new(x, 0., 1.)),
+            ColliderBuilder::cuboid(0.5, 0.5, 0.5),
+        );
+        assert_eq!(refresh(&mut w).len(), n);
+        if n >= 64 {
+            assert!(refresh(&mut w).is_empty());
+        }
+        let old = 1. - n as f64;
+        assert_eq!(at(&w, old, 0.5), BTreeSet::from([floor.0, boxes[0].0]));
+        assert_eq!(at(&w, x, 0.5), BTreeSet::from([next.0]));
+        BroadPhaseBvh::take_local_visits();
+        let params = &w.integration_parameters;
+        let co = w.colliders.index_mut_internal(floor);
+        co.pos.0.translation.x += 2.;
+        let bounds = co.compute_broad_phase_aabb(params, &w.bodies);
+        w.broad_phase.set_aabb(params, floor, bounds);
+        let events = refresh(&mut w);
+        let [
+            BroadPhasePairEvent::AddPair(add),
+            BroadPhasePairEvent::DeletePair(del),
+        ] = events.as_slice()
+        else {
+            panic!("expected one newly reachable and one removed support");
+        };
+        assert_eq!(pair(add.collider1, add.collider2), pair(floor, next));
+        assert_eq!(pair(del.collider1, del.collider2), pair(floor, boxes[0]));
+        assert_eq!(at(&w, old, 0.5), BTreeSet::from([boxes[0].0]));
+        assert_eq!(at(&w, x, 0.5), BTreeSet::from([next.0, floor.0]));
+        let work = BroadPhaseBvh::take_local_visits();
+        eprintln!("ordinary root shift n={n} {work:?}");
+        assert_eq!((work.queries, work.slots, work.root_updates), (2, 3, 1));
+        assert_eq!(work.full_refits + work.partial_refits, 1);
+        let task = w.broad_phase.take_deferred_optimize();
+        assert_eq!(task.is_some(), n == 3);
+        if let Some(mut task) = task {
+            task.run();
+            w.broad_phase.finish_deferred_optimize(task);
+            assert_eq!(at(&w, old, 0.5), BTreeSet::from([boxes[0].0]));
+            assert_eq!(at(&w, x, 0.5), BTreeSet::from([next.0, floor.0]));
+        }
+        assert!(refresh(&mut w).is_empty());
+    }
+}
+
+fn check_delta(w: &mut State, roots: &[ColliderHandle], expected: &Pairs) -> super::LocalVisits {
+    let params = &w.integration_parameters;
+    let changed = w.colliders.take_modified();
+    let removed = w.colliders.take_removed();
+    let mut ordinary = w.broad_phase.clone();
+    let mut reference = Vec::new();
+    for &h in roots {
+        if let Some(co) = w.colliders.get(h).filter(|co| co.is_enabled()) {
+            ordinary.set_aabb(params, h, co.compute_broad_phase_aabb(params, &w.bodies));
+        }
+    }
+    ordinary.update(
+        params,
+        &w.colliders,
+        &w.bodies,
+        &changed,
+        &removed,
+        &mut reference,
+    );
+    let mut actual = Vec::new();
+    BroadPhaseBvh::take_local_visits();
+    w.broad_phase
+        .set_edited_aabbs(params, &w.bodies, &w.colliders, roots);
+    w.broad_phase.update(
+        params,
+        &w.colliders,
+        &w.bodies,
+        &changed,
+        &removed,
+        &mut actual,
+    );
+    let work = BroadPhaseBvh::take_local_visits();
+    let ordered = |events: Vec<BroadPhasePairEvent>| {
+        events
+            .into_iter()
+            .map(|event| match event {
+                BroadPhasePairEvent::AddPair(pair) => (true, pair),
+                BroadPhasePairEvent::DeletePair(pair) => (false, pair),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ordered(actual), ordered(reference));
+    assert_eq!(ordinary.pairs, w.broad_phase.pairs);
+    let live: Vec<_> = w.colliders.iter_enabled().map(|(h, _)| h).collect();
+    for &h in &live {
+        let slot = h.into_raw_parts().0;
+        let leaf = w.broad_phase.tree.leaf_node(slot).unwrap();
+        let old = ordinary.tree.leaf_node(slot).unwrap();
+        assert_eq!(
+            (leaf.aabb(), leaf.is_changed()),
+            (old.aabb(), old.is_changed())
+        );
+        assert_eq!(
+            ordinary.pair_adjacency.get(h.0),
+            w.broad_phase.pair_adjacency.get(h.0)
+        );
+    }
+    for h in removed {
+        assert!(w.broad_phase.pair_adjacency.get(h.0).is_none());
+    }
+    let mut cold = BroadPhaseBvh::default();
+    cold.update(params, &w.colliders, &w.bodies, &live, &[], &mut Vec::new());
+    check_index(w, &cold, expected);
+    check_index(w, &ordinary, expected);
+    check_index(w, &w.broad_phase, expected);
+    if let Some(mut task) = w.broad_phase.take_deferred_optimize() {
+        task.run();
+        w.broad_phase.finish_deferred_optimize(task);
+    }
+    work
+}
+
+#[test]
+fn root_delta_preserves_positions_events_and_closed_boundaries() {
+    for reverse in [false, true] {
+        let (mut w, deck, boxes) = star(65, reverse);
+        let all: Pairs = boxes.iter().map(|&b| pair(deck, b)).collect();
+        assert_eq!(refresh(&mut w).len(), 65);
+        assert!(refresh(&mut w).is_empty());
+        let mut moved = all.clone();
+        moved.remove(&pair(deck, boxes[0]));
+        w.colliders.index_mut_internal(deck).pos.0.translation.x = 2.;
+        let change = check_delta(&mut w, &[deck], &moved);
+        assert_eq!((change.edit_batches, change.adjacency), (1, 0));
+        assert_eq!(check_delta(&mut w, &[deck], &moved).root_updates, 0);
+        w.colliders.index_mut_internal(deck).pos.0.translation.x = 200.;
+        assert_eq!(check_delta(&mut w, &[deck], &Pairs::new()).edit_batches, 1);
+        w.colliders.index_mut_internal(deck).pos.0.translation.x = 0.;
+        let back = check_delta(&mut w, &[deck], &all);
+        assert_eq!(
+            (back.edit_batches, back.ordered_fallbacks, back.adjacency),
+            (1, 1, 0)
+        );
+
+        let line = |left, right| Aabb::new(Vector::X * left, Vector::X * right);
+        let edit = super::EditedRoot {
+            handle: deck,
+            input: line(1., 2.),
+            before: line(0., 1.),
+            after: line(1., 2.),
+        };
+        let mut tree = super::Bvh::new();
+        for (slot, x) in [0., 1., 2., 3.].into_iter().enumerate() {
+            tree.insert(line(x, x), slot as u32 + 100);
+        }
+        let mut lost = vec![];
+        let mut gained = vec![];
+        super::update::visit_difference(&tree, &edit, false, |s| lost.push(s));
+        super::update::visit_difference(&tree, &edit, true, |s| gained.push(s));
+        assert_eq!((lost, gained), (vec![100], vec![102]));
+    }
+}
+
+#[test]
+fn root_delta_checks_both_changed_ends_before_dropping_a_pair() {
+    use crate::solver::kernel::geometry::ActiveCollisionTypes;
+    for reverse in [false, true] {
+        let mut w = State::default();
+        let mut roots = [0, 1].map(|_| {
+            let mut co = ColliderBuilder::cuboid(4., 1., 1.);
+            co.active_collision_types = ActiveCollisionTypes::FIXED_FIXED;
+            w.insert(RigidBodyBuilder::fixed(), co).1
+        });
+        if reverse {
+            roots.reverse();
+        }
+        let both = Pairs::from([pair(roots[0], roots[1])]);
+        assert_eq!(refresh(&mut w).len(), 1);
+        assert!(refresh(&mut w).is_empty());
+        for (a, b, touch) in [
+            (-5., 5., false),
+            (0., 0., true),
+            (11., 13., true),
+            (-5., 5., false),
+            (1., 2., true),
+        ] {
+            for (root, x) in roots.into_iter().zip([a, b]) {
+                w.colliders.index_mut_internal(root).pos.0.translation.x = x;
+            }
+            let empty = Pairs::new();
+            let work = check_delta(&mut w, &roots, if touch { &both } else { &empty });
+            assert_eq!(
+                (work.edit_batches, work.root_updates, work.adjacency),
+                (1, 2, 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn root_delta_falls_back_for_motion_filters_repeated_writes_and_reuse() {
+    use crate::solver::kernel::geometry::{ActiveCollisionTypes, ColliderChanges};
+    for first in [false, true] {
+        for mode in ["motion", "filter", "repeat", "reuse"] {
+            let (mut w, deck, boxes) = star(64, first);
+            assert_eq!(refresh(&mut w).len(), boxes.len());
+            assert!(refresh(&mut w).is_empty());
+            let mut roots = vec![deck];
+            let mut expected: Pairs = boxes[1..].iter().map(|&h| pair(deck, h)).collect();
+            match mode {
+                "motion" => {
+                    move_z(&mut w, boxes[1], 4.);
+                    expected.remove(&pair(deck, boxes[1]));
+                }
+                "filter" => {
+                    let h = boxes[1];
+                    w.colliders.index_mut_internal(h).changes = ColliderChanges::GROUPS;
+                    w.colliders[h].flags.active_collision_types = ActiveCollisionTypes::all();
+                }
+                "repeat" => roots.push(deck),
+                "reuse" => {
+                    let current = replace(&mut w, boxes[1], 0.);
+                    expected.remove(&pair(deck, boxes[1]));
+                    expected.insert(pair(deck, current));
+                }
+                _ => unreachable!(),
+            }
+            w.colliders.index_mut_internal(deck).pos.0.translation.x = 2.;
+            let work = check_delta(&mut w, &roots, &expected);
+            assert_eq!(work.edit_batches, 0, "{mode}");
+            assert!(work.adjacency >= 64, "{mode}");
+        }
+    }
 }

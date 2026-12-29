@@ -248,17 +248,16 @@ impl PlacementSpace {
 }
 
 impl SpatialSnapshot {
-    pub fn debug_body(&self) -> Option<debug::BodyView<'_>> {
+    pub fn debug_body_state(&self) -> Option<debug::BodyState<'_>> {
         let boundary = self.bodies.debug_boundary(self.id)?;
-        Some(debug::BodyView::new(
-            boundary.body.center(),
-            boundary.body.mass.kg,
-            boundary.body.gravity,
-            boundary.body.prescribed,
-            &boundary.body.colliders,
-            boundary.local(),
-            boundary.voxel_colliders,
-        ))
+        Some(debug::BodyState {
+            body: &boundary.body,
+            parts_start: boundary.voxel_colliders,
+        })
+    }
+
+    pub fn debug_body(&self) -> Option<debug::BodyView<'_>> {
+        Some(self.debug_body_state()?.with_raw())
     }
 
     pub fn debug_contacts(&self) -> Option<&debug::ContactFrame> {

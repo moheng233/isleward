@@ -1,5 +1,6 @@
 use crate::{
     Case, Checks, Tier,
+    ledger::{Phases, phases},
     statics::SLEEP_WARMUP,
     world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cube, cuboid, once},
 };
@@ -17,6 +18,9 @@ const Z: DVec3 = DVec3::Z;
 const ZERO: DVec3 = DVec3::ZERO;
 const BAND_M: f64 = 1e-8;
 const CLOCK_S: f64 = 1e-13;
+
+#[cfg(test)]
+mod phase_tests;
 
 fn broad(c: &mut Checks, bodies: &[Body], now: &[[usize; 2]], swept: &[[usize; 2]]) {
     let mut linear = BroadPhase::default();
@@ -76,7 +80,23 @@ fn event_rows(
     let mut first = vec![None; expected.len()];
     let mut previous = 0.;
     let mut extra = 0.;
+    let steps = &f.audit.substeps;
+    let mut committed = (0..steps.len())
+        .flat_map(|index| {
+            phases(steps, index)
+                .expect("incomplete event sample")
+                .iter()
+        })
+        .filter(|phase| !phase.rows.is_empty())
+        .enumerate()
+        .flat_map(|(solve, phase)| {
+            phase
+                .committed()
+                .map(move |(index, source)| (solve, phase, index, source))
+        });
     for row in rows {
+        let (solve, phase, index, source) = committed.next().expect("unobserved committed row");
+        assert_eq!(source.net, *row, "misordered committed row {index}");
         let pair = [row.first.min(row.second), row.first.max(row.second)];
         let at = format_args!("{}:{}@{}", pair[0], pair[1], row.time);
         c.require("event-order", at, (previous..=DT).contains(&row.time));
@@ -86,32 +106,20 @@ fn event_rows(
             .iter()
             .position(|h| h.pair == pair && (h.time - row.time).abs() <= time_error)
         else {
-            let step = f
-                .audit
-                .substeps
-                .iter()
-                .find(|s| s.time == row.time)
-                .unwrap();
             let point_v = |id| {
-                let b = step.before.iter().find(|b| b.id == id).unwrap();
+                let b = phase.before.iter().find(|b| b.id == id).unwrap();
                 b.linear + b.angular.cross(row.point - b.center)
             };
             let vn = (point_v(row.second) - point_v(row.first)).dot(row.normal);
-            let seed = step
-                .rows
-                .iter()
-                .find(|r| r.net == *row)
-                .unwrap()
-                .seed_normal;
-            let iterations = f
-                .solves
-                .iter()
-                .find(|s| s.time == row.time)
-                .unwrap()
-                .iterations;
+            let seed = source.seed_normal;
+            let diagnostic = &f.solves[solve];
+            assert_eq!((diagnostic.time, diagnostic.pass), (row.time, phase.kind));
             c.scalar(
                 "outside-stage-Jn[Ns]",
-                format_args!("{at}:vn={vn:e}:seed={seed:e}:iters={iterations}"),
+                format_args!(
+                    "{at}:{:?}:row={index}:vn={vn:e}:seed={seed:e}:iters={}:stab={}",
+                    phase.kind, diagnostic.iterations, diagnostic.stabilization_iterations
+                ),
                 row.normal_impulse,
                 0.,
                 0.,
@@ -401,6 +409,25 @@ fn rod(c: &mut Checks, dual: bool, miss: bool) {
     }
 }
 
+fn train_stage(c: &mut Checks, view: &Phases<'_>, i: usize, speed: f64, t: f64) {
+    let Some(impact) = view.impact else {
+        c.require("stage-impact", t, false);
+        return;
+    };
+    let n = (i + 1) as f64;
+    for (k, (pre, post)) in impact.before.iter().zip(impact.solved).enumerate() {
+        let at = format_args!("t={t}:id={}", pre.id);
+        let u = if k <= i { speed / n } else { 0. };
+        let v = if k <= i + 1 { speed / (n + 1.) } else { 0. };
+        c.vector("stage-pre[m/s]", at, pre.linear, u * X, 1e-6);
+        c.vector("stage-post[m/s]", at, post.linear, v * X, 1e-6);
+        c.vector("stage-omega[rad/s]", at, post.angular, ZERO, 1e-6);
+        let net = view.step.after[k];
+        c.vector("stage-net[m/s]", at, net.linear, v * X, 1e-6);
+        c.vector("stage-net-omega[rad/s]", at, net.angular, ZERO, 1e-6);
+    }
+}
+
 fn train(c: &mut Checks, gaps: &[f64]) {
     let speed = 12.;
     let mut bodies = vec![cube(1, 1., ZERO, speed * X)];
@@ -422,22 +449,16 @@ fn train(c: &mut Checks, gaps: &[f64]) {
         clock += BAND_M * n / speed;
         let pair = [i as u64 + 1, i as u64 + 2];
         let at = format_args!("{}:{}@{t}", pair[0], pair[1]);
-        let arrival = f.audit.substeps.windows(2).find(|w| {
+        let arrival = f.audit.substeps.windows(2).position(|w| {
             w[0].sweep_limit
                 .is_some_and(|[a, b]| [a.min(b), a.max(b)] == pair)
                 && (w[1].time - t).abs() <= clock
         });
         c.require("recheck-frontier", at, arrival.is_some());
-        if let Some([_, step]) = arrival {
-            c.scalar("frontier-time[s]", at, step.time, t, clock);
-            for (k, (pre, post)) in step.before.iter().zip(&step.after).enumerate() {
-                let at = format_args!("t={t}:id={}", pre.id);
-                let u = if k <= i { speed / n } else { 0. };
-                let v = if k <= i + 1 { speed / (n + 1.) } else { 0. };
-                c.vector("stage-pre[m/s]", at, pre.linear, u * X, 1e-6);
-                c.vector("stage-post[m/s]", at, post.linear, v * X, 1e-6);
-                c.vector("stage-omega[rad/s]", at, post.angular, ZERO, 1e-6);
-            }
+        if let Some(previous) = arrival {
+            let view = phases(&f.audit.substeps, previous + 1).expect("incomplete train stage");
+            c.scalar("frontier-time[s]", at, view.step.time, t, clock);
+            train_stage(c, &view, i, speed, t);
         }
         let loss = speed / (n * (n + 1.));
         for k in 1..=i + 1 {
@@ -648,7 +669,7 @@ fn wake(c: &mut Checks) {
     }
     let pairs = [[0, 1], [0, 2], [1, 2]];
     broad(c, &bodies, &pairs, &pairs);
-    let mut hits: Vec<_> = (0..SUBSTEPS)
+    let hits: Vec<_> = (0..SUBSTEPS)
         .flat_map(|k| {
             [2, 3].map(|id| Hit {
                 pair: [id, 4],
@@ -666,20 +687,34 @@ fn wake(c: &mut Checks) {
     }
     bodies.insert(0, cube(1, 1., -1.125 * X, 15. * X));
     let impact = world.step(c, &mut bodies);
+    wake_impact(c, &bodies, impact, hits);
+}
+
+fn wake_impact(c: &mut Checks, bodies: &[Body], impact: Frame, mut hits: Vec<Hit>) {
     hits.retain(|h| h.time < DT / 2.);
     hits.extend([axial(1, DT / 2., 10.), axial(2, DT / 2., 5.)]);
     let clock = BAND_M / 15. + CLOCK_S;
-    let first_slide = impact.contacts.partition_point(|row| row.time < DT / 2.);
+    let steps = &impact.audit.substeps;
+    let middle = steps.iter().position(|s| s.time == DT / 2.).unwrap();
+    let nominal = phases(steps, middle).expect("incomplete wake boundary");
+    let first_slide = impact.contacts.partition_point(|row| row.time < DT / 2.)
+        + nominal.impact.map_or(0, |hit| hit.committed().count());
     let (collision, slide) = impact.contacts.split_at(first_slide);
     event_rows(c, &impact, collision, &hits, clock, 1e-6);
     wake_slide(c, &impact, slide);
-    let arrival = impact
-        .audit
-        .substeps
-        .iter()
-        .find(|s| (s.time - DT / 2.).abs() <= clock)
-        .unwrap();
-    for b in &arrival.after[..3] {
+    // 半刻的 Kick 已经扣除滑动摩擦，后到的冲击不能倒填这一刻。
+    let hit = (0..=middle)
+        .filter(|&i| DT / 2. - steps[i].time <= clock)
+        .find_map(|i| {
+            let phase = phases(steps, i).expect("incomplete wake arrival").impact?;
+            phase
+                .committed()
+                .any(|(_, row)| matches!((row.net.first, row.net.second), (1, 2) | (2, 1)))
+                .then_some((&steps[i], phase.solved))
+        });
+    c.require("stage-impact", DT / 2., hit.is_some());
+    let (arrival, solved) = hit.unwrap_or((nominal.step, &nominal.step.incoming));
+    for b in &solved[..3] {
         c.vector("impact-v[m/s]", b.id, b.linear, 5. * X, 1e-6);
         c.vector("impact-omega[rad/s]", b.id, b.angular, ZERO, 1e-6);
     }
@@ -693,9 +728,13 @@ fn wake(c: &mut Checks) {
                 .iter()
                 .take_while(|s| s.time < arrival.time)
                 .all(|s| s.after[k].sleeping)
-                && arrival.before[k].sleeping,
+                && arrival.incoming[k].sleeping,
         );
-        c.require("awake-on-impact", bodies[k].id, !arrival.after[k].sleeping);
+        c.require(
+            "awake-on-impact",
+            bodies[k].id,
+            !solved[k].sleeping && !arrival.after[k].sleeping,
+        );
         c.require("awake-after-impact", bodies[k].id, !bodies[k].sleeping);
     }
 }

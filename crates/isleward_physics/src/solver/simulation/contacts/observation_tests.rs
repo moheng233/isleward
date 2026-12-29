@@ -118,6 +118,7 @@ fn final_sweep_matches_a_shorter_unobserved_solve_at_frozen_arms() {
         assert!(expected > 1e-5 && (expected - linear_only).abs() > 1e-5);
         assert!((report.last_delta_mps - expected).abs() < 1e-12);
         assert!((report.max_normal_error_mps - expected).abs() > 1e-5);
+        assert_eq!(report.pass, SolvePass::Untimed);
         assert_eq!((report.iterations, report.stabilization_iterations), long);
         assert_eq!(report.constraints, full.len());
         assert_eq!(report.last_phase(), Some(phase));
@@ -176,6 +177,7 @@ fn exact_zero_is_an_observed_fixed_budget_not_an_early_stop_or_no_solve() {
     assert_eq!(d.constraints, 1);
     assert_eq!(d.stop, SolveStop::FixedBudget);
     assert!(!d.stopped_by_delta);
+    assert_eq!(d.pass, SolvePass::Untimed);
     assert_eq!(d.last_phase(), Some(SolvePhase::Stabilization));
     assert_eq!((d.iterations, d.stabilization_iterations), (12, 12));
     assert_eq!((d.last_delta_mps, d.max_normal_error_mps), (0., 0.));

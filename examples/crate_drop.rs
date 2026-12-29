@@ -190,9 +190,9 @@ impl SleepWindow {
             *slept = s.sleeping;
             self.awake += usize::from(!s.sleeping);
             if remaining == WINDOW {
-                self.centers.push(s.debug_body().unwrap().center);
+                self.centers.push(s.debug_body_state().unwrap().center());
             } else if remaining == 0 {
-                let net = self.centers[i].distance(s.debug_body().unwrap().center);
+                let net = self.centers[i].distance(s.debug_body_state().unwrap().center());
                 self.max_net_m = self.max_net_m.max(net);
             }
         }

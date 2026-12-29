@@ -26,18 +26,23 @@ macro_rules! array(
 pub(crate) const INVALID_U32: u32 = u32::MAX;
 pub(crate) const INVALID_USIZE: usize = INVALID_U32 as usize;
 mod data;
-mod dynamics;
+pub(super) mod dynamics;
 mod geometry;
 mod math;
-mod pipeline;
+pub(super) mod pipeline;
 mod state;
 mod utils;
 pub(super) use dynamics::{
     GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, MassProperties, RigidBody,
     RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
 };
-pub(super) use geometry::{CONTACT_BATCH, ColliderBuilder, SharedShape, SolverFlags};
+#[cfg(test)]
+pub(super) use geometry::ColliderHandle;
+pub(super) use geometry::{
+    CONTACT_BATCH, ColliderBuilder, ColliderChanges, ColliderShape, SharedShape, SolverFlags,
+    persistence::SolvedSite,
+};
 pub(super) use math::{Matrix, Pose, Rotation, Vector};
-pub(super) use pipeline::{ContactModificationContext, PhysicsHooks, PhysicsPipeline};
+pub(super) use pipeline::{PhysicsHooks, PhysicsPipeline};
 pub(super) use state::State;
 pub(super) use utils::OrthonormalBasis;

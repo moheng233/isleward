@@ -1,6 +1,9 @@
 use super::*;
 use std::f64::consts::{FRAC_PI_4, SQRT_2};
 
+#[cfg(test)]
+mod tests;
+
 const CARRIER: f64 = 500.;
 const CARGO: f64 = 50.;
 const H: f64 = CELL / 2.;
@@ -8,6 +11,18 @@ const A: f64 = 1.5 * CELL;
 const D: f64 = SQRT_2 / 6.;
 const SPEED: f64 = 1.6;
 const CLOSING: f64 = 0.6;
+
+struct Impact {
+    hit: f64,
+    u: DVec3,
+    t: DVec3,
+    relative: DVec3,
+    fixed: bool,
+    normal: f64,
+    spin: f64,
+    cop: f64,
+    j: DVec3,
+}
 
 pub(super) fn register(out: &mut Vec<Case>) {
     for arm in [-0.2, 0., 0.2] {
@@ -104,37 +119,70 @@ fn slide(c: &mut Checks, arm: f64, fixed: bool, reverse: bool) {
             (top.linear - base.linear).dot(base.pose.rotation * t) > 0.,
         );
         if tick == 1 {
-            let Some(sub) = f
-                .audit
-                .substeps
-                .iter()
-                .find(|s| s.rows.iter().any(|r| r.net.normal_impulse > 0.))
-            else {
-                c.require("wedge-impact", tick, false);
-                continue;
-            };
-            c.scalar("recoil-first[s]", 2, sub.time, hit, DT * 1e-6);
-            let mut weighted = O;
-            let mut sum = O;
-            for row in &sub.rows {
-                let d = row.net;
-                let sign = if d.first == 1 { 1. } else { -1. };
-                sum += sign * (d.normal_impulse * d.normal + d.friction_impulse);
-                weighted += d.normal_impulse * (d.point - u * sub.time);
-            }
-            c.vector("recoil-J[Ns]", 2, sum, j, 1e-6);
-            c.vector("pressure-center[m]", 2, weighted / normal, cop * t, 1e-6);
-            for m in &sub.solved {
-                let v = if m.id == 2 {
-                    relative + j / CARGO
-                } else if fixed {
-                    O
-                } else {
-                    -j / CARRIER
-                };
-                c.vector("recoil-v[m/s]", m.id, m.linear, u + v, 1e-8);
-                c.vector("recoil-w[rad/s]", m.id, m.angular, spin * Y, 1e-8);
-            }
+            check_impact(
+                c,
+                &f,
+                tick,
+                Impact {
+                    hit,
+                    u,
+                    t,
+                    relative,
+                    fixed,
+                    normal,
+                    spin,
+                    cop,
+                    j,
+                },
+            );
         }
+    }
+}
+
+fn check_impact(c: &mut Checks, f: &Frame, tick: i32, expected: Impact) {
+    let Impact {
+        hit,
+        u,
+        t,
+        relative,
+        fixed,
+        normal,
+        spin,
+        cop,
+        j,
+    } = expected;
+    let Some(first) = boundaries(f)
+        .flat_map(|view| view.iter())
+        .find(|phase| phase.rows.iter().any(|r| r.net.normal_impulse > 0.))
+    else {
+        c.require("wedge-impact", tick, false);
+        return;
+    };
+    c.scalar("recoil-first[s]", 2, first.time, hit, DT * 1e-6);
+    c.require(
+        "wedge-impact",
+        format_args!("t={}:{:?}", first.time, first.kind),
+        first.kind == PhaseKind::Impact,
+    );
+    let mut weighted = O;
+    let mut sum = O;
+    for row in first.rows {
+        let d = row.net;
+        let sign = if d.first == 1 { 1. } else { -1. };
+        sum += sign * (d.normal_impulse * d.normal + d.friction_impulse);
+        weighted += d.normal_impulse * (d.point - u * first.time);
+    }
+    c.vector("recoil-J[Ns]", 2, sum, j, 1e-6);
+    c.vector("pressure-center[m]", 2, weighted / normal, cop * t, 1e-6);
+    for m in first.solved {
+        let v = if m.id == 2 {
+            relative + j / CARGO
+        } else if fixed {
+            O
+        } else {
+            -j / CARRIER
+        };
+        c.vector("recoil-v[m/s]", m.id, m.linear, u + v, 1e-8);
+        c.vector("recoil-w[rad/s]", m.id, m.angular, spin * Y, 1e-8);
     }
 }

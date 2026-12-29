@@ -1,4 +1,4 @@
-use crate::Body;
+use crate::BodyOf;
 use glam::{DQuat, DVec3};
 
 #[derive(Clone, Copy)]
@@ -11,9 +11,9 @@ pub struct Drive {
 }
 
 impl Drive {
-    pub fn track(
+    pub fn track<G>(
         self,
-        body: &mut Body,
+        body: &mut BodyOf<G>,
         local_point: DVec3,
         goal: DVec3,
         orientation: DQuat,

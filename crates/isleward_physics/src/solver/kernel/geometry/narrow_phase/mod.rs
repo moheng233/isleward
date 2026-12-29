@@ -5,6 +5,9 @@ mod pair_management;
 mod pair_update;
 mod queries;
 mod solver_graph;
+mod surface;
+#[cfg(test)]
+mod surface_tests;
 
 use crate::solver::kernel::data::Coarena;
 use crate::solver::kernel::dynamics::solver::solver_contact_graph::{
@@ -22,6 +25,7 @@ use std::sync::Arc;
 struct ColliderGraphIndices {
     contact_graph_index: ColliderGraphIndex,
     intersection_graph_index: ColliderGraphIndex,
+    force_subscribed: bool,
 }
 
 impl ColliderGraphIndices {
@@ -29,6 +33,7 @@ impl ColliderGraphIndices {
         Self {
             contact_graph_index: InteractionGraph::<(), ()>::invalid_graph_index(),
             intersection_graph_index: InteractionGraph::<(), ()>::invalid_graph_index(),
+            force_subscribed: false,
         }
     }
 }
@@ -294,7 +299,7 @@ pub struct NarrowPhase {
     solver_graph_dirty: Vec<u32>,
     force_event_pairs: Vec<u32>,
     force_event_pos: Vec<u32>,
-    force_event_flagged: Vec<u32>,
+    solver_active: Vec<crate::solver::kernel::dynamics::RigidBodyHandle>,
     force_list_valid: bool,
 
     solver_color_todo: Vec<(u32, u32, u32)>,
@@ -336,7 +341,7 @@ impl NarrowPhase {
             solver_graph_dirty: Vec::new(),
             force_event_pairs: Vec::new(),
             force_event_pos: Vec::new(),
-            force_event_flagged: Vec::new(),
+            solver_active: Vec::new(),
             force_list_valid: false,
             solver_color_todo: Vec::new(),
         }

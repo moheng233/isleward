@@ -1,11 +1,15 @@
 use super::*;
 use crate::material::density;
-use crate::part::{MeterBox, PartChange, ResolvedPlacement};
+use crate::part::{MeterBox, PartChange, PartVersion, ResolvedPlacement};
 use isleward_physics::{
-    Body, CELL, Collider, DT, Mass,
+    CELL, Collider, DT, Mass, TreeBody,
     broad_phase::{BroadPhase, LocalTree},
     character::Walk,
-    geometry::{Geometry, cell_colliders},
+    geometry::{
+        Geometry,
+        boundary::{Generation, GridKey, Revision},
+        cell_colliders,
+    },
     solver::{self, small_steps::SmallSteps},
     topology::Topology,
 };
@@ -45,11 +49,11 @@ struct AdvanceResult {
 }
 
 pub(super) struct Rigid {
-    pub(super) body: Body,
+    pub(super) body: TreeBody,
     anchor: IVec3,
     field: Option<MeterBox>,
     geometry: Geometry,
-    local: LocalTree,
+    parts: Arc<PartVersion>,
     topology: Topology,
 }
 
@@ -94,21 +98,43 @@ impl Rigid {
         {
             return Err("invalid physical mass".into());
         }
-        let local = geometry.collision_tree(
-            config
-                .parts
-                .current
-                .iter()
-                .flat_map(PartInstance::collision)
-                .map(part_shape),
+        let parts = &config.parts.current;
+        let mut changed = Vec::new();
+        let base = previous.and_then(|old| {
+            let snapshot = old.body.colliders.snapshot()?;
+            if old.body.id != id.local
+                || snapshot.revision.config().checked_add(1)? != config.revision
+            {
+                return None;
+            }
+            if !Arc::ptr_eq(parts, &old.parts) {
+                changed.extend(parts.changes_since(&old.parts)?.iter().map(|change| {
+                    let (PartChange::Remove(part) | PartChange::Install(part)) = change;
+                    part.key().as_u64()
+                }));
+            }
+            Some((&old.body.colliders, changed.as_slice()))
+        });
+        let local = geometry.sourced_tree(
+            GridKey(id.local),
+            Revision::new(config.revision),
+            Generation(id.local),
+            parts.iter().flat_map(|part| {
+                let key = part.key().as_u64();
+                part.collision().enumerate().map(move |(piece, shape)| {
+                    let piece = u32::try_from(piece).expect("part collision piece overflow");
+                    (key, piece, part_shape(shape))
+                })
+            }),
+            base,
         );
-        let body = Body {
+        let body = TreeBody {
             id: id.local,
             pose: Pose::IDENTITY,
             linear: DVec3::ZERO,
             angular: DVec3::ZERO,
             mass,
-            colliders: local.colliders().clone(),
+            colliders: local,
             prescribed: false,
             sleeping: false,
             gravity: DVec3::ZERO,
@@ -116,7 +142,7 @@ impl Rigid {
         Ok(Self {
             anchor,
             geometry,
-            local,
+            parts: parts.clone(),
             topology,
             field: None,
             body,
@@ -161,9 +187,7 @@ fn blocked_install(
         return false;
     }
     let head = rotor::mounted_pose(pose, placement);
-    rotor::disk_colliders()
-        .iter()
-        .any(|c| obstructed(id, head, player, projection, c))
+    projection.blocked(rotor::disk_colliders(), head, player.as_ref(), &[id])
 }
 
 impl SpatialSnapshot {
@@ -179,10 +203,12 @@ impl SpatialSnapshot {
             rotation: self.pose.rotation * relative.rotation,
             translation: self.pose.point(relative.translation),
         };
-        moved.colliders.iter().any(|shape| {
-            self.player.is_some_and(|p| p.overlaps(pose, shape))
-                || self.bodies.intersects(pose, shape, &[self.id, source])
-        })
+        self.bodies.blocked(
+            &moved.colliders,
+            pose,
+            self.player.as_ref(),
+            &[self.id, source],
+        )
     }
 
     pub(super) fn physics_tick(&self) -> Option<u64> {
@@ -209,7 +235,7 @@ impl Physics {
         !self.projection.is_empty() || self.player.is_some()
     }
 
-    fn common_motion(&self, bodies: &[Body]) -> Option<DVec3> {
+    fn common_motion(&self, bodies: &[TreeBody]) -> Option<DVec3> {
         let velocity = bodies.iter().find(|b| !b.prescribed)?.linear;
         let stable = self.projection.iter().zip(bodies).all(|(before, b)| {
             let old = &before.body;
@@ -223,7 +249,7 @@ impl Physics {
         stable.then_some(velocity)
     }
 
-    fn advance_bodies(&mut self, bodies: &mut [Body]) -> Result<AdvanceResult, String> {
+    fn advance_bodies(&mut self, bodies: &mut [TreeBody]) -> Result<AdvanceResult, String> {
         // 先由完整解证明整组处于相对平衡；结构换版、不同速基座和角色冲量都会使证明失效。
         let motion = self.common_motion(bodies);
         // 复用和认证都遵循完整求解的子步加法顺序，不用容差掩盖纠偏或相对运动。
@@ -397,13 +423,12 @@ impl LogicWorld {
             None,
         )
         .and_then(|rigid| {
-            if rigid.body.colliders.iter().any(|shape| {
-                self.physics.player.is_some_and(|c| c.overlaps(pose, shape))
-                    || self
-                        .physics
-                        .projection
-                        .intersects(pose, shape, outgoing.as_slice())
-            }) {
+            if self.physics.projection.blocked(
+                &rigid.body.colliders,
+                pose,
+                self.physics.player.as_ref(),
+                outgoing.as_slice(),
+            ) {
                 return Err("rigid spawn is obstructed".into());
             }
             Ok(rigid)
@@ -483,7 +508,7 @@ impl LogicWorld {
         self.physics.player
     }
 
-    fn field_at(&self, point: DVec3) -> Option<&Body> {
+    fn field_at(&self, point: DVec3) -> Option<&TreeBody> {
         self.physics.projection.field_at(point)
     }
 
@@ -492,7 +517,7 @@ impl LogicWorld {
             .map_or(DVec3::ZERO, |_| DVec3::NEG_Z * 9.81)
     }
 
-    fn publish_motion(&mut self, body: Body) {
+    fn publish_motion(&mut self, body: TreeBody) {
         let id = SpatialId {
             scope: self.ids.scope(),
             local: body.id,
@@ -547,7 +572,7 @@ impl LogicWorld {
             self.physics.small_steps.keep_awake(bodies[applied.slot].id);
         }
         let walk = if let Some(player) = actor.as_mut() {
-            self.move_player(player, &mut bodies)?
+            self.move_player(player, &mut bodies, rotor::Shafts::point_response)?
         } else {
             Walk::Other
         };

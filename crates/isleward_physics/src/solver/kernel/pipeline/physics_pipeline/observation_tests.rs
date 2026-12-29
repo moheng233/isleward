@@ -162,3 +162,5 @@ fn mixed_lanes_padding_and_second_manifold_match_with_one_and_three_workers() {
     };
     assert_eq!(run(1), run(3));
 }
+
+mod swept_simd_tests;

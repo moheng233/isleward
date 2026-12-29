@@ -2,11 +2,14 @@ pub(crate) mod bearing;
 mod chase;
 mod recoil;
 mod roll;
+#[cfg(test)]
+mod tests;
 mod toe;
 mod unload;
 
 use crate::{
     Case, Checks, Tier,
+    ledger::{PhaseKind, Phases, phases},
     reference::friction,
     surfaces::{geometry, wedge},
     world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cuboid},
@@ -55,19 +58,37 @@ pub(crate) fn step(c: &mut Checks, world: &mut World, bodies: &mut [Body]) -> Fr
             .filter(|b| b.prescribed)
             .all(|b| b.linear == u && b.angular == O)
     );
-    for sub in &frame.audit.substeps {
-        friction::check_law(c, sub);
-        let before = energy(&frame.before, &sub.before, u);
-        let solved = energy(&frame.before, &sub.solved, u);
-        c.scalar(
-            "impact-gain[J]",
-            sub.time,
-            (solved - before).max(0.),
-            0.,
-            1e-9 + 1e-10 * before,
-        );
-    }
+    check_passes(c, &frame, u);
     frame
+}
+
+fn boundaries(frame: &Frame) -> impl Iterator<Item = Phases<'_>> {
+    let steps = &frame.audit.substeps;
+    (0..steps.len()).map(move |index| phases(steps, index).expect("incomplete traversal"))
+}
+
+fn check_passes(c: &mut Checks, frame: &Frame, u: DVec3) {
+    for view in boundaries(frame) {
+        let sub = view.step;
+        let gain = |c: &mut Checks, pre: &[Motion], post: &[Motion]| {
+            let before = energy(&frame.before, pre, u);
+            let solved = energy(&frame.before, post, u);
+            c.scalar(
+                "impact-gain[J]",
+                sub.time,
+                (solved - before).max(0.),
+                0.,
+                1e-9 + 1e-10 * before,
+            );
+        };
+        for phase in view.iter() {
+            gain(c, phase.before, phase.solved);
+            friction::check_law(c, phase);
+        }
+        if view.impact.is_none() && view.kick.is_none() {
+            gain(c, &sub.before, &sub.solved);
+        }
+    }
 }
 
 fn impulse(f: &Frame, from: u64, to: u64) -> DVec3 {

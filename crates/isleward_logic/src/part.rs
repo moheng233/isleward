@@ -92,6 +92,12 @@ impl Placement {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PartKey(u64);
 
+impl PartKey {
+    pub(crate) fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Clone, Debug)]
 enum InstanceVariant {
     Default,

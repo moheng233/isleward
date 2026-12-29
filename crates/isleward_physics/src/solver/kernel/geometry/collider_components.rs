@@ -1,9 +1,13 @@
 // Adapted by Isleward from Rapier b0f27467, src/geometry/collider_components.rs (Apache-2.0, see LICENSE-RAPIER).
+use crate::broad_phase::LocalTree;
 use crate::solver::kernel::dynamics::{MassProperties, RigidBodyHandle, RigidBodyType};
-use crate::solver::kernel::geometry::{Shape, SharedShape};
+use crate::solver::kernel::geometry::{Aabb, Shape, SharedShape};
 use crate::solver::kernel::math::{Pose, Real};
 use crate::solver::kernel::pipeline::ActiveEvents;
+use crate::solver::simulation::{leaf, quat, vec3, vector};
 use core::ops::{Deref, DerefMut};
+use parry3d_f64::bounding_volume::BoundingSphere;
+use std::sync::Arc;
 
 bitflags::bitflags! {
 
@@ -59,7 +63,129 @@ impl ColliderType {
     }
 }
 
-pub type ColliderShape = SharedShape;
+#[derive(Clone)]
+pub enum ColliderShape {
+    Parry(SharedShape),
+    Tree(Arc<LocalTree>),
+}
+
+impl From<SharedShape> for ColliderShape {
+    fn from(shape: SharedShape) -> Self {
+        Self::Parry(shape)
+    }
+}
+
+impl std::fmt::Debug for ColliderShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parry(shape) => std::fmt::Debug::fmt(shape, f),
+            Self::Tree(tree) => f.debug_tuple("Tree").field(&tree.bounds()).finish(),
+        }
+    }
+}
+
+impl ColliderShape {
+    pub(crate) fn parry(&self) -> Option<&dyn Shape> {
+        match self {
+            Self::Parry(shape) => Some(shape.as_ref()),
+            Self::Tree(_) => None,
+        }
+    }
+
+    pub(crate) fn compute_local_aabb(&self) -> Aabb {
+        match self {
+            Self::Parry(shape) => shape.compute_local_aabb(),
+            Self::Tree(tree) => {
+                let bounds = tree.bounds().expect("nonempty collider tree");
+                Aabb::new(vector(bounds.min), vector(bounds.max))
+            }
+        }
+    }
+
+    pub(crate) fn compute_aabb(&self, pose: &Pose) -> Aabb {
+        match self {
+            Self::Parry(shape) => shape.compute_aabb(pose),
+            Self::Tree(_) => self.compute_local_aabb().transform_by(pose),
+        }
+    }
+
+    pub(crate) fn intersects(
+        &self,
+        other: &Self,
+        relative: &Pose,
+        dispatcher: &dyn parry3d_f64::query::QueryDispatcher,
+    ) -> bool {
+        use crate::geometry::{
+            boundary::{View, candidates},
+            contact::{PairView, Response},
+        };
+        let test = |pose: &Pose, a: &dyn Shape, b: &dyn Shape| {
+            dispatcher
+                .intersection_test(pose, a, b)
+                .is_ok_and(|hit| hit.intersecting)
+        };
+        match (self, other) {
+            (Self::Parry(a), Self::Parry(b)) => test(relative, a.as_ref(), b.as_ref()),
+            (Self::Parry(_), Self::Tree(_)) => {
+                other.intersects(self, &relative.inverse(), dispatcher)
+            }
+            (Self::Tree(tree), Self::Parry(b)) => {
+                let bounds = b.compute_aabb(relative);
+                View::Tree(tree).visit_raw(
+                    crate::broad_phase::Aabb {
+                        min: vec3(bounds.mins),
+                        max: vec3(bounds.maxs),
+                    },
+                    |_, c| {
+                        let (pose, a) = leaf(c).expect("validated sensor leaf");
+                        test(&pose.inv_mul(relative), a.as_ref(), b.as_ref())
+                    },
+                )
+            }
+            (Self::Tree(a), Self::Tree(b)) => {
+                let pair = PairView {
+                    sides: [View::Tree(a), View::Tree(b)],
+                    b_in_a: crate::Pose {
+                        translation: vec3(relative.translation),
+                        rotation: quat(relative.rotation),
+                    },
+                    response: Response(0),
+                };
+                let mut touching = false;
+                candidates(&pair, 0., |[i, j]| {
+                    if touching {
+                        return;
+                    }
+                    let (ta, ca) = leaf(pair.sides[0].leaf(i)).expect("validated sensor leaf");
+                    let (tb, cb) = leaf(pair.sides[1].leaf(j)).expect("validated sensor leaf");
+                    touching = test(&ta.inv_mul(&(*relative * tb)), ca.as_ref(), cb.as_ref());
+                });
+                touching
+            }
+        }
+    }
+
+    pub(crate) fn compute_local_bounding_sphere(&self) -> BoundingSphere {
+        match self {
+            Self::Parry(shape) => shape.compute_local_bounding_sphere(),
+            Self::Tree(_) => self.compute_local_aabb().bounding_sphere(),
+        }
+    }
+
+    pub(crate) fn ccd_thickness(&self) -> Real {
+        match self {
+            Self::Parry(shape) => shape.ccd_thickness(),
+            Self::Tree(tree) => tree.ccd_thickness(),
+        }
+    }
+
+    pub(crate) fn mass_properties(&self, density: Real) -> MassProperties {
+        // 树的部件、体素与装载物只允许共用外部提交的质量矩。
+        self.parry()
+            .expect("tree mass must be provided by the body")
+            .mass_properties(density)
+    }
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum ColliderMassProps {
@@ -80,7 +206,7 @@ impl From<MassProperties> for ColliderMassProps {
 }
 
 impl ColliderMassProps {
-    pub fn mass_properties(&self, shape: &dyn Shape) -> MassProperties {
+    pub fn mass_properties(&self, shape: &ColliderShape) -> MassProperties {
         match self {
             ColliderMassProps::Density(density) => {
                 if *density != 0.0 {

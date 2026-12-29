@@ -1,11 +1,14 @@
 use super::super::{Kick, angular_momentum};
-use super::{AxisStep, Body, ContactDiagnostic, DT, Error, GroupStep, Limit, Load, RootStep};
-use crate::precision::OVERLAP_M;
+use super::{
+    AxisStep, BodyGeometry, BodyOf, ContactDiagnostic, DT, Error, GroupStep, Limit, Load, RootStep,
+};
+use crate::geometry::contact::Exclusion;
 use crate::solver::{
     articulation::{Command, MountInterface, Node},
     kernel as r,
+    kernel::pipeline::toi::{Phase, SolvedPass},
     revolute::{Motor, Mount, State, positive_work},
-    simulation::{JointDriver, quat, rotation, vec3, vector},
+    simulation::{JointDriver, MountFilter, quat, rotation, vec3, vector},
 };
 use glam::{DQuat, DVec3};
 use std::{
@@ -13,13 +16,16 @@ use std::{
     f64::consts::{PI, TAU},
 };
 
+#[cfg(test)]
+mod tests;
+
 const AXIS: r::JointAxis = r::JointAxis::AngX;
 
-struct Part {
+struct Part<G> {
     root: usize,
     interface: Option<(usize, MountInterface)>,
     handle: r::RigidBodyHandle,
-    before: Body,
+    before: BodyOf<G>,
     origin: DVec3,
     reaction: Load,
     external: Load,
@@ -44,22 +50,34 @@ struct Axis {
     braking: f64,
 }
 
-#[derive(Default)]
-pub(super) struct Driver {
+pub(super) struct Driver<G> {
     pub(super) index: BTreeMap<u64, usize>,
     pub(super) remounts: BTreeMap<u64, f64>,
     pub(super) error: Option<Error>,
-    parts: Vec<Part>,
+    parts: Vec<Part<G>>,
     axes: Vec<Axis>,
-    time: f64,
+    drive_time: f64,
     impact: f64,
     limits: Vec<Limit>,
 }
 
-impl Driver {
+impl<G: BodyGeometry> Driver<G> {
+    pub(super) fn new() -> Self {
+        Self {
+            index: BTreeMap::new(),
+            remounts: BTreeMap::new(),
+            error: None,
+            parts: Vec::new(),
+            axes: Vec::new(),
+            drive_time: 0.,
+            impact: 0.,
+            limits: Vec::new(),
+        }
+    }
+
     pub(super) fn add_body(
         &mut self,
-        b: &Body,
+        b: &BodyOf<G>,
         root: usize,
         kick: Option<&Kick>,
     ) -> Result<(), Error> {
@@ -85,7 +103,7 @@ impl Driver {
         Ok(())
     }
 
-    pub(super) fn add_joint(&mut self, node: &Node, cmd: Command, root: usize) {
+    pub(super) fn add_joint(&mut self, node: &Node<G>, cmd: Command, root: usize) {
         let parent = root + node.parent;
         let child = self.index[&cmd.id];
         self.parts[child].interface = node.interface.map(|interface| (parent, interface));
@@ -122,6 +140,16 @@ impl Driver {
         });
     }
 
+    fn capture(&mut self, world: &r::State) {
+        for part in &mut self.parts {
+            let b = &world.bodies[part.handle];
+            part.before.pose.translation = vec3(b.translation());
+            part.before.pose.rotation = quat(*b.rotation());
+            part.before.linear = vec3(b.linvel());
+            part.before.angular = vec3(b.angvel());
+        }
+    }
+
     fn contact(&mut self, world: &r::State, contact: &ContactDiagnostic) {
         let a = self.index[&contact.first];
         let b = self.index[&contact.second];
@@ -131,13 +159,16 @@ impl Driver {
         for (index, linear) in [(a, -j), (b, j)] {
             let p = &mut self.parts[index];
             let point = contact.point;
-            let after = vec3(world.bodies[p.handle].velocity_at_point(vector(point)));
+            let solved = &world.bodies[p.handle];
+            // 回读时位姿可能已漂移；冲量前后必须使用作用时的同一力臂。
+            let arm = point - p.before.center();
+            let after = vec3(solved.linvel()) + vec3(solved.angvel()).cross(arm);
             work += 0.5 * linear.dot(p.before.velocity_at(point) + after);
             let load = Load {
                 linear,
                 angular: DVec3::ZERO,
             };
-            p.reaction = p.reaction.plus(load.shifted(point - p.before.center()));
+            p.reaction = p.reaction.plus(load.shifted(arm));
             if external {
                 let root = p.root;
                 let group = &mut self.parts[root];
@@ -149,10 +180,13 @@ impl Driver {
 
     pub(super) fn finish(
         &mut self,
-        bodies: &[Body],
+        bodies: &[BodyOf<G>],
         contacts: Vec<ContactDiagnostic>,
         attached: usize,
-    ) -> Result<GroupStep, Error> {
+    ) -> Result<GroupStep<G>, Error> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
         let mut out = GroupStep {
             contacts,
             limits: std::mem::take(&mut self.limits),
@@ -264,13 +298,12 @@ impl Axis {
         }
     }
 
-    fn observe(
+    fn observe<G>(
         &mut self,
         world: &r::State,
-        parts: &mut [Part],
-        time: f64,
-        dt: f64,
-    ) -> Option<Limit> {
+        parts: &mut [Part<G>],
+        pass: &SolvedPass,
+    ) -> Result<Option<(Limit, f64)>, Error> {
         let parent = &parts[self.parent];
         let child = &parts[self.child];
         let parent_end = &world.bodies[parent.handle];
@@ -278,96 +311,96 @@ impl Axis {
         let q = quat(*parent_end.rotation());
         let axis = q * self.mount.axis;
         let twist = q.conjugate() * quat(*child_end.rotation()) * self.rest.conjugate();
-        let speed = axis.dot(vec3(child_end.angvel() - parent_end.angvel()));
+        let relative = vec3(child_end.angvel() - parent_end.angvel());
+        let speed = axis.dot(relative);
         let before = self.cmd.state;
         let phase = 2. * twist.xyz().dot(self.mount.axis).atan2(twist.w);
-        let prediction = before.angle + 0.5 * dt * (before.speed + speed);
+        let prediction = before.angle + 0.5 * pass.window.drift_dt * (before.speed + speed);
         let angle = phase + TAU * ((prediction - phase) / TAU).round();
         self.cmd.state = State { angle, speed };
 
-        // 轴承负载还包括所有子级的接触、重力和惯性反作用。
         let b = &child.before;
-        let end = quat(*child_end.rotation());
-        let spin = end * (b.mass.inertia * (end.conjugate() * vec3(child_end.angvel())));
-        let impulse = Load {
-            linear: b.mass.kg * (b.linear + b.gravity * dt - vec3(child_end.linvel())),
-            angular: angular_momentum(b, b.angular) - spin,
-        };
+        let solved = pass.solved_joint(self.handle);
+        let mut net = child.reaction;
+        if solved {
+            let (linear, angular) = match pass.phase {
+                Phase::Impact => (b.linear, b.angular),
+                Phase::Kick => {
+                    let (v, w) = pass
+                        .solved_joint_free(self.handle, child.handle)
+                        .ok_or(Error::UnsafeStep)?;
+                    (vec3(v), vec3(w))
+                }
+            };
+            // 同一作用姿态下的约束增量排除了自由陀螺和随后漂移造成的惯量变化。
+            net = net.plus(Load {
+                linear: b.mass.kg * (linear - vec3(child_end.linvel())),
+                angular: angular_momentum(b, angular - vec3(child_end.angvel())),
+            });
+        } else if net.linear == DVec3::ZERO && net.angular == DVec3::ZERO {
+            return Ok(None);
+        }
         let center = b.center();
         let pivot = parent.before.pose.point(self.mount.pivot);
-        let net = child.reaction.plus(impulse);
+        let at_axis = parent.before.pose.rotation * self.mount.axis;
+        let incoming = at_axis.dot(b.angular - parent.before.angular);
+        let outgoing = at_axis.dot(relative);
         let bearing = net.shifted(center - pivot);
         self.bearing = self.bearing.plus(bearing);
         let parent = &mut parts[self.parent];
         parent.reaction = parent
             .reaction
             .plus(net.shifted(center - parent.before.center()));
+        if !solved {
+            return Ok(None);
+        }
         let joint = &world.impulse_joints.get(self.handle).unwrap().data;
-        if child_end.is_sleeping() {
-            return None;
+        // 被动冲击不改写马达槽，不能把片首冲量再领一次。
+        if pass.phase == Phase::Kick
+            && let Some(motor) = joint.motor(AXIS)
+        {
+            let j = -motor.impulse;
+            let loss = self.motor.loss_w_per_nm2 * j.powi(2) / pass.window.external_dt;
+            let work =
+                positive_work(j * incoming, j * outgoing).min((j * motor.target_vel).max(0.));
+            self.impulse += j;
+            self.loss += loss;
+            self.consumed += loss + work;
+            self.braking += positive_work(-j * incoming, -j * outgoing);
         }
-        // Rapier 写回的是作用在第一体上的冲量，转轴以第二体为正。
-        let target = joint.motor(AXIS).map_or(0., |m| m.target_vel);
-        let motor = -joint.motor(AXIS).map_or(0., |m| m.impulse);
-        self.impulse += motor;
-        let loss = self.motor.loss_w_per_nm2 * motor.powi(2) / dt;
-        let max_work = (motor * target).max(0.);
-        let work = positive_work(motor * before.speed, motor * speed).min(max_work);
-        self.loss += loss;
-        self.consumed += loss + work;
-        self.braking += positive_work(-motor * before.speed, -motor * speed);
-        let impulse = -joint.limits(AXIS)?.impulse;
+        let impulse = -joint.limits(AXIS).map_or(0., |l| l.impulse);
         if impulse == 0. {
-            return None;
+            return Ok(None);
         }
-        Some(Limit {
+        let limit = Limit {
             id: self.cmd.id,
-            time,
+            time: pass.window.time,
             impulse,
+        };
+        Ok(Some((limit, -0.5 * impulse * (incoming + outgoing))))
+    }
+}
+
+impl<G: BodyGeometry> r::PhysicsHooks for Driver<G> {
+    fn exclusion(&self, [a, b]: [usize; 2]) -> Option<Exclusion> {
+        let child = &self.parts[a.max(b)];
+        let (parent, interface) = child.interface?;
+        (a.min(b) == parent).then_some(Exclusion {
+            parent: usize::from(a != parent),
+            housing: interface.housing,
+            head_local: interface.head,
         })
     }
 }
 
-impl r::PhysicsHooks for Driver {
-    fn modify_solver_contacts(&self, context: &mut r::ContactModificationContext<'_>) {
-        let [a, b] = context.slots;
-        // 装配序中父体总在子体之前，接触流形的两侧顺序则不固定。
-        let child = &self.parts[a.max(b)];
-        let Some((parent, interface)) = child.interface else {
-            return;
-        };
-        let [housing, head] = if a < b {
-            context.subshapes
-        } else {
-            [context.subshapes[1], context.subshapes[0]]
-        };
-        if a.min(b) != parent || housing as usize != interface.housing {
-            return;
-        }
-        let leaf = &child.before.colliders[head as usize];
-        let region = interface.head;
-        if leaf.max.cmple(region.min).any() || leaf.min.cmpge(region.max).any() {
-            return;
-        }
-        // 转盘与加装体素可能合并为同一凸块，按子形状局部锚点保留接口以外的接触。
-        let center = (leaf.min + leaf.max) * 0.5;
-        let region = region.expanded(OVERLAP_M);
-        context.solver_contacts.retain(|c| {
-            let point = &context.points[c.contact_indices()[0] as usize];
-            let local = center
-                + vec3(if a < b {
-                    point.local_p2
-                } else {
-                    point.local_p1
-                });
-            local.cmplt(region.min).any() || local.cmpgt(region.max).any()
-        });
-    }
-}
-
-impl JointDriver for Driver {
-    fn filters_contacts(&self, slot: usize) -> bool {
-        self.parts[slot].interface.is_some()
+impl<G: BodyGeometry> JointDriver for Driver<G> {
+    fn mount_filter(&self, slot: usize) -> Option<MountFilter> {
+        let (parent, interface) = self.parts[slot].interface?;
+        Some(MountFilter {
+            parent: self.parts[parent].before.id,
+            housing: interface.housing,
+            head: interface.head,
+        })
     }
 
     fn prepare(
@@ -415,10 +448,11 @@ impl JointDriver for Driver {
     }
 
     fn before_step(&mut self, world: &mut r::State, dt: f64) {
+        self.capture(world);
         for axis in &self.axes {
             let old = &world.impulse_joints.get(axis.handle).unwrap().data;
             let mut next = *old;
-            axis.drive(&mut next, self.time, dt);
+            axis.drive(&mut next, self.drive_time, dt);
             // 匀速慢转与持续制动都可能低于 Rapier 的休眠阈值。
             if next
                 .motor(AXIS)
@@ -436,16 +470,25 @@ impl JointDriver for Driver {
         }
     }
 
-    fn after_step(&mut self, world: &r::State, dt: f64, impulses: &[ContactDiagnostic]) {
+    fn before_impact(&mut self, world: &r::State, _time: f64) {
+        self.capture(world);
+    }
+
+    fn after_pass(&mut self, world: &r::State, pass: &SolvedPass, impulses: &[ContactDiagnostic]) {
         for contact in impulses {
             self.contact(world, contact);
         }
         for axis in self.axes.iter_mut().rev() {
-            let before = axis.cmd.state.speed;
-            if let Some(limit) = axis.observe(world, &mut self.parts, self.time, dt) {
-                let loss = -0.5 * limit.impulse * (before + axis.cmd.state.speed);
-                self.impact += loss.max(0.);
-                self.limits.push(limit);
+            match axis.observe(world, &mut self.parts, pass) {
+                Ok(Some((limit, loss))) => {
+                    self.impact += loss.max(0.);
+                    self.limits.push(limit);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
             }
         }
         for (slot, part) in self.parts.iter_mut().enumerate() {
@@ -458,12 +501,12 @@ impl JointDriver for Driver {
             }
             part.reaction = Load::ZERO;
             part.kick = Load::ZERO;
-            let b = &world.bodies[part.handle];
-            part.before.pose.translation = vec3(b.translation());
-            part.before.pose.rotation = quat(*b.rotation());
-            part.before.linear = vec3(b.linvel());
-            part.before.angular = vec3(b.angvel());
         }
-        self.time += dt;
+        if pass.phase == Phase::Kick {
+            self.drive_time += pass.window.external_dt;
+        } else if pass.window.time == 0. {
+            // 首时贴合先解冲击，再沿用已下发的控制，片首不再调用 before_step。
+            self.capture(world);
+        }
     }
 }

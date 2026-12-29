@@ -1,14 +1,16 @@
 // Adapted by Isleward from Rapier b0f27467, src/dynamics/solver/staged_island_solver/worker.rs (Apache-2.0, see LICENSE-RAPIER).
 use core::sync::atomic::Ordering;
 
+use crate::solver::kernel::dynamics::ccd::ccd_solver::Drift;
 use crate::solver::kernel::dynamics::rigid_body::gyroscopic_corrected_angvel;
 use crate::solver::kernel::dynamics::solver::contact_constraint::ContactWithCoulombFrictionBuilder;
 
 use crate::solver::kernel::dynamics::solver::solver_body::SOLVER_BODY_ALLOW_FAST_ROTATION;
 use crate::solver::kernel::dynamics::solver::solver_contact_graph::ContactRef;
-use crate::solver::kernel::dynamics::{RigidBodyType, RigidBodyVelocity};
+use crate::solver::kernel::dynamics::{IntegrationParameters, RigidBodyType, RigidBodyVelocity};
 use crate::solver::kernel::geometry::ContactManifold;
 use crate::solver::kernel::math::Real;
+use crate::solver::kernel::pipeline::toi::Phase;
 use parry3d_f64::math::SIMD_WIDTH;
 
 use super::diagnostics::{Rounds, warm_rows};
@@ -17,11 +19,59 @@ use super::{BODY_BATCH, SharedCtx, chunk_at, claimed, stage_batch};
 
 const MAX_ROTATION: Real = core::f64::consts::FRAC_PI_4;
 
+fn bounded(
+    mut velocity: RigidBodyVelocity<Real>,
+    params: &IntegrationParameters,
+    drift_dt: Real,
+    flags: u8,
+) -> RigidBodyVelocity<Real> {
+    let max_lin = params.max_linear_velocity();
+    if max_lin != Real::MAX {
+        let n = velocity.linvel.length();
+        if n > max_lin {
+            velocity.linvel *= max_lin / n;
+        }
+    }
+    if drift_dt > 0. && flags & SOLVER_BODY_ALLOW_FAST_ROTATION == 0 {
+        let max_ang = MAX_ROTATION * drift_dt.recip();
+        let n = velocity.angvel.length();
+        if n > max_ang {
+            velocity.angvel *= max_ang / n;
+        }
+    }
+    velocity
+}
+
+#[cfg(test)]
+#[test]
+fn rotation_guard_keeps_the_physical_velocity_and_only_limits_the_path() {
+    let p = IntegrationParameters::default();
+    let velocity = RigidBodyVelocity {
+        linvel: crate::solver::kernel::math::Vector::Y * (2. * p.max_linear_velocity()),
+        angvel: crate::solver::kernel::math::Vector::X * (2. * MAX_ROTATION * p.inv_dt()),
+    };
+    for dt in [0., p.dt - p.dt.next_down(), p.dt / 2., p.dt] {
+        let limited = bounded(velocity, &p, dt, 0);
+        let unrestricted = bounded(velocity, &p, dt, SOLVER_BODY_ALLOW_FAST_ROTATION);
+        assert_eq!(limited.linvel.y, p.max_linear_velocity());
+        assert_eq!(unrestricted.linvel, limited.linvel);
+        assert_eq!(unrestricted.angvel, velocity.angvel);
+        if dt == p.dt {
+            assert_eq!(limited.angvel.x, MAX_ROTATION * p.inv_dt());
+        } else {
+            assert_eq!(limited.angvel, velocity.angvel);
+        }
+    }
+}
+
 pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
     let sync = ctx.sync;
+    let impact = ctx.phase == Some(Phase::Impact);
     let solver_bodies = &ctx.solver_bodies;
     let mut warm_count = 0;
     let num_chunks = ctx.num_chunks;
+    #[cfg(test)]
+    let trace = ctx.sync.num_workers == 1 && std::env::var_os("ISLEWARD_TOI_DETAIL").is_some();
     let all_chunks = 0..num_chunks;
     let all_island_bodies = 0..ctx.island_bodies.len();
     // The caller's stage ordinal; every worker passes the same sequence of
@@ -44,6 +94,9 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                 let rb = unsafe { ctx.bodies.claim(handle.0) };
                 debug_assert_eq!(rb.ids.active_set_id, i as u32);
                 solver_bodies.copy_from(i, rb);
+                if impact {
+                    continue;
+                }
 
                 // The per-substep external-force increment, baked with the
                 // slot's group substep dt (groups are few; the scan is cheap).
@@ -188,7 +241,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
         let all_updates = 0..group_chunks_len + num_joint_chunks + joint_builders.len();
         let observe = !ctx.observations.rounds.is_empty() && group_chunks_len != 0;
         let mut biased = 0;
-        let mut stabilization = 0;
+        let mut stabilization = 0_usize;
 
         for substep_id in 0..num_substeps {
             let solved_dt = substep_id as Real * params.dt;
@@ -196,12 +249,12 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
             /*
              * Stage: apply velocity increments (parallel over claimed body slots).
              */
-            {
+            if !impact {
                 let stage_work = num_group_bodies;
                 let mut done = 0;
                 while let Some(claimed) = sync.claim(stage, &group_slots, BODY_BATCH, worker_id) {
                     let claimed_len = claimed.len();
-                    for i in claimed {
+                    for i in claimed.clone() {
                         let incr = ctx.increments[i].get();
                         let mut vels = solver_bodies.vels[i].get();
                         vels.linear += incr.linear;
@@ -232,6 +285,9 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                             (ctx.island_bodies[i], incr.linear, vels.linear, vels.angular),
                         );
                         solver_bodies.vels[i].set(vels);
+                    }
+                    if num_substeps == 1 && !ctx.joint_samples.slots.is_empty() {
+                        ctx.joint_samples.record(claimed, solver_bodies.vels);
                     }
                     done += claimed_len;
                 }
@@ -404,48 +460,49 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
             /*
              * Stage: integrate positions (parallel over claimed body slots).
              */
-            {
-                // Per-substep speed cap. `max_ang` ties to the *full-step* inv_dt
-                // so per-step rotation stays under `MAX_ROTATION` regardless of substep count;
-                // clamped in place on the solver body so the cap persists into later substeps
-                // and the final velocity writeback.
-                let base_params = ctx.base_params;
-                let max_lin = base_params.max_linear_velocity();
-                let max_ang = MAX_ROTATION * base_params.inv_dt();
-
+            if !impact {
                 let mut done = 0;
                 while let Some(claimed) = sync.claim(stage, &group_slots, BODY_BATCH, worker_id) {
                     let claimed_len = claimed.len();
                     for i in claimed {
-                        {
-                            let vel = unsafe { &mut *solver_bodies.vels[i].as_ptr() };
-                            if max_lin != Real::MAX {
-                                let n = vel.linear.length();
-                                if n > max_lin {
-                                    vel.linear *= max_lin / n;
-                                }
-                            }
-                            if solver_bodies.flags[i].get() & SOLVER_BODY_ALLOW_FAST_ROTATION == 0 {
-                                {
-                                    let n = vel.angular.length();
-                                    if n > max_ang {
-                                        vel.angular *= max_ang / n;
-                                    }
-                                }
-                            }
-                        }
-
                         let vels = solver_bodies.vels[i].get();
                         let pose = unsafe { &mut *solver_bodies.poses[i].as_ptr() };
                         let new_vels = RigidBodyVelocity {
                             linvel: vels.linear,
                             angvel: vels.angular,
                         };
-                        new_vels.integrate_linearized(
-                            params.dt,
-                            &mut pose.translation,
-                            &mut pose.rotation,
+                        let limited = bounded(
+                            new_vels,
+                            ctx.base_params,
+                            ctx.drift_dt,
+                            solver_bodies.flags[i].get(),
                         );
+                        if ctx.phase == Some(Phase::Kick) {
+                            let body = ctx.island_bodies[i];
+                            // SAFETY: body slots are owned by the corresponding group claims.
+                            let rb = unsafe { ctx.bodies.claim(body.0) };
+                            rb.ccd_vels = if rb.is_dynamic() { limited } else { rb.vels };
+                            let path = Drift {
+                                body,
+                                time: 0.,
+                                pose: rb.pos.position,
+                                local_com: rb.local_center_of_mass(),
+                                linear: rb.ccd_vels.linvel,
+                                angular: rb.ccd_vels.angvel,
+                            };
+                            let at_end = path.at(params.dt);
+                            pose.translation = at_end * path.local_com;
+                            pose.rotation = at_end.rotation;
+                        } else {
+                            let vel = unsafe { &mut *solver_bodies.vels[i].as_ptr() };
+                            vel.linear = limited.linvel;
+                            vel.angular = limited.angvel;
+                            limited.integrate_linearized(
+                                params.dt,
+                                &mut pose.translation,
+                                &mut pose.rotation,
+                            );
+                        }
                     }
                     done += claimed_len;
                 }
@@ -474,10 +531,30 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                         true,
                         false,
                         params,
-                        solved_dt + params.dt,
+                        if impact { 0. } else { solved_dt + params.dt },
                     )
                 };
                 stabilization += 1;
+                #[cfg(test)]
+                if trace
+                    && (stabilization.is_power_of_two()
+                        || iteration + 1 == params.num_internal_stabilization_iterations)
+                {
+                    let velocities: Vec<_> = ctx
+                        .island_bodies
+                        .iter()
+                        .enumerate()
+                        .take(8)
+                        .map(|(i, &h)| {
+                            let v = solver_bodies.vels[i].get();
+                            (h, v.linear, v.angular)
+                        })
+                        .collect();
+                    eprintln!(
+                        "TOI solve phase={:?} iteration={stabilization} {velocities:?}",
+                        ctx.phase
+                    );
+                }
                 if sample {
                     stage = ctx.sample_sweep(stage, worker_id, group);
                 }
@@ -566,7 +643,8 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                 }
 
                 unsafe {
-                    (*ctx.coulomb_constraints[chunk_id].as_ptr()).writeback_impulses(ctx.store)
+                    (*ctx.coulomb_constraints[chunk_id].as_ptr())
+                        .writeback_impulses(ctx.store, !impact)
                 };
             }
             done += claimed_len;
@@ -599,6 +677,9 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
         while let Some(claimed) = sync.claim(stage, &all_island_bodies, BODY_BATCH, worker_id) {
             let claimed_len = claimed.len();
             for i in claimed {
+                if impact && !ctx.selected[i] {
+                    continue;
+                }
                 let handle = ctx.island_bodies[i];
                 // SAFETY: the same unique slots as in the initialization stage.
                 let rb = unsafe { ctx.bodies.claim(handle.0) };
@@ -610,8 +691,24 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                     linvel: solver_vels.linear,
                     angvel: solver_vels.angular,
                 };
+                if impact {
+                    rb.vels = new_vels;
+                    rb.ccd_vels = bounded(
+                        new_vels,
+                        base_params,
+                        ctx.drift_dt,
+                        solver_bodies.flags[i].get(),
+                    );
+                    continue;
+                }
+                if ctx.phase == Some(Phase::Kick) && !rb.is_dynamic() {
+                    continue;
+                }
                 new_vels = new_vels.apply_damping(base_params.dt, &rb.damping);
                 rb.vels = new_vels;
+                if ctx.phase == Some(Phase::Kick) {
+                    continue;
+                }
 
                 // NOTE: if it's a position-based kinematic body, don't writeback as we want
                 //       to preserve exactly the value given by the user (it might not be

@@ -1,12 +1,14 @@
 use super::{Checks, Frame, MU, Result, normal};
+use crate::ledger::{ContactPhase, phases};
 use glam::{DMat3, DVec3};
-use isleward_physics::{
-    Body,
-    solver::audit::{Motion, Substep},
-};
+use isleward_physics::{Body, solver::audit::Motion};
 
 const POINT_MPS: f64 = 1e-8;
 const REF_MPS: f64 = 1e-11;
+const MAX_ROWS: usize = 32;
+
+#[cfg(test)]
+mod phase_tests;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Contact {
@@ -41,7 +43,7 @@ struct Solution {
 
 impl<'a> Problem<'a> {
     fn new(bodies: &[Body], before: &'a [Motion], rows: Vec<Contact>) -> Result<Self> {
-        if !(2..=16).contains(&before.len()) || !(1..=32).contains(&rows.len()) {
+        if !(2..=16).contains(&before.len()) || !(1..=MAX_ROWS).contains(&rows.len()) {
             return Err("friction reference size");
         }
         let mut inv = Vec::new();
@@ -411,7 +413,7 @@ impl<'a> Problem<'a> {
         None
     }
 
-    fn compare(&self, c: &mut Checks, step: &Substep) -> Result<()> {
+    fn compare(&self, c: &mut Checks, step: ContactPhase<'_>) -> Result<()> {
         let actual: Vec<_> = step
             .rows
             .iter()
@@ -419,7 +421,7 @@ impl<'a> Problem<'a> {
             .collect();
         let rebuilt = self.response(&actual, true);
         for (i, m) in rebuilt.iter().enumerate() {
-            let at = format_args!("t={}:id={}", step.time, m.id);
+            let at = format_args!("t={}:{:?}:id={}", step.time, step.kind, m.id);
             c.vector("rebuild-v[m/s]", at, step.solved[i].linear, m.linear, 1e-10);
             c.vector(
                 "rebuild-w[rad/s]",
@@ -431,8 +433,12 @@ impl<'a> Problem<'a> {
         }
         for (i, (r, j)) in self.rows.iter().zip(&actual).enumerate() {
             let at = format_args!(
-                "rebuilt:t={}:{}:{}:row={i}",
-                step.time, rebuilt[r.a].id, rebuilt[r.b].id
+                "rebuilt:t={}:{:?}:{}:{}:row={}",
+                step.time,
+                step.kind,
+                rebuilt[r.a].id,
+                rebuilt[r.b].id,
+                step.row_start + i
             );
             let d = step.rows[i].net;
             check_point(
@@ -472,7 +478,7 @@ impl<'a> Problem<'a> {
             return Ok(());
         }
         for (m, expected) in step.solved.iter().zip(&a.after) {
-            let at = format_args!("t={}:id={}", step.time, m.id);
+            let at = format_args!("t={}:{:?}:id={}", step.time, step.kind, m.id);
             c.vector("reference-v[m/s]", at, m.linear, expected.linear, 1e-6);
             c.vector("reference-w[rad/s]", at, m.angular, expected.angular, 1e-6);
         }
@@ -532,7 +538,7 @@ fn check_point(
     }
 }
 
-fn contacts(c: &mut Checks, step: &Substep) -> Vec<Contact> {
+fn contacts(c: &mut Checks, step: ContactPhase<'_>) -> Vec<Contact> {
     let index = |id| step.before.iter().position(|m| m.id == id).unwrap();
     let mut rows = Vec::with_capacity(step.rows.len());
     for (i, row) in step.rows.iter().enumerate() {
@@ -543,28 +549,47 @@ fn contacts(c: &mut Checks, step: &Substep) -> Vec<Contact> {
             p: d.point,
             n: d.normal,
         };
-        let v = contact.relative(&step.solved);
-        let at = format_args!("t={}:{}:{}:row={i}", step.time, d.first, d.second);
+        let v = contact.relative(step.solved);
+        let at = format_args!(
+            "t={}:{:?}:{}:{}:row={}",
+            step.time,
+            step.kind,
+            d.first,
+            d.second,
+            step.row_start + i
+        );
         check_point(c, at, v, d.normal, d.normal_impulse, d.friction_impulse);
         rows.push(contact);
     }
     rows
 }
 
-pub(crate) fn check_law(c: &mut Checks, step: &Substep) {
-    contacts(c, step);
+pub(crate) fn check_law(c: &mut Checks, phase: ContactPhase<'_>) {
+    contacts(c, phase);
 }
 
 pub(crate) fn check(c: &mut Checks, f: &Frame) {
-    for step in &f.audit.substeps {
+    let steps = &f.audit.substeps;
+    for (index, step) in steps.iter().enumerate() {
         if step.rows.is_empty() {
             continue;
         }
-        let rows = contacts(c, step);
-        if let Err(reason) =
-            Problem::new(&f.before, &step.before, rows).and_then(|p| p.compare(c, step))
-        {
-            c.undecided(format_args!("t={}: {reason}", step.time));
+        let view = phases(steps, index).expect("incomplete friction boundary");
+        let checked: Vec<_> = view
+            .iter()
+            .filter(|p| !p.rows.is_empty())
+            .map(|p| (p, contacts(c, p)))
+            .collect();
+        if step.rows.len() > MAX_ROWS {
+            c.undecided(format_args!("t={}: friction reference size", step.time));
+            continue;
+        }
+        for (phase, rows) in checked {
+            if let Err(reason) =
+                Problem::new(&f.before, phase.before, rows).and_then(|p| p.compare(c, phase))
+            {
+                c.undecided(format_args!("t={}:{:?}: {reason}", phase.time, phase.kind));
+            }
         }
     }
 }

@@ -4,15 +4,16 @@ use super::{
     single_manifold_bucket_drift,
 };
 
+use super::surface::{self, Scratch, Surface, eligible};
 use crate::solver::kernel::dynamics::{
     ImpulseJointSet, RigidBodyDominance, RigidBodySet, RigidBodyType,
 };
 use crate::solver::kernel::geometry::{
     BoundingVolume, ColliderChanges, ColliderSet, ContactData, ContactManifoldData, ContactPair,
-    SolverContact, SolverFlags,
+    SolverContact, SolverFlags, contact_pair::NEW_CONTACT_BIT,
 };
 use crate::solver::kernel::math::{MAX_MANIFOLD_POINTS, Real};
-use crate::solver::kernel::pipeline::{ContactModificationContext, PhysicsHooks};
+use crate::solver::kernel::pipeline::PhysicsHooks;
 use parry3d_f64::query::PersistentQueryDispatcher;
 use parry3d_f64::utils::PoseOpt;
 
@@ -48,7 +49,7 @@ pub(super) fn process_pair(
     edge: &mut crate::solver::kernel::data::graph::Edge<ContactPair>,
     edge_id: u32,
     prediction_distance: Real,
-    dt: Real,
+    horizon: Option<Real>,
     contact_clustering: bool,
     // Contact-recycling drift threshold; `0.0` disables recycling.
     contact_recycle_distance: Real,
@@ -60,6 +61,7 @@ pub(super) fn process_pair(
     awake_body_mask: &[bool],
     hint: &mut u16,
     snd: &std::sync::mpsc::Sender<PairTransition>,
+    scratch: &mut Scratch,
 ) -> u8 {
     let pair = &mut edge.weight;
     let co1 = &colliders[pair.collider1];
@@ -80,6 +82,7 @@ pub(super) fn process_pair(
     {
         // Neither collider was changed by the user nor possibly moved by the
         // simulation (its parent body is asleep or fixed).
+        pair.contacts.discard_pending();
         return OUTCOME_SKIPPED;
     }
 
@@ -87,6 +90,7 @@ pub(super) fn process_pair(
     // last full update, skip contact determination entirely. Must run before the
     // `has_any_active_contact` walk below (whose result recycling cannot change).
     if contact_recycle_distance > 0.0
+        && surface::is_current(&pair.contacts, [co1, co2])
         && let Some(state) = pair.contacts.recycle_state.as_ref()
     {
         // Anything beyond a position change (shape, groups, type,
@@ -198,8 +202,8 @@ pub(super) fn process_pair(
         let contact_skin_sum = co1.contact_skin() + co2.contact_skin();
         let soft_ccd_prediction1 = rb1.map(|rb| rb.soft_ccd_prediction()).unwrap_or(0.0);
         let soft_ccd_prediction2 = rb2.map(|rb| rb.soft_ccd_prediction()).unwrap_or(0.0);
-        let effective_prediction_distance = if soft_ccd_prediction1 > 0.0
-            || soft_ccd_prediction2 > 0.0
+        let effective_prediction_distance = if let Some(dt) = horizon
+            && (soft_ccd_prediction1 > 0.0 || soft_ccd_prediction2 > 0.0)
         {
             let aabb1 = co1.compute_collision_aabb(0.0);
             let aabb2 = co2.compute_collision_aabb(0.0);
@@ -230,32 +234,83 @@ pub(super) fn process_pair(
         let restitution = (co1.material.restitution + co2.material.restitution) / 2.0;
 
         let rigid = &mut pair.contacts;
+        let rebound = surface::prepare(rigid, [co1, co2], scratch);
 
-        if co1.changes.contains(ColliderChanges::SHAPE)
+        if rebound
+            || co1.changes.contains(ColliderChanges::SHAPE)
             || co2.changes.contains(ColliderChanges::SHAPE)
         {
-            // The shape changed so the workspace is no longer valid.
+            if rigid
+                .manifolds
+                .as_slice()
+                .iter()
+                .any(|m| m.data.graph_pos.is_some())
+            {
+                outcome = OUTCOME_FULL_COMPOSITE;
+            }
+            rigid.manifolds.clear();
             rigid.workspace = None;
+            // 旧图槽仍需按原序解绑，换形前的冲量不再属于新流形。
+            for manifold in rigid.solver_clusters.as_mut_slice() {
+                manifold.data.solver_contacts.clear();
+                for point in &mut manifold.points {
+                    point.data = Default::default();
+                }
+            }
         }
 
-        rigid.manifolds.edit(|manifolds| {
-            let _ = query_dispatcher.contact_manifolds(
-                &pos12,
-                &*co1.shape,
-                &*co2.shape,
-                effective_prediction_distance,
-                manifolds,
-                &mut rigid.workspace,
-            );
-        });
+        if let (Some(first), Some(second)) = (co1.shape.parry(), co2.shape.parry()) {
+            rigid.manifolds.edit(|manifolds| {
+                let _ = query_dispatcher.contact_manifolds(
+                    &pos12,
+                    first,
+                    second,
+                    effective_prediction_distance,
+                    manifolds,
+                    &mut rigid.workspace,
+                );
+            });
+        }
 
         let zero = RigidBodyDominance(0); // The value doesn't matter, it will be MAX because of the effective groups.
         let dominance1 = rb1.map(|rb| rb.dominance).unwrap_or(zero);
         let dominance2 = rb2.map(|rb| rb.dominance).unwrap_or(zero);
 
+        let surface = Surface::for_pair(
+            [rb1, rb2],
+            [co1, co2],
+            hooks,
+            rigid.manifolds.as_slice(),
+            scratch,
+        );
+        let derived = surface.is_some();
+        if derived != rigid.derived.is_some() {
+            if !rebound {
+                surface::switch(rigid, [co1, co2], scratch);
+            }
+            if rigid
+                .solver_manifolds()
+                .iter()
+                .any(|m| m.data.graph_pos.is_some())
+            {
+                outcome = OUTCOME_FULL_COMPOSITE;
+            }
+            rigid.solver_clusters.clear();
+            rigid.solver_clusters_prev.clear();
+            rigid.derived = None;
+            for m in rigid.manifolds.as_mut_slice() {
+                for p in &mut m.points {
+                    p.data = Default::default();
+                }
+            }
+        }
         let use_clusters = contact_clustering && rigid.manifolds.as_slice().len() > 1;
 
-        if use_clusters {
+        if let Some(surface) = surface {
+            if surface.derive(rigid, effective_prediction_distance, horizon, scratch) {
+                outcome = OUTCOME_FULL_COMPOSITE;
+            }
+        } else if use_clusters {
             // Rebuild the solver clusters, using the clusters solved at the
             // previous step as the warm-start source.
             core::mem::swap(&mut rigid.solver_clusters, &mut rigid.solver_clusters_prev);
@@ -294,15 +349,9 @@ pub(super) fn process_pair(
             rigid.solver_clusters_prev.clear();
         }
 
-        let solver_manifolds = if use_clusters {
-            rigid.solver_clusters.as_mut_slice()
-        } else {
-            rigid.manifolds.as_mut_slice()
-        };
-        for manifold in solver_manifolds {
+        for manifold in rigid.solver_manifolds_mut() {
             let world_pos1 = manifold.subshape_pos1().prepend_to(&co1.pos);
             let world_pos2 = manifold.subshape_pos2().prepend_to(&co2.pos);
-            manifold.data.solver_contacts.clear();
             manifold.data.rigid_body1 = rb_handle1;
             manifold.data.rigid_body2 = rb_handle2;
             manifold.data.solver_flags = solver_flags;
@@ -312,96 +361,84 @@ pub(super) fn process_pair(
                 dominance1.effective_group(&rb_type1) - dominance2.effective_group(&rb_type2);
             manifold.data.normal = world_pos1.rotation * manifold.local_n1;
 
-            let mut selected = [0, 1, 2, 3];
-            let mut num_selected = MAX_MANIFOLD_POINTS.min(manifold.points.len());
+            if !derived {
+                manifold.data.solver_contacts.clear();
+                let mut selected = [0; MAX_MANIFOLD_POINTS];
+                let mut num_selected = 0;
 
-            crate::solver::kernel::geometry::manifold_reduction::reduce_manifold_naive(
-                manifold,
-                &mut selected,
-                &mut num_selected,
-                prediction_distance,
-            );
+                crate::solver::kernel::geometry::manifold_reduction::reduce_manifold_naive(
+                    manifold,
+                    &mut selected,
+                    &mut num_selected,
+                    |p| {
+                        eligible(
+                            p.dist - contact_skin_sum,
+                            horizon,
+                            || {
+                                use crate::geometry::{
+                                    boundary::Merged, contact::contact_roundoff,
+                                };
+                                use crate::solver::simulation::vec3;
+                                let (Some(a), Some(b)) = (&co1.geometry, &co2.geometry) else {
+                                    return 0.;
+                                };
+                                let origins = [rb1, rb2].map(|b| {
+                                    b.map(|b| vec3(b.position().translation))
+                                        .unwrap_or_default()
+                                });
+                                let leaves = [
+                                    a.view().leaf(Merged(manifold.subshape1 as usize)),
+                                    b.view().leaf(Merged(manifold.subshape2 as usize)),
+                                ];
+                                contact_roundoff(origins, leaves)
+                            },
+                            || {
+                                let v1 = rb1
+                                    .map(|b| b.velocity_at_point(world_pos1 * p.local_p1))
+                                    .unwrap_or_default();
+                                let v2 = rb2
+                                    .map(|b| b.velocity_at_point(world_pos2 * p.local_p2))
+                                    .unwrap_or_default();
+                                (v2 - v1).dot(manifold.data.normal)
+                            },
+                        )
+                    },
+                );
 
-            // Sort points lexicographically on the contact plane (in `local_n1`'s orthonormal-
-            // basis frame): picked empirically for pyramid stability over the alternatives.
+                let selected = &selected[..num_selected];
+                for &id in selected {
+                    let contact = &mut manifold.points[id];
+                    let new_bit = if contact.data.refresh_history() {
+                        0
+                    } else {
+                        NEW_CONTACT_BIT
+                    };
+                    manifold.data.solver_contacts.push(SolverContact {
+                        contact_id: [id as u64 | new_bit],
+                        anchor1: world_pos1 * contact.local_p1,
+                        anchor2: world_pos2 * contact.local_p2,
+                        dist: contact.dist - contact_skin_sum,
+                        tangent_velocity: Default::default(),
+                        padding: Default::default(),
+                    });
+                }
 
-            if num_selected > 1 {
+                for (id, point) in manifold.points.iter_mut().enumerate() {
+                    if !selected.contains(&id) {
+                        point.data = Default::default();
+                    }
+                }
+            }
+
+            if manifold.data.solver_contacts.len() > 1 {
                 use crate::solver::kernel::utils::OrthonormalBasis;
                 let basis = manifold.local_n1.orthonormal_basis();
-                let mut keyed: [(Real, Real, usize); MAX_MANIFOLD_POINTS] =
-                    [(0.0, 0.0, 0); MAX_MANIFOLD_POINTS];
-                for (i, sel) in selected[..num_selected].iter().enumerate() {
-                    let p = manifold.points[*sel].local_p1;
-                    keyed[i] = (p.dot(basis[0]), p.dot(basis[1]), *sel);
-                }
-                // Manual insertion sort: much faster than `sort_unstable_by` for 4 elements.
-                for i in 1..num_selected {
-                    let k = keyed[i];
-                    let mut j = i;
-                    while j > 0
-                        && (keyed[j - 1].0 > k.0 || (keyed[j - 1].0 == k.0 && keyed[j - 1].1 > k.1))
-                    {
-                        keyed[j] = keyed[j - 1];
-                        j -= 1;
-                    }
-                    keyed[j] = k;
-                }
-                for (i, k) in keyed[..num_selected].iter().enumerate() {
-                    selected[i] = k.2;
-                }
-            }
-
-            for contact_id in &selected[..num_selected] {
-                //     // manifold.points.iter().enumerate() {
-                let contact = &manifold.points[*contact_id];
-                let effective_contact_dist = contact.dist - co1.contact_skin() - co2.contact_skin();
-
-                let keep_solver_contact = effective_contact_dist < prediction_distance || {
-                    let world_pt1 = world_pos1 * contact.local_p1;
-                    let world_pt2 = world_pos2 * contact.local_p2;
-                    let vel1 = rb1
-                        .map(|rb| rb.velocity_at_point(world_pt1))
-                        .unwrap_or_default();
-                    let vel2 = rb2
-                        .map(|rb| rb.velocity_at_point(world_pt2))
-                        .unwrap_or_default();
-                    effective_contact_dist + (vel2 - vel1).dot(manifold.data.normal) * dt
-                        < prediction_distance
+                let key = |row: &SolverContact| {
+                    let p = manifold.points[row.contact_indices()[0] as usize].local_p1;
+                    (p.dot(basis[0]), p.dot(basis[1]))
                 };
-
-                if keep_solver_contact {
-                    // The anchors hold world-space points until the localization pass
-                    // below, so the contact-modification hook sees fresh world data.
-                    let world_pt1 = world_pos1 * contact.local_p1;
-                    let world_pt2 = world_pos2 * contact.local_p2;
-
-                    let is_new = (contact.data.impulse == 0.0)
-                        as crate::solver::kernel::geometry::contact_pair::ContactId;
-                    let solver_contact = SolverContact {
-                        contact_id: [*contact_id
-                            as crate::solver::kernel::geometry::contact_pair::ContactId
-                            | (is_new
-                                * crate::solver::kernel::geometry::contact_pair::NEW_CONTACT_BIT)],
-                        anchor1: world_pt1,
-                        anchor2: world_pt2,
-                        dist: effective_contact_dist,
-                        tangent_velocity: Default::default(),
-
-                        padding: Default::default(),
-                    };
-
-                    manifold.data.solver_contacts.push(solver_contact);
-                }
-            }
-
-            if (co1.flags.filter_contacts || co2.flags.filter_contacts)
-                && let (Some(a), Some(b)) = (rb1, rb2)
-            {
-                hooks.modify_solver_contacts(&mut ContactModificationContext {
-                    slots: [a.slot, b.slot],
-                    subshapes: [manifold.subshape1, manifold.subshape2],
-                    points: &manifold.points,
-                    solver_contacts: &mut manifold.data.solver_contacts,
+                manifold.data.solver_contacts.sort_unstable_by(|a, b| {
+                    key(a).partial_cmp(&key(b)).expect("接触面投影必须有限")
                 });
             }
 
@@ -454,6 +491,8 @@ pub(super) fn process_pair(
             }
         }
 
+        surface::restore_plain(rigid, [rb1, rb2], [co1, co2], scratch);
+
         // Remember the relative configuration this full update ran at, so
         // subsequent steps can recycle the pair while it stays close to it.
         if contact_recycle_distance > 0.0 {
@@ -498,6 +537,11 @@ pub(super) fn process_pair(
      */
     let has_any_active_contact = pair.has_any_active_contact();
 
+    if !has_any_active_contact {
+        pair.event_status.remove(
+            crate::solver::kernel::geometry::PairEventStatus::INITIAL_FORCE_THRESHOLD_EVENT_EMITTED,
+        );
+    }
     if has_any_active_contact != had_any_active_contact {
         let transition = (edge_id, rb_handle1, rb_handle2, has_any_active_contact);
 
@@ -541,7 +585,10 @@ pub(super) fn process_pair(
     // Composite pairs have unstable manifold ordinals (see `OUTCOME_FULL_COMPOSITE`),
     // so signal a full rebuild. Must be checked before the `FULL_CLEAN` shortcut: a
     // surviving manifold can look "clean" while a dropped sibling leaked its graph slot.
-    if outcome == OUTCOME_FULL && pair.contacts.workspace.is_some() {
+    if outcome == OUTCOME_FULL
+        && pair.contacts.workspace.is_some()
+        && pair.contacts.derived.is_none()
+    {
         return OUTCOME_FULL_COMPOSITE;
     }
     if outcome == OUTCOME_FULL && !membership_changed {

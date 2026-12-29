@@ -41,6 +41,7 @@ bitflags::bitflags! {
         const DOMINANCE   = 1 << 5;
         const LOCAL_MASS_PROPERTIES = 1 << 6;
         const ENABLED_OR_DISABLED = 1 << 7;
+        const VELOCITY = 1 << 8;
     }
 }
 
@@ -191,7 +192,7 @@ impl RigidBodyMassProps {
     }
 
     fn add_collider_mass(&mut self, props: &ColliderMassProps, shape: &ColliderShape, pose: &Pose) {
-        let mass = props.mass_properties(shape.as_ref());
+        let mass = props.mass_properties(shape);
         // 零质量矩经偏移或旋转后不再等于 Parry 的零元，会触发多余的主轴分解。
         if mass.inv_mass == 0.0 && mass.inv_principal_inertia == Vector::ZERO {
             return;
@@ -612,7 +613,10 @@ impl RigidBodyColliders {
         // Shapes the continuous phase never sweeps (meshes, heightfields, polylines, voxels)
         // don't count toward CCD thickness: a trimesh's zero `ccd_thickness` would flag the body
         // as fast every step for a sweep that never happens.
-        if !crate::solver::kernel::dynamics::ccd::shape_never_ccd_swept(&**co_shape) {
+        if !co_shape
+            .parry()
+            .is_some_and(crate::solver::kernel::dynamics::ccd::shape_never_ccd_swept)
+        {
             rb_ccd.ccd_thickness = rb_ccd.ccd_thickness.min(co_shape.ccd_thickness());
         }
 

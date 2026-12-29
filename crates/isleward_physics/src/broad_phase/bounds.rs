@@ -1,4 +1,4 @@
-use crate::{Body, Collider, Pose, precision::RIGID_CONTACT_M};
+use crate::{BodyOf, Collider, Pose, precision::RIGID_CONTACT_M};
 use glam::{DMat3, DQuat, DVec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,14 +92,14 @@ pub(super) struct Sweep {
 }
 
 impl Sweep {
-    pub fn prediction(body: &Body, dt: f64) -> Self {
+    pub fn prediction<G>(body: &BodyOf<G>, dt: f64) -> Self {
         let mut sweep = Self::new(body, body.linear_after_gravity(dt), dt);
         sweep.spin = body.angular.length();
         sweep.turn = body.angular * dt;
         sweep
     }
 
-    pub fn new(body: &Body, linear: DVec3, dt: f64) -> Self {
+    pub fn new<G>(body: &BodyOf<G>, linear: DVec3, dt: f64) -> Self {
         Self {
             pose: body.pose,
             axes: DMat3::from_quat(body.pose.rotation).abs(),
@@ -117,13 +117,6 @@ impl Sweep {
             },
             dt,
             margin: RIGID_CONTACT_M,
-        }
-    }
-
-    pub fn neighbourhood(body: &Body, margin: f64) -> Self {
-        Self {
-            margin,
-            ..Self::new(body, DVec3::ZERO, 0.)
         }
     }
 

@@ -216,12 +216,12 @@ fn audit(t: usize, states: &[SpatialSnapshot]) {
 fn impulses(t: usize, states: &[SpatialSnapshot], world: &LogicWorld, site: DVec3) {
     if t == 0 {
         for (i, state) in states[..2].iter().enumerate() {
-            let body = state.debug_body().unwrap();
+            let body = state.debug_body_state().unwrap();
             let origin = if i == 0 {
                 assert_eq!(state.pose.rotation, DQuat::IDENTITY);
                 site - state.pose.translation
             } else {
-                state.pose.local(body.center)
+                state.pose.local(body.center())
             };
             for (shape, _) in body.solved() {
                 assert!(shape.hull.is_none());
@@ -235,7 +235,7 @@ fn impulses(t: usize, states: &[SpatialSnapshot], world: &LogicWorld, site: DVec
         }
     }
     let source = &states[1];
-    let p = source.debug_body().unwrap().center - site;
+    let p = source.debug_body_state().unwrap().center() - site;
     let q = source.pose.rotation;
     println!(
         "source {t} {} {} {} {} {} {} {}",
@@ -467,7 +467,7 @@ fn main() -> Result<(), String> {
             top = top.max(z);
             rest += s.sleeping as usize;
             upright += ((s.pose.rotation * DVec3::Z).z > 0.9961946980917455) as usize;
-            let g = s.debug_body().unwrap().gravity.z;
+            let g = s.debug_body_state().unwrap().gravity().z;
             free += (g == 0.) as usize;
             if t + 1 == end {
                 let p = s.pose.point(center) - site;

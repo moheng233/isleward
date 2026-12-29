@@ -270,6 +270,7 @@ impl RigidBody {
             match self.body_type {
                 RigidBodyType::Dynamic | RigidBodyType::KinematicVelocityBased => {
                     self.vels.linvel = linvel;
+                    self.changes.insert(RigidBodyChanges::VELOCITY);
                     if wake_up {
                         self.wake_up(true)
                     }
@@ -284,6 +285,7 @@ impl RigidBody {
             match self.body_type {
                 RigidBodyType::Dynamic | RigidBodyType::KinematicVelocityBased => {
                     self.vels.angvel = angvel;
+                    self.changes.insert(RigidBodyChanges::VELOCITY);
                     if wake_up {
                         self.wake_up(true)
                     }
@@ -373,7 +375,11 @@ impl RigidBody {
     #[profiling::function]
     pub fn apply_impulse(&mut self, impulse: Vector, wake_up: bool) {
         if impulse != Vector::ZERO && self.body_type.is_dynamic() {
+            let previous = self.vels.linvel;
             self.vels.linvel += impulse * self.mprops.effective_inv_mass;
+            if self.vels.linvel != previous {
+                self.changes.insert(RigidBodyChanges::VELOCITY);
+            }
 
             if wake_up {
                 self.wake_up(true);
@@ -384,7 +390,11 @@ impl RigidBody {
     #[profiling::function]
     pub fn apply_torque_impulse(&mut self, torque_impulse: Vector, wake_up: bool) {
         if torque_impulse != Vector::ZERO && self.body_type.is_dynamic() {
+            let previous = self.vels.angvel;
             self.vels.angvel += self.mprops.effective_world_inv_inertia * torque_impulse;
+            if self.vels.angvel != previous {
+                self.changes.insert(RigidBodyChanges::VELOCITY);
+            }
 
             if wake_up {
                 self.wake_up(true);

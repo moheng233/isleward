@@ -1,17 +1,23 @@
 use super::{
-    Body, BroadPhase, ContactDiagnostic, DVec3, Pose, Report, SolveDiagnostic, kernel as r,
+    BodyGeometry, BodyOf, BroadPhase, ContactDiagnostic, DVec3, Pose, Report, SolveDiagnostic,
+    kernel as r,
     simulation::{slot, vec3},
 };
 
 #[cfg(feature = "bench-narrow")]
-pub fn sweep_limit(bodies: &[Body], pairs: &[crate::broad_phase::Pair], horizon: f64) -> f64 {
+pub fn sweep_limit(
+    bodies: &[BodyOf<impl BodyGeometry>],
+    pairs: &[crate::broad_phase::Pair],
+    horizon: f64,
+) -> f64 {
+    use crate::geometry::boundary::Raw;
     pairs.iter().fold(horizon, |limit, p| {
         let (a, b) = (&bodies[p.a], &bodies[p.b]);
         limit.min(super::simulation::safe_interval(
             a,
-            &a.colliders[p.ca],
+            a.colliders.raw(Raw(p.ca)),
             b,
-            &b.colliders[p.cb],
+            b.colliders.raw(Raw(p.cb)),
             horizon,
         ))
     })
@@ -28,7 +34,7 @@ pub struct Motion {
 }
 
 impl Motion {
-    pub(super) fn snapshot(bodies: &[Body]) -> Vec<Self> {
+    pub(super) fn snapshot<G>(bodies: &[BodyOf<G>]) -> Vec<Self> {
         bodies
             .iter()
             .map(|b| Self {
@@ -119,7 +125,7 @@ pub struct StepAudit {
 }
 
 impl Report<'_> {
-    pub(super) fn begin(&mut self, time: f64, external_dt: f64, bodies: &[Body]) {
+    pub(super) fn begin<G>(&mut self, time: f64, external_dt: f64, bodies: &[BodyOf<G>]) {
         if let Self::Audit(log) = self {
             let incoming = Motion::snapshot(bodies);
             log.substeps.push(Substep {
@@ -147,7 +153,7 @@ impl Report<'_> {
         world: &r::State,
         pipeline: &r::PhysicsPipeline,
         order: &[r::RigidBodyHandle],
-        bodies: &[Body],
+        bodies: &[BodyOf<impl BodyGeometry>],
     ) -> Result<(), String> {
         let Self::Audit(log) = self else {
             return Ok(());
@@ -259,7 +265,7 @@ impl Report<'_> {
         }
     }
 
-    pub(super) fn finish(&mut self, bodies: &[Body]) {
+    pub(super) fn finish<G>(&mut self, bodies: &[BodyOf<G>]) {
         if let Some(s) = self.sample() {
             for (&start, b) in s.before.iter().zip(bodies) {
                 s.solved.push(Motion {
@@ -298,7 +304,11 @@ impl Report<'_> {
 }
 
 impl BroadPhase {
-    pub fn step_with_audit(&mut self, bodies: &mut [Body], dt: f64) -> Result<StepAudit, String> {
+    pub fn step_with_audit(
+        &mut self,
+        bodies: &mut [BodyOf<impl BodyGeometry>],
+        dt: f64,
+    ) -> Result<StepAudit, String> {
         // 全规定体不生成审计子步，但末态校验前同样会发布运动。
         let prescribed = bodies
             .iter()

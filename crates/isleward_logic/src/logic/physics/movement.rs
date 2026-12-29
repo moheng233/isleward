@@ -64,7 +64,7 @@ impl LogicWorld {
     pub(super) fn move_player(
         &mut self,
         player: &mut Character,
-        bodies: &mut [Body],
+        bodies: &mut [TreeBody],
     ) -> Result<Walk, String> {
         let tick = self.next_tick;
         let gravity = self.gravity(player.feet);
@@ -107,7 +107,7 @@ impl LogicWorld {
         Ok(walk)
     }
 
-    pub(super) fn record_footing(&mut self, player: &Character, walk: Walk, bodies: &[Body]) {
+    pub(super) fn record_footing(&mut self, player: &Character, walk: Walk, bodies: &[TreeBody]) {
         let Some(motion) = self.physics.workshop.as_mut() else {
             return;
         };

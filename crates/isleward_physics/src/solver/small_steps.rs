@@ -1,8 +1,8 @@
 use super::{
-    Body, BroadPhase, ContactDiagnostic, ContactStep, DVec3, Report,
+    BroadPhase, ContactDiagnostic, ContactStep, DVec3, Report,
     simulation::{JointDriver, Simulation},
 };
-use crate::precision::RIGID_CONTACT_M;
+use crate::{BodyGeometry, BodyOf, precision::RIGID_CONTACT_M};
 use bootstarp_tasks::{TaskError, TaskLimits, WORKER_STACK_BYTES, WorkerScope};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::{sync::LazyLock, thread};
@@ -106,7 +106,7 @@ impl SmallSteps {
         self.config.substeps
     }
 
-    pub(super) fn is_current_geometry(&self, b: &Body) -> bool {
+    pub(super) fn is_current_geometry(&self, b: &BodyOf<impl BodyGeometry>) -> bool {
         self.simulation.is_current_geometry(b)
     }
 
@@ -126,14 +126,19 @@ impl SmallSteps {
         self.simulation.translate_impulses(delta);
     }
 
-    pub fn contact_frame(&self, _: &mut BroadPhase, _: &[Body], dt: f64) -> ContactStep {
+    pub fn contact_frame(
+        &self,
+        _: &mut BroadPhase,
+        _: &[BodyOf<impl BodyGeometry>],
+        dt: f64,
+    ) -> ContactStep {
         self.simulation.frame(dt)
     }
 
     pub fn step(
         &mut self,
         broad: &mut BroadPhase,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         dt: f64,
     ) -> Result<(), String> {
         self.step_tracking(broad, bodies, dt, &mut Report::Off)
@@ -142,16 +147,17 @@ impl SmallSteps {
     pub(super) fn step_tracking(
         &mut self,
         broad: &mut BroadPhase,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         dt: f64,
         report: &mut Report<'_>,
     ) -> Result<(), String> {
         self.run(broad, bodies, dt, &mut (), report)?;
+        broad.clear_mounts();
         self.sync_broad(broad, bodies);
         Ok(())
     }
 
-    pub(super) fn sync_broad(&self, broad: &mut BroadPhase, bodies: &[Body]) {
+    pub(super) fn sync_broad(&self, broad: &mut BroadPhase, bodies: &[BodyOf<impl BodyGeometry>]) {
         let stats = self.stats();
         // 一次 world.step 做一轮接触检测和运动预测；只有需要截断时才进入硬 CCD。
         broad.step_stats.contact_queries = stats.boundaries;
@@ -163,7 +169,7 @@ impl SmallSteps {
     pub(super) fn step_jointed(
         &mut self,
         broad: &mut BroadPhase,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         dt: f64,
         joints: &mut impl JointDriver,
     ) -> Result<(), String> {
@@ -173,7 +179,7 @@ impl SmallSteps {
     fn run(
         &mut self,
         broad: &mut BroadPhase,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         dt: f64,
         joints: &mut impl JointDriver,
         report: &mut Report<'_>,

@@ -1,17 +1,12 @@
 // Adapted by Isleward from Rapier b0f27467, src/pipeline/physics_hooks.rs (Apache-2.0, see LICENSE-RAPIER).
-use crate::solver::kernel::geometry::{Contact, SolverContacts};
-
-pub struct ContactModificationContext<'a> {
-    pub slots: [usize; 2],
-    pub subshapes: [u32; 2],
-    pub points: &'a [Contact],
-    pub solver_contacts: &'a mut SolverContacts,
-}
+use crate::geometry::contact::Exclusion;
 
 pub trait PhysicsHooks: Sync {
-    fn modify_solver_contacts(&self, context: &mut ContactModificationContext<'_>);
+    fn exclusion(&self, slots: [usize; 2]) -> Option<Exclusion>;
 }
 
 impl PhysicsHooks for () {
-    fn modify_solver_contacts(&self, _: &mut ContactModificationContext<'_>) {}
+    fn exclusion(&self, _: [usize; 2]) -> Option<Exclusion> {
+        None
+    }
 }

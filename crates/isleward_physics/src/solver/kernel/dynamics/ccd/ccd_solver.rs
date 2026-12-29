@@ -4,7 +4,7 @@ use crate::solver::kernel::geometry::{
     BroadPhaseBvh, Collider, ColliderHandle, ColliderSet, CollisionEvent, NarrowPhase,
 };
 use crate::solver::kernel::math::Real;
-use crate::solver::kernel::pipeline::EventHandler;
+use crate::solver::kernel::pipeline::{EventHandler, PhysicsHooks};
 use crate::solver::kernel::{geometry::CollisionEventFlags, pipeline::ActiveEvents};
 use parry3d_f64::bounding_volume::Aabb;
 use parry3d_f64::query::sweep_toi::Sweep;
@@ -36,7 +36,7 @@ impl CCDSolver {
         colliders: &ColliderSet,
         broad_phase: &mut BroadPhaseBvh,
         narrow_phase: &NarrowPhase,
-
+        hooks: &dyn PhysicsHooks,
         events: &dyn EventHandler,
     ) {
         let dt = params.dt;
@@ -80,6 +80,7 @@ impl CCDSolver {
                     colliders,
                     targets,
                     dispatcher,
+                    hooks,
                     dt,
                     linear_slop,
                 )
@@ -98,6 +99,7 @@ impl CCDSolver {
                     colliders,
                     CcdTargets::FullBvh(bvh),
                     dispatcher,
+                    hooks,
                     dt,
                     linear_slop,
                 )
@@ -139,12 +141,8 @@ impl CCDSolver {
                 let next_pos12 = next_pose(co1).inv_mul(&next_pose(co2));
 
                 let dispatcher = narrow_phase.query_dispatcher();
-                let intersect_before = dispatcher
-                    .intersection_test(&prev_pos12, co1.shape.as_ref(), co2.shape.as_ref())
-                    .is_ok_and(|hit| hit.intersecting);
-                let intersect_after = dispatcher
-                    .intersection_test(&next_pos12, co1.shape.as_ref(), co2.shape.as_ref())
-                    .is_ok_and(|hit| hit.intersecting);
+                let intersect_before = co1.shape.intersects(&co2.shape, &prev_pos12, dispatcher);
+                let intersect_after = co1.shape.intersects(&co2.shape, &next_pos12, dispatcher);
 
                 if !intersect_before
                     && !intersect_after

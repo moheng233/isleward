@@ -2,7 +2,7 @@ use super::{
     ContactDiagnostic,
     articulation::{Articulation, Command, Joint},
 };
-use crate::{Body, Collider, Mass, Pose};
+use crate::{BodyGeometry, BodyOf, Collider, Mass, Pose};
 use glam::DVec3;
 use std::sync::Arc;
 
@@ -14,12 +14,15 @@ pub struct Mount {
     pub limits: Option<[f64; 2]>,
 }
 
+pub type Link = LinkOf<Arc<[Collider]>>;
+pub type TreeLink = LinkOf<crate::broad_phase::LocalTree>;
+
 #[derive(Clone)]
-pub struct Link {
+pub struct LinkOf<G> {
     pub id: u64,
     pub rest: Pose,
     pub mass: Mass,
-    pub colliders: Arc<[Collider]>,
+    pub colliders: G,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,9 +70,9 @@ pub struct Energy {
 }
 
 #[derive(Debug)]
-pub struct Step {
+pub struct Step<G = Arc<[Collider]>> {
     pub state: State,
-    pub member: Body,
+    pub member: BodyOf<G>,
     pub motor_impulse: f64,
     pub energy: Energy,
     pub stop: Option<Stop>,
@@ -88,8 +91,8 @@ pub enum Error {
     UnsafeStep,
 }
 
-pub struct Revolute {
-    rig: Articulation,
+pub struct Revolute<G = Arc<[Collider]>> {
+    rig: Articulation<G>,
     member: u64,
     inertia: f64,
 }
@@ -107,8 +110,8 @@ pub(super) fn positive_work(start: f64, end: f64) -> f64 {
     }
 }
 
-impl Revolute {
-    pub fn new(mount: Mount, link: Link, motor: Motor) -> Result<Self, Error> {
+impl<G: BodyGeometry> Revolute<G> {
+    pub fn new(mount: Mount, link: LinkOf<G>, motor: Motor) -> Result<Self, Error> {
         let (_, inertia) = Self::validate(mount, &link, motor)?;
         let member = link.id;
         let rig = Articulation::new(mount.base_id, vec![Joint { mount, link, motor }])?;
@@ -119,7 +122,11 @@ impl Revolute {
         })
     }
 
-    pub(super) fn validate(mount: Mount, link: &Link, motor: Motor) -> Result<(DVec3, f64), Error> {
+    pub(super) fn validate(
+        mount: Mount,
+        link: &LinkOf<G>,
+        motor: Motor,
+    ) -> Result<(DVec3, f64), Error> {
         if !mount.axis.is_normalized()
             || !mount.pivot.is_finite()
             || mount
@@ -160,11 +167,11 @@ impl Revolute {
 
     pub fn step(
         &mut self,
-        base: &Body,
+        base: &BodyOf<G>,
         state: State,
         gravity: DVec3,
         input: Drive,
-    ) -> Result<Step, Error> {
+    ) -> Result<Step<G>, Error> {
         let command = Command {
             id: self.member,
             state,

@@ -1,4 +1,6 @@
-use crate::{Body, Collider, Pose, broad_phase::BroadPhase};
+#[cfg(test)]
+use crate::Body;
+use crate::{BodyGeometry, BodyOf, Collider, Pose, broad_phase::BroadPhase};
 use glam::DVec3;
 
 pub mod articulation;
@@ -10,7 +12,9 @@ pub mod small_steps;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use simulation::{leaf, pose};
+pub(crate) use simulation::leaf;
+#[cfg(test)]
+pub(crate) use simulation::pose;
 use small_steps::SmallSteps;
 
 const FRICTION: f64 = 0.65;
@@ -114,7 +118,7 @@ fn valid_dynamic_mass(mass: crate::Mass) -> bool {
         && i.inverse().is_finite()
 }
 
-fn validate_step(bodies: &[Body], dt: f64) -> Result<(), String> {
+fn validate_step<G>(bodies: &[BodyOf<G>], dt: f64) -> Result<(), String> {
     if !dt.is_finite() || dt < 0. {
         return Err("invalid physics step duration".into());
     }
@@ -137,13 +141,13 @@ fn validate_step(bodies: &[Body], dt: f64) -> Result<(), String> {
 }
 
 pub fn step_with_diagnostics(
-    bodies: &mut [Body],
+    bodies: &mut [BodyOf<impl BodyGeometry>],
     dt: f64,
 ) -> Result<Vec<ContactDiagnostic>, String> {
     BroadPhase::default().step_with_diagnostics(bodies, dt)
 }
 
-pub fn step(bodies: &mut [Body], dt: f64) -> Result<(), String> {
+pub fn step(bodies: &mut [BodyOf<impl BodyGeometry>], dt: f64) -> Result<(), String> {
     BroadPhase::default().step(bodies, dt)
 }
 
@@ -161,13 +165,17 @@ impl BroadPhase {
             .keep_awake(id);
     }
 
-    pub fn step(&mut self, bodies: &mut [Body], dt: f64) -> Result<(), String> {
+    pub fn step(
+        &mut self,
+        bodies: &mut [BodyOf<impl BodyGeometry>],
+        dt: f64,
+    ) -> Result<(), String> {
         self.with_solver(|solver, broad| solver.step(broad, bodies, dt))
     }
 
     pub fn step_with_diagnostics(
         &mut self,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         dt: f64,
     ) -> Result<Vec<ContactDiagnostic>, String> {
         self.with_solver(|solver, broad| {
@@ -178,7 +186,7 @@ impl BroadPhase {
 
     pub fn step_with_contact_debug(
         &mut self,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         dt: f64,
     ) -> Result<ContactStep, String> {
         self.with_solver(|solver, broad| {
@@ -189,7 +197,7 @@ impl BroadPhase {
 
     pub fn step_with_convergence(
         &mut self,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         dt: f64,
     ) -> Result<Vec<SolveDiagnostic>, String> {
         let mut report = Vec::new();

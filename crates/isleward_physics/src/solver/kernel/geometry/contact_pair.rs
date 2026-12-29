@@ -1,5 +1,6 @@
 // Adapted by Isleward from Rapier b0f27467, src/geometry/contact_pair.rs (Apache-2.0, see LICENSE-RAPIER).
 use super::CollisionEvent;
+use crate::geometry::contact::{Exclusion, RowKey};
 
 use crate::solver::kernel::dynamics::{RigidBodyHandle, RigidBodySet};
 use crate::solver::kernel::geometry::CollisionEventFlags;
@@ -170,11 +171,19 @@ impl Manifolds {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct DerivedRows {
+    pub keys: Vec<RowKey>,
+    pub starts: Vec<usize>,
+    pub mask: Option<Exclusion>,
+}
+
 #[derive(Clone)]
 pub struct RigidPairContacts {
     pub(super) manifolds: Manifolds,
     pub(super) solver_clusters: Manifolds,
     pub(super) solver_clusters_prev: Manifolds,
+    pub(super) derived: Option<Box<DerivedRows>>,
 
     pub(crate) solver_color: u8,
 
@@ -189,6 +198,7 @@ impl RigidPairContacts {
             manifolds: Manifolds::default(),
             solver_clusters: Manifolds::default(),
             solver_clusters_prev: Manifolds::default(),
+            derived: None,
             solver_color: SOLVER_COLOR_UNCOLORED,
             solver_color_bodies: [u32::MAX; 2],
             workspace: None,
@@ -197,7 +207,7 @@ impl RigidPairContacts {
     }
 
     fn active(&self) -> &Manifolds {
-        if self.solver_clusters.0.is_empty() {
+        if self.derived.is_none() && self.solver_clusters.0.is_empty() {
             &self.manifolds
         } else {
             &self.solver_clusters
@@ -213,7 +223,7 @@ impl RigidPairContacts {
     }
 
     pub(crate) fn solver_manifolds_mut(&mut self) -> &mut [ContactManifold] {
-        if self.solver_clusters.0.is_empty() {
+        if self.derived.is_none() && self.solver_clusters.0.is_empty() {
             self.manifolds.as_mut_slice()
         } else {
             self.solver_clusters.as_mut_slice()
@@ -224,6 +234,7 @@ impl RigidPairContacts {
         self.manifolds.clear();
         self.solver_clusters.clear();
         self.solver_clusters_prev.clear();
+        self.derived = None;
         self.workspace = None;
         self.recycle_state = None;
     }
@@ -291,12 +302,19 @@ impl ContactPair {
         self.contacts.solver_color = SOLVER_COLOR_UNCOLORED;
         self.contacts.solver_color_bodies = [u32::MAX; 2];
     }
-    pub fn manifolds(&self) -> &[ContactManifold] {
-        self.contacts.manifolds.as_slice()
-    }
-
     pub fn solver_manifolds(&self) -> &[ContactManifold] {
         self.contacts.solver_manifolds()
+    }
+
+    pub(crate) fn raw_leaves(&self, ordinal: usize, point: usize) -> [usize; 2] {
+        if let Some(rows) = &self.contacts.derived {
+            return rows.keys[rows.starts[ordinal] + point]
+                .site
+                .raw
+                .map(|raw| raw.0);
+        }
+        let m = &self.solver_manifolds()[ordinal];
+        [m.subshape1 as usize, m.subshape2 as usize]
     }
 
     // Single-threaded solver path.
@@ -349,25 +367,15 @@ impl ContactPair {
 
     #[profiling::function]
     pub fn find_deepest_contact(&self) -> Option<(&ContactManifold, &Contact)> {
-        let mut deepest = None;
-
-        for m2 in self.manifolds() {
-            let deepest_candidate = m2.find_deepest_contact();
-
-            deepest = match (deepest, deepest_candidate) {
-                (_, None) => deepest,
-                (None, Some(c2)) => Some((m2, c2)),
-                (Some((m1, c1)), Some(c2)) => {
-                    if c1.dist <= c2.dist {
-                        Some((m1, c1))
-                    } else {
-                        Some((m2, c2))
-                    }
-                }
-            }
-        }
-
-        deepest
+        self.solver_manifolds()
+            .iter()
+            .flat_map(|m| {
+                m.data
+                    .solver_contacts
+                    .iter()
+                    .map(move |row| (m, &m.points[row.contact_indices()[0] as usize]))
+            })
+            .min_by(|a, b| a.1.dist.total_cmp(&b.1.dist))
     }
 
     pub(crate) fn emit_start_event(
@@ -600,6 +608,13 @@ pub trait ContactManifoldExt {
 
 impl ContactManifoldExt for ContactManifold {
     fn total_impulse(&self) -> Real {
-        self.points.iter().map(|pt| pt.data.impulse).sum()
+        if !self.data.graph_pos.is_some() {
+            return 0.;
+        }
+        self.data
+            .solver_contacts
+            .iter()
+            .map(|row| self.points[row.contact_indices()[0] as usize].data.impulse)
+            .sum()
     }
 }

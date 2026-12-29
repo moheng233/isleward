@@ -1,0 +1,198 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug)]
+enum Deck {
+    Whole,
+    Tiles,
+    Uneven,
+}
+
+fn plate(style: Deck, velocity: DVec3, free: bool) -> Body {
+    let lo = DVec3::new(-40., -40., -0.5);
+    let hi = DVec3::new(40., 40., 0.);
+    let mut deck = floor([Collider::cuboid(lo, hi)]);
+    if !matches!(style, Deck::Whole) {
+        let mut tiles = Vec::with_capacity(400);
+        for x in -10..10 {
+            for y in -10..10 {
+                let z = if matches!(style, Deck::Uneven) && (x + y) % 2 != 0 {
+                    -0.75
+                } else {
+                    -0.5
+                };
+                let (x, y) = (4. * f64::from(x), 4. * f64::from(y));
+                tiles.push(brick([x, y, z], [x + 4., y + 4., 0.]));
+            }
+        }
+        deck.colliders = tiles.into();
+    }
+    deck.mass = Mass::cuboid(lo, hi, 640_000.);
+    deck.prescribed = !free;
+    deck.linear = velocity;
+    deck
+}
+
+fn ballast(split: bool, velocity: DVec3) -> Body {
+    let half = DVec3::new(0.5, 0.375, 0.375);
+    let mut load = cargo(half, DVec3::new(1.875, -0.5, 0.));
+    load.mass = Mass::cuboid(-half, half, 420.).combined(Mass::cuboid(
+        DVec3::new(-0.125, -0.375, -0.125),
+        DVec3::new(0.125, -0.25, 0.25),
+        16.,
+    ));
+    if split {
+        load.colliders = [
+            brick([-0.5, -0.375, -0.375], [0., 0., 0.375]),
+            brick([0., -0.375, -0.375], [0.5, 0., 0.375]),
+            brick([-0.5, 0., -0.375], [0., 0.375, 0.375]),
+            brick([0., 0., -0.375], [0.5, 0.375, 0.375]),
+        ]
+        .into();
+    }
+    load.pose.rotation = DQuat::from_rotation_z(0.17);
+    load.linear = velocity + 16. * Y;
+    load
+}
+
+fn on_footprint(leaf: &Collider, local: DVec3) -> bool {
+    (leaf.min.x - EPS..=leaf.max.x + EPS).contains(&local.x)
+        && (leaf.min.y - EPS..=leaf.max.y + EPS).contains(&local.y)
+}
+
+fn verify_slide(scene: &[Body], audit: &StepAudit, warm: bool) {
+    for s in &audit.substeps {
+        let pose = |id| s.before.iter().find(|b| b.id == id).unwrap().pose;
+        for row in &s.rows {
+            let n = normal_from(row, 1);
+            let p = row.net.point;
+            let face = pose(1);
+            assert!(n.distance(face.rotation * Z) < 1e-7, "side impact: {row:?}");
+            let offset = face.local(p).z / n.dot(face.rotation * Z) * n;
+            for (id, anchor) in [(1, p - offset), (2, p + offset)] {
+                let piece = &by_id(scene, id).colliders[row.leaves[side(row, id)]];
+                let local = pose(id).local(anchor);
+                assert!(
+                    on_footprint(piece, local),
+                    "id={id} local={local:?} {piece:?}: {row:?}"
+                );
+            }
+            if !warm {
+                assert_eq!((row.seed_normal, row.seed_friction), (0., ZERO));
+            }
+        }
+    }
+}
+
+fn slide(velocity: DVec3, free: bool) {
+    for warm in [false, true] {
+        for reverse in [false, true] {
+            let mut reference = [plate(Deck::Whole, velocity, free), ballast(false, velocity)];
+            if reverse {
+                reference.reverse();
+            }
+            let mut control = Run::with_warm_start(warm);
+            let trace = std::array::from_fn::<_, 3, _>(|_| {
+                let audit = control.step(&mut reference);
+                verify_slide(&reference, &audit, warm);
+                reference.clone()
+            });
+            for (style, split) in [
+                (Deck::Tiles, true),
+                (Deck::Whole, true),
+                (Deck::Tiles, false),
+                (Deck::Uneven, false),
+                (Deck::Uneven, true),
+            ] {
+                let mut pair = [plate(style, velocity, free), ballast(split, velocity)];
+                if reverse {
+                    pair.reverse();
+                    for b in &mut pair {
+                        Arc::make_mut(&mut b.colliders).reverse();
+                    }
+                }
+                let mut run = Run::with_warm_start(warm);
+                for (tick, expected) in trace.iter().enumerate() {
+                    let audit = run.step(&mut pair);
+                    verify_slide(&pair, &audit, warm);
+                    for (a, b) in pair.iter().zip(expected) {
+                        let delta = a.pose.rotation * b.pose.rotation.conjugate();
+                        assert!(
+                            a.pose.translation.abs_diff_eq(b.pose.translation, 1e-7)
+                                && delta.xyz().length() * 2. < 1e-7
+                                && a.linear.abs_diff_eq(b.linear, 1e-7)
+                                && a.angular.abs_diff_eq(b.angular, 1e-7)
+                                && a.sleeping == b.sleeping,
+                            "{style:?} split={split} warm={warm} reversed={reverse} tick={tick} id={} delta x={:?} v={:?} w={:?}",
+                            a.id,
+                            a.pose.translation - b.pose.translation,
+                            a.linear - b.linear,
+                            a.angular - b.angular
+                        );
+                    }
+                }
+                let (a, b) = (by_id(&pair, 1), by_id(&pair, 2));
+                assert!(a.pose.local(b.center()).y > 0. && (b.linear - a.linear).y > 15.);
+            }
+        }
+    }
+}
+
+#[test]
+fn split_cargo_crosses_a_fixed_deck_like_a_solid_box() {
+    slide(ZERO, false);
+}
+
+#[test]
+fn split_cargo_crosses_a_moving_deck_like_a_solid_box() {
+    slide(DVec3::new(-9., 4., 6.), false);
+}
+
+#[test]
+fn free_deck_and_cargo_keep_the_same_recoil_across_seams() {
+    slide(DVec3::new(2., -3., 0.), true);
+}
+
+fn crossing(gap: f64) -> [Body; 2] {
+    let deck = floor([
+        brick([-1., -1., -0.25], [1., -gap, 0.]),
+        brick([-1., gap, -0.5], [1., 1., 0.]),
+    ]);
+    let mut load = cargo(DVec3::new(0.03125, 0.0078125, 0.00390625), -0.03125 * Y);
+    load.linear = 16. * Y;
+    [deck, load]
+}
+
+#[test]
+fn no_riser_takes_no_distance_from_a_force_free_slide() {
+    let [deck, mut load] = crossing(0.);
+    load.gravity = ZERO;
+    for shape in [
+        floor([brick([-1., -1., -0.25], [1., 1., 0.])]),
+        floor([
+            brick([-1., -1., -0.25], [1., 0., 0.]),
+            brick([-1., 0., -0.25], [1., 1., 0.]),
+        ]),
+        deck,
+    ] {
+        orders([shape, load.clone()], |mut scene| {
+            let audit = Run::default().step(&mut scene);
+            for s in &audit.substeps {
+                let m = s.before.iter().find(|m| m.id == 2).unwrap();
+                let expected = load.center() + s.time * load.linear;
+                assert!(
+                    m.center.distance(expected) <= CCD_RESERVE_M,
+                    "t={} expected={expected:?} actual={m:?}",
+                    s.time
+                );
+                assert!(m.linear.distance(load.linear) < EPS && m.angular.length() < EPS);
+                assert!(
+                    s.rows
+                        .iter()
+                        .all(|r| r.net.normal_impulse <= REPORT_IMPULSE_NS)
+                );
+            }
+            let end = by_id(&scene, 2);
+            assert!(end.center().distance(load.center() + DT * load.linear) <= CCD_RESERVE_M);
+        });
+    }
+}

@@ -1,8 +1,15 @@
-use super::{HEIGHT, RADIUS};
+use super::{
+    CONTACT_MARGIN, HEIGHT, RADIUS, SUPPORT_GAP, SUPPORT_SEPARATION_SPEED, Support, WALKABLE,
+    capsule,
+};
 use crate::{
-    Collider, Pose,
-    broad_phase::{Aabb, LocalTree},
-    geometry::distance::{Convex, FACE_ROUNDOFF_M, Nearest},
+    BodyGeometry, BodyOf, Collider, Pose,
+    broad_phase::LocalTree,
+    geometry::{
+        boundary::{Raw, View},
+        distance::{Convex, Nearest},
+        patch::visible,
+    },
 };
 use glam::DVec3;
 
@@ -30,31 +37,55 @@ pub(super) fn surface_contact(
     index: usize,
     margin: f64,
 ) -> Option<Contact> {
-    let leaves = tree.colliders();
-    let hit = local_contact(feet, pose, &leaves[index], margin)?;
-    if leaves.len() > 1 && hit.depth < RADIUS {
-        let p = hit.point;
-        let query = Aabb { min: p, max: p }.expanded(FACE_ROUNDOFF_M);
-        // 若同点邻片存在正向支撑，沿凸片内线段就能缩短轴距；该棱不是并集的局部最近点。
-        if tree.any(query, |j| j != index && occludes(&leaves[j], p, hit.normal)) {
-            return None;
-        }
-    }
-    Some(hit.world(pose))
+    let side = View::Tree(tree);
+    let raw = Raw(index);
+    let hit = local_contact(feet, pose, side.raw(raw), margin)?;
+    visible(&side, raw, hit.point, hit.normal).then(|| hit.world(pose))
 }
 
-fn occludes(c: &Collider, p: DVec3, n: DVec3) -> bool {
-    if let Some(h) = &c.hull {
-        return h.vertices.iter().any(|v| (*v - p).dot(n) > FACE_ROUNDOFF_M)
-            && h.normals.iter().all(|&axis| {
-                h.vertices
-                    .iter()
-                    .any(|v| (p - *v).dot(axis) <= FACE_ROUNDOFF_M)
-            });
+pub(super) fn support_contact(
+    feet: DVec3,
+    velocity: DVec3,
+    body: &BodyOf<impl BodyGeometry>,
+    tree: &LocalTree,
+    previous: Support,
+) -> Option<Support> {
+    if previous.body != body.id {
+        return None;
     }
-    let far = DVec3::select(n.cmpgt(DVec3::ZERO), c.max, c.min);
-    (p - p.clamp(c.min, c.max)).abs().max_element() <= FACE_ROUNDOFF_M
-        && (far - p).dot(n) > FACE_ROUNDOFF_M
+    let view = View::Tree(tree);
+    let pose = body.pose;
+    let mut best: Option<(Contact, bool)> = None;
+    view.visit_raw(capsule(feet, pose, SUPPORT_GAP), |raw, leaf| {
+        let Some(hit) = local_contact(feet, pose, leaf, SUPPORT_GAP) else {
+            return false;
+        };
+        let normal = pose.rotation * hit.normal;
+        if normal.z < WALKABLE
+            || (velocity - body.velocity_at(pose.point(hit.point))).dot(normal)
+                > SUPPORT_SEPARATION_SPEED
+            || !visible(&view, raw, hit.point, hit.normal)
+        {
+            return false;
+        }
+        let same = hit.point.abs_diff_eq(previous.point, CONTACT_MARGIN)
+            && hit.normal.abs_diff_eq(previous.normal, CONTACT_MARGIN)
+            && visible(&view, raw, previous.point, previous.normal);
+        if !same && hit.depth < -CONTACT_MARGIN {
+            return false;
+        }
+        if best.is_none_or(|(old, kept)| {
+            hit.depth > old.depth || (hit.depth == old.depth && same && !kept)
+        }) {
+            best = Some((hit, same));
+        }
+        false
+    });
+    best.map(|(hit, _)| Support {
+        body: body.id,
+        point: hit.point,
+        normal: hit.normal,
+    })
 }
 
 pub(super) fn contact(
@@ -108,4 +139,51 @@ fn from_points(p: DVec3, q: DVec3, reach: f64) -> Option<Contact> {
         point: q,
         depth: RADIUS - distance,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Body, Mass};
+    use std::sync::Arc;
+
+    #[test]
+    fn replacement_support_reanchors_and_uses_the_velocity_of_the_new_point() {
+        let mut body = Body {
+            id: 7,
+            pose: Pose::IDENTITY,
+            linear: DVec3::ZERO,
+            angular: DVec3::Y,
+            mass: Mass::default(),
+            colliders: Arc::from([Collider::cuboid(
+                DVec3::new(0.5, -1., -0.1),
+                DVec3::new(1.5, 1., 0.),
+            )]),
+            prescribed: true,
+            sleeping: false,
+            gravity: DVec3::ZERO,
+        };
+        let tree = LocalTree::new(body.colliders.clone());
+        let old = Support {
+            body: body.id,
+            point: -DVec3::X,
+            normal: DVec3::Z,
+        };
+        let feet = DVec3::X;
+        assert!(support_contact(feet, DVec3::ZERO, &body, &tree, old).is_none());
+        body.angular = -body.angular;
+        let current = support_contact(feet, DVec3::ZERO, &body, &tree, old).unwrap();
+        assert_eq!(current.point, feet);
+        assert_eq!(current.normal, DVec3::Z);
+        assert!(
+            support_contact(
+                feet + DVec3::Z * (SUPPORT_GAP * 0.5),
+                DVec3::ZERO,
+                &body,
+                &tree,
+                old
+            )
+            .is_none()
+        );
+    }
 }

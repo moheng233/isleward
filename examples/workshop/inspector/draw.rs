@@ -16,11 +16,8 @@ fn ready(scene: &RenderScene, s: &SpatialSnapshot) -> bool {
 
 fn near(s: &SpatialSnapshot, position: DVec3) -> bool {
     let point = s.pose.local(position);
-    s.debug_body().is_some_and(|body| {
-        body.raw
-            .iter()
-            .any(|c| point.distance_squared(point.clamp(c.min, c.max)) <= 16. * 16.)
-    })
+    s.debug_body_state()
+        .is_some_and(|body| body.near_raw_bounds(point, 16.))
 }
 
 fn geometry(
@@ -30,12 +27,14 @@ fn geometry(
     o: Options,
     selected: bool,
 ) {
-    let Some(body) = s.debug_body() else { return };
+    let Some(body) = s.debug_body_state() else {
+        return;
+    };
     let Some(vp) = camera.view_projection() else {
         return;
     };
     let eye = s.pose.local(camera.position);
-    let color = if body.prescribed {
+    let color = if body.prescribed() {
         CYAN
     } else if s.sleeping {
         [0.4, 0.63, 0.85, 1.]
@@ -65,7 +64,7 @@ fn geometry(
         let width = if faint {
             ink = [0.75, 0.87, 1., 0.33];
             1.1
-        } else if selected && !body.prescribed {
+        } else if selected && !body.prescribed() {
             2.4
         } else {
             ink[3] = if selected { 0.82 } else { 0.58 };
@@ -92,6 +91,7 @@ fn geometry(
         }
     };
     if o.geometry != Geometry::Solved {
+        let body = body.with_raw();
         for (i, c) in body.raw.iter().enumerate() {
             if draw.is_full() {
                 return;
@@ -144,9 +144,10 @@ fn character(
             draw.marker(point, Marker::Dot, TEAL, 9.);
             draw.arrow(point, point + normal * 0.34, TEAL, 2.5);
             if let Some(s) = world.states.iter().find(|s| s.id == id)
-                && let Some(body) = s.debug_body()
+                && let Some(body) = s.debug_body_state()
             {
-                relative = Some(player.velocity - s.linear - s.angular.cross(point - body.center));
+                relative =
+                    Some(player.velocity - s.linear - s.angular.cross(point - body.center()));
             }
         } else {
             stand = "等待发布".into();
@@ -233,16 +234,16 @@ fn balance(
     let bodies: Vec<_> = states
         .iter()
         .filter_map(|s| {
-            let b = s.debug_body()?;
+            let b = s.debug_body_state()?;
             Some(support::Body {
                 id: s.id.get(),
-                mass: b.mass,
-                center: b.center,
+                mass: b.mass(),
+                center: b.center(),
                 linear: s.linear,
                 angular: s.angular,
-                gravity: b.gravity,
+                gravity: b.gravity(),
                 gripped: s.grip.is_some(),
-                prescribed: b.prescribed,
+                prescribed: b.prescribed(),
             })
         })
         .collect();
@@ -485,17 +486,17 @@ impl Workshop {
                 .states
                 .iter()
                 .find(|s| selected(s.id))
-                .and_then(|s| s.debug_body())
+                .and_then(|s| s.debug_body_state())
         {
             d.details
-                .push(("实体质量", format!("{:.2} kg", b.mass), GOLD));
+                .push(("实体质量", format!("{:.2} kg", b.mass()), GOLD));
         }
         for s in &visible {
             if o.has(Layer::Center)
-                && let Some(b) = s.debug_body()
+                && let Some(b) = s.debug_body_state()
             {
                 draw.marker(
-                    b.center,
+                    b.center(),
                     Marker::Center,
                     GOLD,
                     if selected(s.id) { 22. } else { 15. },

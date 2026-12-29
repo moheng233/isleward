@@ -381,7 +381,7 @@ fn reordering_does_not_rebuild_and_same_id_replacement_is_not_an_alias() {
         }]
     );
     assert_eq!(phase.stats().local_builds, 1);
-    assert!(phase.pairs(&[], DT).is_empty());
+    assert!(phase.pairs(&[] as &[Body], DT).is_empty());
     assert_eq!(phase.stats().removals, 3);
     assert_eq!(phase.pairs(&bodies, 0.).len(), 1);
     assert_eq!(phase.stats().inserts, 3);

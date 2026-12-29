@@ -1,11 +1,13 @@
 use super::super::{Kick, angular_momentum};
-use super::{AxisStep, Body, ContactDiagnostic, DT, Error, GroupStep, Limit, Load, RootStep};
-use crate::precision::OVERLAP_M;
+use super::{
+    AxisStep, BodyGeometry, BodyOf, ContactDiagnostic, DT, Error, GroupStep, Limit, Load, RootStep,
+};
+use crate::geometry::contact::Exclusion;
 use crate::solver::{
     articulation::{Command, MountInterface, Node},
     kernel as r,
     revolute::{Motor, Mount, State, positive_work},
-    simulation::{JointDriver, quat, rotation, vec3, vector},
+    simulation::{JointDriver, MountFilter, quat, rotation, vec3, vector},
 };
 use glam::{DQuat, DVec3};
 use std::{
@@ -15,11 +17,11 @@ use std::{
 
 const AXIS: r::JointAxis = r::JointAxis::AngX;
 
-struct Part {
+struct Part<G> {
     root: usize,
     interface: Option<(usize, MountInterface)>,
     handle: r::RigidBodyHandle,
-    before: Body,
+    before: BodyOf<G>,
     origin: DVec3,
     reaction: Load,
     external: Load,
@@ -44,22 +46,34 @@ struct Axis {
     braking: f64,
 }
 
-#[derive(Default)]
-pub(super) struct Driver {
+pub(super) struct Driver<G> {
     pub(super) index: BTreeMap<u64, usize>,
     pub(super) remounts: BTreeMap<u64, f64>,
     pub(super) error: Option<Error>,
-    parts: Vec<Part>,
+    parts: Vec<Part<G>>,
     axes: Vec<Axis>,
     time: f64,
     impact: f64,
     limits: Vec<Limit>,
 }
 
-impl Driver {
+impl<G: BodyGeometry> Driver<G> {
+    pub(super) fn new() -> Self {
+        Self {
+            index: BTreeMap::new(),
+            remounts: BTreeMap::new(),
+            error: None,
+            parts: Vec::new(),
+            axes: Vec::new(),
+            time: 0.,
+            impact: 0.,
+            limits: Vec::new(),
+        }
+    }
+
     pub(super) fn add_body(
         &mut self,
-        b: &Body,
+        b: &BodyOf<G>,
         root: usize,
         kick: Option<&Kick>,
     ) -> Result<(), Error> {
@@ -85,7 +99,7 @@ impl Driver {
         Ok(())
     }
 
-    pub(super) fn add_joint(&mut self, node: &Node, cmd: Command, root: usize) {
+    pub(super) fn add_joint(&mut self, node: &Node<G>, cmd: Command, root: usize) {
         let parent = root + node.parent;
         let child = self.index[&cmd.id];
         self.parts[child].interface = node.interface.map(|interface| (parent, interface));
@@ -149,10 +163,13 @@ impl Driver {
 
     pub(super) fn finish(
         &mut self,
-        bodies: &[Body],
+        bodies: &[BodyOf<G>],
         contacts: Vec<ContactDiagnostic>,
         attached: usize,
-    ) -> Result<GroupStep, Error> {
+    ) -> Result<GroupStep<G>, Error> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
         let mut out = GroupStep {
             contacts,
             limits: std::mem::take(&mut self.limits),
@@ -264,10 +281,10 @@ impl Axis {
         }
     }
 
-    fn observe(
+    fn observe<G>(
         &mut self,
         world: &r::State,
-        parts: &mut [Part],
+        parts: &mut [Part<G>],
         time: f64,
         dt: f64,
     ) -> Option<Limit> {
@@ -328,46 +345,26 @@ impl Axis {
     }
 }
 
-impl r::PhysicsHooks for Driver {
-    fn modify_solver_contacts(&self, context: &mut r::ContactModificationContext<'_>) {
-        let [a, b] = context.slots;
-        // 装配序中父体总在子体之前，接触流形的两侧顺序则不固定。
+impl<G: BodyGeometry> r::PhysicsHooks for Driver<G> {
+    fn exclusion(&self, [a, b]: [usize; 2]) -> Option<Exclusion> {
         let child = &self.parts[a.max(b)];
-        let Some((parent, interface)) = child.interface else {
-            return;
-        };
-        let [housing, head] = if a < b {
-            context.subshapes
-        } else {
-            [context.subshapes[1], context.subshapes[0]]
-        };
-        if a.min(b) != parent || housing as usize != interface.housing {
-            return;
-        }
-        let leaf = &child.before.colliders[head as usize];
-        let region = interface.head;
-        if leaf.max.cmple(region.min).any() || leaf.min.cmpge(region.max).any() {
-            return;
-        }
-        // 转盘与加装体素可能合并为同一凸块，按子形状局部锚点保留接口以外的接触。
-        let center = (leaf.min + leaf.max) * 0.5;
-        let region = region.expanded(OVERLAP_M);
-        context.solver_contacts.retain(|c| {
-            let point = &context.points[c.contact_indices()[0] as usize];
-            let local = center
-                + vec3(if a < b {
-                    point.local_p2
-                } else {
-                    point.local_p1
-                });
-            local.cmplt(region.min).any() || local.cmpgt(region.max).any()
-        });
+        let (parent, interface) = child.interface?;
+        (a.min(b) == parent).then_some(Exclusion {
+            parent: usize::from(a != parent),
+            housing: interface.housing,
+            head_local: interface.head,
+        })
     }
 }
 
-impl JointDriver for Driver {
-    fn filters_contacts(&self, slot: usize) -> bool {
-        self.parts[slot].interface.is_some()
+impl<G: BodyGeometry> JointDriver for Driver<G> {
+    fn mount_filter(&self, slot: usize) -> Option<MountFilter> {
+        let (parent, interface) = self.parts[slot].interface?;
+        Some(MountFilter {
+            parent: self.parts[parent].before.id,
+            housing: interface.housing,
+            head: interface.head,
+        })
     }
 
     fn prepare(

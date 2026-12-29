@@ -1,48 +1,239 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use glam::{DMat3, DVec3, IVec3, Mat3, Vec3};
-use voxel::{ModelVersion, SHAPE_TEMPLATES, Shape, Symbol, TemplateTriangle, geometry_frame};
+use voxel::{
+    BLOCK_SIZE, ModelVersion, SHAPE_TEMPLATES, Shape, Symbol, TemplateTriangle, geometry_frame,
+};
 
 use crate::{
     CELL, Collider, Hull, Mass,
-    broad_phase::{BlockTree, LocalTree},
+    broad_phase::{Aabb, BlockTree, LocalTree},
 };
 
+pub mod boundary;
+pub(crate) mod contact;
+pub(crate) mod convex;
 pub(crate) mod distance;
+pub(crate) mod patch;
 mod plane;
+pub(crate) mod storage;
 pub(crate) mod surface;
 use plane::GridPlane;
+use storage::{Pages, Summary};
 
 #[derive(Clone)]
 pub struct Geometry {
-    mass: Mass,
-    colliders: Arc<[Collider]>,
-    local: OnceLock<LocalTree>,
-    blocks: HashMap<IVec3, Arc<BlockGeometry>>,
+    blocks: Blocks,
+    columns: Columns,
+    boxes: surface::BoxRuns,
+    local: Arc<OnceLock<LocalTree>>,
     source: Option<Arc<ModelVersion>>,
-    source_version: u64,
     densities: [f64; 256],
 }
 
 impl Default for Geometry {
     fn default() -> Self {
         Self {
-            mass: Mass::default(),
-            colliders: Arc::default(),
-            local: OnceLock::new(),
-            blocks: HashMap::new(),
+            blocks: Blocks::default(),
+            columns: Columns::default(),
+            boxes: surface::BoxRuns::default(),
+            local: Arc::default(),
             source: None,
-            source_version: 0,
             densities: [0.0; 256],
         }
     }
 }
 
-struct BlockGeometry {
+pub(crate) struct BlockGeometry {
+    pub(crate) colliders: Vec<Collider>,
+    pieces: Vec<u8>,
+    pub(crate) tree: OnceLock<BlockTree>,
+}
+
+impl BlockGeometry {
+    fn bounds(&self) -> Aabb {
+        self.tree
+            .get_or_init(|| BlockTree::new(&self.colliders))
+            .bounds(&self.colliders)
+    }
+}
+
+pub(crate) type Blocks = Pages<12, Arc<BlockGeometry>, BlockSummary>;
+pub(crate) type BlockCursor<'a> = storage::Cursor<'a, 12, Arc<BlockGeometry>, BlockSummary>;
+
+pub(crate) struct BlockSummary {
     mass: Mass,
-    colliders: Vec<Collider>,
-    tree: OnceLock<BlockTree>,
+    boxes_only: bool,
+    seams: [[u8; 2]; 2],
+    pub(crate) leaves: usize,
+    pub(crate) bounds: Aabb,
+}
+
+impl BlockSummary {
+    fn new(position: IVec3, block: &BlockGeometry, mass: Mass) -> Self {
+        let bounds = block.bounds();
+        let span = CELL * BLOCK_SIZE as f64;
+        // 块内任一叶贴缝，块界必触及该面。缝号模 8 的冲突只会多走精确回退。
+        let seams = [1, 2].map(|w| {
+            let i = position[w];
+            let lo = f64::from(i) * span;
+            [
+                u8::from(bounds.min[w] <= lo).rotate_left(i as u32),
+                u8::from(bounds.max[w] >= lo + span).rotate_left((i + 1) as u32),
+            ]
+        });
+        Self {
+            mass,
+            boxes_only: block.colliders.iter().all(|c| c.hull.is_none()),
+            seams,
+            leaves: block.colliders.len(),
+            bounds,
+        }
+    }
+}
+
+impl Summary for BlockSummary {
+    fn join(left: &Self, right: &Self) -> Self {
+        Self {
+            mass: left.mass.combined(right.mass),
+            boxes_only: left.boxes_only && right.boxes_only,
+            seams: std::array::from_fn(|axis| {
+                let [a, b] = left.seams[axis];
+                let [c, d] = right.seams[axis];
+                [a | c, b | d]
+            }),
+            leaves: left.leaves + right.leaves,
+            bounds: left.bounds.union(right.bounds),
+        }
+    }
+
+    fn weight(&self) -> usize {
+        self.leaves
+    }
+}
+
+// collider_order 的前两项相等时，同一 Z 块内的整个连续段才不会与远块交错。
+fn column_key(c: &Collider) -> [u8; 20] {
+    let ordered = |v: f64| {
+        let bits = v.to_bits();
+        if v.is_sign_negative() {
+            !bits
+        } else {
+            bits ^ (1 << 63)
+        }
+    };
+    let z = (c.min.z / (voxel::BLOCK_SIZE as f64 * CELL)).floor() as i32;
+    let mut key = [0; 20];
+    key[..8].copy_from_slice(&ordered(c.min.x).to_be_bytes());
+    key[8..16].copy_from_slice(&ordered(c.min.y).to_be_bytes());
+    key[16..].copy_from_slice(&((z as u32) ^ (1 << 31)).to_be_bytes());
+    key
+}
+
+struct Column {
+    block: Arc<BlockGeometry>,
+    range: std::ops::Range<usize>,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Columns(Pages<20, Column, usize>);
+
+impl Columns {
+    pub(crate) fn len(&self) -> usize {
+        self.0.summary().copied().unwrap_or(0)
+    }
+
+    fn replace(&mut self, old: Option<&Arc<BlockGeometry>>, new: Option<&Arc<BlockGeometry>>) {
+        fn groups(
+            block: &Arc<BlockGeometry>,
+        ) -> impl Iterator<Item = ([u8; 20], std::ops::Range<usize>)> {
+            let mut offset = 0;
+            std::iter::from_fn(move || {
+                let start = offset;
+                let first = block.colliders.get(start)?;
+                offset += 1;
+                while let Some(c) = block.colliders.get(offset)
+                    && c.min.x.to_bits() == first.min.x.to_bits()
+                    && c.min.y.to_bits() == first.min.y.to_bits()
+                {
+                    offset += 1;
+                }
+                Some((column_key(first), start..offset))
+            })
+        }
+        let mut retired = old.into_iter().flat_map(groups).peekable();
+        if let Some(block) = new {
+            for (key, range) in groups(block) {
+                while let Some((stale, _)) = retired.next_if(|(k, _)| *k < key) {
+                    self.0.remove(&stale);
+                }
+                retired.next_if(|(k, _)| *k == key);
+                let len = range.len();
+                self.0.insert(
+                    key,
+                    Column {
+                        block: block.clone(),
+                        range,
+                    },
+                    len,
+                );
+            }
+        }
+        for (key, _) in retired {
+            self.0.remove(&key);
+        }
+    }
+
+    pub(crate) fn rank(&self, block: &BlockGeometry, local: usize) -> usize {
+        let key = column_key(&block.colliders[local]);
+        let start = block.colliders[..local].partition_point(|c| column_key(c) < key);
+        self.0.rank(&key).expect("原叶所在列缺失") + local - start
+    }
+
+    pub(crate) fn single_rank(&self, shape: &Collider) -> usize {
+        let key = column_key(shape);
+        let column = self.0.get(&key).unwrap();
+        let shapes = &column.block.colliders[column.range.clone()];
+        let local = shapes
+            .binary_search_by(|c| collider_order(c, shape))
+            .unwrap();
+        self.0.rank(&key).unwrap() + local
+    }
+
+    pub(crate) fn select(&self, i: usize) -> Option<(&Collider, u8)> {
+        let (_, column, offset) = self.0.select(i)?;
+        let i = column.range.start + offset;
+        Some((
+            &column.block.colliders[i],
+            column.block.pieces.get(i).copied().unwrap_or(0),
+        ))
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Collider> {
+        self.0
+            .iter()
+            .flat_map(|(_, column)| &column.block.colliders[column.range.clone()])
+    }
+}
+
+fn block_key(position: IVec3) -> [u8; 12] {
+    let [x, y, z] = position.to_array().map(|p| (p as u32) ^ (1 << 31));
+    let mut morton = 0_u128;
+    for bit in (0..32).rev() {
+        let octant = ((x >> bit & 1) << 2) | ((y >> bit & 1) << 1) | (z >> bit & 1);
+        morton = (morton << 3) | u128::from(octant);
+    }
+    morton.to_be_bytes()[4..].try_into().unwrap()
+}
+
+impl std::ops::Index<&IVec3> for Blocks {
+    type Output = Arc<BlockGeometry>;
+
+    fn index(&self, position: &IVec3) -> &Self::Output {
+        self.get(&block_key(*position))
+            .expect("原叶所属的体素块不存在")
+    }
 }
 
 impl Geometry {
@@ -65,73 +256,86 @@ impl Geometry {
         }) {
             return previous.clone();
         }
-        let mut blocks = match previous.filter(|previous| {
+        let previous = previous.filter(|previous| {
             previous.densities == densities
-                && model.version() == previous.source_version.saturating_add(1)
-                && previous
-                    .source
-                    .as_ref()
-                    .is_some_and(|base| model.follows(base))
-        }) {
-            Some(previous) => {
-                let mut blocks = previous.blocks.clone();
-                for block in model.dirty_blocks() {
-                    blocks.remove(&block);
-                    if let Some(slot) = model.block_slot(block).filter(|slot| !slot.is_empty()) {
-                        blocks.insert(block, Arc::new(build_block(block, slot, &densities)));
-                    }
-                }
-                blocks
-            }
-            None => {
-                let mut blocks = HashMap::new();
-                model.for_each_block(|block, slot| {
-                    if !slot.is_empty() {
-                        blocks.insert(block, Arc::new(build_block(block, slot, &densities)));
-                    }
-                });
-                blocks
-            }
+                && previous.source.as_ref().is_some_and(|base| {
+                    model.follows(base) && base.version().checked_add(1) == Some(model.version())
+                })
+        });
+        let mut blocks = previous.map(|old| old.blocks.clone()).unwrap_or_default();
+        let mut columns = previous.map(|old| old.columns.clone()).unwrap_or_default();
+        let mut update = |block, slot: Option<&voxel::model::Slot>| {
+            let key = block_key(block);
+            let Some(slot) = slot.filter(|slot| !slot.is_empty()) else {
+                columns.replace(blocks.get(&key), None);
+                blocks.remove(&key);
+                return;
+            };
+            let (geometry, mass) = build_block(block, slot, &densities);
+            let summary = BlockSummary::new(block, &geometry, mass);
+            let next = Arc::new(geometry);
+            columns.replace(blocks.get(&key), Some(&next));
+            blocks.insert(key, next, summary);
         };
-        let mut mass = Mass::default();
-        let mut colliders = Vec::new();
-        let mut ordered_blocks: Vec<_> = blocks.iter().collect();
-        ordered_blocks.sort_unstable_by_key(|(position, _)| (position.x, position.y, position.z));
-        for (_, block) in ordered_blocks {
-            mass = mass.combined(block.mass);
-            colliders.extend(block.colliders.iter().cloned());
+        if previous.is_some() {
+            for block in model.dirty_blocks() {
+                update(block, model.block_slot(block));
+            }
+        } else {
+            model.for_each_block(|block, slot| update(block, Some(slot)));
         }
-        sort_colliders(&mut colliders);
-        blocks.shrink_to_fit();
+        let boxes = match (previous, blocks.summary()) {
+            (_, None) => surface::BoxRuns::default(),
+            (Some(old), _) => old
+                .boxes
+                .updated(&old.blocks, &blocks, model.dirty_blocks()),
+            (None, Some(summary)) => surface::BoxRuns::build(&blocks, &columns, summary.leaves),
+        };
         Geometry {
-            mass,
-            colliders: colliders.into(),
-            local: OnceLock::new(),
             blocks,
+            columns,
+            boxes,
+            local: Arc::default(),
             source: Some(Arc::clone(model)),
-            source_version: model.version(),
             densities,
         }
     }
 
     pub fn mass(&self) -> Mass {
-        self.mass
+        self.blocks.summary().map_or_else(Mass::default, |s| s.mass)
     }
 
     pub fn colliders(&self) -> Vec<Collider> {
-        self.colliders.to_vec()
+        let mut out = Vec::with_capacity(self.voxel_count());
+        out.extend(self.columns.iter().cloned());
+        out
+    }
+
+    pub fn voxel_count(&self) -> usize {
+        self.blocks.summary().map_or(0, |s| s.leaves)
     }
 
     pub fn collision_tree(&self, parts: impl Iterator<Item = Collider>) -> LocalTree {
         self.local
             .get_or_init(|| {
-                LocalTree::from_blocks(self.colliders.clone(), |block| &self.blocks[&block].tree)
+                LocalTree::from_voxels(
+                    self.blocks.clone(),
+                    self.columns.clone(),
+                    self.boxes.certified(&self.blocks),
+                )
             })
             .with_parts(parts)
     }
 }
 
-fn build_block(block: IVec3, slot: &voxel::model::Slot, densities: &[f64; 256]) -> BlockGeometry {
+const _: () = assert!(BLOCK_SIZE == u32::BITS as usize);
+type CubeColumns = [[u32; BLOCK_SIZE]; BLOCK_SIZE];
+
+fn build_block(
+    block: IVec3,
+    slot: &voxel::model::Slot,
+    densities: &[f64; 256],
+) -> (BlockGeometry, Mass) {
     let block_min = cell_meters(block * 32);
     if let voxel::model::Slot::Uniform(full) = slot {
         let symbol = full.symbol();
@@ -140,15 +344,19 @@ fn build_block(block: IVec3, slot: &voxel::model::Slot, densities: &[f64; 256]) 
         let max = min + DVec3::splat(CELL * 32.0);
         let extent = max - min;
         let volume = extent.x * extent.y * extent.z;
-        return BlockGeometry {
-            mass: Mass::cuboid(min, max, rho * volume),
-            colliders: vec![Collider::cuboid(min, max)],
-            tree: OnceLock::new(),
-        };
+        return (
+            BlockGeometry {
+                colliders: vec![Collider::cuboid(min, max)],
+                pieces: Vec::new(),
+                tree: OnceLock::new(),
+            },
+            Mass::cuboid(min, max, rho * volume),
+        );
     }
 
-    let mut cubes = HashSet::new();
+    let mut cubes = [[0; BLOCK_SIZE]; BLOCK_SIZE];
     let mut colliders = Vec::new();
+    let mut pieces = Vec::new();
     let mut moment = Moment::default();
     for z in 0..32 {
         for y in 0..32 {
@@ -167,21 +375,45 @@ fn build_block(block: IVec3, slot: &voxel::model::Slot, densities: &[f64; 256]) 
                     }
                 }
                 if symbol.shape() == Shape::Full as u8 {
-                    cubes.insert(local);
+                    cubes[x as usize][y as usize] |= 1 << z;
                 } else {
-                    colliders.extend(cell_colliders(block * 32 + local, symbol));
+                    for (piece, collider) in cell_colliders(block * 32 + local, symbol)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if piece != 0 {
+                            pieces.resize(colliders.len(), 0);
+                            pieces.push(u8::try_from(piece).unwrap());
+                        }
+                        colliders.push(collider);
+                    }
                 }
             }
         }
     }
-    colliders.extend(merge_cubes(block, cubes));
+    let boxes = merge_cubes(block, &mut cubes);
+    if colliders.is_empty() {
+        colliders = boxes;
+    } else if pieces.is_empty() {
+        colliders.extend(boxes);
+        sort_colliders(&mut colliders);
+    } else {
+        colliders.extend(boxes);
+        pieces.resize(colliders.len(), 0);
+        let mut ordered: Vec<_> = colliders.into_iter().zip(pieces).collect();
+        ordered.sort_unstable_by(|(a, i), (b, j)| collider_order(a, b).then_with(|| i.cmp(j)));
+        (colliders, pieces) = ordered.into_iter().unzip();
+    }
     let mut mass = moment.finish();
     mass.center += block_min;
-    BlockGeometry {
+    (
+        BlockGeometry {
+            colliders,
+            pieces,
+            tree: OnceLock::new(),
+        },
         mass,
-        colliders,
-        tree: OnceLock::new(),
-    }
+    )
 }
 
 pub fn cell_colliders(cell: IVec3, symbol: Symbol) -> Vec<Collider> {
@@ -305,47 +537,44 @@ fn frame_point(frame: Mat3, point: Vec3) -> Vec3 {
     frame * (point - Vec3::splat(0.5)) + Vec3::splat(0.5)
 }
 
-fn merge_cubes(block: IVec3, mut cells: HashSet<IVec3>) -> Vec<Collider> {
+fn merge_cubes(block: IVec3, cells: &mut CubeColumns) -> Vec<Collider> {
+    let block_min = cell_meters(block * BLOCK_SIZE as i32);
     let mut out = Vec::new();
-    let mut ordered: Vec<_> = cells.iter().copied().collect();
-    ordered.sort_unstable_by_key(|cell| (cell.x, cell.y, cell.z));
-    for start in ordered {
-        if !cells.remove(&start) {
-            continue;
-        }
-        let mut end = start;
-        while cells.remove(&(end + IVec3::X)) {
-            end.x += 1;
-        }
-        while {
-            let y = end.y + 1;
-            (start.x..=end.x).all(|x| cells.contains(&IVec3::new(x, y, start.z)))
-        } {
-            let y = end.y + 1;
-            for x in start.x..=end.x {
-                cells.remove(&IVec3::new(x, y, start.z));
-            }
-            end.y = y;
-        }
-        while {
-            let z = end.z + 1;
-            (start.x..=end.x)
-                .all(|x| (start.y..=end.y).all(|y| cells.contains(&IVec3::new(x, y, z))))
-        } {
-            let z = end.z + 1;
-            for x in start.x..=end.x {
-                for y in start.y..=end.y {
-                    cells.remove(&IVec3::new(x, y, z));
+    // 每列最低位给出 collider_order 的下一个起点，保证与逐格 XYZ 贪心的分片和原秩一致。
+    for x in 0..BLOCK_SIZE {
+        for y in 0..BLOCK_SIZE {
+            while cells[x][y] != 0 {
+                let z = cells[x][y].trailing_zeros();
+                let bit = 1 << z;
+                let mut end_x = x + 1;
+                while end_x < BLOCK_SIZE && cells[end_x][y] & bit != 0 {
+                    end_x += 1;
                 }
+                let strip = &mut cells[x..end_x];
+                let mut end_y = y + 1;
+                while end_y < BLOCK_SIZE && strip.iter().all(|row| row[end_y] & bit != 0) {
+                    end_y += 1;
+                }
+                let common = strip
+                    .iter()
+                    .flat_map(|row| &row[y..end_y])
+                    .fold(u32::MAX, |mask, &column| mask & column);
+                let height = (common >> z).trailing_ones();
+                let occupied = (u32::MAX >> (u32::BITS - height)) << z;
+                for row in strip {
+                    for column in &mut row[y..end_y] {
+                        *column &= !occupied;
+                    }
+                }
+                let lo = DVec3::new(x as f64, y as f64, f64::from(z));
+                let hi = DVec3::new(end_x as f64, end_y as f64, f64::from(z + height));
+                out.push(Collider::cuboid(
+                    block_min + lo * CELL,
+                    block_min + hi * CELL,
+                ));
             }
-            end.z = z;
         }
-        let block_min = cell_meters(block * 32);
-        let min = block_min + cell_meters(start);
-        let max = block_min + cell_meters(end + IVec3::ONE);
-        out.push(Collider::cuboid(min, max));
     }
-    sort_colliders(&mut out);
     out
 }
 
@@ -705,12 +934,218 @@ mod tests {
     #[test]
     fn uniform_rule_block_uses_one_box_and_analytic_mass() {
         let slot = voxel::model::Slot::Uniform(voxel::FullSymbol::with_material(7));
-        let block = build_block(IVec3::new(-1, 2, 0), &slot, &[2.0; 256]);
+        let (block, mass) = build_block(IVec3::new(-1, 2, 0), &slot, &[2.0; 256]);
         assert_eq!(block.colliders.len(), 1);
         assert_eq!(block.colliders[0].min, DVec3::new(-4.0, 8.0, 0.0));
         assert_eq!(block.colliders[0].max, DVec3::new(0.0, 12.0, 4.0));
-        assert_eq!(block.mass.kg, 128.0);
-        assert_eq!(block.mass.center, DVec3::new(-2.0, 10.0, 2.0));
+        assert_eq!(mass.kg, 128.0);
+        assert_eq!(mass.center, DVec3::new(-2.0, 10.0, 2.0));
+    }
+
+    #[test]
+    fn cube_columns_match_cellwise_greedy_order_and_mass() {
+        fn check(mut occupied: impl FnMut(IVec3) -> bool) {
+            let block = IVec3::new(-2, 3, -5);
+            let origin = block * 32;
+            let mut model = VoxelModel::empty();
+            let mut edit = model.begin_edit();
+            let mut remaining = std::collections::BTreeSet::new();
+            for z in 0..32 {
+                for y in 0..32 {
+                    for x in 0..32 {
+                        let p = IVec3::new(x, y, z);
+                        if occupied(p) {
+                            remaining.insert(p.to_array());
+                            edit.set(origin + p, Symbol::cube(1)).unwrap();
+                        }
+                    }
+                }
+            }
+            edit.publish();
+            let version = model.snapshot();
+            let slot = version.block_slot(block).unwrap();
+            let (actual, mass) = build_block(block, slot, &[512.; 256]);
+            assert_eq!(mass.kg, remaining.len() as f64);
+            let mut boxes = actual.colliders.iter();
+            while let Some(&first) = remaining.first() {
+                let mut end = first.map(|q| q + 1);
+                for w in 0..3 {
+                    let u = (w + 1) % 3;
+                    let v = (w + 2) % 3;
+                    while (first[u]..end[u]).all(|i| {
+                        (first[v]..end[v]).all(|j| {
+                            let mut q = end;
+                            q[u] = i;
+                            q[v] = j;
+                            remaining.contains(&q)
+                        })
+                    }) {
+                        end[w] += 1;
+                    }
+                }
+                let expected = Collider::cuboid(
+                    cell_meters(origin + IVec3::from(first)),
+                    cell_meters(origin + IVec3::from(end)),
+                );
+                assert_eq!(boxes.next(), Some(&expected));
+                for x in first[0]..end[0] {
+                    for y in first[1]..end[1] {
+                        for z in first[2]..end[2] {
+                            assert!(remaining.remove(&[x, y, z]));
+                        }
+                    }
+                }
+            }
+            assert!(boxes.next().is_none());
+        }
+
+        check(|_| true);
+        check(|p| p != IVec3::splat(16));
+        check(|p| p.z == 31 || (p.x == 31 && p.y == 31));
+        check(|p| (p.x + p.y + p.z) % 2 == 0);
+        for threshold in [2, 37, 231] {
+            let mut state = 0x2374_ac25_u32;
+            check(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                state >> 24 < threshold
+            });
+        }
+    }
+
+    #[test]
+    fn cube_columns_keep_cross_block_sources_and_moments_through_undo() {
+        use super::boundary::{
+            Generation, GridKey, Merged, Raw, Revision, SourceKey, SourceSpan, View,
+        };
+
+        let grid = GridKey(101);
+        let key = |cell| SourceKey::Cell {
+            grid,
+            cell,
+            piece: 0,
+        };
+        for (w, axis) in IVec3::AXES.into_iter().enumerate() {
+            for seam in [-32, 0, 32] {
+                let mut origin = IVec3::new(-1, 31, 63);
+                origin[w] = seam;
+                let cells = [-2, -1, 0, 1].map(|d| origin + axis * d);
+                let mut model = VoxelModel::empty();
+                let mut previous = None;
+                let mut prior_tree: Option<LocalTree> = None;
+                let mut before = 0_u8;
+                for mask in [1_u8, 3, 7, 15, 13, 15, 7, 3, 1, 0, 8, 0] {
+                    let mut edit = model.begin_edit();
+                    let mut centers = Vec::new();
+                    for (i, p) in cells.into_iter().enumerate() {
+                        let solid = mask & (1 << i) != 0;
+                        if solid {
+                            centers.push((p.as_dvec3() + 0.5) * CELL);
+                        }
+                        if (before ^ mask) & (1 << i) != 0 {
+                            edit.set(p, Symbol::cube(2)).unwrap();
+                            edit.set(p, Symbol::AIR).unwrap();
+                            if solid {
+                                edit.set(p, Symbol::cube(1)).unwrap();
+                            }
+                        }
+                    }
+                    edit.publish();
+                    let version = model.snapshot();
+                    let g = Geometry::compile(&version, previous.as_ref(), |_| 512.);
+                    let t = g.sourced_tree(
+                        grid,
+                        Revision::new(version.version()),
+                        Generation(1),
+                        [],
+                        prior_tree.as_ref().map(|tree| (tree, &[][..])),
+                    );
+                    let cold = Geometry::compile(&version, None, |_| 512.);
+                    assert_eq!(g.mass(), cold.mass());
+                    assert_eq!(g.colliders(), cold.colliders());
+                    let count = centers.len() as f64;
+                    let center = centers.iter().copied().sum::<DVec3>() / count.max(1.);
+                    let spread = centers
+                        .iter()
+                        .map(|p| (p[w] - center[w]).powi(2))
+                        .sum::<f64>();
+                    let diagonal = DVec3::splat(count * CELL.powi(2) / 6.)
+                        + (DVec3::ONE - axis.as_dvec3()) * spread;
+                    assert_eq!(g.mass().kg, count);
+                    assert!(g.mass().center.abs_diff_eq(center, 1e-12));
+                    assert!(
+                        g.mass()
+                            .inertia
+                            .abs_diff_eq(DMat3::from_diagonal(diagonal), 1e-12)
+                    );
+
+                    let runs = |split: bool| {
+                        let mut shapes = Vec::new();
+                        let mut i = 0;
+                        while i < cells.len() {
+                            let first = i;
+                            i += 1;
+                            if mask & (1 << first) == 0 {
+                                continue;
+                            }
+                            while i < cells.len() && !(split && i == 2) && mask & (1 << i) != 0 {
+                                i += 1;
+                            }
+                            shapes.push(Collider::cuboid(
+                                cell_meters(cells[first]),
+                                cell_meters(cells[i - 1] + IVec3::ONE),
+                            ));
+                        }
+                        shapes
+                    };
+                    let raw = runs(true);
+                    let surface = runs(false);
+                    assert_eq!((t.len(), t.surface_len()), (raw.len(), surface.len()));
+                    for (i, c) in raw.iter().enumerate() {
+                        assert_eq!(t.raw(Raw(i)), c);
+                        let span = SourceSpan::Cells {
+                            grid,
+                            lo: (c.min / CELL).as_i64vec3(),
+                            hi_exclusive: (c.max / CELL).as_i64vec3(),
+                        };
+                        assert_eq!(t.source_span(Raw(i)), Some(span));
+                    }
+                    for (i, c) in surface.iter().enumerate() {
+                        assert_eq!(t.leaf(Merged(i)), c);
+                        let mut found = Vec::new();
+                        View::Tree(&t).visit_members(Merged(i), c.into(), |r| {
+                            found.push(r);
+                            false
+                        });
+                        found.sort_unstable();
+                        let expected: Vec<_> = raw
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, r)| r.min[w] >= c.min[w] && r.max[w] <= c.max[w])
+                            .map(|(j, _)| Raw(j))
+                            .collect();
+                        assert_eq!(found, expected);
+                        for r in found {
+                            assert!(t.visit_merged(r, |m| m == Merged(i)));
+                        }
+                    }
+                    for (i, p) in cells.into_iter().enumerate() {
+                        let point = cell_meters(p);
+                        let owner = raw
+                            .iter()
+                            .position(|c| c.min[w] <= point[w] && point[w] < c.max[w])
+                            .map(Raw);
+                        assert_eq!(t.raw_for(key(p)), owner);
+                        if let Some(tree) = &prior_tree {
+                            assert_eq!(tree.raw_for(key(p)).is_some(), before & (1 << i) != 0);
+                        }
+                    }
+                    t.assert_unexported();
+                    previous = Some(g);
+                    prior_tree = Some(t);
+                    before = mask;
+                }
+            }
+        }
     }
 
     #[test]
@@ -735,10 +1170,10 @@ mod tests {
             &untouched,
             &incremental.blocks[&IVec3::new(1, 0, 0)]
         ));
-        assert_eq!(incremental.mass, full.mass);
-        assert_eq!(incremental.colliders, full.colliders);
+        assert_eq!(incremental.mass(), full.mass());
+        assert_eq!(incremental.colliders(), full.colliders());
         let density_changed = Geometry::compile(&second_version, Some(&incremental), density_two);
-        assert_eq!(density_changed.mass.kg, full.mass.kg * 2.0);
+        assert_eq!(density_changed.mass().kg, full.mass().kg * 2.0);
         assert!(!Arc::ptr_eq(
             &incremental.blocks[&IVec3::new(1, 0, 0)],
             &density_changed.blocks[&IVec3::new(1, 0, 0)]
@@ -797,10 +1232,10 @@ mod tests {
         assert!(
             geometry
                 .blocks
-                .values()
-                .all(|block| block.tree.get().is_some())
+                .iter()
+                .all(|(_, block)| block.tree.get().is_some())
         );
-        for (i, c) in geometry.colliders.iter().enumerate() {
+        for (i, c) in geometry.colliders().iter().enumerate() {
             assert!(tree.any(c.into(), |j| j == i));
         }
     }
@@ -827,8 +1262,8 @@ mod tests {
         let third_version = model.snapshot();
         let skipped = Geometry::compile(&third_version, Some(&first), density_one);
         let skipped_full = Geometry::compile(&third_version, None, density_one);
-        assert_eq!(skipped.mass, skipped_full.mass);
-        assert_eq!(skipped.colliders, skipped_full.colliders);
+        assert_eq!(skipped.mass(), skipped_full.mass());
+        assert_eq!(skipped.colliders(), skipped_full.colliders());
 
         let mut left = model.clone();
         let mut right = model.clone();
@@ -847,10 +1282,10 @@ mod tests {
         let right_version = right.snapshot();
         let branch = Geometry::compile(&right_version, Some(&left_geometry), density_one);
         let branch_full = Geometry::compile(&right_version, None, density_one);
-        assert_eq!(branch.mass, branch_full.mass);
-        assert_eq!(branch.colliders, branch_full.colliders);
-        assert!(!branch.blocks.contains_key(&IVec3::new(3, 0, 0)));
-        assert!(branch.blocks.contains_key(&IVec3::new(4, 0, 0)));
+        assert_eq!(branch.mass(), branch_full.mass());
+        assert_eq!(branch.colliders(), branch_full.colliders());
+        assert!(branch.blocks.get(&block_key(IVec3::new(3, 0, 0))).is_none());
+        assert!(branch.blocks.get(&block_key(IVec3::new(4, 0, 0))).is_some());
     }
 
     #[test]

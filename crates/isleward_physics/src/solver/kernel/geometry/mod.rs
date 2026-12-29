@@ -21,7 +21,7 @@ pub(crate) use self::contact_pair::relative_pose_drift;
 
 pub use self::contact_pair::{
     ContactData, ContactManifoldData, ContactPair, IntersectionPair, SimdSolverContact,
-    SolverContact, SolverContacts, SolverFlags, is_bouncy_simd,
+    SolverContact, SolverFlags, is_bouncy_simd,
 };
 
 pub use self::interaction_graph::{

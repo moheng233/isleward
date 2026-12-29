@@ -61,7 +61,8 @@ impl NarrowPhase {
 
         let process_pair = |edge: &mut crate::solver::kernel::data::graph::Edge<ContactPair>,
                             edge_id: u32,
-                            hint: &mut u16| {
+                            hint: &mut u16,
+                            scratch: &mut super::surface::Scratch| {
             pair_update::process_pair(
                 edge,
                 edge_id,
@@ -77,6 +78,7 @@ impl NarrowPhase {
                 &awake_body_mask,
                 hint,
                 &snd,
+                scratch,
             )
         };
 
@@ -91,6 +93,7 @@ impl NarrowPhase {
             // Broadcast parallel-for: one broadcast wakes all pool threads at once, then they race
             // a shared cursor for fixed blocks (rayon's split-and-steal ramp-up costs more than the update).
             let process_block = |stats: &mut (Vec<u32>, bool), chunk: &[u32]| {
+                let mut scratch = super::surface::Scratch::default();
                 for (i, id) in chunk.iter().enumerate() {
                     if let Some(next_id) = chunk.get(i + PREFETCH_AHEAD) {
                         crate::solver::kernel::utils::prefetch_read::<2, _>(
@@ -105,7 +108,7 @@ impl NarrowPhase {
                             &mut *hints_ptr.add(*id as usize),
                         )
                     };
-                    match process_pair(edge, *id, hint) {
+                    match process_pair(edge, *id, hint, &mut scratch) {
                         OUTCOME_RECYCLED_REQUALIFIED | OUTCOME_FULL => {
                             stats.0.push(*id);
                         }

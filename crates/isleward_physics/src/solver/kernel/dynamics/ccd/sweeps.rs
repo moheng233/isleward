@@ -1,7 +1,16 @@
 // Adapted by Isleward from Rapier b0f27467, src/dynamics/ccd/sweeps.rs (Apache-2.0, see LICENSE-RAPIER).
+use crate::geometry::{
+    boundary::candidates,
+    contact::{Decision, Exclusion, PairView, Patches, Response, contact_roundoff},
+    convex,
+    distance::Convex,
+    patch,
+};
 use crate::solver::kernel::dynamics::{RigidBody, RigidBodyHandle, RigidBodySet};
 use crate::solver::kernel::geometry::{Collider, ColliderHandle, ColliderSet};
 use crate::solver::kernel::math::{Pose, Real, Vector};
+use crate::solver::kernel::pipeline::PhysicsHooks;
+use crate::solver::simulation::{quat, vec3, vector};
 
 use parry3d_f64::bounding_volume::Aabb;
 use parry3d_f64::bounding_volume::BoundingVolume;
@@ -112,6 +121,7 @@ struct FastSubShape<'a> {
 enum FastShapeKind<'a> {
     Convex(FastSubShape<'a>),
     Compound(Vec<FastSubShape<'a>>),
+    Tree,
     Nonlinear,
 }
 
@@ -129,7 +139,13 @@ impl<'a> FastColliderInfo<'a> {
         end: &Pose,
         local_com: Vector,
     ) -> Option<Self> {
-        let shape = collider.shape.as_ref();
+        let Some(shape) = collider.shape.parry() else {
+            return Some(Self {
+                collider,
+                body,
+                kind: FastShapeKind::Tree,
+            });
+        };
         if shape_never_ccd_swept(shape) {
             return None;
         }
@@ -194,9 +210,119 @@ pub(super) struct BodyContinuousResult {
     pub(super) pseudo_hits: Vec<PseudoHit>,
 }
 
+fn proxy<'a>(shape: &crate::Collider, points: &'a mut Vec<Vector>) -> ToiProxy<'a> {
+    match Convex::new(shape) {
+        Convex::Cuboid(corners) => ToiProxy::from_array(corners.map(vector), 0.),
+        Convex::Hull(hull) => {
+            points.clear();
+            points.extend(hull.vertices.iter().copied().map(vector));
+            ToiProxy::from_points(points, 0.)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cast_surface_pair(
+    fast: &FastColliderInfo,
+    target: &Collider,
+    fixed: &RigidBody,
+    mask: Option<Exclusion>,
+    max_fraction: Real,
+    dt: Real,
+    linear_slop: Real,
+    is_pseudo: bool,
+) -> Option<Real> {
+    let body = fast.body;
+    let com = body.mprops.local_mprops.local_com;
+    let motion = Sweep::from_poses(&body.pos.position, &body.pos.next_position, com);
+    let stationary = Sweep::constant(&fixed.pos.next_position, Vector::ZERO);
+    let sides = [fast.collider, target].map(|c| c.geometry.as_ref().expect("bound surface").view());
+    let pair_at = |pose: Pose| {
+        let poses = [pose, fixed.pos.next_position].map(|p| crate::Pose {
+            translation: vec3(p.translation),
+            rotation: quat(p.rotation),
+        });
+        PairView::new(sides, poses, Response(0))
+    };
+    let speed = body
+        .ccd
+        .max_point_velocity(&body.ccd_vels, body.mprops.max_extent());
+    let margin = 1.25 * linear_slop;
+    let mut best = None;
+    let mut limit = max_fraction;
+    let mut vertices = [Vec::new(), Vec::new()];
+    let mut verified = Vec::new();
+    let mut patches = Patches::default();
+    candidates(&pair_at(body.pos.position), speed * dt + margin, |ids| {
+        let leaves = [sides[0].leaf(ids[0]), sides[1].leaf(ids[1])];
+        let [a, b] = &mut vertices;
+        let hit = sweep_time_of_impact(
+            &proxy(leaves[1], b),
+            &stationary,
+            &proxy(leaves[0], a),
+            &motion,
+            limit,
+            linear_slop,
+        );
+        let fraction = hit.fraction;
+        if hit.status == SweepToiStatus::Separated
+            || fraction > limit
+            || (!is_pseudo && (fraction <= 0. || fraction >= limit))
+        {
+            return;
+        }
+        let pose = motion.transform_at(fraction);
+        let pair = pair_at(pose);
+        let relative_velocity = |local| {
+            let v = body
+                .ccd_vels
+                .velocity_at_point(pose * vector(local), pose * com);
+            vec3(pose.rotation.inverse() * -v)
+        };
+        let reach = margin
+            + contact_roundoff(
+                [
+                    vec3(pose.translation),
+                    vec3(fixed.pos.next_position.translation),
+                ],
+                leaves,
+            );
+        if convex::verify_motion(
+            leaves,
+            pair.b_in_a,
+            reach,
+            &[],
+            &mut verified,
+            relative_velocity,
+        ) == Decision::Separate
+        {
+            return;
+        }
+        patches.vertices.clear();
+        patches.pieces.clear();
+        patch::exposed_motion(
+            &pair,
+            ids,
+            &verified,
+            mask.as_ref(),
+            &mut patches,
+            relative_velocity,
+        );
+        if patches.vertices.iter().any(|site| {
+            let w = site.point;
+            w.gap <= reach && (is_pseudo || relative_velocity(w.local[0]).dot(w.n_a) < 0.)
+        }) {
+            best = Some(fraction);
+            limit = fraction;
+        }
+    });
+    best
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cast_collider_pair(
     dispatcher: &dyn QueryDispatcher,
+    hooks: &dyn PhysicsHooks,
     fast: &FastColliderInfo,
     co2: &Collider,
     rb2: Option<&RigidBody>,
@@ -205,11 +331,29 @@ fn cast_collider_pair(
     linear_slop: Real,
     is_pseudo: bool,
 ) -> Option<Real> {
+    let mask = if fast.collider.flags.filter_contacts || co2.flags.filter_contacts {
+        rb2.and_then(|target| hooks.exclusion([fast.body.slot, target.slot]))
+    } else {
+        None
+    };
+    if matches!(fast.kind, FastShapeKind::Tree) || co2.shape.parry().is_none() || mask.is_some() {
+        return cast_surface_pair(
+            fast,
+            co2,
+            rb2.expect("bound body"),
+            mask,
+            max_fraction,
+            dt,
+            linear_slop,
+            is_pseudo,
+        );
+    }
     let target_pose = target_collider_pose(co2, rb2);
 
     let sub_shapes: &[FastSubShape] = match &fast.kind {
         FastShapeKind::Convex(sub) => core::slice::from_ref(sub),
         FastShapeKind::Compound(children) => children,
+        FastShapeKind::Tree => unreachable!(),
         FastShapeKind::Nonlinear => {
             return fallback_nonlinear_fraction(
                 dispatcher,
@@ -223,7 +367,7 @@ fn cast_collider_pair(
         }
     };
 
-    let shape2 = co2.shape.as_ref();
+    let shape2 = co2.shape.parry()?;
     let target = match ToiProxy::from_shape(shape2) {
         Some(proxy) => TargetKind::Proxy(proxy),
         None if is_composite_shape(shape2) => TargetKind::Composite,
@@ -357,9 +501,9 @@ fn fallback_nonlinear_fraction(
     let hit = dispatcher
         .cast_shapes_nonlinear(
             &motion1,
-            fast.collider.shape.as_ref(),
+            fast.collider.shape.parry()?,
             &motion2,
-            co2.shape.as_ref(),
+            co2.shape.parry()?,
             0.0,
             dt,
             is_pseudo, // Sensors stop at the first penetration.
@@ -381,7 +525,7 @@ pub(super) fn sweep_fast_body(
     colliders: &ColliderSet,
     targets: CcdTargets,
     dispatcher: &dyn QueryDispatcher,
-
+    hooks: &dyn PhysicsHooks,
     dt: Real,
     linear_slop: Real,
 ) -> BodyContinuousResult {
@@ -425,6 +569,7 @@ pub(super) fn sweep_fast_body(
             let is_pseudo = co1.is_sensor() || co2.is_sensor();
             if let Some(hit_fraction) = cast_collider_pair(
                 dispatcher,
+                hooks,
                 &fast,
                 co2,
                 rb2,
@@ -480,4 +625,72 @@ pub(super) fn map_bodies_parallel<T: Send>(
         return handles.par_iter().copied().map(f).collect();
     }
     handles.iter().copied().map(f).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Collider as Leaf,
+        geometry::contact::BoundGeometry,
+        solver::{kernel::RigidBodyBuilder, simulation::collider},
+    };
+    use glam::DVec3;
+    use std::sync::Arc;
+
+    fn bound(leaves: impl Into<Arc<[Leaf]>>) -> Collider {
+        let geometry = BoundGeometry::new(&leaves.into());
+        let mut shape = collider(&geometry).unwrap().unwrap().build();
+        shape.geometry = Some(geometry);
+        shape
+    }
+
+    #[test]
+    fn swept_leaves_pass_through_an_open_slot_and_hit_the_exposed_face() {
+        let panel = |lo, hi| Leaf::cuboid(DVec3::new(lo, -1., -0.125), DVec3::new(hi, 1., 0.));
+        let wall = bound([panel(-1., -0.25), panel(0.25, 1.)]);
+        let fixed = RigidBodyBuilder::fixed().build();
+        let half = DVec3::splat(0.125);
+        let block = bound([Leaf::cuboid(-half, half)]);
+        let split = bound([
+            Leaf::cuboid(-half, half.with_x(0.)),
+            Leaf::cuboid((-half).with_x(0.), half),
+        ]);
+        let dt = 1. / 60.;
+        let slop = 0.0005;
+        let cast = |shape: &Collider, x| {
+            let mut body = RigidBodyBuilder::dynamic()
+                .translation(Vector::new(x, 0., 1.))
+                .build();
+            body.pos.next_position.translation.z = -1.;
+            body.ccd_vels.linvel = Vector::Z * (-2. / dt);
+            let fast = FastColliderInfo::new(
+                shape,
+                &body,
+                body.position(),
+                &body.pos.next_position,
+                Vector::ZERO,
+            )
+            .unwrap();
+            cast_collider_pair(
+                &parry3d_f64::query::DefaultQueryDispatcher,
+                &(),
+                &fast,
+                &wall,
+                Some(&fixed),
+                1.,
+                dt,
+                slop,
+                false,
+            )
+        };
+        for shape in [&block, &split] {
+            assert_eq!(cast(shape, 0.), None);
+            for x in [-0.5, 0.5] {
+                let fraction = cast(shape, x).unwrap();
+                let gap = 1. - 2. * fraction - half.z;
+                assert!((0. ..=1.25 * slop).contains(&gap), "{fraction} {gap}");
+            }
+        }
+    }
 }

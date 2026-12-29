@@ -1,5 +1,6 @@
 use super::*;
 use crate::DT;
+use crate::geometry::{boundary::View, patch::continuous_footing};
 
 const FLY_SPEED: f64 = 3.5;
 const FAST_FLY_SPEED: f64 = 10.;
@@ -17,7 +18,11 @@ pub struct WorkshopControl {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Walk {
     Jumped,
-    Striding { body: u64, free_velocity: DVec3 },
+    Striding {
+        body: u64,
+        free_velocity: DVec3,
+        pressure: Option<StridePressure>,
+    },
     Other,
 }
 
@@ -67,7 +72,7 @@ impl Character {
     pub fn workshop_walk(
         &mut self,
         broad: &mut BroadPhase,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         control: Control,
         late_jump: bool,
         gravity: DVec3,
@@ -86,10 +91,16 @@ impl Character {
         )
     }
 
-    pub fn departed_edge(&self, walk: Walk, broad: &BroadPhase, bodies: &[Body]) -> Option<u64> {
+    pub fn departed_edge(
+        &self,
+        walk: Walk,
+        broad: &BroadPhase,
+        bodies: &[BodyOf<impl BodyGeometry>],
+    ) -> Option<u64> {
         let Walk::Striding {
             body,
             free_velocity,
+            pressure,
         } = walk
         else {
             return None;
@@ -112,10 +123,24 @@ impl Character {
             surface_contact(self.feet, base.pose, broad.local(i), ci, CONTACT_MARGIN)
                 .is_some_and(|hit| hit.normal.z >= WALKABLE)
         });
-        (!underfoot).then_some(body)
+        if underfoot {
+            return None;
+        }
+        if let Some(load) = pressure {
+            #[cfg(test)]
+            departure_tests::check_path();
+            if !continuous_footing(&View::Tree(broad.local(i)), load.path, load.normal) {
+                return None;
+            }
+        }
+        Some(body)
     }
 
-    pub(super) fn landing_velocity(&self, broad: &BroadPhase, bodies: &[Body]) -> DVec3 {
+    pub(super) fn landing_velocity(
+        &self,
+        broad: &BroadPhase,
+        bodies: &[BodyOf<impl BodyGeometry>],
+    ) -> DVec3 {
         let mut velocity = DVec3::ZERO;
         let mut best = None;
         broad.any(capsule(self.feet, Pose::IDENTITY, CONTACT_MARGIN), |i| {

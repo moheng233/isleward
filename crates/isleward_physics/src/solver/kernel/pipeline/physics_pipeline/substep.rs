@@ -187,6 +187,15 @@ impl PhysicsPipeline {
         state: &mut crate::solver::kernel::State,
         hooks: &dyn PhysicsHooks,
     ) -> bool {
+        self.step_with_events(state, hooks, &())
+    }
+
+    pub(crate) fn step_with_events(
+        &mut self,
+        state: &mut crate::solver::kernel::State,
+        hooks: &dyn PhysicsHooks,
+        events: &dyn crate::solver::kernel::pipeline::EventHandler,
+    ) -> bool {
         let crate::solver::kernel::State {
             gravity,
             integration_parameters,
@@ -200,7 +209,6 @@ impl PhysicsPipeline {
         } = state;
         debug_assert!(integration_parameters.dt > 0.0);
         let gravity = *gravity;
-        let events = &();
         self.quarantine.clear();
 
         for handle in impulse_joints.to_wake_up.drain() {
@@ -295,6 +303,7 @@ impl PhysicsPipeline {
                 colliders,
                 broad_phase,
                 narrow_phase,
+                hooks,
                 events,
             );
         }

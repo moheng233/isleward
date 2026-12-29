@@ -1,15 +1,20 @@
 use super::kernel as r;
 use super::{
-    Body, Collider, ContactDiagnostic, FRICTION, Pose, Report,
+    Collider, ContactDiagnostic, FRICTION, Pose, Report,
     small_steps::{SmallStepConfig, SmallStepStats},
 };
-use crate::{Mass, precision::OVERLAP_M};
+use crate::{
+    BodyGeometry, BodyOf, Mass,
+    broad_phase::Aabb,
+    geometry::{
+        boundary::Merged,
+        contact::{BoundGeometry, Housing},
+    },
+    precision::OVERLAP_M,
+};
 use glam::{DMat3, DQuat, DVec3};
 use parry3d_f64::query;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 mod contacts;
 #[cfg(test)]
@@ -74,13 +79,16 @@ pub(crate) fn leaf(c: &Collider) -> Result<(r::Pose, r::SharedShape), String> {
     Ok((r::Pose::from_translation(vector(center)), shape))
 }
 
-fn collider(shapes: &[Collider]) -> Result<Option<r::ColliderBuilder>, String> {
-    let (local, shape) = match shapes {
-        [] => return Ok(None),
-        [single] => leaf(single)?,
-        many => {
-            let parts = many.iter().map(leaf).collect::<Result<_, _>>()?;
-            (r::Pose::identity(), r::SharedShape::compound(parts))
+pub(crate) fn collider(geometry: &BoundGeometry) -> Result<Option<r::ColliderBuilder>, String> {
+    let (local, shape) = match geometry {
+        BoundGeometry::Tree(tree) if tree.is_empty() => return Ok(None),
+        BoundGeometry::Tree(tree) if tree.len() > 1 => {
+            tree.validate_surface()?;
+            (r::Pose::identity(), r::ColliderShape::Tree(tree.clone()))
+        }
+        _ => {
+            let (local, shape) = leaf(geometry.view().leaf(Merged(0)))?;
+            (local, r::ColliderShape::Parry(shape))
         }
     };
     // 质量矩由体素、部件和装载物共同决定，碰撞体只提供边界。
@@ -97,6 +105,15 @@ pub(super) fn overlaps(a: Pose, ca: &Collider, b: Pose, cb: &Collider) -> bool {
 }
 
 pub(super) fn contact_depth(a: Pose, ca: &Collider, b: Pose, cb: &Collider) -> f64 {
+    if ca.hull.is_some() || cb.hull.is_some() {
+        let relative = Pose {
+            translation: a.local(b.translation),
+            rotation: a.rotation.conjugate() * b.rotation,
+        };
+        let mut points = Vec::new();
+        crate::geometry::convex::verify([ca, cb], relative, 0., &[], &mut points);
+        return points.iter().map(|point| -point.gap).fold(0., f64::max);
+    }
     let (la, sa) = leaf(ca).expect("valid placement shape");
     let (lb, sb) = leaf(cb).expect("valid target shape");
     let relative = Pose {
@@ -110,8 +127,14 @@ pub(super) fn contact_depth(a: Pose, ca: &Collider, b: Pose, cb: &Collider) -> f
 }
 
 #[cfg(any(test, feature = "bench-narrow"))]
-pub(super) fn safe_interval(a: &Body, ca: &Collider, b: &Body, cb: &Collider, horizon: f64) -> f64 {
-    let motion = |b: &Body, c: &Collider| {
+pub(super) fn safe_interval<G>(
+    a: &BodyOf<G>,
+    ca: &Collider,
+    b: &BodyOf<G>,
+    cb: &Collider,
+    horizon: f64,
+) -> f64 {
+    let motion = |b: &BodyOf<G>, c: &Collider| {
         let (offset, shape) = leaf(c).expect("valid benchmark shape");
         let path = query::NonlinearRigidMotion::new(
             pose(b.pose) * offset,
@@ -132,8 +155,15 @@ pub(super) fn slot(body: &r::RigidBody) -> usize {
     body.slot
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct MountFilter {
+    pub parent: u64,
+    pub housing: Housing,
+    pub head: Aabb,
+}
+
 pub(super) trait JointDriver: Send + r::PhysicsHooks {
-    fn filters_contacts(&self, slot: usize) -> bool;
+    fn mount_filter(&self, slot: usize) -> Option<MountFilter>;
     fn prepare(
         &mut self,
         world: &mut r::State,
@@ -144,8 +174,8 @@ pub(super) trait JointDriver: Send + r::PhysicsHooks {
 }
 
 impl JointDriver for () {
-    fn filters_contacts(&self, _: usize) -> bool {
-        false
+    fn mount_filter(&self, _: usize) -> Option<MountFilter> {
+        None
     }
 
     fn prepare(&mut self, world: &mut r::State, _: &[r::RigidBodyHandle]) -> Result<(), String> {
@@ -165,8 +195,8 @@ impl JointDriver for () {
 struct Binding {
     handle: r::RigidBodyHandle,
     seen: bool,
-    geometry: Arc<[Collider]>,
-    filtered: bool,
+    geometry: BoundGeometry,
+    filtered: Option<MountFilter>,
     mass: Mass,
     gravity: DVec3,
 }
@@ -215,13 +245,17 @@ impl Simulation {
         }
     }
 
-    pub(super) fn is_current_geometry(&self, b: &Body) -> bool {
+    pub(super) fn is_current_geometry(&self, b: &BodyOf<impl BodyGeometry>) -> bool {
         self.bindings
             .get(&b.id)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.geometry, &b.colliders))
+            .is_some_and(|entry| entry.geometry.matches(&b.colliders))
     }
 
-    fn sync(&mut self, bodies: &[Body], joints: &impl JointDriver) -> Result<(), String> {
+    fn sync(
+        &mut self,
+        bodies: &[BodyOf<impl BodyGeometry>],
+        joints: &impl JointDriver,
+    ) -> Result<(), String> {
         self.order.clear();
         for (slot, b) in bodies.iter().enumerate() {
             let kind = if !b.prescribed {
@@ -235,14 +269,21 @@ impl Simulation {
             if old.as_ref().is_some_and(|entry| entry.seen) {
                 return Err(format!("duplicate rigid body {}", b.id));
             }
-            let filtered = joints.filters_contacts(slot);
+            let filtered = joints.mount_filter(slot);
             let changed = old.as_ref().is_none_or(|entry| {
-                entry.filtered != filtered || !Arc::ptr_eq(&entry.geometry, &b.colliders)
+                entry.filtered != filtered || !entry.geometry.matches(&b.colliders)
             });
-            let shape = if changed {
-                collider(&b.colliders).map_err(|error| format!("body {}: {error}", b.id))?
-            } else {
-                None
+            let geometry = changed.then(|| BoundGeometry::new(&b.colliders));
+            let shape = match &geometry {
+                Some(geometry) => collider(geometry)
+                    .map_err(|error| format!("body {}: {error}", b.id))?
+                    .map(|mut shape| {
+                        shape.filter_contacts = filtered.is_some();
+                        let mut collider = shape.build();
+                        collider.geometry = Some(geometry.clone());
+                        collider
+                    }),
+                None => None,
             };
             let handle = match &old {
                 Some(entry) => entry.handle,
@@ -253,8 +294,7 @@ impl Simulation {
                 if let Some(&h) = self.world.bodies[handle].colliders().first() {
                     self.world.remove_collider(h);
                 }
-                if let Some(mut shape) = shape {
-                    shape.filter_contacts = filtered;
+                if let Some(shape) = shape {
                     self.world
                         .colliders
                         .insert_with_parent(shape, handle, &mut self.world.bodies);
@@ -307,8 +347,8 @@ impl Simulation {
             }
             if let Some(entry) = old {
                 entry.seen = true;
-                if changed {
-                    entry.geometry = b.colliders.clone();
+                if let Some(geometry) = geometry {
+                    entry.geometry = geometry;
                     entry.filtered = filtered;
                 }
                 if force_changed {
@@ -321,7 +361,7 @@ impl Simulation {
                     Binding {
                         handle,
                         seen: true,
-                        geometry: b.colliders.clone(),
+                        geometry: geometry.expect("new binding"),
                         filtered,
                         mass: b.mass,
                         gravity: b.gravity,
@@ -356,7 +396,7 @@ impl Simulation {
         }
     }
 
-    fn publish(&self, bodies: &mut [Body]) {
+    fn publish<G>(&self, bodies: &mut [BodyOf<G>]) {
         for (body, &handle) in bodies.iter_mut().zip(&self.order) {
             let rb = &self.world.bodies[handle];
             body.pose = Pose {
@@ -371,7 +411,7 @@ impl Simulation {
 
     pub(super) fn advance(
         &mut self,
-        bodies: &mut [Body],
+        bodies: &mut [BodyOf<impl BodyGeometry>],
         dt: f64,
         joints: &mut impl JointDriver,
         report: &mut Report<'_>,

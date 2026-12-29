@@ -1,7 +1,17 @@
-use super::{Articulation, Body, Command, DVec3, Drive, Error, Load, State, Step};
-use crate::{Collider, Pose, broad_phase::Aabb};
+use super::{Articulation, Command, DVec3, Drive, Error, Load, State, Step};
+use crate::{
+    BodyGeometry, BodyOf, Collider, Pose,
+    broad_phase::{Aabb, LocalTree},
+    geometry::{
+        boundary::{Raw, SourceKey},
+        contact::Housing,
+    },
+};
 use glam::DQuat;
+use std::sync::Arc;
 
+#[cfg(test)]
+mod geometry_tests;
 mod group;
 mod projection;
 pub use group::{GroupStep, RootStep, advance_group, advance_mixed};
@@ -32,25 +42,42 @@ enum Phase {
     Ready(Vec<Kick>),
 }
 
-pub struct Ship {
-    hull: Body,
-    rig: Articulation,
+pub struct Ship<G = Arc<[Collider]>> {
+    hull: BodyOf<G>,
+    rig: Articulation<G>,
     stamp: Stamp,
     commands: Vec<Command>,
-    members: Vec<Body>,
+    members: Vec<BodyOf<G>>,
     phase: Phase,
     fresh: bool,
 }
 
-fn angular_momentum(body: &Body, velocity: DVec3) -> DVec3 {
+fn angular_momentum<G>(body: &BodyOf<G>, velocity: DVec3) -> DVec3 {
     let r = glam::DMat3::from_quat(body.pose.rotation);
     r * body.mass.inertia * r.transpose() * velocity
 }
 
 impl Ship {
+    pub fn set_mount_interface(
+        &mut self,
+        member: u64,
+        housing: &Collider,
+        head: Aabb,
+    ) -> Result<(), Error> {
+        self.mount_interface(member, head, |parent| {
+            parent
+                .colliders
+                .iter()
+                .rposition(|c| c == housing)
+                .map(|i| Housing::Raw(Raw(i)))
+        })
+    }
+}
+
+impl<G: BodyGeometry> Ship<G> {
     pub fn new(
-        hull: Body,
-        rig: Articulation,
+        hull: BodyOf<G>,
+        rig: Articulation<G>,
         stamp: Stamp,
         states: &[(u64, State)],
     ) -> Result<Self, Error> {
@@ -61,8 +88,8 @@ impl Ship {
     }
 
     pub fn mounted(
-        base: Body,
-        rig: Articulation,
+        base: BodyOf<G>,
+        rig: Articulation<G>,
         stamp: Stamp,
         states: &[(u64, State)],
     ) -> Result<Self, Error> {
@@ -72,14 +99,14 @@ impl Ship {
         Self::build(base, rig, stamp, states)
     }
 
-    pub fn rigid(body: Body, stamp: Stamp) -> Result<Self, Error> {
+    pub fn rigid(body: BodyOf<G>, stamp: Stamp) -> Result<Self, Error> {
         let rig = Articulation::bare(body.id);
         Self::build(body, rig, stamp, &[])
     }
 
     fn build(
-        hull: Body,
-        rig: Articulation,
+        hull: BodyOf<G>,
+        rig: Articulation<G>,
         stamp: Stamp,
         states: &[(u64, State)],
     ) -> Result<Self, Error> {
@@ -108,7 +135,7 @@ impl Ship {
                 })
                 .collect::<Vec<_>>(),
         )?;
-        let mut members: Vec<Body> = Vec::with_capacity(commands.len());
+        let mut members: Vec<BodyOf<G>> = Vec::with_capacity(commands.len());
         for (node, cmd) in rig.nodes.iter().zip(&commands) {
             let parent = if node.parent == 0 {
                 &hull
@@ -124,7 +151,7 @@ impl Ship {
                 .normalize();
             let angular = parent.angular + parent.pose.rotation * mount.axis * cmd.state.speed;
             let offset = rotation * (link.mass.center - node.pivot);
-            members.push(Body {
+            members.push(BodyOf {
                 id: link.id,
                 mass: link.mass,
                 colliders: link.colliders.clone(),
@@ -156,19 +183,59 @@ impl Ship {
         })
     }
 
-    pub fn hull(&self) -> &Body {
+    pub fn hull(&self) -> &BodyOf<G> {
         &self.hull
     }
 
-    pub fn members(&self) -> &[Body] {
+    pub fn members(&self) -> &[BodyOf<G>] {
         &self.members
     }
 
-    pub fn set_mount_interface(
+    fn body(&self, slot: usize) -> &BodyOf<G> {
+        match slot {
+            0 => &self.hull,
+            slot => &self.members[slot - 1],
+        }
+    }
+
+    pub(crate) fn mount_pairs(
+        &self,
+    ) -> impl Iterator<Item = ([&BodyOf<G>; 2], Housing, Aabb)> + '_ {
+        self.rig
+            .nodes
+            .iter()
+            .zip(&self.members)
+            .filter_map(move |(node, child)| {
+                let interface = node.interface?;
+                Some((
+                    [self.body(node.parent), child],
+                    interface.housing,
+                    interface.head,
+                ))
+            })
+    }
+
+    pub fn set_sourced_mount_interface(
         &mut self,
         member: u64,
-        housing: &Collider,
+        tree: &LocalTree,
+        housing: SourceKey,
         head: Aabb,
+    ) -> Result<(), Error> {
+        self.mount_interface(member, head, |parent| {
+            let local = parent.colliders.local_tree()?;
+            if !local.same(tree) {
+                return None;
+            }
+            local.raw_for(housing).map(|_| Housing::Source(housing))
+        })
+    }
+
+    fn mount_interface(
+        &mut self,
+        member: u64,
+        head: Aabb,
+        resolve: impl FnOnce(&BodyOf<G>) -> Option<Housing>,
     ) -> Result<(), Error> {
         if !self.fresh
             || !head.min.is_finite()
@@ -183,17 +250,9 @@ impl Ship {
             .get(&member)
             .and_then(|s| s.checked_sub(1))
             .ok_or(Error::Link)?;
-        let node = &mut self.rig.nodes[index];
-        let parent = match node.parent {
-            0 => &self.hull,
-            slot => &self.members[slot - 1],
-        };
-        let housing = parent
-            .colliders
-            .iter()
-            .rposition(|c| c == housing)
-            .ok_or(Error::Mount)?;
-        node.interface = Some(super::MountInterface { housing, head });
+        let parent = self.body(self.rig.nodes[index].parent);
+        let housing = resolve(parent).ok_or(Error::Mount)?;
+        self.rig.nodes[index].interface = Some(super::MountInterface { housing, head });
         Ok(())
     }
 
@@ -225,11 +284,7 @@ impl Ship {
         let mut loads = vec![Load::ZERO; 1 + self.members.len()];
         for &(id, dv, dw) in kicks {
             let &slot = self.rig.slots.get(&id).ok_or(Error::Input)?;
-            let body = if slot == 0 {
-                &self.hull
-            } else {
-                &self.members[slot - 1]
-            };
+            let body = self.body(slot);
             loads[slot] = loads[slot].plus(Load {
                 linear: body.mass.kg * dv,
                 angular: angular_momentum(body, dw),
@@ -308,7 +363,7 @@ impl Ship {
         self.stamp
     }
 
-    pub fn detach(&mut self, stamp: Stamp, member: u64) -> Result<Ship, Error> {
+    pub fn detach(&mut self, stamp: Stamp, member: u64) -> Result<Self, Error> {
         if stamp != self.stamp || !matches!(self.phase, Phase::Waiting) {
             return Err(Error::Input);
         }
@@ -364,7 +419,7 @@ impl Ship {
         Ok(None)
     }
 
-    pub fn advance(&mut self, drives: &[(u64, Drive)]) -> Result<Step, Error> {
+    pub fn advance(&mut self, drives: &[(u64, Drive)]) -> Result<Step<G>, Error> {
         let group = advance_group(std::slice::from_mut(self), drives)?;
         Ok(Step {
             axes: group.axes,

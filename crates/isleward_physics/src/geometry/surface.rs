@@ -1,11 +1,12 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use glam::{DVec3, I64Vec2 as Point, I64Vec3};
+use glam::{DVec3, I64Vec2 as Point, I64Vec3, IVec3};
 
-use crate::{CELL, Collider, Hull};
-
-#[cfg(test)]
-mod tests;
+use super::{
+    BlockGeometry, Blocks, Columns, block_key,
+    storage::{self, Pages, Summary},
+};
+use crate::{CELL, Collider, Hull, broad_phase::Aabb};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Section {
@@ -194,17 +195,77 @@ fn convex_section(group: &[Section]) -> Option<Vec<Point>> {
     (area == filled && disjoint(group)).then_some(hull)
 }
 
-type IndexedBox = (usize, Collider);
+type Indexed = (usize, Collider);
+
+struct Origins {
+    count: usize,
+    joins: Vec<[usize; 2]>,
+}
+
+impl Origins {
+    fn join(&mut self, a: usize, b: usize) -> usize {
+        let index = self.count + self.joins.len();
+        self.joins.push([a, b]);
+        index
+    }
+
+    fn finish(self, shapes: &[Indexed]) -> Members {
+        let mut entries = vec![0; shapes.len()];
+        let mut stack = Vec::new();
+        let mut group = Vec::new();
+        for (i, &(origin, _)) in shapes.iter().enumerate() {
+            if origin < self.count {
+                entries[i] = origin;
+                continue;
+            }
+            stack.push(origin);
+            group.clear();
+            while let Some(node) = stack.pop() {
+                if node < self.count {
+                    group.push(node);
+                } else {
+                    stack.extend(self.joins[node - self.count]);
+                }
+            }
+            group.sort_unstable();
+            group.dedup();
+            entries[i] = self.count + entries.len();
+            entries.push(group.len());
+            entries.extend_from_slice(&group);
+        }
+        Members {
+            count: self.count,
+            entries: entries.into_boxed_slice(),
+        }
+    }
+}
+
+pub(crate) struct Members {
+    count: usize,
+    entries: Box<[usize]>,
+}
+
+impl Members {
+    pub(crate) fn get(&self, i: usize) -> &[usize] {
+        // 单来源直接内联；仅合并项指向同一数组尾部的有序成员段。
+        let Some(start) = self.entries[i].checked_sub(self.count) else {
+            return &self.entries[i..=i];
+        };
+        &self.entries[start + 1..][..self.entries[start]]
+    }
+}
 
 fn strips(
     axis: Axis,
     span: [i64; 2],
-    group: &[Section],
-    out: &mut Vec<Collider>,
-) -> BTreeMap<Section, Point> {
+    layer: &Layer,
+    origins: &mut Origins,
+    out: &mut Vec<Indexed>,
+) -> BTreeMap<usize, Point> {
+    let group = &layer.sections;
     let mut boxes = BTreeMap::new();
     let mut slopes = Vec::new();
-    for &s in group {
+    for (index, &s) in group.iter().enumerate() {
         let d = Point::from(s.cut);
         if d == Point::ZERO {
             for dir in [
@@ -213,22 +274,23 @@ fn strips(
                 -Point::ONE,
                 Point::new(1, -1),
             ] {
-                boxes.insert((dir.to_array(), s.corner(dir).to_array()), s);
+                boxes.insert((dir.to_array(), s.corner(dir).to_array()), index);
             }
         } else {
             let p = s.corner(d) * d;
-            slopes.push((s.cut, p.x + p.y, p.x, s));
+            slopes.push((s.cut, p.x + p.y, p.x, s, index));
         }
     }
     slopes.sort_unstable();
     let mut cuts = BTreeMap::new();
     let mut i = 0;
     while i < slopes.len() {
-        let (dir, level, _, first) = slopes[i];
+        let (dir, level, _, first, index) = slopes[i];
+        let mut origin = layer.origins[index];
         let d = Point::from(dir);
         let mut last = first;
         i += 1;
-        while let Some(&(next, k, x, s)) = slopes.get(i) {
+        while let Some(&(next, k, x, s, index)) = slopes.get(i) {
             if next != dir || k != level || x != slopes[i - 1].2 + 1 {
                 break;
             }
@@ -241,19 +303,20 @@ fn strips(
                 break;
             }
             cuts.insert(back, d);
+            origin = origins.join(origin, layer.origins[back]);
+            origin = origins.join(origin, layer.origins[index]);
             last = s;
             i += 1;
         }
-        out.push(axis.prism(
-            &outline(first.vertices().chain(last.vertices()).collect()),
-            span,
-        ));
+        let ring = outline(first.vertices().chain(last.vertices()).collect());
+        out.push((origin, axis.prism(&ring, span)));
     }
-    for (&s, &d) in &cuts {
+    for (&index, &d) in &cuts {
+        let s = group[index];
         let p = s.corner(d);
         let mut points: Vec<_> = s.vertices().filter(|&v| v != p).collect();
         points.extend([p - Point::new(d.x, 0), p - Point::new(0, d.y)]);
-        out.push(axis.prism(&outline(points), span));
+        out.push((layer.origins[index], axis.prism(&outline(points), span)));
     }
     cuts
 }
@@ -261,16 +324,23 @@ fn strips(
 #[derive(Default)]
 struct Layer {
     sections: Vec<Section>,
-    boxes: Vec<IndexedBox>,
+    origins: Vec<usize>,
+    boxes: Vec<Indexed>,
 }
 
-fn extrude(shapes: &mut Vec<Collider>, boxes: &mut Vec<IndexedBox>, axis: Axis, axes: u8) {
+fn extrude(
+    shapes: &mut Vec<Indexed>,
+    boxes: &mut Vec<Indexed>,
+    origins: &mut Origins,
+    axis: Axis,
+    axes: u8,
+) {
     let mut pieces = Vec::new();
-    shapes.retain(|c| {
-        let Some(piece) = axis.section(c) else {
+    shapes.retain(|(origin, c)| {
+        let Some((section, span)) = axis.section(c) else {
             return true;
         };
-        pieces.push(piece);
+        pieces.push((section, span, *origin));
         false
     });
     if pieces.is_empty() {
@@ -279,15 +349,18 @@ fn extrude(shapes: &mut Vec<Collider>, boxes: &mut Vec<IndexedBox>, axis: Axis, 
     pieces.sort_unstable();
     let mut layers = BTreeMap::<[i64; 2], Layer>::new();
     let mut input = pieces.into_iter().peekable();
-    while let Some((s, mut span)) = input.next() {
-        while let Some((_, next)) = input.next_if(|(p, t)| *p == s && span[1] == t[0]) {
+    while let Some((s, mut span, mut origin)) = input.next() {
+        while let Some((_, next, other)) = input.next_if(|(p, t, _)| *p == s && span[1] == t[0]) {
             span[1] = next[1];
+            origin = origins.join(origin, other);
         }
-        layers.entry(span).or_default().sections.push(s);
+        let layer = layers.entry(span).or_default();
+        layer.sections.push(s);
+        layer.origins.push(origin);
     }
     // 先跨块恢复背衬的完整跨度。仅在确有同跨度斜面的层中建立截面目录。
     if axes & (1 << axis.w) != 0 {
-        join_boxes(boxes, axis);
+        join_boxes(boxes, origins, axis);
     }
     boxes.retain(|entry| {
         let Some((s, span)) = axis.section(&entry.1) else {
@@ -297,6 +370,7 @@ fn extrude(shapes: &mut Vec<Collider>, boxes: &mut Vec<IndexedBox>, axis: Axis, 
             return true;
         };
         layer.sections.push(s);
+        layer.origins.push(entry.0);
         layer.boxes.push(entry.clone());
         false
     });
@@ -305,12 +379,17 @@ fn extrude(shapes: &mut Vec<Collider>, boxes: &mut Vec<IndexedBox>, axis: Axis, 
         if group.len() > 1
             && let Some(hull) = convex_section(group)
         {
-            shapes.push(axis.prism(&hull, span));
+            let origin = layer
+                .origins
+                .into_iter()
+                .reduce(|a, b| origins.join(a, b))
+                .unwrap();
+            shapes.push((origin, axis.prism(&hull, span)));
         } else {
-            let mut cuts = strips(axis, span, group, shapes);
+            let cuts = strips(axis, span, &layer, origins, shapes);
             let start = group.len() - layer.boxes.len();
-            for (&s, entry) in group[start..].iter().zip(layer.boxes) {
-                if cuts.remove(&s).is_none() {
+            for (i, entry) in layer.boxes.into_iter().enumerate() {
+                if !cuts.contains_key(&(start + i)) {
                     boxes.push(entry);
                 }
             }
@@ -318,13 +397,13 @@ fn extrude(shapes: &mut Vec<Collider>, boxes: &mut Vec<IndexedBox>, axis: Axis, 
     }
 }
 
-fn join_boxes(shapes: &mut Vec<IndexedBox>, axis: Axis) {
+fn join_boxes(shapes: &mut Vec<Indexed>, origins: &mut Origins, axis: Axis) {
     let Axis { u, v, w } = axis;
     shapes.sort_unstable_by(|(_, a), (_, b)| {
         let key = |c: &Collider| [c.min[u], c.min[v], c.max[u], c.max[v], c.min[w], c.max[w]];
         key(a).partial_cmp(&key(b)).unwrap()
     });
-    shapes.dedup_by(|(_, b), (index, a)| {
+    shapes.dedup_by(|(other, b), (index, a)| {
         if a.max[w] != b.min[w]
             || a.min[u] != b.min[u]
             || a.min[v] != b.min[v]
@@ -334,18 +413,574 @@ fn join_boxes(shapes: &mut Vec<IndexedBox>, axis: Axis) {
             return false;
         }
         a.max[w] = b.max[w];
-        *index = usize::MAX;
+        *index = origins.join(*index, *other);
         true
     });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CellBox {
+    lo: [i32; 3],
+    hi: [i32; 3],
+}
+
+impl CellBox {
+    fn from(c: &Collider) -> Self {
+        debug_assert!(c.hull.is_none());
+        Self {
+            lo: (c.min / CELL).as_ivec3().to_array(),
+            // 闭端点保证最后一格和第一格都能用有符号 32 位键表示。
+            hi: (c.max / CELL - 1.).as_ivec3().to_array(),
+        }
+    }
+
+    fn collider(self) -> Collider {
+        Collider::cuboid(
+            IVec3::from_array(self.lo).as_dvec3() * CELL,
+            (IVec3::from_array(self.hi).as_dvec3() + 1.) * CELL,
+        )
+    }
+
+    fn owner(self) -> [i32; 3] {
+        self.lo.map(|i| i.div_euclid(voxel::BLOCK_SIZE as i32))
+    }
+
+    fn key(self, Axis { u, v, w }: Axis) -> [u8; 20] {
+        let fields = [self.lo[u], self.lo[v], self.hi[u], self.hi[v], self.lo[w]];
+        let mut key = [0; 20];
+        for (out, i) in key.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+            *out = ((i as u32) ^ (1 << 31)).to_be_bytes();
+        }
+        key
+    }
+
+    fn indexed(self, w: usize) -> bool {
+        // 块内贪心已经穷尽同截面贴合。前序轴只跨块缝，不能制造新的块内贴合。
+        let n = voxel::BLOCK_SIZE as i32;
+        self.lo[w].rem_euclid(n) == 0
+            || self.hi[w].rem_euclid(n) == n - 1
+            || self.lo[w].div_euclid(n) != self.hi[w].div_euclid(n)
+    }
+
+    fn neighbor(self, axis: Axis, key: &[u8; 20], hi: i32) -> Option<Self> {
+        if self.key(axis)[..16] != key[..16] {
+            return None;
+        }
+        let mut other = self;
+        other.lo[axis.w] = (u32::from_be_bytes(key[16..].try_into().unwrap()) ^ (1 << 31)) as i32;
+        other.hi[axis.w] = hi;
+        Some(other)
+    }
+}
+
+type Intervals = Pages<20, i32, usize>;
+pub(crate) type CoverBlocks = Pages<12, Arc<BlockGeometry>, CoverSummary>;
+pub(crate) type CoverCursor<'a> = storage::Cursor<'a, 12, Arc<BlockGeometry>, CoverSummary>;
+
+pub(crate) type Checked = Result<f64, Arc<str>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LEAF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn valid_bounds(c: &Collider) -> bool {
+    c.min.is_finite() && c.max.is_finite() && c.min.cmplt(c.max).all()
+}
+
+pub(crate) fn check<'a>(mut leaves: impl Iterator<Item = &'a Collider>) -> Checked {
+    leaves.try_fold(f64::MAX, |min, c| {
+        #[cfg(test)]
+        LEAF_CHECKS.set(LEAF_CHECKS.get() + 1);
+        if !valid_bounds(c) {
+            return Err("invalid collider bounds".into());
+        }
+        let thickness = if c.hull.is_some() {
+            crate::solver::leaf(c)?.1.ccd_thickness()
+        } else {
+            ((c.max - c.min) * 0.5).min_element()
+        };
+        Ok(min.min(thickness))
+    })
+}
+
+pub(crate) struct CoverSummary {
+    pub(crate) bounds: Aabb,
+    pub(crate) leaves: usize,
+    checked: Checked,
+}
+
+impl CoverSummary {
+    fn new(page: &BlockGeometry) -> Self {
+        Self {
+            bounds: page.bounds(),
+            leaves: page.colliders.len(),
+            checked: check(page.colliders.iter()),
+        }
+    }
+}
+
+impl Summary for CoverSummary {
+    fn join(left: &Self, right: &Self) -> Self {
+        Self {
+            bounds: left.bounds.union(right.bounds),
+            leaves: left.leaves + right.leaves,
+            checked: left
+                .checked
+                .clone()
+                .and_then(|l| right.checked.clone().map(|r| l.min(r))),
+        }
+    }
+
+    fn weight(&self) -> usize {
+        self.leaves
+    }
+}
+
+const COUPLED: u8 = 1 << 3;
+
+struct Dependencies {
+    flags: u8,
+    pages: usize,
+}
+
+impl Summary for Dependencies {
+    fn join(left: &Self, right: &Self) -> Self {
+        Self {
+            flags: left.flags | right.flags,
+            pages: left.pages + right.pages,
+        }
+    }
+
+    fn weight(&self) -> usize {
+        self.pages
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Hulls {
+    dependencies: Pages<12, (), Dependencies>,
+    pub(crate) blocks: CoverBlocks,
+    pub(crate) columns: Columns,
+}
+
+impl Hulls {
+    fn remove(&mut self, key: &[u8; 12]) {
+        self.dependencies.remove(key);
+        self.columns.replace(self.blocks.get(key), None);
+        self.blocks.remove(key);
+    }
+}
+
+fn coupled(blocks: &Blocks, c: &Collider, axis: Axis, section: Section, span: [i64; 2]) -> bool {
+    let p = (c.min / CELL).as_i64vec3();
+    for d in 0..3 {
+        for step in [-1, 1] {
+            let mut cell = p;
+            cell[d] += step;
+            let Ok(_) = i32::try_from(cell[d]) else {
+                continue;
+            };
+            let position = cell
+                .as_ivec3()
+                .div_euclid(IVec3::splat(voxel::BLOCK_SIZE as i32));
+            let Some(block) = blocks.get(&block_key(position)) else {
+                continue;
+            };
+            let center = (cell.as_dvec3() + 0.5) * CELL;
+            if block
+                .tree
+                .get()
+                .unwrap()
+                .at_cell(&block.colliders, center, |other| {
+                    let Some((cross, range)) = axis.section(other) else {
+                        return false;
+                    };
+                    if d == axis.w {
+                        cross == section
+                    } else {
+                        range == span
+                    }
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct BoxRuns {
+    axes: [Intervals; 3],
+    pub(crate) blocks: CoverBlocks,
+    pub(crate) columns: Columns,
+    pub(crate) hulls: Option<Arc<Hulls>>,
+}
+
+struct Edit {
+    shape: CellBox,
+    sign: i32,
+}
+
+impl BoxRuns {
+    pub(crate) fn checked(&self) -> Checked {
+        let boxes = self
+            .blocks
+            .summary()
+            .map_or(Ok(f64::MAX), |s| s.checked.clone())?;
+        let hulls = self.hulls.as_ref().and_then(|h| h.blocks.summary());
+        Ok(boxes.min(hulls.map_or(Ok(f64::MAX), |s| s.checked.clone())?))
+    }
+
+    pub(super) fn certified(&self, raw: &Blocks) -> Option<&Self> {
+        let Some(hulls) = &self.hulls else {
+            return Some(self);
+        };
+        let flags = hulls.dependencies.summary()?.flags;
+        if flags & COUPLED != 0 {
+            return None;
+        }
+        // X 与通用 XYZ 的首轮重合。Y/Z 预拼必须看原块两端，合并叶会隐藏内部块缝。
+        if let Some(boxes) = self.blocks.summary() {
+            let span = CELL * voxel::BLOCK_SIZE as f64;
+            for (i, [lower, upper]) in raw.summary()?.seams.into_iter().enumerate() {
+                let w = i + 1;
+                if flags & (1 << w) != 0
+                    && lower & upper != 0
+                    && (boxes.bounds.min[w] / span).floor() + 1.
+                        < (boxes.bounds.max[w] / span).ceil()
+                {
+                    return None;
+                }
+            }
+        }
+        Some(self)
+    }
+
+    fn update_hulls(&mut self, blocks: &Blocks, position: IVec3) {
+        let key = block_key(position);
+        if let Some(block) = blocks.get(&key) {
+            self.check_hulls(key, blocks, block);
+        } else if let Some(hulls) = &mut self.hulls
+            && hulls.dependencies.get(&key).is_some()
+        {
+            Arc::make_mut(hulls).remove(&key);
+        }
+        for d in IVec3::AXES {
+            for neighbor in [position + d, position - d] {
+                let key = block_key(neighbor);
+                if self
+                    .hulls
+                    .as_ref()
+                    .is_some_and(|h| h.dependencies.get(&key).is_some())
+                    && let Some(block) = blocks.get(&key)
+                {
+                    self.check_hulls(key, blocks, block);
+                }
+            }
+        }
+    }
+
+    fn check_hulls(&mut self, key: [u8; 12], blocks: &Blocks, block: &Arc<BlockGeometry>) {
+        let mut flags = 0;
+        let mut shapes = Vec::new();
+        for c in block.colliders.iter().filter(|c| c.hull.is_some()) {
+            #[cfg(test)]
+            scans::record(|s| s.hull_checks += 1);
+            if !block.pieces.is_empty() {
+                flags = COUPLED;
+                break;
+            }
+            let Some((axis, (section, span))) = (0..3).find_map(|w| {
+                let axis = Axis::new(w);
+                axis.section(c).map(|pair| (axis, pair))
+            }) else {
+                shapes.push(c.clone());
+                continue;
+            };
+            if coupled(blocks, c, axis, section, span) {
+                flags = COUPLED;
+                break;
+            }
+            flags |= 1 << axis.w;
+            shapes.push(axis.prism(&outline(section.vertices().collect()), span));
+        }
+        if flags == 0 && shapes.is_empty() {
+            if let Some(hulls) = &mut self.hulls
+                && hulls.dependencies.get(&key).is_some()
+            {
+                Arc::make_mut(hulls).remove(&key);
+            }
+            return;
+        }
+        let hulls = Arc::make_mut(self.hulls.get_or_insert_with(Arc::default));
+        hulls
+            .dependencies
+            .insert(key, (), Dependencies { flags, pages: 1 });
+        let previous = hulls.blocks.get(&key);
+        if flags == COUPLED {
+            hulls.columns.replace(previous, None);
+            hulls.blocks.remove(&key);
+            return;
+        }
+        if previous.is_some_and(|b| b.colliders == shapes) {
+            return;
+        }
+        let page = if shapes == block.colliders {
+            block.clone()
+        } else {
+            Self::page(shapes)
+        };
+        hulls.columns.replace(previous, Some(&page));
+        let summary = CoverSummary::new(&page);
+        hulls.blocks.insert(key, page, summary);
+    }
+
+    pub(super) fn build(blocks: &Blocks, columns: &Columns, len: usize) -> Self {
+        #[cfg(test)]
+        scans::record(|s| s.cold += len);
+        let mut runs = Self::default();
+        let mut boxes = Vec::with_capacity(len);
+        boxes.extend(
+            columns
+                .iter()
+                .filter(|c| c.hull.is_none())
+                .map(CellBox::from),
+        );
+        if boxes.len() < len {
+            for (key, block) in blocks.iter() {
+                runs.check_hulls(*key, blocks, block);
+            }
+        }
+        for (w, intervals) in runs.axes.iter_mut().enumerate() {
+            let axis = Axis::new(w);
+            let Axis { u, v, .. } = axis;
+            let key = |b: &CellBox| [b.lo[u], b.lo[v], b.hi[u], b.hi[v], b.lo[w]];
+            boxes.sort_unstable_by_key(key);
+            boxes.dedup_by(|b, a| {
+                if a.hi[w].checked_add(1) != Some(b.lo[w]) || key(a)[..4] != key(b)[..4] {
+                    return false;
+                }
+                a.hi[w] = b.hi[w];
+                true
+            });
+            for &b in boxes.iter().filter(|b| b.indexed(w)) {
+                intervals.insert(b.key(axis), b.hi[w], 1);
+            }
+        }
+        let share = boxes.len() >= len - boxes.len();
+        if share {
+            runs.columns = columns.clone();
+        }
+        boxes.sort_unstable_by_key(|b| (b.owner(), *b));
+        for group in boxes.chunk_by(|a, b| a.owner() == b.owner()) {
+            let key = block_key(group[0].owner().into());
+            let base = blocks.get(&key).unwrap();
+            let block = if base.colliders.len() == group.len()
+                && group.iter().copied().eq(base
+                    .colliders
+                    .iter()
+                    .filter(|c| c.hull.is_none())
+                    .map(CellBox::from))
+            {
+                base.clone()
+            } else {
+                Self::page(group.iter().map(|b| b.collider()).collect())
+            };
+            if !share || !Arc::ptr_eq(base, &block) {
+                runs.columns.replace(share.then_some(base), Some(&block));
+            }
+            runs.store(key, block);
+        }
+        if share && boxes.len() < len {
+            for (key, block) in blocks.iter() {
+                if runs.blocks.get(key).is_none() {
+                    runs.columns.replace(Some(block), None);
+                }
+            }
+        }
+        runs
+    }
+
+    fn page(colliders: Vec<Collider>) -> Arc<BlockGeometry> {
+        Arc::new(BlockGeometry {
+            colliders,
+            pieces: Vec::new(),
+            tree: Default::default(),
+        })
+    }
+
+    fn store(&mut self, key: [u8; 12], block: Arc<BlockGeometry>) {
+        let summary = CoverSummary::new(&block);
+        self.blocks.insert(key, block, summary);
+    }
+
+    pub(super) fn updated(
+        &self,
+        old: &Blocks,
+        new: &Blocks,
+        dirty: impl Iterator<Item = IVec3>,
+    ) -> Self {
+        let mut runs = self.clone();
+        let mut edits = Vec::new();
+        let mixed = new.summary().is_some_and(|s| !s.boxes_only);
+        if !mixed {
+            runs.hulls = None;
+        }
+        for block in dirty {
+            let key = block_key(block);
+            let before = old.get(&key).map_or(&[][..], |b| b.colliders.as_slice());
+            let after = new.get(&key).map_or(&[][..], |b| b.colliders.as_slice());
+            if mixed {
+                runs.update_hulls(new, block);
+            }
+            #[cfg(test)]
+            scans::record(|s| s.dirty_raw += before.len() + after.len());
+            for (from, to, sign) in [(before, after, -1), (after, before, 1)] {
+                let mut other = to.iter().filter(|c| c.hull.is_none()).peekable();
+                for c in from.iter().filter(|c| c.hull.is_none()) {
+                    while other
+                        .next_if(|v| super::collider_order(v, c).is_lt())
+                        .is_some()
+                    {}
+                    if other.next_if(|v| *v == c).is_none() {
+                        runs.apply(0, CellBox::from(c), sign, &mut edits);
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        scans::record(|s| s.emitted += edits.len());
+        edits.sort_unstable_by_key(|e| (e.shape.owner(), e.shape));
+        edits.dedup_by(|b, a| {
+            if a.shape != b.shape {
+                return false;
+            }
+            a.sign += b.sign;
+            true
+        });
+        edits.retain(|e| e.sign != 0);
+        #[cfg(test)]
+        scans::record(|s| s.net += edits.len());
+        for group in edits.chunk_by(|a, b| a.shape.owner() == b.shape.owner()) {
+            runs.rewrite(group, new);
+        }
+        runs
+    }
+
+    fn apply(&mut self, w: usize, mut b: CellBox, sign: i32, edits: &mut Vec<Edit>) {
+        if w == 3 {
+            edits.push(Edit { shape: b, sign });
+            return;
+        }
+        if !b.indexed(w) {
+            self.apply(w + 1, b, sign, edits);
+            return;
+        }
+        #[cfg(test)]
+        scans::record(|s| s.axes[w] += 1);
+        let axis = Axis::new(w);
+        let key = b.key(axis);
+        let left = || {
+            self.axes[w]
+                .predecessor(&key)
+                .and_then(|(k, &end)| b.neighbor(axis, k, end))
+        };
+        if sign < 0 {
+            let run = self.axes[w]
+                .get(&key)
+                .map(|&end| {
+                    let mut run = b;
+                    run.hi[w] = end;
+                    run
+                })
+                .or_else(left)
+                .expect("删除的整盒不在本版区间内");
+            assert!(b.hi[w] <= run.hi[w]);
+            self.remove(axis, run, edits);
+            if run.lo[w] < b.lo[w] {
+                let mut prefix = run;
+                prefix.hi[w] = b.lo[w] - 1;
+                self.add(axis, prefix, edits);
+            }
+            if b.hi[w] < run.hi[w] {
+                let mut suffix = run;
+                suffix.lo[w] = b.hi[w] + 1;
+                self.add(axis, suffix, edits);
+            }
+            return;
+        }
+        if let Some(run) = left()
+            && run.hi[w].checked_add(1) == Some(b.lo[w])
+        {
+            self.remove(axis, run, edits);
+            b.lo[w] = run.lo[w];
+        }
+        if let Some((k, &end)) = self.axes[w].successor(&key)
+            && let Some(run) = b.neighbor(axis, k, end)
+            && b.hi[w].checked_add(1) == Some(run.lo[w])
+        {
+            self.remove(axis, run, edits);
+            b.hi[w] = run.hi[w];
+        }
+        self.add(axis, b, edits);
+    }
+
+    fn remove(&mut self, axis: Axis, run: CellBox, edits: &mut Vec<Edit>) {
+        assert!(self.axes[axis.w].remove(&run.key(axis)));
+        self.apply(axis.w + 1, run, -1, edits);
+    }
+
+    fn add(&mut self, axis: Axis, run: CellBox, edits: &mut Vec<Edit>) {
+        self.axes[axis.w].insert(run.key(axis), run.hi[axis.w], 1);
+        self.apply(axis.w + 1, run, 1, edits);
+    }
+
+    fn rewrite(&mut self, edits: &[Edit], raw: &Blocks) {
+        let key = block_key(edits[0].shape.owner().into());
+        let previous = self.blocks.get(&key);
+        let mut old = previous.map_or(&[][..], |p| p.colliders.as_slice());
+        #[cfg(test)]
+        scans::record(|s| {
+            s.pages += 1;
+            s.prior_page_leaves += old.len();
+        });
+        let mut boxes = Vec::with_capacity(old.len() + edits.len());
+        for edit in edits {
+            let split = old.partition_point(|c| CellBox::from(c) < edit.shape);
+            boxes.extend_from_slice(&old[..split]);
+            old = &old[split..];
+            if edit.sign == 1 {
+                boxes.push(edit.shape.collider());
+            } else {
+                debug_assert_eq!(edit.sign, -1);
+                debug_assert_eq!(CellBox::from(&old[0]), edit.shape);
+                old = &old[1..];
+            }
+        }
+        boxes.extend_from_slice(old);
+        if boxes.is_empty() {
+            self.columns.replace(previous, None);
+            self.blocks.remove(&key);
+            return;
+        }
+        let block = match raw.get(&key) {
+            Some(source) if source.colliders == boxes => source.clone(),
+            _ => Self::page(boxes),
+        };
+        self.columns.replace(previous, Some(&block));
+        self.store(key, block);
+    }
 }
 
 const LARGE: usize = 1024;
 
 // 散列只排除根本没有相对端面的方向。桶冲突会多排一次序，绝不能代替精确贴合判定。
-fn possible_axes(source: &[Collider]) -> u8 {
+fn possible_axes<'a>(source: impl Iterator<Item = &'a Collider>) -> u8 {
     let mut planes = [0u8; 8192];
     let mut axes = 0;
-    for c in source.iter().filter(|c| c.hull.is_none()) {
+    for c in source.filter(|c| c.hull.is_none()) {
         for w in 0..3 {
             let bit = 1 << w;
             if axes & bit != 0 {
@@ -367,6 +1002,7 @@ fn possible_axes(source: &[Collider]) -> u8 {
 pub(crate) struct Surface {
     pub colliders: Arc<[Collider]>,
     pub patch: Option<LeafPatch>,
+    pub members: Members,
 }
 
 pub(crate) struct LeafPatch {
@@ -375,43 +1011,60 @@ pub(crate) struct LeafPatch {
 }
 
 pub(crate) fn compile(source: &[Collider]) -> Option<Surface> {
-    if source.len() < 2 {
+    // 非法盒不能被拼入正常分片，也不能进入浮点排序。保留原叶以交给绑定校验。
+    if source.iter().any(|c| !valid_bounds(c)) {
         return None;
     }
-    let simple = !source.iter().any(|c| c.hull.is_some());
-    let large = source.len() >= LARGE;
-    let axes = if large { possible_axes(source) } else { 7 };
+    compile_iter(source.len(), || source.iter())
+}
+
+pub(crate) fn compile_iter<'a, I: Iterator<Item = &'a Collider>>(
+    len: usize,
+    source: impl Fn() -> I,
+) -> Option<Surface> {
+    #[cfg(test)]
+    scans::record(|s| s.generic += len);
+    if len < 2 {
+        return None;
+    }
+    let simple = !source().any(|c| c.hull.is_some());
+    let large = len >= LARGE;
+    let axes = if large { possible_axes(source()) } else { 7 };
     if axes == 0 && simple {
         return None;
     }
+    let mut origins = Origins {
+        count: len,
+        joins: Vec::new(),
+    };
     let mut shapes = Vec::new();
-    let mut boxes = Vec::with_capacity(source.len());
-    for (i, c) in source.iter().enumerate() {
+    let mut boxes = Vec::with_capacity(len);
+    for (i, c) in source().enumerate() {
         if c.hull.is_some() {
-            shapes.push(c.clone());
+            shapes.push((i, c.clone()));
         } else {
             boxes.push((i, c.clone()));
         }
     }
     for w in 0..3 {
-        extrude(&mut shapes, &mut boxes, Axis::new(w), axes);
+        extrude(&mut shapes, &mut boxes, &mut origins, Axis::new(w), axes);
     }
     for w in 0..3 {
         if axes & (1 << w) != 0 {
-            join_boxes(&mut boxes, Axis::new(w));
+            join_boxes(&mut boxes, &mut origins, Axis::new(w));
         }
     }
-    if shapes.len() + boxes.len() >= source.len() {
+    if shapes.len() + boxes.len() >= len {
         return None;
     }
-    super::sort_colliders(&mut shapes);
+    shapes.sort_unstable_by(|(_, a), (_, b)| super::collider_order(a, b));
     boxes.sort_unstable_by(|(_, a), (_, b)| super::collider_order(a, b));
-    let patch = (large && source.len() - boxes.len() <= source.len() / 16).then(|| {
-        let mut retained = vec![usize::MAX; source.len()];
+    let patch = (large && len - boxes.len() <= len / 16).then(|| {
+        let mut retained = vec![usize::MAX; len];
         let mut added: Vec<_> = (0..shapes.len()).collect();
         for (i, &(old, _)) in boxes.iter().enumerate() {
             let index = i + shapes.len();
-            if old == usize::MAX {
+            if old >= len {
                 added.push(index);
             } else {
                 retained[old] = index;
@@ -419,9 +1072,50 @@ pub(crate) fn compile(source: &[Collider]) -> Option<Surface> {
         }
         LeafPatch { retained, added }
     });
-    shapes.extend(boxes.into_iter().map(|(_, c)| c));
+    shapes.extend(boxes);
+    let members = origins.finish(&shapes);
     Some(Surface {
-        colliders: shapes.into(),
+        colliders: shapes.into_iter().map(|(_, c)| c).collect(),
         patch,
+        members,
     })
 }
+
+#[cfg(test)]
+pub(crate) mod scans {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Work {
+        pub cold: usize,
+        pub generic: usize,
+        pub dirty_raw: usize,
+        pub axes: [usize; 3],
+        pub emitted: usize,
+        pub net: usize,
+        pub pages: usize,
+        pub prior_page_leaves: usize,
+        pub nodes: usize,
+        pub leaf_tests: usize,
+        pub hull_checks: usize,
+        pub hull_nodes: usize,
+        pub fallback_checks: usize,
+    }
+
+    thread_local! { static WORK: Cell<Work> = Cell::default(); }
+
+    pub(crate) fn record(change: impl FnOnce(&mut Work)) {
+        WORK.with(|slot| {
+            let mut work = slot.get();
+            change(&mut work);
+            slot.set(work);
+        });
+    }
+
+    pub(crate) fn take() -> Work {
+        WORK.take()
+    }
+}
+
+#[cfg(test)]
+mod tests;

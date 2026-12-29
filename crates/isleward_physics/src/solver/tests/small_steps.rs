@@ -26,7 +26,7 @@ fn empty_and_prescribed_scenes_expire_old_supports() {
     let mut engine = SmallSteps::new(SmallStepConfig::default()).unwrap();
     let mut pair = load();
     engine.step(&mut bp, &mut pair, DT).unwrap();
-    engine.step(&mut bp, &mut [], DT).unwrap();
+    engine.step(&mut bp, &mut [] as &mut [Body], DT).unwrap();
     assert!(engine.impulses().is_empty());
     pair[0].linear.x = 12.;
     engine.step(&mut bp, &mut pair[..1], DT).unwrap();

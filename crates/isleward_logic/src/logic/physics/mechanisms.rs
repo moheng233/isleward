@@ -1,9 +1,11 @@
-use super::{Body, CELL, DT, LogicWorld, Pose, SpatialId, SpatialSnapshot, Symbol, VoxelModel};
+use super::{
+    CELL, DT, LocalTree, LogicWorld, Pose, SpatialId, SpatialSnapshot, Symbol, TreeBody, VoxelModel,
+};
 use crate::material::{OAK, ROCK, STEEL_PANEL, TIMBER_PANEL};
 use glam::{DVec3, IVec3};
 use isleward_physics::solver::{
     articulation::{Articulation, GroupStep, Joint, Ship, Stamp, advance_group},
-    revolute::{Drive, Error, Link, Motor, Mount, State},
+    revolute::{Drive, Error, Motor, Mount, State, TreeLink},
 };
 use std::f64::consts::TAU;
 
@@ -54,7 +56,7 @@ pub struct Bench {
     base: SpatialId,
     plate: SpatialId,
     cargo: Option<SpatialId>,
-    ships: Vec<Ship>,
+    ships: Vec<Ship<LocalTree>>,
     input: Input,
     meter: Meter,
 }
@@ -142,7 +144,7 @@ impl Bench {
         self.world.snapshots()
     }
 
-    fn body(&self, id: SpatialId) -> Body {
+    fn body(&self, id: SpatialId) -> TreeBody {
         let mut b = self.world.physics.projection.body(id).unwrap().clone();
         b.gravity = self.world.gravity(b.center());
         b
@@ -156,7 +158,7 @@ impl Bench {
         }
     }
 
-    fn assemble(&self, coupling: Coupling) -> Result<Vec<Ship>, Error> {
+    fn assemble(&self, coupling: Coupling) -> Result<Vec<Ship<LocalTree>>, Error> {
         let root = self.body(self.base);
         let plate = self.body(self.plate);
         let stamp = self.stamp(self.base);
@@ -182,7 +184,7 @@ impl Bench {
                 limits: None,
             },
             motor: MOTOR,
-            link: Link {
+            link: TreeLink {
                 id: plate.id,
                 mass: plate.mass,
                 colliders: plate.colliders,
@@ -200,7 +202,11 @@ impl Bench {
         Ok(vec![Ship::mounted(root, rig, stamp, &[(plate.id, state)])?])
     }
 
-    fn solve(&mut self, input: Input, cargo: Option<SpatialId>) -> Result<GroupStep, Error> {
+    fn solve(
+        &mut self,
+        input: Input,
+        cargo: Option<SpatialId>,
+    ) -> Result<GroupStep<LocalTree>, Error> {
         if self.ships.is_empty()
             || (input.coupling != Coupling::Free && self.input.coupling == Coupling::Free)
         {

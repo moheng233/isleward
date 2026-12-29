@@ -28,7 +28,7 @@ impl Start {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Patch {
     bodies: [usize; 2],
-    leaves: [u32; 2],
+    leaves: [usize; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -143,14 +143,6 @@ impl Contacts {
                 {
                     continue;
                 }
-                let patch = Patch {
-                    bodies: [slot(first), slot(second)],
-                    leaves: if i < j {
-                        [m.subshape1, m.subshape2]
-                    } else {
-                        [m.subshape2, m.subshape1]
-                    },
-                };
                 let pos1 = m
                     .subshape_pos1()
                     .map_or(*left.position(), |p| *left.position() * *p);
@@ -163,6 +155,11 @@ impl Contacts {
                 let mut impact = false;
                 for contact in &data.solver_contacts {
                     let point_id = contact.contact_indices()[0];
+                    let [left, right] = pair.raw_leaves(ordinal, point_id as usize);
+                    let patch = Patch {
+                        bodies: [slot(first), slot(second)],
+                        leaves: if i < j { [left, right] } else { [right, left] },
+                    };
                     let p = &m.points[point_id as usize];
                     let point = if data.relative_dominance > 0 {
                         sb.center + p.data.solver_dp2
@@ -268,7 +265,7 @@ impl Contacts {
                     warm.push(s.rows.len());
                 }
                 s.rows.push(ContactRow {
-                    leaves: patch.leaves.map(|leaf| leaf as usize),
+                    leaves: patch.leaves,
                     // 固定体在 Rapier 中没有质量矩，账本的力臂仍相对实体自身质心。
                     centers: patch.bodies.map(|i| s.before[i].center),
                     seed_normal,

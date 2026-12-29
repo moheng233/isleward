@@ -11,7 +11,7 @@ pub(super) enum Stage {
 
 impl Physics {
     #[cold]
-    pub(super) fn log_failure(&self, stage: Stage, bodies: &[Body], error: &str) {
+    pub(super) fn log_failure(&self, stage: Stage, bodies: &[TreeBody], error: &str) {
         let _ = self.write_failure(io::stderr().lock(), stage, bodies, error);
     }
 
@@ -19,7 +19,7 @@ impl Physics {
         &self,
         mut out: impl Write,
         stage: Stage,
-        bodies: &[Body],
+        bodies: &[TreeBody],
         error: &str,
     ) -> io::Result<()> {
         let ships = &self.shafts.ships;
@@ -85,7 +85,7 @@ impl Physics {
             if let Some(bounds) = self
                 .projection
                 .debug_boundary(r.head)
-                .and_then(|b| b.local().bounds())
+                .and_then(|b| b.body.colliders.bounds())
             {
                 write!(
                     out,

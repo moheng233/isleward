@@ -1,10 +1,12 @@
 use super::{
     ContactDiagnostic,
-    revolute::{Drive, Error, Link, Load, Motor, Mount, Revolute, State},
+    revolute::{Drive, Error, LinkOf, Load, Motor, Mount, Revolute, State},
 };
-use crate::{Body, broad_phase::Aabb};
+#[cfg(test)]
+use crate::{Body, solver::revolute::Link};
+use crate::{BodyGeometry, BodyOf, Collider, broad_phase::Aabb, geometry::contact::Housing};
 use glam::DVec3;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 mod ship;
 #[cfg(test)]
@@ -13,10 +15,10 @@ mod tests;
 pub use ship::{GroupStep, Receipt, RootStep, Ship, Stamp, advance_group, advance_mixed};
 
 #[derive(Clone)]
-pub struct Joint {
+pub struct Joint<G = Arc<[Collider]>> {
     pub mount: Mount,
     pub motor: Motor,
-    pub link: Link,
+    pub link: LinkOf<G>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -27,8 +29,8 @@ pub struct Command {
 }
 
 #[derive(Debug)]
-pub struct AxisStep {
-    pub member: Body,
+pub struct AxisStep<G = Arc<[Collider]>> {
+    pub member: BodyOf<G>,
     pub state: State,
     pub motor_impulse: f64,
     pub consumed_j: f64,
@@ -45,8 +47,8 @@ pub struct Limit {
 }
 
 #[derive(Debug)]
-pub struct Step {
-    pub axes: Vec<AxisStep>,
+pub struct Step<G = Arc<[Collider]>> {
+    pub axes: Vec<AxisStep<G>>,
     pub on_root: Load,
     pub contacts: Vec<ContactDiagnostic>,
     pub limits: Vec<Limit>,
@@ -55,13 +57,13 @@ pub struct Step {
 
 #[derive(Clone, Copy)]
 struct MountInterface {
-    housing: usize,
+    housing: Housing,
     head: Aabb,
 }
 
 #[derive(Clone)]
-struct Node {
-    joint: Joint,
+struct Node<G> {
+    joint: Joint<G>,
     parent: usize,
     interface: Option<MountInterface>,
     pivot: DVec3,
@@ -70,9 +72,9 @@ struct Node {
 }
 
 #[derive(Clone)]
-pub struct Articulation {
+pub struct Articulation<G = Arc<[Collider]>> {
     root: u64,
-    nodes: Vec<Node>,
+    nodes: Vec<Node<G>>,
     slots: BTreeMap<u64, usize>,
 }
 
@@ -104,8 +106,8 @@ impl Load {
     }
 }
 
-impl Articulation {
-    pub fn new(root: u64, joints: Vec<Joint>) -> Result<Self, Error> {
+impl<G: BodyGeometry> Articulation<G> {
+    pub fn new(root: u64, joints: Vec<Joint<G>>) -> Result<Self, Error> {
         if joints.is_empty() {
             return Err(Error::Mount);
         }
@@ -139,7 +141,7 @@ impl Articulation {
 
     fn append(
         &mut self,
-        joint: Joint,
+        joint: Joint<G>,
         pivot: DVec3,
         inertia: f64,
         interface: Option<MountInterface>,
@@ -191,10 +193,10 @@ impl Articulation {
 
     pub fn step(
         &mut self,
-        base: &Body,
+        base: &BodyOf<G>,
         commands: &[Command],
         gravity: DVec3,
-    ) -> Result<Step, Error> {
+    ) -> Result<Step<G>, Error> {
         if !base.prescribed
             || base.angular != DVec3::ZERO
             || base.id != self.root

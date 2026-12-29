@@ -5,6 +5,9 @@ mod pair_management;
 mod pair_update;
 mod queries;
 mod solver_graph;
+mod surface;
+#[cfg(test)]
+mod surface_tests;
 
 use crate::solver::kernel::data::Coarena;
 use crate::solver::kernel::dynamics::solver::solver_contact_graph::{

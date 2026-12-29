@@ -13,6 +13,7 @@ use parry3d_f64::bounding_volume::{Aabb, BoundingVolume};
 #[derive(Clone, Debug)]
 pub struct Collider {
     pub(crate) coll_type: ColliderType,
+    pub(crate) geometry: Option<crate::geometry::contact::BoundGeometry>,
     pub(crate) shape: ColliderShape,
     pub(crate) mprops: ColliderMassProps,
     pub(crate) changes: ColliderChanges,
@@ -119,7 +120,7 @@ impl Collider {
 #[derive(Clone, Debug)]
 #[must_use = "Builder functions return the updated builder"]
 pub struct ColliderBuilder {
-    pub shape: SharedShape,
+    pub shape: ColliderShape,
     pub mass_properties: ColliderMassProps,
     pub friction: Real,
     pub restitution: Real,
@@ -141,9 +142,9 @@ impl Default for ColliderBuilder {
 }
 
 impl ColliderBuilder {
-    pub fn new(shape: SharedShape) -> Self {
+    pub fn new(shape: impl Into<ColliderShape>) -> Self {
         Self {
-            shape,
+            shape: shape.into(),
             mass_properties: ColliderMassProps::default(),
             friction: Self::default_friction(),
             restitution: 0.0,
@@ -213,6 +214,7 @@ impl ColliderBuilder {
 
         Collider {
             shape,
+            geometry: None,
             mprops: self.mass_properties.clone(),
             material,
             parent: None,

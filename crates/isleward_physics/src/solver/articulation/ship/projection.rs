@@ -7,7 +7,10 @@ pub(super) struct Projection {
 }
 
 // 角色等外部系统在物理刻外修正速度时，只投影本次增量，不推进 Rapier 的时钟。
-pub(super) fn project(ship: &Ship, loads: &[Load]) -> Result<Projection, Error> {
+pub(super) fn project<G: crate::BodyGeometry>(
+    ship: &Ship<G>,
+    loads: &[Load],
+) -> Result<Projection, Error> {
     let root_dofs = if ship.hull.prescribed { 0 } else { 6 };
     let n = root_dofs + ship.members.len();
     let mut mass = DMatrix::zeros(n, n);

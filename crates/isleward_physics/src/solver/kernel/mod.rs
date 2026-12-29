@@ -36,8 +36,10 @@ pub(super) use dynamics::{
     GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, MassProperties, RigidBody,
     RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
 };
-pub(super) use geometry::{CONTACT_BATCH, ColliderBuilder, SharedShape, SolverFlags};
+pub(super) use geometry::{
+    CONTACT_BATCH, ColliderBuilder, ColliderShape, SharedShape, SolverFlags,
+};
 pub(super) use math::{Matrix, Pose, Rotation, Vector};
-pub(super) use pipeline::{ContactModificationContext, PhysicsHooks, PhysicsPipeline};
+pub(super) use pipeline::{PhysicsHooks, PhysicsPipeline};
 pub(super) use state::State;
 pub(super) use utils::OrthonormalBasis;

@@ -103,3 +103,33 @@ fn equal_area_cannot_pay_for_a_hole_with_a_duplicate_piece() {
     };
     assert!(convex_section(&[a, a, b]).is_none());
 }
+
+#[test]
+fn interval_keys_split_and_join_without_wrapping_at_both_signed_extremes() {
+    for w in 0..3 {
+        let axis = Axis::new(w);
+        let mut lo = [-1, i32::MIN, -32];
+        let mut hi = [0, i32::MAX, 31];
+        lo[w] = i32::MIN;
+        hi[w] = i32::MAX;
+        let full = CellBox { lo, hi };
+        assert_eq!(CellBox::from(&full.collider()), full);
+        let mut middle = full;
+        middle.lo[w] = -32;
+        middle.hi[w] = 31;
+        let mut index = BoxRuns::default();
+        let mut edits = Vec::new();
+        index.apply(w, full, 1, &mut edits);
+        index.apply(w, middle, -1, &mut edits);
+        let left = index.axes[w].predecessor(&middle.key(axis)).unwrap();
+        let right = index.axes[w].successor(&middle.key(axis)).unwrap();
+        assert_eq!(*left.1, -33);
+        assert_eq!(middle.neighbor(axis, right.0, *right.1).unwrap().lo[w], 32);
+        index.apply(w, middle, 1, &mut edits);
+        assert_eq!(index.axes[w].summary(), Some(&1));
+        assert_eq!(index.axes[w].get(&full.key(axis)), Some(&i32::MAX));
+        assert_eq!(edits.last().unwrap().shape, full);
+        index.apply(w, full, -1, &mut edits);
+        assert!(index.axes[w].root().is_none());
+    }
+}

@@ -5,7 +5,7 @@ use glam::DVec3;
 fn aim(h: &mut Workshop) -> SpatialId {
     let body = h.states.iter().find(|s| s.free_mass.is_some()).unwrap();
     let id = body.id;
-    h.camera.look_at(body.debug_body().unwrap().center);
+    h.camera.look_at(body.debug_body_state().unwrap().center());
     assert_eq!(h.hit().unwrap().0.id, id);
     id
 }

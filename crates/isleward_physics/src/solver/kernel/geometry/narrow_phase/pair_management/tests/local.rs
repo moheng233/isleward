@@ -239,7 +239,9 @@ fn replace_local_retracts_and_adds_support_without_waking_reindexed_neighbors() 
 }
 
 #[test]
-fn local_extension_reaches_a_fast_body_after_fixed_targets_were_cached() {
+fn local_extension_reaches_a_fast_body_after_an_unobstructed_sweep() {
+    use crate::solver::kernel::pipeline::toi::{Clock, Phase, SolveSelection, SolvedPass};
+
     let (mut w, mut pipeline) = setup();
     w.gravity = Vector::ZERO;
     let before = tree(1, [(1, plate(-4., -3.)), (2, plate(-2., -1.))], None);
@@ -259,18 +261,27 @@ fn local_extension_reaches_a_fast_body_after_fixed_targets_were_cached() {
     let distance = speed.min(w.integration_parameters.max_linear_velocity()) * dt;
     w.bodies[body].set_position(Pose::from_translation(Vector::new(3., 0., 3.)), true);
     w.bodies[body].set_linvel(-speed * Vector::Z, true);
-    assert!(pipeline.step(&mut w, &()));
+    let order = [w.colliders[deck].parent().unwrap(), body];
+    let mut clock = Clock::default();
+    let mut sweep = |pipeline: &mut PhysicsPipeline, w: &mut State| {
+        clock.begin(w, &order, 0., dt);
+        assert!(pipeline.initial_due(w, &(), &mut clock).is_none());
+        let mut pass = SolvedPass::new(Phase::Kick, clock.window(dt));
+        pipeline
+            .step_pass(w, &(), &mut clock, &SolveSelection::kick(), &mut pass)
+            .unwrap();
+        clock.due.hits.first().map(|hit| hit.at)
+    };
+    assert_eq!(sweep(&mut pipeline, &mut w), None);
     assert!((w.bodies[body].translation().z - (3. - distance)).abs() < 1e-12);
 
     pipeline
         .replace_local(&mut w, deck, BoundGeometry::Tree(after))
         .unwrap();
-    assert!(pipeline.step(&mut w, &()));
+    let hit = sweep(&mut pipeline, &mut w).unwrap();
+    assert!((hit - (3. - distance - 0.625) * dt / distance).abs() < 1e-12);
     let gap = w.bodies[body].translation().z - 0.625;
-    assert!(
-        (0. ..=1.25 * w.integration_parameters.allowed_linear_error()).contains(&gap),
-        "{gap}"
-    );
+    assert!(gap.abs() < 1e-10, "{gap}");
 }
 
 #[test]

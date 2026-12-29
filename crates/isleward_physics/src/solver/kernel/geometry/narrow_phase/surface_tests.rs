@@ -128,7 +128,10 @@ impl PhysicsHooks for Mask {
 
 #[test]
 fn masked_cone_uses_the_allowed_edge_not_the_covered_endpoint() {
-    use crate::solver::kernel::MassProperties;
+    use crate::solver::kernel::{
+        MassProperties,
+        pipeline::toi::{Clock, SolveSelection, SolvedPass},
+    };
 
     #[derive(Clone, Copy, Debug)]
     enum Domain {
@@ -205,8 +208,15 @@ fn masked_cone_uses_the_allowed_edge_not_the_covered_endpoint() {
                     order.push(body);
                 }
                 let mut pipeline = PhysicsPipeline::new();
-                pipeline.set_diagnostics(false, true);
-                pipeline.step(&mut state, &hooks);
+                let mut clock = Clock::default();
+                clock.begin(&state, &order, 0., 0.);
+                let selection = pipeline
+                    .initial_due(&mut state, &hooks, &mut clock)
+                    .unwrap_or_else(SolveSelection::kick);
+                let mut pass = SolvedPass::new(selection.phase, clock.window(h));
+                pipeline
+                    .step_pass(&mut state, &hooks, &mut clock, &selection, &mut pass)
+                    .unwrap();
                 let child = &state.bodies[order[1 - parent]];
                 let dv = child.linvel() - v;
                 let rows: Vec<_> = state
@@ -227,7 +237,11 @@ fn masked_cone_uses_the_allowed_edge_not_the_covered_endpoint() {
                     Domain::Masked | Domain::Cut => vy < 0.,
                     Domain::Hidden => false,
                 };
-                if pipeline.seeds().count() != rows.len()
+                eprintln!(
+                    "cone parent={parent} vy={vy} domain={domain:?} phase={:?} J={j} dv={dv:?} rows={rows:?}",
+                    selection.phase
+                );
+                if pass.rows.len() != rows.len()
                     || !j.is_finite()
                     || (j > 0.) != entered
                     || (dv.length() > 0.) != entered

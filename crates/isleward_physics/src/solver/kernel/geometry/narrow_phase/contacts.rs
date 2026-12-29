@@ -11,12 +11,15 @@ use super::{
 use crate::solver::kernel::geometry::CONTACT_BATCH;
 
 use crate::solver::kernel::dynamics::{
-    ImpulseJointSet, IslandManager, RigidBodyHandle, RigidBodySet,
+    ImpulseJointSet, IslandManager, RigidBodyHandle, RigidBodySet, ccd::ccd_solver::SweepBatch,
 };
 use crate::solver::kernel::geometry::{ColliderHandle, ColliderSet, ContactPair};
 use crate::solver::kernel::math::Real;
 
-use crate::solver::kernel::pipeline::{ActiveEvents, EventHandler, PhysicsHooks};
+use crate::solver::kernel::pipeline::{
+    ActiveEvents, EventHandler, PhysicsHooks,
+    toi::{Phase, SolveSelection},
+};
 
 impl NarrowPhase {
     pub(crate) fn compute_contacts(
@@ -34,29 +37,52 @@ impl NarrowPhase {
         edited: &[(ColliderHandle, ColliderHandle)],
         hooks: &dyn PhysicsHooks,
         events: &dyn EventHandler,
+        timed: Option<(&SolveSelection, &SweepBatch)>,
     ) {
         let mut candidates = core::mem::take(&mut self.update_candidates);
         self.solver_graph_dirty.clear();
-        collect_pairs_to_update(
-            &mut candidates,
-            &self.graph_indices,
-            &self.contact_graph.graph,
-            islands,
-            bodies,
-            colliders,
-            modified_colliders,
-            |gid| gid.contact_graph_index,
-        );
-        if !edited.is_empty() {
-            candidates.extend(edited.iter().filter_map(|&(a, b)| self.contact_edge(a, b)));
-            candidates.sort_unstable();
-            candidates.dedup();
+        let impact = timed.filter(|(selection, _)| selection.phase == Phase::Impact);
+        let mut visited = std::collections::HashSet::new();
+        if impact.is_none() {
+            collect_pairs_to_update(
+                &mut candidates,
+                &self.graph_indices,
+                &self.contact_graph.graph,
+                islands,
+                bodies,
+                colliders,
+                modified_colliders,
+                |gid| gid.contact_graph_index,
+            );
+            if !edited.is_empty() {
+                candidates.extend(edited.iter().filter_map(|&(a, b)| self.contact_edge(a, b)));
+                candidates.sort_unstable();
+                candidates.dedup();
+            }
         }
         loop {
+            if let Some((selection, due)) = impact {
+                let handles = selection.reachable(self, bodies, colliders, impulse_joints);
+                debug_assert!(
+                    due.hits
+                        .iter()
+                        .all(|h| h.bodies.iter().any(|id| selection.roots().contains(id)))
+                );
+                for &h in &handles {
+                    if bodies[h].is_sleeping() {
+                        islands.wake_up(bodies, h, true);
+                    }
+                }
+                self.incident_edges(&mut candidates, bodies, handles);
+                candidates.retain(|edge| visited.insert(*edge));
+                if candidates.is_empty() {
+                    break;
+                }
+            }
             let epoch = islands.active_set_epoch;
             self.update_batch(
                 prediction_distance,
-                dt,
+                timed.is_none().then_some(dt),
                 contact_clustering,
                 contact_recycle_distance,
                 islands,
@@ -67,6 +93,9 @@ impl NarrowPhase {
                 events,
                 &candidates,
             );
+            if impact.is_some() {
+                continue;
+            }
             if islands.active_set_epoch == epoch {
                 break;
             }
@@ -134,7 +163,7 @@ impl NarrowPhase {
     fn update_batch(
         &mut self,
         prediction_distance: Real,
-        dt: Real,
+        horizon: Option<Real>,
         contact_clustering: bool,
         contact_recycle_distance: Real,
         islands: &mut IslandManager,
@@ -167,7 +196,7 @@ impl NarrowPhase {
                 edge,
                 edge_id,
                 prediction_distance,
-                Some(dt),
+                horizon,
                 contact_clustering,
                 contact_recycle_distance,
                 bodies,

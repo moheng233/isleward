@@ -14,6 +14,8 @@ use crate::solver::kernel::pipeline::toi::SolvedPass;
 use crate::solver::simulation::{quat, vec3, vector};
 use glam::DVec3;
 
+use parry3d_f64::shape::{Shape, TypedShape};
+
 #[cfg(test)]
 std::thread_local! {
     static TRANSLATIONS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
@@ -1579,6 +1581,16 @@ impl SweepLeaf<'_> {
         });
         found
     }
+}
+
+pub(crate) fn shape_never_ccd_swept(shape: &dyn Shape) -> bool {
+    matches!(
+        shape.as_typed_shape(),
+        TypedShape::TriMesh(_)
+            | TypedShape::Polyline(_)
+            | TypedShape::HeightField(_)
+            | TypedShape::Voxels(_)
+    )
 }
 
 #[cfg(test)]

@@ -5,8 +5,12 @@ use crate::solver::kernel::dynamics::{
 use crate::solver::kernel::geometry::{BroadPhaseBvh, ColliderHandle, ColliderSet, NarrowPhase};
 use crate::solver::kernel::math::{Real, Vector};
 use crate::solver::kernel::pipeline::{EventHandler, PhysicsHooks};
+use crate::solver::kernel::{State, dynamics::ccd::ccd_solver::SweepBatch};
 
-use super::PhysicsPipeline;
+use super::{
+    PhysicsPipeline,
+    toi::{Phase, SolveSelection, SolvedPass},
+};
 
 type BodyUpdateChunkResult = (bool, Option<(Real, u32)>, Vec<(u32, bool)>);
 
@@ -24,6 +28,7 @@ impl PhysicsPipeline {
         removed_colliders: &[ColliderHandle],
         hooks: &dyn PhysicsHooks,
         events: &dyn EventHandler,
+        timed: Option<(&SolveSelection, &SweepBatch)>,
     ) {
         // A tree-optimization pass from a previous call may still be pending.
         self.join_deferred_bvh_optimize(broad_phase);
@@ -103,6 +108,7 @@ impl PhysicsPipeline {
             &self.edits.pairs,
             hooks,
             events,
+            timed,
         );
         narrow_phase.compute_intersections(
             islands,
@@ -114,7 +120,7 @@ impl PhysicsPipeline {
         );
     }
 
-    pub(super) fn build_islands_and_solve_velocity_constraints(
+    fn update_sleep_and_forces(
         &mut self,
         gravity: Vector,
         integration_parameters: &IntegrationParameters,
@@ -123,7 +129,6 @@ impl PhysicsPipeline {
         bodies: &mut RigidBodySet,
         colliders: &mut ColliderSet,
         impulse_joints: &mut ImpulseJointSet,
-        events: &dyn EventHandler,
     ) {
         // Persistent islands, two tiers: a bounded local dual search settles each removal (proves
         // connectivity — common case, island never marked dirty — or peels the detached side at its cost);
@@ -260,6 +265,40 @@ impl PhysicsPipeline {
             colliders,
             impulse_joints,
         );
+    }
+
+    pub(super) fn build_islands_and_solve_velocity_constraints(
+        &mut self,
+        state: &mut State,
+        events: &dyn EventHandler,
+        mut timed: Option<(&SolveSelection, &mut SolvedPass)>,
+    ) {
+        let State {
+            gravity,
+            integration_parameters,
+            islands,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            ..
+        } = state;
+        if timed
+            .as_ref()
+            .is_some_and(|(s, _)| s.phase == Phase::Impact)
+        {
+            self.sleep_candidates.clear();
+        } else {
+            self.update_sleep_and_forces(
+                *gravity,
+                integration_parameters,
+                islands,
+                narrow_phase,
+                bodies,
+                colliders,
+                impulse_joints,
+            );
+        }
         // Incrementally reconcile the persistent per-color solver contact graph with this
         // step's changed contacts. The assemblies consume the buckets directly — nothing
         // is collected, selected or sorted per step.
@@ -282,19 +321,36 @@ impl PhysicsPipeline {
             let (graph, manifold_store, contact_color_masks) = narrow_phase.solver_data();
 
             let joint_assembly_epoch = impulse_joints.assembly_epoch;
-            self.staged_solver.init_and_solve(
-                num_threads,
-                island_id,
-                integration_parameters,
-                islands,
-                bodies,
-                graph,
-                &manifold_store,
-                impulse_joints.joints_mut(),
-                &self.joint_constraint_indices,
-                joint_assembly_epoch,
-                contact_color_masks,
-            );
+            match &mut timed {
+                Some((selection, pass)) => self.staged_solver.init_and_solve_pass(
+                    num_threads,
+                    island_id,
+                    integration_parameters,
+                    islands,
+                    bodies,
+                    graph,
+                    &manifold_store,
+                    impulse_joints.joints_mut(),
+                    &self.joint_constraint_indices,
+                    joint_assembly_epoch,
+                    contact_color_masks,
+                    selection,
+                    pass,
+                ),
+                None => self.staged_solver.init_and_solve(
+                    num_threads,
+                    island_id,
+                    integration_parameters,
+                    islands,
+                    bodies,
+                    graph,
+                    &manifold_store,
+                    impulse_joints.joints_mut(),
+                    &self.joint_constraint_indices,
+                    joint_assembly_epoch,
+                    contact_color_masks,
+                ),
+            }
         }
         // Generate contact force events if needed, and update each pair's
         // above-threshold status (the source of `ContactForceEvent::started`).
@@ -303,6 +359,7 @@ impl PhysicsPipeline {
             bodies,
             colliders,
             events,
+            timed.map(|(_, pass)| &*pass),
         );
     }
 }

@@ -41,6 +41,7 @@ bitflags::bitflags! {
         const DOMINANCE   = 1 << 5;
         const LOCAL_MASS_PROPERTIES = 1 << 6;
         const ENABLED_OR_DISABLED = 1 << 7;
+        const VELOCITY = 1 << 8;
     }
 }
 

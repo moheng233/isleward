@@ -9,7 +9,6 @@ mod quarantine;
 pub use quarantine::Quarantine;
 mod solve;
 mod substep;
-#[cfg(test)]
 pub(crate) mod toi;
 
 struct DeferredBvhOptimizeJob<T> {

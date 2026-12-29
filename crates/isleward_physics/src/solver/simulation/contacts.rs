@@ -1,5 +1,5 @@
 use super::{Simulation, quat, slot, vec3, vector};
-use crate::solver::kernel::{self as r, OrthonormalBasis};
+use crate::solver::kernel::{self as r, OrthonormalBasis, pipeline::toi::SolvedPass};
 use crate::{
     Pose,
     geometry::{
@@ -9,7 +9,7 @@ use crate::{
     precision::{REPORT_IMPULSE_NS, RIGID_CONTACT_M, SUPPORT_IMPULSE_NS},
     solver::{
         CONTACT_DEBUG_LIMIT, ContactDiagnostic, ContactSample, ContactStep, Report,
-        SolveDiagnostic, SolveStop,
+        SolveDiagnostic, SolvePass, SolveStop,
         audit::{Attempt, AttemptKind, ContactRow},
         small_steps::SmallStepStats,
     },
@@ -50,6 +50,12 @@ struct Row {
     gap: f64,
     solved: bool,
     seed_index: u32,
+}
+
+struct Observation<'a> {
+    time: f64,
+    dt: f64,
+    pass: Option<&'a SolvedPass>,
 }
 
 #[derive(Default)]
@@ -107,7 +113,8 @@ impl Contacts {
             .unwrap();
     }
 
-    pub(super) fn collect_observed(
+    #[cfg(test)]
+    fn collect_observed(
         &mut self,
         world: &r::State,
         pipeline: &r::PhysicsPipeline,
@@ -116,8 +123,46 @@ impl Contacts {
         stats: &mut SmallStepStats,
         report: &mut Report<'_>,
     ) -> Result<(), String> {
+        self.observe(
+            world,
+            pipeline,
+            Observation {
+                time,
+                dt,
+                pass: None,
+            },
+            stats,
+            report,
+        )
+    }
+
+    pub(super) fn collect_pass(
+        &mut self,
+        world: &r::State,
+        pipeline: &r::PhysicsPipeline,
+        pass: &SolvedPass,
+        stats: &mut SmallStepStats,
+        report: &mut Report<'_>,
+    ) -> Result<(), String> {
+        let observation = Observation {
+            time: pass.window.time,
+            dt: world.integration_parameters.dt,
+            pass: Some(pass),
+        };
+        self.observe(world, pipeline, observation, stats, report)
+    }
+
+    fn observe(
+        &mut self,
+        world: &r::State,
+        pipeline: &r::PhysicsPipeline,
+        Observation { time, dt, pass }: Observation<'_>,
+        stats: &mut SmallStepStats,
+        report: &mut Report<'_>,
+    ) -> Result<(), String> {
         self.rows.clear();
         self.audit_seeds.clear();
+        let mut frozen = pass.map(|p| p.rows.as_slice()).unwrap_or_default();
         let mut seeds = pipeline.seeds();
         let mut sample = report.sample();
         let iterations = pipeline.iterations()?;
@@ -144,8 +189,13 @@ impl Contacts {
                 .map(|(a, b)| [a.view(), b.view()]);
             for (ordinal, m) in pair.solver_manifolds().iter().enumerate() {
                 let data = &m.data;
-                // 休眠或未入图的流形仍可能保留上次冲量。
-                let solved = data.graph_pos.is_some();
+                // 休眠和局部重解范围外的流形都可能保留上次冲量。
+                let solved = match pass {
+                    Some(_) => frozen
+                        .first()
+                        .is_some_and(|r| (r.edge, r.ordinal) == (edge, ordinal)),
+                    None => data.graph_pos.is_some(),
+                };
                 if data.solver_contacts.is_empty()
                     || !data
                         .solver_flags
@@ -163,8 +213,23 @@ impl Contacts {
                 let tangent = (-data.normal).orthonormal_vector();
                 let bitangent = (-data.normal).cross(tangent);
                 let mut impact = false;
-                for contact in &data.solver_contacts {
+                for (row, contact) in data.solver_contacts.iter().enumerate() {
                     let point_id = contact.contact_indices()[0];
+                    if solved && pass.is_some() {
+                        let Some((next, rest)) = frozen.split_first() else {
+                            return Err(format!(
+                                "missing solved row at {time}: {edge}/{ordinal}/{row}"
+                            ));
+                        };
+                        if (next.edge, next.ordinal, next.row, u64::from(next.point))
+                            != (edge, ordinal, row, point_id)
+                        {
+                            return Err(format!(
+                                "wrong solved row at {time}: {next:?} vs {edge}/{ordinal}/{row}/{point_id}"
+                            ));
+                        }
+                        frozen = rest;
+                    }
                     let key = match sides {
                         Some(views) => match pair.current_row(views, ordinal, point_id as usize) {
                             Some(key) => Some(key),
@@ -295,6 +360,9 @@ impl Contacts {
                 stats.impacts += usize::from(impact);
             }
         }
+        if let Some(next) = frozen.first() {
+            return Err(format!("unmatched solved row at {time}: {next:?}"));
+        }
         self.rows.sort_by_key(|r| r.source.patch);
         let mut constraints = 0;
         if let Some((e, m, id, ..)) = seeds.next() {
@@ -354,8 +422,17 @@ impl Contacts {
             let (iterations, stabilization_iterations) = iterations
                 .ok_or_else(|| format!("unobserved contact solve at {time}: {constraints} rows"))?;
             let stop = SolveStop::FixedBudget;
+            let pass = match pass.map(|p| p.phase) {
+                Some(r::pipeline::toi::Phase::Kick) => SolvePass::Kick,
+                Some(r::pipeline::toi::Phase::Impact) => SolvePass::Impact,
+                #[cfg(test)]
+                None => SolvePass::Untimed,
+                #[cfg(not(test))]
+                None => return Err(format!("unidentified solver pass at {time}")),
+            };
             report.convergence(SolveDiagnostic {
                 time,
+                pass,
                 constraints,
                 warm_rows,
                 iterations,

@@ -2,7 +2,6 @@
 pub use event_handler::{ActiveEvents, EventHandler};
 pub use physics_hooks::PhysicsHooks;
 pub use physics_pipeline::PhysicsPipeline;
-#[cfg(test)]
 pub(crate) use physics_pipeline::toi;
 
 mod event_handler;

@@ -72,6 +72,7 @@ impl Diagnostics {
         bodies: usize,
         chunks: usize,
         groups: &[GroupLayout],
+        record_free: bool,
     ) -> (ObservationSlots<'_>, &mut [usize]) {
         self.warm_rows.resize(workers, 0);
         if self.audit || self.convergence {
@@ -82,7 +83,7 @@ impl Diagnostics {
             );
         }
         if self.audit {
-            self.free.resize(bodies, None);
+            self.free.resize(if record_free { bodies } else { 0 }, None);
             self.seeds.resize(chunks * CHUNK_ROWS, None);
         }
         if self.convergence && chunks != 0 {

@@ -56,9 +56,6 @@ impl PhysicsPipeline {
             .recompute_max_extent(&state.colliders, &rb.colliders);
         if changed {
             self.edits.roots.push(handle);
-            if rb.is_fixed() {
-                state.ccd_solver.invalidate_fixed_targets_cache();
-            }
             if rb.is_dynamic() {
                 state.islands.wake_up(&mut state.bodies, body, true);
             }

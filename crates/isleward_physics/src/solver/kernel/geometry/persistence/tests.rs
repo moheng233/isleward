@@ -12,6 +12,8 @@ use crate::{
 use glam::IVec3;
 use voxel::{Symbol, VoxelModel};
 
+mod bridge;
+
 #[test]
 fn no_load_from_an_unbound_manifold_a_pending_seed_or_a_reused_pair() {
     use crate::solver::kernel::{

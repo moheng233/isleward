@@ -67,9 +67,18 @@ pub enum SolvePhase {
     Stabilization,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolvePass {
+    Kick,
+    Impact,
+    #[cfg(test)]
+    Untimed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolveDiagnostic {
     pub time: f64,
+    pub pass: SolvePass,
     pub constraints: usize,
     pub warm_rows: usize,
     pub iterations: usize,

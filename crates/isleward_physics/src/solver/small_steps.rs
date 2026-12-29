@@ -159,7 +159,7 @@ impl SmallSteps {
 
     pub(super) fn sync_broad(&self, broad: &mut BroadPhase, bodies: &[BodyOf<impl BodyGeometry>]) {
         let stats = self.stats();
-        // 一次 world.step 做一轮接触检测和运动预测；只有需要截断时才进入硬 CCD。
+        // 同时刻的冲击与片首共用一个边界，只有非零推进区间计入查询。
         broad.step_stats.contact_queries = stats.boundaries;
         broad.step_stats.sweep_queries = stats.boundaries;
         broad.islands.local_body_steps = stats.active_body_steps;

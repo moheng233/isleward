@@ -21,6 +21,7 @@ fn measured(s: &Simulation) -> Updates {
 
 #[cfg(test)]
 mod tests {
+    mod ledger;
 
     use super::super::{Report, Simulation, SmallStepConfig};
     use crate::{
@@ -121,8 +122,11 @@ mod tests {
     }
 
     fn select(s: &mut Simulation, bodies: &[BodyOf<impl BodyGeometry>]) -> (usize, f64) {
+        use super::r::pipeline::toi::Clock;
         s.sync(bodies, &()).unwrap();
-        s.pipeline.refresh(&mut s.world, &(), &());
+        let mut clock = Clock::default();
+        clock.begin(&s.world, &s.order, 0., H);
+        let _ = s.pipeline.initial_due(&mut s.world, &(), &mut clock);
         let mut count = 0;
         let mut loaded = 0;
         let mut warm = 0.;
@@ -201,19 +205,6 @@ mod tests {
         }
     }
 
-    fn sleep_loads(s: &mut Simulation, bodies: &mut [TreeBody]) {
-        for b in bodies.iter_mut().filter(|b| !b.prescribed) {
-            let handle = s.bindings[&b.id].handle;
-            s.world.bodies[handle].sleep();
-            b.linear = DVec3::ZERO;
-            b.angular = DVec3::ZERO;
-            b.sleeping = true;
-        }
-        s.advance(bodies, H, &mut (), &mut Report::Off).unwrap();
-        assert!(bodies.iter().all(|b| b.prescribed || b.sleeping));
-        assert!(s.impulses().is_empty());
-    }
-
     #[test]
     fn equal_raw_boxes_reallocated_in_a_new_arc_start_cold() {
         for changed in [false, true] {
@@ -237,14 +228,31 @@ mod tests {
         }
     }
 
+    fn sleep_loads(s: &mut Simulation, bodies: &mut [TreeBody]) {
+        for b in bodies.iter_mut().filter(|b| !b.prescribed) {
+            let handle = s.bindings[&b.id].handle;
+            s.world.bodies[handle].sleep();
+            b.linear = DVec3::ZERO;
+            b.angular = DVec3::ZERO;
+            b.sleeping = true;
+        }
+        s.advance(bodies, H, &mut (), &mut Report::Off).unwrap();
+        assert!(bodies.iter().all(|b| b.prescribed || b.sleeping));
+        assert!(s.impulses().is_empty());
+    }
+
     #[test]
     fn reallocated_boxes_reuse_the_handle_but_discard_the_previous_seed() {
-        for changed in [false, true] {
+        for (changed, impact) in [(false, true), (true, true), (false, false), (true, false)] {
             let mut s = simulation();
             let mut bodies = raw_pair();
             s.advance(&mut bodies, H, &mut (), &mut Report::Off)
                 .unwrap();
             let handle = s.world.bodies[s.order[0]].colliders()[0];
+            if !impact {
+                bodies[1].linear = DVec3::ZERO;
+                bodies[1].angular = DVec3::ZERO;
+            }
             if changed {
                 bodies[0].colliders = bodies[0].colliders.to_vec().into();
             }
@@ -252,14 +260,22 @@ mod tests {
             s.advance(&mut bodies, H, &mut (), &mut Report::Audit(&mut audit))
                 .unwrap();
             assert_eq!(s.world.bodies[s.order[0]].colliders(), &[handle]);
-            let rows = &audit.substeps[0].rows;
-            assert_eq!(rows.len(), 4);
-            assert_eq!(rows.iter().any(|r| r.seed_normal > 0.), !changed);
-            if changed {
-                assert!(
-                    rows.iter()
-                        .all(|r| r.seed_normal == 0. && r.seed_friction == DVec3::ZERO)
-                );
+            let sub = &audit.substeps[0];
+            assert_eq!(
+                sub.impact.as_ref().map(|p| p.rows.clone()),
+                impact.then_some(0..4)
+            );
+            let (collision, kick) = sub.rows.split_at(if impact { 4 } else { 0 });
+            assert_eq!(kick.len(), 4);
+            for row in collision {
+                assert_eq!((row.seed_normal, row.seed_friction), (0., DVec3::ZERO));
+            }
+            for row in kick {
+                if changed || impact {
+                    assert_eq!((row.seed_normal, row.seed_friction), (0., DVec3::ZERO));
+                } else {
+                    assert!(row.seed_normal > 0.);
+                }
             }
         }
     }
@@ -538,7 +554,58 @@ mod tests {
     }
 
     #[test]
+    fn a_recreated_owner_has_separate_cold_impact_and_kick_ledgers() {
+        let mut s = simulation();
+        let mut bodies = scene(false);
+        let first = step(&mut s, &mut bodies);
+        assert!(
+            first.substeps[0]
+                .rows
+                .iter()
+                .all(|r| r.net.normal_impulse > 0.)
+        );
+        bodies[0].colliders = Geometry::default().sourced_tree(
+            GridKey(1),
+            Revision::new(2),
+            Generation(2),
+            [(10, 0, support(1.)), (20, 0, remote(8.))],
+            Some((&bodies[0].colliders, &[10])),
+        );
+        let next = step(&mut s, &mut bodies);
+        let sub = &next.substeps[0];
+        let first = sub.impact.as_ref().unwrap();
+        assert_eq!(first.rows, 0..4);
+        let second = first.rows.end..sub.rows.len();
+        assert_eq!(second.len(), 4);
+        assert_eq!(sub.external_dt, H);
+        assert!(sub.free[1].applied);
+        assert_eq!(sub.free[1].external_linear, bodies[1].gravity * H);
+        assert!(
+            (sub.before[1].linear - first.solved[1].linear).distance(bodies[1].gravity * H) < 1e-12
+        );
+        for (range, before, after) in [
+            (first.rows.clone(), first.before[1], first.solved[1]),
+            (second, sub.before[1], sub.solved[1]),
+        ] {
+            let mut j = DVec3::ZERO;
+            for r in &sub.rows[range] {
+                assert_eq!(r.seed_normal, 0.);
+                assert_eq!(r.seed_friction, DVec3::ZERO);
+                let signed = if r.net.second == 2 { 1. } else { -1. };
+                j += signed * (r.net.normal * r.net.normal_impulse + r.net.friction_impulse);
+            }
+            assert!(j.z > 0.);
+            let expected = bodies[1].mass.kg * (after.linear - before.linear);
+            assert!(
+                j.distance(expected) < 1e-10,
+                "J={j:?} expected={expected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn first_selection_installs_the_verified_seed_without_any_old_net_impulse() {
+        use super::r::pipeline::toi::Clock;
         for old_one in [false, true] {
             for new_one in [false, true] {
                 for cold in [false, true] {
@@ -564,7 +631,9 @@ mod tests {
                     );
                     bodies.reverse();
                     sim.sync(&bodies, &()).unwrap();
-                    sim.pipeline.refresh(&mut sim.world, &(), &());
+                    let mut clock = Clock::default();
+                    clock.begin(&sim.world, &sim.order, 0., H);
+                    let first = sim.pipeline.initial_due(&mut sim.world, &(), &mut clock);
                     let mut installed = 0.;
                     let mut count = 0;
                     let mut flags = 0;
@@ -580,15 +649,92 @@ mod tests {
                             }
                         }
                     }
+                    let impact = first.is_some();
                     assert_eq!(count, 4);
                     assert_eq!(
                         flags,
                         if cold { 0 } else { 4 },
-                        "old_one={old_one} new_one={new_one} cold={cold} W={installed} J={loaded}"
+                        "old_one={old_one} new_one={new_one} cold={cold} impact={impact} W={installed} J={loaded}"
                     );
                     assert!((installed - if cold { 0. } else { loaded }).abs() < 1e-10);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn far_edit_keeps_the_solved_load_through_renumbering_in_both_orders() {
+        for one in [false, true] {
+            for reversed in [false, true] {
+                let mut s = simulation();
+                let mut bodies = scene(one);
+                if reversed {
+                    bodies.reverse();
+                }
+                let first = step(&mut s, &mut bodies);
+                let old = &first.substeps[0].rows;
+                assert_eq!(old.len(), 4);
+                assert!(
+                    old.iter()
+                        .all(|r| r.net.normal_impulse > 0. && r.seed_normal == 0.)
+                );
+                let deck = &mut bodies[usize::from(reversed)];
+                let mut parts = vec![(5, 0, remote(-10.)), (10, 0, support(1.))];
+                if !one {
+                    parts.push((20, 0, remote(8.)));
+                }
+                deck.colliders = Geometry::default().sourced_tree(
+                    GridKey(1),
+                    Revision::new(2),
+                    Generation(1),
+                    parts,
+                    Some((&deck.colliders, &[5])),
+                );
+                bodies.reverse();
+                eprintln!("far edit one={one} reversed={reversed}");
+                ledger::verify(&mut s, &mut bodies, old, ledger::Case::ReboundImpact);
+            }
+        }
+    }
+
+    #[test]
+    fn a_different_owner_or_mass_cannot_inherit_the_previous_solution() {
+        for (generation, version, thickness, mass, fork) in [
+            (2, 2, 1., 1., false),
+            (1, 3, 1., 1., false),
+            (1, 2, 2., 1., false),
+            (1, 2, 1., 2., false),
+            (1, 2, 1., 1., true),
+        ] {
+            let mut s = simulation();
+            let mut bodies = scene(false);
+            let first = step(&mut s, &mut bodies);
+            assert!(
+                first.substeps[0]
+                    .rows
+                    .iter()
+                    .any(|r| r.net.normal_impulse > 0.)
+            );
+            let branch = plate(false);
+            let base = if fork { &branch } else { &bodies[0].colliders };
+            bodies[0].colliders = Geometry::default().sourced_tree(
+                GridKey(1),
+                Revision::new(version),
+                Generation(generation),
+                [(10, 0, support(thickness)), (20, 0, remote(8.))],
+                Some((base, &[10])),
+            );
+            let half = DVec3::splat(0.5);
+            bodies[1].mass = Mass::cuboid(-half, half, mass);
+            eprintln!(
+                "cold generation={generation} version={version} thickness={thickness} mass={mass} fork={fork}"
+            );
+            ledger::verify(
+                &mut s,
+                &mut bodies,
+                &first.substeps[0].rows,
+                ledger::Case::ColdImpact,
+            );
         }
     }
 

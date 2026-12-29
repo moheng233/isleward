@@ -16,7 +16,6 @@ use crate::solver::kernel::pipeline::{ActiveEvents, EventHandler};
 mod tests;
 
 impl NarrowPhase {
-    #[cfg(test)]
     pub(crate) fn contact_pair_at(&self, edge: u32) -> Option<&ContactPair> {
         self.contact_graph
             .graph

@@ -2,6 +2,9 @@ use super::*;
 use crate::statics::SLEEP_WARMUP;
 use std::f64::consts::FRAC_1_SQRT_2 as S;
 
+#[cfg(test)]
+mod tests;
+
 const N: DVec3 = DVec3::new(S, 0., S);
 const DOWN: DVec3 = DVec3::new(S, 0., -S);
 const MASS: f64 = 3.5 * CELL * CELL * CELL * 1000.;
@@ -140,18 +143,19 @@ fn reactions(c: &mut Checks, frame: &Frame, deck: Deck, u: DVec3, expected: [DVe
     let mut net = [O; 2];
     let mut moment = [O; 2];
     let mut first = [f64::INFINITY; 2];
-    for s in &frame.audit.substeps {
+    for view in boundaries(frame) {
+        let s = view.step;
         let t = (k - 1) as f64 * DT + s.time;
         for states in [&s.fit_from, &s.before, &s.after, &s.path] {
             if let Some(m) = states.get(i) {
                 clearance(c, m.pose, u * t, deck != Deck::Missing, s.time);
             }
         }
-        for row in &s.rows {
+        for (phase, row) in view
+            .iter()
+            .flat_map(|phase| phase.committed().map(move |(_, row)| (phase, row)))
+        {
             let r = row.net;
-            if r.normal_impulse == 0. && r.friction_impulse == O {
-                continue;
-            }
             let (base, sign) = if r.second == 3 {
                 (r.first, 1.)
             } else {
@@ -162,7 +166,7 @@ fn reactions(c: &mut Checks, frame: &Frame, deck: Deck, u: DVec3, expected: [DVe
             let j = usize::from(flat);
             let axis = if flat { Z } else { N };
             let p = r.point - u * t;
-            let q = s.before[i].pose.local(r.point);
+            let q = phase.before[i].pose.local(r.point);
             c.require(
                 "toe-owner",
                 t,
@@ -190,17 +194,18 @@ fn reactions(c: &mut Checks, frame: &Frame, deck: Deck, u: DVec3, expected: [DVe
                     0.,
                     BAND,
                 );
+                c.require("toe-impact", t, phase.kind == PhaseKind::Impact);
                 c.vector(
                     "toe-incoming[m/s]",
                     t,
-                    s.before[i].linear - u,
+                    phase.before[i].linear - u,
                     incoming,
                     1e-8,
                 );
                 c.vector(
                     "toe-outgoing[m/s]",
                     t,
-                    s.solved[i].linear - u,
+                    phase.solved[i].linear - u,
                     incoming.x * (1. - MU) * X,
                     1e-8,
                 );
@@ -208,7 +213,7 @@ fn reactions(c: &mut Checks, frame: &Frame, deck: Deck, u: DVec3, expected: [DVe
             first[j] = first[j].min(s.time);
             let exchange = sign * (r.normal * r.normal_impulse + r.friction_impulse);
             net[j] += exchange;
-            moment[j] += (r.point - s.before[i].center).cross(exchange);
+            moment[j] += (r.point - phase.before[i].center).cross(exchange);
         }
     }
     for (j, name) in ["ramp", "floor"].into_iter().enumerate() {

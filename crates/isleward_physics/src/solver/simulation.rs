@@ -18,9 +18,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod contacts;
 #[cfg(test)]
+mod extremes;
+#[cfg(test)]
 mod history;
 #[cfg(test)]
+mod loads;
+#[cfg(test)]
 mod mass_tests;
+mod timing;
 
 pub(super) fn vector(v: DVec3) -> r::Vector {
     r::Vector::from_array(v.to_array())
@@ -172,7 +177,13 @@ pub(super) trait JointDriver: Send + r::PhysicsHooks {
         handles: &[r::RigidBodyHandle],
     ) -> Result<(), String>;
     fn before_step(&mut self, world: &mut r::State, dt: f64);
-    fn after_step(&mut self, world: &r::State, dt: f64, impulses: &[ContactDiagnostic]);
+    fn before_impact(&mut self, world: &r::State, time: f64);
+    fn after_pass(
+        &mut self,
+        world: &r::State,
+        pass: &r::pipeline::toi::SolvedPass,
+        impulses: &[ContactDiagnostic],
+    );
 }
 
 impl JointDriver for () {
@@ -191,7 +202,14 @@ impl JointDriver for () {
     }
 
     fn before_step(&mut self, _: &mut r::State, _: f64) {}
-    fn after_step(&mut self, _: &r::State, _: f64, _: &[ContactDiagnostic]) {}
+    fn before_impact(&mut self, _: &r::State, _: f64) {}
+    fn after_pass(
+        &mut self,
+        _: &r::State,
+        _: &r::pipeline::toi::SolvedPass,
+        _: &[ContactDiagnostic],
+    ) {
+    }
 }
 
 struct Binding {
@@ -253,7 +271,16 @@ impl Simulation {
             .is_some_and(|entry| entry.geometry.matches(&b.colliders))
     }
 
+    #[cfg(test)]
     fn sync(
+        &mut self,
+        bodies: &[BodyOf<impl BodyGeometry>],
+        joints: &impl JointDriver,
+    ) -> Result<(), String> {
+        self.bind(bodies, joints)
+    }
+
+    fn bind(
         &mut self,
         bodies: &[BodyOf<impl BodyGeometry>],
         joints: &impl JointDriver,
@@ -427,23 +454,7 @@ impl Simulation {
         Ok(())
     }
 
-    fn update_prediction(&mut self, dt: f64) {
-        // 硬 CCD 不互扫两颗子弹；常开软 CCD 又会按线速度剔除纯旋转的近距离接触。
-        let threshold_sq = (0.5 * self.config.prediction_m / dt).powi(2);
-        for &handle in &self.order {
-            let rb = &self.world.bodies[handle];
-            let fast = rb.linvel().length_squared() > threshold_sq;
-            if fast != (rb.soft_ccd_prediction() > 0.) {
-                self.world.bodies[handle].set_soft_ccd_prediction(if fast {
-                    f64::INFINITY
-                } else {
-                    0.
-                });
-            }
-        }
-    }
-
-    fn publish<G>(&self, bodies: &mut [BodyOf<G>]) {
+    fn publish(&self, bodies: &mut [BodyOf<impl BodyGeometry>]) {
         for (body, &handle) in bodies.iter_mut().zip(&self.order) {
             let rb = &self.world.bodies[handle];
             body.pose = Pose {
@@ -476,7 +487,7 @@ impl Simulation {
         if h == 0. {
             return Err("small step duration underflow".into());
         }
-        self.sync(bodies, joints)?;
+        self.bind(bodies, joints)?;
         self.world.integration_parameters.dt = h;
         joints.prepare(&mut self.world, &self.order)?;
         let audit_motion =
@@ -497,51 +508,10 @@ impl Simulation {
         }
         self.pipeline
             .set_diagnostics(matches!(report, Report::Convergence(_)), audit_motion);
-        for i in 0..self.config.substeps {
-            let time = i as f64 * h;
-            joints.before_step(&mut self.world, h);
-            self.update_prediction(h);
-            if audit_motion {
-                report.begin(time, h, bodies);
-            }
-            let start = self.contacts.impulses().len();
-            self.contacts.begin(&self.world);
-            let swept = self.pipeline.step(&mut self.world, joints);
-            self.stats.boundaries += 1;
-            self.stats.sweeps += usize::from(swept);
-            self.stats.active_body_steps += self.world.islands.num_active_bodies();
-            let invalid = self.pipeline.quarantine();
-            if !invalid.is_empty() {
-                return Err(format!(
-                    "quarantined bodies {:?} or colliders {:?}",
-                    invalid.bodies(),
-                    invalid.colliders()
-                ));
-            }
-            if audit_motion {
-                report.free_motion(time, &self.world, &self.pipeline, &self.order, bodies)?;
-            }
-            #[cfg(test)]
-            if let Some(inject) = self.before_collect {
-                inject(i, &mut self.world, &mut self.pipeline);
-            }
-            self.contacts.collect_observed(
-                &self.world,
-                &self.pipeline,
-                time,
-                h,
-                &mut self.stats,
-                report,
-            )?;
-            joints.after_step(&self.world, h, &self.contacts.impulses()[start..]);
-            if i + 1 == self.config.substeps || audit_motion {
-                self.publish(bodies);
-                report.finish(bodies);
-            }
-        }
-        if audit_motion {
+        self.advance_timed(bodies, h, joints, report, audit_motion)?;
+        if audit_motion && report.sample().is_none_or(|s| s.time != dt) {
             report.begin(dt, 0., bodies);
-            report.finish(bodies);
+            report.finish_drift(bodies, 0., &[]);
         }
         super::validate_step(bodies, dt)
     }

@@ -12,7 +12,7 @@ pub mod solver;
 pub mod topology;
 pub mod traction;
 
-pub use solver::{SolveDiagnostic, SolvePhase, SolveStop};
+pub use solver::{SolveDiagnostic, SolvePass, SolvePhase, SolveStop};
 
 pub const CELL: f64 = 0.125;
 pub const HZ: u64 = 60;

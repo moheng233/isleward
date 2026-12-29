@@ -1,0 +1,329 @@
+use super::*;
+use crate::solver::kernel::dynamics::solver::solver_contact_graph::ContactRef;
+use crate::solver::kernel::{
+    ColliderBuilder, GenericJoint, JointAxesMask, JointAxis, PhysicsPipeline, RigidBodyBuilder,
+    Vector,
+};
+
+mod crossing;
+mod history;
+mod joint_free;
+mod mount;
+mod onset;
+mod pivot;
+
+fn fixture() -> (State, PhysicsPipeline) {
+    let mut w = State::default();
+    let p = &mut w.integration_parameters;
+    p.dt = 1. / 240.;
+    p.num_solver_iterations = 1;
+    p.num_internal_pgs_iterations = 12;
+    p.num_internal_stabilization_iterations = 12;
+    p.contact_recycling = false;
+    p.contact_clustering = false;
+    let mut pipeline = PhysicsPipeline::new();
+    pipeline.set_diagnostics(true, true);
+    (w, pipeline)
+}
+
+fn impulse(
+    w: &mut State,
+    pipeline: &mut PhysicsPipeline,
+    roots: Vec<RigidBodyHandle>,
+) -> SolvedPass {
+    let selection = SolveSelection {
+        phase: Phase::Impact,
+        roots,
+    };
+    let mut pass = SolvedPass::new(
+        Phase::Impact,
+        Window {
+            time: 0.,
+            external_dt: 0.,
+            drift_dt: 0.,
+        },
+    );
+    let solver = &mut pipeline.staged_solver;
+    solver.diagnostics.clear();
+    let (graph, store, masks) = w.narrow_phase.solver_data();
+    let epoch = w.impulse_joints.assembly_epoch;
+    solver.init_and_solve_pass(
+        rayon::current_num_threads(),
+        w.islands.awake_island.unwrap(),
+        &w.integration_parameters,
+        &w.islands,
+        &mut w.bodies,
+        graph,
+        &store,
+        w.impulse_joints.joints_mut(),
+        &pipeline.joint_constraint_indices,
+        epoch,
+        masks,
+        &selection,
+        &mut pass,
+    );
+    assert_eq!(pipeline.warm_rows(), 0);
+    assert_eq!(pipeline.free_motion().count(), 0);
+    let seeds: Vec<_> = pipeline.seeds().collect();
+    assert_eq!(seeds.len(), pass.rows.len());
+    for ((edge, ordinal, point, n, t), row) in seeds.into_iter().zip(&pass.rows) {
+        assert_eq!((edge, ordinal, point), (row.edge, row.ordinal, row.point));
+        assert_eq!((n, t), (0., Vector::ZERO));
+    }
+    pass
+}
+
+#[test]
+fn an_impact_pass_writes_only_selected_rows_and_never_turns_the_hit_into_a_warm_seed() {
+    for (workers, count) in [(1, 1), (3, 257)] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let (mut w, mut pipeline) = fixture();
+            w.insert(
+                RigidBodyBuilder::fixed(),
+                ColliderBuilder::cuboid(2. * count as f64 + 2., 1., 0.5),
+            );
+            let mut handles = Vec::new();
+            for i in 0..=count {
+                let pose = Vector::new(2. * i as f64, 0., 1.);
+                let b = RigidBodyBuilder::dynamic().translation(pose);
+                handles.push(
+                    w.insert(b, ColliderBuilder::cuboid(0.5, 0.5, 0.5).density(1.))
+                        .0,
+                );
+            }
+            pipeline.step(&mut w, &());
+            let mut poses = Vec::new();
+            for &h in &handles {
+                let b = &mut w.bodies[h];
+                b.set_linvel(-4. * Vector::Z, true);
+                b.add_force(200. * Vector::Z, true);
+                b.forces
+                    .compute_effective_force_and_torque(Vector::ZERO, b.mprops.effective_mass());
+                poses.push(*b.position());
+            }
+            let pass = impulse(&mut w, &mut pipeline, handles[..count].to_vec());
+            assert_eq!(pass.affected.len(), count);
+            assert_eq!(pass.rows.len(), 4 * count);
+            let (_, store, _) = w.narrow_phase.solver_data();
+            let mut sum = 0.;
+            for row in &pass.rows {
+                assert!(pass.solved(row.edge, row.ordinal));
+                let m = store.get(ContactRef {
+                    edge: row.edge as u32,
+                    manifold: row.ordinal as u32,
+                });
+                let data = m.points[row.point as usize].data;
+                sum += data.impulse;
+                assert_eq!(data.loaded, data.impulse > 0.);
+                assert_eq!(data.warmstart_impulse, 0.);
+                assert_eq!(data.warmstart_tangent_world, Vector::ZERO);
+            }
+            assert!((sum - 4. * count as f64).abs() < 1e-8);
+            for (i, &h) in handles.iter().enumerate() {
+                let b = &w.bodies[h];
+                let expected = if i < count {
+                    Vector::ZERO
+                } else {
+                    -4. * Vector::Z
+                };
+                assert!((b.linvel() - expected).length() < 1e-10);
+                assert!(b.angvel().length() < 1e-10);
+                assert_eq!(b.position(), &poses[i]);
+            }
+        });
+    }
+}
+
+#[test]
+fn impact_transmits_through_locked_axes_without_reapplying_the_motor() {
+    let (mut w, mut pipeline) = fixture();
+    let shape = || ColliderBuilder::cuboid(0.5, 0.5, 0.5).density(1.);
+    let (a, _) = w.insert(RigidBodyBuilder::dynamic(), shape());
+    let (b, _) = w.insert(RigidBodyBuilder::dynamic(), shape());
+    let mut axis = GenericJoint::new(JointAxesMask::LOCKED_REVOLUTE_AXES);
+    axis.set_contacts_enabled(false);
+    let handle = w.impulse_joints.insert(a, b, axis, true);
+    pipeline.step(&mut w, &());
+    let joint = &mut w.impulse_joints.get_mut(handle, false).unwrap().data;
+    joint.set_motor_velocity(JointAxis::AngX, 1., 1.);
+    joint.set_motor_max_force(JointAxis::AngX, 100.);
+    let motor = joint.motor(JointAxis::AngX).copied().unwrap();
+    w.bodies[a].set_linvel(10. * Vector::X, true);
+    let pass = impulse(&mut w, &mut pipeline, vec![a]);
+    assert!(pass.solved_joint(handle));
+    assert_eq!(pass.affected.len(), 2);
+    assert!(pass.rows.is_empty());
+    for h in [a, b] {
+        assert!((w.bodies[h].linvel() - 5. * Vector::X).length() < 1e-8);
+        assert_eq!(w.bodies[h].angvel(), Vector::ZERO);
+    }
+    let joint = w.impulse_joints.get(handle).unwrap();
+    assert_eq!(joint.data.motor(JointAxis::AngX), Some(&motor));
+    assert!((joint.impulses[0].abs() - 5.).abs() < 1e-8);
+}
+
+#[test]
+fn a_motor_only_link_never_recounts_a_remote_locked_axis() {
+    let (mut w, mut pipeline) = fixture();
+    let [a, b, c, d] = [0., 0., 10., 10.].map(|x| {
+        w.insert(
+            RigidBodyBuilder::dynamic().translation(Vector::X * x),
+            ColliderBuilder::cuboid(0.5, 0.5, 0.5).density(1.),
+        )
+        .0
+    });
+    let mut axis = GenericJoint::new(JointAxesMask::LOCKED_REVOLUTE_AXES);
+    axis.set_contacts_enabled(false);
+    let near = w.impulse_joints.insert(a, b, axis, true);
+    let far = w.impulse_joints.insert(c, d, axis, true);
+    let mut motor = GenericJoint::new(JointAxesMask::empty());
+    motor.set_motor_velocity(JointAxis::AngX, 0., 1.);
+    let bridge = w.impulse_joints.insert(b, c, motor, true);
+    pipeline.step(&mut w, &());
+    w.bodies[c].set_linvel(6. * Vector::X, true);
+    let first = impulse(&mut w, &mut pipeline, vec![c]);
+    assert_eq!(first.affected.len(), 2);
+    assert!(first.solved_joint(far) && !first.solved_joint(near) && !first.solved_joint(bridge));
+    let previous = w.impulse_joints.get(far).unwrap().impulses;
+    assert!((previous[0].abs() - 3.).abs() < 1e-8);
+    let untouched = [c, d].map(|h| w.bodies[h].linvel());
+    let mut pass = first;
+    for incoming in [4., -3.] {
+        w.bodies[a].set_linvel(incoming * Vector::X, true);
+        pass = impulse(&mut w, &mut pipeline, vec![a]);
+        assert_eq!(pass.affected.len(), 2);
+        assert!(pass.solved_joint(near));
+        assert!(!pass.solved_joint(far) && !pass.solved_joint(bridge));
+        assert_eq!(w.impulse_joints.get(far).unwrap().impulses, previous);
+        assert_eq!([c, d].map(|h| w.bodies[h].linvel()), untouched);
+        pass.begin(Phase::Kick, pass.window);
+        assert!(!pass.solved_joint(near));
+    }
+    pass.window.external_dt = w.integration_parameters.dt;
+    pipeline.build_islands_and_solve_velocity_constraints(
+        &mut w,
+        &(),
+        Some((&SolveSelection::kick(), &mut pass)),
+    );
+    assert!(pass.solved_joint(near) && pass.solved_joint(far) && pass.solved_joint(bridge));
+}
+
+#[test]
+fn only_shared_writable_motion_joins_an_impact() {
+    let mut groups = Components::new([true, true, true, false, true, true, true].into_iter());
+    for pair in [
+        [1, 2],
+        [2, 3],
+        [3, 4],
+        [4, 5],
+        [0, 1],
+        [0, u32::MAX],
+        [6, u32::MAX],
+    ] {
+        groups.connect(pair);
+    }
+    assert_eq!(
+        groups.select([0, 6].into_iter()),
+        [true, true, true, false, false, false, true]
+    );
+}
+
+#[test]
+fn unresolved_intervals_are_rechecked_without_advancing_the_solver_clock() {
+    let mut clock = Clock {
+        time: 5.,
+        end: 9.,
+        ..Default::default()
+    };
+    let mut pass = SolvedPass::new(Phase::Kick, clock.window(4.));
+    let mut intervals = Vec::new();
+    clock
+        .search(&mut pass.window, |window, _, _| {
+            intervals.push((window.time, window.drift_dt));
+            match intervals.len() {
+                1 => Frontier::Refine {
+                    safe: 5.,
+                    upper: 9.,
+                },
+                2 => Frontier::Refine {
+                    safe: 6.,
+                    upper: 6.5,
+                },
+                _ => Frontier::Clear,
+            }
+        })
+        .unwrap();
+    assert_eq!(intervals, [(5., 4.), (5., 2.), (6., 0.5), (6.5, 2.5)]);
+    assert_eq!(clock.time, 9.);
+    assert_eq!(
+        pass.window,
+        Window {
+            time: 5.,
+            external_dt: 4.,
+            drift_dt: 4.
+        }
+    );
+}
+
+#[test]
+fn impact_at_endpoint_has_no_second_drift() {
+    let mut clock = Clock {
+        time: 2.,
+        end: 2.,
+        ..Default::default()
+    };
+    let mut pass = SolvedPass::new(Phase::Impact, clock.window(0.));
+    clock
+        .search(&mut pass.window, |_, _, _| panic!("empty interval"))
+        .unwrap();
+    assert_eq!(
+        pass.window,
+        Window {
+            time: 2.,
+            external_dt: 0.,
+            drift_dt: 0.
+        }
+    );
+}
+
+#[test]
+fn rechecks_reach_the_exact_slice_end_after_rounding_and_adjacent_refinements() {
+    let end = 0.01;
+    for start in [0.002161111111111111_f64, 0.0021666666666666666] {
+        assert_ne!(start + (end - start), end);
+        let mut clock = Clock {
+            time: start,
+            end,
+            ..Default::default()
+        };
+        let mut pass = SolvedPass::new(Phase::Impact, clock.window(0.));
+        let mut cursor = start;
+        let mut count = 0;
+        clock
+            .search(&mut pass.window, |w, _, _| {
+                assert_eq!(w.time, cursor);
+                let right = w.time + w.drift_dt;
+                assert!(cursor < right && right <= end);
+                count += 1;
+                if count == 1 {
+                    return Frontier::Refine {
+                        safe: cursor,
+                        upper: cursor.next_up(),
+                    };
+                }
+                if count == 2 {
+                    assert_eq!(right, start.next_up());
+                }
+                cursor = right;
+                Frontier::Clear
+            })
+            .unwrap();
+        assert_eq!(cursor, end);
+        assert_eq!(clock.time, end);
+        assert_eq!(pass.window.drift_dt, end - start);
+    }
+}

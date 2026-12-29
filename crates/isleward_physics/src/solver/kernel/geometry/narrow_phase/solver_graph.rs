@@ -21,6 +21,12 @@ pub(super) struct Visits {
     pub full: usize,
     pub membership: usize,
     pub force: usize,
+    pub event_probes: usize,
+    pub event_rows: usize,
+    pub event_pairs: usize,
+    pub event_comparisons: usize,
+    pub event_values: usize,
+    pub event_capacity_growth: usize,
     pub removed: usize,
     pub wake_checked: usize,
     pub rank_checked: usize,
@@ -54,7 +60,8 @@ impl GraphEdits {
         edge: &mut Edge<ContactPair>,
         update: impl FnOnce(&mut Edge<ContactPair>) -> u8,
     ) -> u8 {
-        // 图槽归属流形序号，换形时窄相可能重排或删除流形。
+        // The history bridge reads the old graph positions inside update. Preserve
+        // bucket ownership by ordinal, not by the dispatcher's point permutation.
         let old = edge.weight.solver_manifolds();
         let len = old.len();
         let first = old.first().map_or(GraphPos::NONE, |m| m.data.graph_pos);
@@ -453,10 +460,47 @@ impl NarrowPhase {
         bodies: &RigidBodySet,
         colliders: &ColliderSet,
         events: &dyn EventHandler,
+        pass: Option<&crate::solver::kernel::pipeline::toi::SolvedPass>,
     ) {
         let inv_dt = crate::solver::kernel::utils::inv(dt);
-        for i in 0..self.force_event_pairs.len() {
-            let edge = self.force_event_pairs[i] as usize;
+        let subscriptions = &self.force_event_pairs;
+        // Graph maintenance has consumed this list. Reuse it to restore subscription
+        // order when the solved rows are cheaper to visit than all subscriptions.
+        let positions = &mut self.solver_graph_dirty;
+        debug_assert!(positions.is_empty());
+        let direct = if let Some(pass) = pass.filter(|p| p.rows.len() < subscriptions.len()) {
+            #[cfg(test)]
+            let capacity = positions.capacity();
+            let mut previous = None;
+            for row in &pass.rows {
+                #[cfg(test)]
+                count(|v| v.event_rows += 1);
+                if previous == Some(row.edge) {
+                    continue;
+                }
+                previous = Some(row.edge);
+                #[cfg(test)]
+                count(|v| v.event_probes += 1);
+                let pos = self.force_event_pos[row.edge];
+                if pos != u32::MAX {
+                    debug_assert_eq!(subscriptions[pos as usize] as usize, row.edge);
+                    positions.push(pos);
+                }
+            }
+            positions.sort_unstable();
+            #[cfg(test)]
+            count(|v| v.event_capacity_growth += positions.capacity() - capacity);
+            &[][..]
+        } else {
+            #[cfg(test)]
+            count(|v| v.event_probes += subscriptions.len());
+            subscriptions.as_slice()
+        };
+        let sparse = positions.iter().map(|&i| &subscriptions[i as usize]);
+        for &edge in direct.iter().chain(sparse) {
+            #[cfg(test)]
+            count(|v| v.event_pairs += 1);
+            let edge = edge as usize;
             let pair = &mut self.contact_graph.graph.edges[edge].weight;
             let threshold = |h| {
                 colliders
@@ -467,7 +511,33 @@ impl NarrowPhase {
             let threshold = threshold(pair.collider1).min(threshold(pair.collider2));
 
             if threshold < Real::MAX {
-                let total_magnitude = pair.total_impulse_magnitude() * inv_dt;
+                let net = if let Some(pass) = pass {
+                    let first = pass.rows.partition_point(|r| {
+                        #[cfg(test)]
+                        count(|v| v.event_comparisons += 1);
+                        r.edge < edge
+                    });
+                    let rows = &pass.rows[first..];
+                    if rows.first().is_none_or(|r| r.edge != edge) {
+                        continue;
+                    }
+                    rows.iter()
+                        .take_while(|r| r.edge == edge)
+                        .map(|r| {
+                            #[cfg(test)]
+                            count(|v| v.event_values += 1);
+                            let m = &pair.solver_manifolds()[r.ordinal];
+                            debug_assert_eq!(
+                                m.data.solver_contacts[r.row].contact_indices()[0],
+                                u64::from(r.point)
+                            );
+                            m.points[r.point as usize].data.impulse
+                        })
+                        .sum()
+                } else {
+                    pair.total_impulse_magnitude()
+                };
+                let total_magnitude = net * inv_dt;
 
                 // NOTE: the strict inequality is important here, so we don’t
                 //       trigger an event if the force is 0.0 and the threshold is 0.0.
@@ -483,6 +553,7 @@ impl NarrowPhase {
                 }
             }
         }
+        positions.clear();
     }
 
     pub(crate) fn solver_data(&mut self) -> (&SolverContactGraph, ManifoldStore<'_>, &[u128]) {

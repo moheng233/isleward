@@ -26,10 +26,10 @@ macro_rules! array(
 pub(crate) const INVALID_U32: u32 = u32::MAX;
 pub(crate) const INVALID_USIZE: usize = INVALID_U32 as usize;
 mod data;
-mod dynamics;
+pub(super) mod dynamics;
 mod geometry;
 mod math;
-mod pipeline;
+pub(super) mod pipeline;
 mod state;
 mod utils;
 pub(super) use dynamics::{

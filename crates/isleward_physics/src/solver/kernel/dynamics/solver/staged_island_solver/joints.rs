@@ -8,6 +8,40 @@ use parry3d_f64::math::SIMD_WIDTH;
 
 use super::{GroupJointRanges, JOINT_BATCH, LAYOUT_REF_WORKERS, StagedIslandSolver};
 
+pub(super) struct ImpactJoints {
+    pub edges: Vec<JointGraphEdge>,
+    pub indices: Vec<JointIndex>,
+}
+
+impl ImpactJoints {
+    pub fn new(source: &[JointGraphEdge], indices: &[JointIndex]) -> Self {
+        let edges = indices
+            .iter()
+            .map(|&id| {
+                let mut edge = source[id].clone();
+                // 冲击只约束被锁定或到限位的自由度，马达预算已由片首使用。
+                edge.weight.data.motor_axes =
+                    crate::solver::kernel::dynamics::JointAxesMask::empty();
+                edge
+            })
+            .collect();
+        Self {
+            edges,
+            indices: (0..indices.len()).collect(),
+        }
+    }
+
+    pub fn write_back(self, source: &mut [JointGraphEdge], indices: &[JointIndex]) {
+        for (solved, &id) in self.edges.into_iter().zip(indices) {
+            let joint = &mut source[id].weight;
+            joint.impulses = solved.weight.impulses;
+            for (dst, src) in joint.data.limits.iter_mut().zip(solved.weight.data.limits) {
+                dst.impulse = src.impulse;
+            }
+        }
+    }
+}
+
 impl StagedIslandSolver {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn init_joints(

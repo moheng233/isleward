@@ -237,3 +237,64 @@ fn no_riser_takes_no_distance_from_a_force_free_slide() {
         });
     }
 }
+
+#[test]
+fn the_far_lip_cannot_hit_before_the_front_reaches_it() {
+    let gap = 0.015625;
+    let [deck, load] = crossing(gap);
+    let front = load.pose.point(load.colliders[0].max).y;
+    let arrival = (gap - front) / load.linear.y;
+    assert_eq!(arrival, 0.00244140625);
+    for gravity in [load.gravity, ZERO] {
+        let mut insert = load.clone();
+        insert.gravity = gravity;
+        orders([deck.clone(), insert], |mut scene| {
+            let audit = Run::default().observe(&mut scene);
+            for s in &audit.substeps {
+                let m = s.before.iter().find(|m| m.id == 2).unwrap();
+                let half = load.colliders[0].max;
+                let leading = m.center.y + (m.pose.rotation.conjugate() * Y).abs().dot(half);
+                for r in &s.rows {
+                    let tile = &by_id(&scene, 1).colliders[r.leaves[side(r, 1)]];
+                    if r.net.normal_impulse <= REPORT_IMPULSE_NS {
+                        continue;
+                    }
+                    if normal_from(r, 1).y < -0.99 {
+                        assert_eq!(tile.min.y, gap, "wrong side source: {r:?}");
+                    }
+                    if tile.min.y != gap {
+                        continue;
+                    }
+                    assert!(
+                        leading >= gap - SKIN
+                            && (gravity != ZERO || s.time >= arrival - SKIN / load.linear.y),
+                        "front={leading} far={gap} t*={arrival} gravity={gravity:?}: {r:?}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn the_slot_load_uses_the_reported_moment_arms() {
+    orders(crossing(0.015625), |mut scene| {
+        let audit = Run::default().observe(&mut scene);
+        check_balance(&scene, &audit.substeps[0]);
+    });
+}
+
+#[test]
+fn a_flat_launch_does_not_hit_the_spin_cap_before_the_far_lip() {
+    orders(crossing(0.015625), |mut scene| {
+        let audit = Run::default().observe(&mut scene);
+        let first = &audit.substeps[0];
+        let i = scene.iter().position(|b| b.id == 2).unwrap();
+        let angle = first.path[i].angular.length() * (audit.substeps[1].time - first.time);
+        let clipped = 2. * (std::f64::consts::FRAC_PI_4 / 2.).atan();
+        assert!(
+            angle < clipped - EPS,
+            "initial drift angle={angle}, clipped={clipped}"
+        );
+    });
+}

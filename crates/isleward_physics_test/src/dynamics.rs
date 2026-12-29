@@ -1,5 +1,6 @@
 use crate::{
     Case, Checks, Tier,
+    ledger::{PhaseKind, phases},
     world::{Frame, SUBSTEP_DT, SUBSTEPS, World, cube, cuboid, once},
 };
 use glam::{DMat3, DQuat, DVec3};
@@ -15,6 +16,9 @@ const BAND_M: f64 = 1e-8;
 const SPEED_MPS: f64 = 1e-8;
 const SPIN_RAD_S: f64 = 1e-8;
 const IMPULSE_NS: f64 = 1e-6;
+
+#[cfg(test)]
+mod phase_tests;
 
 fn angle(a: DQuat, b: DQuat) -> f64 {
     let q = a * b.conjugate();
@@ -377,25 +381,19 @@ impl Hit {
             );
         }
         let post = after[0] + w[0].cross(r[0]) - after[1] - w[1].cross(r[1]);
-        if let Some(hit) = f.audit.substeps.iter().find(|s| s.time == first) {
-            for row in &hit.rows {
-                let p = row.net.point;
+        let steps = &f.audit.substeps;
+        if let Some(index) = steps.iter().position(|s| s.time == first) {
+            let view = phases(steps, index).expect("incomplete first pressure");
+            let outgoing = [after[0] + w[0].cross(r[0]), after[1] + w[1].cross(r[1])];
+            let check_post = |c: &mut Checks, solved: &[Motion], p| {
                 let mut point = [ZERO; 2];
                 for i in 0..2 {
-                    let id = hit.before[i].id;
-                    c.vector(
-                        "point-before[m/s]",
-                        id,
-                        point_speed(hit.before[i], p),
-                        v[i],
-                        SPEED_MPS,
-                    );
-                    point[i] = point_speed(hit.solved[i], p);
+                    point[i] = point_speed(solved[i], p);
                     c.vector(
                         "point-post-impact[m/s]",
-                        id,
+                        solved[i].id,
                         point[i],
-                        after[i] + w[i].cross(r[i]),
+                        outgoing[i],
                         SPEED_MPS,
                     );
                 }
@@ -412,6 +410,29 @@ impl Hit {
                     );
                 } else {
                     c.vector("sticking[m/s]", 2, relative, ZERO, SPEED_MPS);
+                }
+            };
+            for phase in view.iter() {
+                let expected = if phase.kind == PhaseKind::Kick && view.impact.is_some() {
+                    outgoing
+                } else {
+                    v
+                };
+                for row in phase.rows {
+                    let p = row.net.point;
+                    for (&m, velocity) in phase.before.iter().zip(expected) {
+                        c.vector(
+                            "point-before[m/s]",
+                            m.id,
+                            point_speed(m, p),
+                            velocity,
+                            SPEED_MPS,
+                        );
+                    }
+                    check_post(c, phase.solved, p);
+                    if phase.kind == PhaseKind::Impact && view.kick.is_some() {
+                        check_post(c, &view.step.solved, p);
+                    }
                 }
             }
         }
@@ -460,7 +481,10 @@ fn friction_cycle(c: &mut Checks) {
         let mut total_dv = 0.;
         for k in 0..SUBSTEPS {
             let time = k as f64 * SUBSTEP_DT;
-            let s = f.audit.substeps.iter().find(|s| s.time == time).unwrap();
+            let steps = &f.audit.substeps;
+            let index = steps.iter().position(|s| s.time == time).unwrap();
+            let view = phases(steps, index).expect("incomplete friction cycle");
+            let incident = v * X;
             let free = v + ratio * limit;
             let dv = -free.clamp(-limit, limit);
             v = free + dv;
@@ -468,26 +492,41 @@ fn friction_cycle(c: &mut Checks) {
             total_dv += dv;
             let mut load_moment = 0.;
             let mut impulse = ZERO;
-            for row in &s.rows {
-                let p = row.net.point;
-                c.vector(
-                    "point-before[m/s]",
-                    time,
-                    point_speed(s.before[1], p),
-                    free * X - g * SUBSTEP_DT * Y,
-                    SPEED_MPS,
-                );
-                c.vector(
-                    "point-post-impact[m/s]",
-                    time,
-                    point_speed(s.solved[1], p),
-                    v * X,
-                    SPEED_MPS,
-                );
-                load_moment += (p.x - s.before[1].center.x) * row.net.normal_impulse;
-                let sign = if row.net.second == 2 { 1. } else { -1. };
-                impulse +=
-                    sign * (row.net.normal * row.net.normal_impulse + row.net.friction_impulse);
+            for phase in view.iter() {
+                let (before, solved) = match phase.kind {
+                    PhaseKind::Impact => (incident, incident),
+                    PhaseKind::Kick => (free * X - g * SUBSTEP_DT * Y, v * X),
+                };
+                for row in phase.rows {
+                    let p = row.net.point;
+                    c.vector(
+                        "point-before[m/s]",
+                        time,
+                        point_speed(phase.before[1], p),
+                        before,
+                        SPEED_MPS,
+                    );
+                    c.vector(
+                        "point-post-impact[m/s]",
+                        time,
+                        point_speed(phase.solved[1], p),
+                        solved,
+                        SPEED_MPS,
+                    );
+                    if phase.kind == PhaseKind::Impact {
+                        c.vector(
+                            "point-net[m/s]",
+                            time,
+                            point_speed(view.step.solved[1], p),
+                            v * X,
+                            SPEED_MPS,
+                        );
+                    }
+                    load_moment += (p.x - phase.before[1].center.x) * row.net.normal_impulse;
+                    let sign = if row.net.second == 2 { 1. } else { -1. };
+                    impulse +=
+                        sign * (row.net.normal * row.net.normal_impulse + row.net.friction_impulse);
+                }
             }
             c.scalar(
                 "pressure-moment[Nms]",
@@ -549,6 +588,7 @@ fn deck(c: &mut Checks, fixed: bool, fall: [f64; 2], speed: f64) {
     let mut bodies = [deck, a, b];
     let mut world = World::default();
     let f = world.step(c, &mut bodies);
+    let landing = phases(&f.audit.substeps, 0).expect("incomplete deck landing");
     let mut loss = 0.;
     let mut reaction = ZERO;
     c.require(
@@ -564,24 +604,31 @@ fn deck(c: &mut Checks, fixed: bool, fall: [f64; 2], speed: f64) {
             c.scalar("first-pressure[s]", id, first, 0., 1e-13);
         }
         c.vector("box-J[Ns]", id, actual, j * Y, IMPULSE_NS);
-        let s = &f.audit.substeps[0];
         for leaf in f.before[i + 1].colliders.iter() {
             let p = f.before[i + 1].center() + (leaf.min + leaf.max) * 0.5 - 0.5 * Y;
             let relative = |b: &[Motion]| point_speed(b[i + 1], p) - point_speed(b[0], p);
-            c.vector(
-                "point-before[m/s]",
-                id,
-                relative(&s.before),
-                -u * Y,
-                SPEED_MPS,
-            );
-            c.vector(
-                "point-post-impact[m/s]",
-                id,
-                relative(&s.solved),
-                (speed - u).max(0.) * Y,
-                1e-6,
-            );
+            let outgoing = (speed - u).max(0.) * Y;
+            for phase in landing.iter() {
+                let incident = if phase.kind == PhaseKind::Kick && landing.impact.is_some() {
+                    outgoing
+                } else {
+                    -u * Y
+                };
+                c.vector(
+                    "point-before[m/s]",
+                    id,
+                    relative(phase.before),
+                    incident,
+                    SPEED_MPS,
+                );
+                c.vector(
+                    "point-post-impact[m/s]",
+                    id,
+                    relative(phase.solved),
+                    outgoing,
+                    1e-6,
+                );
+            }
         }
         loss += 0.5 * j * u;
         reaction += j * Y;

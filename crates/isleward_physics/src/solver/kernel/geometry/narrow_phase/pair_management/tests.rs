@@ -790,6 +790,145 @@ fn reparenting_redirects_the_impulse_and_preserves_an_unrelated_loaded_pair() {
 }
 
 #[test]
+fn impact_reports_only_solved_subscriptions_in_list_order_at_bounded_cost() {
+    use crate::solver::kernel::{
+        RigidBodyType,
+        pipeline::toi::{Clock, Phase, SolvedPass},
+    };
+    let failed = Mutex::new(Vec::new());
+    with_workers(|workers| {
+        for remote in [0, 64, 1031] {
+            let (mut w, mut pipeline) = setup();
+            let mut order = Vec::new();
+            let mut floors = Vec::new();
+            for i in 0..4 + remote {
+                let subscription = if i == 0 {
+                    ActiveEvents::empty()
+                } else {
+                    ActiveEvents::CONTACT_FORCE_EVENTS
+                };
+                let (base, floor) = box_at(&mut w, i, true, subscription);
+                let (cargo, co) = box_at(&mut w, i, false, ActiveEvents::empty());
+                order.extend([base, cargo]);
+                floors.push((floor, co));
+            }
+            w.colliders[floors[0].0].shape = supports(2, false);
+            pipeline.step(&mut w, &());
+            check_indices(&w);
+            let status = PairEventStatus::INITIAL_FORCE_THRESHOLD_EVENT_EMITTED;
+            let lookup = |n: &super::NarrowPhase, i: usize| {
+                n.contact_edge(floors[i].0, floors[i].1).unwrap()
+            };
+            let old_slots = w.narrow_phase.force_event_pairs.clone();
+            let removed = lookup(&w.narrow_phase, 3);
+            let pos = w.narrow_phase.force_event_pos[removed as usize] as usize;
+            assert_eq!(old_slots[pos], removed);
+            for i in 1..floors.len() {
+                let e = lookup(&w.narrow_phase, i);
+                assert!(
+                    w.narrow_phase
+                        .contact_pair_at(e)
+                        .unwrap()
+                        .event_status
+                        .contains(status)
+                );
+            }
+            w.colliders[floors[3].0].flags.active_events = ActiveEvents::empty();
+            w.colliders[floors[0].0].flags.active_events = ActiveEvents::CONTACT_FORCE_EVENTS;
+            for (i, &body) in order.iter().skip(1).step_by(2).enumerate() {
+                let rb = &mut w.bodies[body];
+                rb.set_position(
+                    Pose::from_translation(3. * i as f64 * Vector::X + Vector::Z),
+                    true,
+                );
+                rb.set_angvel(Vector::ZERO, true);
+                rb.set_linvel(if i < 4 { -Vector::Z } else { Vector::ZERO }, true);
+            }
+            let mut ceiling = ColliderBuilder::cuboid(0.5, 0.5, 0.5);
+            ceiling.active_events = ActiveEvents::CONTACT_FORCE_EVENTS;
+            let slot = order.len();
+            let (receding, top) = w.insert(
+                RigidBodyBuilder::new(RigidBodyType::KinematicVelocityBased)
+                    .binding(slot as u64 + 1, slot)
+                    .translation(3. * Vector::X + 2. * Vector::Z)
+                    .linvel(8. * Vector::Z),
+                ceiling,
+            );
+            order.push(receding);
+            let mut clock = Clock::default();
+            clock.begin(&w, &order, 0., w.integration_parameters.dt);
+            let initial = pipeline.initial_due(&mut w, &(), &mut clock).unwrap();
+            assert_eq!(initial.roots().len(), 4);
+            let mut pass = SolvedPass::new(Phase::Impact, clock.window(0.));
+            let events = Events::default();
+            let before = w.narrow_phase.solver_graph_dirty.capacity();
+            VISITS.take();
+            pipeline
+                .step_pass_with_events(&mut w, &(), &mut clock, &initial, &mut pass, &events)
+                .unwrap();
+            let visits = VISITS.take();
+            check_indices(&w);
+            let n = &w.narrow_phase;
+            let e = [0, 1, 2, 3].map(|i| lookup(n, i));
+            let zero = n.contact_edge(floors[1].1, top).unwrap();
+            assert_eq!(pass.affected.len(), 4);
+            assert_eq!(pass.rows.len(), 24);
+            assert!(pass.solved(e[0] as usize, 0) && pass.solved(e[0] as usize, 1));
+            assert!(pass.solved(zero as usize, 0));
+            assert_eq!(
+                n.contact_pair_at(zero).unwrap().total_impulse_magnitude(),
+                0.
+            );
+            assert!(
+                !n.contact_pair_at(zero)
+                    .unwrap()
+                    .event_status
+                    .contains(status)
+            );
+            assert!(pass.solved(e[3] as usize, 0));
+            assert!(n.contact_pair_at(e[3]).unwrap().total_impulse_magnitude() > 0.);
+            assert_eq!(n.force_event_pos[e[3] as usize], u32::MAX);
+            assert_eq!(n.force_event_pairs.len(), remote + 4);
+            if pos + 1 < old_slots.len() {
+                assert_eq!(n.force_event_pairs[pos], old_slots[old_slots.len() - 1]);
+            }
+            let mut expected = Vec::new();
+            for &edge in &n.force_event_pairs {
+                if let Some(i) = e[..3].iter().position(|&id| id == edge) {
+                    expected.push((floors[i].0, floors[i].1, i == 0));
+                }
+            }
+            let actual = events.forces.into_inner().unwrap();
+            assert_eq!(expected.len(), 3);
+            assert_eq!(actual, expected);
+            for i in 4..floors.len() {
+                let id = lookup(n, i);
+                assert!(!pass.solved(id as usize, 0));
+                assert!(n.contact_pair_at(id).unwrap().event_status.contains(status));
+            }
+            let order: Vec<_> = actual
+                .iter()
+                .map(|&(a, b, _)| n.contact_edge(a, b).unwrap())
+                .collect();
+            eprintln!(
+                "impact workers={workers} remote={remote} subscribed={} rows={} events={order:?} capacity={before}->{} {visits:?}",
+                n.force_event_pairs.len(),
+                pass.rows.len(),
+                n.solver_graph_dirty.capacity()
+            );
+            if visits.event_probes > 5
+                || visits.event_rows > pass.rows.len()
+                || visits.event_capacity_growth != 0
+            {
+                failed.lock().unwrap().push((workers, remote, visits));
+            }
+        }
+    });
+    let failures = failed.into_inner().unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn reparented_resting_contact_matches_cold_impulse_and_velocity() {
     with_workers(|workers| {
         let solve = |reparent: bool| {

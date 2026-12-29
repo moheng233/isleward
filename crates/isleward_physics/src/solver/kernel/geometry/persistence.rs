@@ -1,14 +1,55 @@
-use super::ContactManifold;
+use super::{ContactData, ContactManifold};
 use crate::{
+    Pose,
+    broad_phase::Aabb,
     geometry::{
-        boundary::{Generation, Raw, SourceSpan, Sources, View},
-        contact::{Exclusion, Housing, Response, RowKey, Site, Witness},
+        boundary::{Generation, Raw, Snapshot, SourceSpan, Sources, View},
+        contact::{Exclusion, Feature, Housing, Response, RowKey, Site, Witness},
         convex, patch,
     },
+    precision::RIGID_CONTACT_M,
     solver::kernel::math::Vector,
 };
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use std::sync::{Arc, Weak};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Seed {
+    pub loaded: bool,
+    pub normal: f64,
+    pub tangent_world: DVec3,
+}
+
+impl Seed {
+    pub(crate) fn from_solved(data: &ContactData) -> Self {
+        // 已组行但未实解的槽中可以只有热启动值；它不是下一片的载荷来源。
+        if !data.impulse.is_finite() || data.impulse <= 0. {
+            return Self::default();
+        }
+        Self {
+            loaded: true,
+            normal: data.warmstart_impulse,
+            tangent_world: DVec3::from_array(data.warmstart_tangent_world.to_array()),
+        }
+    }
+
+    pub(crate) fn contact_data(self) -> ContactData {
+        ContactData {
+            warmstart_impulse: self.normal,
+            warmstart_tangent_world: Vector::from_array(self.tangent_world.to_array()),
+            ..ContactData::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SolvedSite {
+    pub key: RowKey,
+    pub seed: Seed,
+}
 
 #[derive(Clone)]
 struct Origin {
@@ -176,5 +217,259 @@ pub(super) fn centered_key(
         },
         normals,
         response: Response(0),
+    }
+}
+
+impl SolvedSite {
+    pub(crate) fn flipped(mut self) -> Self {
+        self.key.normals.swap(0, 1);
+        let site = &mut self.key.site;
+        site.point.n_a = self.key.normals[0];
+        site.point.local.swap(0, 1);
+        site.point.feature.swap(0, 1);
+        site.raw.swap(0, 1);
+        site.source.swap(0, 1);
+        self.seed.tangent_world = -self.seed.tangent_world;
+        self
+    }
+
+    pub(crate) fn rebind(
+        mut self,
+        side: usize,
+        old: Snapshot<'_>,
+        new: Snapshot<'_>,
+    ) -> Option<Self> {
+        if old.motion != new.motion {
+            return None;
+        }
+        let site = &mut self.key.site;
+        let local = site.point.local[side];
+        let source = site.source[side]?;
+        if !old.tree.same(new.tree) {
+            let change = new.change?;
+            if change.base != old.revision || change.next != new.revision {
+                return None;
+            }
+            // 编译跨度变化不等于锚点受损；撤撑与新增遮挡才会切断该处历史。
+            let point = Aabb {
+                min: local,
+                max: local,
+            }
+            .expanded(RIGID_CONTACT_M);
+            if change
+                .old
+                .iter()
+                .chain(change.new)
+                .any(|b| b.intersects(point))
+            {
+                return None;
+            }
+        }
+        let raw = site.raw[side];
+        if old.tree.source_span(raw)?.key_at(local) != source {
+            return None;
+        }
+        let feature = convex::feature(old.tree.raw(raw), local)?;
+        if site.point.feature[side].is_some_and(|f| f != feature) {
+            return None;
+        }
+        let current = new.tree.raw_for(source)?;
+        let span = new.tree.source_span(current)?;
+        if span.key_at(local) != source {
+            return None;
+        }
+        site.raw[side] = current;
+        site.point.feature[side] = Some(convex::feature(new.tree.raw(current), local)?);
+        Some(self)
+    }
+
+    pub(crate) fn projected(self, b_in_a: Pose) -> Projected {
+        let [a, b] = self.key.site.point.local;
+        Projected {
+            solved: self,
+            rotation: b_in_a.rotation,
+            offset: b_in_a.point(b) - a,
+        }
+    }
+}
+
+pub(crate) struct Projected {
+    solved: SolvedSite,
+    rotation: DQuat,
+    offset: DVec3,
+}
+
+const MIN_NORMAL_DOT: f64 = 0.98;
+
+fn valid(key: &RowKey) -> bool {
+    let p = &key.site.point;
+    p.gap.is_finite()
+        && p.gap <= RIGID_CONTACT_M
+        && p.local.iter().all(|x| x.is_finite())
+        && key.normals.iter().all(|n| n.is_normalized())
+        && p.n_a.abs_diff_eq(key.normals[0], RIGID_CONTACT_M)
+}
+
+#[derive(Clone, Copy)]
+struct Score {
+    exact: u8,
+    residual: f64,
+}
+
+impl Projected {
+    fn score(&self, new: &RowKey) -> Option<Score> {
+        let old = &self.solved.key;
+        if old.response != new.response
+            || old.normals[0].dot(new.normals[0]) < MIN_NORMAL_DOT
+            || old.normals[1].dot(new.normals[1]) < MIN_NORMAL_DOT
+        {
+            return None;
+        }
+
+        let [a, b] = old.site.point.local;
+        let [x, y] = new.site.point.local;
+        let da = x - a;
+        let db = self.rotation * (y - b);
+        let n = new.normals[0];
+        let gap = new.site.point.gap;
+        let separation = self.offset + db - da;
+        if !separation.abs_diff_eq(n * gap, RIGID_CONTACT_M)
+            || !(self.rotation * new.normals[1]).abs_diff_eq(-n, RIGID_CONTACT_M)
+            || self.offset.dot(n) > RIGID_CONTACT_M
+        {
+            return None;
+        }
+
+        // 两锚位移之差是本片相对运动。允许固定一端或两条棱分担滑移，
+        // 但不接受两锚一起跳到另一支点，法向预测距离也不限制切向滑速。
+        let da2 = da.length_squared();
+        let db2 = db.length_squared();
+        let common = da.dot(db);
+        if common > 0. && common * common > RIGID_CONTACT_M * RIGID_CONTACT_M * (da2 + db2) {
+            return None;
+        }
+
+        let mut exact = 0;
+        for (i, shift) in [da, db].into_iter().enumerate() {
+            let same = match (old.site.source[i], new.site.source[i]) {
+                (Some(before), Some(after)) => before == after,
+                (None, None) => old.site.raw[i] == new.site.raw[i],
+                _ => return None,
+            };
+            let moved = shift.length_squared() > RIGID_CONTACT_M * RIGID_CONTACT_M;
+            if !same && !moved {
+                return None;
+            }
+            if same
+                && let Some(feature) = old.site.point.feature[i]
+                && new.site.point.feature[i] == Some(feature)
+            {
+                if moved && matches!(feature, Feature::Vertex(_)) {
+                    return None;
+                }
+                exact += 1;
+            }
+        }
+        Some(Score {
+            exact,
+            residual: (da2 + db2).sqrt(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Choice {
+    best: Score,
+    second: f64,
+}
+
+impl Choice {
+    const EMPTY: Self = Self {
+        best: Score {
+            exact: 0,
+            residual: f64::INFINITY,
+        },
+        second: f64::INFINITY,
+    };
+
+    fn prefer(&mut self, score: Score) -> bool {
+        if score.exact < self.best.exact {
+            return false;
+        }
+        if score.exact > self.best.exact {
+            self.second = f64::INFINITY;
+        } else if score.residual < self.best.residual {
+            self.second = self.best.residual;
+        } else {
+            self.second = self.second.min(score.residual);
+            return false;
+        }
+        self.best = score;
+        true
+    }
+
+    fn unique(&self) -> bool {
+        self.second - self.best.residual > RIGID_CONTACT_M
+    }
+}
+
+pub(crate) fn transfer(
+    previous: impl IntoIterator<Item = Projected>,
+    next: &[RowKey],
+    permits: impl Fn(&RowKey, &RowKey) -> bool,
+    out: &mut [Seed],
+) {
+    assert_eq!(out.len(), next.len());
+    out.fill(Seed::default());
+    let previous = previous.into_iter();
+    if next.is_empty() || previous.size_hint().1 == Some(0) {
+        return;
+    }
+    let mut inline = [Choice::EMPTY; 8];
+    let mut overflow;
+    let claims = if let Some(small) = inline.get_mut(..next.len()) {
+        small
+    } else {
+        overflow = vec![Choice::EMPTY; next.len()];
+        &mut overflow[..]
+    };
+
+    for old in previous {
+        let SolvedSite { key, seed } = &old.solved;
+        if !valid(key) || !old.offset.is_finite() {
+            continue;
+        }
+        let mut choice = Choice::EMPTY;
+        let mut winner = None;
+        for (i, new) in next.iter().enumerate() {
+            let Some(score) = old.score(new) else {
+                continue;
+            };
+            if !valid(new) || !permits(key, new) {
+                continue;
+            }
+            let claimed = claims[i].prefer(score);
+            if claimed {
+                // 新行改选了旧行，即使该旧行更偏好别处也不能留下先到的种子。
+                out[i] = Seed::default();
+            }
+            if choice.prefer(score) {
+                winner = claimed.then_some(i);
+            }
+        }
+        if let Some(i) = winner
+            && choice.unique()
+            && seed.normal.is_finite()
+            && seed.normal >= 0.
+            && seed.tangent_world.is_finite()
+        {
+            out[i] = *seed;
+        }
+    }
+
+    for (seed, claim) in out.iter_mut().zip(claims) {
+        if !claim.unique() {
+            *seed = Seed::default();
+        }
     }
 }

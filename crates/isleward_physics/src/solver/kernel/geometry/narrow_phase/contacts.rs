@@ -167,7 +167,7 @@ impl NarrowPhase {
                 edge,
                 edge_id,
                 prediction_distance,
-                dt,
+                Some(dt),
                 contact_clustering,
                 contact_recycle_distance,
                 bodies,

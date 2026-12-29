@@ -559,6 +559,6 @@ impl Simulation {
         self.contacts.translate(delta);
     }
     pub(super) fn frame(&self, dt: f64) -> super::ContactStep {
-        self.contacts.frame(dt)
+        self.contacts.frame_with(dt, Some(self))
     }
 }

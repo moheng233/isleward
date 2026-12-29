@@ -1,8 +1,11 @@
 use crate::{
     Pose,
     geometry::{
-        boundary::{Merged, candidates},
-        contact::{Decision, Exclusion, PairView, Patches, Response, Witness},
+        boundary::{Merged, View, candidates},
+        contact::{
+            Decision, Exclusion, Housing, PairView, Patches, Response, RowKey, Witness,
+            contact_roundoff,
+        },
         convex, patch,
     },
     precision::RIGID_CONTACT_M,
@@ -10,17 +13,37 @@ use crate::{
         kernel::{
             dynamics::RigidBody,
             geometry::{
-                Collider, Contact, ContactManifold,
-                contact_clustering::transfer_filtered,
-                contact_pair::{DerivedRows, RigidPairContacts},
+                Collider, ColliderChanges, Contact, ContactManifold, SolverContact,
+                contact_pair::{NEW_CONTACT_BIT, RigidPairContacts},
+                manifold_reduction::distinct_contacts,
+                persistence::{Publication, Seed, SolvedSite, centered_key, plain_key, transfer},
             },
-            math::MAX_MANIFOLD_POINTS,
+            math::{MAX_MANIFOLD_POINTS, Vector},
             pipeline::PhysicsHooks,
         },
         simulation::{quat, vec3, vector},
     },
 };
+use arrayvec::ArrayVec;
 use parry3d_f64::shape::PackedFeatureId;
+
+pub(super) fn eligible(
+    gap: f64,
+    horizon: Option<f64>,
+    roundoff: impl FnOnce() -> f64,
+    normal_speed: impl FnOnce() -> f64,
+) -> bool {
+    match horizon {
+        Some(dt) => gap <= RIGID_CONTACT_M || gap + dt * normal_speed() <= RIGID_CONTACT_M,
+        None => gap <= 0. || gap <= roundoff(),
+    }
+}
+
+struct PlainRow {
+    centered: [Vector; 2],
+    gap: f64,
+    seed: Seed,
+}
 
 #[derive(Default)]
 pub(super) struct Scratch {
@@ -28,13 +51,226 @@ pub(super) struct Scratch {
     verified: Vec<Witness>,
     indices: Vec<([Merged; 2], usize)>,
     patches: Patches,
-    previous: DerivedRows,
+    plain: ArrayVec<PlainRow, MAX_MANIFOLD_POINTS>,
+    normals: [Vector; 2],
+    previous_mask: Option<Exclusion>,
+    old: Vec<SolvedSite>,
+    next: Vec<RowKey>,
+    seeds: Vec<Seed>,
+}
+
+pub(super) fn is_current(rigid: &RigidPairContacts, colliders: [&Collider; 2]) -> bool {
+    let Some(previous) = rigid.publication.as_deref() else {
+        return true;
+    };
+    let [Some(a), Some(b)] = colliders.map(|co| co.geometry.as_ref()) else {
+        return false;
+    };
+    previous.current([a.view(), b.view()])
+}
+
+fn migrate<'a>(
+    rigid: &RigidPairContacts,
+    published: &Publication,
+    colliders: [&'a Collider; 2],
+    current: [View<'a>; 2],
+    mask: Option<Exclusion>,
+) -> Option<Vec<SolvedSite>> {
+    let mut previous = current;
+    let mut edits = [None; 2];
+    for (i, co) in colliders.into_iter().enumerate() {
+        if co.changes.contains(ColliderChanges::SHAPE) {
+            return None;
+        }
+        if published.matches(i, current[i]) {
+            continue;
+        }
+        previous[i] = co.previous_geometry.as_ref()?.view();
+        if !published.matches(i, previous[i]) {
+            return None;
+        }
+        let (View::Tree(old), View::Tree(new)) = (previous[i], current[i]) else {
+            return None;
+        };
+        if let Some(mask) = mask
+            && mask.parent == i
+            && !matches!(mask.housing, Housing::Source(key) if old.raw_for(key).is_some() && new.raw_for(key).is_some())
+        {
+            return None;
+        }
+        edits[i] = Some((old.snapshot()?, new.snapshot()?));
+    }
+    let mut rows = Vec::new();
+    rigid.capture(previous, &mut rows);
+    rows.retain_mut(|row| {
+        for (i, edit) in edits.iter().enumerate() {
+            if let Some(&(before, after)) = edit.as_ref() {
+                let Some(key) = row.rebind(i, before, after) else {
+                    return false;
+                };
+                *row = key;
+            }
+        }
+        true
+    });
+    Some(rows)
+}
+
+fn refresh_publication(
+    rigid: &mut RigidPairContacts,
+    colliders: [&Collider; 2],
+    mask: Option<Exclusion>,
+) -> bool {
+    let [Some(a), Some(b)] = colliders.map(|co| co.geometry.as_ref()) else {
+        return rigid.publication.take().is_some();
+    };
+    let sides = [a.view(), b.view()];
+    let Some(previous) = rigid.publication.as_deref() else {
+        rigid.publication = Publication::record(sides);
+        return false;
+    };
+    if previous.current(sides) {
+        return false;
+    }
+    let rows = migrate(rigid, previous, colliders, sides, mask).unwrap_or_default();
+    rigid.stage(rows);
+    rigid.publication = Publication::record(sides);
+    #[cfg(test)]
+    {
+        rigid.revision_updates += 1;
+    }
+    true
+}
+
+pub(super) fn prepare(
+    rigid: &mut RigidPairContacts,
+    colliders: [&Collider; 2],
+    scratch: &mut Scratch,
+) -> bool {
+    scratch.old.clear();
+    scratch.plain.clear();
+    scratch.previous_mask = rigid.derived.as_ref().and_then(|rows| rows.mask);
+    rigid.invalidate_unbound();
+    if refresh_publication(rigid, colliders, scratch.previous_mask) {
+        return true;
+    }
+    if rigid.pending.is_some() || rigid.derived.is_some() {
+        return false;
+    }
+    let [m] = rigid.solver_manifolds() else {
+        return false;
+    };
+    if !m.data.graph_pos.is_some()
+        || colliders
+            .iter()
+            .any(|c| c.geometry.is_none() || c.changes.contains(ColliderChanges::SHAPE))
+    {
+        return false;
+    }
+    // Parry 将原地重写原表；是否切表要到分派后才知道。
+    scratch.normals = [m.local_n1, m.local_n2];
+    for row in &m.data.solver_contacts {
+        let p = &m.points[row.contact_indices()[0] as usize];
+        scratch.plain.push(PlainRow {
+            centered: [p.local_p1, p.local_p2],
+            gap: p.dist,
+            seed: Seed::from_solved(&p.data),
+        });
+    }
+    false
+}
+
+pub(super) fn switch(rigid: &RigidPairContacts, colliders: [&Collider; 2], scratch: &mut Scratch) {
+    if rigid.pending.is_some()
+        || colliders
+            .iter()
+            .any(|c| c.changes.contains(ColliderChanges::SHAPE))
+    {
+        return;
+    }
+    let [Some(a), Some(b)] = colliders.map(|c| c.geometry.as_ref()) else {
+        return;
+    };
+    let sides = [a.view(), b.view()];
+    if let Some(previous) = &rigid.derived {
+        if previous.mask.is_none() {
+            rigid.capture(sides, &mut scratch.old);
+        }
+        return;
+    }
+    scratch
+        .old
+        .extend(scratch.plain.iter().map(|row| SolvedSite {
+            key: centered_key(sides, row.centered, scratch.normals, row.gap),
+            seed: row.seed,
+        }));
+}
+
+fn reassign(
+    pair: &PairView,
+    mask: Option<&Exclusion>,
+    old: &[SolvedSite],
+    next: &[RowKey],
+    seeds: &mut Vec<Seed>,
+) {
+    seeds.resize(next.len(), Seed::default());
+    transfer(
+        old.iter().map(|s| s.projected(pair.b_in_a)),
+        next,
+        |old, new| patch::compatible(pair, mask, old, new),
+        seeds,
+    );
 }
 
 fn body_pose(body: &RigidBody) -> Pose {
     Pose {
         translation: vec3(body.position().translation),
         rotation: quat(body.position().rotation),
+    }
+}
+
+pub(super) fn restore_plain(
+    rigid: &mut RigidPairContacts,
+    bodies: [Option<&RigidBody>; 2],
+    colliders: [&Collider; 2],
+    scratch: &mut Scratch,
+) {
+    if rigid.derived.is_some() || rigid.pending.is_none() && scratch.old.is_empty() {
+        return;
+    }
+    let pending = rigid.pending.take();
+    if scratch.previous_mask.is_some() {
+        return;
+    }
+    let old = pending.as_deref().unwrap_or(&scratch.old);
+    let [Some(a), Some(b)] = bodies else { return };
+    let [Some(left), Some(right)] = colliders.map(|c| c.geometry.as_ref()) else {
+        return;
+    };
+    debug_assert!(rigid.derived.is_none());
+    let pair = PairView::new(
+        [left.view(), right.view()],
+        [a, b].map(body_pose),
+        Response(0),
+    );
+    scratch.next.clear();
+    for m in rigid.solver_manifolds() {
+        scratch.next.extend(
+            m.data
+                .solver_contacts
+                .iter()
+                .map(|r| plain_key(pair.sides, m, r.contact_indices()[0] as usize)),
+        );
+    }
+    reassign(&pair, None, old, &scratch.next, &mut scratch.seeds);
+    let mut seeds = scratch.seeds.iter();
+    for m in rigid.solver_manifolds_mut() {
+        for r in &mut m.data.solver_contacts {
+            let point = r.contact_indices()[0];
+            let seed = *seeds.next().unwrap();
+            m.points[point as usize].data.install(seed);
+            r.contact_id[0] = point | if seed.loaded { 0 } else { NEW_CONTACT_BIT };
+        }
     }
 }
 
@@ -50,6 +286,8 @@ impl<'a> Surface<'a> {
         [a, b]: [Option<&'a RigidBody>; 2],
         colliders: [&'a Collider; 2],
         hooks: &dyn PhysicsHooks,
+        manifolds: &[ContactManifold],
+        scratch: &mut Scratch,
     ) -> Option<Self> {
         let bodies = [a?, b?];
         let [left, right] = colliders;
@@ -59,11 +297,26 @@ impl<'a> Surface<'a> {
         } else {
             None
         };
-        if mask.is_none() && !shapes.iter().any(|s| s.needs_boundary()) {
-            return None;
-        }
         let poses = bodies.map(body_pose);
         let pair = PairView::new(shapes.map(|s| s.view()), poses, Response(0));
+        let mut indices = [0; MAX_MANIFOLD_POINTS];
+        if mask.is_none()
+            && !shapes.iter().any(|s| s.needs_boundary())
+            && let [m] = manifolds
+            && let Some(count) = distinct_contacts(m, &mut indices, |_| true)
+        {
+            let leaves = pair.sides.map(|v| v.leaf(Merged(0)));
+            scratch.raw.clear();
+            Self::append_raw(
+                &mut scratch.raw,
+                leaves,
+                m,
+                indices[..count].iter().copied(),
+            );
+            if !convex::requires_motion(leaves, pair.b_in_a, &scratch.raw) {
+                return None;
+            }
+        }
         Some(Self {
             pair,
             mask,
@@ -146,13 +399,22 @@ impl<'a> Surface<'a> {
         &self,
         rigid: &mut RigidPairContacts,
         margin: f64,
-        dt: f64,
-        prediction: f64,
+        horizon: Option<f64>,
         scratch: &mut Scratch,
     ) -> bool {
         self.patches(rigid.manifolds.as_slice(), margin, scratch);
+        let pending = rigid.pending.take();
+        let old: &[SolvedSite] = if scratch.previous_mask != self.mask {
+            &[]
+        } else if let Some(rows) = pending.as_deref() {
+            rows
+        } else {
+            if rigid.derived.is_some() {
+                rigid.capture(self.pair.sides, &mut scratch.old);
+            }
+            &scratch.old
+        };
         let rows = rigid.derived.get_or_insert_with(Default::default);
-        core::mem::swap(&mut scratch.previous, rows);
         rows.mask = self.mask;
         for m in rigid.manifolds.as_mut_slice() {
             m.data.solver_contacts.clear();
@@ -175,11 +437,20 @@ impl<'a> Surface<'a> {
             &scratch.patches,
             |site| {
                 let p = &site.point;
-                eligible(p.gap - skin, dt, || {
-                    let [x, y] = world(p);
-                    let v = b.velocity_at_point(y) - a.velocity_at_point(x);
-                    v.dot(a.position().rotation * vector(p.n_a))
-                })
+                eligible(
+                    p.gap - skin,
+                    horizon,
+                    || {
+                        let origins = self.bodies.map(|b| vec3(b.position().translation));
+                        let leaves = std::array::from_fn(|i| self.pair.sides[i].raw(site.raw[i]));
+                        contact_roundoff(origins, leaves)
+                    },
+                    || {
+                        let [x, y] = world(p);
+                        let v = b.velocity_at_point(y) - a.velocity_at_point(x);
+                        v.dot(a.position().rotation * vector(p.n_a))
+                    },
+                )
             },
             |points| {
                 assert!((1..=MAX_MANIFOLD_POINTS).contains(&points.len()));
@@ -187,56 +458,56 @@ impl<'a> Surface<'a> {
                 rows.keys.extend_from_slice(points);
             },
         );
+        reassign(
+            &self.pair,
+            self.mask.as_ref(),
+            old,
+            &rows.keys,
+            &mut scratch.seeds,
+        );
 
         let offsets = self.colliders.map(|c| c.parent.unwrap().pos_wrt_parent);
-        let previous = &mut rigid.solver_clusters_prev;
-        core::mem::swap(previous, &mut rigid.solver_clusters);
-        let prev = previous.as_mut_slice();
-        let lost_slot = prev
-            .iter()
-            .skip(rows.starts.len())
-            .any(|m| m.data.graph_pos.is_some());
+        let mut lost_slot = false;
         rigid.solver_clusters.edit(|out| {
+            // 图引用只含边号和流形序号。保留相同槽上的反向引用，缩短时再重建。
+            lost_slot = out
+                .iter()
+                .skip(rows.starts.len())
+                .any(|m| m.data.graph_pos.is_some());
             out.resize_with(rows.starts.len(), ContactManifold::new);
             for (i, m) in out.iter_mut().enumerate() {
                 let start = rows.starts[i];
                 let end = rows.starts.get(i + 1).copied().unwrap_or(rows.keys.len());
                 let first = &rows.keys[start];
-                if let Some(old) = prev.get_mut(i) {
-                    core::mem::swap(&mut m.data, &mut old.data);
-                } else {
-                    m.data = Default::default();
-                }
                 m.points.clear();
+                m.data.solver_contacts.clear();
                 m.local_n1 = vector(first.normals[0]);
                 m.local_n2 = vector(first.normals[1]);
                 for index in start..end {
                     let p = &rows.keys[index].site.point;
-                    m.points.push(Contact::new(
+                    let seed = scratch.seeds[index];
+                    let mut point = Contact::new(
                         offsets[0].inverse_transform_point(vector(p.local[0])),
                         offsets[1].inverse_transform_point(vector(p.local[1])),
                         PackedFeatureId::UNKNOWN,
                         PackedFeatureId::UNKNOWN,
                         p.gap,
-                    ));
+                    );
+                    point.data = seed.contact_data();
+                    let new_bit = if seed.loaded { 0 } else { NEW_CONTACT_BIT };
+                    let [anchor1, anchor2] = world(p);
+                    m.data.solver_contacts.push(SolverContact {
+                        contact_id: [(index - start) as u64 | new_bit],
+                        anchor1,
+                        anchor2,
+                        dist: p.gap - skin,
+                        tangent_velocity: Default::default(),
+                        padding: Default::default(),
+                    });
+                    m.points.push(point);
                 }
-            }
-            let old = &scratch.previous;
-            if old.mask == self.mask {
-                transfer_filtered(prev, out, prediction, |[a, i], [b, j]| {
-                    patch::compatible(
-                        &self.pair,
-                        self.mask.as_ref(),
-                        &old.keys[old.starts[a] + i],
-                        &rows.keys[rows.starts[b] + j],
-                    )
-                });
             }
         });
         lost_slot
     }
-}
-
-fn eligible(gap: f64, dt: f64, normal_speed: impl FnOnce() -> f64) -> bool {
-    gap <= RIGID_CONTACT_M || gap + dt * normal_speed() <= RIGID_CONTACT_M
 }

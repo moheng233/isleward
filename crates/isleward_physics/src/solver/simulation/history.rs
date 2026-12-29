@@ -24,7 +24,7 @@ mod tests {
 
     use super::super::{Report, Simulation, SmallStepConfig};
     use crate::{
-        Body, Collider, DT, Mass, Pose, TreeBody,
+        Body, BodyGeometry, BodyOf, Collider, DT, Mass, Pose, TreeBody,
         broad_phase::LocalTree,
         geometry::{
             Geometry,
@@ -120,6 +120,87 @@ mod tests {
         audit
     }
 
+    fn select(s: &mut Simulation, bodies: &[BodyOf<impl BodyGeometry>]) -> (usize, f64) {
+        s.sync(bodies, &()).unwrap();
+        s.pipeline.refresh(&mut s.world, &(), &());
+        let mut count = 0;
+        let mut loaded = 0;
+        let mut warm = 0.;
+        for p in s.world.narrow_phase.contact_pairs() {
+            for m in p.solver_manifolds() {
+                for r in &m.data.solver_contacts {
+                    let d = m.points[r.contact_indices()[0] as usize].data;
+                    assert_eq!(d.impulse, 0.);
+                    assert_eq!(d.tangent_impulse.norm_squared(), 0.);
+                    assert!(!d.loaded);
+                    count += 1;
+                    loaded += usize::from(r.was_loaded());
+                    warm += d.warmstart_impulse;
+                }
+            }
+        }
+        assert_eq!(count, 4);
+        (loaded, warm)
+    }
+
+    fn raw_pair() -> [Body; 2] {
+        let half = DVec3::splat(1. / 16.);
+        std::array::from_fn(|i| Body {
+            id: 3 + i as u64,
+            pose: Pose {
+                translation: 30. * DVec3::Y + i as f64 * 0.125 * DVec3::Z,
+                ..Pose::IDENTITY
+            },
+            linear: DVec3::ZERO,
+            angular: DVec3::ZERO,
+            mass: Mass::cuboid(-half, half, 1.),
+            colliders: [Collider::cuboid(-half, half)].into(),
+            prescribed: i == 0,
+            sleeping: false,
+            gravity: -9.81 * i as f64 * DVec3::Z,
+        })
+    }
+
+    #[test]
+    fn a_live_plain_contact_survives_switching_tables_without_a_rebind() {
+        let mut s = Simulation::new(SmallStepConfig::default());
+        let mut bodies = raw_pair();
+        let mut audit = StepAudit::default();
+        s.before_collect = Some(|slice, state, _| {
+            let pair = state.narrow_phase.contact_pairs().next().unwrap();
+            let plain = std::ptr::eq(pair.candidates(), pair.solver_manifolds());
+            if slice <= 2 {
+                assert_eq!(plain, slice < 2);
+            }
+            for m in pair.solver_manifolds() {
+                assert!(m.data.graph_pos.is_some());
+                for row in &m.data.solver_contacts {
+                    let d = m.points[row.contact_indices()[0] as usize].data;
+                    assert_eq!(
+                        row.was_loaded(),
+                        slice != 0,
+                        "slice={slice} plain={plain} d={d:?}"
+                    );
+                }
+            }
+        });
+        s.advance(
+            &mut bodies,
+            1. / 64.,
+            &mut (),
+            &mut Report::Audit(&mut audit),
+        )
+        .unwrap();
+        for pass in audit.substeps.windows(2).take(3) {
+            let prior: f64 = pass[0].rows.iter().map(|r| r.net.normal_impulse).sum();
+            let current: f64 = pass[1].rows.iter().map(|r| r.seed_normal).sum();
+            assert!(
+                prior > 0. && (current - prior).abs() < 1e-10,
+                "{prior} -> {current}"
+            );
+        }
+    }
+
     fn sleep_loads(s: &mut Simulation, bodies: &mut [TreeBody]) {
         for b in bodies.iter_mut().filter(|b| !b.prescribed) {
             let handle = s.bindings[&b.id].handle;
@@ -135,23 +216,32 @@ mod tests {
 
     #[test]
     fn equal_raw_boxes_reallocated_in_a_new_arc_start_cold() {
-        let half = DVec3::splat(1. / 16.);
         for changed in [false, true] {
             let mut s = simulation();
-            let mut bodies: [Body; 2] = std::array::from_fn(|i| Body {
-                id: 3 + i as u64,
-                pose: Pose {
-                    translation: 30. * DVec3::Y + i as f64 * 0.125 * DVec3::Z,
-                    ..Pose::IDENTITY
-                },
-                linear: DVec3::ZERO,
-                angular: DVec3::ZERO,
-                mass: Mass::cuboid(-half, half, 1.),
-                colliders: [Collider::cuboid(-half, half)].into(),
-                prescribed: i == 0,
-                sleeping: false,
-                gravity: -9.81 * i as f64 * DVec3::Z,
-            });
+            let mut bodies = raw_pair();
+            let mut audit = StepAudit::default();
+            s.advance(&mut bodies, H, &mut (), &mut Report::Audit(&mut audit))
+                .unwrap();
+            assert!(
+                audit.substeps[0]
+                    .rows
+                    .iter()
+                    .all(|r| r.net.normal_impulse > 0.)
+            );
+            if changed {
+                bodies[0].colliders = bodies[0].colliders.to_vec().into();
+            }
+            let (count, warm) = select(&mut s, &bodies);
+            assert_eq!(count, if changed { 0 } else { 4 });
+            assert_eq!(warm > 0., !changed);
+        }
+    }
+
+    #[test]
+    fn reallocated_boxes_reuse_the_handle_but_discard_the_previous_seed() {
+        for changed in [false, true] {
+            let mut s = simulation();
+            let mut bodies = raw_pair();
             s.advance(&mut bodies, H, &mut (), &mut Report::Off)
                 .unwrap();
             let handle = s.world.bodies[s.order[0]].colliders()[0];
@@ -409,6 +499,96 @@ mod tests {
                 "history edit sleeping={remote} rebindings={}",
                 active.edges.len()
             );
+        }
+    }
+
+    #[test]
+    fn both_changed_endpoints_migrate_one_edge_once_or_not_at_all() {
+        for replaced in [false, true] {
+            let mut s = simulation();
+            let mut bodies = scene(false);
+            let old = step(&mut s, &mut bodies);
+            let prior: f64 = old.substeps[0]
+                .rows
+                .iter()
+                .map(|r| r.net.normal_impulse)
+                .sum();
+            for (side, b) in bodies.iter_mut().enumerate() {
+                let (part, grid) = if side == 0 { (10, 1) } else { (90, 2) };
+                let same = b.colliders.raw(crate::geometry::boundary::Raw(0)).clone();
+                b.colliders = Geometry::default().sourced_tree(
+                    GridKey(grid),
+                    Revision::new(2),
+                    Generation(if replaced && side == 1 { 3 } else { grid }),
+                    [
+                        (5, 0, remote(if side == 0 { -10. } else { 15. })),
+                        (part, 0, same),
+                    ],
+                    Some((&b.colliders, &[5, 20])),
+                );
+            }
+            bodies.reverse();
+            let (count, warm) = select(&mut s, &bodies);
+            let saved = super::measured(&s);
+            assert_eq!(saved.edges.len(), 1);
+            assert_eq!(saved.owners.len(), 2);
+            assert_eq!(count, if replaced { 0 } else { 4 });
+            assert!((warm - if replaced { 0. } else { prior }).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn first_selection_installs_the_verified_seed_without_any_old_net_impulse() {
+        for old_one in [false, true] {
+            for new_one in [false, true] {
+                for cold in [false, true] {
+                    let mut sim = simulation();
+                    let mut bodies = scene(old_one);
+                    let old = step(&mut sim, &mut bodies);
+                    let loaded: f64 = old.substeps[0]
+                        .rows
+                        .iter()
+                        .map(|r| r.net.normal_impulse)
+                        .sum();
+                    assert!(loaded > 0.);
+                    let mut parts = vec![(10, 0, support(if cold { 2. } else { 1. }))];
+                    if !new_one {
+                        parts.push((5, 0, remote(-10.)));
+                    }
+                    bodies[0].colliders = Geometry::default().sourced_tree(
+                        GridKey(1),
+                        Revision::new(2),
+                        Generation(1),
+                        parts,
+                        Some((&bodies[0].colliders, &[5, 10, 20])),
+                    );
+                    bodies.reverse();
+                    sim.sync(&bodies, &()).unwrap();
+                    sim.pipeline.refresh(&mut sim.world, &(), &());
+                    let mut installed = 0.;
+                    let mut count = 0;
+                    let mut flags = 0;
+                    for pair in sim.world.narrow_phase.contact_pairs() {
+                        for m in pair.solver_manifolds() {
+                            for c in &m.data.solver_contacts {
+                                let d = m.points[c.contact_indices()[0] as usize].data;
+                                assert!(!d.loaded);
+                                assert_eq!((d.impulse, d.tangent_impulse.norm_squared()), (0., 0.));
+                                count += 1;
+                                installed += d.warmstart_impulse;
+                                flags += usize::from(c.was_loaded());
+                            }
+                        }
+                    }
+                    assert_eq!(count, 4);
+                    assert_eq!(
+                        flags,
+                        if cold { 0 } else { 4 },
+                        "old_one={old_one} new_one={new_one} cold={cold} W={installed} J={loaded}"
+                    );
+                    assert!((installed - if cold { 0. } else { loaded }).abs() < 1e-10);
+                }
+            }
         }
     }
 

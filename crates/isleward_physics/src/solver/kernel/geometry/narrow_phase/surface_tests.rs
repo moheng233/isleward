@@ -16,6 +16,101 @@ use crate::{
 use glam::DVec3;
 use std::sync::Mutex;
 
+#[test]
+fn transfer_cannot_cross_an_excluded_bridge_between_opposite_quadrants() {
+    use crate::{
+        Pose,
+        broad_phase::LocalTree,
+        geometry::{
+            boundary::View,
+            contact::{PairView, Response, RowKey, Site, Witness},
+            convex, patch,
+        },
+        solver::kernel::geometry::persistence::{Seed, SolvedSite, transfer},
+    };
+    let zero = DVec3::ZERO;
+    let z = DVec3::Z;
+    let base = LocalTree::new(
+        [
+            Collider::cuboid(-DVec3::ONE, zero),
+            Collider::cuboid(-z, DVec3::ONE - z),
+            Collider::cuboid(DVec3::new(0., -1., -0.5), DVec3::X),
+        ]
+        .into(),
+    );
+    let load = Collider::cuboid(zero, DVec3::ONE);
+    let seed = Seed {
+        loaded: true,
+        normal: 2.,
+        tangent_world: DVec3::X * 0.3,
+    };
+    let p = DVec3::new(0.01, 0.01, 0.);
+    let mut failures = 0;
+    for parent in 0..=1 {
+        let mut sides = [View::Tree(&base), View::One(&load)];
+        let mut poses = [
+            Pose::IDENTITY,
+            Pose {
+                translation: p,
+                ..Pose::IDENTITY
+            },
+        ];
+        sides.swap(0, parent);
+        poses.swap(0, parent);
+        let pair = PairView::new(sides, poses, Response(0));
+        let row = |index, at| {
+            let mut raw = [Raw(index), Raw(0)];
+            let mut local = [at, zero];
+            let mut normals = [z, -z];
+            raw.swap(0, parent);
+            local.swap(0, parent);
+            normals.swap(0, parent);
+            let feature =
+                std::array::from_fn(|i| convex::feature(pair.sides[i].raw(raw[i]), local[i]));
+            let point = Witness {
+                local,
+                n_a: normals[0],
+                gap: 0.,
+                feature,
+            };
+            RowKey {
+                normals,
+                site: Site {
+                    point,
+                    raw,
+                    source: [None; 2],
+                },
+                response: pair.response,
+            }
+        };
+        let old = SolvedSite {
+            key: row(0, -p),
+            seed,
+        };
+        let next = [row(1, p)];
+        let mask = Exclusion {
+            parent,
+            housing: Housing::Raw(Raw(2)),
+            head_local: Aabb {
+                min: zero,
+                max: DVec3::ONE,
+            },
+        };
+        for blocked in [false, true] {
+            let mut out = [Seed::default()];
+            transfer(
+                [old.projected(pair.b_in_a)],
+                &next,
+                |a, b| patch::compatible(&pair, blocked.then_some(&mask), a, b),
+                &mut out,
+            );
+            eprintln!("parent={parent} blocked={blocked} seed={:?}", out[0]);
+            failures += usize::from(out[0] != if blocked { Seed::default() } else { seed });
+        }
+    }
+    assert_eq!(failures, 0);
+}
+
 struct Mask(bool);
 
 impl PhysicsHooks for Mask {

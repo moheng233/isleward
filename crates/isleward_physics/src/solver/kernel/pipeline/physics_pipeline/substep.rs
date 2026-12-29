@@ -3,12 +3,13 @@ use crate::solver::kernel::dynamics::{
     IntegrationParameters, IslandManager, RigidBodyChanges, RigidBodySet, RigidBodyType,
 };
 
+use crate::solver::kernel::State;
 use crate::solver::kernel::dynamics::ModifiedRigidBodies;
 use crate::solver::kernel::geometry::ColliderHandle;
 use crate::solver::kernel::geometry::{
     BroadPhaseBvh, ColliderChanges, ColliderSet, ModifiedColliders,
 };
-use crate::solver::kernel::pipeline::PhysicsHooks;
+use crate::solver::kernel::pipeline::{EventHandler, PhysicsHooks};
 
 use super::PhysicsPipeline;
 
@@ -190,14 +191,13 @@ impl PhysicsPipeline {
         self.step_with_events(state, hooks, &())
     }
 
-    pub(crate) fn step_with_events(
+    pub(in crate::solver) fn refresh(
         &mut self,
-        state: &mut crate::solver::kernel::State,
+        state: &mut State,
         hooks: &dyn PhysicsHooks,
-        events: &dyn crate::solver::kernel::pipeline::EventHandler,
-    ) -> bool {
-        let crate::solver::kernel::State {
-            gravity,
+        events: &dyn EventHandler,
+    ) {
+        let State {
             integration_parameters,
             islands,
             broad_phase,
@@ -206,9 +206,9 @@ impl PhysicsPipeline {
             colliders,
             impulse_joints,
             ccd_solver,
+            ..
         } = state;
         debug_assert!(integration_parameters.dt > 0.0);
-        let gravity = *gravity;
         self.quarantine.clear();
 
         for handle in impulse_joints.to_wake_up.drain() {
@@ -279,10 +279,30 @@ impl PhysicsPipeline {
 
         self.clear_modified_colliders(colliders, &mut modified_colliders);
         self.clear_modified_bodies(bodies, &mut modified_bodies);
-
+        colliders.set_modified(modified_colliders);
         self.interpolate_kinematic_velocities(integration_parameters, islands, bodies);
-        self.build_islands_and_solve_velocity_constraints(
+    }
+
+    pub(crate) fn step_with_events(
+        &mut self,
+        state: &mut State,
+        hooks: &dyn PhysicsHooks,
+        events: &dyn EventHandler,
+    ) -> bool {
+        self.refresh(state, hooks, events);
+        let State {
             gravity,
+            integration_parameters,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            ccd_solver,
+        } = state;
+        self.build_islands_and_solve_velocity_constraints(
+            *gravity,
             integration_parameters,
             islands,
             narrow_phase,
@@ -310,7 +330,6 @@ impl PhysicsPipeline {
         self.advance_to_final_positions(integration_parameters, islands, bodies, colliders);
         self.quarantine.apply_end_step(bodies, colliders);
         self.update_moved_collider_aabbs(integration_parameters, broad_phase);
-        colliders.set_modified(modified_colliders);
         swept
     }
 }

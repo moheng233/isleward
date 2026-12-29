@@ -42,7 +42,7 @@ impl PhysicsPipeline {
         let body = parent.handle;
         parent.pos_wrt_parent = shape.position;
         co.pos.0 = *state.bodies[body].position() * shape.position;
-        co.previous_geometry = co.geometry.replace(geometry).filter(|_| changed);
+        co.previous_geometry = co.geometry.replace(geometry);
         co.shape = shape.shape;
         let rb = state.bodies.index_mut_internal(body);
         rb.ccd.ccd_thickness = rb
@@ -91,17 +91,13 @@ impl LocalEdits {
         params: &IntegrationParameters,
         broad: &BroadPhaseBvh,
         bodies: &RigidBodySet,
-        colliders: &mut ColliderSet,
+        colliders: &ColliderSet,
     ) {
         if self.roots.is_empty() {
             return;
         }
         self.collect_regions(params, broad, bodies, colliders, None);
-        for id in self.roots.drain(..) {
-            if let Some(co) = colliders.get_mut_internal(id) {
-                co.previous_geometry = None;
-            }
-        }
+        self.roots.clear();
         self.pairs
             .sort_unstable_by_key(|(a, b)| (a.into_raw_parts(), b.into_raw_parts()));
         self.pairs.dedup();

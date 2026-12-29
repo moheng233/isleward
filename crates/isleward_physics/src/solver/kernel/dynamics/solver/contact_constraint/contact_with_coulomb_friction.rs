@@ -15,6 +15,9 @@ use crate::solver::kernel::utils::{self, AngularInertiaOps, CrossProduct, DotPro
 use num_traits::Zero;
 use simba::simd::{SimdBool, SimdPartialOrd, SimdValue};
 
+#[cfg(test)]
+mod history_tests;
+
 #[derive(Copy, Clone, Debug)]
 pub struct CoulombContactPointInfos<N: ScalarType> {
     pub tangent_vel: N::Vector, // PERF: could be one float less, be shared by both contact point infos?
@@ -133,9 +136,6 @@ impl ContactWithCoulombFrictionBuilder {
             let solver_contact =
                 unsafe { SimdSolverContact::gather_unchecked(&manifold_points, ks) };
 
-            // Warm-start impulses and contact newness read straight off the manifold points
-            // (not duplicated on the solver contacts): a zero `impulse` means the contact never
-            // bore a load, exactly what the emission-time is-new bit encoded.
             let cids = solver_contact.contact_indices();
             let pt_data = |ii: usize| &manifolds[ii].points[cids[ii] as usize].data;
             let warmstart_impulse = SimdReal::from(gather![|ii| pt_data(ii).warmstart_impulse]);
@@ -150,7 +150,10 @@ impl ContactWithCoulombFrictionBuilder {
                     .into()]);
                 TangentImpulse::new(w.gdot(tangents1[0]), w.gdot(tangents1[1]))
             };
-            let is_new = SimdReal::from(gather![|ii| (pt_data(ii).impulse == 0.0) as u32 as Real]);
+            let is_new = SimdReal::from(solver_contact.contact_id.map(|id| {
+                (id & crate::solver::kernel::geometry::contact_pair::NEW_CONTACT_BIT != 0) as u32
+                    as Real
+            }));
             let is_bouncy = crate::solver::kernel::geometry::is_bouncy_simd(restitution, is_new);
 
             // Inactive slots must not warm-start (their gathered values belong
@@ -598,7 +601,7 @@ impl ContactWithCoulombFriction<SimdReal> {
         bodies.scatter_vels(self.solver_vel2, solver_vel2);
     }
 
-    pub fn writeback_impulses(&self, manifolds_all: &ManifoldStore) {
+    pub fn writeback_impulses(&self, manifolds_all: &ManifoldStore, store_warm: bool) {
         // World-space friction impulse basis (see
         // `ContactData::warmstart_tangent_world`).
 
@@ -632,17 +635,21 @@ impl ContactWithCoulombFriction<SimdReal> {
                     // SAFETY: each (edge, ordinal) lane belongs to exactly one
                     //         constraint chunk; no other live reference exists.
                     let manifold = unsafe { manifolds_all.get_mut(self.manifold_id[ii]) };
-                    let active_contact = &mut manifold.points[contact_id as usize];
-                    active_contact.data.warmstart_impulse = warmstart_impulses[ii];
-                    active_contact.data.warmstart_tangent_impulse =
-                        warmstart_tangent_impulses.extract(ii);
-
-                    {
-                        active_contact.data.warmstart_tangent_world =
+                    let data = &mut manifold.points[contact_id as usize].data;
+                    data.loaded = impulses[ii] > 0.;
+                    if store_warm && data.loaded {
+                        data.warmstart_impulse = warmstart_impulses[ii];
+                        data.warmstart_tangent_impulse = warmstart_tangent_impulses.extract(ii);
+                        data.warmstart_tangent_world =
                             crate::solver::kernel::math::Vector::new(wx[ii], wy[ii], wz[ii]);
+                    } else {
+                        // 仅连续的外力片可复用暖启；本槽实解了冲击就终止旧片的有效期。
+                        data.warmstart_impulse = 0.;
+                        data.warmstart_tangent_impulse = nalgebra::zero();
+                        data.warmstart_tangent_world = crate::solver::kernel::math::Vector::ZERO;
                     }
-                    active_contact.data.impulse = impulses[ii];
-                    active_contact.data.tangent_impulse = tangent_impulses.extract(ii);
+                    data.impulse = impulses[ii];
+                    data.tangent_impulse = tangent_impulses.extract(ii);
                 }
             }
         }

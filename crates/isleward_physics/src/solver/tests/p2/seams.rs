@@ -162,6 +162,47 @@ fn crossing(gap: f64) -> [Body; 2] {
     [deck, load]
 }
 
+fn cross(gap: f64) {
+    orders(crossing(gap), |scene| {
+        for warm in [true, false] {
+            let mut pair = scene.clone();
+            let audit = Run::with_warm_start(warm).step(&mut pair);
+            verify_slide(&pair, &audit, warm);
+            let first = &audit.substeps[0];
+            assert!(
+                first
+                    .rows
+                    .iter()
+                    .any(|r| r.net.normal_impulse > REPORT_IMPULSE_NS)
+            );
+            assert!(first.rows.iter().all(|r| r.net.point.y < -gap));
+            let next = audit.substeps.iter().find(|s| s.time == DT / 4.).unwrap();
+            let y = next.before.iter().find(|m| m.id == 2).unwrap().center.y;
+            assert!((0.066..0.067).contains(&(y + 0.03125)) && y > gap + 0.0078125);
+            assert!(!next.rows.is_empty() && next.rows.iter().all(|r| r.net.point.y > gap));
+            let loaded = next.rows.iter().any(|r| r.seed_normal > REPORT_IMPULSE_NS);
+            assert_eq!(loaded, warm && gap == 0., "gap={gap}: {:?}", next.rows);
+            if gap != 0. {
+                assert!(
+                    next.rows
+                        .iter()
+                        .all(|r| r.seed_normal == 0. && r.seed_friction == ZERO)
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn continuous_face_transfers_load_over_a_66mm_slide() {
+    cross(0.);
+}
+
+#[test]
+fn a_slot_interrupts_the_same_66mm_slide() {
+    cross(0.015625);
+}
+
 #[test]
 fn no_riser_takes_no_distance_from_a_force_free_slide() {
     let [deck, mut load] = crossing(0.);

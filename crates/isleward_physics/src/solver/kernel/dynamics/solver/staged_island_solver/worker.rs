@@ -566,7 +566,8 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                 }
 
                 unsafe {
-                    (*ctx.coulomb_constraints[chunk_id].as_ptr()).writeback_impulses(ctx.store)
+                    (*ctx.coulomb_constraints[chunk_id].as_ptr())
+                        .writeback_impulses(ctx.store, true)
                 };
             }
             done += claimed_len;

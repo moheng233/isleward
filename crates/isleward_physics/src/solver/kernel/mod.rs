@@ -40,6 +40,7 @@ pub(super) use dynamics::{
 pub(super) use geometry::ColliderHandle;
 pub(super) use geometry::{
     CONTACT_BATCH, ColliderBuilder, ColliderChanges, ColliderShape, SharedShape, SolverFlags,
+    persistence::SolvedSite,
 };
 pub(super) use math::{Matrix, Pose, Rotation, Vector};
 pub(super) use pipeline::{PhysicsHooks, PhysicsPipeline};

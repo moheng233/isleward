@@ -113,19 +113,10 @@ pub(crate) fn transfer_warmstart_data(
     targets: &mut [ContactManifold],
     prediction_distance: Real,
 ) {
-    transfer_filtered(prev, targets, prediction_distance, |_, _| true);
-}
-
-pub(super) fn transfer_filtered(
-    prev: &[ContactManifold],
-    targets: &mut [ContactManifold],
-    prediction_distance: Real,
-    compatible: impl Fn([usize; 2], [usize; 2]) -> bool,
-) {
     let match_eps_sq = prediction_distance * prediction_distance;
 
-    for (old, prev_manifold) in prev.iter().enumerate() {
-        for (index, prev_pt) in prev_manifold.points.iter().enumerate() {
+    for prev_manifold in prev {
+        for prev_pt in &prev_manifold.points {
             if !has_warmstart_data(&prev_pt.data) {
                 continue;
             }
@@ -150,7 +141,7 @@ pub(super) fn transfer_filtered(
                         .unwrap_or(pt.local_p1);
                     let dist_sq = (p1 - prev_pt.local_p1).length_squared();
 
-                    if dist_sq < best_dist_sq && compatible([old, index], [target_id, pt_id]) {
+                    if dist_sq < best_dist_sq {
                         best = Some((target_id, pt_id));
                         best_dist_sq = dist_sq;
                     }

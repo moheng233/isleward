@@ -335,6 +335,7 @@ impl NarrowPhase {
                 // Same collider and color, different solver bodies. Keep the old
                 // touching state and slot until the narrow phase requalifies it.
                 self.pair_solver_hints[edge] = 0;
+                pair.contacts.discard_pending();
                 pair.contacts.recycle_state = None;
                 for m in pair.solver_manifolds_mut() {
                     for point in &mut m.points {

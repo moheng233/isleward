@@ -670,8 +670,7 @@ pub(crate) fn verify(
     verify_motion(leaves, b_in_a, margin, raw, out, |_| DVec3::ZERO)
 }
 
-#[cfg(test)]
-fn requires_motion(leaves: [&Collider; 2], b_in_a: Pose, raw: &[Witness]) -> bool {
+pub(crate) fn requires_motion(leaves: [&Collider; 2], b_in_a: Pose, raw: &[Witness]) -> bool {
     Pair::new(leaves, b_in_a).raw_decision(raw, f64::INFINITY) != Some(Decision::Keep)
 }
 

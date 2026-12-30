@@ -274,6 +274,29 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_face_keeps_its_kick_without_replaying_residual_velocity_as_impact() {
+        let mut sim = simulation();
+        let mut bodies = raw_pair();
+        let mut audit = StepAudit::default();
+        sim.advance(&mut bodies, H, &mut (), &mut Report::Audit(&mut audit))
+            .unwrap();
+        let impulse = audit.substeps[0]
+            .rows
+            .iter()
+            .map(|r| r.net.normal_impulse)
+            .sum::<f64>();
+        assert!(impulse > 0.);
+        let mut audit = StepAudit::default();
+        sim.advance(&mut bodies, H, &mut (), &mut Report::Audit(&mut audit))
+            .unwrap();
+        let support = &audit.substeps[0];
+        assert!(support.impact.is_none());
+        assert_eq!(support.rows.len(), 4);
+        let warm = support.rows.iter().map(|r| r.seed_normal).sum::<f64>();
+        assert!((warm - impulse).abs() < 1e-10, "{warm} vs {impulse}");
+    }
+
+    #[test]
     fn reallocated_boxes_reuse_the_handle_but_discard_the_previous_seed() {
         for (changed, impact) in [(false, true), (true, true), (false, false), (true, false)] {
             let mut s = simulation();
@@ -281,10 +304,9 @@ mod tests {
             s.advance(&mut bodies, H, &mut (), &mut Report::Off)
                 .unwrap();
             let handle = s.world.bodies[s.order[0]].colliders()[0];
-            if !impact {
-                bodies[1].linear = DVec3::ZERO;
-                bodies[1].angular = DVec3::ZERO;
-            }
+            // 静载残差属于持续承压，真实再入射需要新的相对速度。
+            bodies[1].linear = if impact { -DVec3::Z } else { DVec3::ZERO };
+            bodies[1].angular = DVec3::ZERO;
             if changed {
                 bodies[0].colliders = bodies[0].colliders.to_vec().into();
             }

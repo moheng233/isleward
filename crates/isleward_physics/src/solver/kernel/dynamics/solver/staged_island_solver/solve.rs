@@ -13,6 +13,7 @@ pub(super) unsafe fn solve_pass(
     warmstart_joints: bool,
     params: &IntegrationParameters,
     solved_dt: Real,
+    supports: &mut super::support::Supports,
 ) -> usize {
     let group = &ctx.groups[group_index];
     let sync = ctx.sync;
@@ -136,6 +137,11 @@ pub(super) unsafe fn solve_pass(
     if worker_id == 0 {
         for chunk_id in group.overflow.clone() {
             solve_chunk(chunk_id);
+        }
+        if group.chunks.len() > 1 {
+            // 各色和溢出行已完成，只有本线程可以同时访问轻体两侧的冲量槽。
+            let chunks = unsafe { claimed(&ctx.coulomb_constraints[group.chunks.clone()]) };
+            supports.solve(chunks, &ctx.solver_bodies);
         }
         sync.complete(stage, 1, 1);
     }

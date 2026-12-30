@@ -8,6 +8,7 @@ mod precision;
 mod settling_guards;
 mod sliding;
 mod small_steps;
+mod support;
 
 mod backend;
 

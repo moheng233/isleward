@@ -4,6 +4,7 @@ mod helpers;
 mod init;
 mod joints;
 mod solve;
+mod support;
 mod sync;
 mod worker;
 

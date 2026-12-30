@@ -256,6 +256,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
     let has_bouncy = ctx.any_bouncy.load(Ordering::Relaxed);
 
     for (group_index, group) in ctx.groups.iter().enumerate() {
+        let mut supports = super::support::Supports::default();
         // This group's substep parameters: identical to `base_params` except
         // for the substep dt. Everything dt-derived downstream (soft erp/cfm,
         // rhs, speculative terms, integration) recomputes from this copy.
@@ -489,6 +490,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                         warmstart_joints,
                         params,
                         solved_dt,
+                        &mut supports,
                     )
                 };
                 biased += 1;
@@ -575,6 +577,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                         false,
                         params,
                         if impact { 0. } else { solved_dt + params.dt },
+                        &mut supports,
                     )
                 };
                 stabilization += 1;

@@ -251,3 +251,78 @@ fn off_center_arrival_rejects_the_whole_batch_before_writeback() {
         assert!(scene[2 - centered].angular.length() > 0.1);
     }
 }
+
+#[test]
+fn a_rising_deck_keeps_its_path_and_catches_both_free_boxes() {
+    let drift = 3. * Y + 4. * Z;
+    for order in 0..3 {
+        let mut scene = shared_floor(1.);
+        for b in &mut scene {
+            b.linear += drift;
+        }
+        scene.rotate_left(order);
+        let start = scene.clone();
+        let mut audit = scene.clone();
+        let mut observed = scene.clone();
+        let stats = step(&mut scene);
+        assert_eq!(stats.swept_impacts.projected_passes, 1, "{stats:?}");
+        let log = BroadPhase::default()
+            .step_with_audit(&mut audit, DT)
+            .unwrap();
+        let solves = BroadPhase::default()
+            .step_with_convergence(&mut observed, DT)
+            .unwrap();
+        let impact = &log.substeps[1];
+        assert!((impact.time - 0.0005).abs() < 1e-12);
+        for (i, b) in start.iter().enumerate().filter(|(_, b)| !b.prescribed) {
+            let mut impulse = ZERO;
+            let mut moment = ZERO;
+            for row in &impact.rows {
+                let ([a, c], _, j) = hit(&row.net);
+                if b.id == a || b.id == c {
+                    let j = if b.id == a { -j } else { j };
+                    impulse += j;
+                    moment += (row.net.point - impact.before[i].center).cross(j);
+                }
+            }
+            assert!(impulse.distance(4. * b.mass.kg * Z) < 1e-10);
+            assert!(moment.length() < 1e-10);
+        }
+        for motion in &impact.after {
+            assert_eq!((motion.linear, motion.angular), (drift, ZERO));
+        }
+        let hit = solves.iter().find(|s| s.pass == SolvePass::Impact).unwrap();
+        assert_eq!((hit.constraints, hit.stabilization_iterations), (8, 2));
+        assert!(hit.last_delta_mps < 1e-12 && hit.max_normal_error_mps < 1e-12);
+        for (i, b) in scene.iter().enumerate() {
+            let gap = if b.prescribed { 0. } else { 0.002 };
+            let end = start[i].center() + DT * drift - gap * Z;
+            assert!(b.center().distance(end) < 1e-12);
+            if b.prescribed {
+                assert_eq!((b.linear, b.angular), (drift, ZERO));
+            } else {
+                assert!(b.linear.distance(drift) <= 8. * f64::EPSILON * drift.length());
+                assert!(b.angular.length() < 1e-12);
+            }
+            for other in [&audit[i], &observed[i]] {
+                assert_eq!(
+                    (b.pose, b.linear, b.angular),
+                    (other.pose, other.linear, other.angular)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn spinning_load_on_a_moving_deck_keeps_torsional_friction() {
+    let mut scene = wall_scene(-Z, 0.002);
+    scene[0].linear = ZERO;
+    scene[0].angular = Z;
+    scene[1].linear = 4. * Z;
+    let stats = step(&mut scene);
+    assert!(stats.swept_impacts.passes > 0);
+    assert_eq!(stats.swept_impacts.projected_passes, 0);
+    assert!(scene[0].angular.z.abs() < 1.);
+    assert_eq!(scene[1].linear, 4. * Z);
+}

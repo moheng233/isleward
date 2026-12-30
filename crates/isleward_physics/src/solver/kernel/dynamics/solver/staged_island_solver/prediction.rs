@@ -2,7 +2,7 @@ use super::{ContactRef, ManifoldStore, SolverVel, diagnostics::Diagnostics};
 use crate::solver::kernel::State;
 use crate::solver::kernel::dynamics::ccd::ccd_solver::SweepHit;
 use crate::solver::kernel::dynamics::solver::contact_constraint::ContactConstraintNormalPart;
-use crate::solver::kernel::dynamics::{RigidBody, RigidBodyHandle, RigidBodySet};
+use crate::solver::kernel::dynamics::{RigidBody, RigidBodyHandle, RigidBodySet, RigidBodyType};
 use crate::solver::kernel::geometry::{ColliderHandle, NarrowPhase};
 use crate::solver::kernel::math::{Real, Vector};
 use crate::solver::kernel::pipeline::toi::{SolvedPass, SolvedRow};
@@ -32,7 +32,9 @@ impl Translation {
                 return None;
             }
             im.x
-        } else if body.is_fixed() && body.linvel() == Vector::ZERO {
+        } else if (body.is_fixed() && body.linvel() == Vector::ZERO)
+            || (body.body_type() == RigidBodyType::KinematicVelocityBased && !body.is_sleeping())
+        {
             0.
         } else {
             return None;
@@ -83,20 +85,19 @@ impl SweepProjection {
     }
 
     pub(super) fn commit(
-        &self,
-        pass: &SolvedPass,
+        pass: &mut SolvedPass,
         bodies: &mut RigidBodySet,
         store: &ManifoldStore,
         diagnostics: &mut Diagnostics,
     ) -> bool {
         let (groups, remainder) = pass.rows.as_chunks::<4>();
-        if self.is_empty() || !remainder.is_empty() || groups.len() != self.pairs.len() {
+        let pairs = &mut pass.projection.pairs;
+        if pairs.is_empty() || !remainder.is_empty() || groups.len() != pairs.len() {
             return false;
         }
-        let pairs = self.pairs.iter().zip(groups);
         let mut dynamic_ends = 0;
-        for (p, rows) in pairs.clone() {
-            if p.time != pass.window.time || !p.matches(rows, bodies, store) {
+        for (p, rows) in pairs.iter_mut().zip(groups) {
+            if p.time != pass.window.time || !p.bind_diagonal(rows, bodies, store) {
                 return false;
             }
             dynamic_ends += p.input.iter().filter(|s| s.inv_mass > 0.).count();
@@ -105,7 +106,7 @@ impl SweepProjection {
         if dynamic_ends != pass.affected.len() {
             return false;
         }
-        for (p, rows) in pairs {
+        for (p, rows) in pairs.iter().zip(groups) {
             p.write_back(rows, bodies, store, diagnostics);
         }
         true
@@ -115,6 +116,7 @@ impl SweepProjection {
 struct NormalProjection {
     colliders: [ColliderHandle; 2],
     edge: u32,
+    opposite: usize,
     time: Real,
     bodies: [RigidBodyHandle; 2],
     input: [Translation; 2],
@@ -192,6 +194,7 @@ impl NormalProjection {
         Some(Self {
             colliders: hit.colliders,
             edge: u32::MAX,
+            opposite: 0,
             time: hit.at,
             bodies: hit.bodies,
             input,
@@ -202,8 +205,13 @@ impl NormalProjection {
         })
     }
 
-    fn matches(&self, rows: &[SolvedRow; 4], bodies: &RigidBodySet, store: &ManifoldStore) -> bool {
-        let [first, second, _, fourth] = rows;
+    fn bind_diagonal(
+        &mut self,
+        rows: &[SolvedRow; 4],
+        bodies: &RigidBodySet,
+        store: &ManifoldStore,
+    ) -> bool {
+        let [first, _, _, fourth] = rows;
         if self.edge as usize != first.edge
             || (first.edge, first.ordinal) != (fourth.edge, fourth.ordinal)
         {
@@ -237,10 +245,6 @@ impl NormalProjection {
         {
             return false;
         }
-        let arms = [first, second].map(|r| {
-            let p = m.points[r.point as usize].data;
-            [p.solver_dp1, p.solver_dp2]
-        });
         for (side, i) in order.into_iter().enumerate() {
             let body = &bodies[self.bodies[i]];
             if Translation::read(body) != Some(self.input[i]) {
@@ -258,11 +262,26 @@ impl NormalProjection {
             {
                 return false;
             }
-            let sum = arms[0][side] + arms[1][side];
-            if sum.cross(normal).length() > ROUND_OFF * arms[0][side].length().max(1.) {
-                return false;
-            }
         }
+        // 规定速度的平台有自己的质心，窄相按双方质心排序时前两点未必是动态端的对角。
+        let arms = rows.map(|r| {
+            let p = &m.points[r.point as usize].data;
+            [p.solver_dp1, p.solver_dp2]
+        });
+        let balanced = |j: usize, k: usize| {
+            order.into_iter().enumerate().all(|(side, i)| {
+                self.input[i].inv_mass == 0.
+                    || (arms[j][side] + arms[k][side]).cross(normal).length()
+                        <= ROUND_OFF * arms[j][side].length().max(1.)
+            })
+        };
+        let Some([opposite, _, _]) = [[1, 2, 3], [2, 1, 3], [3, 1, 2]]
+            .into_iter()
+            .find(|&[j, k, l]| balanced(0, j) && balanced(k, l))
+        else {
+            return false;
+        };
+        self.opposite = opposite;
         true
     }
 
@@ -289,7 +308,11 @@ impl NormalProjection {
         );
         for r in rows {
             let p = &mut m.points[r.point as usize].data;
-            let impulse = if r.row < 2 { self.impulse * 0.5 } else { 0. };
+            let impulse = if r.row == 0 || r.row == self.opposite {
+                self.impulse * 0.5
+            } else {
+                0.
+            };
             *p = crate::solver::kernel::geometry::ContactData {
                 solver_dp1: p.solver_dp1,
                 solver_dp2: p.solver_dp2,

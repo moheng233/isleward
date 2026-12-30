@@ -117,9 +117,7 @@ impl StagedIslandSolver {
         );
         pass.freeze(&closure.graph, store, impulse_joints, &closure.joints);
         if closure.joints.is_empty()
-            && pass
-                .projection
-                .commit(pass, bodies, store, &mut self.diagnostics)
+            && super::SweepProjection::commit(pass, bodies, store, &mut self.diagnostics)
         {
             return;
         }

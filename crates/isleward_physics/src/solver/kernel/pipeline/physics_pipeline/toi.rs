@@ -1,5 +1,5 @@
 use crate::solver::kernel::dynamics::ccd::ccd_solver::{
-    Drift, Frontier, SweepBatch, SweepScene, Window,
+    Drift, Frontier, SweepBatch, SweepHit, SweepScene, Window,
 };
 use crate::solver::kernel::dynamics::solver::manifold_store::ManifoldStore;
 use crate::solver::kernel::dynamics::solver::solver_contact_graph::SolverContactGraph;
@@ -313,6 +313,8 @@ pub(crate) type JointFreeVelocity = (Vector, AngVector);
 pub(crate) struct SolvedPass {
     pub phase: Phase,
     pub window: Window,
+    pub arrivals: Vec<SweepHit>,
+    pub contact_tolerance: f64,
     pub rows: Vec<SolvedRow>,
     pub affected: Vec<RigidBodyHandle>,
     joints: Vec<SolvedJoint>,
@@ -325,6 +327,8 @@ impl SolvedPass {
         Self {
             phase,
             window,
+            arrivals: Vec::new(),
+            contact_tolerance: 0.,
             rows: Vec::new(),
             affected: Vec::new(),
             joints: Vec::new(),
@@ -336,6 +340,7 @@ impl SolvedPass {
     pub fn begin(&mut self, phase: Phase, window: Window) {
         self.phase = phase;
         self.window = window;
+        self.arrivals.clear();
         self.rows.clear();
         self.affected.clear();
         self.joints.clear();
@@ -600,6 +605,10 @@ impl Clock {
             );
         }
         let mut window = pass.window;
+        if pass.phase == Phase::Impact {
+            pass.contact_tolerance = state.integration_parameters.allowed_linear_error();
+            std::mem::swap(&mut pass.arrivals, &mut self.due.hits);
+        }
         let scene = SweepScene {
             bodies: &state.bodies,
             colliders: &state.colliders,

@@ -325,6 +325,36 @@ impl SweepLeaf<'_> {
             .map_or_else(|| self.shapes[side].vertices(), |f| f.ring)
     }
 
+    fn repeated_arrival(&self, at: Real, site: &Site, roundoff: Real) -> bool {
+        let Some((_, pass)) = self.pair.solved else {
+            return false;
+        };
+        if pass.arrivals.is_empty() || at != pass.window.time.next_up() || self.pair.sensor {
+            return false;
+        }
+        // 纠偏漂移可能把同一棱重新推入舍入带。仅在整段余程的相对行程受限时延续接触。
+        let speed = self.relative.length() + self.spin_speed();
+        if speed * pass.window.drift_dt > pass.contact_tolerance {
+            return false;
+        }
+        let key = self.pair.colliders.map(ColliderHandle::into_raw_parts);
+        let start = pass
+            .arrivals
+            .partition_point(|hit| hit.colliders.map(ColliderHandle::into_raw_parts) < key);
+        pass.arrivals[start..]
+            .iter()
+            .take_while(|hit| hit.colliders == self.pair.colliders)
+            .any(|hit| {
+                let old = hit.site.point;
+                hit.at == pass.window.time
+                    && hit.leaves == self.ids
+                    && hit.site.raw == site.raw
+                    && old.feature == site.point.feature
+                    && old.n_a.dot(site.point.n_a) >= 1. - 64. * Real::EPSILON
+                    && (0..2).all(|i| old.local[i].distance(site.point.local[i]) <= roundoff)
+            })
+    }
+
     fn resolved_at(&self, a: Sample) -> bool {
         let Some((narrow, pass)) = self.pair.solved else {
             return false;
@@ -1479,6 +1509,7 @@ impl SweepLeaf<'_> {
                 vec3(self.pair.motion[i].velocity_at(at, world))
             });
             (b - a).dot(poses[0].rotation * w.n_a) < 0.
+                && !(adjacent && arrival.is_none() && self.repeated_arrival(at, site, roundoff))
         };
         let hit = |site| SweepHit {
             at,

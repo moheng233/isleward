@@ -1534,6 +1534,68 @@ fn a_second_pair_whose_analytic_root_rounds_late_still_joins_the_same_terminal_b
 }
 
 #[test]
+fn immediate_repeats_are_local_to_the_resolved_site_and_bounded_travel() {
+    use crate::solver::kernel::pipeline::toi::{Phase, SolvedPass};
+    let time = 1_f64;
+    let mut f = Fixture::default();
+    f.add(
+        mover(Vector::ZERO, Vector::X * 0.25),
+        [centered([0.125; 3])],
+    );
+    f.add(
+        RigidBodyBuilder::fixed().translation(Vector::X * 0.25_f64.next_up()),
+        [centered([0.125; 3])],
+    );
+    f.paths[0].time = time;
+    f.hit(time, time + 0.001, &(), time.next_up());
+    let mut pass = SolvedPass::new(
+        Phase::Impact,
+        Window {
+            time,
+            external_dt: 0.,
+            drift_dt: 0.001,
+        },
+    );
+    pass.arrivals = f.result.hits.clone();
+    assert_eq!(pass.arrivals.len(), 4);
+    for hit in &mut pass.arrivals {
+        assert_eq!(hit.at, time.next_up());
+        hit.at = time;
+    }
+    pass.contact_tolerance = 0.0005;
+    let mut query = |p: &SolvedPass| {
+        let scene = SweepScene {
+            bodies: &f.world.bodies,
+            colliders: &f.world.colliders,
+            joints: &f.world.impulse_joints,
+            narrow_phase: &f.world.narrow_phase,
+            solved: Some(p),
+            hooks: &(),
+        };
+        f.world
+            .ccd_solver
+            .query_continuous(scene, p.window, &f.paths, &mut f.result);
+        f.result.hits.clone()
+    };
+    assert!(query(&pass).is_empty());
+    let corner = pass.arrivals.pop().unwrap();
+    let new = query(&pass);
+    assert_eq!(new.len(), 1);
+    assert_eq!(new[0].site, corner.site);
+    pass.arrivals.push(corner);
+    pass.window.drift_dt = 0.01;
+    assert_eq!(query(&pass).len(), 4);
+    pass.begin(
+        Phase::Kick,
+        Window {
+            drift_dt: 0.001,
+            ..pass.window
+        },
+    );
+    assert_eq!(query(&pass).len(), 4);
+}
+
+#[test]
 fn adjacent_absolute_times_resolve_an_endpoint_entry_without_another_refinement() {
     let start = 1.0_f64;
     let end = start.next_up();

@@ -53,7 +53,24 @@ impl NarrowPhase {
                 bodies,
                 due.hits.iter().map(|hit| hit.bodies),
             ),
-            None => Retention::Step(retention),
+            None => {
+                let mut pressed = std::collections::HashSet::new();
+                for h in islands.active_bodies().filter(|&h| bodies[h].driven) {
+                    for &co in bodies[h].colliders() {
+                        for (_, other) in self.touching_edges_with(co) {
+                            if let Some(load) = colliders[other].parent()
+                                && bodies[load].is_dynamic()
+                            {
+                                pressed.insert(load);
+                            }
+                        }
+                    }
+                }
+                Retention::Step {
+                    distance: retention,
+                    pressed,
+                }
+            }
         };
         let mut visited = std::collections::HashSet::new();
         if impact.is_none() {

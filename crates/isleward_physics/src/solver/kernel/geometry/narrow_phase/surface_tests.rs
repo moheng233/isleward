@@ -81,16 +81,16 @@ fn a_driven_hit_can_retain_only_the_receivers_fixed_support() {
             (third, ground, 0.),
         ] {
             for pair in [[Some(a), Some(b)], [Some(b), Some(a)]] {
-                assert_eq!(scope.distance(&bodies, pair, 0.), gap);
-                assert_eq!(scope.distance(&bodies, pair, 0.1), 0.);
+                assert_eq!(scope.distance(&bodies, pair, 0., &[]), gap);
+                assert_eq!(scope.distance(&bodies, pair, 0.1, &[]), 0.);
             }
         }
     }
     let floor = [Some(load), Some(ground)];
     let next = Retention::impact(0.002, 0.0005, &bodies, [[load, ground]].into_iter());
-    assert_eq!(next.distance(&bodies, floor, 0.), 0.);
+    assert_eq!(next.distance(&bodies, floor, 0., &[]), 0.);
     let zero = Retention::impact(0., 0.0005, &bodies, [[grip, load]].into_iter());
-    assert_eq!(zero.distance(&bodies, floor, 0.), 0.);
+    assert_eq!(zero.distance(&bodies, floor, 0., &[]), 0.);
 }
 
 #[test]

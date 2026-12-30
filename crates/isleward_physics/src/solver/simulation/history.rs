@@ -163,6 +163,9 @@ mod tests {
                     (near, false),
                     (0., true),
                     (near, true),
+                    (near, false),
+                    (0., true),
+                    (near, true),
                     (retention_m + 1e-7, false),
                     (near, false),
                     (0., true),
@@ -175,6 +178,43 @@ mod tests {
                 bodies[1].pose.translation.z += near;
                 bodies[0].colliders = plate(one);
                 assert!(step(&mut sim, &mut bodies).substeps[0].rows.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_directly_pressed_neighbor_can_keep_a_separated_floor_contact() {
+        for driven in [2, 3, 4] {
+            let mut sim = simulation();
+            let [deck, mut bottom] = scene(true);
+            bottom.gravity = DVec3::ZERO;
+            let above = |id| {
+                let mut body = bottom.clone();
+                body.id = id;
+                body.pose.translation.z += (id - 2) as f64;
+                body
+            };
+            let mut bodies = [deck, bottom.clone(), above(3), above(4)];
+            for (gap, held, floor) in [
+                (0., false, true),
+                (0.001, true, true),
+                (0.001, true, driven == 3),
+                (0.001, false, false),
+            ] {
+                for b in &mut bodies[1..] {
+                    b.pose.translation.z = 0.5 + (b.id - 2) as f64 + gap;
+                }
+                if held {
+                    sim.mark_driven(driven);
+                }
+                let mut audit = StepAudit::default();
+                sim.advance(&mut bodies, H, &mut (), &mut Report::Audit(&mut audit))
+                    .unwrap();
+                let rows = &audit.substeps[0].rows;
+                let touches = |id| rows.iter().any(|r| r.net.first == id || r.net.second == id);
+                assert!(touches(4));
+                assert_eq!(touches(1), floor, "driven={driven}, gap={gap}, held={held}");
+                assert!(bodies.iter().all(|b| b.linear == DVec3::ZERO));
             }
         }
     }

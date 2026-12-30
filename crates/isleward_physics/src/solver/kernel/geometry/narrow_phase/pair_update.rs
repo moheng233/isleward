@@ -10,8 +10,8 @@ use crate::solver::kernel::dynamics::{
     RigidBodyType,
 };
 use crate::solver::kernel::geometry::{
-    BoundingVolume, ColliderChanges, ColliderSet, ContactData, ContactManifoldData, ContactPair,
-    SolverContact, SolverFlags, contact_pair::NEW_CONTACT_BIT,
+    BoundingVolume, ColliderChanges, ColliderSet, ContactData, ContactManifold,
+    ContactManifoldData, ContactPair, SolverContact, SolverFlags, contact_pair::NEW_CONTACT_BIT,
 };
 use crate::solver::kernel::math::{MAX_MANIFOLD_POINTS, Real};
 use crate::solver::kernel::pipeline::{PhysicsHooks, toi::ContactQuery};
@@ -46,7 +46,10 @@ pub(super) const OUTCOME_FULL_COMPOSITE: u8 = 5;
 pub(super) const OUTCOME_CLEARED_IN_GRAPH: u8 = 6;
 
 pub(super) enum Retention {
-    Step(Real),
+    Step {
+        distance: Real,
+        pressed: std::collections::HashSet<RigidBodyHandle>,
+    },
     Impact {
         direct: Real,
         support: Real,
@@ -85,9 +88,25 @@ impl Retention {
         bodies: &RigidBodySet,
         pair: [Option<RigidBodyHandle>; 2],
         restitution: Real,
+        previous: &[ContactManifold],
     ) -> Real {
         match self {
-            Self::Step(distance) => *distance,
+            Self::Step { distance, pressed } => {
+                // 固定支撑开缝后，预测行不能自行续期。抓持体仍直接压住的邻居除外。
+                let fixed = pair
+                    .into_iter()
+                    .any(|h| h.is_none_or(|h| bodies[h].is_fixed()));
+                if !fixed
+                    || previous
+                        .iter()
+                        .any(|m| m.data.solver_contacts.iter().any(|row| row.dist <= 0.))
+                    || pair.into_iter().flatten().any(|h| pressed.contains(&h))
+                {
+                    *distance
+                } else {
+                    0.
+                }
+            }
             Self::Impact { .. } if restitution != 0. => 0.,
             Self::Impact {
                 direct,
@@ -314,6 +333,16 @@ pub(super) fn process_pair(
         let restitution = (co1.material.restitution + co2.material.restitution) / 2.0;
 
         let rigid = &mut pair.contacts;
+        let retained = if had_any_active_contact {
+            retention.distance(
+                bodies,
+                [rb_handle1, rb_handle2],
+                restitution,
+                rigid.solver_manifolds(),
+            )
+        } else {
+            0.
+        };
         let rebound = surface::prepare(rigid, [co1, co2], scratch);
         let prior_face = if matches!(timed, Some(ContactQuery::Initial))
             && support.is_some()
@@ -416,10 +445,10 @@ pub(super) fn process_pair(
         let dominance1 = rb1.map(|rb| rb.dominance).unwrap_or(zero);
         let dominance2 = rb2.map(|rb| rb.dominance).unwrap_or(zero);
 
-        let retained = if had_any_active_contact && !changed && rigid.pending.is_none() {
-            retention.distance(bodies, [rb_handle1, rb_handle2], restitution)
-        } else {
+        let retained = if changed || rigid.pending.is_some() {
             0.
+        } else {
+            retained
         };
         let (surface, driven_face) = Surface::for_pair(
             [rb1, rb2],

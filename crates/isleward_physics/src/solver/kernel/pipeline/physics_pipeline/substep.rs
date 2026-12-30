@@ -288,7 +288,8 @@ impl PhysicsPipeline {
     ) -> Result<(), String> {
         debug_assert_eq!(clock.time, pass.window.time);
         self.prepare_pass(state, hooks, clock, selection, events);
-        pass.projection = clock.pending.take();
+        std::mem::swap(&mut pass.projection, &mut clock.pending);
+        pass.projection.bind(&state.narrow_phase);
         self.solve_pass(state, selection, pass);
         // 刻首冲击与片首外力沿用同一行图，推进只能发生在片首求解之后。
         if clock.prepared && selection.phase == Phase::Impact {

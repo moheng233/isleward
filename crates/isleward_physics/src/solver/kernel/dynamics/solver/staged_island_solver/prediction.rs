@@ -3,8 +3,9 @@ use crate::solver::kernel::State;
 use crate::solver::kernel::dynamics::ccd::ccd_solver::SweepHit;
 use crate::solver::kernel::dynamics::solver::contact_constraint::ContactConstraintNormalPart;
 use crate::solver::kernel::dynamics::{RigidBody, RigidBodyHandle, RigidBodySet};
+use crate::solver::kernel::geometry::{ColliderHandle, NarrowPhase};
 use crate::solver::kernel::math::{Real, Vector};
-use crate::solver::kernel::pipeline::toi::SolvedPass;
+use crate::solver::kernel::pipeline::toi::{SolvedPass, SolvedRow};
 use crate::solver::simulation::vector;
 
 const ROUNDS: usize = 2;
@@ -43,7 +44,77 @@ impl Translation {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct SweepProjection {
+    pairs: Vec<NormalProjection>,
+}
+
+impl SweepProjection {
+    pub(crate) fn clear(&mut self) {
+        self.pairs.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    pub(crate) fn predict(&mut self, hits: &[SweepHit], state: &State) {
+        self.clear();
+        for group in hits.chunk_by(|a, b| a.colliders == b.colliders) {
+            let Some(pair) = NormalProjection::predict(group, state) else {
+                self.clear();
+                return;
+            };
+            self.pairs.push(pair);
+        }
+    }
+
+    pub(crate) fn bind(&mut self, narrow: &NarrowPhase) {
+        // 扫掠时接触边可能尚未建立，必须在到达姿态更新窄相后取号。
+        for p in &mut self.pairs {
+            let [a, b] = p.colliders;
+            let Some(edge) = narrow.contact_edge(a, b) else {
+                self.clear();
+                return;
+            };
+            p.edge = edge;
+        }
+        self.pairs.sort_unstable_by_key(|p| p.edge);
+    }
+
+    pub(super) fn commit(
+        &self,
+        pass: &SolvedPass,
+        bodies: &mut RigidBodySet,
+        store: &ManifoldStore,
+        diagnostics: &mut Diagnostics,
+    ) -> bool {
+        let (groups, remainder) = pass.rows.as_chunks::<4>();
+        if self.is_empty() || !remainder.is_empty() || groups.len() != self.pairs.len() {
+            return false;
+        }
+        let pairs = self.pairs.iter().zip(groups);
+        let mut dynamic_ends = 0;
+        for (p, rows) in pairs.clone() {
+            if p.time != pass.window.time || !p.matches(rows, bodies, store) {
+                return false;
+            }
+            dynamic_ends += p.input.iter().filter(|s| s.inv_mass > 0.).count();
+        }
+        // 此时无关节且所有接触行均已匹配，闭包中的动态体去重后必须和端点数一致。
+        if dynamic_ends != pass.affected.len() {
+            return false;
+        }
+        for (p, rows) in pairs {
+            p.write_back(rows, bodies, store, diagnostics);
+        }
+        true
+    }
+}
+
+struct NormalProjection {
+    colliders: [ColliderHandle; 2],
+    edge: u32,
     time: Real,
     bodies: [RigidBodyHandle; 2],
     input: [Translation; 2],
@@ -53,12 +124,14 @@ pub(crate) struct SweepProjection {
     last_delta: [Vector; 2],
 }
 
-impl SweepProjection {
-    pub(crate) fn predict(hits: &[SweepHit], state: &State) -> Option<Self> {
+impl NormalProjection {
+    fn predict(hits: &[SweepHit], state: &State) -> Option<Self> {
         let hit = hits.first()?;
-        if hits.iter().skip(1).any(|other| {
-            other.colliders != hit.colliders || other.site.point.n_a != hit.site.point.n_a
-        }) {
+        if hits
+            .iter()
+            .skip(1)
+            .any(|other| other.at != hit.at || other.site.point.n_a != hit.site.point.n_a)
+        {
             return None;
         }
         for co in hit.colliders.map(|id| &state.colliders[id]) {
@@ -117,6 +190,8 @@ impl SweepProjection {
             return None;
         }
         Some(Self {
+            colliders: hit.colliders,
+            edge: u32::MAX,
             time: hit.at,
             bodies: hit.bodies,
             input,
@@ -127,19 +202,10 @@ impl SweepProjection {
         })
     }
 
-    pub(super) fn commit(
-        &self,
-        pass: &SolvedPass,
-        bodies: &mut RigidBodySet,
-        store: &ManifoldStore,
-        diagnostics: &mut Diagnostics,
-    ) -> bool {
-        let [first, second, _, fourth] = pass.rows.as_slice() else {
-            return false;
-        };
-        if self.time != pass.window.time
+    fn matches(&self, rows: &[SolvedRow; 4], bodies: &RigidBodySet, store: &ManifoldStore) -> bool {
+        let [first, second, _, fourth] = rows;
+        if self.edge as usize != first.edge
             || (first.edge, first.ordinal) != (fourth.edge, fourth.ordinal)
-            || pass.affected.iter().any(|h| !self.bodies.contains(h))
         {
             return false;
         }
@@ -149,6 +215,9 @@ impl SweepProjection {
         };
         let m = store.get(id);
         let data = &m.data;
+        if data.solver_contacts.len() != 4 {
+            return false;
+        }
         let [Some(a), Some(b)] = [data.rigid_body1, data.rigid_body2] else {
             return false;
         };
@@ -194,14 +263,31 @@ impl SweepProjection {
                 return false;
             }
         }
+        true
+    }
+
+    fn write_back(
+        &self,
+        rows: &[SolvedRow; 4],
+        bodies: &mut RigidBodySet,
+        store: &ManifoldStore,
+        diagnostics: &mut Diagnostics,
+    ) {
+        let id = ContactRef {
+            edge: self.edge,
+            manifold: rows[0].ordinal as u32,
+        };
+        // 整批验证完成且并行求解尚未启动，每条边只有一个流形写入者。
+        let m = unsafe { store.get_mut(id) };
+        let first = usize::from(m.data.rigid_body1 != Some(self.bodies[0]));
         diagnostics.projected(
-            &pass.rows,
-            std::array::from_fn(|side| (data.solver_body_ids[side], self.last_delta[order[side]])),
+            rows,
+            std::array::from_fn(|side| {
+                (m.data.solver_body_ids[side], self.last_delta[first ^ side])
+            }),
             ROUNDS,
         );
-        // 此时尚未启动并行求解，且闭包中只有这一个流形。
-        let m = unsafe { store.get_mut(id) };
-        for r in &pass.rows {
+        for r in rows {
             let p = &mut m.points[r.point as usize].data;
             let impulse = if r.row < 2 { self.impulse * 0.5 } else { 0. };
             *p = crate::solver::kernel::geometry::ContactData {
@@ -212,12 +298,14 @@ impl SweepProjection {
                 ..Default::default()
             };
         }
-        for &h in &pass.affected {
+        for (i, h) in self.bodies.into_iter().enumerate() {
+            if self.input[i].inv_mass == 0. {
+                continue;
+            }
             let body = bodies.index_mut_internal(h);
-            body.vels.linvel = self.velocity[usize::from(h == self.bodies[1])];
+            body.vels.linvel = self.velocity[i];
             body.ccd_vels = body.vels;
             body.drift_supported = false;
         }
-        true
     }
 }

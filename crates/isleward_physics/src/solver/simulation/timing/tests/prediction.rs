@@ -185,3 +185,69 @@ fn projected_hit_rechecks_the_remainder_and_reactivates_the_first_pair() {
         assert!(b.linear.length() < 1e-10);
     }
 }
+
+fn shared_floor(x: f64) -> [Body; 3] {
+    let [mut a, floor] = wall_scene(-Z, 0.002);
+    a.pose.translation.x = -1.;
+    let mut b = brick(3, x, 0., DVec3::splat(0.5), 50.);
+    b.linear = a.linear;
+    [a, floor, b]
+}
+
+#[test]
+fn independent_boxes_share_the_floor_and_keep_their_own_impulses() {
+    for order in 0..3 {
+        let mut scene = shared_floor(1.);
+        scene.rotate_left(order);
+        let mut audit = scene.clone();
+        let mut observed = scene.clone();
+        let stats = step(&mut scene);
+        assert_eq!(stats.swept_impacts.projected_passes, 1, "{stats:?}");
+        assert_eq!(stats.swept_impacts.contact_rows, 8);
+        let log = BroadPhase::default()
+            .step_with_audit(&mut audit, DT)
+            .unwrap();
+        let solves = BroadPhase::default()
+            .step_with_convergence(&mut observed, DT)
+            .unwrap();
+        let hit = solves.iter().find(|p| p.pass == SolvePass::Impact).unwrap();
+        assert_eq!((hit.constraints, hit.stabilization_iterations), (8, 2));
+        assert!(hit.max_normal_error_mps < 1e-12 && hit.last_delta_mps < 1e-12);
+        let mut impulses: Vec<_> = log.substeps[1]
+            .rows
+            .iter()
+            .map(|r| r.net.normal_impulse)
+            .collect();
+        impulses.sort_by(f64::total_cmp);
+        assert_eq!(impulses, [0., 0., 0., 0., 100., 100., 200., 200.]);
+        for (i, body) in scene.iter().enumerate() {
+            assert_eq!(body.linear, ZERO);
+            assert_eq!(body.angular, ZERO);
+            assert_eq!(body.pose, audit[i].pose);
+            assert_eq!(body.pose, observed[i].pose);
+        }
+    }
+}
+
+#[test]
+fn off_center_arrival_rejects_the_whole_batch_before_writeback() {
+    for reversed in [false, true] {
+        let mut scene = shared_floor(2.25);
+        if reversed {
+            scene.reverse();
+        }
+        let mut audit = scene.clone();
+        let stats = step(&mut scene);
+        assert_eq!(stats.swept_impacts.projected_passes, 0);
+        let log = BroadPhase::default()
+            .step_with_audit(&mut audit, DT)
+            .unwrap();
+        let hit = &log.substeps[1];
+        assert_eq!(hit.rows.len(), 8);
+        let total: f64 = hit.rows.iter().map(|r| r.net.normal_impulse).sum();
+        assert!(total > 400. && total < 600., "{total}");
+        let centered = usize::from(reversed) * 2;
+        assert!(scene[centered].linear.length() < 1e-10);
+        assert!(scene[2 - centered].angular.length() > 0.1);
+    }
+}

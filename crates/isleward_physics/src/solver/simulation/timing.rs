@@ -26,7 +26,7 @@ impl SmallStepStats {
         self.sweep_queries += pass.sweep_queries;
         let work = self.phase_stats(pass);
         work.passes += 1;
-        work.projected_passes += usize::from(pass.projection.is_some());
+        work.projected_passes += usize::from(!pass.projection.is_empty());
         work.body_steps += bodies;
         work.contact_rows += pass.rows.len();
         #[cfg(feature = "bench-narrow")]

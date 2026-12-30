@@ -318,7 +318,7 @@ pub(crate) struct SolvedPass {
     pub contact_tolerance: f64,
     pub rows: Vec<SolvedRow>,
     pub affected: Vec<RigidBodyHandle>,
-    pub projection: Option<SweepProjection>,
+    pub projection: SweepProjection,
     pub sweep_queries: usize,
     #[cfg(feature = "bench-narrow")]
     pub solve_time: std::time::Duration,
@@ -338,7 +338,7 @@ impl SolvedPass {
             contact_tolerance: 0.,
             rows: Vec::new(),
             affected: Vec::new(),
-            projection: None,
+            projection: SweepProjection::default(),
             sweep_queries: 0,
             #[cfg(feature = "bench-narrow")]
             solve_time: std::time::Duration::ZERO,
@@ -356,7 +356,7 @@ impl SolvedPass {
         self.arrivals.clear();
         self.rows.clear();
         self.affected.clear();
-        self.projection = None;
+        self.projection.clear();
         self.sweep_queries = 0;
         #[cfg(feature = "bench-narrow")]
         {
@@ -475,7 +475,7 @@ pub(crate) struct Clock {
     pub time: f64,
     pub end: f64,
     pub due: SweepBatch,
-    pub(super) pending: Option<SweepProjection>,
+    pub(super) pending: SweepProjection,
     paths: Vec<Drift>,
     candidates: SweepBatch,
     spare: SweepBatch,
@@ -502,7 +502,7 @@ impl Clock {
         self.time = time;
         self.end = end;
         self.prepared = false;
-        self.pending = None;
+        self.pending.clear();
         self.due.hits.clear();
         self.due.sensors.clear();
         self.paths.clear();
@@ -658,7 +658,7 @@ impl Clock {
         if pass.phase == Phase::Kick && drift.through < self.end && !drift.due.hits.is_empty() {
             #[cfg(feature = "bench-narrow")]
             let started = std::time::Instant::now();
-            self.pending = SweepProjection::predict(&drift.due.hits, state);
+            self.pending.predict(&drift.due.hits, state);
             #[cfg(feature = "bench-narrow")]
             {
                 pass.solve_time += started.elapsed();

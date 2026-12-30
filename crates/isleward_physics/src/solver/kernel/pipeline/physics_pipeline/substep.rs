@@ -297,7 +297,13 @@ impl PhysicsPipeline {
         if std::env::var_os("ISLEWARD_TOI_DETAIL").is_some() {
             Self::trace_contacts(state, pass, "before");
         }
+        #[cfg(feature = "bench-narrow")]
+        let started = std::time::Instant::now();
         self.build_islands_and_solve_velocity_constraints(state, events, Some((selection, pass)));
+        #[cfg(feature = "bench-narrow")]
+        {
+            pass.solve_time = started.elapsed();
+        }
         #[cfg(test)]
         if std::env::var_os("ISLEWARD_TOI_DETAIL").is_some() {
             Self::trace_contacts(state, pass, "after");

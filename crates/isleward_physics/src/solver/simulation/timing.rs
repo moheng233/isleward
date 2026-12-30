@@ -1,11 +1,79 @@
 use super::{JointDriver, Report, Simulation};
 use crate::solver::kernel::pipeline::toi::{Clock, Phase, SolveSelection, SolvedPass};
+use crate::solver::small_steps::{PassStats, SmallStepStats};
 use crate::{BodyGeometry, BodyOf};
 
 #[cfg(test)]
 mod boundaries;
 #[cfg(test)]
 mod tests;
+
+impl SmallStepStats {
+    pub(super) fn phase_stats(&mut self, pass: &SolvedPass) -> &mut PassStats {
+        match pass.phase {
+            Phase::Kick => &mut self.kicks,
+            Phase::Impact if pass.arrivals.is_empty() => &mut self.initial_impacts,
+            Phase::Impact => &mut self.swept_impacts,
+        }
+    }
+
+    fn record_work(&mut self, world: &super::r::State, clock: &Clock, pass: &SolvedPass) {
+        let bodies = match pass.phase {
+            Phase::Kick => world.islands.num_active_bodies(),
+            Phase::Impact => pass.affected.len(),
+        };
+        self.active_body_steps += bodies;
+        self.sweep_queries += pass.sweep_queries;
+        let work = self.phase_stats(pass);
+        work.passes += 1;
+        work.body_steps += bodies;
+        work.contact_rows += pass.rows.len();
+        #[cfg(feature = "bench-narrow")]
+        {
+            work.solve_time += pass.solve_time;
+            self.sweep_time += pass.sweep_time;
+        }
+        // 新旧以刚求过的行表为准，休眠体和其他岛残留的流形不算。
+        for hit in &clock.due.hits {
+            let [a, b] = hit.colliders;
+            let Some(edge) = world.narrow_phase.contact_edge(a, b) else {
+                self.new_pair_hits += 1;
+                continue;
+            };
+            let start = pass.rows.partition_point(|r| r.edge < edge as usize);
+            if pass.rows.get(start).is_none_or(|r| r.edge != edge as usize) {
+                self.new_pair_hits += 1;
+                continue;
+            }
+            let pair = world
+                .narrow_phase
+                .contact_pair_at(edge)
+                .expect("solved edge");
+            let [Some(left), Some(right)] =
+                [pair.collider1, pair.collider2].map(|c| world.colliders[c].geometry.as_ref())
+            else {
+                self.new_feature_hits += 1;
+                continue;
+            };
+            let order = if pair.collider1 == a { [0, 1] } else { [1, 0] };
+            let repeated = pass.rows[start..]
+                .iter()
+                .take_while(|r| r.edge == edge as usize)
+                .any(|r| {
+                    let Some(key) =
+                        pair.current_row([left.view(), right.view()], r.ordinal, r.point as usize)
+                    else {
+                        return false;
+                    };
+                    key.site.raw == order.map(|i| hit.site.raw[i])
+                        && key.site.point.feature == order.map(|i| hit.site.point.feature[i])
+                        && key.normals[order[0]].dot(hit.site.point.n_a) >= 1. - 1e-6
+                });
+            self.repeated_feature_hits += usize::from(repeated);
+            self.new_feature_hits += usize::from(!repeated);
+        }
+    }
+}
 
 impl Simulation {
     pub(super) fn advance_timed(
@@ -64,10 +132,7 @@ impl Simulation {
                 }
                 self.stats.boundaries += usize::from(pass.window.drift_dt > 0.);
                 self.stats.sweeps += usize::from(!clock.due.hits.is_empty());
-                self.stats.active_body_steps += match phase {
-                    Phase::Kick => self.world.islands.num_active_bodies(),
-                    Phase::Impact => pass.affected.len(),
-                };
+                self.stats.record_work(&self.world, &clock, &pass);
                 if audit_motion && phase == Phase::Kick {
                     report.free_motion(
                         pass.window.time,

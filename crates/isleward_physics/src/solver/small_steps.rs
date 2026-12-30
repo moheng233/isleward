@@ -54,7 +54,26 @@ impl Default for SmallStepConfig {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub struct PassStats {
+    pub passes: usize,
+    pub body_steps: usize,
+    pub contact_rows: usize,
+    pub max_normal_error_mps: f64,
+    #[cfg(feature = "bench-narrow")]
+    pub solve_time: std::time::Duration,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SmallStepStats {
+    pub kicks: PassStats,
+    pub initial_impacts: PassStats,
+    pub swept_impacts: PassStats,
+    pub sweep_queries: usize,
+    pub new_pair_hits: usize,
+    pub new_feature_hits: usize,
+    pub repeated_feature_hits: usize,
+    #[cfg(feature = "bench-narrow")]
+    pub sweep_time: std::time::Duration,
     pub pool_threads: usize,
     pub reused_balance: bool,
     pub contacts: usize,

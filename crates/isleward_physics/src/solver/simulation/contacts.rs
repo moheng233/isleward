@@ -416,6 +416,10 @@ impl Contacts {
             stats.solves += 1;
             stats.contacts += constraints;
             stats.max_normal_error_mps = stats.max_normal_error_mps.max(error);
+            if let Some(pass) = pass {
+                let work = stats.phase_stats(pass);
+                work.max_normal_error_mps = work.max_normal_error_mps.max(error);
+            }
             if !matches!(report, Report::Convergence(_)) {
                 return Ok(());
             }

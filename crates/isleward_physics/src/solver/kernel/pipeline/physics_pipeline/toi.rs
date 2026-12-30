@@ -317,6 +317,11 @@ pub(crate) struct SolvedPass {
     pub contact_tolerance: f64,
     pub rows: Vec<SolvedRow>,
     pub affected: Vec<RigidBodyHandle>,
+    pub sweep_queries: usize,
+    #[cfg(feature = "bench-narrow")]
+    pub solve_time: std::time::Duration,
+    #[cfg(feature = "bench-narrow")]
+    pub sweep_time: std::time::Duration,
     joints: Vec<SolvedJoint>,
     free_slots: Vec<u32>,
     free_values: Vec<Option<JointFreeVelocity>>,
@@ -331,6 +336,11 @@ impl SolvedPass {
             contact_tolerance: 0.,
             rows: Vec::new(),
             affected: Vec::new(),
+            sweep_queries: 0,
+            #[cfg(feature = "bench-narrow")]
+            solve_time: std::time::Duration::ZERO,
+            #[cfg(feature = "bench-narrow")]
+            sweep_time: std::time::Duration::ZERO,
             joints: Vec::new(),
             free_slots: Vec::new(),
             free_values: Vec::new(),
@@ -343,6 +353,11 @@ impl SolvedPass {
         self.arrivals.clear();
         self.rows.clear();
         self.affected.clear();
+        self.sweep_queries = 0;
+        #[cfg(feature = "bench-narrow")]
+        {
+            self.sweep_time = std::time::Duration::ZERO;
+        }
         self.joints.clear();
         self.free_slots.clear();
         self.free_values.clear();
@@ -617,9 +632,18 @@ impl Clock {
             solved: Some(pass),
             hooks,
         };
+        let mut queries = 0;
+        #[cfg(feature = "bench-narrow")]
+        let started = std::time::Instant::now();
         self.search(&mut window, |window, paths, out| {
+            queries += 1;
             state.ccd_solver.query_continuous(scene, window, paths, out)
         })?;
+        #[cfg(feature = "bench-narrow")]
+        {
+            pass.sweep_time = started.elapsed();
+        }
+        pass.sweep_queries = queries;
         pass.window = window;
         if pass.phase == Phase::Kick && !self.due.hits.is_empty() && self.time < self.end {
             Self::capture_support(state, pass);

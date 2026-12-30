@@ -161,6 +161,47 @@ fn two_impacts_in_the_first_slice_reactivate_the_complete_chain() {
 }
 
 #[test]
+fn counts_passes_separately_from_contact_rows_and_hit_sites() {
+    let mut wall = brick(3, 0.6025, 0., DVec3::new(0.0625, 1., 1.), 1.);
+    wall.prescribed = true;
+    let mut bodies = [
+        brick(1, -1.04, 80., DVec3::splat(0.5), 1.),
+        brick(2, 0., 0., DVec3::splat(0.5), 1.),
+        wall,
+    ];
+    let mut solver = crate::solver::small_steps::SmallSteps::default();
+    solver
+        .step(&mut BroadPhase::default(), &mut bodies, DT)
+        .unwrap();
+    let s = solver.stats();
+    assert_eq!(
+        (
+            s.kicks.passes,
+            s.initial_impacts.passes,
+            s.swept_impacts.passes
+        ),
+        (4, 0, 2)
+    );
+    assert_eq!(s.sweeps, s.swept_impacts.passes);
+    assert!(s.new_pair_hits >= 2 && s.sweep_queries >= 6);
+    assert!(s.swept_impacts.contact_rows > s.swept_impacts.passes);
+    assert_eq!(
+        s.kicks.body_steps + s.swept_impacts.body_steps,
+        s.active_body_steps
+    );
+    assert_eq!(
+        s.kicks.contact_rows + s.swept_impacts.contact_rows,
+        s.contacts
+    );
+    assert_eq!(
+        s.max_normal_error_mps,
+        s.kicks
+            .max_normal_error_mps
+            .max(s.swept_impacts.max_normal_error_mps)
+    );
+}
+
+#[test]
 fn redirected_compound_finds_a_wall_beyond_the_first_sweep() {
     chain(true);
 }

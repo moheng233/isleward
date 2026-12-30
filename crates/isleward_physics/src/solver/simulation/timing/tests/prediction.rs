@@ -117,3 +117,71 @@ fn a_simultaneous_contact_on_the_opposite_face_keeps_the_full_closure() {
         assert!(b.linear.length() < 1e-10 && b.angular.length() < 1e-10);
     }
 }
+
+#[test]
+fn unequal_masses_keep_common_tangential_motion_and_momentum() {
+    for reversed in [false, true] {
+        let half = DVec3::splat(0.5);
+        let mut scene = [
+            brick(1, -0.502, 6., half, 3.),
+            brick(2, 0.502, -2., half, 5.),
+        ];
+        for b in &mut scene {
+            b.linear += Y * 3.;
+        }
+        if reversed {
+            scene.reverse();
+        }
+        let mut audit_scene = scene.clone();
+        let s = step(&mut scene);
+        assert_eq!(s.swept_impacts.projected_passes, 1, "{s:?}");
+        let log = BroadPhase::default()
+            .step_with_audit(&mut audit_scene, DT)
+            .unwrap();
+        let impact = &log.substeps[1];
+        assert!((impact.time - 0.0005).abs() < 1e-12);
+        let normal: f64 = impact.rows.iter().map(|r| r.net.normal_impulse).sum();
+        assert!((normal - 15.).abs() < 1e-11);
+        for (b, observed) in scene.iter().zip(audit_scene) {
+            let x = if b.id == 1 { -0.499 } else { 0.501 };
+            let end = (x + DT - 0.0005) * X + DT * 3. * Y;
+            assert!(b.center().distance(end) < 1e-12);
+            assert!(b.linear.distance(X + 3. * Y) < 1e-12);
+            assert!(b.angular.length() < 1e-12);
+            assert_eq!(
+                (b.pose, b.linear, b.angular),
+                (observed.pose, observed.linear, observed.angular)
+            );
+        }
+    }
+}
+
+#[test]
+fn projected_hit_rechecks_the_remainder_and_reactivates_the_first_pair() {
+    let half = DVec3::splat(0.5);
+    let mut wall = brick(3, 0.6025, 0., DVec3::new(0.0625, 1., 1.), 1.);
+    wall.prescribed = true;
+    let mut scene = [
+        brick(1, -1.04, 80., half, 1.),
+        brick(2, 0., 0., half, 1.),
+        wall,
+    ];
+    let mut observed = scene.clone();
+    let s = step(&mut scene);
+    assert_eq!(
+        (s.swept_impacts.passes, s.swept_impacts.projected_passes),
+        (2, 1)
+    );
+    let log = BroadPhase::default()
+        .step_with_convergence(&mut observed, DT)
+        .unwrap();
+    let impacts: Vec<_> = log.iter().filter(|p| p.pass == SolvePass::Impact).collect();
+    assert_eq!(impacts.len(), 2);
+    assert!((impacts[0].time - 0.0005).abs() < 1e-12);
+    assert!((impacts[1].time - 0.0015).abs() < 1e-12);
+    assert_eq!(impacts[0].stabilization_iterations, 2);
+    assert_eq!((impacts[0].constraints, impacts[1].constraints), (4, 8));
+    for b in scene {
+        assert!(b.linear.length() < 1e-10);
+    }
+}

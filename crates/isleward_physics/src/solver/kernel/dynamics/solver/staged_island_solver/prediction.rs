@@ -68,7 +68,7 @@ impl SweepProjection {
             co.geometry.as_ref()?.single_box()?;
         }
         let [a, b] = hit.bodies.map(|h| &state.bodies[h]);
-        if a.is_fixed() == b.is_fixed() {
+        if !a.is_dynamic() && !b.is_dynamic() {
             return None;
         }
         let input = [Translation::read(a)?, Translation::read(b)?];

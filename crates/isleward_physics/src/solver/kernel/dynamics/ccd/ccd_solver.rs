@@ -150,11 +150,13 @@ impl CCDSolver {
         scene: SweepScene<'_>,
         window: Window,
         paths: &[Drift],
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         let start = window.time;
         let end = start + window.drift_dt;
         let mut lo = DVec3::splat(Real::INFINITY);
         let mut hi = DVec3::splat(Real::NEG_INFINITY);
+        let mut reference = None;
+        let mut common_translation = true;
         self.proxies.clear();
         for (handle, co) in scene.colliders.iter_enabled() {
             let parent = co.parent()?;
@@ -178,6 +180,10 @@ impl CCDSolver {
             if !bounds.min.is_finite() || !bounds.max.is_finite() || !radius.is_finite() {
                 return None;
             }
+            common_translation = common_translation
+                && path.angular == Vector::ZERO
+                && path.linear.is_finite()
+                && path.linear == *reference.get_or_insert(path.linear);
             let center = bounds.min * 0.5 + bounds.max * 0.5;
             lo = lo.min(center);
             hi = hi.max(center);
@@ -189,13 +195,14 @@ impl CCDSolver {
             });
         }
         let span = hi - lo;
-        Some(if span.x >= span.y.max(span.z) {
+        let axis = if span.x >= span.y.max(span.z) {
             0
         } else if span.y >= span.z {
             1
         } else {
             2
-        })
+        };
+        Some((axis, common_translation))
     }
 
     pub(crate) fn query_continuous(
@@ -238,12 +245,15 @@ impl CCDSolver {
         if end == window.time {
             return Frontier::Clear;
         }
-        let Some(axis) = self.collect_swept(scene, window, paths) else {
+        let Some((axis, common_translation)) = self.collect_swept(scene, window, paths) else {
             return Frontier::Refine {
                 safe: window.time,
                 upper: end,
             };
         };
+        if common_translation {
+            return Frontier::Clear;
+        }
         self.proxies.sort_unstable_by(|a, b| {
             a.bounds.min[axis]
                 .total_cmp(&b.bounds.min[axis])

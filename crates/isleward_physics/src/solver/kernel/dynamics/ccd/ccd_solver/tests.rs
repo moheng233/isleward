@@ -2898,6 +2898,252 @@ fn clipped_edges_distinguish_a_hole_from_an_internal_seam_and_a_sliding_exit() {
 }
 
 #[test]
+fn common_sweep_validation_precedes_clear_and_uses_only_enabled_proxies() {
+    let mut f = Fixture::default();
+    assert_eq!(f.query(0., H, &()), Frontier::Clear);
+    for i in 0..3 {
+        f.add(
+            mover(Vector::X * (2 - i) as f64, -Vector::ZERO),
+            [centered([0.75; 3])],
+        );
+    }
+    let h = f.add(mover(-Vector::X, Vector::ZERO), [centered([0.75; 3])]);
+    let original = f.paths[3];
+    let refine = Frontier::Refine { safe: 0., upper: H };
+    for broken in [
+        Drift {
+            body: RigidBodyHandle::invalid(),
+            ..original
+        },
+        Drift {
+            time: f64::NAN,
+            ..original
+        },
+        Drift {
+            time: H,
+            ..original
+        },
+        Drift {
+            local_com: Vector::splat(f64::INFINITY),
+            ..original
+        },
+        Drift {
+            linear: Vector::new(f64::INFINITY, 0., 0.),
+            ..original
+        },
+    ] {
+        f.paths[3] = broken;
+        f.world.colliders.index_mut_internal(h).set_enabled(false);
+        assert_eq!(f.query(0., H, &()), Frontier::Clear);
+        assert_eq!(f.world.ccd_solver.proxies.len(), 3);
+        f.world.colliders.index_mut_internal(h).set_enabled(true);
+        assert_eq!(f.query(0., H, &()), refine);
+        assert_eq!(f.query(H, H, &()), Frontier::Clear);
+    }
+    f.paths.pop();
+    assert_eq!(f.query(0., H, &()), refine);
+    f.paths.push(original);
+    f.world.colliders.index_mut_internal(h).geometry = None;
+    assert_eq!(f.query(0., H, &()), refine);
+}
+
+#[test]
+fn common_sweep_rechecks_remainder_and_preserves_sensor_and_hit_order() {
+    let mut f = Fixture::default();
+    f.add(
+        mover(Vector::ZERO, Vector::X),
+        [centered([0.0625, 0.5, 0.5])],
+    );
+    let sensor = f.add(
+        RigidBodyBuilder::fixed().translation(0.5 * Vector::X),
+        [centered([0.0625, 1., 1.])],
+    );
+    f.world.colliders.index_mut_internal(sensor).coll_type =
+        crate::solver::kernel::geometry::ColliderType::Sensor;
+    let mut sleeper = mover(Vector::new(0.75, 0.25, 0.), Vector::ZERO);
+    sleeper.sleeping = true;
+    let a = f.add(sleeper, [centered([0.0625, 0.125, 1.])]);
+    let b = f.add(
+        RigidBodyBuilder::new(RigidBodyType::KinematicVelocityBased)
+            .translation(Vector::new(0.75, -0.25, 0.)),
+        [centered([0.0625, 0.125, 1.])],
+    );
+    f.hit(0., 1., &(), 0.625);
+    let expected = f.result.clone();
+    assert_eq!(expected.sensors.len(), 1);
+    assert_eq!(expected.sensors[0].colliders[1], sensor);
+    assert_eq!(expected.sensors[0].at, 0.375);
+    assert_eq!(
+        expected
+            .hits
+            .chunk_by(|left, right| left.colliders == right.colliders)
+            .map(|group| group[0].colliders[1])
+            .collect::<Vec<_>>(),
+        [a, b]
+    );
+    let moving = f.paths[0];
+    f.paths[0] = Drift {
+        time: 0.25,
+        pose: moving.at(0.25),
+        linear: -Vector::ZERO,
+        ..moving
+    };
+    f.world.ccd_solver.scratch.pending = Some((0.25, 0.5));
+    assert_eq!(f.query(0.25, 1., &()), Frontier::Clear);
+    assert!(f.result.hits.is_empty() && f.result.sensors.is_empty());
+    assert!(f.world.ccd_solver.scratch.pending.is_none());
+    f.paths[0].linear = Vector::X;
+    f.hit(0.25, 1., &(), 0.625);
+    assert_eq!(f.result.hits, expected.hits);
+    assert_eq!(f.result.sensors, expected.sensors);
+    assert!(f.world.bodies[f.paths[2].body].is_sleeping());
+}
+
+#[test]
+fn common_sweep_equal_spin_is_not_translation_and_small_differences_still_sort() {
+    let mut f = Fixture::default();
+    let speed = 10. * PI;
+    let angle = PI / 12.;
+    let separation = 7.93;
+    for x in [separation, 0.] {
+        f.add(rod(-angle, speed, x), [centered([4., 0.01, 0.01])]);
+    }
+    f.hit(
+        0.,
+        4. * H,
+        &(),
+        (angle - (0.02 / separation).asin()) / speed,
+    );
+    for (velocity, spin) in [(80_f64.next_up(), 0.), (80., 1e-14)] {
+        let mut f = Fixture::default();
+        f.add(
+            mover(4. * Vector::X, 80. * Vector::X),
+            [centered([0.25; 3])],
+        );
+        f.add(
+            mover(Vector::ZERO, velocity * Vector::X),
+            [centered([0.25; 3])],
+        );
+        f.paths[1].angular = Vector::Z * spin;
+        assert_eq!(f.query(0., H, &()), Frontier::Clear);
+        assert_eq!(f.world.ccd_solver.proxies[0].slot, 1);
+    }
+}
+
+#[test]
+fn common_sweep_sparse_convoy_and_split_windows() {
+    for (label, count, speed) in [
+        ("sparse", 10000, 0.),
+        ("convoy", 10000, 80.),
+        ("split", 8192, 80.),
+    ] {
+        let mut f = Fixture::default();
+        let cube: Arc<[Leaf]> = [centered([0.375; 3])].into();
+        for i in 0..count {
+            let x = (i % 100) as f64 * 4.;
+            let y = (i / 100) as f64 * 4.;
+            let v = if label == "split" && i == 0 {
+                79.
+            } else {
+                speed
+            };
+            f.add(mover(Vector::new(x, y, 0.), Vector::X * v), cube.clone());
+        }
+        for i in 0..4 {
+            assert_eq!(
+                f.query(i as f64 * H, (i + 1) as f64 * H, &()),
+                Frontier::Clear
+            );
+            assert!(f.result.hits.is_empty() && f.result.sensors.is_empty());
+            let proxies = &f.world.ccd_solver.proxies;
+            assert_eq!(proxies.len(), count);
+            let input_order = proxies.iter().enumerate().all(|(slot, p)| p.slot == slot);
+            if label == "split" {
+                assert!(!input_order);
+            }
+            eprintln!("common-sweep {label} window={i} proxies={count} input_order={input_order}");
+        }
+    }
+}
+
+fn assert_preserved_sweep_order(speed: f64) {
+    let mut f = Fixture::default();
+    let shape: Arc<[Leaf]> = [centered([0.375; 3])].into();
+    for i in 0..10000 {
+        let p = Vector::new((i % 100) as f64 * 4., (i / 100) as f64 * 4., 0.);
+        f.add(mover(p, Vector::X * speed), shape.clone());
+    }
+    let mut direct = [false; 4];
+    for (i, observed) in direct.iter_mut().enumerate() {
+        assert_eq!(
+            f.query(i as f64 * H, (i + 1) as f64 * H, &()),
+            Frontier::Clear
+        );
+        assert!(f.result.hits.is_empty() && f.result.sensors.is_empty());
+        let proxies = &f.world.ccd_solver.proxies;
+        assert_eq!(proxies.len(), 10000);
+        *observed = proxies.iter().enumerate().all(|(slot, p)| slot == p.slot)
+            && proxies[99].bounds.min.x > proxies[100].bounds.min.x;
+        eprintln!("sweep-direct speed={speed} window={i} input_order_with_inversion={observed}");
+    }
+    assert_eq!(direct, [true; 4]);
+}
+
+#[test]
+fn common_sweep_direct_sparse() {
+    assert_preserved_sweep_order(0.);
+}
+
+#[test]
+fn common_sweep_direct_convoy() {
+    assert_preserved_sweep_order(80.);
+}
+
+#[test]
+fn common_sweep_direct_hooks_and_sort_switch_with_one_ulp() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Probe(AtomicUsize);
+    impl PhysicsHooks for Probe {
+        fn exclusion(&self, slots: [usize; 2]) -> Option<Exclusion> {
+            assert_eq!(slots, [0, 1]);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+    let probe = Probe(AtomicUsize::new(0));
+    let mut f = Fixture::default();
+    let right = f.add(mover(Vector::X, Vector::X * 80.), [centered([0.5; 3])]);
+    f.world
+        .colliders
+        .index_mut_internal(right)
+        .flags
+        .filter_contacts = true;
+    f.add(mover(Vector::ZERO, Vector::X * 80.), [centered([0.5; 3])]);
+    let disabled = f.add(mover(Vector::ZERO, -Vector::X), [centered([0.5; 3])]);
+    f.world
+        .colliders
+        .index_mut_internal(disabled)
+        .set_enabled(false);
+    let mut first = Vec::new();
+    for (speed, calls) in [(80., 0), (80_f64.next_up(), 1), (80., 0)] {
+        f.paths[0].linear.x = speed;
+        assert_eq!(f.query(0., H, &probe), Frontier::Clear);
+        assert!(f.result.hits.is_empty() && f.result.sensors.is_empty());
+        let proxies = &f.world.ccd_solver.proxies;
+        assert_eq!(proxies.len(), 2);
+        assert!(proxies[0].bounds.intersects(proxies[1].bounds));
+        let actual = probe.0.swap(0, Ordering::Relaxed);
+        assert_eq!(actual, calls);
+        first.push(proxies[0].slot);
+        eprintln!(
+            "sweep-hooks speed={speed:?} calls={actual} first={}",
+            proxies[0].slot
+        );
+    }
+    assert_eq!(first, [0, 1, 0]);
+}
+
+#[test]
 fn swept_leaves_pass_through_an_open_slot_and_hit_the_exposed_face() {
     let panel = |lo, hi| block([lo, -1., -0.125], [hi, 1., 0.]);
     let wall = [panel(-1., -0.25), panel(0.25, 1.)];

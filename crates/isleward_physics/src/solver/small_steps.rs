@@ -117,6 +117,10 @@ impl SmallSteps {
         self.simulation.keep_awake(id);
     }
 
+    pub fn mark_driven(&mut self, id: u64) {
+        self.simulation.mark_driven(id);
+    }
+
     pub fn stats(&self) -> SmallStepStats {
         self.simulation.stats()
     }

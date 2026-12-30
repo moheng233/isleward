@@ -20,6 +20,7 @@ pub struct RigidBody {
     pub(crate) mprops: RigidBodyMassProps,
 
     pub(crate) ccd_vels: RigidBodyVelocity<Real>,
+    pub(crate) driven: bool,
     pub(crate) drift_supported: bool,
     pub(crate) drift_excluded: bool,
     pub(crate) ccd: RigidBodyCcd,
@@ -47,6 +48,7 @@ impl RigidBody {
             pos: RigidBodyPosition::default(),
             mprops: RigidBodyMassProps::default(),
             ccd_vels: RigidBodyVelocity::default(),
+            driven: false,
             drift_supported: false,
             drift_excluded: false,
             vels: RigidBodyVelocity::default(),

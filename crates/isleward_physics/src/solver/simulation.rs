@@ -14,7 +14,7 @@ use crate::{
 };
 use glam::{DMat3, DQuat, DVec3};
 use parry3d_f64::query;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 mod contacts;
 #[cfg(test)]
@@ -221,6 +221,11 @@ struct Binding {
     gravity: DVec3,
 }
 
+enum Wake {
+    Awake,
+    Driven,
+}
+
 pub(super) struct Simulation {
     world: r::State,
     pipeline: r::PhysicsPipeline,
@@ -228,7 +233,7 @@ pub(super) struct Simulation {
     pub(super) before_collect: Option<fn(usize, &mut r::State, &mut r::PhysicsPipeline)>,
     bindings: BTreeMap<u64, Binding>,
     order: Vec<r::RigidBodyHandle>,
-    forced: BTreeSet<u64>,
+    forced: BTreeMap<u64, Wake>,
     contacts: contacts::Contacts,
     stats: SmallStepStats,
     config: SmallStepConfig,
@@ -261,7 +266,7 @@ impl Simulation {
             config,
             bindings: BTreeMap::new(),
             order: Vec::new(),
-            forced: BTreeSet::new(),
+            forced: BTreeMap::new(),
             contacts: contacts::Contacts::new(config.retention_m),
             stats: Default::default(),
         }
@@ -319,8 +324,8 @@ impl Simulation {
             let pose_changed = *rb.position() != pose(b.pose);
             let motion_changed =
                 rb.linvel() != vector(b.linear) || rb.angvel() != vector(b.angular);
-            let wake =
-                !b.prescribed && (self.forced.contains(&b.id) || (!b.sleeping && rb.is_sleeping()));
+            let forced = self.forced.get(&b.id);
+            let wake = !b.prescribed && (forced.is_some() || (!b.sleeping && rb.is_sleeping()));
             let previous = rb.colliders().first().copied();
             let edit = previous.zip(geometry.as_ref()).filter(|(_, next)| {
                 !mass_changed
@@ -386,6 +391,7 @@ impl Simulation {
             }
             rb.id = b.id;
             rb.slot = slot;
+            rb.driven = !b.prescribed && matches!(forced, Some(Wake::Driven));
             if type_changed {
                 rb.set_body_type(kind, true);
             }
@@ -525,7 +531,10 @@ impl Simulation {
         self.contacts.impulses()
     }
     pub(super) fn keep_awake(&mut self, id: u64) {
-        self.forced.insert(id);
+        self.forced.entry(id).or_insert(Wake::Awake);
+    }
+    pub(super) fn mark_driven(&mut self, id: u64) {
+        self.forced.insert(id, Wake::Driven);
     }
     pub(super) fn translate_impulses(&mut self, delta: DVec3) {
         self.contacts.translate(delta);

@@ -179,6 +179,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn drive_is_scoped_to_the_bound_body_and_one_tick_only() {
+        let mut s = simulation();
+        let mut bodies = scene(true);
+        s.keep_awake(2);
+        s.mark_driven(2);
+        s.keep_awake(2);
+        step(&mut s, &mut bodies);
+        let h = s.order[1];
+        assert!(s.world.bodies[h].driven);
+        assert!(!s.world.bodies[s.order[0]].driven);
+        bodies.reverse();
+        s.keep_awake(2);
+        step(&mut s, &mut bodies);
+        assert_eq!(s.order[0], h);
+        assert!(!s.world.bodies[h].driven);
+        s.mark_driven(2);
+        step(&mut s, &mut bodies);
+        assert!(s.world.bodies[h].driven);
+        step(&mut s, &mut bodies);
+        assert!(!s.world.bodies[h].driven);
+    }
+
     fn raw_pair() -> [Body; 2] {
         let half = DVec3::splat(1. / 16.);
         std::array::from_fn(|i| Body {

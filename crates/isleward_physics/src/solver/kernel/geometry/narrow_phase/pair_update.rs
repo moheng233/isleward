@@ -370,9 +370,11 @@ pub(super) fn process_pair(
         } else if let Some(dt) = horizon {
             ContactRange::Projected(dt)
         } else if had_any_active_contact
-            && !matches!(timed, Some(ContactQuery::Impact(..)))
             && !changed
             && rigid.pending.is_none()
+            // 追踪目标会持续把同一承压面压回去。仅在直接驱动期间延续该对，松手后保留独立再撞。
+            && (!matches!(timed, Some(ContactQuery::Impact(..)))
+                || (restitution == 0. && [rb1, rb2].into_iter().flatten().any(|b| b.driven)))
         {
             ContactRange::Timed(retention)
         } else {

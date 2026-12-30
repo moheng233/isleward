@@ -36,6 +36,7 @@ pub struct SmallStepConfig {
     pub prediction_m: f64,
     pub retention_m: f64,
     pub contact_arc_m: f64,
+    pub recovery_per_tick: f64,
 }
 
 impl Default for SmallStepConfig {
@@ -47,6 +48,7 @@ impl Default for SmallStepConfig {
             prediction_m: 0.015,
             retention_m: 0.002,
             contact_arc_m: 0.0005,
+            recovery_per_tick: 0.25,
         }
     }
 }
@@ -89,6 +91,7 @@ impl SmallSteps {
             || !config.prediction_m.is_finite()
             || !(RIGID_CONTACT_M..=config.prediction_m).contains(&config.retention_m)
             || !(RIGID_CONTACT_M..=config.retention_m).contains(&config.contact_arc_m)
+            || !(0.0..1.0).contains(&config.recovery_per_tick)
         {
             return Err("invalid small step configuration".into());
         }

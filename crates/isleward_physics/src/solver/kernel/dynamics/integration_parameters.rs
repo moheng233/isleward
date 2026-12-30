@@ -118,6 +118,7 @@ pub struct IntegrationParameters {
     pub normalized_max_corrective_velocity: Real,
     pub normalized_prediction_distance: Real,
     pub normalized_contact_retention: Real,
+    pub contact_recovery_per_tick: Option<Real>,
     pub normalized_max_linear_velocity: Real,
     pub num_solver_iterations: usize,
     pub num_internal_pgs_iterations: usize,
@@ -137,6 +138,19 @@ impl IntegrationParameters {
 
     pub fn allowed_linear_error(&self) -> Real {
         self.normalized_allowed_linear_error * self.length_unit
+    }
+
+    pub fn contact_erp_inv_dt(&self) -> [Real; 2] {
+        match self.contact_recovery_per_tick {
+            Some(rate) => {
+                let fraction = 1. - (1. - rate).powf(self.dt * crate::HZ as Real);
+                [fraction * self.inv_dt(); 2]
+            }
+            None => [
+                self.contact_softness.erp_inv_dt(self.dt),
+                self.static_contact_softness.erp_inv_dt(self.dt),
+            ],
+        }
     }
 
     pub fn max_corrective_velocity(&self) -> Real {
@@ -181,6 +195,7 @@ impl Default for IntegrationParameters {
             // geometry) keeps fast/piled bodies from tunneling through thin walls.
             normalized_prediction_distance: 0.02,
             normalized_contact_retention: 0.,
+            contact_recovery_per_tick: None,
             normalized_max_linear_velocity: 400.0,
             contact_clustering: true,
             contact_recycling: true,

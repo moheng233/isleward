@@ -54,6 +54,14 @@ fn empty_and_prescribed_scenes_expire_old_supports() {
             contact_arc_m: 0.003,
             ..Default::default()
         },
+        SmallStepConfig {
+            recovery_per_tick: 1.,
+            ..Default::default()
+        },
+        SmallStepConfig {
+            recovery_per_tick: f64::NAN,
+            ..Default::default()
+        },
     ];
     for config in invalid {
         assert!(SmallSteps::new(config).is_err());
@@ -623,6 +631,35 @@ fn loaded_chain_keeps_momentum_and_does_not_wait_for_another_tick() {
                 .map(|c| c.normal_impulse)
                 .sum();
             assert!((j - (n - i) as f64 * 100. * speed).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn positional_recovery_composes_over_physical_time() {
+    for substeps in [1, 2, 4, 8] {
+        for rate in [0., 0.25, 0.5] {
+            let mut pair = load();
+            pair[1].gravity = DVec3::ZERO;
+            pair[1].pose.translation.z = -0.004;
+            let mut engine = SmallSteps::new(SmallStepConfig {
+                substeps,
+                recovery_per_tick: rate,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut bp = BroadPhase::default();
+            for tick in 1..=2 {
+                engine.step(&mut bp, &mut pair, DT).unwrap();
+                let depth = -pair[1].center().z;
+                let expected = 0.004 * (1. - rate).powi(tick);
+                assert!(
+                    (depth - expected).abs() < 1e-6,
+                    "{substeps} {rate} {tick} {depth}"
+                );
+                assert!(pair[1].linear.length() < 1e-6);
+                assert!(pair[1].angular.length() < 1e-6);
+            }
         }
     }
 }

@@ -262,6 +262,11 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
         let mut gparams = *ctx.base_params;
         gparams.dt = group.dt;
         let params = &gparams;
+        let erp = if impact {
+            [0.; 2]
+        } else {
+            params.contact_erp_inv_dt()
+        };
         let num_substeps = group.num_substeps;
         // This group's claim domains; single-group they span everything, except `group_bodies`
         // (island slots only — the omitted padding tail slots hold zero velocities and
@@ -400,7 +405,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                         let builder = unsafe { &*ctx.coulomb_builders[chunk_id].as_ptr() };
                         let constraint =
                             unsafe { &mut *ctx.coulomb_constraints[chunk_id].as_ptr() };
-                        builder.update(params, solved_dt, solver_bodies, constraint);
+                        builder.update(params, erp, solved_dt, solver_bodies, constraint);
                         ctx.observations.observe_seeds(chunk_id, constraint);
                     }
                     done += claimed_len;
@@ -420,7 +425,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                     // SAFETY: 同色按块独占；溢出只有 worker 0 执行。
                     let builder = unsafe { &*ctx.coulomb_builders[chunk_id].as_ptr() };
                     let constraint = unsafe { &mut *ctx.coulomb_constraints[chunk_id].as_ptr() };
-                    builder.update(params, solved_dt, solver_bodies, constraint);
+                    builder.update(params, erp, solved_dt, solver_bodies, constraint);
                     if substep_id == 0 {
                         warm_count += warm_rows(constraint);
                         ctx.observations.observe_seeds(chunk_id, constraint);

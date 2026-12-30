@@ -324,6 +324,7 @@ impl ContactWithCoulombFrictionBuilder {
     pub fn update(
         &self,
         params: &IntegrationParameters,
+        [dyn_erp, static_erp]: [Real; 2],
         solved_dt: Real,
         bodies: &SolverBodies,
         constraint: &mut ContactWithCoulombFriction<SimdReal>,
@@ -338,8 +339,6 @@ impl ContactWithCoulombFrictionBuilder {
         let is_static = SimdReal::from(array![lane_static]);
         let dyn_cfm = params.contact_softness.cfm_factor(params.dt);
         let static_cfm = params.static_contact_softness.cfm_factor(params.dt);
-        let dyn_erp = params.contact_softness.erp_inv_dt(params.dt);
-        let static_erp = params.static_contact_softness.erp_inv_dt(params.dt);
         let cfm_factor =
             SimdReal::splat(dyn_cfm) + is_static * SimdReal::splat(static_cfm - dyn_cfm);
         let inv_dt = SimdReal::splat(params.inv_dt());

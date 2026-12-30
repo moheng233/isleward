@@ -20,6 +20,8 @@ pub struct RigidBody {
     pub(crate) mprops: RigidBodyMassProps,
 
     pub(crate) ccd_vels: RigidBodyVelocity<Real>,
+    pub(crate) drift_supported: bool,
+    pub(crate) drift_excluded: bool,
     pub(crate) ccd: RigidBodyCcd,
     pub(crate) colliders: RigidBodyColliders,
     pub(crate) activation: RigidBodyActivation,
@@ -45,6 +47,8 @@ impl RigidBody {
             pos: RigidBodyPosition::default(),
             mprops: RigidBodyMassProps::default(),
             ccd_vels: RigidBodyVelocity::default(),
+            drift_supported: false,
+            drift_excluded: false,
             vels: RigidBodyVelocity::default(),
             damping: RigidBodyDamping::default(),
             forces: RigidBodyForces::default(),
@@ -239,6 +243,8 @@ impl RigidBody {
     pub fn sleep(&mut self) {
         self.activation.sleep();
         self.vels = RigidBodyVelocity::zero();
+        self.drift_supported = false;
+        self.drift_excluded = true;
     }
 
     pub fn wake_up(&mut self, strong: bool) {

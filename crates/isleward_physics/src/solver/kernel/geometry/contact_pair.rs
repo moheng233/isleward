@@ -24,6 +24,7 @@ bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Debug)]
     pub struct SolverFlags: u32 {
         const COMPUTE_RIGID_IMPULSES = 0b001;
+        const PREDICTED_SUPPORT = 0b010;
     }
 }
 

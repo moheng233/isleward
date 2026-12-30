@@ -1,4 +1,4 @@
-use super::boundary::{Change, Raw, SourceKey, View};
+use super::boundary::{Change, Merged, Raw, SourceKey, View};
 use crate::{
     BodyGeometry, Collider, Pose,
     broad_phase::{Aabb, LocalTree},
@@ -75,6 +75,15 @@ impl BoundGeometry {
                 tree.len() > 1 || (!tree.is_empty() && tree.raw(Raw(0)).hull.is_some())
             }
         }
+    }
+
+    pub(crate) fn single_box(&self) -> Option<&Collider> {
+        let shape = match self {
+            Self::One(raw) => &raw[0],
+            Self::Tree(tree) if tree.surface_len() == 1 => tree.leaf(Merged(0)),
+            Self::Tree(_) => return None,
+        };
+        shape.hull.is_none().then_some(shape)
     }
 }
 

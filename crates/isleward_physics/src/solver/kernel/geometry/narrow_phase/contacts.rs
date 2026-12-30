@@ -13,7 +13,7 @@ use crate::solver::kernel::geometry::CONTACT_BATCH;
 use crate::solver::kernel::dynamics::{
     ImpulseJointSet, IslandManager, RigidBodyHandle, RigidBodySet, ccd::ccd_solver::SweepBatch,
 };
-use crate::solver::kernel::geometry::{ColliderHandle, ColliderSet, ContactPair};
+use crate::solver::kernel::geometry::{ColliderChanges, ColliderHandle, ColliderSet, ContactPair};
 use crate::solver::kernel::math::Real;
 
 use crate::solver::kernel::pipeline::{
@@ -26,6 +26,7 @@ impl NarrowPhase {
         &mut self,
         prediction_distance: Real,
         dt: Real,
+        contact_arc: Real,
         contact_clustering: bool,
         // Contact-recycling drift threshold; `0.0` disables recycling.
         contact_recycle_distance: Real,
@@ -83,6 +84,9 @@ impl NarrowPhase {
             self.update_batch(
                 prediction_distance,
                 timed.is_none().then_some(dt),
+                timed
+                    .filter(|(selection, _)| selection.phase == Phase::Kick)
+                    .map(|_| (dt, contact_arc)),
                 contact_clustering,
                 contact_recycle_distance,
                 islands,
@@ -164,6 +168,7 @@ impl NarrowPhase {
         &mut self,
         prediction_distance: Real,
         horizon: Option<Real>,
+        support: Option<(Real, Real)>,
         contact_clustering: bool,
         contact_recycle_distance: Real,
         islands: &mut IslandManager,
@@ -192,11 +197,29 @@ impl NarrowPhase {
                             edge_id: u32,
                             hint: &mut u16,
                             scratch: &mut super::surface::Scratch| {
+            let support = support.filter(|_| {
+                let pair = &edge.weight;
+                pair.solver_manifolds().iter().any(|m| {
+                    m.data.solver_contacts.iter().any(|row| {
+                        let p = &m.points[row.contact_indices()[0] as usize];
+                        p.data.impulse > 0. && p.data.impulse.is_finite()
+                    })
+                }) && [pair.collider1, pair.collider2].iter().all(|&h| {
+                    let co = &colliders[h];
+                    !co.flags.filter_contacts
+                        && !co.changes.contains(ColliderChanges::SHAPE)
+                        && co
+                            .geometry
+                            .as_ref()
+                            .is_some_and(|g| g.single_box().is_some())
+                })
+            });
             pair_update::process_pair(
                 edge,
                 edge_id,
                 prediction_distance,
                 horizon,
+                support,
                 contact_clustering,
                 contact_recycle_distance,
                 bodies,

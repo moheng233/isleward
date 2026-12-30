@@ -94,6 +94,7 @@ impl PhysicsPipeline {
         narrow_phase.compute_contacts(
             integration_parameters.prediction_distance(),
             integration_parameters.dt,
+            integration_parameters.allowed_linear_error(),
             integration_parameters.contact_clustering,
             if integration_parameters.contact_recycling {
                 integration_parameters.contact_recycle_distance()

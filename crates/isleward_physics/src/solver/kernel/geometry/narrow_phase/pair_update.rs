@@ -13,7 +13,7 @@ use crate::solver::kernel::geometry::{
     SolverContact, SolverFlags, contact_pair::NEW_CONTACT_BIT,
 };
 use crate::solver::kernel::math::{MAX_MANIFOLD_POINTS, Real};
-use crate::solver::kernel::pipeline::PhysicsHooks;
+use crate::solver::kernel::pipeline::{PhysicsHooks, toi::ContactQuery};
 use parry3d_f64::query::PersistentQueryDispatcher;
 use parry3d_f64::utils::PoseOpt;
 
@@ -51,7 +51,7 @@ pub(super) fn process_pair(
     prediction_distance: Real,
     horizon: Option<Real>,
     support: Option<(Real, Real)>,
-    initial: bool,
+    timed: Option<ContactQuery<'_>>,
     contact_clustering: bool,
     // Contact-recycling drift threshold; `0.0` disables recycling.
     contact_recycle_distance: Real,
@@ -91,7 +91,17 @@ pub(super) fn process_pair(
     // Contact recycling: if the relative pose barely moved since the
     // last full update, skip contact determination entirely. Must run before the
     // `has_any_active_contact` walk below (whose result recycling cannot change).
+    let arrived = if let Some(ContactQuery::Impact(_, due)) = timed {
+        let mut key = [pair.collider1, pair.collider2].map(|h| h.into_raw_parts());
+        key.sort_unstable();
+        due.hits
+            .binary_search_by_key(&key, |hit| hit.colliders.map(|h| h.into_raw_parts()))
+            .is_ok()
+    } else {
+        false
+    };
     if contact_recycle_distance > 0.0
+        && !arrived
         && support.is_none()
         && surface::is_current(&pair.contacts, [co1, co2])
         && let Some(state) = pair.contacts.recycle_state.as_ref()
@@ -238,7 +248,7 @@ pub(super) fn process_pair(
 
         let rigid = &mut pair.contacts;
         let rebound = surface::prepare(rigid, [co1, co2], scratch);
-        let prior_face = if initial
+        let prior_face = if matches!(timed, Some(ContactQuery::Initial))
             && support.is_some()
             && contact_recycle_distance == 0.
             && !contact_clustering
@@ -344,6 +354,7 @@ pub(super) fn process_pair(
             [co1, co2],
             hooks,
             rigid.manifolds.as_slice(),
+            arrived,
             scratch,
         );
         let derived = surface.is_some();

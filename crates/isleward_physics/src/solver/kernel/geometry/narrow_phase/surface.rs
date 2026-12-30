@@ -387,6 +387,7 @@ pub(super) fn restore_plain(
 
 pub(super) struct Surface<'a> {
     pub(super) native: bool,
+    refresh_raw: bool,
     pair: PairView<'a>,
     mask: Option<Exclusion>,
     bodies: [&'a RigidBody; 2],
@@ -399,6 +400,7 @@ impl<'a> Surface<'a> {
         colliders: [&'a Collider; 2],
         hooks: &dyn PhysicsHooks,
         manifolds: &[ContactManifold],
+        arrived: bool,
         scratch: &mut Scratch,
     ) -> Option<Self> {
         scratch.raw.clear();
@@ -413,13 +415,20 @@ impl<'a> Surface<'a> {
         let poses = bodies.map(body_pose);
         let pair = PairView::new(shapes.map(|s| s.view()), poses, Response(0));
         let mut native = false;
+        let mut refresh_raw = false;
         if mask.is_none()
             && let [Some(left), Some(right)] = shapes.map(|s| s.single_box())
             && let [m] = manifolds
         {
             let leaves = [left, right];
             Self::append_raw(&mut scratch.raw, leaves, m, 0..m.points.len());
-            if !convex::requires_motion(leaves, pair.b_in_a, &scratch.raw) {
+            // 旧切向锚仍可被 Parry 复用，但整片正隙不能代表 CCD 刚确认的到达。
+            refresh_raw = arrived && {
+                let skin = colliders[0].contact_skin() + colliders[1].contact_skin();
+                let roundoff = contact_roundoff(poses.map(|p| p.translation), leaves);
+                !scratch.raw.iter().any(|p| p.gap - skin <= roundoff)
+            };
+            if !refresh_raw && !convex::requires_motion(leaves, pair.b_in_a, &scratch.raw) {
                 if !shapes.iter().any(|s| s.needs_boundary()) {
                     return None;
                 }
@@ -432,6 +441,7 @@ impl<'a> Surface<'a> {
         }
         Some(Self {
             native,
+            refresh_raw,
             pair,
             mask,
             bodies,
@@ -534,6 +544,9 @@ impl<'a> Surface<'a> {
         let rows = rigid.derived.get_or_insert_with(Default::default);
         rows.mask = self.mask;
         for m in rigid.manifolds.as_mut_slice() {
+            if self.refresh_raw {
+                m.mark_shapes_deformed();
+            }
             m.data.solver_contacts.clear();
             for p in &mut m.points {
                 p.data = Default::default();

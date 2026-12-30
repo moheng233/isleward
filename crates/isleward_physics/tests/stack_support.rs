@@ -258,3 +258,173 @@ fn a_new_downward_velocity_on_a_loaded_crate_causes_an_initial_impact() {
             .any(landing_impact)
     );
 }
+
+#[test]
+fn a_pressed_crate_resolves_the_same_corner_once_per_entry() {
+    // 练习场重力枪按压滑动第 186 刻，取牵引施加后的自由状态。
+    let [deck, _, _] = dropped_crates(0., 0., 0.);
+    let cargo = practice_crate();
+    let mut lower = body(
+        9,
+        &cargo,
+        DVec3::new(
+            1.8529158518324156,
+            -0.5324317826813072,
+            0.005121079757430036,
+        ),
+        0.,
+    );
+    lower.pose.rotation = DQuat::from_xyzw(
+        0.0005455624913355836,
+        -0.004694624173014475,
+        -0.005854712630505596,
+        0.9999716922020625,
+    );
+    lower.linear = DVec3::new(
+        0.008561771398470225,
+        0.005981490596733709,
+        -0.03277881609593149,
+    );
+    lower.angular = DVec3::new(
+        0.07985846297664279,
+        0.12231741202414532,
+        0.08727529920144454,
+    );
+    let mut upper = body(
+        10,
+        &cargo,
+        DVec3::new(1.8470697669328673, -0.46881956212514325, 0.7570344699604532),
+        0.,
+    );
+    upper.pose.rotation = DQuat::from_xyzw(
+        -0.001389539937089188,
+        -0.00541589377750677,
+        0.037560280577781484,
+        0.9992787211765656,
+    );
+    upper.linear = DVec3::new(-1.7398336534760483, 0.7923709913850363, -2.772459938980889);
+    upper.angular = DVec3::new(
+        -0.29260890482004864,
+        -0.05953432249891394,
+        0.04842920658838215,
+    );
+    upper.gravity = DVec3::ZERO;
+
+    let mut bodies = [deck, lower, upper];
+    let audit = BroadPhase::default()
+        .step_with_audit(&mut bodies, DT)
+        .unwrap();
+    let tip = DVec3::new(-0.5, 0.375, 0.75);
+    let mut rebounded = false;
+    let mut entries = [0; 2];
+    let mut impacts = Vec::new();
+    for pair in audit.substeps.windows(2) {
+        let (prev, hit) = (&pair[0], &pair[1]);
+        // 甲板击中同侧底角后，上角与上箱从正间隙再次闭合。
+        let foot = prev.before[1].pose.point(tip.with_z(0.));
+        rebounded |= prev.rows.iter().any(|r| {
+            let c = r.net;
+            (c.first, c.second) == (1, 9)
+                && c.normal_impulse > 0.
+                && c.point.abs_diff_eq(foot, 1e-9)
+        });
+        if !prev
+            .sweep_pairs
+            .iter()
+            .any(|p| p.contains(&(9, 1)) && p.contains(&(10, 1)))
+        {
+            continue;
+        }
+        let corner = hit.before[1].pose.point(tip);
+        let local = hit.before[2].pose.local(corner);
+        if local.z.abs() > 1e-9 || local.x.abs() >= 0.5 || local.y.abs() >= 0.375 {
+            continue;
+        }
+        let start = prev.before[1].pose.point(tip);
+        let gap = -prev.before[2].pose.local(start).z;
+        assert!(gap > 1e-9, "repeated arrival at {} from {gap}", hit.time);
+        assert_eq!(hit.time - prev.time, prev.drift_dt);
+        assert_eq!(hit.external_dt, 0.);
+        entries[usize::from(rebounded)] += 1;
+        let mut normal = 0.;
+        let mut dp = [DVec3::ZERO; 2];
+        for row in &hit.rows {
+            let c = row.net;
+            let impulse = c.normal * c.normal_impulse + c.friction_impulse;
+            if (c.first, c.second) == (1, 9) {
+                dp[0] += impulse;
+                continue;
+            }
+            assert_eq!((c.first, c.second), (9, 10));
+            dp[0] -= impulse;
+            dp[1] += impulse;
+            if row.leaves == [1, 1] && c.point.abs_diff_eq(corner, 1e-9) && c.normal_impulse > 0. {
+                let [a, b] = [1, 2].map(|i| {
+                    let m = hit.before[i];
+                    m.linear + m.angular.cross(c.point - m.center)
+                });
+                assert!((b - a).dot(c.normal) < 0.);
+                normal += c.normal_impulse;
+            }
+        }
+        impacts.push((hit.time, gap, normal, dp));
+        for (slot, j) in [(1, dp[0]), (2, dp[1])] {
+            let measured =
+                bodies[slot].mass.kg * (hit.solved[slot].linear - hit.before[slot].linear);
+            assert!(
+                (measured - j).length() < 1e-9,
+                "{}: {measured:?} vs {j:?}",
+                hit.time
+            );
+        }
+        assert!(
+            normal > 0.,
+            "unresolved corner, (t, gap, Jn, Δp)={impacts:?}, rows={:?}",
+            hit.rows
+        );
+    }
+    assert_eq!(entries, [1, 1]);
+
+    // 甲板再次传力时，上箱左前底角始终投在下箱顶面内。
+    let front = DVec3::new(-0.5, -0.375, 0.);
+    let mut carried = false;
+    let mut drift = 0.;
+    let mut external = 0.;
+    for s in &audit.substeps {
+        assert_eq!(s.time, drift);
+        drift += s.drift_dt;
+        external += s.external_dt;
+        let [a, b] = [s.before[1], s.before[2]];
+        let point = b.pose.point(front);
+        let p = a.pose.local(point);
+        assert!(p.x.abs() < 0.5 && p.y.abs() < 0.375);
+        assert!(p.z >= 0.75 - 1e-9, "missed front at {}: {p:?}", s.time);
+        let mut dp = [DVec3::ZERO; 2];
+        for row in &s.rows {
+            let c = row.net;
+            let j = c.normal * c.normal_impulse + c.friction_impulse;
+            if (c.first, c.second) == (1, 9) {
+                dp[0] += j;
+                continue;
+            }
+            assert_eq!((c.first, c.second), (9, 10));
+            dp[0] -= j;
+            dp[1] += j;
+            if c.normal_impulse > 0. && c.point.abs_diff_eq(point, 1e-9) {
+                let [u, v] = [a, b].map(|m| m.linear + m.angular.cross(point - m.center));
+                carried |= (v - u).dot(c.normal) < 0.;
+            }
+        }
+        for (slot, j) in [(1, dp[0]), (2, dp[1])] {
+            let body = &bodies[slot];
+            let dv = s.solved[slot].linear - s.incoming[slot].linear - body.gravity * s.external_dt;
+            assert!(
+                (body.mass.kg * dv - j).length() < 1e-9,
+                "{}: {slot}",
+                s.time
+            );
+        }
+    }
+    assert_eq!((drift, external), (DT, DT));
+    assert!(carried);
+}

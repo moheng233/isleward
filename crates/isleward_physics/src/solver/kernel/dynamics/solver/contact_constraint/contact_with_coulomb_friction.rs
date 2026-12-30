@@ -18,6 +18,12 @@ use simba::simd::{SimdBool, SimdPartialOrd, SimdValue};
 #[cfg(test)]
 mod history_tests;
 
+fn normal_cfm(dist: SimdReal, soft: SimdReal, inv_depth: SimdReal) -> SimdReal {
+    let rigid = SimdReal::splat(1.);
+    let t = (-dist * inv_depth).simd_clamp(SimdReal::zero(), rigid);
+    (soft + (rigid - soft) * t).select(dist.simd_le(SimdReal::zero()), rigid)
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct CoulombContactPointInfos<N: ScalarType> {
     pub tangent_vel: N::Vector, // PERF: could be one float less, be shared by both contact point infos?
@@ -337,6 +343,12 @@ impl ContactWithCoulombFrictionBuilder {
         let cfm_factor =
             SimdReal::splat(dyn_cfm) + is_static * SimdReal::splat(static_cfm - dyn_cfm);
         let inv_dt = SimdReal::splat(params.inv_dt());
+        let inv_depth = SimdReal::splat(
+            params
+                .allowed_linear_error()
+                .max(Real::MIN_POSITIVE)
+                .recip(),
+        );
         let erp_inv_dt =
             SimdReal::splat(dyn_erp) + is_static * SimdReal::splat(static_erp - dyn_erp);
         let max_corrective_velocity = SimdReal::splat(params.max_corrective_velocity());
@@ -383,10 +395,7 @@ impl ContactWithCoulombFrictionBuilder {
 
                 normal_part.rhs_wo_bias = rhs_wo_bias;
                 normal_part.rhs = new_rhs;
-                // Separated (speculative) points are solved rigidly (see
-                // the twist-friction `update`).
-                normal_part.cfm_factor =
-                    cfm_factor.select(dist.simd_le(SimdReal::zero()), SimdReal::splat(1.0));
+                normal_part.cfm_factor = normal_cfm(dist, cfm_factor, inv_depth);
                 // Bank the previous substep's impulse before the warm-start scaling: that full
                 // value is what the substep applied (its warm-start included), whereas the
                 // scaling only sets what this substep starts from.

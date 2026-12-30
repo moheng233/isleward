@@ -7,6 +7,24 @@ use crate::solver::kernel::{
 use std::cell::Cell;
 
 #[test]
+fn only_penetrating_points_harden_over_the_contact_tolerance() {
+    for (gap, expected) in [
+        (0.001, 1.),
+        (0., 0.75),
+        (-0.00025, 0.875),
+        (-0.0005, 1.),
+        (-0.01, 1.),
+    ] {
+        let cfm = normal_cfm(
+            SimdReal::splat(gap),
+            SimdReal::splat(0.75),
+            SimdReal::splat(2000.),
+        );
+        assert_eq!(cfm.extract(0), expected);
+    }
+}
+
+#[test]
 fn impacts_do_not_replay_the_last_kick_as_a_load() {
     let mut state = State::default();
     state.integration_parameters.dt = 1. / 240.;

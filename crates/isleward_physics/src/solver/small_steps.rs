@@ -56,6 +56,7 @@ impl Default for SmallStepConfig {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassStats {
     pub passes: usize,
+    pub projected_passes: usize,
     pub body_steps: usize,
     pub contact_rows: usize,
     pub max_normal_error_mps: f64,

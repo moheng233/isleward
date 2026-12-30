@@ -3,6 +3,7 @@ mod diagnostics;
 mod helpers;
 mod init;
 mod joints;
+mod prediction;
 mod solve;
 mod support;
 mod sync;
@@ -36,6 +37,7 @@ use crate::solver::kernel::dynamics::solver::contact_constraint::{
 
 use parry3d_f64::math::SimdReal;
 
+pub(crate) use self::prediction::SweepProjection;
 use self::sync::StageSync;
 
 const BODY_BATCH: usize = 256;

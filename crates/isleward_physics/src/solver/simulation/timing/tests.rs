@@ -319,3 +319,5 @@ fn crossing_does_not_shorten_the_path_or_charge_the_far_bank_at_departure() {
         assert!(linear_error <= 1e-10 && angular_error <= 1e-10);
     }
 }
+
+mod prediction;

@@ -66,6 +66,38 @@ impl Diagnostics {
         self.rounds.clear();
     }
 
+    pub(super) fn projected(
+        &mut self,
+        rows: &[crate::solver::kernel::pipeline::toi::SolvedRow],
+        deltas: [(u32, Vector); 2],
+        rounds: usize,
+    ) {
+        if self.audit {
+            self.seeds.extend(rows.iter().map(|r| {
+                Some(Seed {
+                    edge: r.edge as u32,
+                    manifold: r.ordinal as u32,
+                    row: r.row as u8,
+                    point: r.point,
+                    normal: 0.,
+                    friction: Vector::ZERO,
+                })
+            }));
+        }
+        if self.convergence {
+            self.rounds.push(Rounds::Observed(0, rounds));
+            for (slot, delta) in deltas {
+                if slot != u32::MAX {
+                    let index = slot as usize;
+                    if self.sweep.len() <= index {
+                        self.sweep.resize(index + 1, Sweep::Missing);
+                    }
+                    self.sweep[index] = Sweep::Delta(delta, Vector::ZERO);
+                }
+            }
+        }
+    }
+
     pub(super) fn prepare(
         &mut self,
         workers: usize,

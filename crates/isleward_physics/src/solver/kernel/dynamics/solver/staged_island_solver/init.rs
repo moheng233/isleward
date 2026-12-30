@@ -116,6 +116,13 @@ impl StagedIslandSolver {
                 .filter_map(|(i, &h)| closure.selected[i].then_some(h)),
         );
         pass.freeze(&closure.graph, store, impulse_joints, &closure.joints);
+        if let Some(projected) = &pass.projection
+            && closure.joints.is_empty()
+            && projected.commit(pass, bodies, store, &mut self.diagnostics)
+        {
+            return;
+        }
+        pass.projection = None;
         let mut joints = ImpactJoints::new(impulse_joints, &closure.joints);
         let mut params = *base_params;
         params.warmstart_coefficient = 0.;

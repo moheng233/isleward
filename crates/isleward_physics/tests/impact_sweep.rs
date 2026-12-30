@@ -678,6 +678,19 @@ fn random_sweep(seed: u64, count: usize, name: &str) {
 }
 
 #[test]
+fn nearby_loads_keep_the_first_impact_consistent_across_drift_and_order() {
+    let mut stats = Stats::default();
+    stats.run(&Train::new(
+        &[
+            200., 200., 200., 200., 100., 100., 10000., 800., 800., 200., 200.,
+        ],
+        &[-3., -5., 0., -6., 0., -2., -1., 2., -8., 0., -4.],
+        &[48, 8, 24, 0, 24, 0, 1, 16, 0, 48],
+    ));
+    stats.finish("nearby_loads");
+}
+
+#[test]
 fn heterogeneous_gaps() {
     random_sweep(0x0ac7_1fe5, 1024, "heterogeneous");
 }

@@ -47,6 +47,17 @@ impl NarrowPhase {
             })
     }
 
+    pub(crate) fn contact_candidates_with(
+        &self,
+        collider: ColliderHandle,
+    ) -> impl Iterator<Item = ColliderHandle> + '_ {
+        self.graph_indices
+            .get(collider.0)
+            .into_iter()
+            .flat_map(|id| self.contact_graph.interactions_with(id.contact_graph_index))
+            .map(move |(a, b, _)| if a == collider { b } else { a })
+    }
+
     pub(crate) fn touching_edges_with(
         &self,
         collider: ColliderHandle,

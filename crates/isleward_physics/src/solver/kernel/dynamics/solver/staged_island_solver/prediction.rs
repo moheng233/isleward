@@ -3,7 +3,7 @@ use crate::solver::kernel::State;
 use crate::solver::kernel::dynamics::ccd::ccd_solver::SweepHit;
 use crate::solver::kernel::dynamics::solver::contact_constraint::ContactConstraintNormalPart;
 use crate::solver::kernel::dynamics::{RigidBody, RigidBodyHandle, RigidBodySet, RigidBodyType};
-use crate::solver::kernel::geometry::{ColliderHandle, NarrowPhase};
+use crate::solver::kernel::geometry::ColliderHandle;
 use crate::solver::kernel::math::{Real, Vector};
 use crate::solver::kernel::pipeline::toi::{SolvedPass, SolvedRow};
 use crate::solver::simulation::vector;
@@ -71,11 +71,10 @@ impl SweepProjection {
         }
     }
 
-    pub(crate) fn bind(&mut self, narrow: &NarrowPhase) {
+    pub(crate) fn bind(&mut self, state: &State) {
         // 扫掠时接触边可能尚未建立，必须在到达姿态更新窄相后取号。
         for p in &mut self.pairs {
-            let [a, b] = p.colliders;
-            let Some(edge) = narrow.contact_edge(a, b) else {
+            let Some(edge) = p.independent_edge(state) else {
                 self.clear();
                 return;
             };
@@ -203,6 +202,25 @@ impl NormalProjection {
             velocity,
             last_delta: std::array::from_fn(|i| velocity[i] - before[i]),
         })
+    }
+
+    fn independent_edge(&self, state: &State) -> Option<u32> {
+        let [a, b] = self.colliders;
+        let edge = state.narrow_phase.contact_edge(a, b)?;
+        if self.input.iter().any(|s| s.inv_mass == 0.) {
+            return Some(edge);
+        }
+        // 另一条尚未闭合的动态边也可能在余程接管载荷，保留整条链的逐点冲量分配。
+        for h in self.colliders {
+            for other in state.narrow_phase.contact_candidates_with(h) {
+                if !self.colliders.contains(&other)
+                    && state.bodies[state.colliders[other].parent()?].is_dynamic()
+                {
+                    return None;
+                }
+            }
+        }
+        Some(edge)
     }
 
     fn bind_diagonal(

@@ -157,6 +157,33 @@ fn unequal_masses_keep_common_tangential_motion_and_momentum() {
 }
 
 #[test]
+fn a_nearby_dynamic_load_keeps_the_chain_solver_before_the_second_gap_closes() {
+    let half = DVec3::splat(0.5);
+    for reversed in [false, true] {
+        for (gap, projected) in [(0.004, 0), (3., 1)] {
+            let mut scene = [
+                brick(1, -1.002, 4., half, 1.),
+                brick(2, 0., 0., half, 1.),
+                brick(3, 1. + gap, 0., half, 1.),
+            ];
+            if reversed {
+                scene.reverse();
+            }
+            let stats = step(&mut scene);
+            assert_eq!(stats.swept_impacts.projected_passes, projected);
+            let front = usize::from(!reversed) * 2;
+            if projected == 0 {
+                assert_eq!(stats.swept_impacts.passes, 2);
+                assert!(scene[front].linear.distance(X * (4. / 3.)) < 1e-10);
+            } else {
+                assert_eq!(stats.swept_impacts.passes, 1);
+                assert_eq!(scene[front].linear, ZERO);
+            }
+        }
+    }
+}
+
+#[test]
 fn projected_hit_rechecks_the_remainder_and_reactivates_the_first_pair() {
     let half = DVec3::splat(0.5);
     let mut wall = brick(3, 0.6025, 0., DVec3::new(0.0625, 1., 1.), 1.);

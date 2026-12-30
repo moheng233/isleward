@@ -243,6 +243,7 @@ impl Simulation {
         params.num_internal_pgs_iterations = config.iterations;
         params.num_internal_stabilization_iterations = config.iterations;
         params.normalized_prediction_distance = config.prediction_m;
+        params.normalized_contact_retention = config.retention_m;
         // 冻结旧力臂会让双体的世界作用点分离，无法用同一接触点结算两侧角冲量。
         params.contact_recycling = false;
         params.normalized_allowed_linear_error = config.contact_arc_m;

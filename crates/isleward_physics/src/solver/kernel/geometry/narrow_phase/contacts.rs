@@ -24,6 +24,7 @@ impl NarrowPhase {
     pub(crate) fn compute_contacts(
         &mut self,
         prediction_distance: Real,
+        retention: Real,
         dt: Real,
         contact_arc: Real,
         contact_clustering: bool,
@@ -85,6 +86,7 @@ impl NarrowPhase {
             let epoch = islands.active_set_epoch;
             self.update_batch(
                 prediction_distance,
+                retention,
                 timed.is_none().then_some(dt),
                 (timed.is_some() && impact.is_none()).then_some((dt, contact_arc)),
                 timed,
@@ -168,6 +170,7 @@ impl NarrowPhase {
     fn update_batch(
         &mut self,
         prediction_distance: Real,
+        retention: Real,
         horizon: Option<Real>,
         support: Option<(Real, Real)>,
         timed: Option<ContactQuery<'_>>,
@@ -220,6 +223,7 @@ impl NarrowPhase {
                 edge,
                 edge_id,
                 prediction_distance,
+                retention,
                 horizon,
                 support,
                 timed,

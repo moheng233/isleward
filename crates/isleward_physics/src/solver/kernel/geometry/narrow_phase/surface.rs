@@ -27,15 +27,27 @@ use crate::{
 use arrayvec::ArrayVec;
 use parry3d_f64::shape::PackedFeatureId;
 
-pub(super) fn eligible(
-    gap: f64,
-    horizon: Option<f64>,
-    roundoff: impl FnOnce() -> f64,
-    normal_speed: impl FnOnce() -> f64,
-) -> bool {
-    match horizon {
-        Some(dt) => gap <= RIGID_CONTACT_M || gap + dt * normal_speed() <= RIGID_CONTACT_M,
-        None => gap <= 0. || gap <= roundoff(),
+#[derive(Clone, Copy)]
+pub(super) enum ContactRange {
+    Projected(f64),
+    Timed(f64),
+    PredictedSupport,
+}
+
+impl ContactRange {
+    fn eligible(
+        self,
+        gap: f64,
+        roundoff: impl FnOnce() -> f64,
+        normal_speed: impl FnOnce() -> f64,
+    ) -> bool {
+        match self {
+            Self::Projected(dt) => {
+                gap <= RIGID_CONTACT_M || gap + dt * normal_speed() <= RIGID_CONTACT_M
+            }
+            Self::Timed(retention) => gap <= retention || gap <= roundoff(),
+            Self::PredictedSupport => true,
+        }
     }
 }
 
@@ -45,40 +57,37 @@ pub(super) fn select_native<'a>(
     colliders: [&Collider; 2],
     bodies: [Option<&RigidBody>; 2],
     poses: [ShapePose; 2],
-    horizon: Option<f64>,
-    predicted: bool,
+    range: ContactRange,
 ) -> &'a [usize] {
     let skin = colliders[0].contact_skin() + colliders[1].contact_skin();
     let mut count = 0;
     reduce_manifold_naive(manifold, selected, &mut count, |p| {
-        predicted
-            || eligible(
-                p.dist - skin,
-                horizon,
-                || {
-                    let [Some(a), Some(b)] = colliders.map(|co| co.geometry.as_ref()) else {
-                        return 0.;
-                    };
-                    let origins = bodies.map(|b| {
-                        b.map(|b| vec3(b.position().translation))
-                            .unwrap_or_default()
-                    });
-                    let leaves = [
-                        a.view().leaf(Merged(manifold.subshape1 as usize)),
-                        b.view().leaf(Merged(manifold.subshape2 as usize)),
-                    ];
-                    contact_roundoff(origins, leaves)
-                },
-                || {
-                    let v1 = bodies[0]
-                        .map(|b| b.velocity_at_point(poses[0] * p.local_p1))
-                        .unwrap_or_default();
-                    let v2 = bodies[1]
-                        .map(|b| b.velocity_at_point(poses[1] * p.local_p2))
-                        .unwrap_or_default();
-                    (v2 - v1).dot(poses[0].rotation * manifold.local_n1)
-                },
-            )
+        range.eligible(
+            p.dist - skin,
+            || {
+                let [Some(a), Some(b)] = colliders.map(|co| co.geometry.as_ref()) else {
+                    return 0.;
+                };
+                let origins = bodies.map(|b| {
+                    b.map(|b| vec3(b.position().translation))
+                        .unwrap_or_default()
+                });
+                let leaves = [
+                    a.view().leaf(Merged(manifold.subshape1 as usize)),
+                    b.view().leaf(Merged(manifold.subshape2 as usize)),
+                ];
+                contact_roundoff(origins, leaves)
+            },
+            || {
+                let v1 = bodies[0]
+                    .map(|b| b.velocity_at_point(poses[0] * p.local_p1))
+                    .unwrap_or_default();
+                let v2 = bodies[1]
+                    .map(|b| b.velocity_at_point(poses[1] * p.local_p2))
+                    .unwrap_or_default();
+                (v2 - v1).dot(poses[0].rotation * manifold.local_n1)
+            },
+        )
     });
     &selected[..count]
 }
@@ -523,8 +532,7 @@ impl<'a> Surface<'a> {
         &self,
         rigid: &mut RigidPairContacts,
         margin: f64,
-        horizon: Option<f64>,
-        predicted: bool,
+        range: ContactRange,
         scratch: &mut Scratch,
     ) -> bool {
         if !self.native {
@@ -564,21 +572,19 @@ impl<'a> Surface<'a> {
         };
         let keep = |site: &Site| {
             let p = &site.point;
-            predicted
-                || eligible(
-                    p.gap - skin,
-                    horizon,
-                    || {
-                        let origins = self.bodies.map(|b| vec3(b.position().translation));
-                        let leaves = std::array::from_fn(|i| self.pair.sides[i].raw(site.raw[i]));
-                        contact_roundoff(origins, leaves)
-                    },
-                    || {
-                        let [x, y] = world(p);
-                        let v = b.velocity_at_point(y) - a.velocity_at_point(x);
-                        v.dot(a.position().rotation * vector(p.n_a))
-                    },
-                )
+            range.eligible(
+                p.gap - skin,
+                || {
+                    let origins = self.bodies.map(|b| vec3(b.position().translation));
+                    let leaves = std::array::from_fn(|i| self.pair.sides[i].raw(site.raw[i]));
+                    contact_roundoff(origins, leaves)
+                },
+                || {
+                    let [x, y] = world(p);
+                    let v = b.velocity_at_point(y) - a.velocity_at_point(x);
+                    v.dot(a.position().rotation * vector(p.n_a))
+                },
+            )
         };
         if self.native {
             let poses = std::array::from_fn(|i| {
@@ -593,8 +599,7 @@ impl<'a> Surface<'a> {
                 self.colliders,
                 self.bodies.map(Some),
                 poses,
-                horizon,
-                predicted,
+                range,
             );
             rows.keys.extend(selected.iter().map(|&i| scratch.next[i]));
             if !rows.keys.is_empty() {

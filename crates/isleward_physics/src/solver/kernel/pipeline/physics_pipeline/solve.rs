@@ -93,6 +93,8 @@ impl PhysicsPipeline {
         narrow_phase.prewake_edit_pairs(islands, bodies, colliders, &self.edits.pairs);
         narrow_phase.compute_contacts(
             integration_parameters.prediction_distance(),
+            integration_parameters.normalized_contact_retention
+                * integration_parameters.length_unit,
             integration_parameters.dt,
             integration_parameters.allowed_linear_error(),
             integration_parameters.contact_clustering,

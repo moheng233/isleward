@@ -147,6 +147,38 @@ mod tests {
         (loaded, warm)
     }
 
+    #[test]
+    fn only_a_live_contact_can_bridge_a_gap_within_retention() {
+        for one in [true, false] {
+            for retention_m in [0.001, 0.002] {
+                let mut sim = Simulation::new(SmallStepConfig {
+                    substeps: 1,
+                    retention_m,
+                    ..Default::default()
+                });
+                let mut bodies = scene(one);
+                bodies[1].gravity = DVec3::ZERO;
+                let near = retention_m - 1e-7;
+                for (gap, active) in [
+                    (near, false),
+                    (0., true),
+                    (near, true),
+                    (retention_m + 1e-7, false),
+                    (near, false),
+                    (0., true),
+                ] {
+                    bodies[1].pose.translation.z = 0.5 + gap;
+                    let audit = step(&mut sim, &mut bodies);
+                    assert_eq!(!audit.substeps[0].rows.is_empty(), active, "{one} {gap}");
+                    assert_eq!(bodies[1].linear, DVec3::ZERO);
+                }
+                bodies[1].pose.translation.z += near;
+                bodies[0].colliders = plate(one);
+                assert!(step(&mut sim, &mut bodies).substeps[0].rows.is_empty());
+            }
+        }
+    }
+
     fn raw_pair() -> [Body; 2] {
         let half = DVec3::splat(1. / 16.);
         std::array::from_fn(|i| Body {

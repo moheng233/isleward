@@ -4,7 +4,7 @@ use super::{
     single_manifold_bucket_drift,
 };
 
-use super::surface::{self, Scratch, Surface, select_native};
+use super::surface::{self, ContactRange, Scratch, Surface, select_native};
 use crate::solver::kernel::dynamics::{
     ImpulseJointSet, RigidBodyChanges, RigidBodyDominance, RigidBodySet, RigidBodyType,
 };
@@ -49,6 +49,7 @@ pub(super) fn process_pair(
     edge: &mut crate::solver::kernel::data::graph::Edge<ContactPair>,
     edge_id: u32,
     prediction_distance: Real,
+    retention: Real,
     horizon: Option<Real>,
     support: Option<(Real, Real)>,
     timed: Option<ContactQuery<'_>>,
@@ -260,7 +261,7 @@ pub(super) fn process_pair(
             && old.data.graph_pos.is_some()
             && old.data.friction == friction
             && old.data.restitution == restitution
-            && old.data.solver_contacts.iter().all(|sc| sc.dist <= 0.)
+            && old.data.solver_contacts.iter().any(|sc| sc.dist <= 0.)
             && !old
                 .data
                 .solver_flags
@@ -281,10 +282,10 @@ pub(super) fn process_pair(
             None
         };
 
-        if rebound
+        let changed = rebound
             || co1.changes.contains(ColliderChanges::SHAPE)
-            || co2.changes.contains(ColliderChanges::SHAPE)
-        {
+            || co2.changes.contains(ColliderChanges::SHAPE);
+        if changed {
             if rigid
                 .manifolds
                 .as_slice()
@@ -363,9 +364,20 @@ pub(super) fn process_pair(
             && support.is_some_and(|(dt, limit)| {
                 scratch.predicts_support([rb1, rb2], [co1, co2], dt, limit)
             });
-        if predicted {
+        let range = if predicted {
             solver_flags.insert(SolverFlags::PREDICTED_SUPPORT);
-        }
+            ContactRange::PredictedSupport
+        } else if let Some(dt) = horizon {
+            ContactRange::Projected(dt)
+        } else if had_any_active_contact
+            && !matches!(timed, Some(ContactQuery::Impact(..)))
+            && !changed
+            && rigid.pending.is_none()
+        {
+            ContactRange::Timed(retention)
+        } else {
+            ContactRange::Timed(0.)
+        };
         let switched = derived != rigid.derived.is_some();
         if switched {
             if !rebound {
@@ -390,13 +402,7 @@ pub(super) fn process_pair(
         let use_clusters = contact_clustering && rigid.manifolds.as_slice().len() > 1;
 
         if let Some(surface) = surface {
-            if surface.derive(
-                rigid,
-                effective_prediction_distance,
-                horizon,
-                predicted,
-                scratch,
-            ) {
+            if surface.derive(rigid, effective_prediction_distance, range, scratch) {
                 outcome = OUTCOME_FULL_COMPOSITE;
             }
         } else if use_clusters {
@@ -460,8 +466,7 @@ pub(super) fn process_pair(
                     [co1, co2],
                     [rb1, rb2],
                     [world_pos1, world_pos2],
-                    horizon,
-                    predicted,
+                    range,
                 );
                 for &id in selected {
                     let contact = &mut manifold.points[id];
@@ -559,6 +564,21 @@ pub(super) fn process_pair(
         {
             let rows = scratch.continued_rows(rigid, m);
             rigid.solver_manifolds_mut()[0].data.continued_rows = rows;
+        }
+        if matches!(range, ContactRange::Timed(d) if d > 0.) {
+            for m in rigid.solver_manifolds_mut() {
+                let mut separated = true;
+                for (i, row) in m.data.solver_contacts.iter().enumerate() {
+                    if row.dist > crate::precision::RIGID_CONTACT_M {
+                        m.data.continued_rows |= 1 << i;
+                    } else {
+                        separated = false;
+                    }
+                }
+                if separated {
+                    m.data.solver_flags.insert(SolverFlags::PREDICTED_SUPPORT);
+                }
+            }
         }
 
         // Remember the relative configuration this full update ran at, so

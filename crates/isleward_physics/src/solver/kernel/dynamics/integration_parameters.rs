@@ -117,6 +117,7 @@ pub struct IntegrationParameters {
     pub normalized_allowed_linear_error: Real,
     pub normalized_max_corrective_velocity: Real,
     pub normalized_prediction_distance: Real,
+    pub normalized_contact_retention: Real,
     pub normalized_max_linear_velocity: Real,
     pub num_solver_iterations: usize,
     pub num_internal_pgs_iterations: usize,
@@ -179,6 +180,7 @@ impl Default for IntegrationParameters {
             // margin generates contacts earlier, which (together with oriented/one-sided static
             // geometry) keeps fast/piled bodies from tunneling through thin walls.
             normalized_prediction_distance: 0.02,
+            normalized_contact_retention: 0.,
             normalized_max_linear_velocity: 400.0,
             contact_clustering: true,
             contact_recycling: true,

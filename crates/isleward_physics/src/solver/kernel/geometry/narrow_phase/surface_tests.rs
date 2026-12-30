@@ -431,3 +431,150 @@ fn force_lifetime_survives_empty_derived_rows_without_retaining_load() {
         );
     }
 }
+
+#[test]
+fn only_the_entering_row_can_trigger_impact_on_a_partly_renewed_face() {
+    use crate::solver::kernel::pipeline::toi::{Clock, Phase, SolveSelection, SolvedPass};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Prior {
+        Missing,
+        Unloaded,
+        Loaded,
+    }
+
+    let eps = 1e-10;
+    let h = 1. / 256.;
+    let mut failures = Vec::new();
+    for reverse in [false, true] {
+        for (prior, right) in [
+            (Prior::Missing, eps),
+            (Prior::Missing, 0.),
+            (Prior::Missing, -eps),
+            (Prior::Unloaded, -eps),
+            (Prior::Loaded, -eps),
+        ] {
+            let mut state = State::default();
+            let p = &mut state.integration_parameters;
+            p.dt = h;
+            p.num_solver_iterations = 1;
+            p.contact_clustering = false;
+            p.contact_recycling = false;
+            let mut pipeline = PhysicsPipeline::new();
+            let half = DVec3::splat(0.5);
+            let order = [0, 1].map(|slot| {
+                let top = (slot == 1) != reverse;
+                let z = if top { 1. } else { 0. };
+                let (id, co) = state.insert(
+                    RigidBodyBuilder::dynamic()
+                        .binding(1 + slot as u64, slot)
+                        .translation(z * Vector::Z),
+                    ColliderBuilder::cuboid(0.5, 0.5, 0.5)
+                        .density(1.)
+                        .friction(0.),
+                );
+                state.colliders.index_mut_internal(co).geometry =
+                    Some(BoundGeometry::One([Collider::cuboid(-half, half)].into()));
+                state.bodies[id].add_force((if top { -8. } else { 8. }) * Vector::Z, true);
+                id
+            });
+            let mut clock = Clock::default();
+            // 只取实解载荷，保持材料锚和面法线不经历漂移。
+            clock.begin(&state, &order, 0., 0.);
+            assert!(pipeline.initial_due(&mut state, &(), &mut clock).is_none());
+            let mut pass = SolvedPass::new(Phase::Kick, clock.window(h));
+            pipeline
+                .step_pass(
+                    &mut state,
+                    &(),
+                    &mut clock,
+                    &SolveSelection::kick(),
+                    &mut pass,
+                )
+                .unwrap();
+            let pair = &mut state.narrow_phase.contact_graph.graph.edges[0].weight;
+            assert!(pair.contacts.derived.is_none());
+            let m = &mut pair.solver_manifolds_mut()[0];
+            assert_eq!(m.data.solver_contacts.len(), 4);
+            let anchors = m
+                .points
+                .iter()
+                .map(|p| [p.local_p1, p.local_p2])
+                .collect::<Vec<_>>();
+            // 换入时保留原始点的历史值，只有上一轮实际组行的点才有延续资格。
+            m.data.solver_contacts.retain(|row| {
+                let p = &mut m.points[row.contact_indices()[0] as usize];
+                assert!(p.data.impulse > 0. && p.data.impulse.is_finite());
+                if p.local_p1.x < 0. {
+                    return true;
+                }
+                if prior == Prior::Unloaded {
+                    p.data = Default::default();
+                }
+                prior != Prior::Missing
+            });
+            let [bottom, top] = [order[usize::from(reverse)], order[usize::from(!reverse)]];
+            // 合成求解后的边界速度，外部改速本身会使承载资格失效。
+            let left = -2. * eps;
+            for id in [bottom, top] {
+                let v = &mut state.bodies.index_mut_internal(id).vels;
+                v.linvel = Vector::ZERO;
+                v.angvel = Vector::ZERO;
+            }
+            let v = &mut state.bodies.index_mut_internal(top).vels;
+            v.linvel.z = (left + right) / 2.;
+            v.angvel.y = left - right;
+            clock.begin(&state, &order, 0., h);
+            let selection = pipeline.initial_due(&mut state, &(), &mut clock);
+            let m = &state.narrow_phase.contact_graph.graph.edges[0]
+                .weight
+                .solver_manifolds()[0];
+            assert_eq!(m.data.solver_contacts.len(), 4);
+            for row in &m.data.solver_contacts {
+                let p = &m.points[row.contact_indices()[0] as usize];
+                assert!(anchors.contains(&[p.local_p1, p.local_p2]));
+                let at =
+                    state.bodies[m.data.rigid_body1.unwrap()].center_of_mass() + p.data.solver_dp1;
+                let vn = (state.bodies[top].velocity_at_point(at)
+                    - state.bodies[bottom].velocity_at_point(at))
+                .z;
+                let expected = if at.x < 0. { left } else { right };
+                assert!((vn - expected).abs() < 1e-22);
+            }
+            let entering = prior != Prior::Loaded && right < 0.;
+            if selection.is_some() != entering {
+                failures.push((reverse, prior, right));
+                continue;
+            }
+            let Some(selection) = selection else { continue };
+            let before = [bottom, top].map(|id| state.bodies[id].linvel());
+            pass.begin(Phase::Impact, clock.window(0.));
+            pipeline
+                .step_pass(&mut state, &(), &mut clock, &selection, &mut pass)
+                .unwrap();
+            assert_eq!(
+                (
+                    pass.rows.len(),
+                    pass.window.external_dt,
+                    pass.window.drift_dt
+                ),
+                (4, 0., 0.)
+            );
+            let m = &state.narrow_phase.contact_graph.graph.edges[0]
+                .weight
+                .solver_manifolds()[0];
+            let mut j = [0.; 2];
+            for row in &pass.rows {
+                let p = &m.points[row.point as usize];
+                j[usize::from(p.local_p1.x > 0.)] += p.data.impulse;
+            }
+            assert!(j[0] > 0. && j[1] > 0., "{j:?}");
+            for (i, id) in [bottom, top].into_iter().enumerate() {
+                let rb = &state.bodies[id];
+                let dp = rb.mass() * (rb.linvel() - before[i]);
+                let sign = if i == 0 { -1. } else { 1. };
+                assert!((dp - sign * (j[0] + j[1]) * Vector::Z).length() < 1e-20);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}

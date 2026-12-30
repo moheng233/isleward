@@ -18,7 +18,7 @@ use crate::solver::kernel::pipeline::{ActiveEvents, EventHandler, PhysicsHooks};
 
 use super::{
     PhysicsPipeline,
-    toi::{Clock, Phase, SolveSelection, SolvedPass},
+    toi::{Clock, ContactQuery, Phase, SolveSelection, SolvedPass},
 };
 
 impl PhysicsPipeline {
@@ -242,12 +242,7 @@ impl PhysicsPipeline {
         clock: &mut Clock,
     ) -> Option<SolveSelection> {
         debug_assert_eq!(clock.time, 0.);
-        self.refresh(
-            state,
-            hooks,
-            &(),
-            Some((&SolveSelection::kick(), &clock.due)),
-        );
+        self.refresh(state, hooks, &(), Some(ContactQuery::Initial));
         clock.prepared = true;
         SolveSelection::initial(state)
     }
@@ -292,7 +287,11 @@ impl PhysicsPipeline {
     ) -> Result<(), String> {
         debug_assert_eq!(clock.time, pass.window.time);
         if !clock.prepared {
-            self.refresh(state, hooks, events, Some((selection, &clock.due)));
+            let query = match selection.phase {
+                Phase::Kick => ContactQuery::Kick,
+                Phase::Impact => ContactQuery::Impact(selection, &clock.due),
+            };
+            self.refresh(state, hooks, events, Some(query));
         }
         #[cfg(test)]
         if std::env::var_os("ISLEWARD_TOI_DETAIL").is_some() {
@@ -402,7 +401,7 @@ impl PhysicsPipeline {
         state: &mut State,
         hooks: &dyn PhysicsHooks,
         events: &dyn EventHandler,
-        timed: Option<(&SolveSelection, &SweepBatch)>,
+        timed: Option<ContactQuery<'_>>,
     ) {
         let State {
             integration_parameters,
@@ -418,7 +417,7 @@ impl PhysicsPipeline {
         } = state;
         debug_assert!(integration_parameters.dt > 0.0);
         self.quarantine.clear();
-        if timed.is_some_and(|(selection, _)| selection.phase == Phase::Impact) {
+        if matches!(timed, Some(ContactQuery::Impact(..))) {
             self.detect_collisions(
                 integration_parameters,
                 islands,

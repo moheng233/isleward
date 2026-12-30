@@ -17,6 +17,13 @@ pub(crate) enum Phase {
     Impact,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ContactQuery<'a> {
+    Initial,
+    Kick,
+    Impact(&'a SolveSelection, &'a SweepBatch),
+}
+
 pub(crate) struct SolveSelection {
     pub phase: Phase,
     roots: Vec<RigidBodyHandle>,
@@ -163,6 +170,8 @@ impl SolveSelection {
 
     pub(super) fn initial(state: &State) -> Option<Self> {
         let mut roots = Vec::new();
+        let check_support = !state.integration_parameters.contact_recycling
+            && !state.integration_parameters.contact_clustering;
         for pair in state.narrow_phase.contact_pairs() {
             if !pair.has_any_active_contact() {
                 continue;
@@ -185,7 +194,10 @@ impl SolveSelection {
                 }
                 let normal = m.data.normal;
                 let dom = m.data.relative_dominance;
-                m.data.solver_contacts.iter().any(|sc| {
+                m.data.solver_contacts.iter().enumerate().any(|(i, sc)| {
+                    if check_support && m.data.continued_rows & (1 << i) != 0 {
+                        return false;
+                    }
                     let point = &m.points[sc.contact_indices()[0] as usize].data;
                     let p = if dom <= 0 {
                         first.center_of_mass() + point.solver_dp1

@@ -325,6 +325,67 @@ impl SweepLeaf<'_> {
             .map_or_else(|| self.shapes[side].vertices(), |f| f.ring)
     }
 
+    fn within_support_band(&self, axis: DVec3, pass: &SolvedPass) -> bool {
+        let start = pass.window.time;
+        let dt = pass.window.drift_dt;
+        // 绕质心匀速转动时，每个顶点在固定轴上的投影与端点弦线之差至多为 |ω|²r·dt²/8。
+        let curvature = (0..2)
+            .map(|i| self.pair.motion[i].angular.length_squared() * self.radius[i])
+            .sum::<Real>();
+        let margin = pass.contact_tolerance - curvature * dt.powi(2) / 8.;
+        margin > 0.
+            && self.gap(self.poses(start), axis).abs() <= margin
+            && self.gap(self.poses(start + dt), axis).abs() <= margin
+    }
+
+    fn supported_arrival(&self, site: &Site, normal: DVec3) -> bool {
+        const MIN_SUPPORT_DOT: Real = 0.99999;
+        let Some((narrow, pass)) = self.pair.solved else {
+            return false;
+        };
+        // 斜楔边界的接触法向可随滑移改变，仍按实际到达时刻更新摩擦。
+        if self.pair.sensor
+            || self.pair.mask.is_some()
+            || pass.rows.is_empty()
+            || !self.shapes.iter().all(|s| matches!(s, Convex::Cuboid(_)))
+        {
+            return false;
+        }
+        let [left, right] = self.pair.colliders;
+        let Some(edge) = narrow.contact_edge(left, right) else {
+            return false;
+        };
+        let Some(pair) = narrow.contact_pair_at(edge) else {
+            return false;
+        };
+        let reversed = pair.collider1 == right;
+        let mut sides = self.pair.sides;
+        let mut raw = site.raw;
+        if reversed {
+            sides.reverse();
+            raw.reverse();
+        }
+        let first = pass.rows.partition_point(|r| r.edge < edge as usize);
+        pass.rows[first..]
+            .iter()
+            .take_while(|r| r.edge == edge as usize)
+            .any(|row| {
+                let manifold = &pair.solver_manifolds()[row.ordinal];
+                let point = row.point as usize;
+                let n = vec3(manifold.data.normal);
+                let axis = if reversed { -n } else { n };
+                // 单点入射仍可能绕支点翻转，另一端必须保留独立的到达时刻。
+                manifold.data.solver_contacts.len() > 1
+                    && manifold.data.restitution == 0.
+                    && manifold.points[point].data.impulse > 0.
+                    && axis.dot(normal) >= MIN_SUPPORT_DOT
+                    && pair
+                        .current_row(sides, row.ordinal, point)
+                        .is_some_and(|key| key.site.raw == raw)
+                    && self.within_support_band(axis, pass)
+            })
+    }
+
     fn repeated_arrival(&self, at: Real, site: &Site, roundoff: Real) -> bool {
         let Some((_, pass)) = self.pair.solved else {
             return false;
@@ -1508,8 +1569,10 @@ impl SweepLeaf<'_> {
                 let world = vector(poses[i].point(w.local[i]));
                 vec3(self.pair.motion[i].velocity_at(at, world))
             });
-            (b - a).dot(poses[0].rotation * w.n_a) < 0.
+            let normal = poses[0].rotation * w.n_a;
+            (b - a).dot(normal) < 0.
                 && !(adjacent && arrival.is_none() && self.repeated_arrival(at, site, roundoff))
+                && !self.supported_arrival(site, normal)
         };
         let hit = |site| SweepHit {
             at,

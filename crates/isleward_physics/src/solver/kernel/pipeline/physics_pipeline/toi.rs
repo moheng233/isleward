@@ -625,8 +625,8 @@ impl Clock {
                 &rows[..rows.len().min(16)]
             );
         }
+        pass.contact_tolerance = state.integration_parameters.allowed_linear_error();
         if pass.phase == Phase::Impact {
-            pass.contact_tolerance = state.integration_parameters.allowed_linear_error();
             std::mem::swap(&mut pass.arrivals, &mut self.due.hits);
         }
         let scene = SweepScene {

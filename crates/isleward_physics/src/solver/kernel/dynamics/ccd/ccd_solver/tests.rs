@@ -38,6 +38,28 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn solve_support(&mut self, gravity: f64) -> crate::solver::kernel::pipeline::toi::SolvedPass {
+        use crate::solver::kernel::{
+            PhysicsPipeline,
+            pipeline::toi::{Phase, SolvedPass},
+        };
+        self.world.integration_parameters.dt = H;
+        self.world.gravity = -gravity * Vector::Z;
+        PhysicsPipeline::new().step(&mut self.world, &());
+        let mut pass = SolvedPass::new(
+            Phase::Kick,
+            Window {
+                time: 0.,
+                external_dt: H,
+                drift_dt: H,
+            },
+        );
+        pass.contact_tolerance = 0.0005;
+        let (graph, store, _) = self.world.narrow_phase.solver_data();
+        pass.freeze(graph, &store, &[], &[]);
+        pass
+    }
+
     fn add(&mut self, builder: RigidBodyBuilder, raw: impl Into<Arc<[Leaf]>>) -> ColliderHandle {
         let slot = self.paths.len();
         let raw: Arc<[Leaf]> = raw.into();
@@ -65,12 +87,22 @@ impl Fixture {
     }
 
     fn query(&mut self, time: f64, end: f64, hooks: &dyn PhysicsHooks) -> Frontier {
+        self.query_after(time, end, hooks, None)
+    }
+
+    fn query_after(
+        &mut self,
+        time: f64,
+        end: f64,
+        hooks: &dyn PhysicsHooks,
+        solved: Option<&crate::solver::kernel::pipeline::toi::SolvedPass>,
+    ) -> Frontier {
         let scene = SweepScene {
             bodies: &self.world.bodies,
             colliders: &self.world.colliders,
             joints: &self.world.impulse_joints,
             narrow_phase: &self.world.narrow_phase,
-            solved: None,
+            solved,
             hooks,
         };
         let window = Window {
@@ -1531,6 +1563,93 @@ fn a_second_pair_whose_analytic_root_rounds_late_still_joins_the_same_terminal_b
             assert_eq!(f.result.hits.len(), 8);
         }
     }
+}
+
+#[test]
+fn only_a_loaded_face_covers_shallow_reclosure_during_its_solved_drift() {
+    for reversed in [false, true] {
+        for (gravity, bounce) in [(9.81, 0.), (0., 0.), (9.81, 0.5)] {
+            let mut f = Fixture::default();
+            let floor = RigidBodyBuilder::fixed();
+            let cargo = mover(Vector::Z, Vector::ZERO);
+            for builder in if reversed {
+                [cargo, floor]
+            } else {
+                [floor, cargo]
+            } {
+                let handle = f.add(builder, [centered([0.5; 3])]);
+                f.world
+                    .colliders
+                    .index_mut_internal(handle)
+                    .material
+                    .restitution = bounce;
+            }
+            let mut pass = f.solve_support(gravity);
+            assert_eq!(pass.rows.len(), 4);
+            let i = usize::from(!reversed);
+            f.paths[i].pose.translation.z += 0.0001;
+            f.paths[i].linear = -0.05 * Vector::Z;
+            let entry = f.query(0., H, &());
+            assert!(matches!(entry, Frontier::Hit { at } if (at - 0.002).abs() < 1e-12));
+            let expected = if gravity > 0. && bounce == 0. {
+                Frontier::Clear
+            } else {
+                entry
+            };
+            assert_eq!(f.query_after(0., H, &(), Some(&pass)), expected);
+            f.paths[i].linear = -Vector::Z;
+            assert!(matches!(
+                f.query_after(0., H, &(), Some(&pass)),
+                Frontier::Hit { .. }
+            ));
+            f.paths[i].pose.translation = 1.0001 * Vector::X;
+            f.paths[i].linear = -0.05 * Vector::X;
+            assert_eq!(f.query_after(0., H, &(), Some(&pass)), entry);
+            f.paths[i].pose.translation = 1.0001 * Vector::Z;
+            f.paths[i].linear = -0.05 * Vector::Z;
+            pass.rows.clear();
+            assert_eq!(f.query_after(0., H, &(), Some(&pass)), entry);
+        }
+    }
+}
+
+#[test]
+fn matching_endpoints_do_not_hide_a_spinning_corner() {
+    let mut f = Fixture::default();
+    f.add(RigidBodyBuilder::fixed(), [centered([0.5; 3])]);
+    f.add(mover(Vector::Z, Vector::ZERO), [centered([0.5; 3])]);
+    let pass = f.solve_support(9.81);
+    f.paths[1].pose.translation.z += 0.0001;
+    f.paths[1].angular = (2. * PI / H) * Vector::Y;
+    let first = f.query(0., H, &());
+    assert!(matches!(first, Frontier::Hit { at } if at > 0. && at < H / 8.));
+    assert_eq!(f.query_after(0., H, &(), Some(&pass)), first);
+}
+
+#[test]
+fn reclosure_of_a_loaded_wedge_retains_its_arrival() {
+    use voxel::{Face, MaterialId, Orientation, ShapeKind, Spin, StateId, Symbol};
+    let base = Orientation {
+        base: Face::NegZ,
+        spin: Spin::ALL[0],
+    };
+    let wedge = crate::geometry::cell_colliders(
+        glam::IVec3::ZERO,
+        Symbol::new(
+            StateId::for_orientation(ShapeKind::Ramp, base),
+            MaterialId(1),
+        ),
+    );
+    let mut f = Fixture::default();
+    f.add(RigidBodyBuilder::fixed(), [centered([0.5; 3])]);
+    f.add(mover(0.5 * Vector::Z, Vector::ZERO), wedge);
+    let pass = f.solve_support(9.81);
+    assert!(pass.rows.len() > 1);
+    f.paths[1].pose.translation.z += 0.0001;
+    f.paths[1].linear = -0.05 * Vector::Z;
+    let first = f.query(0., H, &());
+    assert!(matches!(first, Frontier::Hit { at } if (at - 0.002).abs() < 1e-12));
+    assert_eq!(f.query_after(0., H, &(), Some(&pass)), first);
 }
 
 #[test]

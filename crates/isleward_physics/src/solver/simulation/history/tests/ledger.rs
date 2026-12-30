@@ -192,6 +192,10 @@ pub(super) fn verify(
     };
     let load = usize::from(bodies[0].id != 2);
     let deck = 1 - load;
+    if split {
+        // 明确让一条边入射；对称承压不再留下使两角闭合的残余角速度。
+        bodies[load].angular = DVec3::Y * 0.001;
+    }
     let start = Motion::snapshot(bodies);
     let starts = [start[deck], start[load]];
     let kg = bodies[load].mass.kg;

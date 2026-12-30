@@ -517,6 +517,25 @@ pub(super) fn process_pair(
                 };
                 let com_pose1 = rb1.as_ref().filter(|_| rel_dom <= 0).map(com_pose);
                 let com_pose2 = rb2.as_ref().filter(|_| rel_dom >= 0).map(com_pose);
+                // 双点求解优先使用力矩互消的对角，避免中心承压产生横向漂移。
+                let contacts = &mut manifold.data.solver_contacts;
+                if contacts.len() == 4
+                    && contacts.iter().all(|c| {
+                        (c.dist - contacts[0].dist).abs() <= crate::precision::RIGID_CONTACT_M
+                    })
+                {
+                    let balanced = |i: usize, j: usize| {
+                        [com_pose1, com_pose2].into_iter().flatten().all(|pose| {
+                            let sum = (contacts[i].anchor1 - pose.translation)
+                                + (contacts[j].anchor1 - pose.translation);
+                            sum.cross(normal).length_squared()
+                                <= crate::precision::RIGID_CONTACT_M.powi(2)
+                        })
+                    };
+                    if balanced(0, 3) && balanced(1, 2) {
+                        contacts.swap(1, 3);
+                    }
+                }
                 // Split-borrow: the frozen solver arms are written to the
                 // manifold points while iterating the solver contacts.
                 let manifold_points = &mut manifold.points;

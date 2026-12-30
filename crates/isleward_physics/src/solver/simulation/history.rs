@@ -219,6 +219,18 @@ mod tests {
                     );
                 }
             }
+            if slice == 1 {
+                // 主动施加近共面倾角，避免测试依赖迭代残差造成的横漂。
+                let h = [pair.collider1, pair.collider2]
+                    .map(|c| state.colliders[c].parent().unwrap())
+                    .into_iter()
+                    .find(|&h| state.bodies[h].is_dynamic())
+                    .unwrap();
+                let body = &mut state.bodies[h];
+                let mut pose = *body.position();
+                pose.rotation = super::r::Rotation::from_rotation_x(1e-10);
+                body.set_position(pose, false);
+            }
         });
         s.advance(
             &mut bodies,
@@ -625,6 +637,7 @@ mod tests {
             [(10, 0, support(1.)), (20, 0, remote(8.))],
             Some((&bodies[0].colliders, &[10])),
         );
+        bodies[1].angular = DVec3::Y * 0.001;
         let next = step(&mut s, &mut bodies);
         let sub = &next.substeps[0];
         let first = sub.impact.as_ref().unwrap();

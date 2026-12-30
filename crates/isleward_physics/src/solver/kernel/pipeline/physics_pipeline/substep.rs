@@ -208,7 +208,8 @@ impl PhysicsPipeline {
         events: &dyn crate::solver::kernel::pipeline::EventHandler,
     ) -> bool {
         self.refresh(state, hooks, events, None);
-        self.build_islands_and_solve_velocity_constraints(state, events, None);
+        self.build_islands_and_solve_velocity_constraints(state, None);
+        Self::publish_forces(state, events, None);
         let swept = self.staged_solver.post_solve_ccd_active;
         if swept {
             self.join_deferred_bvh_optimize(&mut state.broad_phase);
@@ -286,6 +287,32 @@ impl PhysicsPipeline {
         events: &dyn EventHandler,
     ) -> Result<(), String> {
         debug_assert_eq!(clock.time, pass.window.time);
+        self.prepare_pass(state, hooks, clock, selection, events);
+        self.solve_pass(state, selection, pass);
+        // 刻首冲击与片首外力沿用同一行图，推进只能发生在片首求解之后。
+        if clock.prepared && selection.phase == Phase::Impact {
+            pass.window.drift_dt = 0.;
+            Self::publish_forces(state, events, Some(pass));
+            return Ok(());
+        }
+        let drift = clock.validate_drift(state, hooks, pass)?;
+        Self::publish_forces(state, events, Some(pass));
+        clock.commit(state, pass, drift);
+        if pass.window.drift_dt > 0. {
+            Self::emit_sensor_crossings(state, &clock.due, events);
+            self.commit_drift(state);
+        }
+        Ok(())
+    }
+
+    fn prepare_pass(
+        &mut self,
+        state: &mut State,
+        hooks: &dyn PhysicsHooks,
+        clock: &Clock,
+        selection: &SolveSelection,
+        events: &dyn EventHandler,
+    ) {
         if !clock.prepared {
             let query = match selection.phase {
                 Phase::Kick => ContactQuery::Kick,
@@ -293,13 +320,16 @@ impl PhysicsPipeline {
             };
             self.refresh(state, hooks, events, Some(query));
         }
+    }
+
+    fn solve_pass(&mut self, state: &mut State, selection: &SolveSelection, pass: &mut SolvedPass) {
         #[cfg(test)]
         if std::env::var_os("ISLEWARD_TOI_DETAIL").is_some() {
             Self::trace_contacts(state, pass, "before");
         }
         #[cfg(feature = "bench-narrow")]
         let started = std::time::Instant::now();
-        self.build_islands_and_solve_velocity_constraints(state, events, Some((selection, pass)));
+        self.build_islands_and_solve_velocity_constraints(state, Some((selection, pass)));
         #[cfg(feature = "bench-narrow")]
         {
             pass.solve_time = started.elapsed();
@@ -308,18 +338,16 @@ impl PhysicsPipeline {
         if std::env::var_os("ISLEWARD_TOI_DETAIL").is_some() {
             Self::trace_contacts(state, pass, "after");
         }
-        // 首时已贴合的冲击先单独采集；本时点的片首沿用同一有效行图。
-        if clock.prepared && selection.phase == Phase::Impact {
-            pass.window.drift_dt = 0.;
-            return Ok(());
-        }
-        clock.prepared = false;
-        clock.advance(state, hooks, pass)?;
-        if pass.window.drift_dt > 0. {
-            Self::emit_sensor_crossings(state, &clock.due, events);
-            self.commit_drift(state);
-        }
-        Ok(())
+    }
+
+    fn publish_forces(state: &mut State, events: &dyn EventHandler, pass: Option<&SolvedPass>) {
+        state.narrow_phase.emit_contact_force_events(
+            state.integration_parameters.dt,
+            &state.bodies,
+            &state.colliders,
+            events,
+            pass,
+        );
     }
 
     #[cfg(test)]

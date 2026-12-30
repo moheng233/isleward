@@ -273,7 +273,6 @@ impl PhysicsPipeline {
     pub(super) fn build_islands_and_solve_velocity_constraints(
         &mut self,
         state: &mut State,
-        events: &dyn EventHandler,
         mut timed: Option<(&SolveSelection, &mut SolvedPass)>,
     ) {
         let State {
@@ -355,14 +354,5 @@ impl PhysicsPipeline {
                 ),
             }
         }
-        // Generate contact force events if needed, and update each pair's
-        // above-threshold status (the source of `ContactForceEvent::started`).
-        narrow_phase.emit_contact_force_events(
-            integration_parameters.dt,
-            bodies,
-            colliders,
-            events,
-            timed.map(|(_, pass)| &*pass),
-        );
     }
 }

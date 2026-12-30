@@ -459,6 +459,13 @@ impl SolvedPass {
     }
 }
 
+#[must_use]
+pub(super) struct CheckedDrift {
+    start: f64,
+    through: f64,
+    due: SweepBatch,
+}
+
 #[derive(Default)]
 pub(crate) struct Clock {
     pub time: f64,
@@ -466,6 +473,7 @@ pub(crate) struct Clock {
     pub due: SweepBatch,
     paths: Vec<Drift>,
     candidates: SweepBatch,
+    spare: SweepBatch,
     pub(super) prepared: bool,
     #[cfg(test)]
     arrivals: usize,
@@ -587,15 +595,13 @@ impl Clock {
         }
     }
 
-    pub fn advance(
+    pub(super) fn validate_drift(
         &mut self,
         state: &mut State,
         hooks: &dyn PhysicsHooks,
         pass: &mut SolvedPass,
-    ) -> Result<(), String> {
+    ) -> Result<CheckedDrift, String> {
         self.adopt(state, pass);
-        #[cfg(test)]
-        let previous_pair = self.due.hits.first().map(|h| h.bodies);
         #[cfg(test)]
         if self.trace() {
             let (_, store, _) = state.narrow_phase.solver_data();
@@ -619,7 +625,6 @@ impl Clock {
                 &rows[..rows.len().min(16)]
             );
         }
-        let mut window = pass.window;
         if pass.phase == Phase::Impact {
             pass.contact_tolerance = state.integration_parameters.allowed_linear_error();
             std::mem::swap(&mut pass.arrivals, &mut self.due.hits);
@@ -635,7 +640,7 @@ impl Clock {
         let mut queries = 0;
         #[cfg(feature = "bench-narrow")]
         let started = std::time::Instant::now();
-        self.search(&mut window, |window, paths, out| {
+        let drift = self.search(pass.window, |window, paths, out| {
             queries += 1;
             state.ccd_solver.query_continuous(scene, window, paths, out)
         })?;
@@ -644,7 +649,20 @@ impl Clock {
             pass.sweep_time = started.elapsed();
         }
         pass.sweep_queries = queries;
-        pass.window = window;
+        Ok(drift)
+    }
+
+    fn accept(&mut self, window: &mut Window, drift: CheckedDrift) {
+        debug_assert_eq!(drift.start, self.time);
+        debug_assert_eq!(window.time, self.time);
+        window.drift_dt = drift.through - self.time;
+        self.time = drift.through;
+        self.spare = std::mem::replace(&mut self.due, drift.due);
+        self.prepared = false;
+    }
+
+    pub(super) fn commit(&mut self, state: &mut State, pass: &mut SolvedPass, drift: CheckedDrift) {
+        self.accept(&mut pass.window, drift);
         if pass.phase == Phase::Kick && !self.due.hits.is_empty() && self.time < self.end {
             Self::capture_support(state, pass);
         }
@@ -652,8 +670,12 @@ impl Clock {
         if let Some(&hit) = self.due.hits.first() {
             self.first_hit.get_or_insert(hit);
             self.arrivals += 1;
-            self.min_step = self.min_step.min(window.drift_dt);
-            self.repeated += usize::from(previous_pair == Some(hit.bodies));
+            self.min_step = self.min_step.min(pass.window.drift_dt);
+            self.repeated += usize::from(
+                pass.arrivals
+                    .first()
+                    .is_some_and(|h| h.bodies == hit.bodies),
+            );
             if self.arrivals == 64 || self.trace() {
                 let anchors = hit.bodies.map(|h| self.paths[state.bodies[h].slot]);
                 eprintln!(
@@ -663,7 +685,6 @@ impl Clock {
             }
         }
         self.prepare_drift(state);
-        Ok(())
     }
 
     #[cfg(test)]
@@ -674,11 +695,12 @@ impl Clock {
 
     fn search(
         &mut self,
-        window: &mut Window,
+        window: Window,
         mut query: impl FnMut(Window, &[Drift], &mut SweepBatch) -> Frontier,
-    ) -> Result<(), String> {
-        self.due.hits.clear();
-        self.due.sensors.clear();
+    ) -> Result<CheckedDrift, String> {
+        let mut due = std::mem::take(&mut self.spare);
+        due.hits.clear();
+        due.sensors.clear();
         let mut cursor = self.time;
         let mut upper = self.end;
         #[cfg(test)]
@@ -752,7 +774,7 @@ impl Clock {
             if !(cursor..=queried_end).contains(&through) {
                 return Err(format!("invalid CCD frontier {result:?} for {range:?}"));
             }
-            self.due.sensors.extend(
+            due.sensors.extend(
                 self.candidates
                     .sensors
                     .iter()
@@ -768,7 +790,7 @@ impl Clock {
                     if at == cursor || self.candidates.hits.is_empty() {
                         return Err(format!("invalid CCD arrival {at} in {range:?}"));
                     }
-                    std::mem::swap(&mut self.due.hits, &mut self.candidates.hits);
+                    std::mem::swap(&mut due.hits, &mut self.candidates.hits);
                     cursor = at;
                     break;
                 }
@@ -789,9 +811,11 @@ impl Clock {
                 }
             }
         }
-        window.drift_dt = cursor - self.time;
-        self.time = cursor;
-        Ok(())
+        Ok(CheckedDrift {
+            start: self.time,
+            through: cursor,
+            due,
+        })
     }
 }
 

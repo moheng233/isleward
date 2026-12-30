@@ -206,7 +206,6 @@ fn a_motor_only_link_never_recounts_a_remote_locked_axis() {
     pass.window.external_dt = w.integration_parameters.dt;
     pipeline.build_islands_and_solve_velocity_constraints(
         &mut w,
-        &(),
         Some((&SolveSelection::kick(), &mut pass)),
     );
     assert!(pass.solved_joint(near) && pass.solved_joint(far) && pass.solved_joint(bridge));
@@ -241,8 +240,8 @@ fn unresolved_intervals_are_rechecked_without_advancing_the_solver_clock() {
     };
     let mut pass = SolvedPass::new(Phase::Kick, clock.window(4.));
     let mut intervals = Vec::new();
-    clock
-        .search(&mut pass.window, |window, _, _| {
+    let drift = clock
+        .search(pass.window, |window, _, _| {
             intervals.push((window.time, window.drift_dt));
             match intervals.len() {
                 1 => Frontier::Refine {
@@ -258,6 +257,8 @@ fn unresolved_intervals_are_rechecked_without_advancing_the_solver_clock() {
         })
         .unwrap();
     assert_eq!(intervals, [(5., 4.), (5., 2.), (6., 0.5), (6.5, 2.5)]);
+    assert_eq!(clock.time, 5.);
+    clock.accept(&mut pass.window, drift);
     assert_eq!(clock.time, 9.);
     assert_eq!(
         pass.window,
@@ -277,9 +278,10 @@ fn impact_at_endpoint_has_no_second_drift() {
         ..Default::default()
     };
     let mut pass = SolvedPass::new(Phase::Impact, clock.window(0.));
-    clock
-        .search(&mut pass.window, |_, _, _| panic!("empty interval"))
+    let drift = clock
+        .search(pass.window, |_, _, _| panic!("empty interval"))
         .unwrap();
+    clock.accept(&mut pass.window, drift);
     assert_eq!(
         pass.window,
         Window {
@@ -303,8 +305,8 @@ fn rechecks_reach_the_exact_slice_end_after_rounding_and_adjacent_refinements() 
         let mut pass = SolvedPass::new(Phase::Impact, clock.window(0.));
         let mut cursor = start;
         let mut count = 0;
-        clock
-            .search(&mut pass.window, |w, _, _| {
+        let drift = clock
+            .search(pass.window, |w, _, _| {
                 assert_eq!(w.time, cursor);
                 let right = w.time + w.drift_dt;
                 assert!(cursor < right && right <= end);
@@ -323,7 +325,34 @@ fn rechecks_reach_the_exact_slice_end_after_rounding_and_adjacent_refinements() 
             })
             .unwrap();
         assert_eq!(cursor, end);
+        assert_eq!(clock.time, start);
+        clock.accept(&mut pass.window, drift);
         assert_eq!(clock.time, end);
         assert_eq!(pass.window.drift_dt, end - start);
     }
+}
+
+#[test]
+fn invalid_frontier_after_a_safe_prefix_does_not_publish_time() {
+    let mut clock = Clock {
+        time: 1.,
+        end: 3.,
+        ..Clock::default()
+    };
+    let window = clock.window(2.);
+    let err = clock.search(window, |w, _, _| {
+        if w.time == 1. {
+            Frontier::Refine {
+                safe: 2.,
+                upper: 2.5,
+            }
+        } else {
+            Frontier::Hit { at: 3. }
+        }
+    });
+    assert!(matches!(err, Err(e) if e.contains("invalid CCD frontier")));
+    assert_eq!(clock.time, 1.);
+    let drift = clock.search(window, |_, _, _| Frontier::Clear).unwrap();
+    assert_eq!(drift.through, 3.);
+    assert_eq!(clock.time, 1.);
 }

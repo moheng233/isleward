@@ -114,7 +114,6 @@ fn run(case: Input, compare_threshold: bool) -> ResultAtZero {
     pass.begin(Phase::Kick, clock.window(H));
     pipeline.build_islands_and_solve_velocity_constraints(
         &mut w,
-        &(),
         Some((&SolveSelection::kick(), &mut pass)),
     );
     assert_eq!(pass.rows.len(), 1);

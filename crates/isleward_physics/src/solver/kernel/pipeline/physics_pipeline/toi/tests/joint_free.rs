@@ -26,11 +26,7 @@ fn kick(w: &mut State, pipeline: &mut PhysicsPipeline, pass: &mut SolvedPass) {
     };
     assert!(pipeline.initial_due(w, &(), &mut clock).is_none());
     pass.begin(Phase::Kick, clock.window(clock.end));
-    pipeline.build_islands_and_solve_velocity_constraints(
-        w,
-        &(),
-        Some((&SolveSelection::kick(), pass)),
-    );
+    pipeline.build_islands_and_solve_velocity_constraints(w, Some((&SolveSelection::kick(), pass)));
 }
 
 fn fresh() -> SolvedPass {

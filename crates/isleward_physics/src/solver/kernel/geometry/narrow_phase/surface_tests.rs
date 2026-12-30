@@ -17,6 +17,41 @@ use glam::DVec3;
 use std::sync::Mutex;
 
 #[test]
+fn a_driven_hit_can_retain_only_the_receivers_fixed_support() {
+    use super::pair_update::Retention;
+    use crate::solver::kernel::RigidBodyType;
+
+    let mut bodies = RigidBodySet::default();
+    let grip = bodies.insert(RigidBodyBuilder::dynamic());
+    let load = bodies.insert(RigidBodyBuilder::dynamic());
+    let third = bodies.insert(RigidBodyBuilder::dynamic());
+    let ground = bodies.insert(RigidBodyBuilder::fixed());
+    let platform = bodies.insert(RigidBodyBuilder::new(RigidBodyType::KinematicVelocityBased));
+    bodies.index_mut_internal(grip).driven = true;
+    for hit in [[grip, load], [load, grip]] {
+        let contacts = [hit, [load, third], [third, ground]];
+        let scope = Retention::impact(0.002, 0.0005, &bodies, contacts.into_iter());
+        for (a, b, gap) in [
+            (grip, load, 0.002),
+            (ground, load, 0.0005),
+            (load, third, 0.),
+            (load, platform, 0.),
+            (third, ground, 0.),
+        ] {
+            for pair in [[Some(a), Some(b)], [Some(b), Some(a)]] {
+                assert_eq!(scope.distance(&bodies, pair, 0.), gap);
+                assert_eq!(scope.distance(&bodies, pair, 0.1), 0.);
+            }
+        }
+    }
+    let floor = [Some(load), Some(ground)];
+    let next = Retention::impact(0.002, 0.0005, &bodies, [[load, ground]].into_iter());
+    assert_eq!(next.distance(&bodies, floor, 0.), 0.);
+    let zero = Retention::impact(0., 0.0005, &bodies, [[grip, load]].into_iter());
+    assert_eq!(zero.distance(&bodies, floor, 0.), 0.);
+}
+
+#[test]
 fn transfer_cannot_cross_an_excluded_bridge_between_opposite_quadrants() {
     use crate::{
         Pose,

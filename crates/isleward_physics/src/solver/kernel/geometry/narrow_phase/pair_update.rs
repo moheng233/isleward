@@ -6,7 +6,8 @@ use super::{
 
 use super::surface::{self, ContactRange, Scratch, Surface, select_native};
 use crate::solver::kernel::dynamics::{
-    ImpulseJointSet, RigidBodyChanges, RigidBodyDominance, RigidBodySet, RigidBodyType,
+    ImpulseJointSet, RigidBodyChanges, RigidBodyDominance, RigidBodyHandle, RigidBodySet,
+    RigidBodyType,
 };
 use crate::solver::kernel::geometry::{
     BoundingVolume, ColliderChanges, ColliderSet, ContactData, ContactManifoldData, ContactPair,
@@ -44,12 +45,76 @@ pub(super) const OUTCOME_FULL_COMPOSITE: u8 = 5;
 // incremental reconcile needs, so the graph must be rebuilt from scratch (rare).
 pub(super) const OUTCOME_CLEARED_IN_GRAPH: u8 = 6;
 
+pub(super) enum Retention {
+    Step(Real),
+    Impact {
+        direct: Real,
+        support: Real,
+        pressed: std::collections::HashSet<RigidBodyHandle>,
+    },
+}
+
+impl Retention {
+    pub(super) fn impact(
+        direct: Real,
+        contact_arc: Real,
+        bodies: &RigidBodySet,
+        hits: impl Iterator<Item = [RigidBodyHandle; 2]>,
+    ) -> Self {
+        // 只延续直接受压体已有的固定支撑，避免把抓持传到同岛的其他碰撞。
+        let mut pressed = std::collections::HashSet::new();
+        for [a, b] in hits {
+            let load = match (bodies[a].driven, bodies[b].driven) {
+                (true, false) => b,
+                (false, true) => a,
+                _ => continue,
+            };
+            if bodies[load].is_dynamic() {
+                pressed.insert(load);
+            }
+        }
+        Self::Impact {
+            direct,
+            support: direct.min(contact_arc),
+            pressed,
+        }
+    }
+
+    pub(super) fn distance(
+        &self,
+        bodies: &RigidBodySet,
+        pair: [Option<RigidBodyHandle>; 2],
+        restitution: Real,
+    ) -> Real {
+        match self {
+            Self::Step(distance) => *distance,
+            Self::Impact { .. } if restitution != 0. => 0.,
+            Self::Impact {
+                direct,
+                support,
+                pressed,
+            } => {
+                if pair.into_iter().flatten().any(|h| bodies[h].driven) {
+                    return *direct;
+                }
+                if !pressed.is_empty()
+                    && pair.into_iter().flatten().any(|h| bodies[h].is_fixed())
+                    && pair.into_iter().flatten().any(|h| pressed.contains(&h))
+                {
+                    return *support;
+                }
+                0.
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_pair(
     edge: &mut crate::solver::kernel::data::graph::Edge<ContactPair>,
     edge_id: u32,
     prediction_distance: Real,
-    retention: Real,
+    retention: &Retention,
     horizon: Option<Real>,
     support: Option<(Real, Real)>,
     timed: Option<ContactQuery<'_>>,
@@ -369,14 +434,8 @@ pub(super) fn process_pair(
             ContactRange::PredictedSupport
         } else if let Some(dt) = horizon {
             ContactRange::Projected(dt)
-        } else if had_any_active_contact
-            && !changed
-            && rigid.pending.is_none()
-            // 追踪目标会持续把同一承压面压回去。仅在直接驱动期间延续该对，松手后保留独立再撞。
-            && (!matches!(timed, Some(ContactQuery::Impact(..)))
-                || (restitution == 0. && [rb1, rb2].into_iter().flatten().any(|b| b.driven)))
-        {
-            ContactRange::Timed(retention)
+        } else if had_any_active_contact && !changed && rigid.pending.is_none() {
+            ContactRange::Timed(retention.distance(bodies, [rb_handle1, rb_handle2], restitution))
         } else {
             ContactRange::Timed(0.)
         };

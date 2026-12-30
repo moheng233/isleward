@@ -1,7 +1,7 @@
 // Adapted by Isleward from Rapier b0f27467, src/geometry/narrow_phase/contacts.rs (Apache-2.0, see LICENSE-RAPIER).
 use super::pair_update::{
     self, OUTCOME_CLEARED_IN_GRAPH, OUTCOME_FULL, OUTCOME_FULL_COMPOSITE,
-    OUTCOME_RECYCLED_REQUALIFIED, PairTransition,
+    OUTCOME_RECYCLED_REQUALIFIED, PairTransition, Retention,
 };
 use super::solver_graph::GraphEdits;
 use super::{
@@ -46,6 +46,15 @@ impl NarrowPhase {
             Some(ContactQuery::Impact(selection, due)) => Some((selection, due)),
             _ => None,
         };
+        let retention = match impact {
+            Some((_, due)) => Retention::impact(
+                retention,
+                contact_arc,
+                bodies,
+                due.hits.iter().map(|hit| hit.bodies),
+            ),
+            None => Retention::Step(retention),
+        };
         let mut visited = std::collections::HashSet::new();
         if impact.is_none() {
             collect_pairs_to_update(
@@ -86,7 +95,7 @@ impl NarrowPhase {
             let epoch = islands.active_set_epoch;
             self.update_batch(
                 prediction_distance,
-                retention,
+                &retention,
                 timed.is_none().then_some(dt),
                 (timed.is_some() && impact.is_none()).then_some((dt, contact_arc)),
                 timed,
@@ -170,7 +179,7 @@ impl NarrowPhase {
     fn update_batch(
         &mut self,
         prediction_distance: Real,
-        retention: Real,
+        retention: &Retention,
         horizon: Option<Real>,
         support: Option<(Real, Real)>,
         timed: Option<ContactQuery<'_>>,

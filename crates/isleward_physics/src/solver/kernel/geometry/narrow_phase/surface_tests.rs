@@ -17,6 +17,48 @@ use glam::DVec3;
 use std::sync::Mutex;
 
 #[test]
+fn driven_face_requires_both_impact_anchors_a_matching_normal_and_area() {
+    use super::surface::matches_face;
+    use crate::{Pose, geometry::contact::Witness};
+    let pose = Pose {
+        translation: DVec3::Z,
+        rotation: glam::DQuat::from_rotation_x(0.01),
+    };
+    let raw = [DVec3::ZERO, DVec3::X, DVec3::Y].map(|offset| {
+        let p = 0.5 * DVec3::Z + offset;
+        let gap = offset.y * 0.01;
+        Witness {
+            local: [p, pose.local(p + gap * DVec3::Z)],
+            gap,
+            n_a: DVec3::Z,
+            feature: [None; 2],
+        }
+    });
+    let hit = raw[0];
+    assert!(matches_face(&raw, hit, false, pose));
+    let mut reversed = hit;
+    reversed.local.swap(0, 1);
+    reversed.n_a = pose.rotation.conjugate() * -hit.n_a;
+    assert!(matches_face(&raw, reversed, true, pose));
+    for i in 0..2 {
+        let mut wrong = hit;
+        wrong.local[i].x += 0.001;
+        assert!(!matches_face(&raw, wrong, false, pose));
+    }
+    assert!(!matches_face(
+        &raw,
+        Witness {
+            n_a: DVec3::Y,
+            ..hit
+        },
+        false,
+        pose
+    ));
+    assert!(!matches_face(&raw, raw[2], false, pose));
+    assert!(!matches_face(&[hit, raw[1], raw[1]], hit, false, pose));
+}
+
+#[test]
 fn a_driven_hit_can_retain_only_the_receivers_fixed_support() {
     use super::pair_update::Retention;
     use crate::solver::kernel::RigidBodyType;

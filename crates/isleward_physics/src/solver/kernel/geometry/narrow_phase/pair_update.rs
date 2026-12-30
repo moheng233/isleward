@@ -157,17 +157,18 @@ pub(super) fn process_pair(
     // Contact recycling: if the relative pose barely moved since the
     // last full update, skip contact determination entirely. Must run before the
     // `has_any_active_contact` walk below (whose result recycling cannot change).
-    let arrived = if let Some(ContactQuery::Impact(_, due)) = timed {
+    let arrival = if let Some(ContactQuery::Impact(_, due)) = timed {
         let mut key = [pair.collider1, pair.collider2].map(|h| h.into_raw_parts());
         key.sort_unstable();
         due.hits
             .binary_search_by_key(&key, |hit| hit.colliders.map(|h| h.into_raw_parts()))
-            .is_ok()
+            .ok()
+            .map(|i| &due.hits[i])
     } else {
-        false
+        None
     };
     if contact_recycle_distance > 0.0
-        && !arrived
+        && arrival.is_none()
         && support.is_none()
         && surface::is_current(&pair.contacts, [co1, co2])
         && let Some(state) = pair.contacts.recycle_state.as_ref()
@@ -415,12 +416,18 @@ pub(super) fn process_pair(
         let dominance1 = rb1.map(|rb| rb.dominance).unwrap_or(zero);
         let dominance2 = rb2.map(|rb| rb.dominance).unwrap_or(zero);
 
-        let surface = Surface::for_pair(
+        let retained = if had_any_active_contact && !changed && rigid.pending.is_none() {
+            retention.distance(bodies, [rb_handle1, rb_handle2], restitution)
+        } else {
+            0.
+        };
+        let (surface, driven_face) = Surface::for_pair(
             [rb1, rb2],
             [co1, co2],
             hooks,
             rigid.manifolds.as_slice(),
-            arrived,
+            arrival,
+            retained > 0.,
             scratch,
         );
         let derived = surface.is_some();
@@ -434,10 +441,10 @@ pub(super) fn process_pair(
             ContactRange::PredictedSupport
         } else if let Some(dt) = horizon {
             ContactRange::Projected(dt)
-        } else if had_any_active_contact && !changed && rigid.pending.is_none() {
-            ContactRange::Timed(retention.distance(bodies, [rb_handle1, rb_handle2], restitution))
+        } else if driven_face {
+            ContactRange::Timed(prediction_distance.max(retained))
         } else {
-            ContactRange::Timed(0.)
+            ContactRange::Timed(retained)
         };
         let switched = derived != rigid.derived.is_some();
         if switched {

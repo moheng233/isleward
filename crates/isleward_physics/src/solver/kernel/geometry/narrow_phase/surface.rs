@@ -11,7 +11,7 @@ use crate::{
     precision::RIGID_CONTACT_M,
     solver::{
         kernel::{
-            dynamics::RigidBody,
+            dynamics::{RigidBody, ccd::ccd_solver::SweepHit},
             geometry::{
                 Collider, ColliderChanges, Contact, ContactManifold, SolverContact,
                 contact_pair::{NEW_CONTACT_BIT, RigidPairContacts},
@@ -403,19 +403,51 @@ pub(super) struct Surface<'a> {
     colliders: [&'a Collider; 2],
 }
 
+pub(super) fn matches_face(
+    raw: &[Witness],
+    mut hit: Witness,
+    reversed: bool,
+    b_in_a: Pose,
+) -> bool {
+    if reversed {
+        hit.local.swap(0, 1);
+        hit.n_a = -(b_in_a.rotation * hit.n_a);
+    }
+    let Some(origin) = raw.iter().find(|w| {
+        w.gap <= RIGID_CONTACT_M
+            && w.n_a.dot(hit.n_a) >= 1. - 128. * f64::EPSILON
+            && (0..2).all(|i| w.local[i].distance(hit.local[i]) <= RIGID_CONTACT_M)
+    }) else {
+        return false;
+    };
+    let mut offsets = raw.iter().map(|w| w.local[0] - origin.local[0]);
+    let Some(edge) = offsets.find(|v| v.length() > RIGID_CONTACT_M) else {
+        return false;
+    };
+    let tolerance = RIGID_CONTACT_M * edge.length();
+    offsets.any(|v| edge.cross(v).length() > tolerance)
+}
+
 impl<'a> Surface<'a> {
     pub(super) fn for_pair(
-        [a, b]: [Option<&'a RigidBody>; 2],
+        bodies: [Option<&'a RigidBody>; 2],
         colliders: [&'a Collider; 2],
         hooks: &dyn PhysicsHooks,
         manifolds: &[ContactManifold],
-        arrived: bool,
+        arrival: Option<&SweepHit>,
+        retained: bool,
         scratch: &mut Scratch,
-    ) -> Option<Self> {
+    ) -> (Option<Self>, bool) {
         scratch.raw.clear();
-        let bodies = [a?, b?];
+        let [Some(a), Some(b)] = bodies else {
+            return (None, false);
+        };
+        let bodies = [a, b];
         let [left, right] = colliders;
-        let shapes = [left.geometry.as_ref()?, right.geometry.as_ref()?];
+        let [Some(first), Some(second)] = colliders.map(|c| c.geometry.as_ref()) else {
+            return (None, false);
+        };
+        let shapes = [first, second];
         let mask = if left.flags.filter_contacts || right.flags.filter_contacts {
             hooks.exclusion(bodies.map(|b| b.slot))
         } else {
@@ -425,6 +457,7 @@ impl<'a> Surface<'a> {
         let pair = PairView::new(shapes.map(|s| s.view()), poses, Response(0));
         let mut native = false;
         let mut refresh_raw = false;
+        let mut driven_face = false;
         if mask.is_none()
             && let [Some(left), Some(right)] = shapes.map(|s| s.single_box())
             && let [m] = manifolds
@@ -432,7 +465,7 @@ impl<'a> Surface<'a> {
             let leaves = [left, right];
             Self::append_raw(&mut scratch.raw, leaves, m, 0..m.points.len());
             // 旧切向锚仍可被 Parry 复用，但整片正隙不能代表 CCD 刚确认的到达。
-            refresh_raw = arrived && {
+            refresh_raw = arrival.is_some() && {
                 let skin = colliders[0].contact_skin() + colliders[1].contact_skin();
                 let roundoff = contact_roundoff(poses.map(|p| p.translation), leaves);
                 !scratch.raw.iter().any(|p| p.gap - skin <= roundoff)
@@ -444,12 +477,26 @@ impl<'a> Surface<'a> {
                     .all(|p| (p.dist - depth).abs() <= RIGID_CONTACT_M)
                     && distinct_contacts(m, &mut [0; MAX_MANIFOLD_POINTS], |_| true).is_none()
             };
+            // 抓持使已承压箱体绕先撞上的棱转动。只在双锚与法向均吻合时保留该面的其余支点。
+            driven_face = retained
+                && !refresh_raw
+                && !split_face
+                && arrival.is_some_and(|hit| {
+                    bodies.iter().all(|b| b.is_dynamic())
+                        && bodies.iter().any(|b| b.driven)
+                        && matches_face(
+                            &scratch.raw,
+                            hit.site.point,
+                            colliders[0].parent() == Some(hit.bodies[1]),
+                            pair.b_in_a,
+                        )
+                });
             if !refresh_raw
                 && !split_face
-                && !convex::requires_motion(leaves, pair.b_in_a, &scratch.raw)
+                && (driven_face || !convex::requires_motion(leaves, pair.b_in_a, &scratch.raw))
             {
                 if !shapes.iter().any(|s| s.needs_boundary()) {
-                    return None;
+                    return (None, driven_face);
                 }
                 scratch.next.clear();
                 scratch
@@ -458,14 +505,15 @@ impl<'a> Surface<'a> {
                 native = scratch.next.len() == m.points.len();
             }
         }
-        Some(Self {
+        let surface = Self {
             native,
             refresh_raw,
             pair,
             mask,
             bodies,
             colliders,
-        })
+        };
+        (Some(surface), native && driven_face)
     }
 
     fn append_raw(

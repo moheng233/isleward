@@ -677,9 +677,12 @@ pub(crate) fn requires_motion(leaves: [&Collider; 2], b_in_a: Pose, raw: &[Witne
     }
     let Some(n) = normal(raw) else { return true };
     let gap = pair.gap(n);
-    // 倾斜入射面的各锚点深度不同，不能用最深支撑点替代整片流形。
+    // 近共面的旧锚点未通过整片校验时重建外边界。明显倾斜的面仍需保留逐点深度。
     if raw.len() < 3
         || gap.abs() <= pair.tol
+        || raw
+            .iter()
+            .all(|p| (p.gap - gap).abs() <= crate::precision::RIGID_CONTACT_M)
         || pair
             .face_axes()
             .any(|m| pair.gap(m) > gap.max(0.) + pair.tol)

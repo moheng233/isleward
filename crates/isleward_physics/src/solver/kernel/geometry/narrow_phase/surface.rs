@@ -15,7 +15,7 @@ use crate::{
             geometry::{
                 Collider, ColliderChanges, Contact, ContactManifold, SolverContact,
                 contact_pair::{NEW_CONTACT_BIT, RigidPairContacts},
-                manifold_reduction::reduce_manifold_naive,
+                manifold_reduction::{distinct_contacts, reduce_manifold_naive},
                 persistence::{Publication, Seed, SolvedSite, centered_key, plain_key, transfer},
             },
             math::{MAX_MANIFOLD_POINTS, Pose as ShapePose, Vector},
@@ -437,7 +437,17 @@ impl<'a> Surface<'a> {
                 let roundoff = contact_roundoff(poses.map(|p| p.translation), leaves);
                 !scratch.raw.iter().any(|p| p.gap - skin <= roundoff)
             };
-            if !refresh_raw && !convex::requires_motion(leaves, pair.b_in_a, &scratch.raw) {
+            let split_face = m.points.len() > MAX_MANIFOLD_POINTS && {
+                let depth = m.points[0].dist;
+                m.points
+                    .iter()
+                    .all(|p| (p.dist - depth).abs() <= RIGID_CONTACT_M)
+                    && distinct_contacts(m, &mut [0; MAX_MANIFOLD_POINTS], |_| true).is_none()
+            };
+            if !refresh_raw
+                && !split_face
+                && !convex::requires_motion(leaves, pair.b_in_a, &scratch.raw)
+            {
                 if !shapes.iter().any(|s| s.needs_boundary()) {
                     return None;
                 }

@@ -6,6 +6,8 @@ mod diagnostics;
 mod helpers;
 mod init;
 mod joints;
+#[cfg(feature = "adaptive-merge")]
+mod merging;
 mod prediction;
 mod solve;
 mod support;

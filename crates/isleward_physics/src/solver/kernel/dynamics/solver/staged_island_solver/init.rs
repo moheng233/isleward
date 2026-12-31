@@ -46,6 +46,8 @@ impl StagedIslandSolver {
         let active = islands.island(island_id).bodies();
         let window = pass.as_ref().map(|p| p.window);
         let mut joint_samples = JointSamples::default();
+        #[cfg(feature = "adaptive-merge")]
+        let mut remaining = None;
         if let Some(p) = pass.as_deref_mut() {
             p.affected.clear();
             p.freeze(graph, store, impulse_joints, joint_indices);
@@ -59,6 +61,24 @@ impl StagedIslandSolver {
                 }
                 p.projection.clear();
             } else {
+                #[cfg(feature = "adaptive-merge")]
+                if joint_indices.is_empty()
+                    && active.len() >= 2
+                    && base_params.num_solver_iterations == 1
+                    && islands.solve_groups.iter().all(|g| g.extra_iters == 0)
+                    && p.window.external_dt > 0.
+                    && !p.rows.is_empty()
+                    && self.assembly.prepare(active, bodies, store, p, base_params)
+                {
+                    if self.assembly.complete() {
+                        self.diagnostics
+                            .balanced_free(active, bodies, p.window.external_dt);
+                        self.assembly
+                            .commit(active, bodies, store, p, &mut self.diagnostics);
+                        return;
+                    }
+                    remaining = Some(self.assembly.separate(store, graph, p));
+                }
                 let (keys, values) = p.prepare_joint_free(active, bodies);
                 joint_samples = JointSamples {
                     slots: keys,
@@ -66,6 +86,8 @@ impl StagedIslandSolver {
                 };
             }
         }
+        #[cfg(feature = "adaptive-merge")]
+        let graph = remaining.as_ref().unwrap_or(graph);
         let skipped = self.run_groups(
             num_workers,
             island_id,
@@ -85,6 +107,12 @@ impl StagedIslandSolver {
         if let Some(pass) = pass {
             pass.skipped_iterations = skipped;
             pass.reused_contact_chunks = self.deltas.iter().map(|d| d.reused).sum();
+            #[cfg(feature = "adaptive-merge")]
+            if let Some(g) = remaining {
+                self.assembly.restore(g, pass);
+                self.assembly
+                    .commit(active, bodies, store, pass, &mut self.diagnostics);
+            }
         }
     }
 

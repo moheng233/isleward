@@ -60,6 +60,8 @@ pub struct PassStats {
     pub repeated_passes: usize,
     pub skipped_iterations: usize,
     pub reused_contact_chunks: usize,
+    #[cfg(feature = "adaptive-merge")]
+    pub merged_bodies: usize,
     pub body_steps: usize,
     pub contact_rows: usize,
     pub max_normal_error_mps: f64,

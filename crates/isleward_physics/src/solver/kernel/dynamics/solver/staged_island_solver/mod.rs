@@ -4,6 +4,8 @@ mod diagnostics;
 mod helpers;
 mod init;
 mod joints;
+#[cfg(feature = "adaptive-merge")]
+mod merging;
 mod prediction;
 mod solve;
 mod support;
@@ -193,6 +195,8 @@ struct SharedCtx<'a> {
 unsafe impl Sync for SharedCtx<'_> {}
 
 pub(crate) struct StagedIslandSolver {
+    #[cfg(feature = "adaptive-merge")]
+    assembly: merging::Assembly,
     pub contact_constraints: ContactConstraintsSet,
     pub joint_constraints: JointConstraintsSet,
     pub diagnostics: diagnostics::Diagnostics,
@@ -234,6 +238,8 @@ pub(crate) struct StagedIslandSolver {
 impl StagedIslandSolver {
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "adaptive-merge")]
+            assembly: merging::Assembly::default(),
             contact_constraints: ContactConstraintsSet::new(),
             joint_constraints: JointConstraintsSet::new(),
             diagnostics: diagnostics::Diagnostics::default(),

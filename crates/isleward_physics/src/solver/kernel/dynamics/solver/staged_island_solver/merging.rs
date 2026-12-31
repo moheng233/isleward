@@ -1,1 +1,405 @@
 mod load;
+
+use super::{ContactRef, ManifoldStore, RigidBodyHandle, diagnostics::Diagnostics};
+use crate::precision::{CONTACT_BAND_M, RIGID_CONTACT_M};
+use crate::solver::kernel::{
+    dynamics::{
+        RigidBodySet,
+        solver::{
+            contact_constraint::compute_tangent_contact_directions,
+            solver_contact_graph::SolverContactGraph,
+        },
+    },
+    geometry::SolverFlags,
+    math::Vector,
+    pipeline::toi::{SolvedPass, SolvedRow},
+};
+use load::Wrench;
+
+#[derive(Clone, Copy)]
+struct Face {
+    start: usize,
+    count: usize,
+    side: usize,
+    parent: Option<usize>,
+}
+
+#[derive(Default, Clone)]
+struct Node {
+    root: usize,
+    size: usize,
+    rejected: bool,
+    platform: Option<Vector>,
+    face: Option<Face>,
+    children: usize,
+    load: Wrench,
+}
+
+pub(super) struct Assembly {
+    nodes: Vec<Node>,
+    leaves: Vec<usize>,
+    all: Vec<SolvedRow>,
+    impulses: Vec<Vector>,
+    arms: Vec<Vector>,
+    pub graph: SolverContactGraph,
+}
+
+impl Default for Assembly {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            leaves: Vec::new(),
+            all: Vec::new(),
+            impulses: Vec::new(),
+            arms: Vec::new(),
+            graph: SolverContactGraph::new(),
+        }
+    }
+}
+
+fn reference(r: SolvedRow) -> ContactRef {
+    ContactRef {
+        edge: r.edge as u32,
+        manifold: r.ordinal as u32,
+    }
+}
+
+fn root(nodes: &mut [Node], mut i: usize) -> usize {
+    while nodes[i].root != i {
+        nodes[i].root = nodes[nodes[i].root].root;
+        i = nodes[i].root;
+    }
+    i
+}
+
+fn dynamic(slots: [u32; 2], nodes: &[Node]) -> [Option<usize>; 2] {
+    slots.map(|s| (s != u32::MAX && nodes[s as usize].size > 0).then_some(s as usize))
+}
+
+impl Assembly {
+    fn connect(
+        &mut self,
+        active: &[RigidBodyHandle],
+        bodies: &RigidBodySet,
+        store: &ManifoldStore,
+        rows: &[SolvedRow],
+    ) {
+        self.nodes.clear();
+        self.nodes
+            .extend(active.iter().enumerate().map(|(i, &id)| Node {
+                root: i,
+                size: usize::from(bodies[id].is_dynamic()),
+                ..Node::default()
+            }));
+        for r in rows.iter().filter(|r| r.row == 0) {
+            let d = &store.get(reference(*r)).data;
+            let [Some(a), Some(b)] = dynamic(d.solver_body_ids, &self.nodes) else {
+                continue;
+            };
+            let mut a = root(&mut self.nodes, a);
+            let mut b = root(&mut self.nodes, b);
+            if a == b {
+                continue;
+            }
+            if self.nodes[a].size < self.nodes[b].size {
+                std::mem::swap(&mut a, &mut b);
+            }
+            self.nodes[b].root = a;
+            self.nodes[a].size += self.nodes[b].size;
+        }
+        for (i, &id) in active.iter().enumerate() {
+            let rb = &bodies[id];
+            if !rb.is_dynamic() {
+                continue;
+            }
+            let set = root(&mut self.nodes, i);
+            self.nodes[i].root = set;
+            let im = rb.mprops.effective_inv_mass;
+            self.nodes[set].rejected |= self.nodes[set].size < 2
+                || rb.driven
+                || rb.is_sleeping()
+                || rb.angvel() != Vector::ZERO
+                || rb.forces.torque != Vector::ZERO
+                || rb.damping != Default::default()
+                || im.x <= 0.
+                || im != Vector::splat(im.x);
+        }
+    }
+
+    fn boundary(&mut self, bodies: &RigidBodySet, store: &ManifoldStore, row: SolvedRow) {
+        let m = store.get(reference(row));
+        let d = &m.data;
+        let ends = dynamic(d.solver_body_ids, &self.nodes);
+        let i = ends[0].or(ends[1]).unwrap();
+        let index = self.nodes[i].root;
+        let set = &mut self.nodes[index];
+        if set.rejected {
+            return;
+        }
+        if d.restitution != 0.
+            || d.solver_flags.contains(SolverFlags::DRIVEN_CONTACT)
+            || d.solver_contacts.iter().any(|c| {
+                if c.tangent_velocity != Vector::ZERO || !c.dist.is_finite() {
+                    return true;
+                }
+                if c.dist >= -CONTACT_BAND_M {
+                    return false;
+                }
+                // 与窄相同量级的坐标舍入，只用于辨认恰处在容差边界的点。
+                let scale = |id: Option<RigidBodyHandle>, anchor: Vector| {
+                    let origin = id.map_or(Vector::ZERO, |h| bodies[h].pos.position.translation);
+                    (origin.abs() + anchor.abs()).max_element()
+                };
+                let size = scale(d.rigid_body1, c.anchor1) + scale(d.rigid_body2, c.anchor2);
+                -c.dist - CONTACT_BAND_M > (size * 64. * f64::EPSILON).min(RIGID_CONTACT_M)
+            })
+        {
+            set.rejected = true;
+            return;
+        }
+        if ends.iter().all(Option::is_some) {
+            set.rejected |= d.relative_dominance != 0;
+            return;
+        }
+        let boundary = if ends[0].is_none() {
+            d.rigid_body1
+        } else {
+            d.rigid_body2
+        };
+        let mut velocity = Vector::ZERO;
+        if let Some(id) = boundary {
+            let rb = &bodies[id];
+            set.rejected |= rb.is_dynamic() || rb.angvel() != Vector::ZERO;
+            velocity = rb.linvel();
+        }
+        set.rejected |= *set.platform.get_or_insert(velocity) != velocity;
+    }
+
+    fn supports(&mut self, store: &ManifoldStore, rows: &[SolvedRow]) {
+        for (start, &r) in rows.iter().enumerate().filter(|(_, r)| r.row == 0) {
+            let m = store.get(reference(r));
+            let d = &m.data;
+            let ends = dynamic(d.solver_body_ids, &self.nodes);
+            let set = self.nodes[ends[0].or(ends[1]).unwrap()].root;
+            if self.nodes[set].rejected
+                || d.solver_contacts.len() < 3
+                || d.solver_flags.contains(SolverFlags::PREDICTED_SUPPORT)
+                || d.solver_contacts.iter().any(|c| c.dist > RIGID_CONTACT_M)
+            {
+                continue;
+            }
+            for side in 0..2 {
+                let Some(i) = ends[side] else { continue };
+                let force = self.nodes[i].load.linear;
+                let axis = if side == 0 { -d.normal } else { d.normal };
+                let n = axis.dot(force);
+                if n <= 0. || (force - axis * n).length_squared() > (n * d.friction).powi(2) {
+                    continue;
+                }
+                // 跨列棱边也能给出四点流形，但若所有力臂产生同向力矩，它不能单独承托本体。
+                let mut min = Vector::splat(f64::INFINITY);
+                let mut max = Vector::splat(f64::NEG_INFINITY);
+                for row in &rows[start..start + d.solver_contacts.len()] {
+                    let p = &m.points[row.point as usize].data;
+                    let moment = [p.solver_dp1, p.solver_dp2][side].cross(force);
+                    min = min.min(moment);
+                    max = max.max(moment);
+                }
+                if min.cmpgt(Vector::ZERO).any() || max.cmplt(Vector::ZERO).any() {
+                    continue;
+                }
+                if self.nodes[i].face.is_some() {
+                    self.nodes[set].rejected = true;
+                    break;
+                }
+                let parent = ends[1 - side];
+                self.nodes[i].face = Some(Face {
+                    start,
+                    count: d.solver_contacts.len(),
+                    side,
+                    parent,
+                });
+                if let Some(j) = parent {
+                    self.nodes[j].children += 1;
+                }
+            }
+        }
+    }
+
+    fn balance(&mut self, store: &ManifoldStore, rows: &[SolvedRow]) {
+        self.impulses.clear();
+        self.impulses.resize(rows.len(), Vector::ZERO);
+        self.leaves.clear();
+        for i in 0..self.nodes.len() {
+            let node = &self.nodes[i];
+            if node.size == 0 {
+                continue;
+            }
+            if node.face.is_none() {
+                let set = node.root;
+                self.nodes[set].rejected = true;
+            } else if node.children == 0 {
+                self.leaves.push(i);
+            }
+        }
+        while let Some(i) = self.leaves.pop() {
+            let set = self.nodes[i].root;
+            if self.nodes[set].rejected {
+                continue;
+            }
+            let face = self.nodes[i].face.unwrap();
+            let m = store.get(reference(rows[face.start]));
+            let range = face.start..face.start + face.count;
+            let arms = |r: &SolvedRow| {
+                let p = &m.points[r.point as usize].data;
+                [p.solver_dp1, p.solver_dp2]
+            };
+            self.arms.clear();
+            self.arms
+                .extend(rows[range.clone()].iter().map(|r| arms(r)[face.side]));
+            let sign = if face.side == 0 { 1. } else { -1. };
+            let out = &mut self.impulses[range.clone()];
+            if !self.nodes[i].load.distribute(
+                -sign * m.data.normal,
+                m.data.friction,
+                &self.arms,
+                out,
+            ) {
+                self.nodes[set].rejected = true;
+                continue;
+            }
+            for (r, f) in rows[range].iter().zip(out) {
+                if let Some(j) = face.parent {
+                    self.nodes[j].load.add(arms(r)[1 - face.side], *f);
+                }
+                *f *= sign;
+            }
+            if let Some(j) = face.parent {
+                self.nodes[j].children -= 1;
+                if self.nodes[j].children == 0 {
+                    self.leaves.push(j);
+                }
+            }
+        }
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].children != 0 {
+                let set = self.nodes[i].root;
+                self.nodes[set].rejected = true;
+            }
+        }
+    }
+
+    fn accepts(&self, store: &ManifoldStore, id: ContactRef) -> bool {
+        let ends = dynamic(store.get(id).data.solver_body_ids, &self.nodes);
+        !self.nodes[self.nodes[ends[0].or(ends[1]).unwrap()].root].rejected
+    }
+
+    pub fn prepare(
+        &mut self,
+        active: &[RigidBodyHandle],
+        bodies: &RigidBodySet,
+        store: &ManifoldStore,
+        graph: &SolverContactGraph,
+        pass: &mut SolvedPass,
+        max_speed: f64,
+    ) -> bool {
+        self.connect(active, bodies, store, &pass.rows);
+        if !self.nodes.iter().any(|n| n.size >= 2 && !n.rejected) {
+            return false;
+        }
+        for &r in pass.rows.iter().filter(|r| r.row == 0) {
+            self.boundary(bodies, store, r);
+        }
+        for (i, &id) in active.iter().enumerate() {
+            let set = self.nodes[i].root;
+            if self.nodes[i].size == 0 || self.nodes[set].rejected {
+                continue;
+            }
+            let Some(v) = self.nodes[set].platform else {
+                self.nodes[set].rejected = true;
+                continue;
+            };
+            let rb = &bodies[id];
+            if rb.linvel() != v || v.length() > max_speed {
+                self.nodes[set].rejected = true;
+                continue;
+            }
+            self.nodes[i].load.linear = -rb.forces.force * pass.window.external_dt;
+        }
+        self.supports(store, &pass.rows);
+        self.balance(store, &pass.rows);
+        pass.merged_bodies = self
+            .nodes
+            .iter()
+            .filter(|n| n.size != 0 && !self.nodes[n.root].rejected)
+            .count();
+        if pass.merged_bodies == 0 {
+            return false;
+        }
+        self.graph.refill(&[]);
+        for (color, ids) in graph.buckets() {
+            for &id in ids {
+                if !self.accepts(store, id) {
+                    self.graph.insert(color, id);
+                }
+            }
+        }
+        std::mem::swap(&mut self.all, &mut pass.rows);
+        pass.rows.clear();
+        pass.rows.extend(
+            self.all
+                .iter()
+                .copied()
+                .filter(|&r| !self.accepts(store, reference(r))),
+        );
+        true
+    }
+
+    pub fn commit(
+        &mut self,
+        active: &[RigidBodyHandle],
+        bodies: &mut RigidBodySet,
+        store: &ManifoldStore,
+        pass: &mut SolvedPass,
+        diagnostics: &mut Diagnostics,
+    ) {
+        std::mem::swap(&mut self.all, &mut pass.rows);
+        for (i, node) in self.nodes.iter().enumerate() {
+            let set = &self.nodes[node.root];
+            if node.size == 0 || set.rejected {
+                continue;
+            }
+            let rb = bodies.index_mut_internal(active[i]);
+            rb.vels.linvel = set.platform.unwrap();
+            rb.vels.angvel = Vector::ZERO;
+            rb.ccd_vels = rb.vels;
+            rb.drift_supported = false;
+            rb.drift_excluded = false;
+            diagnostics.balanced(i, active.len());
+        }
+        for (&r, &force) in pass.rows.iter().zip(&self.impulses) {
+            if !self.accepts(store, reference(r)) {
+                continue;
+            }
+            // SAFETY: 聚合行已从两种后端的求解输入移除，所有工作线程已返回。
+            let m = unsafe { store.get_mut(reference(r)) };
+            let axis = -m.data.normal;
+            let [t, b] =
+                compute_tangent_contact_directions::<f64>(&axis, &Vector::ZERO, &Vector::ZERO);
+            let data = &mut m.points[r.point as usize].data;
+            data.impulse = force.dot(axis);
+            data.loaded = data.impulse > 0.;
+            data.tangent_impulse.x = force.dot(t);
+            data.tangent_impulse.y = force.dot(b);
+            data.warmstart_impulse = data.impulse;
+            data.warmstart_tangent_impulse = data.tangent_impulse;
+            data.warmstart_tangent_world = force - data.impulse * axis;
+            #[cfg(feature = "avbd")]
+            {
+                data.memory = Default::default();
+            }
+            diagnostics.block_seed(r, 0., Vector::ZERO);
+        }
+        diagnostics.finish();
+    }
+}

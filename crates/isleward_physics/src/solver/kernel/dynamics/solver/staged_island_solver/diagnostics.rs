@@ -73,7 +73,18 @@ impl Diagnostics {
         }
     }
 
-    #[cfg(feature = "avbd")]
+    #[cfg(feature = "adaptive-merge")]
+    pub(super) fn balanced(&mut self, slot: usize, count: usize) {
+        if self.convergence {
+            self.sweep.resize(count, Sweep::Missing);
+            self.sweep[slot] = Sweep::Delta(Vector::ZERO, Vector::ZERO);
+            if self.rounds.iter().all(|r| matches!(r, Rounds::NoContacts)) {
+                self.rounds.push(Rounds::Observed(0, 1));
+            }
+        }
+    }
+
+    #[cfg(any(feature = "avbd", feature = "adaptive-merge"))]
     pub(super) fn block_seed(
         &mut self,
         r: crate::solver::kernel::pipeline::toi::SolvedRow,

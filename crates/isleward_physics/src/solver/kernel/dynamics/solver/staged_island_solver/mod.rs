@@ -197,6 +197,8 @@ struct SharedCtx<'a> {
 unsafe impl Sync for SharedCtx<'_> {}
 
 pub(crate) struct StagedIslandSolver {
+    #[cfg(feature = "adaptive-merge")]
+    assembly: merging::Assembly,
     #[cfg(feature = "avbd")]
     avbd: avbd::Session,
     pub contact_constraints: ContactConstraintsSet,
@@ -240,6 +242,8 @@ pub(crate) struct StagedIslandSolver {
 impl StagedIslandSolver {
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "adaptive-merge")]
+            assembly: merging::Assembly::default(),
             #[cfg(feature = "avbd")]
             avbd: avbd::Session::default(),
             contact_constraints: ContactConstraintsSet::new(),

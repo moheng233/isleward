@@ -1,4 +1,4 @@
-use crate::precision::{CONTACT_BAND_M, RIGID_CONTACT_M};
+use crate::precision::{CONTACT_BAND_M, RIGID_CONTACT_M, STICK_SPEED_MPS};
 use crate::solver::kernel::dynamics::RigidBody;
 use crate::solver::kernel::geometry::{
     ContactManifold, SolverContact, SolverFlags, contact_pair::FrictionAnchor,
@@ -12,7 +12,6 @@ pub(super) mod patch;
 #[cfg(test)]
 mod tests;
 
-const CAPTURE_SPEED: Real = 0.01;
 const MAX_SLIP: Real = 0.001;
 const CORRECTION: Real = 0.5;
 const MAX_SUPPORT_SLOPE: Real = 0.75;
@@ -86,7 +85,7 @@ pub(super) fn update(
         for row in rows {
             let p = point(row);
             let velocity = a.velocity_at_point(p) - b.velocity_at_point(p);
-            if tangent(velocity).length_squared() > CAPTURE_SPEED.powi(2) {
+            if tangent(velocity).length_squared() > STICK_SPEED_MPS.powi(2) {
                 return None;
             }
         }

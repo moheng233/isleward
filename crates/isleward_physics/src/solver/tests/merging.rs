@@ -63,6 +63,69 @@ fn moving_stack_balances_each_body_at_original_application_points() {
 }
 
 #[test]
+fn accelerating_platform_supplies_the_tangential_impulse_of_the_whole_stack() {
+    let mut bodies = stack(DVec3::X);
+    let mut broad = BroadPhase::default();
+    let mut solver = SmallSteps::default();
+    for step in 0..10 {
+        let dv = if step == 0 { 0. } else { 0.0025 };
+        bodies[0].linear.x += dv;
+        solver.step(&mut broad, &mut bodies, DT).unwrap();
+        assert_eq!(solver.stats().kicks.merged_bodies, 8);
+        assert_eq!(bodies[2].linear, bodies[0].linear);
+        for (parent, mass) in [(1, 30.), (2, 10.)] {
+            let j: DVec3 = solver
+                .impulses()
+                .iter()
+                .filter(|c| c.first == parent)
+                .map(|c| c.normal * c.normal_impulse + c.friction_impulse)
+                .sum();
+            let expected = mass * DVec3::new(dv, 0., 9.81 * DT);
+            assert!(j.distance(expected) < 1e-12, "{step} {parent} {j:?}");
+        }
+    }
+}
+
+#[test]
+fn free_base_and_payload_share_thrust_until_the_base_falls_away() {
+    let mut bodies = stack(DVec3::X);
+    bodies.remove(0);
+    bodies[0].gravity.z = 7.905;
+    let mut broad = BroadPhase::default();
+    let mut solver = SmallSteps::default();
+    for tick in 1..=10 {
+        solver.step(&mut broad, &mut bodies, DT).unwrap();
+        assert_eq!(solver.stats().kicks.merged_bodies, 8);
+        let load: f64 = solver.impulses().iter().map(|c| c.normal_impulse).sum();
+        assert!((load - 10. * (9.81 + 2.) * DT).abs() < 1e-12);
+        assert_eq!(bodies[0].linear, bodies[1].linear);
+        assert!((bodies[0].linear.z - 2. * tick as f64 * DT).abs() < 1e-12);
+    }
+    let vz = bodies[0].linear.z;
+    bodies[0].gravity.z = -15.;
+    solver.step(&mut broad, &mut bodies, DT).unwrap();
+    assert_eq!(solver.stats().kicks.merged_bodies, 0);
+    assert!((bodies[1].linear.z - vz + 9.81 * DT).abs() < 1e-10);
+    assert!((bodies[0].linear.z - vz + 15. * DT).abs() < 1e-10);
+}
+
+#[test]
+fn off_center_thrust_cannot_discard_the_base_torque() {
+    let mut bodies = stack(DVec3::ZERO);
+    bodies.remove(0);
+    bodies[0].gravity.z = 7.905;
+    bodies[1].pose.translation.x = 0.125;
+    let mut solver = SmallSteps::default();
+    solver
+        .step(&mut BroadPhase::default(), &mut bodies, DT)
+        .unwrap();
+    assert_eq!(solver.stats().kicks.merged_bodies, 0);
+    assert!(bodies[0].angular.y > 0.);
+    let p: DVec3 = bodies.iter().map(|b| b.mass.kg * b.linear).sum();
+    assert!(p.distance(30. * 2. * DT * DVec3::Z) < 1e-10);
+}
+
+#[test]
 fn withdrawal_stop_drive_and_excess_shear_release_before_solving() {
     for action in ["withdraw", "stop", "drive", "slide", "tip"] {
         let mut bodies = stack(2. * DVec3::X);

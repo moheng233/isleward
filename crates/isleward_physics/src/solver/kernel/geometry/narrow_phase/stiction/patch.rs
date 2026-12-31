@@ -77,7 +77,7 @@ pub(in super::super) fn update(
                     return None;
                 }
             } else if tangent(a.velocity_at_point(p) - b.velocity_at_point(p)).length_squared()
-                > CAPTURE_SPEED.powi(2)
+                > STICK_SPEED_MPS.powi(2)
             {
                 return None;
             }

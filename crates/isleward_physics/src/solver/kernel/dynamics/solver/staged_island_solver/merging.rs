@@ -1,7 +1,7 @@
 mod load;
 
 use super::{ContactRef, ManifoldStore, RigidBodyHandle, diagnostics::Diagnostics};
-use crate::precision::{CONTACT_BAND_M, RIGID_CONTACT_M};
+use crate::precision::{CONTACT_BAND_M, RIGID_CONTACT_M, STICK_SPEED_MPS};
 use crate::solver::kernel::{
     dynamics::{
         RigidBodySet,
@@ -30,6 +30,12 @@ struct Node {
     size: usize,
     rejected: bool,
     platform: Option<Vector>,
+    velocity: Vector,
+    force: Vector,
+    mass: f64,
+    base: Option<usize>,
+    force_scale: f64,
+    torque_scale: f64,
     face: Option<Face>,
     children: usize,
     load: Wrench,
@@ -115,14 +121,21 @@ impl Assembly {
             let set = root(&mut self.nodes, i);
             self.nodes[i].root = set;
             let im = rb.mprops.effective_inv_mass;
-            self.nodes[set].rejected |= self.nodes[set].size < 2
+            let group = &mut self.nodes[set];
+            group.rejected |= group.size < 2
                 || rb.driven
                 || rb.is_sleeping()
+                || rb.linvel() != bodies[active[set]].linvel()
                 || rb.angvel() != Vector::ZERO
                 || rb.forces.torque != Vector::ZERO
                 || rb.damping != Default::default()
                 || im.x <= 0.
                 || im != Vector::splat(im.x);
+            if !group.rejected {
+                group.velocity = rb.linvel();
+                group.mass += im.x.recip();
+                group.force += rb.forces.force;
+            }
         }
     }
 
@@ -172,7 +185,50 @@ impl Assembly {
             set.rejected |= rb.is_dynamic() || rb.angvel() != Vector::ZERO;
             velocity = rb.linvel();
         }
-        set.rejected |= *set.platform.get_or_insert(velocity) != velocity;
+        let delta = velocity - set.velocity;
+        set.rejected |= *set.platform.get_or_insert(velocity) != velocity
+            || delta.dot(d.normal) != 0.
+            || delta.length_squared() > STICK_SPEED_MPS.powi(2);
+    }
+
+    fn accelerate(
+        &mut self,
+        active: &[RigidBodyHandle],
+        bodies: &RigidBodySet,
+        dt: f64,
+        max_speed: f64,
+    ) {
+        for (i, group) in self.nodes.iter_mut().enumerate() {
+            if group.root != i || group.rejected || group.size == 0 {
+                continue;
+            }
+            group.velocity = group
+                .platform
+                .unwrap_or_else(|| group.velocity + group.force / group.mass * dt);
+            group.rejected = !group.velocity.is_finite() || group.velocity.length() > max_speed;
+        }
+        for (i, &id) in active.iter().enumerate() {
+            let set = self.nodes[i].root;
+            let group = &self.nodes[set];
+            if self.nodes[i].size == 0 || group.rejected {
+                continue;
+            }
+            let rb = &bodies[id];
+            let delta = match group.platform {
+                Some(v) => v - rb.linvel(),
+                None => group.force / group.mass * dt,
+            };
+            let required = delta / rb.mprops.effective_inv_mass.x - rb.forces.force * dt;
+            // 自由组里底座也受反力。先选受力最大的节点为根，最后逐项验算根部余量。
+            if group.platform.is_none()
+                && group.base.is_none_or(|j| {
+                    self.nodes[j].load.linear.length_squared() < required.length_squared()
+                })
+            {
+                self.nodes[set].base = Some(i);
+            }
+            self.nodes[i].load.linear = required;
+        }
     }
 
     fn supports(&mut self, store: &ManifoldStore, rows: &[SolvedRow]) {
@@ -190,6 +246,9 @@ impl Assembly {
             }
             for side in 0..2 {
                 let Some(i) = ends[side] else { continue };
+                if self.nodes[set].base == Some(i) {
+                    continue;
+                }
                 let force = self.nodes[i].load.linear;
                 let axis = if side == 0 { -d.normal } else { d.normal };
                 let n = axis.dot(force);
@@ -232,12 +291,12 @@ impl Assembly {
         self.leaves.clear();
         for i in 0..self.nodes.len() {
             let node = &self.nodes[i];
-            if node.size == 0 {
+            if node.size == 0 || self.nodes[node.root].rejected {
                 continue;
             }
             if node.face.is_none() {
                 let set = node.root;
-                self.nodes[set].rejected = true;
+                self.nodes[set].rejected = node.children == 0 || self.nodes[set].base != Some(i);
             } else if node.children == 0 {
                 self.leaves.push(i);
             }
@@ -270,13 +329,19 @@ impl Assembly {
             }
             for (r, f) in rows[range].iter().zip(out) {
                 if let Some(j) = face.parent {
-                    self.nodes[j].load.add(arms(r)[1 - face.side], *f);
+                    let arm = arms(r)[1 - face.side];
+                    self.nodes[j].load.add(arm, *f);
+                    if self.nodes[set].base == Some(j) {
+                        let size = f.length();
+                        self.nodes[set].force_scale += size;
+                        self.nodes[set].torque_scale += size * arm.length();
+                    }
                 }
                 *f *= sign;
             }
             if let Some(j) = face.parent {
                 self.nodes[j].children -= 1;
-                if self.nodes[j].children == 0 {
+                if self.nodes[j].children == 0 && self.nodes[j].face.is_some() {
                     self.leaves.push(j);
                 }
             }
@@ -285,6 +350,13 @@ impl Assembly {
             if self.nodes[i].children != 0 {
                 let set = self.nodes[i].root;
                 self.nodes[set].rejected = true;
+            }
+            if let Some(base) = self.nodes[i].base {
+                let residual = self.nodes[base].load;
+                let group = &mut self.nodes[i];
+                let eps = 128. * f64::EPSILON;
+                group.rejected |= residual.linear.length() > eps * group.force_scale
+                    || residual.angular.length() > eps * group.torque_scale;
             }
         }
     }
@@ -309,22 +381,7 @@ impl Assembly {
         for &r in pass.rows.iter().filter(|r| r.row == 0) {
             self.boundary(bodies, store, r);
         }
-        for (i, &id) in active.iter().enumerate() {
-            let set = self.nodes[i].root;
-            if self.nodes[i].size == 0 || self.nodes[set].rejected {
-                continue;
-            }
-            let Some(v) = self.nodes[set].platform else {
-                self.nodes[set].rejected = true;
-                continue;
-            };
-            let rb = &bodies[id];
-            if rb.linvel() != v || v.length() > max_speed {
-                self.nodes[set].rejected = true;
-                continue;
-            }
-            self.nodes[i].load.linear = -rb.forces.force * pass.window.external_dt;
-        }
+        self.accelerate(active, bodies, pass.window.external_dt, max_speed);
         self.supports(store, &pass.rows);
         self.balance(store, &pass.rows);
         pass.merged_bodies = self
@@ -385,7 +442,7 @@ impl Assembly {
                 continue;
             }
             let rb = bodies.index_mut_internal(active[i]);
-            rb.vels.linvel = set.platform.unwrap();
+            rb.vels.linvel = set.velocity;
             rb.vels.angvel = Vector::ZERO;
             rb.ccd_vels = rb.vels;
             rb.drift_supported = false;

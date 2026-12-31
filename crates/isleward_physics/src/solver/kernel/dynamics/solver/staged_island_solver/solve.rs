@@ -4,23 +4,34 @@ use crate::solver::kernel::math::Real;
 
 use super::{SharedCtx, claimed, stage_batch};
 
+#[derive(Clone, Copy)]
+pub(super) enum SweepMode {
+    Biased { warmstart_joints: bool },
+    RemoveBias { solved_dt: Real },
+    Unbiased,
+}
+
 pub(super) unsafe fn solve_pass(
     ctx: &SharedCtx,
     group_index: usize,
     worker_id: usize,
     mut stage: usize,
-    wo_bias: bool,
-    warmstart_joints: bool,
+    mode: SweepMode,
     params: &IntegrationParameters,
-    solved_dt: Real,
     supports: &mut super::support::Supports,
 ) -> usize {
     let group = &ctx.groups[group_index];
     let sync = ctx.sync;
+    let warmstart_joints = matches!(
+        mode,
+        SweepMode::Biased {
+            warmstart_joints: true
+        }
+    );
 
     // Optionally, friction can be solved only in the unbiased pass
     // ("no friction when applying bias"), unless there is no unbiased pass.
-    let solve_friction = wo_bias
+    let solve_friction = !matches!(mode, SweepMode::Biased { .. })
         || ctx.base_params.friction_in_bias_pass
         || ctx.base_params.num_internal_stabilization_iterations == 0;
 
@@ -31,7 +42,7 @@ pub(super) unsafe fn solve_pass(
         // overflow stage) touch bodies no other concurrent constraint touches.
         let rows = ctx.joint_rows[joint_id].clone();
         for c in unsafe { claimed(&ctx.joint_constraints[rows]) } {
-            if wo_bias {
+            if matches!(mode, SweepMode::RemoveBias { .. }) {
                 c.remove_bias_from_rhs();
             }
             if warmstart_joints {
@@ -46,7 +57,7 @@ pub(super) unsafe fn solve_pass(
         // values, so their duplicated scatter is value-identical).
         let rows = ctx.joint_chunk_rows[chunk_id].clone();
         for c in unsafe { claimed(&ctx.simd_constraints[rows]) } {
-            if wo_bias {
+            if matches!(mode, SweepMode::RemoveBias { .. }) {
                 c.remove_bias_from_rhs();
             }
             if warmstart_joints {
@@ -60,7 +71,7 @@ pub(super) unsafe fn solve_pass(
         let solver_bodies = &ctx.solver_bodies;
 
         let c = unsafe { &mut *ctx.coulomb_constraints[chunk_id].as_ptr() };
-        if wo_bias {
+        if let SweepMode::RemoveBias { solved_dt } = mode {
             let builder = unsafe { &*ctx.coulomb_builders[chunk_id].as_ptr() };
             builder.update_rhs_wo_bias(params, solved_dt, solver_bodies, c);
         }

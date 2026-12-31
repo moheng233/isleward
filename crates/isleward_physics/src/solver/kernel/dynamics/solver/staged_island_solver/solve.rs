@@ -2,13 +2,14 @@
 use crate::solver::kernel::dynamics::IntegrationParameters;
 use crate::solver::kernel::math::Real;
 
-use super::{SharedCtx, claimed, stage_batch};
+use super::{SharedCtx, claimed, delta::INTERVAL, stage_batch};
 
 #[derive(Clone, Copy)]
 pub(super) enum SweepMode {
     Biased { warmstart_joints: bool },
     RemoveBias { solved_dt: Real },
     Unbiased,
+    Incremental { round: usize },
 }
 
 pub(super) unsafe fn solve_pass(
@@ -75,7 +76,15 @@ pub(super) unsafe fn solve_pass(
             let builder = unsafe { &*ctx.coulomb_builders[chunk_id].as_ptr() };
             builder.update_rhs_wo_bias(params, solved_dt, solver_bodies, c);
         }
-        c.solve(solver_bodies, true, solve_friction);
+        if let SweepMode::Incremental { round } = mode
+            && round >= INTERVAL
+        {
+            // 与约束块共用同一独占声明，检查点由末尾的串行阶段发布。
+            let delta = unsafe { &mut *ctx.deltas[chunk_id].as_ptr() };
+            delta.project(c, solver_bodies, round.is_multiple_of(INTERVAL));
+        } else {
+            c.solve(solver_bodies, true, solve_friction);
+        }
     };
 
     // ALL joints (colored and overflow) solve BEFORE any contact in every pass: the last
@@ -153,6 +162,13 @@ pub(super) unsafe fn solve_pass(
             // 各色和溢出行已完成，只有本线程可以同时访问轻体两侧的冲量槽。
             let chunks = unsafe { claimed(&ctx.coulomb_constraints[group.chunks.clone()]) };
             supports.solve(chunks, &ctx.solver_bodies);
+            if matches!(mode, SweepMode::Incremental { round } if (round + 1).is_multiple_of(INTERVAL))
+            {
+                let deltas = unsafe { claimed(&ctx.deltas[group.chunks.clone()]) };
+                for (delta, c) in deltas.iter_mut().zip(chunks) {
+                    delta.capture(c, &ctx.solver_bodies);
+                }
+            }
         }
         sync.complete(stage, 1, 1);
     }

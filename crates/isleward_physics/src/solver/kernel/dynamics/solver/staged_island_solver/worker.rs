@@ -15,6 +15,7 @@ use crate::solver::kernel::math::Real;
 use crate::solver::kernel::pipeline::toi::Phase;
 use parry3d_f64::math::SIMD_WIDTH;
 
+use super::delta::INTERVAL;
 use super::diagnostics::{Rounds, warm_rows};
 use super::solve::{SweepMode, solve_pass};
 use super::{BODY_BATCH, SharedCtx, chunk_at, claimed, stage_batch};
@@ -563,6 +564,10 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                 let mode = if iteration == 0 {
                     SweepMode::RemoveBias {
                         solved_dt: if impact { 0. } else { solved_dt + params.dt },
+                    }
+                } else if impact && group_chunks_len > 1 && iteration + 2 >= INTERVAL {
+                    SweepMode::Incremental {
+                        round: iteration + 1,
                     }
                 } else {
                     SweepMode::Unbiased

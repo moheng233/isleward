@@ -542,6 +542,9 @@ impl StagedIslandSolver {
 
         let vs = &mut self.velocity_solver;
         let js = &mut self.joint_constraints;
+        if impact && num_chunks > 1 {
+            self.deltas.resize_with(num_chunks, Default::default);
+        }
         let (observations, warm_rows) = self.diagnostics.prepare(
             num_workers,
             island_bodies.len(),
@@ -579,6 +582,7 @@ impl StagedIslandSolver {
             gyro: slots(&mut vs.solver_gyro),
             coulomb_builders: slots(&mut set.simd_velocity_coulomb_constraints_builder),
             coulomb_constraints: slots(&mut set.simd_velocity_coulomb_constraints),
+            deltas: slots(&mut self.deltas),
             observations,
             bodies: bodies.bodies.slots(),
             any_gyroscopic: &self.any_gyroscopic,

@@ -1,4 +1,5 @@
 // Adapted by Isleward from Rapier b0f27467, src/dynamics/solver/staged_island_solver/mod.rs (Apache-2.0, see LICENSE-RAPIER).
+mod delta;
 mod diagnostics;
 mod helpers;
 mod init;
@@ -174,6 +175,7 @@ struct SharedCtx<'a> {
     gyro: &'a [Cell<GyroParams>],
     coulomb_builders: &'a [Cell<ContactWithCoulombFrictionBuilder>],
     coulomb_constraints: &'a [Cell<ContactWithCoulombFriction<SimdReal>>],
+    deltas: &'a [Cell<delta::ContactDelta>],
     observations: diagnostics::ObservationSlots<'a>,
     bodies: Claims<'a, RigidBody>,
     any_gyroscopic: &'a AtomicBool,
@@ -192,6 +194,7 @@ pub(crate) struct StagedIslandSolver {
     pub diagnostics: diagnostics::Diagnostics,
 
     pub velocity_solver: VelocitySolver,
+    deltas: Vec<delta::ContactDelta>,
     chunk_segments: Vec<ChunkSegment>,
     overflow_chunk_refs: Vec<ContactRef>,
     color_ranges: Vec<(u8, Range<usize>)>,
@@ -231,6 +234,7 @@ impl StagedIslandSolver {
             diagnostics: diagnostics::Diagnostics::default(),
 
             velocity_solver: VelocitySolver::new(),
+            deltas: Vec::new(),
             chunk_segments: Vec::new(),
             overflow_chunk_refs: Vec::new(),
             color_ranges: Vec::new(),

@@ -123,6 +123,29 @@ fn rolling_edge_reaches_both_endpoints_before_the_inelastic_solve() {
 }
 
 #[test]
+fn cold_contact_band_is_geometry_without_support_or_early_impulses() {
+    for gap in [0.00005, 0.000101, -0.00005] {
+        let mut bodies = [
+            body(1, DVec3::ZERO, 0., DVec3::ZERO),
+            body(2, DVec3::Z * (1. + gap), 100., DVec3::ZERO),
+        ];
+        let mut phase = BroadPhase::default();
+        let frame = phase.step_with_contact_debug(&mut bodies, DT).unwrap();
+        assert!(frame.events.is_empty());
+        assert_eq!(frame.final_contacts.len(), if gap > 0.0001 { 0 } else { 4 });
+        for p in frame.final_contacts {
+            assert!(!p.supporting);
+            assert_eq!(p.normal_impulse, 0.);
+            assert_eq!(p.friction_impulse, DVec3::ZERO);
+            assert_eq!(p.penetration > 0., gap < 0.);
+        }
+        if gap > 0. {
+            assert_eq!(bodies[1].pose.translation.z, 1. + gap);
+        }
+    }
+}
+
+#[test]
 fn broad_candidate_does_not_load_a_real_gap() {
     let mut bodies = [
         body(1, DVec3::ZERO, 0., DVec3::ZERO),

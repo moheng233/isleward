@@ -3,10 +3,11 @@ use crate::solver::kernel::{self as r, OrthonormalBasis, pipeline::toi::SolvedPa
 use crate::{
     Pose,
     geometry::{
-        contact::{Exclusion, PairView, RowKey},
-        patch,
+        boundary::candidates,
+        contact::{Decision, Exclusion, PairView, Patches, Response, RowKey},
+        convex, patch,
     },
-    precision::{REPORT_IMPULSE_NS, RIGID_CONTACT_M, SUPPORT_IMPULSE_NS},
+    precision::{CONTACT_BAND_M, REPORT_IMPULSE_NS, RIGID_CONTACT_M, SUPPORT_IMPULSE_NS},
     solver::{
         CONTACT_DEBUG_LIMIT, ContactDiagnostic, ContactSample, ContactStep, Report,
         SolveDiagnostic, SolvePass, SolveStop,
@@ -66,6 +67,7 @@ pub(super) struct Contacts {
     impulses: Vec<ContactDiagnostic>,
     sources: Vec<Source>,
     retention_m: f64,
+    frame_offset: DVec3,
 }
 
 impl Contacts {
@@ -80,6 +82,7 @@ impl Contacts {
         self.rows.clear();
         self.impulses.clear();
         self.sources.clear();
+        self.frame_offset = DVec3::ZERO;
     }
 
     pub(super) fn begin(&mut self, world: &r::State) {
@@ -459,6 +462,31 @@ impl Contacts {
         &self.impulses
     }
 
+    fn geometry(
+        sim: &Simulation,
+        ids: [u64; 2],
+        response: Response,
+    ) -> (PairView<'_>, [Pose; 2], Option<Exclusion>) {
+        let bindings = ids.map(|id| &sim.bindings[&id]);
+        let poses = bindings.map(|binding| {
+            let p = sim.world.bodies[binding.handle].position();
+            Pose {
+                translation: vec3(p.translation),
+                rotation: quat(p.rotation),
+            }
+        });
+        let pair = PairView::new(bindings.map(|b| b.geometry.view()), poses, response);
+        let mask = (0..2).find_map(|parent| {
+            let filter = bindings[1 - parent].filtered?;
+            (filter.parent == ids[parent]).then_some(Exclusion {
+                parent,
+                housing: filter.housing,
+                head_local: filter.head,
+            })
+        });
+        (pair, poses, mask)
+    }
+
     fn target(
         &self,
         simulation: Option<&Simulation>,
@@ -469,25 +497,7 @@ impl Contacts {
         let Some(key) = &old.key else {
             return indices.find(|&i| self.rows[i].net == *c);
         };
-        let sim = simulation?;
-        let ids = [c.first, c.second];
-        let bindings = ids.map(|id| &sim.bindings[&id]);
-        let poses = bindings.map(|binding| {
-            let p = sim.world.bodies[binding.handle].position();
-            Pose {
-                translation: vec3(p.translation),
-                rotation: quat(p.rotation),
-            }
-        });
-        let pair = PairView::new(bindings.map(|b| b.geometry.view()), poses, key.response);
-        let mask = (0..2).find_map(|parent| {
-            let filter = bindings[1 - parent].filtered?;
-            (filter.parent == ids[parent]).then_some(Exclusion {
-                parent,
-                housing: filter.housing,
-                head_local: filter.head,
-            })
-        });
+        let (pair, _, mask) = Self::geometry(simulation?, [c.first, c.second], key.response);
         let mut distance = f64::INFINITY;
         let mut nearest = None;
         for i in indices {
@@ -555,10 +565,77 @@ impl Contacts {
                 frame.truncated = true;
             }
         }
+        if let Some(sim) = simulation {
+            self.unloaded_contacts(sim, dt, &mut frame);
+        }
         frame
     }
 
+    // 几何近邻不占用求解行，也不能接收本刻较早的冲量。只在请求接触帧时取末态外表面。
+    fn unloaded_contacts(&self, sim: &Simulation, dt: f64, frame: &mut ContactStep) {
+        let world = &sim.world;
+        let mut points = Vec::new();
+        let mut patches = Patches::default();
+        for edge in world.narrow_phase.contact_pairs() {
+            if frame.truncated {
+                break;
+            }
+            if edge.candidates().is_empty() || edge.has_any_active_contact() {
+                continue;
+            }
+            let [Some(a), Some(b)] = [edge.collider1, edge.collider2]
+                .map(|h| world.colliders[h].parent().map(|h| &world.bodies[h]))
+            else {
+                continue;
+            };
+            let [first, second] = if slot(a) < slot(b) {
+                [a.id, b.id]
+            } else {
+                [b.id, a.id]
+            };
+            let (pair, poses, mask) = Self::geometry(sim, [first, second], Response(0));
+            patches.pieces.clear();
+            patches.vertices.clear();
+            candidates(&pair, CONTACT_BAND_M, |ids| {
+                let leaves = std::array::from_fn(|i| pair.sides[i].leaf(ids[i]));
+                if convex::verify(leaves, pair.b_in_a, CONTACT_BAND_M, &[], &mut points)
+                    == Decision::Replace
+                {
+                    patch::exposed(&pair, ids, &points, mask.as_ref(), &mut patches);
+                }
+            });
+            patch::group(
+                &pair,
+                &patches,
+                |s| s.point.gap <= CONTACT_BAND_M,
+                |rows| {
+                    for row in rows {
+                        if frame.final_contacts.len() == CONTACT_DEBUG_LIMIT {
+                            frame.truncated = true;
+                            break;
+                        }
+                        let p = row.site.point;
+                        let [x, y] = p.local;
+                        frame.final_contacts.push(ContactSample {
+                            first,
+                            second,
+                            time: dt,
+                            point: (poses[0].point(x) + poses[1].point(y)) * 0.5
+                                + self.frame_offset,
+                            normal: poses[0].rotation * p.n_a,
+                            penetration: (-p.gap).max(0.),
+                            normal_impulse: 0.,
+                            friction_impulse: DVec3::ZERO,
+                            supporting: false,
+                        });
+                    }
+                },
+            );
+        }
+    }
+
     pub(super) fn translate(&mut self, delta: DVec3) {
+        self.frame_offset += delta;
         for c in &mut self.impulses {
             c.point += delta;
         }

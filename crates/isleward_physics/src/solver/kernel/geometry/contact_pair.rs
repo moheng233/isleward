@@ -393,7 +393,6 @@ impl ContactPair {
         self.contacts.solver_manifolds()
     }
 
-    #[cfg(test)]
     pub(crate) fn candidates(&self) -> &[ContactManifold] {
         self.contacts.manifolds.as_slice()
     }

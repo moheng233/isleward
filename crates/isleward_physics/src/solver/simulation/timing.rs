@@ -105,10 +105,9 @@ impl Simulation {
             }
             loop {
                 let phase = selection.phase;
-                let external_dt = if phase == Phase::Kick { h } else { 0. };
-                pass.begin(phase, clock.window(external_dt));
+                pass.begin(phase, clock.window(h));
                 if audit_motion {
-                    report.begin(clock.time, external_dt, bodies);
+                    report.begin(clock.time, pass.window.external_dt, bodies);
                 }
                 if phase == Phase::Impact {
                     self.pipeline.wake_due(&mut self.world, &clock.due);

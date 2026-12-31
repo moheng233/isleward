@@ -57,7 +57,9 @@ fn onset_then_end_arrival_share_one_external_step_and_reset_the_roots() {
     let mut clock = Clock::default();
     clock.begin(&w, &order, 0., h);
     let mut selection = pipeline.initial_due(&mut w, &(), &mut clock).unwrap();
-    let mut pass = SolvedPass::new(selection.phase, clock.window(0.));
+    let mut pass = SolvedPass::new(selection.phase, clock.window(h));
+    assert_eq!(pass.window.external_dt, 0.);
+    assert_eq!(pass.window.drift_dt, h);
     for (roots, phase, external, drift, more) in [
         (&order[0..1], Phase::Impact, 0., 0., true),
         (&order[0..0], Phase::Kick, h, h, true),
@@ -65,7 +67,8 @@ fn onset_then_end_arrival_share_one_external_step_and_reset_the_roots() {
     ] {
         assert_eq!(selection.phase, phase);
         assert_eq!(selection.roots(), roots);
-        pass.begin(phase, clock.window(external));
+        pass.begin(phase, clock.window(h));
+        assert_eq!(pass.window.external_dt, external);
         pipeline.wake_due(&mut w, &clock.due);
         pipeline
             .step_pass(&mut w, &(), &mut clock, &selection, &mut pass)

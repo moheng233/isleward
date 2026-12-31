@@ -18,6 +18,16 @@ pub(crate) enum Phase {
     Impact,
 }
 
+impl Phase {
+    fn window(self, mut available: Window) -> Window {
+        // 片首到达也只结算速度增量，整个外力窗口留给接下来的推进。
+        if self == Self::Impact {
+            available.external_dt = 0.;
+        }
+        available
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ContactQuery<'a> {
     Initial,
@@ -267,7 +277,7 @@ impl SolvedPass {
     pub fn new(phase: Phase, window: Window) -> Self {
         Self {
             phase,
-            window,
+            window: phase.window(window),
             arrivals: Vec::new(),
             contact_tolerance: 0.,
             rows: Vec::new(),
@@ -288,7 +298,7 @@ impl SolvedPass {
 
     pub fn begin(&mut self, phase: Phase, window: Window) {
         self.phase = phase;
-        self.window = window;
+        self.window = phase.window(window);
         self.arrivals.clear();
         self.rows.clear();
         self.affected.clear();

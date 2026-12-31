@@ -89,6 +89,41 @@ fn sparse_samples_are_shared_by_child_and_ignore_the_observation_mode() {
 }
 
 #[test]
+fn contact_only_updates_leave_remote_joint_layout_and_impulses_alone() {
+    let (mut w, mut pipeline) = fixture();
+    let parent = w.bodies.insert(RigidBodyBuilder::fixed());
+    let remote = child(&mut w, 3, 0);
+    let axis = axis(&mut w, parent, remote, JointAxesMask::ANG_X);
+    let shape = || ColliderBuilder::cuboid(0.5, 0.5, 0.5).density(1.);
+    w.insert(RigidBodyBuilder::fixed(), shape());
+    let (near, _) = w.insert(RigidBodyBuilder::dynamic().translation(Vector::Z), shape());
+    let mut pass = fresh();
+    kick(&mut w, &mut pipeline, &mut pass);
+    let layout = |p: &PhysicsPipeline| {
+        let set = &p.staged_solver.joint_constraints;
+        (
+            set.velocity_constraints.len(),
+            set.simd_velocity_constraints.len(),
+        )
+    };
+    let before = layout(&pipeline);
+    assert_ne!(before, (0, 0));
+    let spin = w.bodies[remote].angvel();
+    let impulses = w.impulse_joints.get(axis).unwrap().impulses;
+    assert_ne!(impulses[JointAxis::AngX as usize], 0.);
+    w.bodies[near].set_linvel(-Vector::Z, true);
+    let update = impulse(&mut w, &mut pipeline, vec![near]);
+    assert!(!update.solved_joint(axis));
+    assert_eq!(update.affected, [near]);
+    assert_eq!(layout(&pipeline), before);
+    assert_eq!(w.bodies[remote].angvel(), spin);
+    assert_eq!(w.impulse_joints.get(axis).unwrap().impulses, impulses);
+    kick(&mut w, &mut pipeline, &mut pass);
+    assert!(pass.solved_joint(axis));
+    assert!(pass.solved_joint_free(axis, remote).is_some());
+}
+
+#[test]
 fn samples_follow_generation_and_never_survive_an_impact_or_empty_kick() {
     let (mut w, mut pipeline) = fixture();
     let parent = w.bodies.insert(RigidBodyBuilder::fixed());

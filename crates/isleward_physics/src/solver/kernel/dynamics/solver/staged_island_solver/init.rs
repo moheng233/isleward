@@ -176,31 +176,31 @@ impl StagedIslandSolver {
         let approx_chunks = num_two_body / SIMD_WIDTH + joint_indices.len() / 4;
         let num_workers = num_workers.clamp(1, (approx_chunks / 16).max(1));
 
-        // Worker 0 solves small joint colors in the exclusive overflow stage.
-        self.init_joints(
-            islands.active_set_epoch,
-            joint_assembly_epoch,
-            advance,
-            advance && base_params.warmstart_joints,
-            island_bodies,
-            bodies,
-            impulse_joints,
-            joint_indices,
-            contact_color_masks,
-        );
-        // Refill the per-step group layouts from the (freshly built or reused)
-        // per-group joint layout slices.
-        debug_assert_eq!(self.groups.len(), self.staged_group_joint_layout.len());
-        for (g, l) in self
-            .groups
-            .iter_mut()
-            .zip(self.staged_group_joint_layout.iter())
-        {
-            g.joint_colors = l.colors.clone();
-            g.joint_chunks = l.chunks.clone();
-            g.joint_builders = l.builders.clone();
-            g.joint_overflow = l.overflow.clone();
-        }
+        // 无关节的局部更新不能使常规装配失效，也不能写回它的旧行。
+        let mut empty = super::JointConstraintsSet::new();
+        let js = if !advance && joint_indices.is_empty() {
+            &mut empty
+        } else {
+            self.init_joints(
+                islands.active_set_epoch,
+                joint_assembly_epoch,
+                advance,
+                advance && base_params.warmstart_joints,
+                island_bodies,
+                bodies,
+                impulse_joints,
+                joint_indices,
+                contact_color_masks,
+            );
+            debug_assert_eq!(self.groups.len(), self.staged_group_joint_layout.len());
+            for (g, l) in self.groups.iter_mut().zip(&self.staged_group_joint_layout) {
+                g.joint_colors = l.colors.clone();
+                g.joint_chunks = l.chunks.clone();
+                g.joint_builders = l.builders.clone();
+                g.joint_overflow = l.overflow.clone();
+            }
+            &mut self.joint_constraints
+        };
 
         let set = &mut self.contact_constraints;
 
@@ -477,7 +477,6 @@ impl StagedIslandSolver {
         self.sync = StageSync::new(num_workers);
 
         let vs = &mut self.velocity_solver;
-        let js = &mut self.joint_constraints;
         let sweeps = super::delta::Sweeps::new(
             base_params.num_internal_stabilization_iterations,
             advance,

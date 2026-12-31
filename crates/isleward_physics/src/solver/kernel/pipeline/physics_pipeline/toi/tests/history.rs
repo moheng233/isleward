@@ -31,6 +31,70 @@ fn cuboid(
 }
 
 #[test]
+fn onset_then_end_arrival_share_one_external_step_and_reset_the_roots() {
+    let (mut w, mut pipeline) = fixture();
+    let h = 1. / 64.;
+    w.integration_parameters.dt = h;
+    w.gravity = 8. * Vector::X;
+    let mut order = Vec::new();
+    let half = Vector::splat(0.0625);
+    for (y, gap, speed) in [(0., 0., 64.), (2., 1., 64. - 8. * h)] {
+        cuboid(
+            &mut w,
+            &mut order,
+            RigidBodyBuilder::dynamic()
+                .translation(y * Vector::Y)
+                .linvel(speed * Vector::X),
+            half,
+        );
+        cuboid(
+            &mut w,
+            &mut order,
+            RigidBodyBuilder::fixed().translation(Vector::new(0.125 + gap, y, 0.)),
+            half,
+        );
+    }
+    let mut clock = Clock::default();
+    clock.begin(&w, &order, 0., h);
+    let mut selection = pipeline.initial_due(&mut w, &(), &mut clock).unwrap();
+    let mut pass = SolvedPass::new(selection.phase, clock.window(0.));
+    for (roots, phase, external, drift, more) in [
+        (&order[0..1], Phase::Impact, 0., 0., true),
+        (&order[0..0], Phase::Kick, h, h, true),
+        (&order[2..3], Phase::Impact, 0., 0., false),
+    ] {
+        assert_eq!(selection.phase, phase);
+        assert_eq!(selection.roots(), roots);
+        pass.begin(phase, clock.window(external));
+        pipeline.wake_due(&mut w, &clock.due);
+        pipeline
+            .step_pass(&mut w, &(), &mut clock, &selection, &mut pass)
+            .unwrap();
+        assert_eq!(pass.window.drift_dt, drift);
+        if !more {
+            assert_eq!(pass.arrivals.len(), 4);
+            assert_eq!(pass.rows.len(), 4);
+            assert_eq!(pass.affected, roots);
+        }
+        assert_eq!(
+            pipeline.free_motion().count(),
+            if external > 0. { 2 } else { 0 }
+        );
+        assert_eq!(
+            pipeline.resume_substep(&mut w, &clock, &pass, &mut selection),
+            more
+        );
+    }
+    assert_eq!(clock.time, h);
+    assert!(clock.due.hits.is_empty());
+    assert_eq!(selection.phase, Phase::Kick);
+    assert!(selection.roots().is_empty());
+    for i in [0, 2] {
+        assert!(w.bodies[order[i]].linvel().length() < 1e-10);
+    }
+}
+
+#[test]
 fn repeated_impacts_rebase_the_rotation_bound_on_the_remaining_interval() {
     let (mut w, mut pipeline) = fixture();
     let h = 1.;

@@ -102,6 +102,14 @@ pub(crate) struct SweepBatch {
     pub sensors: Vec<SweepHit>,
 }
 
+impl SweepBatch {
+    pub fn body_pairs(&self) -> impl Iterator<Item = [RigidBodyHandle; 2]> + '_ {
+        self.hits
+            .chunk_by(|a, b| a.bodies == b.bodies)
+            .map(|points| points[0].bodies)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Frontier {
     Clear,

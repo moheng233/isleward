@@ -228,7 +228,7 @@ impl PhysicsPipeline {
     }
 
     pub(crate) fn wake_due(&mut self, state: &mut State, due: &SweepBatch) {
-        for h in due.hits.iter().flat_map(|hit| hit.bodies) {
+        for h in due.body_pairs().flatten() {
             let body = &state.bodies[h];
             if body.is_dynamic() && body.is_sleeping() {
                 state.islands.wake_up(&mut state.bodies, h, true);
@@ -246,6 +246,20 @@ impl PhysicsPipeline {
         self.refresh(state, hooks, &(), Some(ContactQuery::Initial));
         clock.prepared = true;
         SolveSelection::initial(state)
+    }
+
+    pub(crate) fn resume_substep(
+        &mut self,
+        state: &mut State,
+        clock: &Clock,
+        pass: &SolvedPass,
+        selection: &mut SolveSelection,
+    ) -> bool {
+        // 刻首冲量先交给采集器，再把同一行图交给尚未施加的片首外力。
+        if clock.prepared {
+            self.refresh_history(state, pass);
+        }
+        clock.select_next(selection, &state.bodies)
     }
 
     pub(crate) fn refresh_history(&mut self, state: &mut State, pass: &SolvedPass) {
@@ -291,14 +305,14 @@ impl PhysicsPipeline {
         std::mem::swap(&mut pass.projection, &mut clock.pending);
         pass.projection.bind(state);
         self.solve_pass(state, selection, pass);
-        // 刻首冲击与片首外力沿用同一行图，推进只能发生在片首求解之后。
-        if clock.prepared && selection.phase == Phase::Impact {
+        let drift = if clock.prepared && selection.phase == Phase::Impact {
             pass.window.drift_dt = 0.;
-            Self::publish_forces(state, events, Some(pass));
-            return Ok(());
-        }
-        let drift = clock.validate_drift(state, hooks, pass)?;
+            None
+        } else {
+            Some(clock.validate_drift(state, hooks, pass)?)
+        };
         Self::publish_forces(state, events, Some(pass));
+        let Some(drift) = drift else { return Ok(()) };
         clock.commit(state, pass, drift);
         if pass.window.drift_dt > 0. {
             Self::emit_sensor_crossings(state, &clock.due, events);

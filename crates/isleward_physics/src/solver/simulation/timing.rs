@@ -90,19 +90,19 @@ impl Simulation {
     ) -> Result<(), String> {
         let mut clock = Clock::default();
         let mut pass = SolvedPass::new(Phase::Kick, clock.window(h));
+        let mut selection = SolveSelection::kick();
         for i in 0..self.config.substeps {
             let time = i as f64 * h;
             let end = (i + 1) as f64 * h;
             joints.before_step(&mut self.world, h);
             clock.begin(&self.world, &self.order, time, end);
-            let initial = if i == 0 {
-                self.pipeline
-                    .initial_due(&mut self.world, joints, &mut clock)
-            } else {
-                None
-            };
-            let mut at_start = initial.is_some();
-            let mut selection = initial.unwrap_or_else(SolveSelection::kick);
+            if i == 0
+                && let Some(initial) =
+                    self.pipeline
+                        .initial_due(&mut self.world, joints, &mut clock)
+            {
+                selection = initial;
+            }
             loop {
                 let phase = selection.phase;
                 let external_dt = if phase == Phase::Kick { h } else { 0. };
@@ -160,26 +160,21 @@ impl Simulation {
                     report,
                 )?;
                 joints.after_pass(&self.world, &pass, &self.contacts.impulses()[start..]);
-                let reached_end = !at_start && clock.due.hits.is_empty();
-                if audit_motion || (i + 1 == self.config.substeps && reached_end) {
-                    self.publish(bodies);
-                }
                 if audit_motion {
+                    self.publish(bodies);
                     report.swept(&self.world, &clock.due, pass.window.drift_dt);
                     report.finish_drift(bodies, pass.window.drift_dt, clock.paths());
                 }
-                if at_start {
-                    self.pipeline.refresh_history(&mut self.world, &pass);
-                    at_start = false;
-                    selection = SolveSelection::kick();
-                    continue;
-                }
-                if reached_end {
-                    debug_assert_eq!(clock.time, end);
+                if !self
+                    .pipeline
+                    .resume_substep(&mut self.world, &clock, &pass, &mut selection)
+                {
                     break;
                 }
-                selection = SolveSelection::impact(&clock.due, &self.world.bodies);
             }
+        }
+        if !audit_motion {
+            self.publish(bodies);
         }
         Ok(())
     }

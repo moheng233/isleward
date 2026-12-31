@@ -109,17 +109,21 @@ impl SolveSelection {
         }
     }
 
+    #[cfg(test)]
     pub fn impact(due: &SweepBatch, bodies: &RigidBodySet) -> Self {
-        let roots = due
-            .hits
-            .iter()
-            .flat_map(|hit| hit.bodies)
-            .filter(|&h| bodies[h].is_dynamic())
-            .collect();
-        Self {
-            phase: Phase::Impact,
-            roots,
-        }
+        let mut selection = Self::kick();
+        selection.select_arrivals(due, bodies);
+        selection
+    }
+
+    fn select_arrivals(&mut self, due: &SweepBatch, bodies: &RigidBodySet) {
+        self.phase = Phase::Impact;
+        self.roots.clear();
+        self.roots.extend(
+            due.body_pairs()
+                .flatten()
+                .filter(|&h| bodies[h].is_dynamic()),
+        );
     }
 
     pub fn roots(&self) -> &[RigidBodyHandle] {
@@ -461,6 +465,21 @@ impl Clock {
             external_dt,
             drift_dt: self.end - self.time,
         }
+    }
+
+    pub(super) fn select_next(
+        &self,
+        selection: &mut SolveSelection,
+        bodies: &RigidBodySet,
+    ) -> bool {
+        if !self.due.hits.is_empty() {
+            selection.select_arrivals(&self.due, bodies);
+            return true;
+        }
+        selection.phase = Phase::Kick;
+        selection.roots.clear();
+        debug_assert!(self.prepared || self.time == self.end);
+        self.prepared
     }
 
     pub(in crate::solver) fn paths(&self) -> &[Drift] {

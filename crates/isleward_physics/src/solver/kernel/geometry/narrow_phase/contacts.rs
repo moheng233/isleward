@@ -47,12 +47,7 @@ impl NarrowPhase {
             _ => None,
         };
         let retention = match impact {
-            Some((_, due)) => Retention::impact(
-                retention,
-                contact_arc,
-                bodies,
-                due.hits.iter().map(|hit| hit.bodies),
-            ),
+            Some((_, due)) => Retention::impact(retention, contact_arc, bodies, due.body_pairs()),
             None => {
                 let mut pressed = std::collections::HashSet::new();
                 for h in islands.active_bodies().filter(|&h| bodies[h].driven) {

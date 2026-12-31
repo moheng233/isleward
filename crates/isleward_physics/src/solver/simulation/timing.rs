@@ -27,6 +27,9 @@ impl SmallStepStats {
         let work = self.phase_stats(pass);
         work.passes += 1;
         work.projected_passes += usize::from(!pass.projection.is_empty());
+        work.repeated_passes += usize::from(pass.skipped_iterations != 0);
+        work.skipped_iterations += pass.skipped_iterations;
+        work.reused_contact_chunks += pass.reused_contact_chunks;
         work.body_steps += bodies;
         work.contact_rows += pass.rows.len();
         #[cfg(feature = "bench-narrow")]

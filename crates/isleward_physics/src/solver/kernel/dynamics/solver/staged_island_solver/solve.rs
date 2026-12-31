@@ -78,6 +78,7 @@ pub(super) unsafe fn solve_pass(
         }
         if let SweepMode::Incremental { round } = mode
             && round >= INTERVAL
+            && group.chunks.len() > 1
         {
             // 与约束块共用同一独占声明，检查点由末尾的串行阶段发布。
             let delta = unsafe { &mut *ctx.deltas[chunk_id].as_ptr() };
@@ -158,16 +159,23 @@ pub(super) unsafe fn solve_pass(
         for chunk_id in group.overflow.clone() {
             solve_chunk(chunk_id);
         }
-        if group.chunks.len() > 1 {
+        let checkpoint = match mode {
+            SweepMode::Incremental { round }
+                if (round + 1).is_multiple_of(INTERVAL)
+                    && round + INTERVAL < params.num_internal_stabilization_iterations =>
+            {
+                Some(round)
+            }
+            _ => None,
+        };
+        if group.chunks.len() > 1 || checkpoint.is_some() {
             // 各色和溢出行已完成，只有本线程可以同时访问轻体两侧的冲量槽。
             let chunks = unsafe { claimed(&ctx.coulomb_constraints[group.chunks.clone()]) };
-            supports.solve(chunks, &ctx.solver_bodies);
-            if matches!(mode, SweepMode::Incremental { round } if (round + 1).is_multiple_of(INTERVAL))
-            {
-                let deltas = unsafe { claimed(&ctx.deltas[group.chunks.clone()]) };
-                for (delta, c) in deltas.iter_mut().zip(chunks) {
-                    delta.capture(c, &ctx.solver_bodies);
-                }
+            if group.chunks.len() > 1 {
+                supports.solve(chunks, &ctx.solver_bodies);
+            }
+            if let Some(round) = checkpoint {
+                unsafe { ctx.checkpoint(chunks, round) };
             }
         }
         sync.complete(stage, 1, 1);

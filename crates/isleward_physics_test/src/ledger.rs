@@ -397,7 +397,23 @@ fn check_solves(
         c.require(
             "solve-stop",
             at,
-            solve.stop == SolveStop::FixedBudget && !solve.stopped_by_delta,
+            !solve.stopped_by_delta
+                && match solve.stop {
+                    SolveStop::FixedBudget => {
+                        phase.kind != PhaseKind::Impact
+                            || (solve.iterations == 0
+                                && matches!(solve.stabilization_iterations, 2 | 128))
+                    }
+                    SolveStop::RepeatedState { skipped } => {
+                        phase.kind == PhaseKind::Impact
+                            && solve.iterations == 0
+                            && skipped > 0
+                            && skipped.is_multiple_of(8)
+                            && solve.stabilization_iterations >= 16
+                            && solve.stabilization_iterations.checked_add(skipped) == Some(128)
+                    }
+                    _ => false,
+                },
         );
         c.require("warm-count", at, solve.warm_rows == warm_count);
         c.require("warm-at-slice-start", at, slice_start || warm_count == 0);

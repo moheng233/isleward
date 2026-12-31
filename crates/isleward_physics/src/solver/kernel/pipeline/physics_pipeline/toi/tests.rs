@@ -75,7 +75,7 @@ fn impulse(
 
 #[test]
 fn an_impact_pass_writes_only_selected_rows_and_never_turns_the_hit_into_a_warm_seed() {
-    for (workers, count) in [(1, 1), (3, 257)] {
+    for (workers, count, budget) in [(1, 1, 12), (3, 257, 12), (1, 1, 133), (3, 257, 137)] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
@@ -96,6 +96,8 @@ fn an_impact_pass_writes_only_selected_rows_and_never_turns_the_hit_into_a_warm_
                 );
             }
             pipeline.step(&mut w, &());
+            w.integration_parameters
+                .num_internal_stabilization_iterations = budget;
             let mut poses = Vec::new();
             for &h in &handles {
                 let b = &mut w.bodies[h];
@@ -106,6 +108,13 @@ fn an_impact_pass_writes_only_selected_rows_and_never_turns_the_hit_into_a_warm_
                 poses.push(*b.position());
             }
             let pass = impulse(&mut w, &mut pipeline, handles[..count].to_vec());
+            let diagnostics = &pipeline.staged_solver.diagnostics;
+            assert_eq!(diagnostics.workers(), workers);
+            let (biased, executed) = diagnostics.iterations().unwrap().unwrap();
+            assert_eq!(biased, 0);
+            assert!(pass.skipped_iterations > 0);
+            assert!(pass.skipped_iterations.is_multiple_of(8));
+            assert_eq!(executed + pass.skipped_iterations, budget.max(128));
             assert_eq!(pass.affected.len(), count);
             assert_eq!(pass.rows.len(), 4 * count);
             let (_, store, _) = w.narrow_phase.solver_data();
@@ -136,6 +145,33 @@ fn an_impact_pass_writes_only_selected_rows_and_never_turns_the_hit_into_a_warm_
             }
         });
     }
+}
+
+#[test]
+fn a_coupled_train_keeps_the_full_unbiased_budget_while_impulses_propagate() {
+    let (mut w, mut pipeline) = fixture();
+    let handles: Vec<_> = (0..24)
+        .map(|i| {
+            w.insert(
+                RigidBodyBuilder::dynamic().translation(i as f64 * Vector::X),
+                ColliderBuilder::cuboid(0.5, 0.5, 0.5).density(1.),
+            )
+            .0
+        })
+        .collect();
+    pipeline.step(&mut w, &());
+    w.bodies[handles[0]].set_linvel(6. * Vector::X, true);
+    let pass = impulse(&mut w, &mut pipeline, vec![handles[0]]);
+    assert_eq!(pass.affected.len(), handles.len());
+    assert_eq!(pass.skipped_iterations, 0);
+    assert_eq!(
+        pipeline.staged_solver.diagnostics.iterations().unwrap(),
+        Some((0, 128))
+    );
+    let speed = |i: usize| w.bodies[handles[i]].linvel().x;
+    assert!(speed(0) > speed(23) && speed(23) > 0.);
+    let momentum = (0..handles.len()).map(speed).sum::<f64>();
+    assert!((momentum - 6.).abs() < 1e-10);
 }
 
 #[test]

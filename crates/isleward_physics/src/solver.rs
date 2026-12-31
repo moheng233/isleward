@@ -56,6 +56,7 @@ const CONTACT_DEBUG_LIMIT: usize = 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolveStop {
     FixedBudget,
+    RepeatedState { skipped: usize },
     Delta,
     IterationLimit,
     Unobserved,

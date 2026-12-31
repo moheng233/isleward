@@ -12,7 +12,7 @@ mod worker;
 
 use core::cell::Cell;
 use core::ops::Range;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 use super::joint_constraint::{
     JointConstraint, JointConstraintBuilder, JointConstraintBuilderSimd,
@@ -176,6 +176,8 @@ struct SharedCtx<'a> {
     coulomb_builders: &'a [Cell<ContactWithCoulombFrictionBuilder>],
     coulomb_constraints: &'a [Cell<ContactWithCoulombFriction<SimdReal>>],
     deltas: &'a [Cell<delta::ContactDelta>],
+    joint_deltas: &'a [Cell<delta::JointDelta>],
+    repeat_at: AtomicUsize,
     observations: diagnostics::ObservationSlots<'a>,
     bodies: Claims<'a, RigidBody>,
     any_gyroscopic: &'a AtomicBool,
@@ -195,6 +197,7 @@ pub(crate) struct StagedIslandSolver {
 
     pub velocity_solver: VelocitySolver,
     deltas: Vec<delta::ContactDelta>,
+    joint_deltas: Vec<delta::JointDelta>,
     chunk_segments: Vec<ChunkSegment>,
     overflow_chunk_refs: Vec<ContactRef>,
     color_ranges: Vec<(u8, Range<usize>)>,
@@ -235,6 +238,7 @@ impl StagedIslandSolver {
 
             velocity_solver: VelocitySolver::new(),
             deltas: Vec::new(),
+            joint_deltas: Vec::new(),
             chunk_segments: Vec::new(),
             overflow_chunk_refs: Vec::new(),
             color_ranges: Vec::new(),

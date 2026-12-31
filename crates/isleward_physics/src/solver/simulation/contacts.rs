@@ -425,7 +425,10 @@ impl Contacts {
             }
             let (iterations, stabilization_iterations) = iterations
                 .ok_or_else(|| format!("unobserved contact solve at {time}: {constraints} rows"))?;
-            let stop = SolveStop::FixedBudget;
+            let stop = match pass.map_or(0, |p| p.skipped_iterations) {
+                0 => SolveStop::FixedBudget,
+                skipped => SolveStop::RepeatedState { skipped },
+            };
             let pass = match pass.map(|p| p.phase) {
                 Some(r::pipeline::toi::Phase::Kick) => SolvePass::Kick,
                 Some(r::pipeline::toi::Phase::Impact) => SolvePass::Impact,

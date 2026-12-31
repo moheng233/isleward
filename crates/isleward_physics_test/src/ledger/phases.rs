@@ -64,8 +64,13 @@ fn touching_pair_keeps_the_impact_out_of_the_gravity_kick() {
                 .sum::<usize>()
         };
         assert_eq!(first.solves.len(), 5);
-        assert_eq!(work(&first.solves[..2]), 608);
-        assert_eq!(work(&first.solves), 896);
+        assert_eq!(
+            first.solves[0].stop,
+            SolveStop::RepeatedState { skipped: 112 }
+        );
+        assert_eq!(first.solves[0].stabilization_iterations, 16);
+        assert_eq!(work(&first.solves[..2]), 160);
+        assert_eq!(work(&first.solves), 448);
         let s = &first.audit.substeps[0];
         let hit = s.impact.as_ref().unwrap();
         assert_eq!(hit.before, s.incoming);
@@ -86,6 +91,33 @@ fn touching_pair_keeps_the_impact_out_of_the_gravity_kick() {
         );
         assert!(!c.failed(), "{:?}", c.first_rule);
     }
+}
+
+#[test]
+fn repeated_state_must_account_for_whole_cycles_of_a_cold_impact() {
+    let mut f = once(
+        &mut Checks::default(),
+        vec![cube(1, 100., O, 3. * X), cube(2, 100., X, O)],
+    );
+    assert_eq!(verify(&f), None);
+    let original = f.solves.clone();
+    for (index, rounds, skipped) in [
+        (0, 16, 0),
+        (0, 17, 111),
+        (0, 8, 120),
+        (0, 16, 104),
+        (1, 16, 112),
+    ] {
+        f.solves.clone_from(&original);
+        let solve = &mut f.solves[index];
+        solve.iterations = 0;
+        solve.stabilization_iterations = rounds;
+        solve.stop = SolveStop::RepeatedState { skipped };
+        assert_eq!(verify(&f), Some("solve-stop"));
+    }
+    f.solves.clone_from(&original);
+    f.solves[0].stop = SolveStop::FixedBudget;
+    assert_eq!(verify(&f), Some("solve-stop"));
 }
 
 #[test]

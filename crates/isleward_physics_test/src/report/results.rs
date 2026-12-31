@@ -8,12 +8,15 @@ pub(super) const HEADER: &str = concat!(
     "\titerations\telapsed_us\tfriction_ok\tfriction_rejected",
     "\tconvergence_frames\tfixed_budget\tstopped_by_delta\tunobserved",
     "\tstabilization_iterations\tmax_last_delta_mps",
+    "\trepeated_state\tskipped_iterations",
 );
 
 #[derive(Default)]
 pub(super) struct Convergence {
     frames: usize,
     fixed_budget: usize,
+    repeated_state: usize,
+    skipped_iterations: usize,
     stopped_by_delta: usize,
     capped: usize,
     unobserved: usize,
@@ -27,7 +30,11 @@ pub(super) struct Convergence {
 
 impl Convergence {
     fn solves(&self) -> usize {
-        self.fixed_budget + self.stopped_by_delta + self.capped + self.unobserved
+        self.fixed_budget
+            + self.repeated_state
+            + self.stopped_by_delta
+            + self.capped
+            + self.unobserved
     }
 
     pub(super) fn record(&mut self, solves: &[SolveDiagnostic]) {
@@ -41,6 +48,10 @@ impl Convergence {
         for s in solves {
             match s.stop {
                 SolveStop::FixedBudget => self.fixed_budget += 1,
+                SolveStop::RepeatedState { skipped } => {
+                    self.repeated_state += 1;
+                    self.skipped_iterations += skipped;
+                }
                 SolveStop::Delta => self.stopped_by_delta += 1,
                 SolveStop::IterationLimit => self.capped += 1,
                 SolveStop::Unobserved => {
@@ -98,14 +109,18 @@ impl Checks {
         )?;
         // 旧数值列保留已观测子集的归约；新增量不把部分观测当作整例统计。
         if solves == 0 || s.unobserved != 0 {
-            return writeln!(out, "NA\tNA");
+            return writeln!(out, "NA\tNA\t{}\tNA", s.repeated_state);
         }
-        write!(out, "{}\t", s.stabilization_iterations)?;
         if s.delta_samples == solves {
-            writeln!(out, "{:e}", s.max_last_delta)
+            write!(
+                out,
+                "{}\t{:e}",
+                s.stabilization_iterations, s.max_last_delta
+            )?;
         } else {
-            writeln!(out, "NA")
+            write!(out, "{}\tNA", s.stabilization_iterations)?;
         }
+        writeln!(out, "\t{}\t{}", s.repeated_state, s.skipped_iterations)
     }
 }
 

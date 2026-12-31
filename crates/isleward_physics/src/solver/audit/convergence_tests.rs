@@ -43,7 +43,6 @@ fn check_pass(s: &SolveDiagnostic, pass: SolvePass, time: f64, rows: &[ContactRo
     assert_eq!(s.pass, pass);
     assert_eq!(s.time, time);
     assert_eq!(s.constraints, rows.len());
-    assert_eq!(s.stop, SolveStop::FixedBudget);
     assert!(!s.stopped_by_delta);
     assert!(s.last_delta_mps.is_finite() && s.max_normal_error_mps.is_finite());
     let warm = rows
@@ -54,9 +53,13 @@ fn check_pass(s: &SolveDiagnostic, pass: SolvePass, time: f64, rows: &[ContactRo
     let rounds = match s.pass {
         SolvePass::Impact => {
             assert_eq!(warm, 0);
-            (0, 128)
+            assert_eq!(s.stop, SolveStop::RepeatedState { skipped: 112 });
+            (0, 16)
         }
-        SolvePass::Kick => (12, 12),
+        SolvePass::Kick => {
+            assert_eq!(s.stop, SolveStop::FixedBudget);
+            (12, 12)
+        }
         SolvePass::Untimed => panic!("untimed solve at {time}"),
     };
     assert_eq!((s.iterations, s.stabilization_iterations), rounds);
@@ -80,6 +83,19 @@ fn measure(initial: &[Body]) -> (StepAudit, Vec<SolveDiagnostic>) {
         assert_eq!(Motion::snapshot(&end), Motion::snapshot(&plain));
     }
     let stats = engine.stats();
+    let impacts = solves
+        .iter()
+        .filter(|s| s.pass == SolvePass::Impact)
+        .count();
+    assert_eq!(stats.kicks.skipped_iterations, 0);
+    assert_eq!(
+        stats.initial_impacts.repeated_passes + stats.swept_impacts.repeated_passes,
+        impacts
+    );
+    assert_eq!(
+        stats.initial_impacts.skipped_iterations + stats.swept_impacts.skipped_iterations,
+        impacts * 112
+    );
     assert_eq!(solves.len(), stats.solves);
     assert_eq!(
         solves.iter().map(|s| s.constraints).sum::<usize>(),
@@ -174,8 +190,8 @@ fn touching_cubes_keep_the_zero_load_kick_after_the_same_time_impact() {
             assert_eq!(s.time, i as f64 * H);
             assert_eq!(s.pass, SolvePass::Kick);
         }
-        assert_eq!(visits(&solves[..2]), (48, 560));
-        assert_eq!(visits(&solves), (192, 704));
+        assert_eq!(visits(&solves[..2]), (48, 112));
+        assert_eq!(visits(&solves), (192, 256));
         eprintln!(
             "reverse={reverse} first={:?} visits={:?}",
             &solves[..2],
@@ -203,7 +219,7 @@ fn remote_support_is_in_the_kick_but_outside_the_impact_closure() {
         .sum();
     assert!((remote - KG * 9.81 * H).abs() < 1e-8);
     assert_eq!((solves[0].constraints, solves[1].constraints), (4, 8));
-    assert_eq!(visits(&solves[..2]), (96, 608));
+    assert_eq!(visits(&solves[..2]), (96, 160));
     assert!(solves[2..].iter().any(|s| s.warm_rows > 0));
 }
 
@@ -221,7 +237,7 @@ fn only_nonempty_passes_are_reported_even_at_the_terminal_boundary() {
     ]);
     assert_eq!(hits.len(), 1);
     assert_eq!((hits[0].pass, hits[0].time), (SolvePass::Impact, DT));
-    assert_eq!(visits(&hits), (0, 512));
+    assert_eq!(visits(&hits), (0, 64));
     let end = audit.substeps.last().unwrap();
     assert_eq!((end.time, end.external_dt, end.drift_dt), (DT, 0., 0.));
     assert_eq!(end.rows.len(), 4);

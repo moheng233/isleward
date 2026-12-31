@@ -131,7 +131,7 @@ impl StagedIslandSolver {
         params.num_internal_stabilization_iterations =
             params.num_internal_stabilization_iterations.max(128);
         self.staged_joints_valid = false;
-        self.run_groups(
+        pass.skipped_iterations = self.run_groups(
             num_workers,
             island_id,
             &params,
@@ -148,6 +148,7 @@ impl StagedIslandSolver {
             &closure.selected,
             JointSamples::default(),
         );
+        pass.reused_contact_chunks = self.deltas.iter().map(|d| d.reused).sum();
         self.staged_joints_valid = false;
         joints.write_back(impulse_joints, &closure.joints);
     }
@@ -169,7 +170,7 @@ impl StagedIslandSolver {
         drift_dt: Real,
         selected: &[bool],
         joint_samples: JointSamples<'_>,
-    ) {
+    ) -> usize {
         // Substep solve-groups: each group (contiguous constraint-closed awake-body range, keyed
         // by max `additional_solver_iterations`) runs `base + extra` substeps at smaller dt —
         // real substeps buy convergence on high mass ratios, unlike the flat PGS sweeps they
@@ -542,8 +543,12 @@ impl StagedIslandSolver {
 
         let vs = &mut self.velocity_solver;
         let js = &mut self.joint_constraints;
-        if impact && num_chunks > 1 {
+        if impact {
             self.deltas.resize_with(num_chunks, Default::default);
+            self.joint_deltas.resize_with(
+                js.velocity_constraints.len() + SIMD_WIDTH * js.simd_velocity_constraints.len(),
+                Default::default,
+            );
         }
         let (observations, warm_rows) = self.diagnostics.prepare(
             num_workers,
@@ -583,6 +588,8 @@ impl StagedIslandSolver {
             coulomb_builders: slots(&mut set.simd_velocity_coulomb_constraints_builder),
             coulomb_constraints: slots(&mut set.simd_velocity_coulomb_constraints),
             deltas: slots(&mut self.deltas),
+            joint_deltas: slots(&mut self.joint_deltas),
+            repeat_at: Default::default(),
             observations,
             bodies: bodies.bodies.slots(),
             any_gyroscopic: &self.any_gyroscopic,
@@ -609,7 +616,9 @@ impl StagedIslandSolver {
             *leader = unsafe { run_worker(ctx_ref, 0) };
         });
 
+        let repeat_at = ctx.repeat_at.into_inner();
         self.diagnostics.finish();
         self.post_solve_ccd_active = self.any_ccd_active.load(Ordering::Relaxed);
+        super::delta::omitted(repeat_at, base_params.num_internal_stabilization_iterations)
     }
 }

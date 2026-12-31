@@ -15,7 +15,7 @@ use crate::solver::kernel::math::Real;
 use crate::solver::kernel::pipeline::toi::Phase;
 use parry3d_f64::math::SIMD_WIDTH;
 
-use super::delta::INTERVAL;
+use super::delta::{INTERVAL, omitted};
 use super::diagnostics::{Rounds, warm_rows};
 use super::solve::{SweepMode, solve_pass};
 use super::{BODY_BATCH, SharedCtx, chunk_at, claimed, stage_batch};
@@ -559,13 +559,19 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
             /*
              * Stages: solve without bias.
              */
-            for iteration in 0..params.num_internal_stabilization_iterations {
+            let budget = params.num_internal_stabilization_iterations;
+            let mut iteration = 0;
+            while iteration < budget {
                 // 无偏迭代只改速度和冲量，姿态到下一子步才会再变。
                 let mode = if iteration == 0 {
                     SweepMode::RemoveBias {
                         solved_dt: if impact { 0. } else { solved_dt + params.dt },
                     }
-                } else if impact && group_chunks_len > 1 && iteration + 2 >= INTERVAL {
+                } else if impact
+                    && group_chunks_len != 0
+                    && iteration + 2 >= INTERVAL
+                    && iteration + 1 < budget
+                {
                     SweepMode::Incremental {
                         round: iteration + 1,
                     }
@@ -612,6 +618,13 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
                 }
                 if sample {
                     stage = ctx.sample_sweep(stage, worker_id, group);
+                }
+                iteration += 1;
+                if impact
+                    && (iteration + 1).is_multiple_of(INTERVAL)
+                    && ctx.repeat_at.load(Ordering::Relaxed) == iteration
+                {
+                    iteration += omitted(iteration, budget);
                 }
             }
         }

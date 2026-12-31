@@ -1,11 +1,20 @@
-use super::{ContactWithCoulombFriction, SIMD_WIDTH, SimdReal, SolverBodies};
+use super::{ContactWithCoulombFriction, SIMD_WIDTH, SharedCtx, SimdReal, SolverBodies, claimed};
 use crate::solver::kernel::math::MAX_MANIFOLD_POINTS;
+use core::sync::atomic::Ordering;
 
 type Chunk = ContactWithCoulombFriction<SimdReal>;
 type Wide = [u64; SIMD_WIDTH];
 type Motion = [[u64; 3]; 2];
 
 pub(super) const INTERVAL: usize = 8;
+
+pub(super) fn omitted(repeat_at: usize, budget: usize) -> usize {
+    if repeat_at == 0 {
+        return 0;
+    }
+    // 只省去完整周期，保留真正的末轮投影和末轮前后的观测。
+    (budget - repeat_at - 1) / INTERVAL * INTERVAL
+}
 
 fn bits(value: SimdReal) -> Wide {
     let lanes: [f64; SIMD_WIDTH] = value.into();
@@ -27,6 +36,7 @@ pub(super) struct ContactDelta {
     motion: [[Motion; SIMD_WIDTH]; 2],
     impulses: [[Wide; 3]; MAX_MANIFOLD_POINTS],
     fixed: bool,
+    pub(super) reused: usize,
 }
 
 impl ContactDelta {
@@ -57,11 +67,62 @@ impl ContactDelta {
         }
         let same = self.unchanged(c, bodies);
         if self.fixed && same {
+            self.reused += 1;
             return false;
         }
         c.solve(bodies, true, true);
         self.fixed = same && self.unchanged(c, bodies);
         true
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct JointDelta {
+    motion: [Motion; 2],
+    impulse: u64,
+}
+
+impl SharedCtx<'_> {
+    // 只有撞击的单组无偏阶段调用；检查点在所有颜色、溢出行和重载块写回之后。
+    pub(super) unsafe fn checkpoint(&self, chunks: &[Chunk], round: usize) {
+        let bodies = &self.solver_bodies;
+        let first = round + 1 == INTERVAL;
+        let mut repeated = !first;
+        let deltas = unsafe { claimed(self.deltas) };
+        debug_assert_eq!(deltas.len(), chunks.len());
+        for (delta, c) in deltas.iter_mut().zip(chunks) {
+            if first {
+                delta.reused = 0;
+            }
+            repeated = repeated && delta.unchanged(c, bodies);
+            delta.capture(c, bodies);
+        }
+
+        let mut joints = self.joint_deltas.iter();
+        let mut visit = |a, b, impulse: f64| {
+            let state = JointDelta {
+                motion: [motion(bodies, a), motion(bodies, b)],
+                impulse: impulse.to_bits(),
+            };
+            let previous = joints.next().unwrap().replace(state);
+            repeated &= previous == state;
+        };
+        for row in self.joint_constraints {
+            let joint = row.get();
+            visit(joint.solver_vel1[0], joint.solver_vel2[0], joint.impulse);
+        }
+        for row in self.simd_constraints {
+            let joint = row.get();
+            let impulses: [f64; SIMD_WIDTH] = joint.impulse.into();
+            for (lane, j) in impulses.into_iter().enumerate() {
+                visit(joint.solver_vel1[lane], joint.solver_vel2[lane], j);
+            }
+        }
+        debug_assert!(joints.next().is_none());
+        if repeated {
+            // 迟到的工人可能还在经过更早的屏障，不能只发布一个布尔值。
+            self.repeat_at.store(round, Ordering::Relaxed);
+        }
     }
 }
 
@@ -71,6 +132,18 @@ mod tests {
     use crate::solver::kernel::dynamics::solver::reset_buffer;
     use core::cell::Cell;
     use simba::simd::SimdValue;
+
+    #[test]
+    fn only_complete_periods_before_the_last_sweep_are_omitted() {
+        for budget in 128..=145 {
+            assert_eq!(omitted(0, budget), 0);
+            for at in (2 * INTERVAL - 1..budget).step_by(INTERVAL) {
+                let skip = omitted(at, budget);
+                assert!(skip.is_multiple_of(INTERVAL));
+                assert!((1..=INTERVAL).contains(&(budget - at - skip)));
+            }
+        }
+    }
 
     fn contact() -> Chunk {
         let mut rows: Vec<Chunk> = Vec::new();

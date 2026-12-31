@@ -320,6 +320,8 @@ pub(crate) struct SolvedPass {
     pub affected: Vec<RigidBodyHandle>,
     pub projection: SweepProjection,
     pub sweep_queries: usize,
+    pub skipped_iterations: usize,
+    pub reused_contact_chunks: usize,
     #[cfg(feature = "bench-narrow")]
     pub solve_time: std::time::Duration,
     #[cfg(feature = "bench-narrow")]
@@ -340,6 +342,8 @@ impl SolvedPass {
             affected: Vec::new(),
             projection: SweepProjection::default(),
             sweep_queries: 0,
+            skipped_iterations: 0,
+            reused_contact_chunks: 0,
             #[cfg(feature = "bench-narrow")]
             solve_time: std::time::Duration::ZERO,
             #[cfg(feature = "bench-narrow")]
@@ -358,6 +362,8 @@ impl SolvedPass {
         self.affected.clear();
         self.projection.clear();
         self.sweep_queries = 0;
+        self.skipped_iterations = 0;
+        self.reused_contact_chunks = 0;
         #[cfg(feature = "bench-narrow")]
         {
             self.sweep_time = std::time::Duration::ZERO;

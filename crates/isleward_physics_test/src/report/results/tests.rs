@@ -32,7 +32,7 @@ fn fields(checks: &Checks) -> BTreeMap<&'static str, String> {
     let values = line.strip_suffix('\n').unwrap().split('\t');
     assert_eq!(HEADER.split('\t').count(), values.clone().count());
     let row: BTreeMap<_, _> = HEADER.split('\t').zip(values.map(String::from)).collect();
-    assert_eq!(row.len(), 26);
+    assert_eq!(row.len(), 28);
     row
 }
 
@@ -64,6 +64,22 @@ fn legacy_prefix_and_actual_stop_counts_survive_multiple_frames() {
     assert_eq!(row["warm"], "3");
     assert_eq!(row["max_last_delta_mps"], "2.5e-1");
     assert_eq!(row["residual_mps"], "7.5e-1");
+    let mut cycle = solve(
+        SolveStop::RepeatedState { skipped: 112 },
+        [0, 16],
+        0,
+        1e-17,
+        0.,
+    );
+    cycle.pass = isleward_physics::SolvePass::Impact;
+    checks.convergence.record(&[cycle]);
+    let row = fields(&checks);
+    assert_eq!(row["solves"], "4");
+    assert_eq!(row["stabilization_iterations"], "20");
+    assert_eq!(row["repeated_state"], "1");
+    assert_eq!(row["skipped_iterations"], "112");
+    assert_eq!(row["fixed_budget"], "1");
+    assert_eq!(row["stopped_by_delta"], "1");
 }
 
 #[test]
@@ -79,6 +95,7 @@ fn uninstrumented_empty_and_measured_zero_are_distinct() {
         assert_eq!(row["solves"], "0");
         assert_eq!(row["residual_mps"], "0e0");
         assert_eq!(row["stabilization_iterations"], "NA");
+        assert_eq!(row["skipped_iterations"], "NA");
         assert_eq!(row["max_last_delta_mps"], "NA");
     }
     checks
@@ -86,6 +103,7 @@ fn uninstrumented_empty_and_measured_zero_are_distinct() {
         .record(&[solve(SolveStop::FixedBudget, [1, 0], 0, 0., 0.)]);
     let row = fields(&checks);
     assert_eq!(row["stabilization_iterations"], "0");
+    assert_eq!(row["skipped_iterations"], "0");
     assert_eq!(row["max_last_delta_mps"], "0e0");
     assert_eq!(row["capped"], "0");
     checks
@@ -104,6 +122,7 @@ fn missing_observations_are_not_zero_or_a_complete_peak() {
     assert_eq!(missing["solves"], "1");
     assert_eq!(missing["unobserved"], "1");
     assert_eq!(missing["stabilization_iterations"], "NA");
+    assert_eq!(missing["skipped_iterations"], "NA");
     assert_eq!(missing["max_last_delta_mps"], "NA");
     checks
         .convergence
@@ -116,6 +135,7 @@ fn missing_observations_are_not_zero_or_a_complete_peak() {
     assert_eq!(partial["warm"], "1");
     assert_eq!(partial["residual_mps"], "1.25e-1");
     assert_eq!(partial["stabilization_iterations"], "NA");
+    assert_eq!(partial["skipped_iterations"], "NA");
     assert_eq!(partial["max_last_delta_mps"], "NA");
 }
 

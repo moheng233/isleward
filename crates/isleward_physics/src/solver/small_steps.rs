@@ -57,6 +57,9 @@ impl Default for SmallStepConfig {
 pub struct PassStats {
     pub passes: usize,
     pub projected_passes: usize,
+    pub repeated_passes: usize,
+    pub skipped_iterations: usize,
+    pub reused_contact_chunks: usize,
     pub body_steps: usize,
     pub contact_rows: usize,
     pub max_normal_error_mps: f64,

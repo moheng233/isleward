@@ -46,6 +46,8 @@ fn stack(layers: u64, top_ratio: f64) -> Result<(), String> {
     let mut broad = BroadPhase::default();
     let mut solves = 0;
     let mut fixed = Exits::default();
+    let mut repeated = Exits::default();
+    let mut skipped_rounds = 0;
     let mut delta = Exits::default();
     let mut limit = Exits::default();
     let mut unobserved = 0;
@@ -57,6 +59,10 @@ fn stack(layers: u64, top_ratio: f64) -> Result<(), String> {
             solves += 1;
             let exits = match s.stop {
                 SolveStop::FixedBudget => &mut fixed,
+                SolveStop::RepeatedState { skipped } => {
+                    skipped_rounds += skipped;
+                    &mut repeated
+                }
                 SolveStop::Delta => &mut delta,
                 SolveStop::IterationLimit => &mut limit,
                 SolveStop::Unobserved => {
@@ -73,7 +79,10 @@ fn stack(layers: u64, top_ratio: f64) -> Result<(), String> {
             warm_rows += s.warm_rows;
         }
     }
-    assert_eq!(solves, fixed.count + delta.count + limit.count + unobserved);
+    assert_eq!(
+        solves,
+        fixed.count + repeated.count + delta.count + limit.count + unobserved
+    );
     let top_z = bodies[layers as usize].center().z;
     println!(
         concat!(
@@ -81,7 +90,8 @@ fn stack(layers: u64, top_ratio: f64) -> Result<(), String> {
             r#""row_visits":{},"warm_rows":{},"delta_exit_peak_normal_error_mps":{},"#,
             r#""limit_exit_peak_normal_error_mps":{},"top_z_m":{},"fixed_budget":{},"#,
             r#""stopped_by_delta":{},"unobserved":{},"fixed_budget_peak_normal_error_mps":{},"#,
-            r#""stabilization_row_visits":{},"total_row_visits":{}}}"#,
+            r#""stabilization_row_visits":{},"total_row_visits":{},"repeated_state":{},"#,
+            r#""skipped_iterations":{},"repeated_state_peak_normal_error_mps":{}}}"#,
         ),
         layers,
         top_ratio,
@@ -99,6 +109,9 @@ fn stack(layers: u64, top_ratio: f64) -> Result<(), String> {
         fixed.peak_json(),
         stabilization_row_visits,
         biased_row_visits + stabilization_row_visits,
+        repeated.count,
+        skipped_rounds,
+        repeated.peak_json(),
     );
     Ok(())
 }

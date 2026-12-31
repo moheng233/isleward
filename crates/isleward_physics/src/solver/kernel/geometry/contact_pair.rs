@@ -26,6 +26,7 @@ bitflags::bitflags! {
         const COMPUTE_RIGID_IMPULSES = 0b001;
         const PREDICTED_SUPPORT = 0b010;
         const DRIVEN_CONTACT = 0b100;
+        const FRICTION_IN_BIAS = 0b1000;
     }
 }
 

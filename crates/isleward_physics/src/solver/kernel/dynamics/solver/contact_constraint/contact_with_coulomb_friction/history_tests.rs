@@ -7,6 +7,39 @@ use crate::solver::kernel::{
 use std::cell::Cell;
 
 #[test]
+fn mixed_bias_pass_only_changes_the_selected_tangent_impulses() {
+    use crate::solver::kernel::dynamics::solver::SolverVel;
+    type V = <SimdReal as ScalarType>::Vector;
+    let one = SimdReal::splat(1.);
+    let zero = SimdReal::zero();
+    let mut active = zero;
+    active.replace(0, 1.);
+    let mask = active.simd_gt(zero);
+    let mut tangent = ContactConstraintTangentPart::<SimdReal> {
+        r: [one, one, zero],
+        impulse: TangentImpulse::new(one, zero),
+        impulse_accumulator: Default::default(),
+        rhs: [one, zero],
+        rhs_wo_bias: [zero; 2],
+        torque_dir1: Default::default(),
+        torque_dir2: Default::default(),
+        ii_torque_dir1: Default::default(),
+        ii_torque_dir2: Default::default(),
+    };
+    let x = V::new(one, zero, zero);
+    let y = V::new(zero, one, zero);
+    let mut a = SolverVel::default();
+    let mut b = SolverVel::default();
+    tangent.solve([&x, &y], &x, &x, zero, Some(mask), [&mut a, &mut b]);
+    for lane in 0..SIMD_WIDTH {
+        let delta = if lane == 0 { -1. } else { 0. };
+        assert_eq!(tangent.impulse[0].extract(lane), 1. + delta);
+        assert_eq!(a.linear[0].extract(lane), delta);
+        assert_eq!(b.linear[0].extract(lane), -delta);
+    }
+}
+
+#[test]
 fn only_penetrating_points_harden_over_the_contact_tolerance() {
     for (gap, expected) in [
         (0.001, 1.),

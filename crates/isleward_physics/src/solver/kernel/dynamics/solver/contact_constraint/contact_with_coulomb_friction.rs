@@ -6,7 +6,7 @@ use crate::solver::kernel::dynamics::solver::contact_constraint::BLOCK_SOLVER_MI
 use crate::solver::kernel::dynamics::solver::manifold_store::ManifoldStore;
 use crate::solver::kernel::dynamics::solver::solver_body::SolverBodies;
 use crate::solver::kernel::dynamics::solver::solver_contact_graph::ContactRef;
-use crate::solver::kernel::geometry::{ContactManifold, SimdSolverContact};
+use crate::solver::kernel::geometry::{ContactManifold, SimdSolverContact, SolverFlags};
 use crate::solver::kernel::math::{
     DIM, MAX_MANIFOLD_POINTS, Real, SIMD_WIDTH, SimdReal, TangentImpulse,
 };
@@ -124,6 +124,12 @@ impl ContactWithCoulombFrictionBuilder {
         out_constraint.solver_vel1 = ids1;
         out_constraint.solver_vel2 = ids2;
         out_constraint.manifold_id = manifold_id;
+        out_constraint.bias_friction = SimdReal::from(array![|ii| manifolds[ii]
+            .data
+            .solver_flags
+            .contains(SolverFlags::FRICTION_IN_BIAS)
+            as u8 as Real])
+        .simd_gt(SimdReal::zero());
         out_constraint.num_contacts = num_points as u8;
         out_builder.local_n1 = poses1.rotation.inverse() * force_dir1;
         out_builder.restitution = restitution;
@@ -496,6 +502,7 @@ pub(crate) struct ContactWithCoulombFriction<N: ScalarType> {
     pub im2: N::Vector,
     pub cfm_factor: N,
     pub limit: N,
+    pub bias_friction: N::SimdBool,
 
     pub tangent1: N::Vector, // One of the friction force directions.
     pub normal_part: [ContactConstraintNormalPart<N>; MAX_MANIFOLD_POINTS],
@@ -601,8 +608,9 @@ impl ContactWithCoulombFriction<SimdReal> {
         /*
          * Solve friction.
          */
-        if solve_friction {
+        if solve_friction || self.bias_friction.any() {
             let tangents1 = [&self.tangent1, &self.dir1.gcross(self.tangent1)];
+            let mask = (!solve_friction).then_some(self.bias_friction);
 
             for (tangent_part, normal_part) in tangent_parts.iter_mut().zip(normal_parts.iter()) {
                 let limit = self.limit * normal_part.impulse;
@@ -611,8 +619,8 @@ impl ContactWithCoulombFriction<SimdReal> {
                     &self.im1,
                     &self.im2,
                     limit,
-                    &mut solver_vel1,
-                    &mut solver_vel2,
+                    mask,
+                    [&mut solver_vel1, &mut solver_vel2],
                 );
             }
         }

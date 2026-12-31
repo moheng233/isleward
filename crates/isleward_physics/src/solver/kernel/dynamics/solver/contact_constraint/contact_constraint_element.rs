@@ -65,8 +65,8 @@ impl<N: ScalarType> ContactConstraintTangentPart<N> {
         im1: &N::Vector,
         im2: &N::Vector,
         limit: N,
-        solver_vel1: &mut SolverVel<N>,
-        solver_vel2: &mut SolverVel<N>,
+        mask: Option<N::SimdBool>,
+        [solver_vel1, solver_vel2]: [&mut SolverVel<N>; 2],
     ) where
         N::AngVector: DotProduct<N::AngVector, Result = N>,
     {
@@ -95,7 +95,11 @@ impl<N: ScalarType> ContactConstraintTangentPart<N> {
                 (k11 * dvel_1 - k12 * dvel_0) * inv_det
             ];
             let new_impulse = self.impulse - delta_impulse;
-            let new_impulse = { new_impulse.simd_cap_magnitude(limit) };
+            let mut new_impulse = new_impulse.simd_cap_magnitude(limit);
+            if let Some(enabled) = mask {
+                // 同批其他接触仍持有热启动冲量，本轮不能把它们投影到零。
+                new_impulse = new_impulse.select(enabled, self.impulse);
+            }
 
             let dlambda = new_impulse - self.impulse;
             self.impulse = new_impulse;

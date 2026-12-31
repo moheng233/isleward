@@ -96,16 +96,27 @@ pub(in super::super) fn update(
     if count == 0 {
         return None;
     }
-    // 裁剪可能只剩一行。用上次三点的材料位置辨别整面微开和真正的翘边。
     if count < 3 {
+        let mut near = Real::INFINITY;
+        let mut far: Real = 0.;
         for (local, gap) in anchor.footprint {
             let delta = pose12.transform_point(local) - anchor.pose12.transform_point(local);
             let lift = delta.dot(local_normal);
-            if gap + lift > CONTACT_BAND_M
-                || (delta - local_normal * lift).length_squared() > MAX_SLIP.powi(2)
-            {
+            if (delta - local_normal * lift).length_squared() > MAX_SLIP.powi(2) {
                 return None;
             }
+            near = near.min(gap + lift);
+            far = far.max(gap + lift);
+        }
+        // 两点留存要求最近顶点到另两点的中点仍在带内，保证至少四分之一的原承载面积。
+        // 单点不能验证支撑方向，须整面留存。穿入不抵扣远端抬升。
+        let opening = if count == 1 {
+            far
+        } else {
+            (near.max(0.) + far) * 0.5
+        };
+        if opening > CONTACT_BAND_M {
+            return None;
         }
     }
     for m in manifolds {

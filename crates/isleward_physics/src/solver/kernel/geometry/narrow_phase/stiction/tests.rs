@@ -188,3 +188,32 @@ fn clipping_to_one_point_cannot_capture_or_retain_a_lifted_face() {
     let saved = patch_at(&mut parts, &bodies, Vector::Z * 0.00005, Some(anchor)).unwrap();
     assert!(patch_at(&mut parts, &bodies, Vector::Z * 0.0002, Some(saved)).is_none());
 }
+
+#[cfg(feature = "avbd")]
+#[test]
+fn clipped_support_needs_area_without_exchanging_penetration_for_lift() {
+    use crate::solver::kernel::math::Rotation;
+    let (bodies, m) = stack();
+    let trial = |rows, height, angle| {
+        let mut parts = [m.clone()];
+        let anchor = patch_at(&mut parts, &bodies, Vector::ZERO, None);
+        parts[0].data.solver_contacts.truncate(rows);
+        let pose = Pose::from_parts(
+            Vector::Z * height,
+            Rotation::from_scaled_axis(Vector::Y * angle),
+        );
+        patch::update(
+            &mut parts,
+            bodies.each_ref().map(Some),
+            [Pose::IDENTITY, pose],
+            pose,
+            anchor,
+            false,
+        )
+        .is_some()
+    };
+    assert!(trial(2, 0.000075, 0.000075));
+    assert!(!trial(1, 0.000075, 0.000075));
+    assert!(!trial(2, 0.00011, 0.00011));
+    assert!(!trial(2, 0.00009, 0.00013));
+}

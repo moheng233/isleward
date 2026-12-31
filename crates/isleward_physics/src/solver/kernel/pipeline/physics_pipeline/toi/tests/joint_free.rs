@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(feature = "avbd")]
+mod avbd;
+
 fn child(w: &mut State, index: usize, extra: usize) -> RigidBodyHandle {
     let mut rb = RigidBodyBuilder::dynamic()
         .translation(4. * index as f64 * Vector::X)

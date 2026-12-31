@@ -1,10 +1,12 @@
 use super::{Batch, Body, Contact, Settings};
 use rayon::prelude::*;
 
+const MIN_ADAPTIVE_BODIES: usize = 16;
+
 #[derive(Default)]
 pub(super) struct Shards {
     lanes: Vec<Lane>,
-    owner: Vec<usize>,
+    owner: Vec<(usize, usize)>,
     pending: Vec<usize>,
     used: usize,
 }
@@ -12,7 +14,8 @@ pub(super) struct Shards {
 #[derive(Default)]
 struct Lane {
     global: Batch,
-    local: Batch,
+    groups: Vec<Batch>,
+    large: usize,
     weight: usize,
     index: Vec<usize>,
     nodes: Vec<Body>,
@@ -21,7 +24,7 @@ struct Lane {
 
 impl Shards {
     pub(super) fn active(&self) -> bool {
-        self.used > 1
+        self.used > 1 || self.used == 1 && self.lanes[0].large > 0
     }
 
     pub(super) fn assign(
@@ -30,14 +33,16 @@ impl Shards {
         nodes: &[Body],
         rows: &[Contact],
         workers: usize,
+        adaptive: bool,
     ) {
         self.used = 0;
-        if workers < 2 {
+        if workers < 2 && (!adaptive || batch.slots.len() < MIN_ADAPTIVE_BODIES) {
             return;
         }
-        self.owner.resize(nodes.len(), usize::MAX);
+        let workers = workers.max(1);
+        self.owner.resize(nodes.len(), (usize::MAX, 0));
         for &i in &batch.slots {
-            self.owner[i] = usize::MAX;
+            self.owner[i] = (usize::MAX, 0);
         }
         if self.lanes.len() < workers {
             self.lanes.resize_with(workers, Lane::default);
@@ -45,11 +50,19 @@ impl Shards {
         let lanes = &mut self.lanes[..workers];
         for lane in &mut *lanes {
             lane.weight = 0;
+            lane.large = 0;
             lane.global.slots.clear();
             lane.global.rows.clear();
+            if lane.groups.is_empty() {
+                lane.groups.push(Batch::default());
+            }
+            for group in &mut lane.groups {
+                group.slots.clear();
+                group.rows.clear();
+            }
         }
         for &root in &batch.slots {
-            if self.owner[root] != usize::MAX {
+            if self.owner[root].0 != usize::MAX {
                 continue;
             }
             let k = lanes
@@ -59,16 +72,31 @@ impl Shards {
                 .unwrap()
                 .0;
             self.used = self.used.max(k + 1);
-            self.owner[root] = k;
+            self.owner[root].0 = k;
+            self.pending.clear();
             self.pending.push(root);
-            while let Some(i) = self.pending.pop() {
+            let mut cursor = 0;
+            while cursor < self.pending.len() {
+                let i = self.pending[cursor];
+                cursor += 1;
                 lanes[k].weight += nodes[i].rows.len();
                 for &(j, side) in &nodes[i].rows {
                     let other = rows[j].ends[1 - side];
-                    if nodes[other].inertia.is_some() && self.owner[other] == usize::MAX {
-                        self.owner[other] = k;
+                    if nodes[other].inertia.is_some() && self.owner[other].0 == usize::MAX {
+                        self.owner[other].0 = k;
                         self.pending.push(other);
                     }
+                }
+            }
+            // 小岛共用全预算。大岛独立停轮，避免调度分片改变收敛结果。
+            if adaptive && self.pending.len() >= MIN_ADAPTIVE_BODIES {
+                let lane = &mut lanes[k];
+                lane.large += 1;
+                if lane.large == lane.groups.len() {
+                    lane.groups.push(Batch::default());
+                }
+                for &i in &self.pending {
+                    self.owner[i].1 = lane.large;
                 }
             }
         }
@@ -77,12 +105,24 @@ impl Shards {
         }
         // 只按连通性分配任务，不能用遍历顺序替代原刚体和力的累加顺序。
         for &i in &batch.slots {
-            self.lanes[self.owner[i]].global.slots.push(i);
+            let (k, group) = self.owner[i];
+            let lane = &mut self.lanes[k];
+            let local = lane.global.slots.len();
+            lane.groups[group]
+                .slots
+                .push(if self.used == 1 { i } else { local });
+            lane.global.slots.push(i);
         }
         for &j in &batch.rows {
             let [a, b] = rows[j].ends;
             let dynamic = if nodes[a].inertia.is_some() { a } else { b };
-            self.lanes[self.owner[dynamic]].global.rows.push(j);
+            let (k, group) = self.owner[dynamic];
+            let lane = &mut self.lanes[k];
+            let local = lane.global.rows.len();
+            lane.groups[group]
+                .rows
+                .push(if self.used == 1 { j } else { local });
+            lane.global.rows.push(j);
         }
     }
 
@@ -93,15 +133,35 @@ impl Shards {
         p: &Settings,
         h: f64,
         count: usize,
-    ) {
+        correcting: bool,
+    ) -> usize {
+        let solve = |groups: &[Batch], bodies: &mut [Body], contacts: &mut [Contact]| {
+            groups
+                .iter()
+                .enumerate()
+                .filter(|(_, batch)| !batch.rows.is_empty())
+                .map(|(index, batch)| {
+                    batch.solve(bodies, contacts, p, h, count, !correcting && index > 0)
+                })
+                .max()
+                .unwrap_or(0)
+        };
         let lanes = &mut self.lanes[..self.used];
-        lanes.par_iter_mut().for_each(|lane| {
-            lane.gather(nodes, rows);
-            for _ in 0..count {
-                lane.local
-                    .iterate(&mut lane.nodes, &mut lane.contacts, p, h);
-            }
-        });
+        if let [lane] = lanes {
+            return solve(&lane.groups[..=lane.large], nodes, rows);
+        }
+        let rounds = lanes
+            .par_iter_mut()
+            .map(|lane| {
+                lane.gather(nodes, rows);
+                solve(
+                    &lane.groups[..=lane.large],
+                    &mut lane.nodes,
+                    &mut lane.contacts,
+                )
+            })
+            .max()
+            .unwrap_or(0);
         for lane in lanes {
             for (&i, node) in lane.global.slots.iter().zip(&lane.nodes) {
                 nodes[i].velocity = node.velocity;
@@ -113,6 +173,7 @@ impl Shards {
                 rows[j].stick = row.stick;
             }
         }
+        rounds
     }
 }
 
@@ -132,8 +193,6 @@ impl Lane {
             out.inertia = nodes[i].inertia;
             out.rows.clear();
         }
-        self.local.slots.clear();
-        self.local.slots.extend(0..len);
         self.contacts.clear();
         for &j in &self.global.rows {
             let mut row = rows[j];
@@ -147,6 +206,7 @@ impl Lane {
                         self.nodes.push(Body::default());
                     }
                     self.nodes[len].velocity = src.velocity;
+                    self.nodes[len].delta = src.delta;
                     len += 1;
                 } else if src.inertia.is_some() {
                     self.nodes[*id].rows.push((self.contacts.len(), side));
@@ -155,8 +215,6 @@ impl Lane {
             }
             self.contacts.push(row);
         }
-        self.local.rows.clear();
-        self.local.rows.extend(0..self.contacts.len());
     }
 }
 
@@ -194,6 +252,76 @@ mod tests {
             }
         }
         s
+    }
+
+    fn columns(speeds: &[f64], height: usize) -> Session {
+        let mut s = Session::default();
+        s.nodes.push(Body::default());
+        for &speed in speeds {
+            let mut lower = 0;
+            for _ in 0..height {
+                let id = s.nodes.len();
+                let mut node = Body {
+                    inertia: Some(Inertia {
+                        mass: 1.,
+                        columns: [Vector::X, Vector::Y, Vector::Z],
+                    }),
+                    ..Body::default()
+                };
+                node.free.linvel = -speed * Vector::Z;
+                node.velocity = node.free;
+                node.rows.push((s.contacts.len(), 0));
+                if lower != 0 {
+                    s.nodes[lower].rows.push((s.contacts.len(), 1));
+                }
+                s.nodes.push(node);
+                s.contacts.push(Contact {
+                    ends: [id, lower],
+                    ..point()
+                });
+                lower = id;
+            }
+        }
+        s.slots.extend(0..s.nodes.len());
+        s.partition(&PARAMS);
+        s
+    }
+
+    #[test]
+    fn stop_is_local_even_when_components_share_a_lane_and_ground() {
+        let h = 0.;
+        let mut light = columns(&[0.0001], 32);
+        assert_eq!(light.run(&PARAMS, h, false), 24);
+        let mut pressed = columns(&[0.0001], 32);
+        assert_eq!(pressed.run(&PARAMS, 1. / 240., false), PARAMS.regular);
+        let mut small = columns(&[0.0001; 8], 8);
+        assert_eq!(small.run(&PARAMS, h, false), PARAMS.instant);
+        let mut single = columns(&[0.0001, 1., 1., 1.], 32);
+        let mut parallel = columns(&[0.0001, 1., 1., 1.], 32);
+        let config = Settings {
+            parallel: false,
+            ..PARAMS
+        };
+        assert_eq!(single.run(&config, h, false), PARAMS.instant);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        assert_eq!(
+            pool.install(|| parallel.run(&PARAMS, h, false)),
+            PARAMS.instant
+        );
+        assert_eq!(parallel.shards[0].used, 4);
+        for (a, b) in single.contacts.iter().zip(&parallel.contacts) {
+            assert_eq!(a.impulse, b.impulse);
+            assert_eq!(a.rho, b.rho);
+        }
+        for (a, b) in single.nodes.iter().zip(&light.nodes) {
+            assert_eq!(a.velocity, b.velocity);
+        }
+        for (a, b) in single.nodes.iter().zip(&parallel.nodes) {
+            assert_eq!(a.velocity, b.velocity);
+        }
     }
 
     #[test]

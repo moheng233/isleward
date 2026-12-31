@@ -237,7 +237,41 @@ struct Batch {
 }
 
 impl Batch {
-    fn iterate(&self, nodes: &mut [Body], contacts: &mut [Contact], p: &Settings, h: f64) {
+    fn solve(
+        &self,
+        nodes: &mut [Body],
+        contacts: &mut [Contact],
+        p: &Settings,
+        h: f64,
+        count: usize,
+        adaptive: bool,
+    ) -> usize {
+        // 只有低速、无外力的余量修正可按接触尺度收敛。常规承压还要保持静态平衡。
+        let settling = adaptive
+            && h == 0.
+            && self
+                .rows
+                .iter()
+                .all(|&j| contacts[j].rate(nodes).length_squared() <= 0.01_f64.powi(2));
+        let speed = if settling { 1e-4 } else { 1e-9 };
+        for round in 1..=count {
+            let sample = adaptive && round >= 24 && round % 8 == 0 && round < count;
+            let settled = self.iterate(nodes, contacts, p, h, sample.then_some(speed));
+            if settled {
+                return round;
+            }
+        }
+        count
+    }
+
+    fn iterate(
+        &self,
+        nodes: &mut [Body],
+        contacts: &mut [Contact],
+        p: &Settings,
+        h: f64,
+        tolerance: Option<f64>,
+    ) -> bool {
         for &i in &self.slots {
             let body = &nodes[i];
             let inertia = body.inertia.unwrap();
@@ -255,10 +289,22 @@ impl Batch {
             nodes[i].velocity += delta;
             nodes[i].delta = delta;
         }
+        let mut settled = tolerance.is_some();
         for &j in &self.rows {
             let row = &mut contacts[j];
+            let previous = row.impulse;
             row.update(row.rate(nodes), p, h);
+            if settled && let Some(limit) = tolerance {
+                // 刚体块和对偶冲量都要收敛，旋转以实际接触点的速度计。
+                let impulse = 4. * row.mass * limit;
+                settled = (row.impulse - previous).length_squared() <= impulse * impulse
+                    && row.ends.iter().zip(row.arms).all(|(&i, arm)| {
+                        let d = nodes[i].delta;
+                        (d.linvel + d.angvel.cross(arm)).length_squared() <= limit * limit
+                    });
+            }
         }
+        settled
     }
 }
 
@@ -317,11 +363,11 @@ impl Session {
 
     fn run(&mut self, p: &Settings, h: f64, correcting: bool) -> usize {
         let mut rounds = 0;
-        for ((batch, shards), config) in self
+        for ((batch, shards), (config, adaptive)) in self
             .batches
             .iter()
             .zip(&mut self.shards)
-            .zip([*p, p.loaded()])
+            .zip([(*p, true), (p.loaded(), false)])
         {
             if batch.rows.is_empty() {
                 continue;
@@ -339,16 +385,28 @@ impl Session {
                 } else {
                     0
                 };
-                shards.assign(batch, &self.nodes, &self.contacts, workers);
+                shards.assign(batch, &self.nodes, &self.contacts, workers, adaptive);
             }
-            if shards.active() {
-                shards.run(&mut self.nodes, &mut self.contacts, &config, h, count);
+            let used = if shards.active() {
+                shards.run(
+                    &mut self.nodes,
+                    &mut self.contacts,
+                    &config,
+                    h,
+                    count,
+                    correcting,
+                )
             } else {
-                for _ in 0..count {
-                    batch.iterate(&mut self.nodes, &mut self.contacts, &config, h);
-                }
-            }
-            rounds = rounds.max(count);
+                batch.solve(
+                    &mut self.nodes,
+                    &mut self.contacts,
+                    &config,
+                    h,
+                    count,
+                    false,
+                )
+            };
+            rounds = rounds.max(used);
         }
         rounds
     }
@@ -587,7 +645,7 @@ mod tests {
     impl Session {
         fn iterate(&mut self, p: &Settings, h: f64) {
             self.partition(p);
-            self.batches[0].iterate(&mut self.nodes, &mut self.contacts, p, h);
+            self.batches[0].iterate(&mut self.nodes, &mut self.contacts, p, h, None);
         }
     }
 

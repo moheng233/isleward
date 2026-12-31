@@ -10,7 +10,7 @@ use crate::solver::kernel::dynamics::{
     IntegrationParameters, IslandManager, JointGraphEdge, JointIndex, RigidBodySet,
 };
 use crate::solver::kernel::math::Real;
-use crate::solver::kernel::pipeline::toi::{SolveSelection, SolvedPass};
+use crate::solver::kernel::pipeline::toi::{ConstraintUpdate, SolvedPass};
 use parry3d_f64::math::SIMD_WIDTH;
 
 use super::sync::StageSync;
@@ -40,33 +40,18 @@ impl StagedIslandSolver {
         // The narrow-phase's per-body masks of persistent contact solver colors,
         // used to color the joints in the same color space as the contacts.
         contact_color_masks: &[u128],
-        timed: Option<(&SolveSelection, &mut SolvedPass)>,
+        update: Option<&ConstraintUpdate>,
+        mut pass: Option<&mut SolvedPass>,
     ) {
         let active = islands.island(island_id).bodies();
-        let window = timed.as_ref().map(|(selection, pass)| {
-            assert_eq!(pass.phase, selection.phase);
-            pass.window
-        });
-        let closure = timed.as_ref().and_then(|(selection, pass)| {
-            (pass.window.external_dt == 0.).then(|| {
-                selection.closure(active, bodies, graph, store, impulse_joints, joint_indices)
-            })
-        });
-        let mut pass = timed.map(|(_, pass)| pass);
-        let (graph, joint_indices) = closure.as_ref().map_or((graph, joint_indices), |set| {
-            (&set.graph, set.joints.as_slice())
-        });
+        let window = pass.as_ref().map(|p| p.window);
         let mut joint_samples = JointSamples::default();
         if let Some(p) = pass.as_deref_mut() {
             p.affected.clear();
             p.freeze(graph, store, impulse_joints, joint_indices);
-            if let Some(set) = &closure {
-                p.affected.extend(
-                    active
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &h)| set.selected[i].then_some(h)),
-                );
+            if let Some(set) = update {
+                p.affected
+                    .extend(set.outputs().iter().map(|&i| active[i as usize]));
                 if joint_indices.is_empty()
                     && super::SweepProjection::commit(p, bodies, store, &mut self.diagnostics)
                 {
@@ -94,7 +79,7 @@ impl StagedIslandSolver {
             joint_assembly_epoch,
             contact_color_masks,
             window,
-            closure.as_ref().map(|set| set.selected.as_slice()),
+            update,
             joint_samples,
         );
         if let Some(pass) = pass {
@@ -117,7 +102,7 @@ impl StagedIslandSolver {
         joint_assembly_epoch: u32,
         contact_color_masks: &[u128],
         window: Option<super::Window>,
-        selected: Option<&[bool]>,
+        update: Option<&ConstraintUpdate>,
         joint_samples: JointSamples<'_>,
     ) -> usize {
         // Substep solve-groups: each group (contiguous constraint-closed awake-body range, keyed
@@ -125,7 +110,7 @@ impl StagedIslandSolver {
         // real substeps buy convergence on high mass ratios, unlike the flat PGS sweeps they
         // replaced.
         let island_bodies = islands.island(island_id).bodies();
-        let advance = selected.is_none();
+        let advance = update.is_none();
         let multi_group = advance && islands.solve_groups.len() >= 2;
         let max_extra = islands
             .solve_groups
@@ -521,7 +506,7 @@ impl StagedIslandSolver {
             drift_dt: window.map_or(base_params.dt, |w| w.drift_dt),
             sweeps,
             joint_samples,
-            selected,
+            update,
             chunk_segments: &self.chunk_segments,
             num_chunks,
             groups: &self.groups,

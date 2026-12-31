@@ -270,9 +270,13 @@ pub(super) fn warm_rows(constraint: &Constraint) -> usize {
 impl SharedCtx<'_> {
     pub(super) fn sample_sweep(&self, stage: usize, worker: usize, group: &GroupLayout) -> usize {
         let mut done = 0;
-        while let Some(claim) = self.sync.claim(stage, &group.bodies, BODY_BATCH, worker) {
+        let domain = self
+            .update
+            .map_or_else(|| group.bodies.clone(), |u| 0..u.inputs().len());
+        while let Some(claim) = self.sync.claim(stage, &domain, BODY_BATCH, worker) {
             done += claim.len();
             for i in claim {
+                let i = self.update.map_or(i, |u| u.inputs()[i] as usize);
                 let velocity = self.solver_bodies.vels[i].get();
                 let out = &self.observations.sweep[i];
                 out.set(match out.get() {
@@ -285,8 +289,8 @@ impl SharedCtx<'_> {
                 });
             }
         }
-        self.sync.complete(stage, done, group.bodies.len());
-        self.sync.sync(stage, group.bodies.len())
+        self.sync.complete(stage, done, domain.len());
+        self.sync.sync(stage, domain.len())
     }
 }
 

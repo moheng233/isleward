@@ -156,7 +156,7 @@ struct SharedCtx<'a> {
     sweeps: delta::Sweeps,
     drift_dt: Real,
     joint_samples: JointSamples<'a>,
-    selected: Option<&'a [bool]>,
+    update: Option<&'a crate::solver::kernel::pipeline::toi::ConstraintUpdate>,
     chunk_segments: &'a [ChunkSegment],
     num_chunks: usize,
     groups: &'a [GroupLayout],

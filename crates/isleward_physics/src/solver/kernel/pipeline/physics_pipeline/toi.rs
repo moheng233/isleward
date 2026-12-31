@@ -39,17 +39,16 @@ fn touching(m: &ContactManifold) -> bool {
         && !m.data.solver_flags.contains(SolverFlags::PREDICTED_SUPPORT)
 }
 
-pub(crate) struct ImpactClosure {
-    pub selected: Vec<bool>,
-    pub graph: SolverContactGraph,
-    pub joints: Vec<JointIndex>,
-}
+mod update;
+pub(crate) use update::ConstraintUpdate;
 
+#[cfg(test)]
 struct Components {
     parent: Vec<u32>,
     sizes: Vec<usize>,
 }
 
+#[cfg(test)]
 impl Components {
     fn new(writable: impl Iterator<Item = bool>) -> Self {
         let parent: Vec<_> = writable
@@ -221,77 +220,6 @@ impl SolveSelection {
             phase: Phase::Impact,
             roots,
         })
-    }
-
-    pub fn closure(
-        &self,
-        active: &[RigidBodyHandle],
-        bodies: &mut RigidBodySet,
-        graph: &SolverContactGraph,
-        store: &ManifoldStore<'_>,
-        joints: &[JointGraphEdge],
-        indices: &[JointIndex],
-    ) -> ImpactClosure {
-        debug_assert_eq!(self.phase, Phase::Impact);
-        let mut groups = Components::new(active.iter().map(|&h| bodies[h].is_dynamic()));
-        for (_, refs) in graph.buckets() {
-            for &id in refs {
-                let m = store.get(id);
-                if touching(m) {
-                    groups.connect(m.data.solver_body_ids);
-                }
-            }
-        }
-        for &id in indices {
-            let joint = &joints[id].weight;
-            if passive(joint) {
-                groups.connect(joint.solver_body_ids);
-            }
-        }
-        let selected = groups.select(self.roots.iter().map(|&h| {
-            let slot = bodies[h].ids.active_set_id;
-            assert_eq!(
-                active.get(slot as usize),
-                Some(&h),
-                "impact island not awake"
-            );
-            slot
-        }));
-        let accepts = |ids: [u32; 2]| {
-            ids.iter()
-                .any(|&id| id != u32::MAX && selected[id as usize])
-        };
-        let mut filtered = SolverContactGraph::new();
-        for (color, refs) in graph.buckets() {
-            for &id in refs {
-                let m = store.get(id);
-                if touching(m) && accepts(m.data.solver_body_ids) {
-                    filtered.insert(color, id);
-                    if m.data.restitution != 0. {
-                        for slot in m.data.solver_body_ids {
-                            if slot != u32::MAX && selected[slot as usize] {
-                                bodies
-                                    .index_mut_internal(active[slot as usize])
-                                    .drift_excluded = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let joints = indices
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let joint = &joints[i].weight;
-                passive(joint) && accepts(joint.solver_body_ids)
-            })
-            .collect();
-        ImpactClosure {
-            graph: filtered,
-            selected,
-            joints,
-        }
     }
 }
 

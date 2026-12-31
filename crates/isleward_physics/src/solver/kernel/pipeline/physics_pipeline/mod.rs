@@ -62,6 +62,7 @@ impl<T: Send + 'static> DeferredBvhOptimizeJob<T> {
 pub struct PhysicsPipeline {
     joint_constraint_indices: Vec<ContactManifoldIndex>,
     joint_selection_primed: bool,
+    update: toi::ConstraintUpdate,
     broad_phase_events: Vec<BroadPhasePairEvent>,
     edits: edits::LocalEdits,
     end_step_collider_aabbs: Vec<(ColliderHandle, crate::solver::kernel::geometry::Aabb)>,
@@ -91,6 +92,7 @@ impl PhysicsPipeline {
 
             joint_constraint_indices: vec![],
             joint_selection_primed: false,
+            update: toi::ConstraintUpdate::default(),
             broad_phase_events: vec![],
             edits: edits::LocalEdits::default(),
             end_step_collider_aabbs: vec![],

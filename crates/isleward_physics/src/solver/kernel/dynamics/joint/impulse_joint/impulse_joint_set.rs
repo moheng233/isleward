@@ -92,6 +92,17 @@ impl ImpulseJointSet {
             .map(|inter| (inter.2.handle, inter.2))
     }
 
+    pub(crate) fn attached_rows(
+        &self,
+        body: RigidBodyHandle,
+    ) -> impl Iterator<Item = (JointIndex, &ImpulseJoint)> {
+        self.rb_graph_ids
+            .get(body.0)
+            .into_iter()
+            .flat_map(move |id| self.joint_graph.graph.edges(*id))
+            .map(|edge| (edge.id().index(), edge.weight()))
+    }
+
     pub fn attached_joints(
         &self,
         body: RigidBodyHandle,

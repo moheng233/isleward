@@ -101,14 +101,16 @@ fn rotation_guard_keeps_the_physical_velocity_and_only_limits_the_path() {
 
 pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
     let sync = ctx.sync;
-    let advance = ctx.selected.is_none();
+    let advance = ctx.update.is_none();
     let solver_bodies = &ctx.solver_bodies;
     let mut warm_count = 0;
     let num_chunks = ctx.num_chunks;
     #[cfg(test)]
     let trace = ctx.sync.num_workers == 1 && std::env::var_os("ISLEWARD_TOI_DETAIL").is_some();
     let all_chunks = 0..num_chunks;
-    let all_island_bodies = 0..ctx.island_bodies.len();
+    let all_island_bodies = 0..ctx
+        .update
+        .map_or(ctx.island_bodies.len(), |u| u.outputs().len());
     // The caller's stage ordinal; every worker passes the same sequence of
     // stage sites, so ordinals agree by construction. See `StageSync`.
     let mut stage = 0;
@@ -118,12 +120,15 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
      * claimed body slots; each writes solver-body slot i for island body i).
      */
     {
-        let all_fill_slots = 0..ctx.island_bodies.len();
+        let all_fill_slots = 0..ctx
+            .update
+            .map_or(ctx.island_bodies.len(), |u| u.inputs().len());
         let stage_work = all_fill_slots.end;
         let mut done = 0;
         while let Some(claimed) = sync.claim(stage, &all_fill_slots, BODY_BATCH, worker_id) {
             let claimed_len = claimed.len();
             for i in claimed {
+                let i = ctx.update.map_or(i, |u| u.inputs()[i] as usize);
                 let handle = ctx.island_bodies[i];
                 // SAFETY: the island assigns each body a unique slot.
                 let rb = unsafe { ctx.bodies.claim(handle.0) };
@@ -722,9 +727,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) -> usize {
         while let Some(claimed) = sync.claim(stage, &all_island_bodies, BODY_BATCH, worker_id) {
             let claimed_len = claimed.len();
             for i in claimed {
-                if ctx.selected.is_some_and(|set| !set[i]) {
-                    continue;
-                }
+                let i = ctx.update.map_or(i, |u| u.outputs()[i] as usize);
                 let handle = ctx.island_bodies[i];
                 // SAFETY: the same unique slots as in the initialization stage.
                 let rb = unsafe { ctx.bodies.claim(handle.0) };

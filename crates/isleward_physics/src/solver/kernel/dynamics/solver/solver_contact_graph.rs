@@ -85,6 +85,19 @@ impl SolverContactGraph {
         }
     }
 
+    pub(crate) fn refill(&mut self, ordered: &[(GraphPos, ContactRef)]) {
+        for bucket in &mut self.buckets {
+            bucket.clear();
+        }
+        for &(pos, id) in ordered {
+            let bucket = pos.bucket() as usize;
+            if bucket >= self.buckets.len() {
+                self.buckets.resize_with(bucket + 1, Vec::new);
+            }
+            self.buckets[bucket].push(id);
+        }
+    }
+
     #[inline]
     pub(crate) fn insert(&mut self, color: u8, contact: ContactRef) -> GraphPos {
         let bucket = bucket_id(color);
@@ -140,15 +153,12 @@ impl SolverContactGraph {
     }
 
     pub(crate) fn buckets(&self) -> impl Iterator<Item = (u8, &[ContactRef])> {
-        self.buckets[..NUM_BUCKETS]
-            .iter()
-            .enumerate()
-            .filter_map(|(id, arr)| {
-                if arr.is_empty() {
-                    None
-                } else {
-                    Some((id as u8, arr.as_slice()))
-                }
-            })
+        self.buckets.iter().enumerate().filter_map(|(id, arr)| {
+            if arr.is_empty() {
+                None
+            } else {
+                Some((id as u8, arr.as_slice()))
+            }
+        })
     }
 }

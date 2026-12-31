@@ -43,24 +43,8 @@ fn impulse(
             drift_dt: 0.,
         },
     );
-    let solver = &mut pipeline.staged_solver;
-    solver.diagnostics.clear();
-    let (graph, store, masks) = w.narrow_phase.solver_data();
-    let epoch = w.impulse_joints.assembly_epoch;
-    solver.init_and_solve(
-        rayon::current_num_threads(),
-        w.islands.awake_island.unwrap(),
-        &w.integration_parameters,
-        &w.islands,
-        &mut w.bodies,
-        graph,
-        &store,
-        w.impulse_joints.joints_mut(),
-        &pipeline.joint_constraint_indices,
-        epoch,
-        masks,
-        Some((&selection, &mut pass)),
-    );
+    pipeline.build_islands_and_solve_velocity_constraints(w, Some((&selection, &mut pass)));
+    check_full_graph(w, pipeline, &selection);
     assert_eq!(pipeline.warm_rows(), 0);
     assert_eq!(pipeline.free_motion().count(), 0);
     let seeds: Vec<_> = pipeline.seeds().collect();
@@ -70,6 +54,125 @@ fn impulse(
         assert_eq!((n, t), (0., Vector::ZERO));
     }
     pass
+}
+
+fn check_full_graph(w: &mut State, pipeline: &PhysicsPipeline, selection: &SolveSelection) {
+    let active = w.islands.island(w.islands.awake_island.unwrap()).bodies();
+    let (graph, store, _) = w.narrow_phase.solver_data();
+    let joints = w.impulse_joints.joints_mut();
+    let mut groups = Components::new(active.iter().map(|&h| w.bodies[h].is_dynamic()));
+    let contacts = || {
+        graph.buckets().flat_map(|(color, refs)| {
+            refs.iter()
+                .copied()
+                .filter(|&id| touching(store.get(id)))
+                .map(move |id| (color, id))
+        })
+    };
+    for (_, id) in contacts() {
+        groups.connect(store.get(id).data.solver_body_ids);
+    }
+    let passive_rows = || {
+        pipeline
+            .joint_constraint_indices
+            .iter()
+            .copied()
+            .filter(|&i| passive(&joints[i].weight))
+    };
+    for i in passive_rows() {
+        groups.connect(joints[i].weight.solver_body_ids);
+    }
+    let selected = groups.select(
+        selection
+            .roots()
+            .iter()
+            .map(|&h| w.bodies[h].ids.active_set_id),
+    );
+    let accepts = |ids: [u32; 2]| {
+        ids.into_iter()
+            .any(|i| i != u32::MAX && selected[i as usize])
+    };
+    let update = &pipeline.update;
+    assert!(
+        update.outputs().iter().copied().eq(selected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &on)| on.then_some(i as u32)))
+    );
+    let actual = update
+        .graph
+        .buckets()
+        .flat_map(|(color, refs)| refs.iter().map(move |&id| (color, id)));
+    assert!(actual.eq(contacts().filter(|&(_, id)| accepts(store.get(id).data.solver_body_ids))));
+    assert!(
+        update
+            .joints
+            .iter()
+            .copied()
+            .eq(passive_rows().filter(|&i| accepts(joints[i].weight.solver_body_ids)))
+    );
+}
+
+#[test]
+fn sparse_updates_read_the_platform_without_propagating_to_its_other_stacks() {
+    let offset = 0.25 * Vector::Z;
+    let stationary = impact_on_platform(Vector::ZERO);
+    let moving = impact_on_platform(offset);
+    for ((v, w), (translated, spin)) in stationary.into_iter().zip(moving) {
+        assert!(translated.distance(v + offset) < 1e-10);
+        assert!(spin.distance(w) < 1e-10);
+    }
+}
+
+fn impact_on_platform(offset: Vector) -> Vec<(Vector, Vector)> {
+    use crate::solver::kernel::RigidBodyType;
+    let (mut w, mut pipeline) = fixture();
+    let (deck, _) = w.insert(
+        RigidBodyBuilder::new(RigidBodyType::KinematicVelocityBased),
+        ColliderBuilder::cuboid(520., 1., 0.5),
+    );
+    let stacks: Vec<_> = (0..256)
+        .map(|i| {
+            [1., 2.].map(|z| {
+                w.insert(
+                    RigidBodyBuilder::dynamic().translation(Vector::new(2. * i as f64, 0., z)),
+                    ColliderBuilder::cuboid(0.5, 0.5, 0.5).density(1.),
+                )
+                .0
+            })
+        })
+        .collect();
+    pipeline.step(&mut w, &());
+    let mut result = Vec::new();
+    w.bodies[deck].set_linvel(offset, true);
+    for h in stacks.iter().flatten() {
+        w.bodies[*h].set_linvel(offset, true);
+    }
+    for i in [255, 0, 128, 255] {
+        let [bottom, top] = stacks[i];
+        let remote = stacks[255 - i][0];
+        let before = w.bodies[remote].linvel();
+        w.bodies[top].set_linvel(offset - Vector::Z, true);
+        let pass = impulse(&mut w, &mut pipeline, vec![top, top]);
+        assert_eq!(pipeline.update.inputs().len(), 3);
+        assert_eq!(pass.affected.len(), 2);
+        assert_eq!(pass.rows.len(), 8);
+        for h in [bottom, top] {
+            assert!(pass.affected.contains(&h));
+            if i == 0 {
+                assert!(w.bodies[h].linvel().distance(offset) < 1e-8);
+            }
+            result.push((w.bodies[h].linvel(), w.bodies[h].angvel()));
+        }
+        assert_eq!(w.bodies[deck].linvel(), offset);
+        assert_eq!(w.bodies[remote].linvel(), before);
+        assert!(
+            pipeline
+                .point_delta(w.bodies[remote].ids.active_set_id, Vector::ZERO)
+                .is_err()
+        );
+    }
+    result
 }
 
 #[test]

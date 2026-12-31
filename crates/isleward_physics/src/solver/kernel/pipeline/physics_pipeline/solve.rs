@@ -320,6 +320,20 @@ impl PhysicsPipeline {
         self.staged_solver.diagnostics.clear();
         if let Some(island_id) = islands.awake_island {
             let num_threads = rayon::current_num_threads();
+            let update = timed.as_ref().and_then(|(selection, pass)| {
+                assert_eq!(pass.phase, selection.phase);
+                (pass.window.external_dt == 0.).then(|| {
+                    self.update.refresh(
+                        selection.roots(),
+                        islands.island(island_id).bodies(),
+                        bodies,
+                        narrow_phase,
+                        impulse_joints,
+                        &self.joint_constraint_indices,
+                    );
+                    &self.update
+                })
+            });
             let (graph, manifold_store, contact_color_masks) = narrow_phase.solver_data();
 
             let joint_assembly_epoch = impulse_joints.assembly_epoch;
@@ -329,13 +343,14 @@ impl PhysicsPipeline {
                 integration_parameters,
                 islands,
                 bodies,
-                graph,
+                update.map_or(graph, |u| &u.graph),
                 &manifold_store,
                 impulse_joints.joints_mut(),
-                &self.joint_constraint_indices,
+                update.map_or(&self.joint_constraint_indices, |u| &u.joints),
                 joint_assembly_epoch,
                 contact_color_masks,
-                timed,
+                update,
+                timed.map(|(_, p)| p),
             );
         }
     }

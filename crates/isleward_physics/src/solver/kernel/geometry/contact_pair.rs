@@ -222,6 +222,8 @@ pub(super) struct DerivedRows {
 pub(super) struct FrictionAnchor {
     pub pose12: Pose,
     pub local_normal: Vector,
+    #[cfg(feature = "avbd")]
+    pub footprint: [(Vector, Real); 3],
 }
 
 #[derive(Clone)]

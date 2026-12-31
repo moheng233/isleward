@@ -3,8 +3,12 @@ use crate::solver::kernel::dynamics::RigidBody;
 use crate::solver::kernel::geometry::{
     ContactManifold, SolverContact, SolverFlags, contact_pair::FrictionAnchor,
 };
-use crate::solver::kernel::math::{MAX_MANIFOLD_POINTS, Pose, Real, Vector};
+#[cfg(any(not(feature = "avbd"), test))]
+use crate::solver::kernel::math::MAX_MANIFOLD_POINTS;
+use crate::solver::kernel::math::{Pose, Real, Vector};
 
+#[cfg(feature = "avbd")]
+pub(super) mod patch;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +26,7 @@ fn supports_load(normal: Vector, body: &RigidBody) -> bool {
         && force.length_squared() <= (1. + MAX_SUPPORT_SLOPE.powi(2)) * compression.powi(2)
 }
 
+#[cfg(any(not(feature = "avbd"), test))]
 fn support_face(m: &ContactManifold) -> bool {
     let rows = &m.data.solver_contacts;
     let Some(contact) = rows.iter().find(|row| row.dist <= 0.) else {
@@ -44,6 +49,7 @@ fn support_face(m: &ContactManifold) -> bool {
     spans.any(|delta| side.dot(delta).powi(2) > min_area_sq)
 }
 
+#[cfg(any(not(feature = "avbd"), test))]
 pub(super) fn update(
     m: &mut ContactManifold,
     bodies: [Option<&RigidBody>; 2],
@@ -87,6 +93,8 @@ pub(super) fn update(
         return Some(Box::new(FrictionAnchor {
             pose12,
             local_normal,
+            #[cfg(feature = "avbd")]
+            footprint: [(Vector::ZERO, 0.); 3],
         }));
     };
 

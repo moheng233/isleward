@@ -125,3 +125,66 @@ fn opening_or_squeezing_the_interface_ends_carry() {
     assert!(refresh(&mut m, &bodies, Vector::ZERO, None).is_none());
     assert!(!m.data.solver_flags.contains(SolverFlags::STICKING));
 }
+
+#[cfg(feature = "avbd")]
+fn patch_at(
+    parts: &mut [ContactManifold],
+    bodies: &[RigidBody; 2],
+    translation: Vector,
+    previous: Option<Box<FrictionAnchor>>,
+) -> Option<Box<FrictionAnchor>> {
+    let relative = Pose::from_translation(translation);
+    for m in &mut *parts {
+        m.data.solver_flags = SolverFlags::default();
+    }
+    patch::update(
+        parts,
+        bodies.each_ref().map(Some),
+        [Pose::IDENTITY, relative],
+        relative,
+        previous,
+        false,
+    )
+}
+
+#[cfg(feature = "avbd")]
+#[test]
+fn split_support_can_record_a_near_face_without_applying_a_load() {
+    let (bodies, mut m) = stack();
+    for row in &mut m.data.solver_contacts {
+        row.dist = 0.00005;
+    }
+    let mut parts = [m.clone(), m];
+    parts[0].data.solver_contacts.truncate(2);
+    parts[1].data.solver_contacts.drain(0..2);
+    let saved = patch_at(&mut parts, &bodies, Vector::ZERO, None).unwrap();
+    assert!(
+        parts
+            .iter()
+            .all(|m| !m.data.solver_flags.contains(SolverFlags::STICKING))
+    );
+    parts.reverse();
+    let saved = patch_at(&mut parts, &bodies, Vector::X * 0.0004, Some(saved)).unwrap();
+    for m in &parts {
+        assert!(m.data.solver_flags.contains(SolverFlags::STICKING));
+        for row in &m.data.solver_contacts {
+            let data = &m.points[row.contact_indices()[0] as usize].data;
+            assert!(data.stick_offset.distance(Vector::X * -0.0002) < 1e-12);
+            assert_eq!(data.impulse, 0.);
+        }
+    }
+    parts[1].data.normal = Vector::Y;
+    assert!(patch_at(&mut parts, &bodies, Vector::ZERO, Some(saved)).is_none());
+}
+
+#[cfg(feature = "avbd")]
+#[test]
+fn clipping_to_one_point_cannot_capture_or_retain_a_lifted_face() {
+    let (bodies, m) = stack();
+    let mut parts = [m];
+    let anchor = patch_at(&mut parts, &bodies, Vector::ZERO, None).unwrap();
+    parts[0].data.solver_contacts.truncate(1);
+    assert!(patch_at(&mut parts, &bodies, Vector::ZERO, None).is_none());
+    let saved = patch_at(&mut parts, &bodies, Vector::Z * 0.00005, Some(anchor)).unwrap();
+    assert!(patch_at(&mut parts, &bodies, Vector::Z * 0.0002, Some(saved)).is_none());
+}

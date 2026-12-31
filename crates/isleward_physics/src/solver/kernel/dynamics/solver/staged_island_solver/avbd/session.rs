@@ -502,6 +502,7 @@ impl Session {
             warm += usize::from(impulse.x > 0.);
             let drift_bias = (advance
                 && p.anchors == 2
+                && sc.dist <= crate::precision::CONTACT_BAND_M
                 && d.solver_flags.contains(SolverFlags::STICKING))
             .then(|| {
                 let a = bodies[active[ends[0]]].center_of_mass() + data.solver_dp1;

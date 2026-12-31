@@ -46,12 +46,33 @@ impl StagedIslandSolver {
         let active = islands.island(island_id).bodies();
         let window = pass.as_ref().map(|p| p.window);
         let mut joint_samples = JointSamples::default();
+        #[cfg(feature = "avbd")]
+        assert!(
+            pass.is_some() && joint_indices.is_empty(),
+            "AVBD requires timed, joint-free input"
+        );
         if let Some(p) = pass.as_deref_mut() {
             p.affected.clear();
             p.freeze(graph, store, impulse_joints, joint_indices);
             if let Some(set) = update {
                 p.affected
                     .extend(set.outputs().iter().map(|&i| active[i as usize]));
+            }
+            #[cfg(feature = "avbd")]
+            if joint_indices.is_empty() {
+                p.projection.clear();
+                self.avbd.solve(
+                    active,
+                    bodies,
+                    store,
+                    base_params,
+                    update,
+                    p,
+                    &mut self.diagnostics,
+                );
+                return;
+            }
+            if update.is_some() {
                 if joint_indices.is_empty()
                     && super::SweepProjection::commit(p, bodies, store, &mut self.diagnostics)
                 {

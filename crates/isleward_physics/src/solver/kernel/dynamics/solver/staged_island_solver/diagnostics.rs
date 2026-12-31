@@ -53,6 +53,53 @@ pub(super) struct ObservationSlots<'a> {
 }
 
 impl Diagnostics {
+    #[cfg(feature = "avbd")]
+    pub(super) fn block_body(
+        &mut self,
+        slot: usize,
+        delta: super::avbd::Twist,
+        free: Option<FreeMotion>,
+    ) {
+        if self.audit
+            && let Some(motion) = free
+        {
+            self.free.push(Some(motion));
+        }
+        if self.convergence {
+            if self.sweep.len() <= slot {
+                self.sweep.resize(slot + 1, Sweep::Missing);
+            }
+            self.sweep[slot] = Sweep::Delta(delta.linvel, delta.angvel);
+        }
+    }
+
+    #[cfg(feature = "avbd")]
+    pub(super) fn block_seed(
+        &mut self,
+        r: crate::solver::kernel::pipeline::toi::SolvedRow,
+        normal: Real,
+        friction: Vector,
+    ) {
+        if self.audit {
+            self.seeds.push(Some(Seed {
+                edge: r.edge as u32,
+                manifold: r.ordinal as u32,
+                row: r.row as u8,
+                point: r.point,
+                normal,
+                friction,
+            }));
+        }
+    }
+
+    #[cfg(feature = "avbd")]
+    pub(super) fn block_rounds(&mut self, warm: usize, correction: usize, rounds: usize) {
+        self.warm_rows.push(warm);
+        if self.convergence && rounds > 0 {
+            self.rounds.push(Rounds::Observed(correction, rounds));
+        }
+    }
+
     pub(crate) fn configure(&mut self, convergence: bool, audit: bool) {
         self.convergence = convergence;
         self.audit = audit;

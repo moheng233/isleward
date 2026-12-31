@@ -103,6 +103,8 @@ fn solved(key: RowKey, normal: f64) -> SolvedSite {
             loaded: normal > 0.,
             normal,
             tangent_world: DVec3::new(-0.1, 0.2, 0.) * normal,
+            #[cfg(feature = "avbd")]
+            memory: Default::default(),
         },
     }
 }
@@ -116,6 +118,23 @@ fn flat(previous: &[SolvedSite], next: &[RowKey]) -> Vec<Seed> {
         &mut out,
     );
     out
+}
+
+#[cfg(feature = "avbd")]
+#[test]
+fn avbd_memory_changes_sides_and_expires_with_load() {
+    let mut site = solved(row(DVec3::ZERO, DVec3::ZERO), 2.);
+    site.seed.memory.anchors = Some([Vector::X, Vector::Y]);
+    site.seed.memory.penalty = Vector::new(1., 2., 3.);
+    let flipped = site.flipped();
+    assert_eq!(flipped.seed.memory.anchors, Some([Vector::Y, Vector::X]));
+    assert_eq!(flipped.seed.tangent_world, -site.seed.tangent_world);
+    let mut data = flipped.seed.contact_data();
+    data.impulse = 3.;
+    assert!(data.refresh_history());
+    assert_eq!(data.memory, flipped.seed.memory);
+    assert!(!data.refresh_history());
+    assert_eq!(data.memory, Default::default());
 }
 
 #[test]

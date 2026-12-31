@@ -45,8 +45,17 @@ bitflags::bitflags! {
     }
 }
 
+#[cfg(feature = "avbd")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ContactMemory {
+    pub penalty: Vector,
+    pub anchors: Option<[Vector; 2]>,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct ContactData {
+    #[cfg(feature = "avbd")]
+    pub(crate) memory: ContactMemory,
     pub loaded: bool,
     pub impulse: Real,
     pub tangent_impulse: TangentImpulse<Real>,
@@ -64,6 +73,8 @@ pub struct ContactData {
 impl Default for ContactData {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "avbd")]
+            memory: ContactMemory::default(),
             loaded: false,
             impulse: 0.0,
             tangent_impulse: nalgebra::zero(),

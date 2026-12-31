@@ -21,6 +21,8 @@ pub(crate) struct Seed {
     pub loaded: bool,
     pub normal: f64,
     pub tangent_world: DVec3,
+    #[cfg(feature = "avbd")]
+    pub memory: super::contact_pair::ContactMemory,
 }
 
 impl Seed {
@@ -33,6 +35,8 @@ impl Seed {
             loaded: true,
             normal: data.warmstart_impulse,
             tangent_world: DVec3::from_array(data.warmstart_tangent_world.to_array()),
+            #[cfg(feature = "avbd")]
+            memory: data.memory,
         }
     }
 
@@ -40,6 +44,8 @@ impl Seed {
         ContactData {
             warmstart_impulse: self.normal,
             warmstart_tangent_world: Vector::from_array(self.tangent_world.to_array()),
+            #[cfg(feature = "avbd")]
+            memory: self.memory,
             ..ContactData::default()
         }
     }
@@ -230,6 +236,10 @@ impl SolvedSite {
         site.raw.swap(0, 1);
         site.source.swap(0, 1);
         self.seed.tangent_world = -self.seed.tangent_world;
+        #[cfg(feature = "avbd")]
+        if let Some(anchors) = &mut self.seed.memory.anchors {
+            anchors.swap(0, 1);
+        }
         self
     }
 

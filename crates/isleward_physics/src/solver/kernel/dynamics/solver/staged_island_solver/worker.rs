@@ -21,7 +21,7 @@ use super::{BODY_BATCH, SharedCtx, chunk_at, claimed, stage_batch};
 
 const MAX_ROTATION: Real = core::f64::consts::FRAC_PI_4;
 
-fn bounded(
+pub(super) fn bounded(
     mut velocity: RigidBodyVelocity<Real>,
     params: &IntegrationParameters,
     drift_dt: Real,
@@ -44,7 +44,7 @@ fn bounded(
     velocity
 }
 
-fn supported_drift(
+pub(super) fn supported_drift(
     rb: &RigidBody,
     solved: RigidBodyVelocity<Real>,
     params: &IntegrationParameters,

@@ -120,6 +120,8 @@ fn transfer_cannot_cross_an_excluded_bridge_between_opposite_quadrants() {
         loaded: true,
         normal: 2.,
         tangent_world: DVec3::X * 0.3,
+        #[cfg(feature = "avbd")]
+        memory: Default::default(),
     };
     let p = DVec3::new(0.01, 0.01, 0.);
     let mut failures = 0;

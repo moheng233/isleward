@@ -18,7 +18,6 @@ pub(crate) use simulation::pose;
 use small_steps::SmallSteps;
 
 const FRICTION: f64 = 0.65;
-const STATIC_FRICTION: f64 = 0.75;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContactDiagnostic {

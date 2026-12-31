@@ -13,17 +13,10 @@ use crate::solver::kernel::geometry::{
     BoundingVolume, ColliderChanges, ColliderSet, ContactData, ContactManifold,
     ContactManifoldData, ContactPair, SolverContact, SolverFlags, contact_pair::NEW_CONTACT_BIT,
 };
-use crate::solver::kernel::math::{MAX_MANIFOLD_POINTS, Real, Vector};
+use crate::solver::kernel::math::{MAX_MANIFOLD_POINTS, Real};
 use crate::solver::kernel::pipeline::{PhysicsHooks, toi::ContactQuery};
 use parry3d_f64::query::PersistentQueryDispatcher;
 use parry3d_f64::utils::PoseOpt;
-
-fn supports_load(normal: Vector, force: Vector) -> bool {
-    let compression = -normal.dot(force);
-    compression > 0.
-        && force.length_squared()
-            <= (1. + crate::solver::STATIC_FRICTION.powi(2)) * compression.powi(2)
-}
 
 pub(super) type PairTransition = (
     u32,
@@ -712,24 +705,21 @@ pub(super) fn process_pair(
             }
         }
 
-        if !predicted
-            && restitution == 0.
-            && friction > 0.
-            && let [Some(a), Some(b)] = [rb1, rb2]
-            && a.is_dynamic()
-            && b.is_dynamic()
-            && let [m] = rigid.solver_manifolds_mut()
-            && m.data.solver_contacts.len() >= 3
-            && m.data.solver_contacts.iter().any(|s| s.dist <= 0.)
-            && ((!b.driven && supports_load(m.data.normal, b.user_force()))
-                || (!a.driven && supports_load(-m.data.normal, a.user_force())))
-        {
-            m.data.solver_flags.insert(SolverFlags::FRICTION_IN_BIAS);
+        let previous = rigid.friction_anchor.take();
+        if !predicted && let [m] = rigid.solver_manifolds_mut() {
+            rigid.friction_anchor = super::stiction::update(
+                m,
+                [rb1, rb2],
+                [*co1.pos, *co2.pos],
+                pos12,
+                previous,
+                changed || switched,
+            );
         }
 
         // Remember the relative configuration this full update ran at, so
         // subsequent steps can recycle the pair while it stays close to it.
-        if predicted {
+        if predicted || rigid.friction_anchor.is_some() {
             rigid.recycle_state = None;
         } else if contact_recycle_distance > 0.0 {
             // Computing the local AABBs goes through a dyn Shape call per

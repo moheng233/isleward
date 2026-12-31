@@ -5,6 +5,7 @@ mod pair_management;
 mod pair_update;
 mod queries;
 mod solver_graph;
+mod stiction;
 mod surface;
 #[cfg(test)]
 mod surface_tests;

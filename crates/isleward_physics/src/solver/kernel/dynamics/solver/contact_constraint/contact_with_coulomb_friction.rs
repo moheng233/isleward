@@ -18,6 +18,8 @@ use simba::simd::{SimdBool, SimdPartialOrd, SimdValue};
 #[cfg(test)]
 mod history_tests;
 
+const STICK_BIAS_SCALE: Real = 1.5;
+
 fn normal_cfm(dist: SimdReal, soft: SimdReal, inv_depth: SimdReal) -> SimdReal {
     let rigid = SimdReal::splat(1.);
     let t = (-dist * inv_depth).simd_clamp(SimdReal::zero(), rigid);
@@ -26,6 +28,7 @@ fn normal_cfm(dist: SimdReal, soft: SimdReal, inv_depth: SimdReal) -> SimdReal {
 
 #[derive(Copy, Clone, Debug)]
 pub struct CoulombContactPointInfos<N: ScalarType> {
+    pub stick_offset: N::Vector,
     pub tangent_vel: N::Vector, // PERF: could be one float less, be shared by both contact point infos?
     pub restitution_seed: N,
     pub local_p1: N::Vector,
@@ -36,6 +39,7 @@ pub struct CoulombContactPointInfos<N: ScalarType> {
 impl<N: ScalarType> Default for CoulombContactPointInfos<N> {
     fn default() -> Self {
         Self {
+            stick_offset: Default::default(),
             tangent_vel: Default::default(),
             restitution_seed: N::zero(),
             local_p1: Default::default(),
@@ -113,7 +117,7 @@ impl ContactWithCoulombFrictionBuilder {
         );
 
         // Friction/restitution are per-manifold (see `ContactManifoldData`).
-        let friction = SimdReal::from(array![|ii| manifolds[ii].data.friction]);
+        out_constraint.limit = SimdReal::from(array![|ii| manifolds[ii].data.friction]);
         let restitution = SimdReal::from(array![|ii| manifolds[ii].data.restitution]);
 
         let manifold_points = array![|ii| &manifolds[ii].data.solver_contacts[..counts[ii]]];
@@ -124,10 +128,10 @@ impl ContactWithCoulombFrictionBuilder {
         out_constraint.solver_vel1 = ids1;
         out_constraint.solver_vel2 = ids2;
         out_constraint.manifold_id = manifold_id;
-        out_constraint.bias_friction = SimdReal::from(array![|ii| manifolds[ii]
+        out_constraint.sticking = SimdReal::from(array![|ii| manifolds[ii]
             .data
             .solver_flags
-            .contains(SolverFlags::FRICTION_IN_BIAS)
+            .contains(SolverFlags::STICKING)
             as u8 as Real])
         .simd_gt(SimdReal::zero());
         out_constraint.num_contacts = num_points as u8;
@@ -193,7 +197,6 @@ impl ContactWithCoulombFrictionBuilder {
             let vel1 = vels1.linear + vels1.angular.gcross(dp1);
             let vel2 = vels2.linear + vels2.angular.gcross(dp2);
 
-            out_constraint.limit = friction;
             // `u8::MAX` marks an inactive slot: the impulse writeback skips it.
             out_constraint.manifold_contact_id[k] = array![|ii| if k < counts[ii] {
                 cids[ii] as u8
@@ -278,6 +281,14 @@ impl ContactWithCoulombFrictionBuilder {
             out_builder.infos[k].local_p1 = poses1.inverse_transform_point(world_com1 + dp1);
             out_builder.infos[k].local_p2 = poses2.inverse_transform_point(world_com2 + dp2);
             out_builder.infos[k].tangent_vel = solver_contact.tangent_velocity;
+            out_builder.infos[k].stick_offset = if out_constraint.sticking.any() {
+                let offsets = <SimdReal as ScalarType>::Vector::from(gather![|ii| pt_data(ii)
+                    .stick_offset
+                    .into()]);
+                offsets.select(out_constraint.sticking, Default::default())
+            } else {
+                Default::default()
+            };
             // Rebased so the per-substep tracking `info.dist + (p1 - p2)·n` is a pure delta
             // from the build-time poses (a base separation): with frozen arms, `p1 - p2`
             // is non-zero at build time on recycled pairs (drift since the freeze, already in `dist`).
@@ -414,7 +425,7 @@ impl ContactWithCoulombFrictionBuilder {
                 tangent_part.impulse *= warmstart_coeff;
 
                 for j in 0..DIM - 1 {
-                    let bias = (p1 - p2).gdot(tangents1[j]) * inv_dt;
+                    let bias = (p1 - p2 + info.stick_offset).gdot(tangents1[j]) * inv_dt;
                     tangent_part.rhs[j] = tangent_part.rhs_wo_bias[j] + bias;
                 }
             }
@@ -502,7 +513,7 @@ pub(crate) struct ContactWithCoulombFriction<N: ScalarType> {
     pub im2: N::Vector,
     pub cfm_factor: N,
     pub limit: N,
-    pub bias_friction: N::SimdBool,
+    pub sticking: N::SimdBool,
 
     pub tangent1: N::Vector, // One of the friction force directions.
     pub normal_part: [ContactConstraintNormalPart<N>; MAX_MANIFOLD_POINTS],
@@ -608,12 +619,20 @@ impl ContactWithCoulombFriction<SimdReal> {
         /*
          * Solve friction.
          */
-        if solve_friction || self.bias_friction.any() {
+        if solve_friction || self.sticking.any() {
             let tangents1 = [&self.tangent1, &self.dir1.gcross(self.tangent1)];
-            let mask = (!solve_friction).then_some(self.bias_friction);
+            // 额外余量只用于位置积分。无偏轮与没有后续无偏轮的求解均使用材料上限。
+            let (coefficient, mask) = if solve_friction {
+                (self.limit, None)
+            } else {
+                (
+                    self.limit * SimdReal::splat(STICK_BIAS_SCALE),
+                    Some(self.sticking),
+                )
+            };
 
             for (tangent_part, normal_part) in tangent_parts.iter_mut().zip(normal_parts.iter()) {
-                let limit = self.limit * normal_part.impulse;
+                let limit = coefficient * normal_part.impulse;
                 tangent_part.solve(
                     tangents1,
                     &self.im1,

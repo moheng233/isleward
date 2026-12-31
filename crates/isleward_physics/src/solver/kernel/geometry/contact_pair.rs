@@ -26,7 +26,7 @@ bitflags::bitflags! {
         const COMPUTE_RIGID_IMPULSES = 0b001;
         const PREDICTED_SUPPORT = 0b010;
         const DRIVEN_CONTACT = 0b100;
-        const FRICTION_IN_BIAS = 0b1000;
+        const STICKING = 0b1000;
     }
 }
 
@@ -58,6 +58,7 @@ pub struct ContactData {
     pub solver_dp1: Vector,
 
     pub solver_dp2: Vector,
+    pub stick_offset: Vector,
 }
 
 impl Default for ContactData {
@@ -72,6 +73,7 @@ impl Default for ContactData {
             warmstart_tangent_world: Vector::ZERO,
             solver_dp1: Vector::ZERO,
             solver_dp2: Vector::ZERO,
+            stick_offset: Vector::ZERO,
         }
     }
 }
@@ -206,7 +208,14 @@ pub(super) struct DerivedRows {
 }
 
 #[derive(Clone)]
+pub(super) struct FrictionAnchor {
+    pub pose12: Pose,
+    pub local_normal: Vector,
+}
+
+#[derive(Clone)]
 pub struct RigidPairContacts {
+    pub(super) friction_anchor: Option<Box<FrictionAnchor>>,
     pub(super) manifolds: Manifolds,
     pub(super) solver_clusters: Manifolds,
     pub(super) solver_clusters_prev: Manifolds,
@@ -226,6 +235,7 @@ pub struct RigidPairContacts {
 impl RigidPairContacts {
     fn new() -> Self {
         Self {
+            friction_anchor: None,
             manifolds: Manifolds::default(),
             solver_clusters: Manifolds::default(),
             solver_clusters_prev: Manifolds::default(),
@@ -266,6 +276,7 @@ impl RigidPairContacts {
     }
 
     fn clear(&mut self) {
+        self.friction_anchor = None;
         self.manifolds.clear();
         self.solver_clusters.clear();
         self.solver_clusters_prev.clear();
@@ -324,6 +335,7 @@ impl RigidPairContacts {
     }
 
     pub(in crate::solver) fn stage(&mut self, history: Vec<SolvedSite>) {
+        self.friction_anchor = None;
         self.pending = Some(history.into_boxed_slice());
         self.recycle_state = None;
     }

@@ -40,6 +40,43 @@ fn mixed_bias_pass_only_changes_the_selected_tangent_impulses() {
 }
 
 #[test]
+fn sticking_extra_traction_does_not_survive_the_unbiased_pass() {
+    type V = <SimdReal as ScalarType>::Vector;
+    let bodies = SolverBodies {
+        vels: &[Cell::default(), Cell::default()],
+        poses: &[],
+        flags: &[],
+    };
+    let mut chunks: Vec<ContactWithCoulombFriction<SimdReal>> = Vec::new();
+    // 与岛求解器相同，约束块内仅有可按零初始化的数值和索引。
+    unsafe { reset_buffer(&mut chunks, 1) };
+    let c = &mut chunks[0];
+    let one = SimdReal::splat(1.);
+    let zero = SimdReal::zero();
+    c.solver_vel1 = [0; SIMD_WIDTH];
+    c.solver_vel2 = [1; SIMD_WIDTH];
+    c.im1 = V::new(one, one, one);
+    c.im2 = c.im1;
+    c.dir1 = V::new(zero, zero, one);
+    c.tangent1 = V::new(one, zero, zero);
+    c.num_contacts = 1;
+    c.limit = SimdReal::splat(crate::solver::FRICTION);
+    c.sticking = one.simd_gt(zero);
+    c.normal_part[0].impulse = one;
+    c.tangent_part[0].r = [one + one, one + one, zero];
+    c.tangent_part[0].rhs = [SimdReal::splat(-4.), zero];
+    c.solve(&bodies, false, false);
+    assert!(bodies.get_vel(0).linear.x > crate::solver::FRICTION);
+    c.solve(&bodies, false, true);
+    assert_eq!(bodies.get_vel(0).linear.x, crate::solver::FRICTION);
+    assert_eq!(bodies.get_vel(0).linear, -bodies.get_vel(1).linear);
+    c.normal_part[0].impulse = zero;
+    c.solve(&bodies, false, false);
+    assert_eq!(bodies.get_vel(0).linear, Vector::ZERO);
+    assert_eq!(bodies.get_vel(1).linear, Vector::ZERO);
+}
+
+#[test]
 fn only_penetrating_points_harden_over_the_contact_tolerance() {
     for (gap, expected) in [
         (0.001, 1.),

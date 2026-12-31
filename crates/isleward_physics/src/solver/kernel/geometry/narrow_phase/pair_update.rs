@@ -333,6 +333,14 @@ pub(super) fn process_pair(
         let restitution = (co1.material.restitution + co2.material.restitution) / 2.0;
 
         let rigid = &mut pair.contacts;
+        if let Retention::Step { pressed, .. } = retention
+            && [rb_handle1, rb_handle2]
+                .into_iter()
+                .flatten()
+                .any(|h| bodies[h].driven || (!pressed.is_empty() && pressed.contains(&h)))
+        {
+            solver_flags.insert(SolverFlags::DRIVEN_CONTACT);
+        }
         let retained = if had_any_active_contact {
             retention.distance(
                 bodies,

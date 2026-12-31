@@ -1614,6 +1614,35 @@ fn only_a_loaded_face_covers_shallow_reclosure_during_its_solved_drift() {
 }
 
 #[test]
+fn only_solved_cuboids_can_defer_unloaded_reclosure_with_bounded_anchor_motion() {
+    for reversed in [false, true] {
+        let mut f = Fixture::default();
+        let mut boxes = [RigidBodyBuilder::fixed(), mover(Vector::Z, Vector::ZERO)];
+        if reversed {
+            boxes.reverse()
+        }
+        for b in boxes {
+            f.add(b, [centered([0.5; 3])]);
+        }
+        let mut pass = f.solve_support(0.);
+        let i = usize::from(!reversed);
+        f.paths[i].pose.translation.z += 0.00005;
+        f.paths[i].linear = -0.02 * Vector::Z;
+        let first = f.query(0., H, &());
+        assert!(matches!(first, Frontier::Hit { at } if (at - 0.0025).abs() < 1e-12));
+        assert_eq!(f.query_after(0., H, &(), Some(&pass)), Frontier::Clear);
+        f.paths[i].linear += 0.1 * Vector::X;
+        assert_eq!(f.query_after(0., H, &(), Some(&pass)), first);
+        f.paths[i].linear = -0.02 * Vector::Z;
+        pass.window.external_dt = 0.;
+        assert_eq!(f.query_after(0., H, &(), Some(&pass)), first);
+        pass.window.external_dt = H;
+        pass.rows.clear();
+        assert_eq!(f.query_after(0., H, &(), Some(&pass)), first);
+    }
+}
+
+#[test]
 fn matching_endpoints_do_not_hide_a_spinning_corner() {
     let mut f = Fixture::default();
     f.add(RigidBodyBuilder::fixed(), [centered([0.5; 3])]);

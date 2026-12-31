@@ -8,7 +8,8 @@ use crate::geometry::{
     distance::Convex,
     patch,
 };
-use crate::solver::kernel::geometry::{ColliderHandle, NarrowPhase};
+use crate::precision::CONTACT_BAND_M;
+use crate::solver::kernel::geometry::{ColliderHandle, NarrowPhase, SolverFlags};
 use crate::solver::kernel::math::{Real, Vector};
 use crate::solver::kernel::pipeline::toi::SolvedPass;
 use crate::solver::simulation::{quat, vec3, vector};
@@ -325,17 +326,27 @@ impl SweepLeaf<'_> {
             .map_or_else(|| self.shapes[side].vertices(), |f| f.ring)
     }
 
-    fn within_support_band(&self, axis: DVec3, pass: &SolvedPass) -> bool {
+    fn within_band(&self, axis: DVec3, anchors: Option<[DVec3; 2]>, pass: &SolvedPass) -> bool {
         let start = pass.window.time;
         let dt = pass.window.drift_dt;
         // 绕质心匀速转动时，每个顶点在固定轴上的投影与端点弦线之差至多为 |ω|²r·dt²/8。
         let curvature = (0..2)
             .map(|i| self.pair.motion[i].angular.length_squared() * self.radius[i])
             .sum::<Real>();
-        let margin = pass.contact_tolerance - curvature * dt.powi(2) / 8.;
+        let limit = if anchors.is_some() {
+            CONTACT_BAND_M.min(pass.contact_tolerance)
+        } else {
+            pass.contact_tolerance
+        };
+        let margin = limit - curvature * dt.powi(2) / 8.;
         margin > 0.
-            && self.gap(self.poses(start), axis).abs() <= margin
-            && self.gap(self.poses(start + dt), axis).abs() <= margin
+            && [start, start + dt].into_iter().all(|t| {
+                let [a, b] = self.poses(t);
+                self.gap([a, b], axis).abs() <= margin
+                    && anchors.is_none_or(|[x, y]| {
+                        a.point(x).distance_squared(b.point(y)) <= margin * margin
+                    })
+            })
     }
 
     fn supported_arrival(&self, site: &Site, normal: DVec3) -> bool {
@@ -372,17 +383,33 @@ impl SweepLeaf<'_> {
             .any(|row| {
                 let manifold = &pair.solver_manifolds()[row.ordinal];
                 let point = row.point as usize;
+                if manifold.data.restitution != 0.
+                    || !pair
+                        .current_row(sides, row.ordinal, point)
+                        .is_some_and(|key| key.site.raw == raw)
+                {
+                    return false;
+                }
+                // 主动施压会改变下一批载荷，仍需验证实际承压面。支点低速也不代表远端低速。
+                if pass.window.external_dt > 0.
+                    && !manifold
+                        .data
+                        .solver_flags
+                        .contains(SolverFlags::DRIVEN_CONTACT)
+                    && manifold.data.solver_contacts[row.row].dist <= CONTACT_BAND_M
+                    && (self.relative.length() + self.spin_speed()) * pass.window.external_dt
+                        <= CONTACT_BAND_M
+                    && self.within_band(normal, Some(site.point.local), pass)
+                {
+                    return true;
+                }
                 let n = vec3(manifold.data.normal);
                 let axis = if reversed { -n } else { n };
                 // 单点入射仍可能绕支点翻转，另一端必须保留独立的到达时刻。
                 manifold.data.solver_contacts.len() > 1
-                    && manifold.data.restitution == 0.
                     && manifold.points[point].data.impulse > 0.
                     && axis.dot(normal) >= MIN_SUPPORT_DOT
-                    && pair
-                        .current_row(sides, row.ordinal, point)
-                        .is_some_and(|key| key.site.raw == raw)
-                    && self.within_support_band(axis, pass)
+                    && self.within_band(axis, None, pass)
             })
     }
 

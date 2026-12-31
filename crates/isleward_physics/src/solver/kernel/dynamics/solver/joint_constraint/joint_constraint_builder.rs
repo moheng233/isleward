@@ -6,8 +6,8 @@ use crate::solver::kernel::dynamics::solver::joint_constraint::joint_velocity_co
 use crate::solver::kernel::dynamics::solver::joint_constraint::{
     AngularLimitParams, JointSolverBody,
 };
+use crate::solver::kernel::dynamics::solver::joint_data_num_constraints;
 use crate::solver::kernel::dynamics::solver::solver_body::SolverBodies;
-use crate::solver::kernel::dynamics::solver::{joint_data_num_constraints, joint_num_constraints};
 use crate::solver::kernel::dynamics::{
     GenericJoint, ImpulseJoint, IntegrationParameters, JointIndex,
 };
@@ -32,6 +32,7 @@ pub struct JointConstraintBuilder {
 impl JointConstraintBuilder {
     pub fn generate(
         joint: &ImpulseJoint,
+        motors: bool,
         bodies: &RigidBodySet,
         joint_id: JointIndex,
         out_builder: &mut Self,
@@ -56,6 +57,9 @@ impl JointConstraintBuilder {
         // Since solver body poses are given in center-of-mass space,
         // we need to transform the anchors to that space.
         out_builder.joint.transform_to_solver_body_space(rb1, rb2);
+        if !motors {
+            out_builder.joint.motor_axes = Default::default();
+        }
 
         *out_constraint_id +=
             crate::solver::kernel::dynamics::solver::joint_data_num_constraints(&out_builder.joint);
@@ -268,7 +272,7 @@ impl JointConstraintBuilderSimd {
             ii2: Default::default(),
         };
 
-        *out_constraint_id += joint_num_constraints(joint[0]);
+        *out_constraint_id += joint[0].data.simd_row_signature().count_ones() as usize;
     }
 
     pub fn update_warmstart_seeds(

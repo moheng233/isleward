@@ -203,6 +203,48 @@ fn impact_transmits_through_locked_axes_without_reapplying_the_motor() {
 }
 
 #[test]
+fn passive_wide_rows_preserve_the_motor_and_the_full_graph_coloring() {
+    let (mut w, mut pipeline) = fixture();
+    let mut axis = GenericJoint::new(JointAxesMask::LOCKED_REVOLUTE_AXES);
+    axis.set_contacts_enabled(false);
+    axis.set_motor_velocity(JointAxis::AngX, 1., 1.);
+    let pairs: Vec<_> = (0..65)
+        .map(|i| {
+            let mut body = || {
+                w.insert(
+                    RigidBodyBuilder::dynamic().translation(Vector::X * (i as f64 * 3.)),
+                    ColliderBuilder::cuboid(0.5, 0.5, 0.5).density(1.),
+                )
+                .0
+            };
+            let (a, b) = (body(), body());
+            (a, b, w.impulse_joints.insert(a, b, axis, true))
+        })
+        .collect();
+    pipeline.step(&mut w, &());
+    for &(a, b, id) in &pairs {
+        let joint = w.impulse_joints.get_mut(id, false).unwrap();
+        joint.solver_color = u8::MAX;
+        joint.data.motors[JointAxis::AngX as usize].impulse = 0.125;
+        w.bodies[a].set_linvel(Vector::X * 6., true);
+        for h in [a, b] {
+            w.bodies[h].set_angvel(Vector::ZERO, true);
+        }
+    }
+    let pass = impulse(&mut w, &mut pipeline, pairs.iter().map(|p| p.0).collect());
+    for (a, b, id) in pairs {
+        assert!(pass.solved_joint(id));
+        let joint = w.impulse_joints.get(id).unwrap();
+        assert_eq!(joint.solver_color, u8::MAX);
+        assert_eq!(joint.data.motor(JointAxis::AngX).unwrap().impulse, 0.125);
+        for h in [a, b] {
+            assert!((w.bodies[h].linvel() - 3. * Vector::X).length() < 1e-8);
+            assert_eq!(w.bodies[h].angvel(), Vector::ZERO);
+        }
+    }
+}
+
+#[test]
 fn a_motor_only_link_never_recounts_a_remote_locked_axis() {
     let (mut w, mut pipeline) = fixture();
     let [a, b, c, d] = [0., 0., 10., 10.].map(|x| {

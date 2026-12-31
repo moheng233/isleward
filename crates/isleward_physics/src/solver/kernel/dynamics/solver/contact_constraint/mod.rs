@@ -1,8 +1,6 @@
 // Adapted by Isleward from Rapier b0f27467, src/dynamics/solver/contact_constraint/mod.rs (Apache-2.0, see LICENSE-RAPIER).
 pub(crate) use contact_constraint_element::*;
-pub(crate) use contact_constraints_set::{
-    ContactConstraintsSet, joint_data_num_constraints, joint_num_constraints,
-};
+pub(crate) use contact_constraints_set::{ContactConstraintsSet, joint_data_num_constraints};
 pub(crate) use contact_with_coulomb_friction::*;
 
 mod contact_constraint_element;

@@ -52,7 +52,7 @@ impl ParallelInteractionGroups {
     pub fn group_interactions(
         &mut self,
         num_island_bodies: usize,
-        interactions: &mut [JointGraphEdge],
+        interactions: &[JointGraphEdge],
         interaction_indices: &[usize],
         // Per-body masks (indexed by rigid-body arena index) of colors already used by another
         // constraint kind (e.g. the contacts' persistent solver colors): colors assigned here
@@ -148,16 +148,6 @@ impl ParallelInteractionGroups {
             }
         }
 
-        // Persist the assignment: the next rebuild starts from these colors, so a cold
-        // assembly reproduces the layout a warm one is holding.
-        for (interaction_id, color) in self
-            .interaction_indices
-            .iter()
-            .zip(self.interaction_colors.iter())
-        {
-            interactions[*interaction_id].weight.solver_color = *color as u8;
-        }
-
         let mut sort_offsets = [0; 129];
         let mut last_offset = 0;
 
@@ -182,6 +172,16 @@ impl ParallelInteractionGroups {
         }
 
         self.groups.push(self.sorted_interactions.len());
+    }
+
+    pub fn persist(&self, interactions: &mut [JointGraphEdge]) {
+        for (&id, &color) in self
+            .interaction_indices
+            .iter()
+            .zip(&self.interaction_colors)
+        {
+            interactions[id].weight.solver_color = color as u8;
+        }
     }
 }
 

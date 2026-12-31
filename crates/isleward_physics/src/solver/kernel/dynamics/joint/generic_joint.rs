@@ -174,8 +174,8 @@ impl GenericJoint {
         *Self::default().lock_axes(locked_axes)
     }
 
-    pub(crate) fn supports_simd_constraints(&self) -> bool {
-        let motors_ok = (self.motor_axes.bits() & !self.locked_axes.bits()) == 0;
+    pub(crate) fn supports_simd_constraints(&self, motors: bool) -> bool {
+        let motors_ok = !motors || (self.motor_axes.bits() & !self.locked_axes.bits()) == 0;
         motors_ok && (self.limit_axes & self.coupled_axes).is_empty()
     }
 

@@ -1,16 +1,10 @@
 // Adapted by Isleward from Rapier b0f27467, src/dynamics/solver/contact_constraint/contact_constraints_set.rs (Apache-2.0, see LICENSE-RAPIER).
+use crate::solver::kernel::dynamics::JointAxesMask;
 use crate::solver::kernel::dynamics::solver::contact_constraint::{
     ContactWithCoulombFriction, ContactWithCoulombFrictionBuilder,
 };
 use crate::solver::kernel::dynamics::solver::interaction_groups::InteractionGroups;
-use crate::solver::kernel::dynamics::{ImpulseJoint, JointAxesMask};
 use parry3d_f64::math::SimdReal;
-
-// NOTE: the constraints count from contacts is always 1 since the max number of solver contacts
-//       matches the max number of contacts per constraint.
-pub fn joint_num_constraints(joint: &ImpulseJoint) -> usize {
-    joint_data_num_constraints(&joint.data)
-}
 
 pub fn joint_data_num_constraints(joint: &crate::solver::kernel::dynamics::GenericJoint) -> usize {
     let locked_axes = joint.locked_axes.bits();

@@ -13,7 +13,6 @@ use crate::solver::kernel::math::Real;
 use crate::solver::kernel::pipeline::toi::{Phase, SolveSelection, SolvedPass};
 use parry3d_f64::math::SIMD_WIDTH;
 
-use super::joints::ImpactJoints;
 use super::sync::StageSync;
 use super::worker::run_worker;
 use super::{
@@ -122,7 +121,6 @@ impl StagedIslandSolver {
             return;
         }
         pass.projection.clear();
-        let mut joints = ImpactJoints::new(impulse_joints, &closure.joints);
         let mut params = *base_params;
         params.warmstart_coefficient = 0.;
         params.warmstart_joints = false;
@@ -130,7 +128,6 @@ impl StagedIslandSolver {
         params.num_internal_pgs_iterations = 0;
         params.num_internal_stabilization_iterations =
             params.num_internal_stabilization_iterations.max(128);
-        self.staged_joints_valid = false;
         pass.skipped_iterations = self.run_groups(
             num_workers,
             island_id,
@@ -139,8 +136,8 @@ impl StagedIslandSolver {
             bodies,
             &closure.graph,
             store,
-            &mut joints.edges,
-            &joints.indices,
+            impulse_joints,
+            &closure.joints,
             joint_assembly_epoch,
             contact_color_masks,
             Some(Phase::Impact),
@@ -149,8 +146,6 @@ impl StagedIslandSolver {
             JointSamples::default(),
         );
         pass.reused_contact_chunks = self.deltas.iter().map(|d| d.reused).sum();
-        self.staged_joints_valid = false;
-        joints.write_back(impulse_joints, &closure.joints);
     }
 
     fn run_groups(
@@ -246,6 +241,7 @@ impl StagedIslandSolver {
         self.init_joints(
             islands.active_set_epoch,
             joint_assembly_epoch,
+            !impact,
             base_params.warmstart_joints,
             island_bodies,
             bodies,

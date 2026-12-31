@@ -1,5 +1,4 @@
 // Adapted by Isleward from Rapier b0f27467, src/dynamics/solver/staged_island_solver/joints.rs (Apache-2.0, see LICENSE-RAPIER).
-use crate::solver::kernel::dynamics::solver::contact_constraint::joint_num_constraints;
 use crate::solver::kernel::dynamics::solver::joint_constraint::JointConstraintBuilder;
 use crate::solver::kernel::dynamics::solver::joint_constraint::JointConstraintBuilderSimd;
 use crate::solver::kernel::dynamics::solver::reset_buffer;
@@ -8,46 +7,13 @@ use parry3d_f64::math::SIMD_WIDTH;
 
 use super::{GroupJointRanges, JOINT_BATCH, LAYOUT_REF_WORKERS, StagedIslandSolver};
 
-pub(super) struct ImpactJoints {
-    pub edges: Vec<JointGraphEdge>,
-    pub indices: Vec<JointIndex>,
-}
-
-impl ImpactJoints {
-    pub fn new(source: &[JointGraphEdge], indices: &[JointIndex]) -> Self {
-        let edges = indices
-            .iter()
-            .map(|&id| {
-                let mut edge = source[id].clone();
-                // 冲击只约束被锁定或到限位的自由度，马达预算已由片首使用。
-                edge.weight.data.motor_axes =
-                    crate::solver::kernel::dynamics::JointAxesMask::empty();
-                edge
-            })
-            .collect();
-        Self {
-            edges,
-            indices: (0..indices.len()).collect(),
-        }
-    }
-
-    pub fn write_back(self, source: &mut [JointGraphEdge], indices: &[JointIndex]) {
-        for (solved, &id) in self.edges.into_iter().zip(indices) {
-            let joint = &mut source[id].weight;
-            joint.impulses = solved.weight.impulses;
-            for (dst, src) in joint.data.limits.iter_mut().zip(solved.weight.data.limits) {
-                dst.impulse = src.impulse;
-            }
-        }
-    }
-}
-
 impl StagedIslandSolver {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn init_joints(
         &mut self,
         active_set_epoch: u32,
         joint_assembly_epoch: u32,
+        advance: bool,
         warmstart_joints: bool,
         island_bodies: &[RigidBodyHandle],
         bodies: &RigidBodySet,
@@ -64,7 +30,8 @@ impl StagedIslandSolver {
                 .iter()
                 .zip(self.groups.iter())
                 .all(|(prev, g)| *prev == g.bodies);
-        let reusable = self.staged_joints_valid
+        let reusable = advance
+            && self.staged_joints_valid
             && groups_unchanged
             && self.prev_staged_active_set_epoch == active_set_epoch
             && self.prev_staged_assembly_epoch == joint_assembly_epoch
@@ -101,18 +68,20 @@ impl StagedIslandSolver {
         let joints = &mut self.joint_constraints;
         joints.simd_velocity_constraints.clear();
 
+        self.joint_colors.group_interactions(
+            island_bodies.len(),
+            impulse_joints,
+            joint_indices,
+            contact_color_masks,
+        );
+        if advance {
+            self.joint_colors.persist(impulse_joints);
+        }
         if self.groups.len() > 1 {
             // Multi-group: joints colored globally (any per-group subset of a color stays
             // body-disjoint), then chunked GROUP-major so each group's solve stages address
             // contiguous table slices exactly like the single-group layout. The reuse cache
             // stays valid because the gate compares group body ranges explicitly.
-            self.joint_colors.group_interactions(
-                island_bodies.len(),
-                impulse_joints,
-                joint_indices,
-                contact_color_masks,
-            );
-
             self.joint_rows.clear();
             self.joint_color_ranges.clear();
             self.joint_chunk_lanes.clear();
@@ -187,7 +156,7 @@ impl StagedIslandSolver {
                         for joint_i in subset {
                             let joint = &impulse_joints[*joint_i].weight;
 
-                            if joint.data.supports_simd_constraints() {
+                            if joint.data.supports_simd_constraints(advance) {
                                 self.joint_sig_workspace
                                     .push((joint.data.simd_row_signature(), *joint_i));
                             } else {
@@ -275,6 +244,7 @@ impl StagedIslandSolver {
                     let row_start = num_rows;
                     JointConstraintBuilder::generate(
                         joint,
+                        advance,
                         bodies,
                         *joint_i,
                         &mut joints.velocity_constraints_builder[num_builders],
@@ -292,16 +262,13 @@ impl StagedIslandSolver {
             }
             self.joint_overflow_range = 0..0;
         } else {
-            self.single_group_joint_layout(
-                island_bodies,
-                joint_indices,
-                bodies,
-                impulse_joints,
-                contact_color_masks,
-            );
+            self.single_group_joint_layout(bodies, impulse_joints, advance);
         }
 
-        self.staged_joints_valid = true;
+        self.staged_joints_valid = advance;
+        if !advance {
+            return;
+        }
         // Without SIMD the parallel colors hold scalar builders whose joint
         // indices aren't retained, so their masks can't be re-validated: keep
         // rebuilding every step (niche configuration).
@@ -317,19 +284,11 @@ impl StagedIslandSolver {
 
     fn single_group_joint_layout(
         &mut self,
-        island_bodies: &[RigidBodyHandle],
-        joint_indices: &[JointIndex],
         bodies: &RigidBodySet,
-        impulse_joints: &mut [JointGraphEdge],
-        contact_color_masks: &[u128],
+        impulse_joints: &[JointGraphEdge],
+        advance: bool,
     ) {
         let joints = &mut self.joint_constraints;
-        self.joint_colors.group_interactions(
-            island_bodies.len(),
-            impulse_joints,
-            joint_indices,
-            contact_color_masks,
-        );
 
         self.joint_rows.clear();
         self.joint_color_ranges.clear();
@@ -359,7 +318,7 @@ impl StagedIslandSolver {
                 self.joint_sig_workspace.clear();
                 for joint_i in color {
                     let joint = &impulse_joints[*joint_i].weight;
-                    if joint.data.supports_simd_constraints() {
+                    if joint.data.supports_simd_constraints(advance) {
                         self.joint_sig_workspace
                             .push((joint.data.simd_row_signature(), *joint_i));
                     } else {
@@ -408,7 +367,11 @@ impl StagedIslandSolver {
             // before any builder is generated…
             let mut num_wide_rows = 0;
             for lanes in &self.joint_chunk_lanes {
-                let count = joint_num_constraints(&impulse_joints[lanes[0]].weight);
+                let count = impulse_joints[lanes[0]]
+                    .weight
+                    .data
+                    .simd_row_signature()
+                    .count_ones() as usize;
                 self.joint_chunk_rows
                     .push(num_wide_rows..num_wide_rows + count);
                 num_wide_rows += count;
@@ -463,6 +426,7 @@ impl StagedIslandSolver {
             let row_start = num_rows;
             JointConstraintBuilder::generate(
                 joint,
+                advance,
                 bodies,
                 *joint_i,
                 &mut joints.velocity_constraints_builder[num_builders],

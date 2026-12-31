@@ -291,6 +291,7 @@ pub struct NarrowPhase {
     body_qualify_info: Vec<u64>,
 
     awake_body_mask: Vec<bool>,
+    awake_body_epoch: Option<u32>,
     pair_solver_hints: Vec<u16>,
     solver_contact_graph: SolverContactGraph,
     solver_graph_valid: bool,
@@ -334,6 +335,7 @@ impl NarrowPhase {
             body_solver_color_masks: Vec::new(),
             body_qualify_info: Vec::new(),
             awake_body_mask: Vec::new(),
+            awake_body_epoch: None,
             pair_solver_hints: Vec::new(),
             solver_contact_graph: SolverContactGraph::new(),
             solver_graph_valid: false,
@@ -348,6 +350,9 @@ impl NarrowPhase {
     }
 
     fn update_awake_body_mask(&mut self, islands: &IslandManager) {
+        if self.awake_body_epoch == Some(islands.active_set_epoch) {
+            return;
+        }
         self.awake_body_mask.clear();
         let len = islands
             .active_bodies()
@@ -359,5 +364,7 @@ impl NarrowPhase {
         for handle in islands.active_bodies() {
             self.awake_body_mask[handle.into_raw_parts().0 as usize] = true;
         }
+        // 批内晚醒仍要与批首快照做差，下一批才刷新。
+        self.awake_body_epoch = Some(islands.active_set_epoch);
     }
 }

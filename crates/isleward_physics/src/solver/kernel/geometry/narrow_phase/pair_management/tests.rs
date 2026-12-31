@@ -93,6 +93,26 @@ fn box_at(w: &mut State, index: usize, fixed: bool, events: ActiveEvents) -> Bod
     )
 }
 
+#[test]
+fn awake_snapshot_follows_member_changes_even_at_constant_count() {
+    let (mut w, mut pipeline) = setup();
+    let (old, _) = box_at(&mut w, 0, false, ActiveEvents::empty());
+    pipeline.step(&mut w, &());
+    w.narrow_phase.update_awake_body_mask(&w.islands);
+    assert_eq!(w.narrow_phase.awake_body_mask, [true]);
+    let epoch = w.narrow_phase.awake_body_epoch;
+    w.remove_body(old);
+    let (fixed, _) = box_at(&mut w, 0, true, ActiveEvents::empty());
+    let (new, _) = box_at(&mut w, 1, false, ActiveEvents::empty());
+    assert_eq!(old.into_raw_parts().0, fixed.into_raw_parts().0);
+    pipeline.step(&mut w, &());
+    assert_ne!(epoch, w.narrow_phase.awake_body_epoch);
+    assert_eq!(w.narrow_phase.awake_body_mask, [false, true]);
+    w.remove_body(new);
+    w.narrow_phase.update_awake_body_mask(&w.islands);
+    assert!(w.narrow_phase.awake_body_mask.is_empty());
+}
+
 fn check_slots(w: &State) {
     let n = &w.narrow_phase;
     let mut slots = 0;

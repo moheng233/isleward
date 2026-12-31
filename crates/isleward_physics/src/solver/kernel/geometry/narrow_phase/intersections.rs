@@ -20,6 +20,9 @@ impl NarrowPhase {
         edited: &[(ColliderHandle, ColliderHandle)],
         events: &dyn EventHandler,
     ) {
+        if self.intersection_graph.graph.edges.is_empty() {
+            return;
+        }
         self.update_awake_body_mask(islands);
         let awake_body_mask = core::mem::take(&mut self.awake_body_mask);
 

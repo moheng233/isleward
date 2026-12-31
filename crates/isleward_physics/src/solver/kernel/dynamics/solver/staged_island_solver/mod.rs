@@ -20,6 +20,7 @@ use super::joint_constraint::{
 use super::solver_body::{SolverBodies, SolverVel};
 use super::velocity_solver::GyroParams;
 use crate::solver::kernel::data::Claims;
+use crate::solver::kernel::dynamics::ccd::ccd_solver::Window;
 use crate::solver::kernel::dynamics::solver::contact_constraint::ContactConstraintsSet;
 use crate::solver::kernel::dynamics::solver::interaction_groups::ParallelInteractionGroups;
 use crate::solver::kernel::dynamics::solver::manifold_store::ManifoldStore;
@@ -29,7 +30,7 @@ use crate::solver::kernel::dynamics::{
     IntegrationParameters, JointGraphEdge, JointIndex, RigidBody, RigidBodyHandle,
 };
 use crate::solver::kernel::math::Real;
-use crate::solver::kernel::pipeline::toi::{JointFreeVelocity, Phase};
+use crate::solver::kernel::pipeline::toi::JointFreeVelocity;
 use parry3d_f64::math::SIMD_WIDTH;
 
 use crate::solver::kernel::dynamics::solver::contact_constraint::{
@@ -151,10 +152,11 @@ impl JointSamples<'_> {
 
 struct SharedCtx<'a> {
     sync: &'a StageSync,
-    phase: Option<Phase>,
+    timed: bool,
+    sweeps: delta::Sweeps,
     drift_dt: Real,
     joint_samples: JointSamples<'a>,
-    selected: &'a [bool],
+    selected: Option<&'a [bool]>,
     chunk_segments: &'a [ChunkSegment],
     num_chunks: usize,
     groups: &'a [GroupLayout],

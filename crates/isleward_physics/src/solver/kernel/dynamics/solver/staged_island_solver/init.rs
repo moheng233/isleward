@@ -10,7 +10,7 @@ use crate::solver::kernel::dynamics::{
     IntegrationParameters, IslandManager, JointGraphEdge, JointIndex, RigidBodySet,
 };
 use crate::solver::kernel::math::Real;
-use crate::solver::kernel::pipeline::toi::{Phase, SolveSelection, SolvedPass};
+use crate::solver::kernel::pipeline::toi::{SolveSelection, SolvedPass};
 use parry3d_f64::math::SIMD_WIDTH;
 
 use super::sync::StageSync;
@@ -40,8 +40,48 @@ impl StagedIslandSolver {
         // The narrow-phase's per-body masks of persistent contact solver colors,
         // used to color the joints in the same color space as the contacts.
         contact_color_masks: &[u128],
+        timed: Option<(&SolveSelection, &mut SolvedPass)>,
     ) {
-        self.run_groups(
+        let active = islands.island(island_id).bodies();
+        let window = timed.as_ref().map(|(selection, pass)| {
+            assert_eq!(pass.phase, selection.phase);
+            pass.window
+        });
+        let closure = timed.as_ref().and_then(|(selection, pass)| {
+            (pass.window.external_dt == 0.).then(|| {
+                selection.closure(active, bodies, graph, store, impulse_joints, joint_indices)
+            })
+        });
+        let mut pass = timed.map(|(_, pass)| pass);
+        let (graph, joint_indices) = closure.as_ref().map_or((graph, joint_indices), |set| {
+            (&set.graph, set.joints.as_slice())
+        });
+        let mut joint_samples = JointSamples::default();
+        if let Some(p) = pass.as_deref_mut() {
+            p.affected.clear();
+            p.freeze(graph, store, impulse_joints, joint_indices);
+            if let Some(set) = &closure {
+                p.affected.extend(
+                    active
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &h)| set.selected[i].then_some(h)),
+                );
+                if joint_indices.is_empty()
+                    && super::SweepProjection::commit(p, bodies, store, &mut self.diagnostics)
+                {
+                    return;
+                }
+                p.projection.clear();
+            } else {
+                let (keys, values) = p.prepare_joint_free(active, bodies);
+                joint_samples = JointSamples {
+                    slots: keys,
+                    values: slots(values),
+                };
+            }
+        }
+        let skipped = self.run_groups(
             num_workers,
             island_id,
             base_params,
@@ -53,99 +93,14 @@ impl StagedIslandSolver {
             joint_indices,
             joint_assembly_epoch,
             contact_color_masks,
-            None,
-            base_params.dt,
-            &[],
-            JointSamples::default(),
+            window,
+            closure.as_ref().map(|set| set.selected.as_slice()),
+            joint_samples,
         );
-    }
-
-    pub fn init_and_solve_pass(
-        &mut self,
-        num_workers: usize,
-        island_id: usize,
-        base_params: &IntegrationParameters,
-        islands: &IslandManager,
-        bodies: &mut RigidBodySet,
-        graph: &SolverContactGraph,
-        store: &ManifoldStore,
-        impulse_joints: &mut [JointGraphEdge],
-        joint_indices: &[JointIndex],
-        joint_assembly_epoch: u32,
-        contact_color_masks: &[u128],
-        selection: &SolveSelection,
-        pass: &mut SolvedPass,
-    ) {
-        assert_eq!(pass.phase, selection.phase);
-        pass.affected.clear();
-        if selection.phase == Phase::Kick {
-            pass.freeze(graph, store, impulse_joints, joint_indices);
-            let (keys, values) =
-                pass.prepare_joint_free(islands.island(island_id).bodies(), bodies);
-            self.run_groups(
-                num_workers,
-                island_id,
-                base_params,
-                islands,
-                bodies,
-                graph,
-                store,
-                impulse_joints,
-                joint_indices,
-                joint_assembly_epoch,
-                contact_color_masks,
-                Some(Phase::Kick),
-                base_params.dt,
-                &[],
-                JointSamples {
-                    slots: keys,
-                    values: slots(values),
-                },
-            );
-            return;
+        if let Some(pass) = pass {
+            pass.skipped_iterations = skipped;
+            pass.reused_contact_chunks = self.deltas.iter().map(|d| d.reused).sum();
         }
-
-        let active = islands.island(island_id).bodies();
-        let closure =
-            selection.closure(active, bodies, graph, store, impulse_joints, joint_indices);
-        pass.affected.extend(
-            active
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &h)| closure.selected[i].then_some(h)),
-        );
-        pass.freeze(&closure.graph, store, impulse_joints, &closure.joints);
-        if closure.joints.is_empty()
-            && super::SweepProjection::commit(pass, bodies, store, &mut self.diagnostics)
-        {
-            return;
-        }
-        pass.projection.clear();
-        let mut params = *base_params;
-        params.warmstart_coefficient = 0.;
-        params.warmstart_joints = false;
-        // 碰撞只在到达姿态上平衡速度，不能引入一次完整片长的稳定化位移。
-        params.num_internal_pgs_iterations = 0;
-        params.num_internal_stabilization_iterations =
-            params.num_internal_stabilization_iterations.max(128);
-        pass.skipped_iterations = self.run_groups(
-            num_workers,
-            island_id,
-            &params,
-            islands,
-            bodies,
-            &closure.graph,
-            store,
-            impulse_joints,
-            &closure.joints,
-            joint_assembly_epoch,
-            contact_color_masks,
-            Some(Phase::Impact),
-            pass.window.drift_dt,
-            &closure.selected,
-            JointSamples::default(),
-        );
-        pass.reused_contact_chunks = self.deltas.iter().map(|d| d.reused).sum();
     }
 
     fn run_groups(
@@ -161,9 +116,8 @@ impl StagedIslandSolver {
         joint_indices: &[JointIndex],
         joint_assembly_epoch: u32,
         contact_color_masks: &[u128],
-        phase: Option<Phase>,
-        drift_dt: Real,
-        selected: &[bool],
+        window: Option<super::Window>,
+        selected: Option<&[bool]>,
         joint_samples: JointSamples<'_>,
     ) -> usize {
         // Substep solve-groups: each group (contiguous constraint-closed awake-body range, keyed
@@ -171,8 +125,8 @@ impl StagedIslandSolver {
         // real substeps buy convergence on high mass ratios, unlike the flat PGS sweeps they
         // replaced.
         let island_bodies = islands.island(island_id).bodies();
-        let impact = phase == Some(Phase::Impact);
-        let multi_group = !impact && islands.solve_groups.len() >= 2;
+        let advance = selected.is_none();
+        let multi_group = advance && islands.solve_groups.len() >= 2;
         let max_extra = islands
             .solve_groups
             .first()
@@ -205,15 +159,15 @@ impl StagedIslandSolver {
                 });
             }
         } else {
-            let num_substeps = if impact {
-                1
-            } else {
+            let num_substeps = if advance {
                 base_params.num_solver_iterations + max_extra
-            };
-            let num_pgs_iterations = if impact {
-                0
             } else {
+                1
+            };
+            let num_pgs_iterations = if advance {
                 base_params.num_internal_pgs_iterations + max_extra_pgs
+            } else {
+                0
             };
             self.groups.push(GroupLayout {
                 bodies: 0..island_bodies.len(),
@@ -231,7 +185,7 @@ impl StagedIslandSolver {
         }
 
         self.velocity_solver
-            .init_solver_buffers(island_bodies.len());
+            .init_solver_buffers(island_bodies.len(), advance);
 
         let num_two_body = graph.len();
         let approx_chunks = num_two_body / SIMD_WIDTH + joint_indices.len() / 4;
@@ -241,8 +195,8 @@ impl StagedIslandSolver {
         self.init_joints(
             islands.active_set_epoch,
             joint_assembly_epoch,
-            !impact,
-            base_params.warmstart_joints,
+            advance,
+            advance && base_params.warmstart_joints,
             island_bodies,
             bodies,
             impulse_joints,
@@ -539,24 +493,33 @@ impl StagedIslandSolver {
 
         let vs = &mut self.velocity_solver;
         let js = &mut self.joint_constraints;
-        if impact {
+        let sweeps = super::delta::Sweeps::new(
+            base_params.num_internal_stabilization_iterations,
+            advance,
+            self.groups.len() == 1 && self.groups[0].num_substeps == 1,
+            num_chunks + js.velocity_constraints.len() + js.simd_velocity_constraints.len(),
+        );
+        if sweeps.track {
             self.deltas.resize_with(num_chunks, Default::default);
             self.joint_deltas.resize_with(
                 js.velocity_constraints.len() + SIMD_WIDTH * js.simd_velocity_constraints.len(),
                 Default::default,
             );
+        } else {
+            self.deltas.clear();
         }
         let (observations, warm_rows) = self.diagnostics.prepare(
             num_workers,
             island_bodies.len(),
             num_chunks,
             &self.groups,
-            !impact,
+            advance,
         );
         let ctx = SharedCtx {
             sync: &self.sync,
-            phase,
-            drift_dt,
+            timed: window.is_some(),
+            drift_dt: window.map_or(base_params.dt, |w| w.drift_dt),
+            sweeps,
             joint_samples,
             selected,
             chunk_segments: &self.chunk_segments,
@@ -600,21 +563,26 @@ impl StagedIslandSolver {
         // `StageSync` advances every stage immediately (no spawning/stealing/spinning).
 
         let (leader, workers) = warm_rows.split_first_mut().unwrap();
-        rayon::in_place_scope(|scope| {
-            for (index, rows) in workers.iter_mut().enumerate() {
-                scope.spawn(move |_| {
-                    // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
-                    *rows = unsafe { run_worker(ctx_ref, index + 1) };
-                });
-            }
-
-            // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
+        if workers.is_empty() {
+            // SAFETY: 单工人独占整个执行上下文。
             *leader = unsafe { run_worker(ctx_ref, 0) };
-        });
+        } else {
+            rayon::in_place_scope(|scope| {
+                for (index, rows) in workers.iter_mut().enumerate() {
+                    scope.spawn(move |_| {
+                        // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
+                        *rows = unsafe { run_worker(ctx_ref, index + 1) };
+                    });
+                }
+
+                // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
+                *leader = unsafe { run_worker(ctx_ref, 0) };
+            });
+        }
 
         let repeat_at = ctx.repeat_at.into_inner();
         self.diagnostics.finish();
         self.post_solve_ccd_active = self.any_ccd_active.load(Ordering::Relaxed);
-        super::delta::omitted(repeat_at, base_params.num_internal_stabilization_iterations)
+        super::delta::omitted(repeat_at, sweeps.limit)
     }
 }

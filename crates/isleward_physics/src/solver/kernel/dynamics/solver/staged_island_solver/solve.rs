@@ -34,7 +34,7 @@ pub(super) unsafe fn solve_pass(
     // ("no friction when applying bias"), unless there is no unbiased pass.
     let solve_friction = !matches!(mode, SweepMode::Biased { .. })
         || ctx.base_params.friction_in_bias_pass
-        || ctx.base_params.num_internal_stabilization_iterations == 0;
+        || ctx.sweeps.limit == 0;
 
     // Helpers solving one scalar joint (all its rows), one SIMD joint chunk, or
     // one contact chunk.
@@ -161,8 +161,7 @@ pub(super) unsafe fn solve_pass(
         }
         let checkpoint = match mode {
             SweepMode::Incremental { round }
-                if (round + 1).is_multiple_of(INTERVAL)
-                    && round + INTERVAL < params.num_internal_stabilization_iterations =>
+                if (round + 1).is_multiple_of(INTERVAL) && round + INTERVAL < ctx.sweeps.limit =>
             {
                 Some(round)
             }

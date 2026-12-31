@@ -9,7 +9,7 @@ use crate::solver::kernel::pipeline::{EventHandler, PhysicsHooks};
 
 use super::{
     PhysicsPipeline,
-    toi::{ContactQuery, Phase, SolveSelection, SolvedPass},
+    toi::{ContactQuery, SolveSelection, SolvedPass},
 };
 
 type BodyUpdateChunkResult = (bool, Option<(Real, u32)>, Vec<(u32, bool)>);
@@ -273,7 +273,7 @@ impl PhysicsPipeline {
     pub(super) fn build_islands_and_solve_velocity_constraints(
         &mut self,
         state: &mut State,
-        mut timed: Option<(&SolveSelection, &mut SolvedPass)>,
+        timed: Option<(&SolveSelection, &mut SolvedPass)>,
     ) {
         let State {
             gravity,
@@ -287,7 +287,7 @@ impl PhysicsPipeline {
         } = state;
         if timed
             .as_ref()
-            .is_some_and(|(s, _)| s.phase == Phase::Impact)
+            .is_some_and(|(_, pass)| pass.window.external_dt == 0.)
         {
             self.sleep_candidates.clear();
         } else {
@@ -323,36 +323,20 @@ impl PhysicsPipeline {
             let (graph, manifold_store, contact_color_masks) = narrow_phase.solver_data();
 
             let joint_assembly_epoch = impulse_joints.assembly_epoch;
-            match &mut timed {
-                Some((selection, pass)) => self.staged_solver.init_and_solve_pass(
-                    num_threads,
-                    island_id,
-                    integration_parameters,
-                    islands,
-                    bodies,
-                    graph,
-                    &manifold_store,
-                    impulse_joints.joints_mut(),
-                    &self.joint_constraint_indices,
-                    joint_assembly_epoch,
-                    contact_color_masks,
-                    selection,
-                    pass,
-                ),
-                None => self.staged_solver.init_and_solve(
-                    num_threads,
-                    island_id,
-                    integration_parameters,
-                    islands,
-                    bodies,
-                    graph,
-                    &manifold_store,
-                    impulse_joints.joints_mut(),
-                    &self.joint_constraint_indices,
-                    joint_assembly_epoch,
-                    contact_color_masks,
-                ),
-            }
+            self.staged_solver.init_and_solve(
+                num_threads,
+                island_id,
+                integration_parameters,
+                islands,
+                bodies,
+                graph,
+                &manifold_store,
+                impulse_joints.joints_mut(),
+                &self.joint_constraint_indices,
+                joint_assembly_epoch,
+                contact_color_masks,
+                timed,
+            );
         }
     }
 }

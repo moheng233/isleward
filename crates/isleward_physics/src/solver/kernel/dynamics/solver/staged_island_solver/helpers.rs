@@ -5,7 +5,7 @@ use crate::solver::kernel::dynamics::solver::velocity_solver::GyroParams;
 use parry3d_f64::math::SIMD_WIDTH;
 
 impl VelocitySolver {
-    pub(super) fn init_solver_buffers(&mut self, num_bodies: usize) {
+    pub(super) fn init_solver_buffers(&mut self, num_bodies: usize, advance: bool) {
         let aligned_solver_bodies_len = num_bodies.div_ceil(SIMD_WIDTH) * SIMD_WIDTH;
         self.vels
             .resize(aligned_solver_bodies_len, Default::default());
@@ -15,6 +15,9 @@ impl VelocitySolver {
         self.vels[num_bodies..].fill(Default::default());
         self.poses[num_bodies..].fill(Default::default());
         self.flags[num_bodies..].fill(0);
+        if !advance {
+            return;
+        }
 
         self.solver_vels_increment.clear();
         self.solver_vels_increment

@@ -8,6 +8,27 @@ type Motion = [[u64; 3]; 2];
 
 pub(super) const INTERVAL: usize = 8;
 
+#[derive(Clone, Copy)]
+pub(super) struct Sweeps {
+    pub limit: usize,
+    pub track: bool,
+}
+
+impl Sweeps {
+    pub fn new(configured: usize, advance: bool, single: bool, blocks: usize) -> Self {
+        // 无时间增量时没有后续积分来分摊残差，保留连锁传播的精度上限。
+        let limit = if advance {
+            configured
+        } else {
+            configured.max(128)
+        };
+        Self {
+            limit,
+            track: single && blocks != 0 && limit >= INTERVAL * 3,
+        }
+    }
+}
+
 pub(super) fn omitted(repeat_at: usize, budget: usize) -> usize {
     if repeat_at == 0 {
         return 0;
@@ -83,7 +104,7 @@ pub(super) struct JointDelta {
 }
 
 impl SharedCtx<'_> {
-    // 只有撞击的单组无偏阶段调用；检查点在所有颜色、溢出行和重载块写回之后。
+    // 单组无偏迭代的检查点必须在所有颜色、溢出行和重载块写回之后。
     pub(super) unsafe fn checkpoint(&self, chunks: &[Chunk], round: usize) {
         let bodies = &self.solver_bodies;
         let first = round + 1 == INTERVAL;

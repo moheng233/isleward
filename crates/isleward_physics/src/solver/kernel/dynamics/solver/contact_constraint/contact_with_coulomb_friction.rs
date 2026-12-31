@@ -508,6 +508,18 @@ pub(crate) struct ContactWithCoulombFriction<N: ScalarType> {
 }
 
 impl ContactWithCoulombFriction<SimdReal> {
+    pub fn discard_seeds(&mut self) {
+        // 种子已经计入刚体速度，沿用累加器的抵销与有符号零语义。
+        for i in 0..self.num_contacts as usize {
+            let normal = &mut self.normal_part[i];
+            normal.impulse_accumulator += normal.impulse;
+            normal.impulse *= SimdReal::zero();
+            let tangent = &mut self.tangent_part[i];
+            tangent.impulse_accumulator += tangent.impulse;
+            tangent.impulse *= SimdReal::zero();
+        }
+    }
+
     pub fn warmstart(&mut self, bodies: &SolverBodies) {
         let mut solver_vel1 = bodies.gather_vels(self.solver_vel1);
         let mut solver_vel2 = bodies.gather_vels(self.solver_vel2);

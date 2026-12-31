@@ -47,7 +47,7 @@ fn impulse(
     solver.diagnostics.clear();
     let (graph, store, masks) = w.narrow_phase.solver_data();
     let epoch = w.impulse_joints.assembly_epoch;
-    solver.init_and_solve_pass(
+    solver.init_and_solve(
         rayon::current_num_threads(),
         w.islands.awake_island.unwrap(),
         &w.integration_parameters,
@@ -59,8 +59,7 @@ fn impulse(
         &pipeline.joint_constraint_indices,
         epoch,
         masks,
-        &selection,
-        &mut pass,
+        Some((&selection, &mut pass)),
     );
     assert_eq!(pipeline.warm_rows(), 0);
     assert_eq!(pipeline.free_motion().count(), 0);
@@ -144,6 +143,38 @@ fn an_impact_pass_writes_only_selected_rows_and_never_turns_the_hit_into_a_warm_
                 assert_eq!(b.position(), &poses[i]);
             }
         });
+    }
+}
+
+#[test]
+fn a_delta_between_two_advances_does_not_reuse_seeds_or_charge_a_second_force() {
+    let (mut w, mut pipeline) = fixture();
+    let shape = || ColliderBuilder::cuboid(0.5, 0.5, 0.5).density(1.);
+    w.insert(RigidBodyBuilder::fixed(), shape());
+    let (h, _) = w.insert(RigidBodyBuilder::dynamic().translation(Vector::Z), shape());
+    pipeline.step(&mut w, &());
+    w.bodies[h].add_force(-24. * Vector::Z, true);
+    let dt = w.integration_parameters.dt;
+    let mut pass = SolvedPass::new(Phase::Kick, Clock::default().window(dt));
+    for budget in [40, 12] {
+        w.integration_parameters
+            .num_internal_stabilization_iterations = budget;
+        pass.begin(Phase::Kick, Clock::default().window(dt));
+        pipeline.build_islands_and_solve_velocity_constraints(
+            &mut w,
+            Some((&SolveSelection::kick(), &mut pass)),
+        );
+        let (biased, done) = pipeline.iterations().unwrap().unwrap();
+        assert_eq!((biased, done + pass.skipped_iterations), (12, budget));
+        assert_eq!(pass.skipped_iterations != 0, budget == 40);
+        assert_eq!(pipeline.free_motion().count(), 1);
+        assert_eq!(pass.rows.len(), 4);
+        let pose = *w.bodies[h].position();
+        w.bodies[h].set_linvel(2. * Vector::Z, true);
+        pass = impulse(&mut w, &mut pipeline, vec![h]);
+        assert_eq!(w.bodies[h].linvel(), 2. * Vector::Z);
+        assert_eq!(w.bodies[h].position(), &pose);
+        w.bodies[h].set_linvel(Vector::ZERO, true);
     }
 }
 

@@ -87,6 +87,78 @@ fn accelerating_platform_supplies_the_tangential_impulse_of_the_whole_stack() {
 }
 
 #[test]
+fn small_disturbance_is_arrested_by_measured_contact_impulses() {
+    let speed = DVec3::X;
+    let mut bodies = stack(speed);
+    let mut broad = BroadPhase::default();
+    let mut solver = SmallSteps::default();
+    solver.step(&mut broad, &mut bodies, DT).unwrap();
+    let mut audited = stack(speed);
+    let mut observer = BroadPhase::default();
+    observer.step_with_audit(&mut audited, DT).unwrap();
+    let slip = 0.003 * DVec3::Y;
+    let spin = 0.004 * DVec3::Z;
+    for b in [&mut bodies[2], &mut audited[2]] {
+        b.linear += slip;
+        b.angular = spin;
+    }
+    solver.step(&mut broad, &mut bodies, DT).unwrap();
+    assert_eq!(solver.stats().kicks.merged_bodies, 8);
+    let report = observer.step_with_audit(&mut audited, DT).unwrap();
+    let pass = &report.substeps[0];
+    assert_eq!(pass.external_dt, DT / 4.);
+    for (i, b) in bodies.iter().enumerate().skip(1) {
+        assert_eq!(b.linear, speed);
+        assert_eq!(b.angular, DVec3::ZERO);
+        assert_eq!(audited[i].pose, b.pose);
+        assert_eq!(audited[i].linear, speed);
+        assert_eq!(audited[i].angular, DVec3::ZERO);
+        let mut momentum = b.mass.kg * b.gravity * pass.external_dt;
+        let mut angular = DVec3::ZERO;
+        if i == 2 {
+            momentum += b.mass.kg * slip;
+            angular += b.mass.inertia * spin;
+        }
+        for row in &pass.rows {
+            let c = row.net;
+            let Some(side) = [c.first, c.second].iter().position(|&id| id == b.id) else {
+                continue;
+            };
+            assert!(c.normal_impulse > 0.);
+            assert!(c.friction_impulse.length() <= FRICTION * c.normal_impulse);
+            let impulse = (c.normal * c.normal_impulse + c.friction_impulse) * [-1., 1.][side];
+            momentum += impulse;
+            angular += (c.point - row.centers[side]).cross(impulse);
+        }
+        assert!(momentum.length() < 1e-12, "{momentum:?}");
+        assert!(angular.length() < 1e-12, "{angular:?}");
+    }
+}
+
+#[test]
+fn recapture_requires_previous_load_and_cannot_arrest_departure_or_sliding() {
+    for change in ["cold", "lift", "spin", "slide"] {
+        let mut bodies = stack(DVec3::X);
+        let mut broad = BroadPhase::default();
+        let mut solver = SmallSteps::default();
+        if change != "cold" {
+            solver.step(&mut broad, &mut bodies, DT).unwrap();
+        }
+        match change {
+            "cold" => bodies[2].linear.y = 0.003,
+            "lift" => bodies[2].linear.z = 0.005,
+            "spin" => bodies[2].angular.z = 0.02,
+            _ => bodies[2].linear.y = 0.2,
+        }
+        solver.step(&mut broad, &mut bodies, DT).unwrap();
+        assert!(solver.stats().kicks.merged_bodies < 8, "{change}");
+        if change == "slide" {
+            assert!(bodies[2].linear.y > 0.);
+        }
+    }
+}
+
+#[test]
 fn free_base_and_payload_share_thrust_until_the_base_falls_away() {
     let mut bodies = stack(DVec3::X);
     bodies.remove(0);

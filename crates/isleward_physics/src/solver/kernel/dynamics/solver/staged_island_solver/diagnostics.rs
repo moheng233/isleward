@@ -84,7 +84,12 @@ impl Diagnostics {
             self.free.extend(active.iter().map(|&id| {
                 let rb = &bodies[id];
                 let increment = rb.forces.force * rb.mprops.effective_inv_mass * dt;
-                Some((id, increment, rb.linvel() + increment, rb.angvel()))
+                Some((
+                    id,
+                    increment,
+                    rb.linvel() + increment,
+                    super::merging::free_spin(rb, dt),
+                ))
             }));
         }
         if self.convergence {

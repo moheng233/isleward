@@ -439,11 +439,33 @@ impl PhysicsPipeline {
         events: &dyn EventHandler,
         timed: Option<ContactQuery<'_>>,
     ) {
+        debug_assert!(state.integration_parameters.dt > 0.0);
+        self.quarantine.clear();
+        let changes = (!matches!(timed, Some(ContactQuery::Impact(..))))
+            .then(|| self.apply_user_changes(state));
+        let (modified, removed): (&[_], &[_]) = match &changes {
+            Some((colliders, removed, _)) => (colliders, removed),
+            None => (&[], &[]),
+        };
+        self.detect_collisions(state, modified, removed, hooks, events, timed);
+        if let Some((mut colliders, _, mut bodies)) = changes {
+            self.clear_modified_colliders(&mut state.colliders, &mut colliders);
+            self.clear_modified_bodies(&mut state.bodies, &mut bodies);
+            state.colliders.set_modified(colliders);
+            self.interpolate_kinematic_velocities(
+                &state.integration_parameters,
+                &state.islands,
+                &mut state.bodies,
+            );
+        }
+    }
+
+    fn apply_user_changes(
+        &mut self,
+        state: &mut State,
+    ) -> (ModifiedColliders, Vec<ColliderHandle>, ModifiedRigidBodies) {
         let State {
-            integration_parameters,
             islands,
-            broad_phase,
-            narrow_phase,
             bodies,
             colliders,
             impulse_joints,
@@ -451,26 +473,6 @@ impl PhysicsPipeline {
             ccd_solver,
             ..
         } = state;
-        debug_assert!(integration_parameters.dt > 0.0);
-        self.quarantine.clear();
-        if matches!(timed, Some(ContactQuery::Impact(..))) {
-            self.detect_collisions(
-                integration_parameters,
-                islands,
-                broad_phase,
-                narrow_phase,
-                bodies,
-                colliders,
-                impulse_joints,
-                &[],
-                &[],
-                hooks,
-                events,
-                timed,
-            );
-            return;
-        }
-
         for handle in impulse_joints.to_wake_up.drain() {
             islands.wake_up(bodies, handle, true);
         }
@@ -486,7 +488,7 @@ impl PhysicsPipeline {
             &modified_colliders[..],
         );
 
-        let mut modified_bodies = bodies.take_modified();
+        let modified_bodies = bodies.take_modified();
         crate::solver::kernel::pipeline::user_changes::handle_user_changes_to_rigid_bodies(
             islands,
             bodies,
@@ -524,25 +526,7 @@ impl PhysicsPipeline {
         for event in impulse_joints.island_events.drain(..) {
             islands.apply_impulse_joint_island_event(bodies, event);
         }
-        self.detect_collisions(
-            integration_parameters,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            &modified_colliders,
-            &removed_colliders,
-            hooks,
-            events,
-            timed,
-        );
-
-        self.clear_modified_colliders(colliders, &mut modified_colliders);
-        self.clear_modified_bodies(bodies, &mut modified_bodies);
-        colliders.set_modified(modified_colliders);
-        self.interpolate_kinematic_velocities(integration_parameters, islands, bodies);
+        (modified_colliders, removed_colliders, modified_bodies)
     }
 
     fn commit_drift(&mut self, state: &mut State) {

@@ -4,7 +4,7 @@ use super::{ContactRef, ManifoldStore, RigidBodyHandle, diagnostics::Diagnostics
 use crate::precision::{CONTACT_BAND_M, RIGID_CONTACT_M, STICK_SPEED_MPS};
 use crate::solver::kernel::{
     dynamics::{
-        RigidBody, RigidBodySet,
+        IntegrationParameters, RigidBody, RigidBodySet,
         rigid_body::gyroscopic_corrected_angvel,
         solver::{
             contact_constraint::compute_tangent_contact_directions,
@@ -15,7 +15,7 @@ use crate::solver::kernel::{
     math::Vector,
     pipeline::toi::{SolvedPass, SolvedRow},
 };
-use load::Wrench;
+use load::{Balance, Wrench};
 
 #[derive(Clone, Copy)]
 struct Face {
@@ -48,6 +48,7 @@ pub(super) struct Assembly {
     leaves: Vec<usize>,
     all: Vec<SolvedRow>,
     impulses: Vec<Vector>,
+    reused: Vec<bool>,
     arms: Vec<Vector>,
     graph: SolverContactGraph,
 }
@@ -59,6 +60,7 @@ impl Default for Assembly {
             leaves: Vec::new(),
             all: Vec::new(),
             impulses: Vec::new(),
+            reused: Vec::new(),
             arms: Vec::new(),
             graph: SolverContactGraph::new(),
         }
@@ -342,9 +344,11 @@ impl Assembly {
         }
     }
 
-    fn balance(&mut self, store: &ManifoldStore, rows: &[SolvedRow]) {
+    fn balance(&mut self, store: &ManifoldStore, rows: &[SolvedRow], warmstart: f64) {
         self.impulses.clear();
         self.impulses.resize(rows.len(), Vector::ZERO);
+        self.reused.clear();
+        self.reused.resize(rows.len(), false);
         self.leaves.clear();
         for i in 0..self.nodes.len() {
             let node = &self.nodes[i];
@@ -375,14 +379,26 @@ impl Assembly {
                 .extend(rows[range.clone()].iter().map(|r| arms(r)[face.side]));
             let sign = if face.side == 0 { 1. } else { -1. };
             let out = &mut self.impulses[range.clone()];
-            if !self.nodes[i].load.distribute(
+            if warmstart > 0. {
+                let axis = -m.data.normal;
+                for (r, f) in rows[range.clone()].iter().zip(out.iter_mut()) {
+                    let data = &m.points[r.point as usize].data;
+                    let t = data.warmstart_tangent_world;
+                    *f = (sign * warmstart)
+                        * (axis * data.warmstart_impulse + (t - axis * axis.dot(t)));
+                }
+            }
+            let Some(balance) = self.nodes[i].load.distribute(
                 -sign * m.data.normal,
                 m.data.friction,
                 &self.arms,
                 out,
-            ) {
+            ) else {
                 self.nodes[set].rejected = true;
                 continue;
+            };
+            if balance == Balance::Reused {
+                self.reused[range.clone()].fill(true);
             }
             for (r, f) in rows[range].iter().zip(out) {
                 if let Some(j) = face.parent {
@@ -429,7 +445,7 @@ impl Assembly {
         bodies: &RigidBodySet,
         store: &ManifoldStore,
         pass: &mut SolvedPass,
-        max_speed: f64,
+        params: &IntegrationParameters,
     ) -> bool {
         self.connect(active, bodies, store, &pass.rows);
         if !self.nodes.iter().any(|n| n.size >= 2 && !n.rejected) {
@@ -438,9 +454,14 @@ impl Assembly {
         for &r in pass.rows.iter().filter(|r| r.row == 0) {
             self.boundary(bodies, store, r);
         }
-        self.accelerate(active, bodies, pass.window.external_dt, max_speed);
+        self.accelerate(
+            active,
+            bodies,
+            pass.window.external_dt,
+            params.max_linear_velocity(),
+        );
         self.supports(bodies, store, &pass.rows);
-        self.balance(store, &pass.rows);
+        self.balance(store, &pass.rows, params.warmstart_coefficient);
         pass.merged_bodies = self
             .nodes
             .iter()
@@ -506,7 +527,8 @@ impl Assembly {
             rb.drift_excluded = false;
             diagnostics.balanced(i, active.len());
         }
-        for (&r, &force) in pass.rows.iter().zip(&self.impulses) {
+        let mut warm = 0;
+        for (i, (&r, &force)) in pass.rows.iter().zip(&self.impulses).enumerate() {
             if !self.accepts(store, reference(r)) {
                 continue;
             }
@@ -527,8 +549,14 @@ impl Assembly {
             {
                 data.memory = Default::default();
             }
-            diagnostics.block_seed(r, 0., Vector::ZERO);
+            if self.reused[i] {
+                warm += 1;
+                diagnostics.block_seed(r, data.impulse, data.warmstart_tangent_world);
+            } else {
+                diagnostics.block_seed(r, 0., Vector::ZERO);
+            }
         }
+        diagnostics.balanced_seeds(warm);
         diagnostics.finish();
     }
 }

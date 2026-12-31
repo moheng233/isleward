@@ -109,6 +109,15 @@ impl Diagnostics {
         }
     }
 
+    #[cfg(feature = "adaptive-merge")]
+    pub(super) fn balanced_seeds(&mut self, warm: usize) {
+        if let Some(first) = self.warm_rows.first_mut() {
+            *first += warm;
+        } else {
+            self.warm_rows.push(warm);
+        }
+    }
+
     #[cfg(any(feature = "avbd", feature = "adaptive-merge"))]
     pub(super) fn block_seed(
         &mut self,

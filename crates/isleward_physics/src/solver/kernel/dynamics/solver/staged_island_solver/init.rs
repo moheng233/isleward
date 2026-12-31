@@ -65,9 +65,7 @@ impl StagedIslandSolver {
             && let Some(p) = pass.as_deref_mut()
             && p.window.external_dt > 0.
             && !p.rows.is_empty()
-            && self
-                .assembly
-                .prepare(active, bodies, store, p, base_params.max_linear_velocity())
+            && self.assembly.prepare(active, bodies, store, p, base_params)
         {
             if self.assembly.complete() {
                 self.diagnostics

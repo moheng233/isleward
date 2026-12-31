@@ -57,7 +57,7 @@ impl StagedIslandSolver {
             }
         }
         #[cfg(feature = "adaptive-merge")]
-        let mut assembly = if update.is_none()
+        let mut remaining = if update.is_none()
             && joint_indices.is_empty()
             && active.len() >= 2
             && base_params.num_solver_iterations == 1
@@ -65,20 +65,23 @@ impl StagedIslandSolver {
             && let Some(p) = pass.as_deref_mut()
             && p.window.external_dt > 0.
             && !p.rows.is_empty()
-            && self.assembly.prepare(
-                active,
-                bodies,
-                store,
-                graph,
-                p,
-                base_params.max_linear_velocity(),
-            ) {
-            Some(std::mem::take(&mut self.assembly))
+            && self
+                .assembly
+                .prepare(active, bodies, store, p, base_params.max_linear_velocity())
+        {
+            if self.assembly.complete() {
+                self.diagnostics
+                    .balanced_free(active, bodies, p.window.external_dt);
+                self.assembly
+                    .commit(active, bodies, store, p, &mut self.diagnostics);
+                return;
+            }
+            Some(self.assembly.separate(store, graph, p))
         } else {
             None
         };
         #[cfg(feature = "adaptive-merge")]
-        let graph = assembly.as_ref().map_or(graph, |a| &a.graph);
+        let graph = remaining.as_ref().unwrap_or(graph);
         #[cfg(feature = "avbd")]
         if let Some(p) = pass.as_deref_mut() {
             p.projection.clear();
@@ -95,9 +98,10 @@ impl StagedIslandSolver {
                 &mut self.diagnostics,
             );
             #[cfg(feature = "adaptive-merge")]
-            if let Some(mut a) = assembly.take() {
-                a.commit(active, bodies, store, p, &mut self.diagnostics);
-                self.assembly = a;
+            if let Some(g) = remaining.take() {
+                self.assembly.restore(g, p);
+                self.assembly
+                    .commit(active, bodies, store, p, &mut self.diagnostics);
             }
             return;
         }
@@ -137,9 +141,10 @@ impl StagedIslandSolver {
             pass.skipped_iterations = skipped;
             pass.reused_contact_chunks = self.deltas.iter().map(|d| d.reused).sum();
             #[cfg(feature = "adaptive-merge")]
-            if let Some(mut a) = assembly.take() {
-                a.commit(active, bodies, store, pass, &mut self.diagnostics);
-                self.assembly = a;
+            if let Some(g) = remaining.take() {
+                self.assembly.restore(g, pass);
+                self.assembly
+                    .commit(active, bodies, store, pass, &mut self.diagnostics);
             }
         }
     }

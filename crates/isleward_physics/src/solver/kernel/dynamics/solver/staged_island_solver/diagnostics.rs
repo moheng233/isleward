@@ -74,6 +74,26 @@ impl Diagnostics {
     }
 
     #[cfg(feature = "adaptive-merge")]
+    pub(super) fn balanced_free(
+        &mut self,
+        active: &[RigidBodyHandle],
+        bodies: &crate::solver::kernel::dynamics::RigidBodySet,
+        dt: Real,
+    ) {
+        if self.audit {
+            self.free.extend(active.iter().map(|&id| {
+                let rb = &bodies[id];
+                let increment = rb.forces.force * rb.mprops.effective_inv_mass * dt;
+                Some((id, increment, rb.linvel() + increment, rb.angvel()))
+            }));
+        }
+        if self.convergence {
+            self.sweep
+                .resize(active.len(), Sweep::Delta(Vector::ZERO, Vector::ZERO));
+        }
+    }
+
+    #[cfg(feature = "adaptive-merge")]
     pub(super) fn balanced(&mut self, slot: usize, count: usize) {
         if self.convergence {
             self.sweep.resize(count, Sweep::Missing);

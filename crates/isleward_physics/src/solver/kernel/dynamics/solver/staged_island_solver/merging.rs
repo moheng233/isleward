@@ -41,7 +41,7 @@ pub(super) struct Assembly {
     all: Vec<SolvedRow>,
     impulses: Vec<Vector>,
     arms: Vec<Vector>,
-    pub graph: SolverContactGraph,
+    graph: SolverContactGraph,
 }
 
 impl Default for Assembly {
@@ -299,7 +299,6 @@ impl Assembly {
         active: &[RigidBodyHandle],
         bodies: &RigidBodySet,
         store: &ManifoldStore,
-        graph: &SolverContactGraph,
         pass: &mut SolvedPass,
         max_speed: f64,
     ) -> bool {
@@ -333,9 +332,21 @@ impl Assembly {
             .iter()
             .filter(|n| n.size != 0 && !self.nodes[n.root].rejected)
             .count();
-        if pass.merged_bodies == 0 {
-            return false;
-        }
+        pass.merged_bodies != 0
+    }
+
+    pub fn complete(&self) -> bool {
+        self.nodes
+            .iter()
+            .all(|n| n.size == 0 || !self.nodes[n.root].rejected)
+    }
+
+    pub fn separate(
+        &mut self,
+        store: &ManifoldStore,
+        graph: &SolverContactGraph,
+        pass: &mut SolvedPass,
+    ) -> SolverContactGraph {
         self.graph.refill(&[]);
         for (color, ids) in graph.buckets() {
             for &id in ids {
@@ -352,7 +363,12 @@ impl Assembly {
                 .copied()
                 .filter(|&r| !self.accepts(store, reference(r))),
         );
-        true
+        std::mem::take(&mut self.graph)
+    }
+
+    pub fn restore(&mut self, graph: SolverContactGraph, pass: &mut SolvedPass) {
+        self.graph = graph;
+        std::mem::swap(&mut self.all, &mut pass.rows);
     }
 
     pub fn commit(
@@ -363,7 +379,6 @@ impl Assembly {
         pass: &mut SolvedPass,
         diagnostics: &mut Diagnostics,
     ) {
-        std::mem::swap(&mut self.all, &mut pass.rows);
         for (i, node) in self.nodes.iter().enumerate() {
             let set = &self.nodes[node.root];
             if node.size == 0 || set.rejected {

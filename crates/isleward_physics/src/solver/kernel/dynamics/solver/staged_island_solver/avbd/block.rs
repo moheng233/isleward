@@ -35,9 +35,20 @@ impl Block {
 
     #[inline]
     pub fn add(&mut self, direction: Vector, arm: Vector, impulse: f64, penalty: f64) {
-        let jac = column(direction, arm.cross(direction));
+        self.add_jacobian(direction, arm.cross(direction), impulse, penalty);
+    }
+
+    #[inline]
+    pub fn add_jacobian(&mut self, linear: Vector, angular: Vector, impulse: f64, penalty: f64) {
+        let jac = column(linear, angular);
         self.rhs += jac * impulse;
-        self.lhs.syger(penalty, &jac, &jac, 1.);
+        // Cholesky 只读下三角，保留每个系数原有的乘加顺序。
+        for j in 0..6 {
+            let weight = penalty * jac[j];
+            for i in j..6 {
+                self.lhs[(i, j)] += weight * jac[i];
+            }
+        }
     }
 
     pub fn solve(self) -> Option<Twist> {

@@ -124,10 +124,9 @@ fn flat(previous: &[SolvedSite], next: &[RowKey]) -> Vec<Seed> {
 #[test]
 fn avbd_memory_changes_sides_and_expires_with_load() {
     let mut site = solved(row(DVec3::ZERO, DVec3::ZERO), 2.);
-    site.seed.memory.anchors = Some([Vector::X, Vector::Y]);
     site.seed.memory.penalty = Vector::new(1., 2., 3.);
     let flipped = site.flipped();
-    assert_eq!(flipped.seed.memory.anchors, Some([Vector::Y, Vector::X]));
+    assert_eq!(flipped.seed.memory.penalty, site.seed.memory.penalty);
     assert_eq!(flipped.seed.tangent_world, -site.seed.tangent_world);
     let mut data = flipped.seed.contact_data();
     data.impulse = 3.;

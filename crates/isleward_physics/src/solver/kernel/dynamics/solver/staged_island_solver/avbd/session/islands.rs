@@ -204,7 +204,7 @@ mod tests {
             regular: 9,
             correction: 7,
             parallel: false,
-            ..*PARAMS
+            ..PARAMS
         };
         let parallel = Settings {
             parallel: true,

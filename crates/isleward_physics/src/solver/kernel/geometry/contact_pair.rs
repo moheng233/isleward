@@ -49,7 +49,6 @@ bitflags::bitflags! {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ContactMemory {
     pub penalty: Vector,
-    pub anchors: Option<[Vector; 2]>,
 }
 
 #[derive(Copy, Clone, Debug)]

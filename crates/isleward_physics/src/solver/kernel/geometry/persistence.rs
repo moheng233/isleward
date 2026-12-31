@@ -236,10 +236,6 @@ impl SolvedSite {
         site.raw.swap(0, 1);
         site.source.swap(0, 1);
         self.seed.tangent_world = -self.seed.tangent_world;
-        #[cfg(feature = "avbd")]
-        if let Some(anchors) = &mut self.seed.memory.anchors {
-            anchors.swap(0, 1);
-        }
         self
     }
 

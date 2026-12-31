@@ -19,7 +19,6 @@ use crate::solver::kernel::{
     geometry::{SolverFlags, contact_pair::ContactMemory},
     pipeline::toi::{ConstraintUpdate, SolvedPass, SolvedRow},
 };
-use std::sync::LazyLock;
 
 mod islands;
 use islands::Shards;
@@ -34,39 +33,22 @@ struct Settings {
     correction: usize,
     decay: f64,
     stick_m: f64,
-    anchors: u8,
-    from_impulses: bool,
     local_budget: bool,
     parallel: bool,
 }
 
-static PARAMS: LazyLock<Settings> = LazyLock::new(|| {
-    let arg = |name, default: f64| {
-        let v = std::env::var(name).map_or(default, |s| s.parse::<f64>().unwrap());
-        assert!(v.is_finite() && v >= 0.);
-        v
-    };
-    let growth = arg("AVBD_GROWTH", 2.);
-    let p = Settings {
-        regular: arg("AVBD_STEPS", 12.) as usize,
-        instant: arg("AVBD_INSTANT", 128.) as usize,
-        initial: arg("AVBD_RHO", 1.),
-        growth,
-        instant_growth: arg("AVBD_INSTANT_GROWTH", growth),
-        correction: arg("AVBD_CORRECTION_STEPS", 0.) as usize,
-        decay: arg("AVBD_DECAY", 0.95),
-        stick_m: arg("AVBD_STICK_M", 0.0001),
-        anchors: arg("AVBD_ANCHORS", 2.) as u8,
-        from_impulses: std::env::var("AVBD_FROM_IMPULSES").is_ok_and(|s| s == "1"),
-        local_budget: std::env::var("AVBD_LOCAL_BUDGET").is_ok_and(|s| s == "1"),
-        parallel: std::env::var("AVBD_PARALLEL").is_ok_and(|s| s == "1"),
-    };
-    assert!(p.regular > 0 && p.instant > 0 && p.initial > 0. && p.decay <= 1. && p.anchors <= 2);
-    if p.local_budget {
-        assert!(p.correction > 0 && p.initial <= p.loaded().initial);
-    }
-    p
-});
+const PARAMS: Settings = Settings {
+    regular: 48,
+    instant: 128,
+    initial: 0.5,
+    growth: 0.5,
+    instant_growth: 0.125,
+    correction: 8,
+    decay: 0.95,
+    stick_m: crate::precision::CONTACT_BAND_M,
+    local_budget: true,
+    parallel: true,
+};
 
 impl Settings {
     fn loaded(self) -> Self {
@@ -185,7 +167,6 @@ struct Contact {
     mass: f64,
     rho: Vector,
     friction: f64,
-    anchors: [Vector; 2],
     stick: bool,
     drift_bias: Option<Vector>,
     committed: Option<Vector>,
@@ -414,7 +395,7 @@ impl Session {
         pass: &SolvedPass,
         diagnostics: &mut Diagnostics,
     ) {
-        let p = &*PARAMS;
+        let p = &PARAMS;
         let h = pass.window.external_dt;
         let advance = h > 0.;
         let erp = params.contact_erp_inv_dt();
@@ -466,26 +447,11 @@ impl Session {
             let frame = Frame::new(-d.normal);
             let mut bias = Vector::ZERO;
             let mut correction = 0.;
-            let fresh = [sc.anchor1, sc.anchor2];
-            let mut anchors = fresh;
             let mut impulse = Vector::ZERO;
-            static INSTANT_INITIAL: LazyLock<Option<f64>> = LazyLock::new(|| std::env::var("AVBD_INSTANT_RHO").ok().map(|x|x.parse().unwrap()));
-            let initial = if advance { p.initial } else { INSTANT_INITIAL.unwrap_or(p.initial) };
+            let initial = if advance { p.initial } else { 2. };
             let mut rho = Vector::splat(initial * mass);
             if advance {
                 let rate = erp[usize::from(ends.contains(&world))];
-                if let Some(saved) = data.memory.anchors.filter(|_| p.anchors == 1) {
-                    anchors = saved;
-                    let slip = |i: usize| {
-                        let local = saved[i] - fresh[i];
-                        if ends[i] == world {
-                            local
-                        } else {
-                            bodies[active[ends[i]]].pos.position.rotation * local
-                        }
-                    };
-                    bias = frame.components(slip(0) - slip(1)) * rate;
-                }
                 bias.x = sc.dist.max(0.) / h;
                 correction = (sc.dist.min(0.) * rate).max(-params.max_corrective_velocity());
                 if p.correction == 0 {
@@ -501,7 +467,6 @@ impl Session {
             }
             warm += usize::from(impulse.x > 0.);
             let drift_bias = (advance
-                && p.anchors == 2
                 && sc.dist <= crate::precision::CONTACT_BAND_M
                 && d.solver_flags.contains(SolverFlags::STICKING))
             .then(|| {
@@ -520,7 +485,6 @@ impl Session {
                 impulse,
                 rho,
                 friction: d.friction,
-                anchors,
                 stick: false,
                 drift_bias,
                 committed: None,
@@ -540,10 +504,7 @@ impl Session {
                 data.warmstart_impulse = data.impulse;
                 data.warmstart_tangent_world = row.frame.tangent(row.impulse);
                 data.warmstart_tangent_impulse = data.tangent_impulse;
-                data.memory = ContactMemory {
-                    penalty: row.rho,
-                    anchors: (row.stick && p.anchors == 1).then_some(row.anchors),
-                };
+                data.memory = ContactMemory { penalty: row.rho };
             } else {
                 data.warmstart_impulse = 0.;
                 data.warmstart_tangent_world = Vector::ZERO;
@@ -556,7 +517,7 @@ impl Session {
             let id = active[i];
             let rb = bodies.index_mut_internal(id);
             let mut velocity = node.velocity;
-            if p.from_impulses && node.inertia.is_some() {
+            if node.inertia.is_some() {
                 let (linear, angular) = node.exchange(&self.contacts);
                 velocity.linvel = node.free.linvel + rb.mprops.effective_inv_mass * linear;
                 velocity.angvel =
@@ -641,7 +602,6 @@ mod tests {
             mass: 1.,
             rho: Vector::splat(1.),
             friction: 0.65,
-            anchors: [Vector::ZERO; 2],
             stick: false,
             drift_bias: None,
             committed: None,
@@ -687,7 +647,7 @@ mod tests {
             initial: 1.,
             regular: 12,
             growth: 2.,
-            ..*PARAMS
+            ..PARAMS
         };
         let adaptive = Settings {
             local_budget: true,
@@ -743,7 +703,7 @@ mod tests {
             });
             let config = Settings {
                 correction: 48,
-                ..*PARAMS
+                ..PARAMS
             };
             s.partition(&config);
             assert_eq!(s.repair(&config, 0.), 0);
@@ -758,7 +718,7 @@ mod tests {
         let settings = Settings {
             growth: 32.,
             instant_growth: 2.,
-            ..*PARAMS
+            ..PARAMS
         };
         for (h, expected) in [(0., 3.), (1. / 240., 33.)] {
             let mut row = point();

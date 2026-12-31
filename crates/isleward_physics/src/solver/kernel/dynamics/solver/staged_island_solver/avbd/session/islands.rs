@@ -288,6 +288,42 @@ mod tests {
     }
 
     #[test]
+    fn cached_rate_is_valid_only_for_the_first_endpoint_of_each_sweep() {
+        let mut cached = stacks(2);
+        let mut fresh = stacks(2);
+        for s in [&mut cached, &mut fresh] {
+            s.partition(&PARAMS);
+        }
+        let h = 1. / 240.;
+        for round in 0..12 {
+            for row in &mut fresh.contacts {
+                row.first_rate = None;
+            }
+            for s in [&mut cached, &mut fresh] {
+                if round == 6 {
+                    s.batches[0].slots.reverse();
+                }
+                s.batches[0].iterate(&mut s.nodes, &mut s.contacts, &PARAMS, h, None);
+            }
+            for (x, y) in cached.nodes.iter().zip(&fresh.nodes) {
+                assert_eq!(x.velocity, y.velocity);
+            }
+            for (x, y) in cached.contacts.iter().zip(&fresh.contacts) {
+                assert_eq!(x.impulse, y.impulse);
+                assert_eq!(x.first_rate, Some(x.rate(&cached.nodes)));
+            }
+        }
+        for row in &mut fresh.contacts {
+            row.first_rate = None;
+        }
+        cached.repair(&PARAMS, h);
+        fresh.repair(&PARAMS, h);
+        for (x, y) in cached.nodes.iter().zip(&fresh.nodes) {
+            assert_eq!(x.velocity, y.velocity);
+        }
+    }
+
+    #[test]
     fn stop_is_local_even_when_components_share_a_lane_and_ground() {
         let h = 0.;
         let mut light = columns(&[0.0001], 32);

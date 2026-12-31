@@ -1,4 +1,4 @@
-use super::{Batch, Block, Body, Contact, IntegrationParameters, RigidBodySet, Settings, Vector};
+use super::{Batch, Body, Contact, IntegrationParameters, RigidBodySet, Settings, Vector};
 use crate::solver::kernel::{
     dynamics::{
         JointAxesMask, JointGraphEdge, JointIndex,
@@ -315,17 +315,7 @@ impl Joints {
             };
             for _ in 0..count {
                 for &i in &group.batch.slots {
-                    let body = &nodes[i];
-                    let mut block = Block::new(body.inertia.unwrap(), body.free - body.velocity);
-                    for &(j, side) in &body.rows {
-                        let row = &contacts[j];
-                        let sign = if side == 0 { 1. } else { -1. };
-                        let (load, _) = row.project(row.rate(nodes));
-                        let axes = if row.friction == 0. { 1 } else { 3 };
-                        for (k, direction) in row.frame.0[..axes].iter().enumerate() {
-                            block.add(*direction * sign, row.arms[side], load[k], row.rho[k]);
-                        }
-                    }
+                    let mut block = nodes[i].contact_block(nodes, contacts);
                     for &(j, side) in &self.links[i].rows {
                         let joint = &self.rows[j];
                         let (linear, angular) = joint.jacobian(side);

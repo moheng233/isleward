@@ -77,6 +77,22 @@ struct Body {
 }
 
 impl Body {
+    fn contact_block(&self, nodes: &[Body], contacts: &mut [Contact]) -> Block {
+        let mut block = Block::new(self.inertia.unwrap(), self.free - self.velocity);
+        for &(j, side) in &self.rows {
+            let row = &mut contacts[j];
+            // 对偶更新后首个端点看到相同的相对速度，另一端必须读取前一端的新解。
+            let rate = row.first_rate.take().unwrap_or_else(|| row.rate(nodes));
+            let (load, _) = row.project(rate);
+            let sign = if side == 0 { 1. } else { -1. };
+            let axes = if row.friction == 0. { 1 } else { 3 };
+            for (k, direction) in row.frame.0[..axes].iter().enumerate() {
+                block.add(*direction * sign, row.arms[side], load[k], row.rho[k]);
+            }
+        }
+        block
+    }
+
     fn exchange(&self, contacts: &[Contact]) -> (Vector, Vector) {
         let mut linear = Vector::ZERO;
         let mut angular = Vector::ZERO;
@@ -164,6 +180,7 @@ struct Contact {
     ends: [usize; 2],
     arms: [Vector; 2],
     frame: Frame,
+    first_rate: Option<Vector>,
     bias: Vector,
     correction: f64,
     impulse: Vector,
@@ -198,6 +215,7 @@ impl Contact {
     }
 
     fn update(&mut self, rate: Vector, p: &Settings, h: f64) {
+        self.first_rate = Some(rate);
         let (load, sticking) = self.project(rate);
         self.impulse = load;
         self.stick = self.friction > 0.
@@ -277,18 +295,7 @@ impl Batch {
         tolerance: Option<f64>,
     ) -> bool {
         for &i in &self.slots {
-            let body = &nodes[i];
-            let inertia = body.inertia.unwrap();
-            let mut block = Block::new(inertia, body.free - body.velocity);
-            for &(j, side) in &body.rows {
-                let row = &contacts[j];
-                let sign = if side == 0 { 1. } else { -1. };
-                let (load, _) = row.project(row.rate(nodes));
-                let axes = if row.friction == 0. { 1 } else { 3 };
-                for (k, direction) in row.frame.0[..axes].iter().enumerate() {
-                    block.add(*direction * sign, row.arms[side], load[k], row.rho[k]);
-                }
-            }
+            let block = nodes[i].contact_block(nodes, contacts);
             let delta = block.solve().expect("invalid AVBD mass block");
             nodes[i].velocity += delta;
             nodes[i].delta = delta;
@@ -433,6 +440,7 @@ impl Session {
         // 已在物理速度中分离的部分不能再由几何纠偏重复推出。
         for row in &mut self.contacts {
             let rate = row.rate(&self.nodes);
+            row.first_rate = None;
             row.bias = Vector::X * (row.correction + rate.x.max(0.));
             if let Some(slip) = row.drift_bias.filter(|_| row.impulse.x > 0.) {
                 row.committed = Some(row.impulse);
@@ -575,6 +583,7 @@ impl Session {
                 ends,
                 arms: [data.solver_dp1, data.solver_dp2],
                 frame,
+                first_rate: None,
                 bias,
                 correction,
                 mass,
@@ -699,6 +708,7 @@ mod tests {
             ends: [0, 1],
             arms: [Vector::ZERO; 2],
             frame: Frame::new(Vector::Z),
+            first_rate: None,
             bias: Vector::ZERO,
             correction: 0.,
             impulse: Vector::ZERO,

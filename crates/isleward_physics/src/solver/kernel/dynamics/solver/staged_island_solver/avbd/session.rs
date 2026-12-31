@@ -9,7 +9,8 @@ use super::{
 };
 use crate::solver::kernel::{
     dynamics::{
-        IntegrationParameters, RigidBody, RigidBodyHandle, RigidBodySet,
+        IntegrationParameters, IslandManager, JointGraphEdge, JointIndex, RigidBody,
+        RigidBodyHandle, RigidBodySet,
         rigid_body::gyroscopic_corrected_angvel,
         solver::{
             contact_constraint::compute_tangent_contact_directions,
@@ -21,7 +22,9 @@ use crate::solver::kernel::{
 };
 
 mod islands;
+mod joints;
 use islands::Shards;
+use joints::Joints;
 
 #[derive(Clone, Copy)]
 struct Settings {
@@ -218,6 +221,7 @@ pub(in super::super) struct Session {
     nodes: Vec<Body>,
     slots: Vec<usize>,
     contacts: Vec<Contact>,
+    joints: Joints,
     batches: [Batch; 2],
     shards: [Shards; 2],
     propagation: Vec<usize>,
@@ -345,9 +349,11 @@ impl Session {
                 }
             }
         }
+        self.joints
+            .partition(&mut self.nodes, &self.slots, &self.contacts, p.local_budget);
         for &i in &self.slots {
             let node = &self.nodes[i];
-            if !node.rows.is_empty() {
+            if !node.rows.is_empty() && !self.joints.coupled(i) {
                 self.batches[usize::from(node.loaded_group)].slots.push(i);
             }
         }
@@ -357,7 +363,9 @@ impl Session {
             if heavy {
                 row.rho = row.rho.max(Vector::splat(row.mass * loaded.initial));
             }
-            self.batches[usize::from(heavy)].rows.push(j);
+            if !self.joints.assign_contact(j, row, heavy) {
+                self.batches[usize::from(heavy)].rows.push(j);
+            }
         }
     }
 
@@ -414,10 +422,11 @@ impl Session {
     fn repair(&mut self, p: &Settings, h: f64) -> usize {
         if p.correction == 0
             || h == 0.
-            || !self
-                .contacts
-                .iter()
-                .any(|r| r.correction < 0. || r.drift_bias.is_some() && r.impulse.x > 0.)
+            || !self.joints.repair(&self.nodes)
+                && !self
+                    .contacts
+                    .iter()
+                    .any(|r| r.correction < 0. || r.drift_bias.is_some() && r.impulse.x > 0.)
         {
             return 0;
         }
@@ -440,7 +449,10 @@ impl Session {
             node.free = Twist::zero();
             node.velocity = Twist::zero();
         }
-        self.run(p, h, true)
+        self.run(p, h, true).max(
+            self.joints
+                .run(&mut self.nodes, &mut self.contacts, p, h, true),
+        )
     }
 
     pub(in super::super) fn solve(
@@ -448,9 +460,12 @@ impl Session {
         active: &[RigidBodyHandle],
         bodies: &mut RigidBodySet,
         store: &ManifoldStore,
+        islands: &IslandManager,
+        impulse_joints: &mut [JointGraphEdge],
+        joint_indices: &[JointIndex],
         params: &IntegrationParameters,
         update: Option<&ConstraintUpdate>,
-        pass: &SolvedPass,
+        pass: &mut SolvedPass,
         diagnostics: &mut Diagnostics,
     ) {
         let p = &PARAMS;
@@ -470,6 +485,29 @@ impl Session {
         for &i in &self.slots {
             self.nodes[i].reset(&bodies[active[i]], h);
         }
+        if advance {
+            let (keys, values) = pass.prepare_joint_free(active, bodies);
+            for (&key, value) in keys.iter().zip(values) {
+                if params.num_solver_iterations != 1
+                    || islands.solve_groups.iter().any(|group| {
+                        group.extra_iters != 0 && group.body_range.contains(&(key as usize))
+                    })
+                {
+                    continue;
+                }
+                let free = self.nodes[key as usize].free;
+                *value = Some((free.linvel, free.angvel));
+            }
+        }
+        self.joints.assemble(
+            &self.nodes,
+            bodies,
+            impulse_joints,
+            joint_indices,
+            params,
+            advance,
+            p.correction > 0,
+        );
         self.contacts.clear();
         let mut warm = 0;
         for &r in &pass.rows {
@@ -549,7 +587,14 @@ impl Session {
             });
         }
         self.partition(p);
-        let steps = self.run(p, h, false);
+        let steps = self.run(p, h, false).max(self.joints.run(
+            &mut self.nodes,
+            &mut self.contacts,
+            p,
+            h,
+            false,
+        ));
+        self.joints.writeback(impulse_joints);
         for (&r, row) in pass.rows.iter().zip(&self.contacts) {
             // 独占装配后串行回写，每点仅有一个约束行。
             let m = unsafe { store.get_mut(reference(r)) };
@@ -576,7 +621,7 @@ impl Session {
             let rb = bodies.index_mut_internal(id);
             let mut velocity = node.velocity;
             if node.inertia.is_some() {
-                let (linear, angular) = node.exchange(&self.contacts);
+                let (linear, angular) = self.joints.exchange(i, node.exchange(&self.contacts));
                 velocity.linvel = node.free.linvel + rb.mprops.effective_inv_mass * linear;
                 velocity.angvel =
                     node.free.angvel + rb.mprops.effective_world_inv_inertia * angular;

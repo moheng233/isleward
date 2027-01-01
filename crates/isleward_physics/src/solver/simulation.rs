@@ -235,6 +235,7 @@ pub(super) struct Simulation {
     order: Vec<r::RigidBodyHandle>,
     forced: BTreeMap<u64, Wake>,
     contacts: contacts::Contacts,
+    pub(super) layout: Option<Box<super::layout::SolverLayout<u64>>>,
     stats: SmallStepStats,
     config: SmallStepConfig,
 }
@@ -268,6 +269,7 @@ impl Simulation {
             order: Vec::new(),
             forced: BTreeMap::new(),
             contacts: contacts::Contacts::new(config.retention_m),
+            layout: None,
             stats: Default::default(),
         }
     }
@@ -484,6 +486,9 @@ impl Simulation {
     ) -> Result<(), String> {
         super::validate_step(bodies, dt)?;
         self.contacts.clear();
+        if let Some(layout) = self.layout.as_deref_mut() {
+            layout.clear();
+        }
         self.stats = SmallStepStats {
             pool_threads: rayon::current_num_threads(),
             ..SmallStepStats::default()
@@ -538,6 +543,9 @@ impl Simulation {
     }
     pub(super) fn translate_impulses(&mut self, delta: DVec3) {
         self.contacts.translate(delta);
+        if let Some(layout) = self.layout.as_deref_mut() {
+            layout.translate(delta);
+        }
     }
     pub(super) fn frame(&self, dt: f64) -> super::ContactStep {
         self.contacts.frame_with(dt, Some(self))

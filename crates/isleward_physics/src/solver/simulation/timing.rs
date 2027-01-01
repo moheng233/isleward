@@ -119,13 +119,22 @@ impl Simulation {
                 }
                 let start = self.contacts.impulses().len();
                 self.contacts.begin(&self.world);
-                self.pipeline.step_pass(
+                // 局部撞击只包含受影响的约束，不能覆盖最后一次完整布局。
+                let capture = phase == Phase::Kick && i + 1 == self.config.substeps;
+                if capture {
+                    pass.layout = self.layout.take();
+                }
+                let result = self.pipeline.step_pass(
                     &mut self.world,
                     joints,
                     &mut clock,
                     &selection,
                     &mut pass,
-                )?;
+                );
+                if capture {
+                    self.layout = pass.layout.take();
+                }
+                result?;
                 if audit_motion && phase == Phase::Impact {
                     report.woken(&self.world, &self.order);
                 }

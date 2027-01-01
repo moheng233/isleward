@@ -255,6 +255,7 @@ pub(crate) type JointFreeVelocity = (Vector, AngVector);
 
 pub(crate) struct SolvedPass {
     pub phase: Phase,
+    pub layout: Option<Box<crate::solver::layout::SolverLayout<u64>>>,
     pub window: Window,
     pub arrivals: Vec<SweepHit>,
     pub contact_tolerance: f64,
@@ -279,6 +280,7 @@ impl SolvedPass {
     pub fn new(phase: Phase, window: Window) -> Self {
         Self {
             phase,
+            layout: None,
             window: phase.window(window),
             arrivals: Vec::new(),
             contact_tolerance: 0.,

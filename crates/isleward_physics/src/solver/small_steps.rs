@@ -127,7 +127,21 @@ impl SmallSteps {
     }
 
     pub fn reset(&mut self) {
+        let debug = self.simulation.layout.is_some();
         self.simulation = Simulation::new(self.config);
+        self.set_layout_debug(debug);
+    }
+
+    pub fn set_layout_debug(&mut self, enabled: bool) {
+        if enabled {
+            self.simulation.layout.get_or_insert_with(Box::default);
+        } else {
+            self.simulation.layout = None;
+        }
+    }
+
+    pub fn solver_layout(&self) -> Option<&super::layout::SolverLayout<u64>> {
+        self.simulation.layout.as_deref()
     }
 
     pub fn substeps(&self) -> usize {

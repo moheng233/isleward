@@ -3,6 +3,7 @@ use glam::DQuat;
 use std::sync::Arc;
 
 mod activation;
+mod layout;
 #[cfg(feature = "adaptive-merge")]
 mod merging;
 mod p2;

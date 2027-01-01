@@ -83,6 +83,9 @@ impl StagedIslandSolver {
         #[cfg(feature = "avbd")]
         if let Some(p) = pass.as_deref_mut() {
             p.projection.clear();
+            if let Some(layout) = p.layout.as_deref_mut() {
+                layout.backend = crate::solver::layout::SolverBackend::Avbd;
+            }
             self.avbd.solve(
                 active,
                 bodies,
@@ -103,6 +106,7 @@ impl StagedIslandSolver {
             }
             return;
         }
+        let mut layout = None;
         if let Some(p) = pass.as_deref_mut() {
             if update.is_some() {
                 if joint_indices.is_empty()
@@ -112,6 +116,7 @@ impl StagedIslandSolver {
                 }
                 p.projection.clear();
             } else {
+                layout = p.layout.take();
                 let (keys, values) = p.prepare_joint_free(active, bodies);
                 joint_samples = JointSamples {
                     slots: keys,
@@ -134,8 +139,10 @@ impl StagedIslandSolver {
             window,
             update,
             joint_samples,
+            layout.as_deref_mut(),
         );
         if let Some(pass) = pass {
+            pass.layout = layout;
             pass.skipped_iterations = skipped;
             pass.reused_contact_chunks = self.deltas.iter().map(|d| d.reused).sum();
             #[cfg(feature = "adaptive-merge")]
@@ -163,6 +170,7 @@ impl StagedIslandSolver {
         window: Option<super::Window>,
         update: Option<&ConstraintUpdate>,
         joint_samples: JointSamples<'_>,
+        layout: Option<&mut crate::solver::layout::SolverLayout<u64>>,
     ) -> usize {
         // Substep solve-groups: each group (contiguous constraint-closed awake-body range, keyed
         // by max `additional_solver_iterations`) runs `base + extra` substeps at smaller dt —
@@ -516,6 +524,19 @@ impl StagedIslandSolver {
         }
 
         let num_chunks = next_chunk;
+
+        if let Some(layout) = layout {
+            layout.backend = crate::solver::layout::SolverBackend::Pgs {
+                workers: num_workers,
+            };
+            layout.record_joints(
+                bodies,
+                impulse_joints,
+                &self.joint_colors,
+                &self.joint_chunk_lanes,
+            );
+            layout.record_contacts(bodies, store, &self.groups, &self.chunk_segments);
+        }
 
         // SAFETY: both buffers contain only scalars, SIMD vectors and indices.
         unsafe {

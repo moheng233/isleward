@@ -360,6 +360,38 @@ fn mount_requires_both_current_snapshots_and_rebinds_after_reindexing() {
     fresh.members()[0].colliders.assert_unexported();
 }
 
+#[cfg(not(feature = "avbd"))]
+#[test]
+fn solver_layout_records_a_joint_once_at_its_anchor() {
+    let base = compiled(1, [(9, 0, housing())]);
+    let mut ship = mounted(base.clone(), compiled(2, [(8, 0, disk())]));
+    ship.set_sourced_mount_interface(2, &base, HOUSING, Aabb::from(&disk()))
+        .unwrap();
+    let mut broad = BroadPhase::default();
+    let mut solver = SmallSteps::default();
+    solver.set_layout_debug(true);
+    for _ in 0..2 {
+        ship.begin(ship.stamp()).unwrap();
+        solver
+            .advance_mixed(
+                std::slice::from_mut(&mut ship),
+                &[(2, IDLE)],
+                &mut [],
+                &mut broad,
+                true,
+            )
+            .unwrap();
+        let layout = solver.solver_layout().unwrap();
+        let [c] = layout.constraints.as_slice() else {
+            panic!("{layout:?}")
+        };
+        assert_eq!(c.kind, crate::solver::layout::ConstraintKind::Joint);
+        assert!(c.bodies.contains(&1) && c.bodies.contains(&2));
+        assert!(c.color.is_some() && !c.parallel_batch);
+        assert_eq!(c.point, ZERO);
+    }
+}
+
 #[test]
 fn failed_assembly_preserves_publication_and_detachment_releases_the_same_slots() {
     let base = compiled(1, [(9, 0, housing())]);

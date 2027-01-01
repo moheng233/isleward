@@ -15,6 +15,7 @@ use crate::solver::kernel::{
     math::Vector,
     pipeline::toi::{SolvedPass, SolvedRow},
 };
+use crate::solver::layout::{LAYOUT_LIMIT, MergedBody};
 use load::{Balance, Wrench};
 
 #[derive(Clone, Copy)]
@@ -518,6 +519,18 @@ impl Assembly {
             let set = &self.nodes[node.root];
             if node.size == 0 || set.rejected {
                 continue;
+            }
+            if let Some(layout) = pass.layout.as_deref_mut() {
+                if layout.merged.len() < LAYOUT_LIMIT {
+                    let id = |j: usize| bodies[active[j]].id;
+                    layout.merged.push(MergedBody {
+                        body: id(i),
+                        root: id(node.root),
+                        support: node.face.and_then(|face| face.parent).map(id),
+                    });
+                } else {
+                    layout.truncated = true;
+                }
             }
             let rb = bodies.index_mut_internal(active[i]);
             rb.vels.linvel = set.velocity;

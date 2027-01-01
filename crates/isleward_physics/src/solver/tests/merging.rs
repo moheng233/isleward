@@ -18,6 +18,68 @@ fn stack(velocity: DVec3) -> Vec<Body> {
 }
 
 #[test]
+fn solver_layout_follows_committed_groups_and_release_without_changing_motion() {
+    use crate::solver::layout::SolverBackend;
+    let mut live = stack(DVec3::X);
+    let mut reference = live.clone();
+    let (mut broad, mut other) = (BroadPhase::default(), BroadPhase::default());
+    let (mut solver, mut plain) = (SmallSteps::default(), SmallSteps::default());
+    for tick in 0..5 {
+        solver.set_layout_debug((1..=3).contains(&tick));
+        if tick == 3 {
+            solver.mark_driven(2);
+            plain.mark_driven(2);
+        }
+        solver.step(&mut broad, &mut live, DT).unwrap();
+        plain.step(&mut other, &mut reference, DT).unwrap();
+        for (a, b) in live.iter().zip(&reference) {
+            assert_eq!(
+                (a.pose, a.linear, a.angular, a.sleeping),
+                (b.pose, b.linear, b.angular, b.sleeping)
+            );
+        }
+        assert_eq!(solver.impulses(), plain.impulses());
+        assert_eq!(
+            solver.stats().kicks.merged_bodies,
+            plain.stats().kicks.merged_bodies
+        );
+        assert!(plain.solver_layout().is_none());
+        if tick == 0 || tick == 4 {
+            assert!(solver.solver_layout().is_none());
+            continue;
+        }
+        let layout = solver.solver_layout().unwrap();
+        assert!(!layout.truncated);
+        if tick == 3 {
+            assert!(layout.merged.is_empty());
+            #[cfg(feature = "avbd")]
+            assert_eq!(layout.backend, SolverBackend::Avbd);
+            #[cfg(not(feature = "avbd"))]
+            {
+                assert_eq!(layout.backend, SolverBackend::Pgs { workers: 1 });
+                assert_eq!(layout.constraints.len(), 2);
+                assert_ne!(layout.constraints[0].color, layout.constraints[1].color);
+                assert!(
+                    layout
+                        .constraints
+                        .iter()
+                        .all(|c| c.color.is_some() && !c.parallel_batch)
+                );
+            }
+            continue;
+        }
+        assert_eq!(layout.backend, SolverBackend::Idle);
+        assert!(layout.constraints.is_empty());
+        assert_eq!(layout.merged.len(), 2);
+        let member = |id| layout.merged.iter().find(|m| m.body == id).unwrap();
+        assert_eq!(member(3).support, Some(2));
+        assert_eq!(member(2).support, None);
+        assert_eq!(member(2).root, member(3).root);
+        assert!(matches!(member(2).root, 2 | 3));
+    }
+}
+
+#[test]
 fn moving_stack_balances_each_body_at_original_application_points() {
     let speed = DVec3::new(2., -0.5, 0.);
     let mut bodies = stack(speed);

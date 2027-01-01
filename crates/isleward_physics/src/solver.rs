@@ -6,6 +6,7 @@ use glam::DVec3;
 pub mod articulation;
 pub mod audit;
 mod kernel;
+pub mod layout;
 pub mod revolute;
 mod simulation;
 pub mod small_steps;

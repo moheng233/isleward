@@ -130,7 +130,7 @@ impl Retention {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_pair(
-    edge: &mut crate::solver::kernel::data::graph::Edge<ContactPair>,
+    pair: &mut ContactPair,
     edge_id: u32,
     prediction_distance: Real,
     retention: &Retention,
@@ -150,7 +150,6 @@ pub(super) fn process_pair(
     snd: &std::sync::mpsc::Sender<PairTransition>,
     scratch: &mut Scratch,
 ) -> u8 {
-    let pair = &mut edge.weight;
     let co1 = &colliders[pair.collider1];
     let co2 = &colliders[pair.collider2];
 

@@ -1,4 +1,5 @@
 // Adapted by Isleward from Rapier b0f27467, src/geometry/narrow_phase/mod.rs (Apache-2.0, see LICENSE-RAPIER).
+mod contact_graph;
 mod contacts;
 mod intersections;
 mod pair_management;
@@ -11,14 +12,13 @@ mod surface;
 mod surface_tests;
 
 use crate::solver::kernel::data::Coarena;
-use crate::solver::kernel::dynamics::solver::solver_contact_graph::{
-    SolverContactGraph, bucket_id,
-};
+use crate::solver::kernel::dynamics::solver::solver_contact_graph::bucket_id;
 use crate::solver::kernel::dynamics::{IslandManager, RigidBodySet};
 use crate::solver::kernel::geometry::{
     ColliderGraphIndex, ColliderHandle, ColliderSet, ContactData, ContactManifoldData, ContactPair,
     InteractionGraph, IntersectionPair, SolverFlags,
 };
+use contact_graph::ContactGraph;
 use parry3d_f64::query::{DefaultQueryDispatcher, PersistentQueryDispatcher};
 use std::sync::Arc;
 
@@ -281,32 +281,15 @@ fn collect_pairs_to_update<E>(
 #[derive(Clone)]
 pub struct NarrowPhase {
     query_dispatcher: Arc<dyn PersistentQueryDispatcher<ContactManifoldData, ContactData>>,
-    contact_graph: InteractionGraph<ColliderHandle, ContactPair>,
+    contact_graph: ContactGraph,
     intersection_graph: InteractionGraph<ColliderHandle, IntersectionPair>,
     graph_indices: Coarena<ColliderGraphIndices>,
 
     update_candidates: Vec<u32>,
 
-    body_solver_color_masks: Vec<u128>,
-
-    body_qualify_info: Vec<u64>,
-
     awake_body_mask: Vec<bool>,
     awake_body_epoch: Option<u32>,
-    pair_solver_hints: Vec<u16>,
-    solver_contact_graph: SolverContactGraph,
-    solver_graph_valid: bool,
-    solver_graph_epoch: u32,
-
-    solver_graph_dirty: Vec<u32>,
-    force_event_pairs: Vec<u32>,
-    force_event_pos: Vec<u32>,
-    solver_active: Vec<crate::solver::kernel::dynamics::RigidBodyHandle>,
-    force_list_valid: bool,
-
     solver_color_todo: Vec<(u32, u32, u32)>,
-
-    retired_pairs: Vec<ContactPair>,
 }
 
 pub(crate) type ContactManifoldIndex = usize;
@@ -328,24 +311,12 @@ impl NarrowPhase {
     {
         Self {
             query_dispatcher: Arc::new(d),
-            contact_graph: InteractionGraph::new(),
+            contact_graph: ContactGraph::new(),
             intersection_graph: InteractionGraph::new(),
             graph_indices: Coarena::new(),
             update_candidates: Vec::new(),
-            retired_pairs: Vec::new(),
-            body_solver_color_masks: Vec::new(),
-            body_qualify_info: Vec::new(),
             awake_body_mask: Vec::new(),
             awake_body_epoch: None,
-            pair_solver_hints: Vec::new(),
-            solver_contact_graph: SolverContactGraph::new(),
-            solver_graph_valid: false,
-            solver_graph_epoch: 0,
-            solver_graph_dirty: Vec::new(),
-            force_event_pairs: Vec::new(),
-            force_event_pos: Vec::new(),
-            solver_active: Vec::new(),
-            force_list_valid: false,
             solver_color_todo: Vec::new(),
         }
     }

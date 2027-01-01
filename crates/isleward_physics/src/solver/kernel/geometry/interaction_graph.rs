@@ -116,10 +116,6 @@ impl<N: Copy, E> InteractionGraph<N, E> {
         self.graph.node_weight(id).cloned()
     }
 
-    pub fn interactions(&self) -> impl Iterator<Item = &E> {
-        self.graph.raw_edges().iter().map(move |edge| &edge.weight)
-    }
-
     pub fn interactions_between(
         &self,
         id1: ColliderGraphIndex,

@@ -380,7 +380,7 @@ impl EventHandler for Events {
 }
 
 fn check_graph(narrow: &NarrowPhase, expected: usize) {
-    assert_eq!(narrow.solver_contact_graph.len(), expected);
+    assert_eq!(narrow.contact_graph.solver.len(), expected);
     let mut counted = 0;
     for (edge, pair) in narrow.contact_pairs().enumerate() {
         let active = pair
@@ -389,17 +389,17 @@ fn check_graph(narrow: &NarrowPhase, expected: usize) {
             .filter(|m| !m.data.solver_contacts.is_empty())
             .count();
         assert_eq!(
-            usize::from(narrow.pair_solver_hints[edge] & PAIR_HINT_COUNT_MASK),
+            usize::from(narrow.contact_graph.edges.hints()[edge] & PAIR_HINT_COUNT_MASK),
             active
         );
         assert_eq!(pair.has_any_active_contact(), active > 0);
         counted += active;
     }
     assert_eq!(counted, expected);
-    let edges = &narrow.contact_graph.graph.edges;
-    for (bucket, entries) in narrow.solver_contact_graph.buckets() {
+    let edges = narrow.contact_graph.edges.pairs();
+    for (bucket, entries) in narrow.contact_graph.solver.buckets() {
         for (slot, reference) in entries.iter().enumerate() {
-            let pair = &edges[reference.edge as usize].weight;
+            let pair = &edges[reference.edge as usize];
             let m = &pair.solver_manifolds()[reference.manifold as usize];
             assert_eq!(
                 m.data.graph_pos,
@@ -481,7 +481,7 @@ fn force_lifetime_survives_empty_derived_rows_without_retaining_load() {
                 assert_eq!(pair.total_impulse(), Vector::ZERO);
                 assert_eq!(pair.max_impulse(), (0., Vector::ZERO));
                 assert!(pair.find_deepest_contact().is_none());
-                assert!(narrow.force_event_pairs.is_empty());
+                assert!(narrow.contact_graph.forces.subscriptions().is_empty());
             } else {
                 let impulse = pair.total_impulse_magnitude();
                 assert!((state.bodies[body].linvel().z + 1. - impulse).abs() < 1e-12);
@@ -568,7 +568,7 @@ fn only_the_entering_row_can_trigger_impact_on_a_partly_renewed_face() {
                     &mut pass,
                 )
                 .unwrap();
-            let pair = &mut state.narrow_phase.contact_graph.graph.edges[0].weight;
+            let pair = &mut state.narrow_phase.contact_graph.edges.columns_mut().0[0];
             assert!(pair.contacts.derived.is_none());
             let m = &mut pair.solver_manifolds_mut()[0];
             assert_eq!(m.data.solver_contacts.len(), 4);
@@ -602,9 +602,7 @@ fn only_the_entering_row_can_trigger_impact_on_a_partly_renewed_face() {
             v.angvel.y = left - right;
             clock.begin(&state, &order, 0., h);
             let selection = pipeline.initial_due(&mut state, &(), &mut clock);
-            let m = &state.narrow_phase.contact_graph.graph.edges[0]
-                .weight
-                .solver_manifolds()[0];
+            let m = &state.narrow_phase.contact_graph.edges.pairs()[0].solver_manifolds()[0];
             assert_eq!(m.data.solver_contacts.len(), 4);
             for row in &m.data.solver_contacts {
                 let p = &m.points[row.contact_indices()[0] as usize];
@@ -636,9 +634,7 @@ fn only_the_entering_row_can_trigger_impact_on_a_partly_renewed_face() {
                 ),
                 (4, 0., 0.)
             );
-            let m = &state.narrow_phase.contact_graph.graph.edges[0]
-                .weight
-                .solver_manifolds()[0];
+            let m = &state.narrow_phase.contact_graph.edges.pairs()[0].solver_manifolds()[0];
             let mut j = [0.; 2];
             for row in &pass.rows {
                 let p = &m.points[row.point as usize];

@@ -41,7 +41,7 @@ impl NarrowPhase {
         timed: Option<ContactQuery<'_>>,
     ) {
         let mut candidates = core::mem::take(&mut self.update_candidates);
-        self.solver_graph_dirty.clear();
+        self.contact_graph.dirty.clear();
         let impact = match timed {
             Some(ContactQuery::Impact(selection, due)) => Some((selection, due)),
             _ => None,
@@ -72,7 +72,7 @@ impl NarrowPhase {
             collect_pairs_to_update(
                 &mut candidates,
                 &self.graph_indices,
-                &self.contact_graph.graph,
+                &self.contact_graph.edges.links().graph,
                 islands,
                 bodies,
                 colliders,
@@ -136,8 +136,9 @@ impl NarrowPhase {
             let late = islands.active_bodies().filter(|h| !previously_awake(*h));
             self.incident_edges(&mut candidates, bodies, late);
             // 首批被跳过的双睡边没有消费过种子；交界边只需补资格，不能二次组行。
+            let (pairs, hints) = self.contact_graph.edges.columns_mut();
             candidates.retain(|&e| {
-                let pair = &self.contact_graph.graph.edges[e as usize].weight;
+                let pair = &pairs[e as usize];
                 let sides = [pair.collider1, pair.collider2].map(|h| &colliders[h]);
                 if sides.iter().any(|c| {
                     c.changes.needs_narrow_phase_update()
@@ -147,10 +148,10 @@ impl NarrowPhase {
                         c.parent()
                             .is_some_and(|h| bodies[h].is_dynamic() && !bodies[h].is_sleeping())
                     });
-                    let hint = &mut self.pair_solver_hints[e as usize];
+                    let hint = &mut hints[e as usize];
                     if dynamic && *hint & super::PAIR_HINT_DYN_BIT == 0 {
                         *hint |= super::PAIR_HINT_DYN_BIT;
-                        self.solver_graph_dirty.push(e);
+                        self.contact_graph.dirty.push(e);
                     }
                     return false;
                 }
@@ -160,8 +161,8 @@ impl NarrowPhase {
                 break;
             }
         }
-        self.solver_graph_dirty.sort_unstable();
-        self.solver_graph_dirty.dedup();
+        self.contact_graph.dirty.sort_unstable();
+        self.contact_graph.dirty.dedup();
         self.update_candidates = candidates;
     }
 
@@ -177,6 +178,8 @@ impl NarrowPhase {
                 if let Some(gid) = self.graph_indices.get(co.0) {
                     out.extend(
                         self.contact_graph
+                            .edges
+                            .links()
                             .graph
                             .edges(gid.contact_graph_index)
                             .map(|e| e.id().index() as u32),
@@ -208,23 +211,19 @@ impl NarrowPhase {
         self.update_awake_body_mask(islands);
         let awake_body_mask = core::mem::take(&mut self.awake_body_mask);
 
-        // The solver hints follow the contact-graph edge indexing; removals are
-        // mirrored eagerly, so this resize only matters for appended pairs (their
-        // hint is written by the pair-update below) and after a deserialization.
-        self.pair_solver_hints
-            .resize(self.contact_graph.graph.edges.len(), 0);
-        let hints_ptr = &crate::solver::kernel::utils::SyncPtr(self.pair_solver_hints.as_mut_ptr());
+        let (pairs, hints) = self.contact_graph.edges.columns_mut();
+        let hints_ptr = &crate::solver::kernel::utils::SyncPtr(hints.as_mut_ptr());
 
         let query_dispatcher = &*self.query_dispatcher;
 
         let (snd, rcv) = std::sync::mpsc::channel();
 
-        let process_pair = |edge: &mut crate::solver::kernel::data::graph::Edge<ContactPair>,
+        let process_pair = |edge: &mut ContactPair,
                             edge_id: u32,
                             hint: &mut u16,
                             scratch: &mut super::surface::Scratch| {
             let support = support.filter(|_| {
-                let pair = &edge.weight;
+                let pair = &*edge;
                 pair.solver_manifolds().iter().any(|m| {
                     m.data.solver_contacts.iter().any(|row| {
                         let p = &m.points[row.contact_indices()[0] as usize];
@@ -267,8 +266,7 @@ impl NarrowPhase {
         const PREFETCH_AHEAD: usize = 4;
 
         {
-            let edges_ptr =
-                &crate::solver::kernel::utils::SyncPtr(self.contact_graph.graph.edges.as_mut_ptr());
+            let edges_ptr = &crate::solver::kernel::utils::SyncPtr(pairs.as_mut_ptr());
             // Broadcast parallel-for: one broadcast wakes all pool threads at once, then they race
             // a shared cursor for fixed blocks (rayon's split-and-steal ramp-up costs more than the update).
             let process_block = |stats: &mut (Vec<u32>, GraphEdits), chunk: &[u32]| {
@@ -331,7 +329,7 @@ impl NarrowPhase {
                 stats
             };
 
-            self.solver_graph_dirty.extend(dirty);
+            self.contact_graph.dirty.extend(dirty);
             self.retire_slots(edits);
         }
 
@@ -361,7 +359,7 @@ impl NarrowPhase {
         color_todo.clear();
         for &(edge_id, parent1, parent2, any_active_contact) in transitions.iter() {
             {
-                let pair = &mut self.contact_graph.graph.edges[edge_id as usize].weight;
+                let pair = &mut self.contact_graph.edges.columns_mut().0[edge_id as usize];
                 let co1 = &colliders[pair.collider1];
                 let co2 = &colliders[pair.collider2];
                 let active_events = co1.flags.active_events | co2.flags.active_events;
@@ -376,7 +374,7 @@ impl NarrowPhase {
                 // the sorted coloring pass (order-insensitive greedy); end-touch frees
                 // its color first so that pass sees it.
                 if !any_active_contact {
-                    clear_pair_solver_color(&mut self.body_solver_color_masks, pair);
+                    clear_pair_solver_color(&mut self.contact_graph.colors, pair);
                 }
             }
 
@@ -419,12 +417,12 @@ impl NarrowPhase {
             let (a, b) = (color_id(i1), color_id(i2));
             (((a.min(b) as u64) << 32) | a.max(b) as u64, edge)
         });
-        let edges = &mut self.contact_graph.graph.edges;
-        let masks = &mut self.body_solver_color_masks;
+        let (edges, _) = self.contact_graph.edges.columns_mut();
+        let masks = &mut self.contact_graph.colors;
         for &(edge, i1, i2) in color_todo.iter() {
             assign_pair_solver_color(
                 masks,
-                &mut edges[edge as usize].weight,
+                &mut edges[edge as usize],
                 unpack_color_body_info(i1),
                 unpack_color_body_info(i2),
             );

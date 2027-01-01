@@ -13,7 +13,7 @@ impl NarrowPhase {
     }
 
     pub fn contact_pairs(&self) -> impl Iterator<Item = &ContactPair> {
-        self.contact_graph.interactions()
+        self.contact_graph.edges.pairs().iter()
     }
 
     pub(crate) fn touching_pairs_with_ids<'a>(
@@ -27,12 +27,11 @@ impl NarrowPhase {
         ),
     > + 'a {
         self.contact_graph
-            .graph
             .edges
+            .pairs()
             .iter()
             .enumerate()
-            .filter_map(move |(edge_id, edge)| {
-                let pair = &edge.weight;
+            .filter_map(move |(edge_id, pair)| {
                 if !pair.has_any_active_contact() {
                     return None;
                 }
@@ -54,7 +53,12 @@ impl NarrowPhase {
         self.graph_indices
             .get(collider.0)
             .into_iter()
-            .flat_map(|id| self.contact_graph.interactions_with(id.contact_graph_index))
+            .flat_map(|id| {
+                self.contact_graph
+                    .edges
+                    .links()
+                    .interactions_with(id.contact_graph_index)
+            })
             .map(move |(a, b, _)| if a == collider { b } else { a })
     }
 
@@ -66,16 +70,15 @@ impl NarrowPhase {
             .get(collider.0)
             .map(|id| id.contact_graph_index)
             .into_iter()
-            .flat_map(move |id| self.contact_graph.graph.edges(id))
-            .filter(|edge| edge.weight().has_any_active_contact())
-            .map(move |edge| {
-                let pair = edge.weight();
+            .flat_map(move |id| self.contact_graph.edges.neighbors(id))
+            .filter(|(_, pair)| pair.has_any_active_contact())
+            .map(move |(edge, pair)| {
                 let other = if pair.collider1 == collider {
                     pair.collider2
                 } else {
                     pair.collider1
                 };
-                (edge.id().index() as u32, other)
+                (edge, other)
             })
     }
 }

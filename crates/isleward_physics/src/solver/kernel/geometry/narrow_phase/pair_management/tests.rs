@@ -116,9 +116,9 @@ fn awake_snapshot_follows_member_changes_even_at_constant_count() {
 fn check_slots(w: &State) {
     let n = &w.narrow_phase;
     let mut slots = 0;
-    for (bucket, references) in n.solver_contact_graph.buckets() {
+    for (bucket, references) in n.contact_graph.solver.buckets() {
         for (local, r) in references.iter().enumerate() {
-            let pair = &n.contact_graph.graph.edges[r.edge as usize].weight;
+            let pair = &n.contact_graph.edges.pairs()[r.edge as usize];
             let m = &pair.solver_manifolds()[r.manifold as usize];
             assert_eq!(m.data.graph_pos, GraphPos::new(bucket.into(), local as u32));
             assert_eq!(m.data.solver_color, bucket);
@@ -142,8 +142,8 @@ fn check_slots(w: &State) {
             .filter(|m| m.data.graph_pos.is_some())
             .count()
     );
-    for (i, &edge) in n.force_event_pairs.iter().enumerate() {
-        assert_eq!(n.force_event_pos[edge as usize] as usize, i);
+    for (i, &edge) in n.contact_graph.forces.subscriptions().iter().enumerate() {
+        assert_eq!(n.contact_graph.forces.position(edge as usize) as usize, i);
     }
 }
 
@@ -155,7 +155,7 @@ fn retired_node_releases_color_before_same_slot_rebind() {
     let events = Events::default();
     pipeline.step_with_events(&mut w, &(), &events);
     let slot = cargo.into_raw_parts().0 as usize;
-    let mask = w.narrow_phase.body_solver_color_masks[slot];
+    let mask = w.narrow_phase.contact_graph.colors[slot];
     assert_eq!(mask.count_ones(), 1);
     w.remove_body(cargo);
     let (next, new) = box_at(&mut w, 0, false, ActiveEvents::all());
@@ -177,7 +177,7 @@ fn retired_node_releases_color_before_same_slot_rebind() {
             .seeds()
             .all(|(_, _, _, j, t)| j == 0. && t == Vector::ZERO)
     );
-    assert_eq!(w.narrow_phase.body_solver_color_masks[slot], mask);
+    assert_eq!(w.narrow_phase.contact_graph.colors[slot], mask);
 }
 
 #[test]
@@ -261,16 +261,16 @@ fn local_support_removal_leaves_sleeping_remote_graph_alone() {
 
 fn check_indices(w: &State) {
     let n = &w.narrow_phase;
-    let mut masks = vec![0u128; n.body_solver_color_masks.len()];
+    let mut masks = vec![0u128; n.contact_graph.colors.len()];
     for (i, pair) in n.contact_pairs().enumerate() {
         let (a, b) = (pair.collider1, pair.collider2);
         let edge = i as u32;
         assert_eq!(n.contact_edge(a, b), Some(edge));
         assert_eq!(n.contact_edge(b, a), Some(edge));
         assert!(std::ptr::eq(n.contact_pair_at(edge).unwrap(), pair));
-        let pos = n.force_event_pos[i];
+        let pos = n.contact_graph.forces.position(i);
         if pos != u32::MAX {
-            assert_eq!(n.force_event_pairs[pos as usize], edge);
+            assert_eq!(n.contact_graph.forces.subscriptions()[pos as usize], edge);
         }
         if pair.solver_color() < 128 {
             for h in [a, b] {
@@ -284,7 +284,7 @@ fn check_indices(w: &State) {
             }
         }
     }
-    assert_eq!(n.body_solver_color_masks, masks);
+    assert_eq!(n.contact_graph.colors, masks);
     check_slots(w);
 }
 
@@ -468,7 +468,7 @@ fn compound_reorder_shrink_drop_and_recontact_fix_every_bucket_before_solve() {
             pipeline.step_with_events(&mut w, &(), &events);
             let visits = VISITS.take();
             eprintln!("compound workers={workers} pass={pass} slots={slots} {visits:?}");
-            if slots != w.narrow_phase.solver_contact_graph.len() {
+            if slots != w.narrow_phase.contact_graph.solver.len() {
                 for (i, motion) in [0, 2].into_iter().zip(before) {
                     let (floor, _, co) = pairs[i];
                     let edge = w.narrow_phase.contact_edge(floor, co).unwrap();
@@ -499,7 +499,8 @@ fn compound_reorder_shrink_drop_and_recontact_fix_every_bucket_before_solve() {
             check_indices(&w);
             assert_eq!(
                 w.narrow_phase
-                    .solver_contact_graph
+                    .contact_graph
+                    .solver
                     .buckets()
                     .map(|(_, r)| r.len())
                     .sum::<usize>(),
@@ -839,9 +840,13 @@ fn impact_reports_only_solved_subscriptions_in_list_order_at_bounded_cost() {
             let lookup = |n: &super::NarrowPhase, i: usize| {
                 n.contact_edge(floors[i].0, floors[i].1).unwrap()
             };
-            let old_slots = w.narrow_phase.force_event_pairs.clone();
+            let old_slots = w.narrow_phase.contact_graph.forces.subscriptions().to_vec();
             let removed = lookup(&w.narrow_phase, 3);
-            let pos = w.narrow_phase.force_event_pos[removed as usize] as usize;
+            let pos = w
+                .narrow_phase
+                .contact_graph
+                .forces
+                .position(removed as usize) as usize;
             assert_eq!(old_slots[pos], removed);
             for i in 1..floors.len() {
                 let e = lookup(&w.narrow_phase, i);
@@ -881,7 +886,7 @@ fn impact_reports_only_solved_subscriptions_in_list_order_at_bounded_cost() {
             assert_eq!(initial.roots().len(), 4);
             let mut pass = SolvedPass::new(Phase::Impact, clock.window(0.));
             let events = Events::default();
-            let before = w.narrow_phase.solver_graph_dirty.capacity();
+            let before = w.narrow_phase.contact_graph.dirty.capacity();
             VISITS.take();
             pipeline
                 .step_pass_with_events(&mut w, &(), &mut clock, &initial, &mut pass, &events)
@@ -907,13 +912,16 @@ fn impact_reports_only_solved_subscriptions_in_list_order_at_bounded_cost() {
             );
             assert!(pass.solved(e[3] as usize, 0));
             assert!(n.contact_pair_at(e[3]).unwrap().total_impulse_magnitude() > 0.);
-            assert_eq!(n.force_event_pos[e[3] as usize], u32::MAX);
-            assert_eq!(n.force_event_pairs.len(), remote + 4);
+            assert_eq!(n.contact_graph.forces.position(e[3] as usize), u32::MAX);
+            assert_eq!(n.contact_graph.forces.subscriptions().len(), remote + 4);
             if pos + 1 < old_slots.len() {
-                assert_eq!(n.force_event_pairs[pos], old_slots[old_slots.len() - 1]);
+                assert_eq!(
+                    n.contact_graph.forces.subscriptions()[pos],
+                    old_slots[old_slots.len() - 1]
+                );
             }
             let mut expected = Vec::new();
-            for &edge in &n.force_event_pairs {
+            for &edge in n.contact_graph.forces.subscriptions() {
                 if let Some(i) = e[..3].iter().position(|&id| id == edge) {
                     expected.push((floors[i].0, floors[i].1, i == 0));
                 }
@@ -932,9 +940,9 @@ fn impact_reports_only_solved_subscriptions_in_list_order_at_bounded_cost() {
                 .collect();
             eprintln!(
                 "impact workers={workers} remote={remote} subscribed={} rows={} events={order:?} capacity={before}->{} {visits:?}",
-                n.force_event_pairs.len(),
+                n.contact_graph.forces.subscriptions().len(),
                 pass.rows.len(),
-                n.solver_graph_dirty.capacity()
+                n.contact_graph.dirty.capacity()
             );
             if visits.event_probes > 5
                 || visits.event_rows > pass.rows.len()
@@ -1064,13 +1072,13 @@ fn externally_imposed_tangency_isolates_compound_slot_and_event_changes() {
             let slots = 2 * (N - edited.len()) + next * edited.len();
             eprintln!(
                 "imposed workers={workers} pass={pass} slots={} expected={slots} {visits:?}",
-                n.solver_contact_graph.len()
+                n.contact_graph.solver.len()
             );
             assert_eq!(visits.full, 0);
             assert_eq!(visits.removed, 0);
             assert_eq!(visits.retired, previous.saturating_sub(next) * edited.len());
             assert_eq!(n.contact_pairs().count(), N);
-            assert_eq!(n.solver_contact_graph.len(), slots);
+            assert_eq!(n.contact_graph.solver.len(), slots);
             assert_eq!(pipeline.seeds().count(), 4 * slots);
             for &(floor, _, co) in &pairs {
                 let edge = n.contact_edge(co, floor).unwrap();

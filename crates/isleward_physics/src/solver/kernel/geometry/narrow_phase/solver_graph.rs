@@ -1,6 +1,5 @@
 // Adapted by Isleward from Rapier b0f27467, src/geometry/narrow_phase/solver_graph.rs (Apache-2.0, see LICENSE-RAPIER).
-use super::{NarrowPhase, PAIR_HINT_COUNT_MASK, PAIR_HINT_DYN_BIT};
-use crate::solver::kernel::data::graph::Edge;
+use super::{ContactGraph, NarrowPhase, PAIR_HINT_COUNT_MASK, PAIR_HINT_DYN_BIT};
 
 use crate::solver::kernel::dynamics::solver::manifold_store::ManifoldStore;
 use crate::solver::kernel::dynamics::solver::solver_contact_graph::{
@@ -8,8 +7,8 @@ use crate::solver::kernel::dynamics::solver::solver_contact_graph::{
 };
 use crate::solver::kernel::dynamics::{IslandManager, RigidBodySet};
 use crate::solver::kernel::geometry::{
-    Collider, ColliderHandle, ColliderSet, ContactManifold, ContactPair, InteractionGraph,
-    PairEventStatus, SolverFlags,
+    Collider, ColliderHandle, ColliderSet, ContactManifold, ContactPair, PairEventStatus,
+    SolverFlags,
 };
 use crate::solver::kernel::math::Real;
 
@@ -57,12 +56,12 @@ pub(super) struct GraphEdits {
 impl GraphEdits {
     pub(super) fn track(
         &mut self,
-        edge: &mut Edge<ContactPair>,
-        update: impl FnOnce(&mut Edge<ContactPair>) -> u8,
+        edge: &mut ContactPair,
+        update: impl FnOnce(&mut ContactPair) -> u8,
     ) -> u8 {
         // The history bridge reads the old graph positions inside update. Preserve
         // bucket ownership by ordinal, not by the dispatcher's point permutation.
-        let old = edge.weight.solver_manifolds();
+        let old = edge.solver_manifolds();
         let len = old.len();
         let first = old.first().map_or(GraphPos::NONE, |m| m.data.graph_pos);
         if len > 1 {
@@ -70,7 +69,7 @@ impl GraphEdits {
             self.extra.extend(old[1..].iter().map(|m| m.data.graph_pos));
         }
         let outcome = update(edge);
-        let current = edge.weight.solver_manifolds_mut();
+        let current = edge.solver_manifolds_mut();
         if len <= 1
             && current.len() == len
             && current.first().is_none_or(|m| m.data.graph_pos == first)
@@ -105,9 +104,9 @@ impl NarrowPhase {
         #[cfg(test)]
         count(|v| v.retired += edits.retired.len());
         for pos in edits.retired.into_iter().rev() {
-            Self::remove_and_fixup(
-                &mut self.solver_contact_graph,
-                &mut self.contact_graph.graph.edges,
+            ContactGraph::remove_and_fixup(
+                &mut self.contact_graph.solver,
+                self.contact_graph.edges.columns_mut().0,
                 pos,
             );
         }
@@ -115,41 +114,36 @@ impl NarrowPhase {
 
     pub(crate) fn clear_asleep_pair_solver_hint_counts_of(&mut self, collider: ColliderHandle) {
         if let Some(gid) = self.graph_indices.get(collider.0) {
-            if !InteractionGraph::<ColliderHandle, ContactPair>::is_graph_index_valid(
-                gid.contact_graph_index,
-            ) {
-                return;
-            }
-
-            let hints = &mut self.pair_solver_hints;
-            let force_list = &mut self.force_event_pairs;
-            let force_pos = &mut self.force_event_pos;
-            for edge in self.contact_graph.graph.edges(gid.contact_graph_index) {
-                if let Some(hint) = hints.get_mut(edge.id().index()) {
+            let graph = &mut self.contact_graph;
+            graph
+                .edges
+                .neighbors_mut(gid.contact_graph_index, |edge, _, hint| {
                     *hint &= PAIR_HINT_DYN_BIT;
-                }
-                self.solver_graph_dirty.push(edge.id().index() as u32);
-                // Count-cleared pairs leave the solver selection, so they
-                // leave the force-event list too (no full contact update will
-                // follow while both sides sleep).
-                Self::force_event_remove(force_list, force_pos, edge.id().index() as u32);
-            }
+                    graph.dirty.push(edge);
+                    graph.forces.remove(edge);
+                });
         }
     }
 
     fn sync_active(&mut self, islands: &IslandManager, bodies: &RigidBodySet) {
         let active = islands.active_body_slices().next().unwrap_or(&[]);
-        let previous = &mut self.solver_active;
-        let bqi = &mut self.body_qualify_info;
+        let previous = &mut self.contact_graph.active;
+        let bqi = &mut self.contact_graph.ranks;
         #[cfg(test)]
         count(|v| v.rank_checked += active.len() + previous.len());
         let mut mark = |body: &crate::solver::kernel::dynamics::RigidBody| {
             for co in body.colliders() {
                 if let Some(gid) = self.graph_indices.get(co.0) {
-                    for edge in self.contact_graph.graph.edges(gid.contact_graph_index) {
+                    for edge in self
+                        .contact_graph
+                        .edges
+                        .links()
+                        .graph
+                        .edges(gid.contact_graph_index)
+                    {
                         #[cfg(test)]
                         count(|v| v.rank_edges += 1);
-                        self.solver_graph_dirty.push(edge.id().index() as u32);
+                        self.contact_graph.dirty.push(edge.id().index() as u32);
                     }
                 }
             }
@@ -176,14 +170,14 @@ impl NarrowPhase {
             let info = ((rb.ids.active_set_id as u64) << 32) | rb.body_type.is_dynamic() as u64;
             if bqi[slot] != info {
                 bqi[slot] = info;
-                if self.solver_graph_valid {
+                if self.contact_graph.valid {
                     mark(rb);
                 }
             }
         }
         previous.clear();
         previous.extend_from_slice(active);
-        self.solver_graph_epoch = islands.active_set_epoch;
+        self.contact_graph.epoch = islands.active_set_epoch;
     }
 
     #[inline]
@@ -218,17 +212,16 @@ impl NarrowPhase {
         bodies: &RigidBodySet,
         colliders: &ColliderSet,
     ) {
-        let full_rebuild = !self.solver_graph_valid;
-        if full_rebuild || islands.active_set_epoch != self.solver_graph_epoch {
+        let full_rebuild = !self.contact_graph.valid;
+        if full_rebuild || islands.active_set_epoch != self.contact_graph.epoch {
             self.sync_active(islands, bodies);
         }
         #[cfg(debug_assertions)]
         self.debug_validate_body_qualify_info(islands, bodies);
 
-        let bqi = &self.body_qualify_info;
-        let hints = &self.pair_solver_hints;
-        let graph = &mut self.solver_contact_graph;
-        let edges = &mut self.contact_graph.graph.edges;
+        let bqi = &self.contact_graph.ranks;
+        let (edges, hints) = self.contact_graph.edges.columns_mut();
+        let graph = &mut self.contact_graph.solver;
 
         if full_rebuild {
             #[cfg(test)]
@@ -249,10 +242,9 @@ impl NarrowPhase {
                     .enumerate()
                     .map(|(c, chunk)| {
                         let mut counts = std::vec![0u32; NUM_SOLVER_COLORS];
-                        for (offset, entry) in chunk.iter().enumerate() {
+                        for (offset, pair) in chunk.iter().enumerate() {
                             let edge = c * CHUNK + offset;
-                            let hint = hints.get(edge).copied().unwrap_or(0);
-                            let pair = &entry.weight;
+                            let hint = hints[edge];
                             let mut color = pair.solver_color();
                             for manifold in pair.solver_manifolds() {
                                 if let Some((selected, _)) =
@@ -292,10 +284,9 @@ impl NarrowPhase {
                     .zip_eq(bases.into_par_iter())
                     .enumerate()
                     .for_each(|(c, (chunk, mut cursors))| {
-                        for (offset, entry) in chunk.iter_mut().enumerate() {
+                        for (offset, pair) in chunk.iter_mut().enumerate() {
                             let edge = c * CHUNK + offset;
-                            let hint = hints.get(edge).copied().unwrap_or(0);
-                            let pair = &mut entry.weight;
+                            let hint = hints[edge];
                             let mut next_color = pair.solver_color();
                             for (ordinal, manifold) in
                                 pair.solver_manifolds_mut().iter_mut().enumerate()
@@ -325,48 +316,30 @@ impl NarrowPhase {
                     });
             }
 
-            self.solver_graph_valid = true;
+            self.contact_graph.valid = true;
         } else {
-            self.solver_graph_dirty.sort_unstable();
-            self.solver_graph_dirty.dedup();
-            for &edge in &self.solver_graph_dirty {
+            self.contact_graph.dirty.sort_unstable();
+            self.contact_graph.dirty.dedup();
+            for &edge in &self.contact_graph.dirty {
                 #[cfg(test)]
                 count(|v| v.membership += 1);
-                let hint = hints.get(edge as usize).copied().unwrap_or(0);
+                let hint = hints[edge as usize];
                 Self::reconcile_pair(graph, edges, bqi, hint, edge);
             }
         }
 
-        // Reconcile the persistent force-event pair list. Maintained incrementally through every
-        // membership transition (dirty list, inline sleep/removal drops, flagged user changes), so
-        // it needs no epoch full rebuilds — only a deserialized/degenerate state triggers the scan.
-        {
-            let force_list_was_valid = self.force_list_valid;
-            self.force_list_valid = true;
-            let num_edges = self.contact_graph.graph.edges.len();
-            let list = &mut self.force_event_pairs;
-            let pos = &mut self.force_event_pos;
-            let hints = &self.pair_solver_hints;
-            let edges = &self.contact_graph.graph.edges;
-            if !force_list_was_valid {
-                list.clear();
-                pos.clear();
-                pos.resize(num_edges, u32::MAX);
-                for edge in 0..num_edges as u32 {
-                    let hint = hints.get(edge as usize).copied().unwrap_or(0);
-                    Self::reconcile_force_event_pair(list, pos, colliders, edges, hint, edge);
-                }
-            } else {
-                if pos.len() < num_edges {
-                    pos.resize(num_edges, u32::MAX);
-                }
-                for &edge in &self.solver_graph_dirty {
-                    let hint = hints.get(edge as usize).copied().unwrap_or(0);
-                    Self::reconcile_force_event_pair(list, pos, colliders, edges, hint, edge);
-                }
+        let graph = &mut self.contact_graph;
+        if full_rebuild {
+            graph.forces.reset();
+            for edge in 0..graph.edges.pairs().len() as u32 {
+                graph.forces.reconcile(colliders, &graph.edges, edge);
             }
-            self.solver_graph_dirty.clear();
+        } else {
+            for &edge in &graph.dirty {
+                graph.forces.reconcile(colliders, &graph.edges, edge);
+            }
         }
+        graph.dirty.clear();
 
         #[cfg(debug_assertions)]
         self.debug_validate_solver_graph(full_rebuild);
@@ -376,15 +349,14 @@ impl NarrowPhase {
 
     #[cfg(debug_assertions)]
     fn debug_validate_force_event_pairs(&self, colliders: &ColliderSet) {
-        let edges = &self.contact_graph.graph.edges;
-        debug_assert_eq!(self.force_event_pos.len(), edges.len());
+        let edges = self.contact_graph.edges.pairs();
         let mut expected: Vec<u32> = Vec::new();
-        for (edge, hint) in self.pair_solver_hints.iter().enumerate() {
+        for (edge, hint) in self.contact_graph.edges.hints().iter().enumerate() {
             let selectable = hint & PAIR_HINT_DYN_BIT != 0 && hint & PAIR_HINT_COUNT_MASK != 0;
             if !selectable {
                 continue;
             }
-            let pair = &edges[edge].weight;
+            let pair = &edges[edge];
             let threshold = |h: ColliderHandle| {
                 colliders
                     .get(h)
@@ -395,63 +367,17 @@ impl NarrowPhase {
                 expected.push(edge as u32);
             }
         }
-        let mut actual = self.force_event_pairs.clone();
-        for (i, &edge) in self.force_event_pairs.iter().enumerate() {
+        let mut actual = self.contact_graph.forces.subscriptions().to_vec();
+        for (i, &edge) in self.contact_graph.forces.subscriptions().iter().enumerate() {
             debug_assert_eq!(
-                self.force_event_pos[edge as usize], i as u32,
+                self.contact_graph.forces.position(edge as usize),
+                i as u32,
                 "force-event back-ref desync"
             );
         }
         expected.sort_unstable();
         actual.sort_unstable();
         debug_assert_eq!(actual, expected, "force-event pair list diverged");
-    }
-
-    pub(super) fn force_event_remove(list: &mut Vec<u32>, pos: &mut [u32], edge: u32) {
-        if let Some(cur) = pos.get(edge as usize).copied()
-            && cur != u32::MAX
-        {
-            list.swap_remove(cur as usize);
-            if (cur as usize) < list.len() {
-                pos[list[cur as usize] as usize] = cur;
-            }
-            pos[edge as usize] = u32::MAX;
-        }
-    }
-
-    pub(super) fn reconcile_force_event_pair(
-        list: &mut Vec<u32>,
-        pos: &mut [u32],
-        colliders: &ColliderSet,
-        edges: &[crate::solver::kernel::data::graph::Edge<ContactPair>],
-        hint: u16,
-        edge: u32,
-    ) {
-        #[cfg(test)]
-        count(|v| v.force += 1);
-        let edge_ref = &edges[edge as usize];
-        let selectable = hint & PAIR_HINT_DYN_BIT != 0 && hint & PAIR_HINT_COUNT_MASK != 0;
-        let want = selectable && {
-            let pair = &edge_ref.weight;
-            let threshold = |h: ColliderHandle| {
-                colliders
-                    .get(h)
-                    .map(|co| co.effective_contact_force_event_threshold())
-                    .unwrap_or(Real::MAX)
-            };
-            threshold(pair.collider1).min(threshold(pair.collider2)) < Real::MAX
-        };
-        let cur = pos[edge as usize];
-        if want && cur == u32::MAX {
-            pos[edge as usize] = list.len() as u32;
-            list.push(edge);
-        } else if !want && cur != u32::MAX {
-            list.swap_remove(cur as usize);
-            if (cur as usize) < list.len() {
-                pos[list[cur as usize] as usize] = cur;
-            }
-            pos[edge as usize] = u32::MAX;
-        }
     }
 
     pub(crate) fn emit_contact_force_events(
@@ -463,10 +389,10 @@ impl NarrowPhase {
         pass: Option<&crate::solver::kernel::pipeline::toi::SolvedPass>,
     ) {
         let inv_dt = crate::solver::kernel::utils::inv(dt);
-        let subscriptions = &self.force_event_pairs;
+        let subscriptions = self.contact_graph.forces.subscriptions();
         // Graph maintenance has consumed this list. Reuse it to restore subscription
         // order when the solved rows are cheaper to visit than all subscriptions.
-        let positions = &mut self.solver_graph_dirty;
+        let positions = &mut self.contact_graph.dirty;
         debug_assert!(positions.is_empty());
         let direct = if let Some(pass) = pass.filter(|p| p.rows.len() < subscriptions.len()) {
             #[cfg(test)]
@@ -481,7 +407,7 @@ impl NarrowPhase {
                 previous = Some(row.edge);
                 #[cfg(test)]
                 count(|v| v.event_probes += 1);
-                let pos = self.force_event_pos[row.edge];
+                let pos = self.contact_graph.forces.position(row.edge);
                 if pos != u32::MAX {
                     debug_assert_eq!(subscriptions[pos as usize] as usize, row.edge);
                     positions.push(pos);
@@ -494,14 +420,14 @@ impl NarrowPhase {
         } else {
             #[cfg(test)]
             count(|v| v.event_probes += subscriptions.len());
-            subscriptions.as_slice()
+            subscriptions
         };
         let sparse = positions.iter().map(|&i| &subscriptions[i as usize]);
         for &edge in direct.iter().chain(sparse) {
             #[cfg(test)]
             count(|v| v.event_pairs += 1);
             let edge = edge as usize;
-            let pair = &mut self.contact_graph.graph.edges[edge].weight;
+            let pair = &mut self.contact_graph.edges.columns_mut().0[edge];
             let threshold = |h| {
                 colliders
                     .get(h)
@@ -558,9 +484,9 @@ impl NarrowPhase {
 
     pub(crate) fn solver_data(&mut self) -> (&SolverContactGraph, ManifoldStore<'_>, &[u128]) {
         (
-            &self.solver_contact_graph,
-            ManifoldStore::new(&mut self.contact_graph.graph.edges),
-            &self.body_solver_color_masks,
+            &self.contact_graph.solver,
+            ManifoldStore::new(self.contact_graph.edges.columns_mut().0),
+            &self.contact_graph.colors,
         )
     }
 
@@ -601,19 +527,19 @@ impl NarrowPhase {
 
     fn reconcile_pair(
         graph: &mut SolverContactGraph,
-        edges: &mut [crate::solver::kernel::data::graph::Edge<ContactPair>],
+        edges: &mut [ContactPair],
         bqi: &[u64],
         hint: u16,
         edge: u32,
     ) {
         let index = edge as usize;
-        let pair = &edges[index].weight;
+        let pair = &edges[index];
         let mut next_color = pair.solver_color();
         let num = pair.solver_manifolds().len();
         for ordinal in 0..num {
             // A swap-removal can move another manifold of this very pair. End the
             // borrow before fixup and read each position at its turn.
-            let manifold = &mut edges[index].weight.solver_manifolds_mut()[ordinal];
+            let manifold = &mut edges[index].solver_manifolds_mut()[ordinal];
             let desired = Self::desired_manifold(bqi, hint, &mut next_color, manifold);
             let current = manifold.data.graph_pos;
             let contact = ContactRef {
@@ -626,52 +552,36 @@ impl NarrowPhase {
                     manifold.data.solver_color = color;
                     if !current.is_some() || current.bucket() != bucket_id(color) {
                         if current.is_some() {
-                            Self::remove_and_fixup(graph, edges, current);
+                            ContactGraph::remove_and_fixup(graph, edges, current);
                         }
                         let pos = graph.insert(color, contact);
-                        edges[index].weight.solver_manifolds_mut()[ordinal]
-                            .data
-                            .graph_pos = pos;
+                        edges[index].solver_manifolds_mut()[ordinal].data.graph_pos = pos;
                     }
                     // Same bucket: the position is still valid, nothing to do.
                 }
                 None => {
                     if current.is_some() {
                         manifold.data.graph_pos = GraphPos::NONE;
-                        Self::remove_and_fixup(graph, edges, current);
+                        ContactGraph::remove_and_fixup(graph, edges, current);
                     }
                 }
             }
         }
     }
 
-    #[inline]
-    pub(super) fn remove_and_fixup(
-        graph: &mut SolverContactGraph,
-        edges: &mut [crate::solver::kernel::data::graph::Edge<ContactPair>],
-        pos: GraphPos,
-    ) {
-        if let Some(moved) = graph.remove(pos) {
-            let pair = &mut edges[moved.edge as usize].weight;
-            pair.solver_manifolds_mut()[moved.manifold as usize]
-                .data
-                .graph_pos = pos;
-        }
-    }
-
     #[cfg(debug_assertions)]
     fn debug_validate_body_qualify_info(&self, islands: &IslandManager, bodies: &RigidBodySet) {
-        let mut expected = vec![u64::MAX; self.body_qualify_info.len()];
+        let mut expected = vec![u64::MAX; self.contact_graph.ranks.len()];
         for h in islands.active_bodies() {
             let rb = &bodies[h];
             expected[h.into_raw_parts().0 as usize] =
                 ((rb.ids.active_set_id as u64) << 32) | rb.body_type.is_dynamic() as u64;
         }
-        debug_assert_eq!(expected, self.body_qualify_info);
+        debug_assert_eq!(expected, self.contact_graph.ranks);
         debug_assert!(
             islands
                 .active_bodies()
-                .eq(self.solver_active.iter().copied())
+                .eq(self.contact_graph.active.iter().copied())
         );
     }
 
@@ -681,13 +591,13 @@ impl NarrowPhase {
             SOLVER_COLOR_OVERFLOW, SOLVER_COLOR_UNCOLORED,
         };
 
-        let bqi = &self.body_qualify_info;
-        let edges = &self.contact_graph.graph.edges;
+        let bqi = &self.contact_graph.ranks;
+        let edges = self.contact_graph.edges.pairs();
 
         // Expected: what a from-scratch selection would emit, as
         // (edge << 32 | ordinal, color).
         let mut expected: Vec<(u64, u8)> = Vec::new();
-        for (pair_id, hint) in self.pair_solver_hints.iter().enumerate() {
+        for (pair_id, hint) in self.contact_graph.edges.hints().iter().enumerate() {
             let effective = if hint & PAIR_HINT_DYN_BIT != 0 {
                 (hint & PAIR_HINT_COUNT_MASK) as usize
             } else {
@@ -696,7 +606,7 @@ impl NarrowPhase {
             if effective == 0 {
                 continue;
             }
-            let pair = &edges[pair_id].weight;
+            let pair = &edges[pair_id];
             let pair_color = pair.solver_color();
             let mut first_of_pair = true;
             for (ordinal, manifold) in pair.solver_manifolds().iter().enumerate() {
@@ -722,7 +632,7 @@ impl NarrowPhase {
 
         // Actual: what the persistent graph currently holds.
         let mut actual: Vec<(u64, u8)> = Vec::new();
-        for (color, refs) in self.solver_contact_graph.buckets() {
+        for (color, refs) in self.contact_graph.solver.buckets() {
             for c in refs {
                 actual.push((((c.edge as u64) << 32) | c.manifold as u64, color));
             }
@@ -737,7 +647,7 @@ impl NarrowPhase {
                 refs.windows(2)
                     .all(|w| (w[0].edge, w[0].manifold) < (w[1].edge, w[1].manifold))
             };
-            for (color, refs) in self.solver_contact_graph.buckets() {
+            for (color, refs) in self.contact_graph.solver.buckets() {
                 debug_assert!(
                     ordered(refs),
                     "solver contact graph bucket {color} is not in ascending (edge, manifold) order after a full rebuild"

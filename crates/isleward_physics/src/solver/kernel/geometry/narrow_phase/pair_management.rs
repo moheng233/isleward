@@ -3,12 +3,10 @@ use super::{
     ColliderGraphIndices, NarrowPhase, PairRemovalMode, assign_pair_solver_color,
     clear_pair_solver_color,
 };
-use crate::solver::kernel::dynamics::solver::solver_contact_graph::GraphPos;
 use crate::solver::kernel::dynamics::{IslandManager, RigidBodySet};
 use crate::solver::kernel::geometry::{
     BroadPhasePairEvent, ColliderChanges, ColliderHandle, ColliderPair, ColliderSet,
     CollisionEvent, CollisionEventFlags, ContactPair, IntersectionPair, PairEventStatus,
-    TemporaryInteractionIndex,
 };
 use crate::solver::kernel::pipeline::{ActiveEvents, EventHandler};
 
@@ -17,17 +15,15 @@ mod tests;
 
 impl NarrowPhase {
     pub(crate) fn contact_pair_at(&self, edge: u32) -> Option<&ContactPair> {
-        self.contact_graph
-            .graph
-            .edges
-            .get(edge as usize)
-            .map(|e| &e.weight)
+        self.contact_graph.edges.pairs().get(edge as usize)
     }
 
     pub(crate) fn contact_edge(&self, a: ColliderHandle, b: ColliderHandle) -> Option<u32> {
         let a = self.graph_indices.get(a.0)?.contact_graph_index;
         let b = self.graph_indices.get(b.0)?.contact_graph_index;
         self.contact_graph
+            .edges
+            .links()
             .collider_edge(a, b)
             .map(|e| e.index() as u32)
     }
@@ -80,8 +76,13 @@ impl NarrowPhase {
             else {
                 continue;
             };
-            while let Some(id) = self.contact_graph.incident(gid.contact_graph_index) {
-                let pair = self.unlink_contact(id, islands.as_deref_mut());
+            while let Some(id) = self
+                .contact_graph
+                .edges
+                .links()
+                .incident(gid.contact_graph_index)
+            {
+                let pair = self.contact_graph.remove(id, islands.as_deref_mut());
                 if pair.has_any_active_contact() {
                     Self::wake_contact(islands.as_deref_mut(), bodies, colliders, &pair);
                 }
@@ -100,7 +101,7 @@ impl NarrowPhase {
                         Some(&pair),
                     );
                 }
-                self.retire_pair(pair);
+                self.contact_graph.retire(pair);
             }
             self.contact_graph.release_node(gid.contact_graph_index);
             while let Some(id) = self
@@ -148,65 +149,6 @@ impl NarrowPhase {
         }
     }
 
-    // Remove solver slots while every ContactRef still resolves against the old edge array.
-    // A bucket swap may move a later manifold of this same pair.
-    fn unlink_contact(
-        &mut self,
-        id: TemporaryInteractionIndex,
-        islands: Option<&mut IslandManager>,
-    ) -> ContactPair {
-        let index = id.index();
-        let edge = index as u32;
-        let edges = &mut self.contact_graph.graph.edges;
-        #[cfg(test)]
-        super::solver_graph::count(|v| v.removed += 1);
-        if self.solver_graph_valid {
-            let len = edges[index].weight.solver_manifolds().len();
-            for ordinal in 0..len {
-                let data = &mut edges[index].weight.solver_manifolds_mut()[ordinal].data;
-                if data.graph_pos.is_some() {
-                    let pos = core::mem::replace(&mut data.graph_pos, GraphPos::NONE);
-                    Self::remove_and_fixup(&mut self.solver_contact_graph, edges, pos);
-                }
-            }
-        }
-        if let Some(islands) = islands {
-            islands.persistent.unlink_contact(edge);
-            islands
-                .persistent
-                .contact_edge_removed(edge, edges.len() as u32 - 1);
-        }
-        debug_assert_eq!(self.pair_solver_hints.len(), edges.len());
-        debug_assert_eq!(self.force_event_pos.len(), edges.len());
-        self.pair_solver_hints.swap_remove(index);
-        Self::force_event_remove(&mut self.force_event_pairs, &mut self.force_event_pos, edge);
-        self.force_event_pos.swap_remove(index);
-        let mut pair = self.contact_graph.remove_pair(id);
-        clear_pair_solver_color(&mut self.body_solver_color_masks, &mut pair);
-        if let Some(moved) = self.contact_graph.graph.edges.get(index) {
-            if self.solver_graph_valid {
-                for m in moved.weight.solver_manifolds() {
-                    if m.data.graph_pos.is_some() {
-                        self.solver_contact_graph
-                            .rewrite_edge(m.data.graph_pos, edge);
-                    }
-                }
-            }
-            let pos = self.force_event_pos[index];
-            if pos != u32::MAX {
-                self.force_event_pairs[pos as usize] = edge;
-            }
-        }
-        pair
-    }
-
-    fn retire_pair(&mut self, mut pair: ContactPair) {
-        if self.retired_pairs.len() < 2048 {
-            pair.clear();
-            self.retired_pairs.push(pair);
-        }
-    }
-
     #[profiling::function]
     pub(crate) fn handle_user_changes_on_colliders(
         &mut self,
@@ -228,16 +170,9 @@ impl NarrowPhase {
             if gid.force_subscribed != subscribed {
                 gid.force_subscribed = subscribed;
                 // Reconcile now, before a later broad-phase deletion can swap this edge.
-                for edge in self.contact_graph.graph.edges(gid.contact_graph_index) {
-                    let i = edge.id().index();
-                    Self::reconcile_force_event_pair(
-                        &mut self.force_event_pairs,
-                        &mut self.force_event_pos,
-                        colliders,
-                        &self.contact_graph.graph.edges,
-                        self.pair_solver_hints[i],
-                        i as u32,
-                    );
+                let graph = &mut self.contact_graph;
+                for (edge, _) in graph.edges.neighbors(gid.contact_graph_index) {
+                    graph.forces.reconcile(colliders, &graph.edges, edge);
                 }
             }
             if !co.changes.needs_narrow_phase_update() {
@@ -248,10 +183,8 @@ impl NarrowPhase {
                 if let Some(parent) = co.parent() {
                     islands.wake_up(bodies, parent, true);
                 }
-                for (a, b, pair) in self
-                    .contact_graph
-                    .interactions_with(gid.contact_graph_index)
-                {
+                for (_, pair) in self.contact_graph.edges.neighbors(gid.contact_graph_index) {
+                    let (a, b) = (pair.collider1, pair.collider2);
                     #[cfg(test)]
                     super::solver_graph::count(|v| v.wake_checked += 1);
                     if pair.has_any_active_contact() {
@@ -272,10 +205,8 @@ impl NarrowPhase {
                 continue;
             }
             if co.is_sensor() {
-                for (a, b, _) in self
-                    .contact_graph
-                    .interactions_with(gid.contact_graph_index)
-                {
+                for (_, pair) in self.contact_graph.edges.neighbors(gid.contact_graph_index) {
+                    let (a, b) = (pair.collider1, pair.collider2);
                     transfer.push((ColliderPair::new(a, b), PairRemovalMode::FromContactGraph));
                 }
             } else {
@@ -314,51 +245,44 @@ impl NarrowPhase {
         colliders: &ColliderSet,
         bodies: &mut RigidBodySet,
     ) {
-        let edges: Vec<_> = self
-            .contact_graph
-            .graph
-            .edges(gid.contact_graph_index)
-            .map(|e| e.id().index())
-            .collect();
-        for edge in edges {
-            let pair = &mut self.contact_graph.graph.edges[edge].weight;
-            clear_pair_solver_color(&mut self.body_solver_color_masks, pair);
-            let touching = pair.has_any_active_contact();
-            let endpoints =
-                [pair.collider1, pair.collider2].map(|h| colliders.get(h).and_then(|c| c.parent()));
-            if pair
-                .solver_manifolds()
-                .first()
-                .is_some_and(|m| [m.data.rigid_body1, m.data.rigid_body2] != endpoints)
-            {
-                // Same collider and color, different solver bodies. Keep the old
-                // touching state and slot until the narrow phase requalifies it.
-                self.pair_solver_hints[edge] = 0;
-                pair.contacts.discard_pending();
-                pair.contacts.recycle_state = None;
-                for m in pair.solver_manifolds_mut() {
-                    for point in &mut m.points {
-                        point.data = Default::default();
+        let graph = &mut self.contact_graph;
+        graph
+            .edges
+            .neighbors_mut(gid.contact_graph_index, |edge, pair, hint| {
+                clear_pair_solver_color(&mut graph.colors, pair);
+                let touching = pair.has_any_active_contact();
+                let endpoints = [pair.collider1, pair.collider2]
+                    .map(|h| colliders.get(h).and_then(|c| c.parent()));
+                if pair
+                    .solver_manifolds()
+                    .first()
+                    .is_some_and(|m| [m.data.rigid_body1, m.data.rigid_body2] != endpoints)
+                {
+                    // Same collider and color, different solver bodies. Keep the old
+                    // touching state and slot until the narrow phase requalifies it.
+                    *hint = 0;
+                    pair.contacts.discard_pending();
+                    pair.contacts.recycle_state = None;
+                    for m in pair.solver_manifolds_mut() {
+                        for point in &mut m.points {
+                            point.data = Default::default();
+                        }
                     }
                 }
-            }
-            if touching {
-                let [a, b] =
-                    endpoints.map(|h| h.map(|h| (h.into_raw_parts().0, bodies[h].is_fixed())));
-                assign_pair_solver_color(&mut self.body_solver_color_masks, pair, a, b);
-            }
-            if let Some(islands) = islands.as_deref_mut() {
-                islands.persistent.unlink_contact(edge as u32);
                 if touching {
-                    islands.persistent.link_contact(
-                        bodies,
-                        edge as u32,
-                        endpoints[0],
-                        endpoints[1],
-                    );
+                    let [a, b] =
+                        endpoints.map(|h| h.map(|h| (h.into_raw_parts().0, bodies[h].is_fixed())));
+                    assign_pair_solver_color(&mut graph.colors, pair, a, b);
                 }
-            }
-        }
+                if let Some(islands) = islands.as_deref_mut() {
+                    islands.persistent.unlink_contact(edge);
+                    if touching {
+                        islands
+                            .persistent
+                            .link_contact(bodies, edge, endpoints[0], endpoints[1]);
+                    }
+                }
+            });
     }
 
     #[profiling::function]
@@ -397,18 +321,20 @@ impl NarrowPhase {
         }
         let Some(id) = self
             .contact_graph
+            .edges
+            .links()
             .collider_edge(ga.contact_graph_index, gb.contact_graph_index)
         else {
             return;
         };
-        let mut contact = self.unlink_contact(id, islands.as_deref_mut());
+        let mut contact = self.contact_graph.remove(id, islands.as_deref_mut());
         if contact.has_any_active_contact() {
             Self::wake_contact(islands, bodies, colliders, &contact);
             if emit {
                 contact.emit_stop_event(bodies, colliders, events);
             }
         }
-        self.retire_pair(contact);
+        self.contact_graph.retire(contact);
     }
 
     #[profiling::function]
@@ -434,24 +360,7 @@ impl NarrowPhase {
             );
             return;
         }
-        self.contact_graph
-            .collider_node(&mut ga.contact_graph_index, a);
-        self.contact_graph
-            .collider_node(&mut gb.contact_graph_index, b);
-        if self
-            .contact_graph
-            .insert_pair(ga.contact_graph_index, gb.contact_graph_index, || {
-                if let Some(mut retired) = self.retired_pairs.pop() {
-                    retired.reset_for_reuse(a, b);
-                    retired
-                } else {
-                    ContactPair::new(a, b)
-                }
-            })
-        {
-            self.pair_solver_hints.push(0);
-            self.force_event_pos.push(u32::MAX);
-        }
+        self.contact_graph.insert(ga, gb, a, b);
     }
 
     pub(crate) fn register_pairs(

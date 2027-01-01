@@ -372,10 +372,6 @@ impl<N, E> Graph<N, E> {
         })
     }
 
-    pub fn raw_edges(&self) -> &[Edge<E>] {
-        &self.edges
-    }
-
     pub fn first_edge(&self, a: NodeIndex, dir: Direction) -> Option<EdgeIndex> {
         match self.nodes.get(a.index()) {
             None => None,

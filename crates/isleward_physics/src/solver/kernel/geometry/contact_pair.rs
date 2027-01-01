@@ -229,7 +229,7 @@ pub struct RigidPairContacts {
 
     pub(crate) solver_color_bodies: [u32; 2],
     pub(crate) workspace: Option<ContactManifoldsWorkspace>,
-    pub(crate) recycle_state: Option<ContactRecycleState>,
+    pub(super) recycle_state: Option<Box<ContactRecycleState>>,
 }
 
 impl RigidPairContacts {
@@ -293,6 +293,13 @@ impl RigidPairContacts {
 
     pub(super) fn discard_pending(&mut self) {
         self.pending = None;
+    }
+
+    pub(super) fn remember_configuration(&mut self, state: ContactRecycleState) {
+        match self.recycle_state.as_deref_mut() {
+            Some(current) => *current = state,
+            None => self.recycle_state = Some(Box::new(state)),
+        }
     }
 
     pub(super) fn invalidate_unbound(&mut self) {

@@ -744,7 +744,7 @@ pub(super) fn process_pair(
             } else {
                 contact_recycle_distance.min(prediction_distance)
             };
-            rigid.recycle_state = Some(crate::solver::kernel::geometry::ContactRecycleState {
+            rigid.remember_configuration(crate::solver::kernel::geometry::ContactRecycleState {
                 pos12,
                 rot1: co1.pos.rotation,
                 rot2: co2.pos.rotation,

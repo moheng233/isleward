@@ -39,6 +39,7 @@ fn embedded_font_rasterizes_the_hud_without_fallback() {
         include_str!("../inspector.rs"),
         include_str!("../inspector/display.rs"),
         include_str!("../inspector/draw.rs"),
+        include_str!("../inspector/solver.rs"),
         include_str!("../fittings.rs"),
         include_str!("../../../crates/isleward_logic/src/logic/physics/objects.rs"),
         include_str!("../../../src/scenes/hud.rs")

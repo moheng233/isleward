@@ -1,5 +1,5 @@
 use super::*;
-use crate::workshop::{EventHandler, MouseButton, gravity};
+use crate::workshop::{BootError, EventHandler, MouseButton, Pose, gravity, yard};
 use glam::DVec3;
 
 fn aim(h: &mut Workshop) -> SpatialId {
@@ -27,7 +27,7 @@ pub(in crate::workshop) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -
             h.press_key(ctx, KeyK, false)?;
             h.press_key(ctx, KeyJ, false)?;
             assert!(h.inspector.options.has(Layer::Collider));
-            assert!(h.inspector.options.sampling());
+            assert_eq!(h.inspector.options.sampling(), Sampling::Contacts);
             h.camera.look_at(h.camera.position - DVec3::Z);
             assert_eq!(h.hit().unwrap().0.id, h.deck_id);
             ctx.keyboard.pressed.insert(ShiftLeft);
@@ -43,6 +43,12 @@ pub(in crate::workshop) fn window(h: &mut Workshop, ctx: &mut Context, n: u64) -
         }
         3 => {
             h.check_controls(ctx, &display::controls());
+            h.click_ui(Action::Preset(Preset::Solver).id())?;
+            assert_eq!(h.inspector.options.sampling(), Sampling::Solver);
+            h.click_ui(Action::Toggle(Layer::Merged).id())?;
+            assert!(h.inspector.options.has(Layer::Coloring));
+            h.click_ui(Action::Toggle(Layer::Coloring).id())?;
+            assert_eq!(h.inspector.options.sampling(), Sampling::Off);
             h.click_ui(Action::Preset(Preset::Balance).id())?;
             assert_eq!(h.inspector.options.layers, Preset::Balance.layers());
             h.mouse_button_down_event(ctx, Right, 0., 0.)?;
@@ -141,9 +147,10 @@ pub(in crate::workshop) fn replay(
             .any(|c| c.supporting && (c.first == id || c.second == id))
     );
     draw(h, "03-balance")?;
-    h.inspector.settings = true;
+    h.open_inspector()?;
     draw(h, "04-settings")?;
-    h.inspector.settings = false;
+    h.check_controls_at(1., &display::controls());
+    h.close_inspector()?;
     h.configure(Action::Preset(Preset::Collision));
     h.configure(Action::Depth(Depth::Always));
     draw(h, "05-contact")?;
@@ -181,5 +188,118 @@ pub(in crate::workshop) fn replay(
     draw(h, "09-library")?;
     h.click_ui(crate::workshop::panel::Choice::Tab(crate::workshop::BuildItem::Part).id())?;
     draw(h, "10-parts")?;
-    h.check_model_preview(draw)
+    h.check_model_preview(&mut draw)?;
+    h.library = None;
+    h.brush.tool = crate::workshop::Tool::Hand;
+    h.grab(true)?;
+    h.configure(Action::Preset(Preset::Solver));
+    let Driver::Replay(world) = &mut h.driver else {
+        unreachable!()
+    };
+    let bottom = gravity::PRACTICE - DVec3::X * 1.5;
+    let mut spawn = |translation| {
+        world.spawn_rigid(
+            yard::practice_crate()?,
+            Pose {
+                translation,
+                ..Pose::IDENTITY
+            },
+            DVec3::ZERO,
+        )
+    };
+    let lower = spawn(bottom).map_err(BootError::Generic)?;
+    let upper = spawn(bottom + DVec3::Z * 0.75).map_err(BootError::Generic)?;
+    for level in 0..3 {
+        spawn(bottom + DVec3::new(-1.5, 0., level as f64 * 0.75)).map_err(BootError::Generic)?;
+    }
+    spawn(gravity::PRACTICE + DVec3::X * 1.25).map_err(BootError::Generic)?;
+    let beam =
+        spawn(gravity::PRACTICE + DVec3::new(0.625, 0., 0.75)).map_err(BootError::Generic)?;
+    h.advance(h.tick + 1)?;
+    let layout = h.deck().debug_contacts().unwrap().layout.as_ref().unwrap();
+    assert!(
+        layout
+            .merged
+            .iter()
+            .any(|m| m.body == upper && m.support == Some(lower)),
+        "{layout:?}"
+    );
+    if matches!(
+        layout.backend,
+        crate::logic::debug::SolverBackend::Pgs { .. }
+    ) {
+        let colors: std::collections::BTreeSet<_> = layout
+            .constraints
+            .iter()
+            .filter(|c| c.bodies.contains(&beam))
+            .filter_map(|c| c.color)
+            .collect();
+        assert!(colors.len() >= 2, "{layout:?}");
+    }
+    h.pin_inspection(Some(upper), false);
+    assert_eq!(h.inspector.options.scope, Scope::Neighbors);
+    h.configure(Action::Scope(Scope::Nearby));
+    h.set_view(
+        bottom + DVec3::new(2.1, -5.5, 2.6),
+        bottom + DVec3::new(0.6, 0., 0.86),
+    );
+    draw(h, "14-solver")?;
+    h.configure(Action::Scope(Scope::Neighbors));
+    h.configure(Action::Toggle(Layer::Coloring));
+    draw(h, "15-merged")?;
+    h.configure(Action::Preset(Preset::Solver));
+    h.configure(Action::Toggle(Layer::Merged));
+    h.pin_inspection(Some(beam), false);
+    h.configure(Action::Scope(Scope::Neighbors));
+    h.set_view(
+        gravity::PRACTICE + DVec3::new(2.2, -3.2, 2.1),
+        gravity::PRACTICE + DVec3::new(0.625, 0., 0.68),
+    );
+    draw(h, "16-coloring")?;
+    if !matches!(
+        h.deck()
+            .debug_contacts()
+            .unwrap()
+            .layout
+            .as_ref()
+            .unwrap()
+            .backend,
+        crate::logic::debug::SolverBackend::Pgs { .. }
+    ) {
+        return Ok(());
+    }
+    let Driver::Replay(world) = &mut h.driver else {
+        unreachable!()
+    };
+    // 独立落地的方块共享静态甲板，达到同色并行批次的大小。中间留出玩家所在的通道。
+    for x in -10..10 {
+        for y in 0..7 {
+            let mut model = voxel::VoxelModel::empty();
+            let mut edit = model.begin_edit();
+            edit.fill(
+                glam::IVec3::ZERO,
+                glam::IVec3::new(1, 1, 2),
+                voxel::Symbol::cube(isleward_logic::material::TIMBER_PANEL),
+            )
+            .unwrap();
+            edit.publish();
+            let left = x as f64 * 0.5 + if x < 0 { -0.25 } else { 1. };
+            world
+                .spawn_rigid(
+                    model,
+                    Pose {
+                        translation: DVec3::new(left, -5.25 + 0.5 * y as f64, 0.),
+                        ..Pose::IDENTITY
+                    },
+                    DVec3::ZERO,
+                )
+                .map_err(BootError::Generic)?;
+        }
+    }
+    h.advance(h.tick + 1)?;
+    let layout = h.deck().debug_contacts().unwrap().layout.as_ref().unwrap();
+    assert!(layout.constraints.iter().any(|c| c.parallel_batch));
+    h.configure(Action::Scope(Scope::Nearby));
+    h.set_view(DVec3::new(1.5, -9., 6.), DVec3::new(0.25, -2.5, 0.));
+    draw(h, "17-parallel")
 }

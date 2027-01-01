@@ -42,6 +42,7 @@ pub(in crate::workshop) struct Display {
     pub(super) pins: usize,
     pub(super) target: String,
     pub(super) details: Vec<(&'static str, String, Color)>,
+    pub(super) colors: Vec<(u8, Color)>,
     pub(super) warning: Option<&'static str>,
 }
 
@@ -51,6 +52,7 @@ const PRESETS: &[Entry] = &[
     (Use(Preset::Structure), "结构检查", MINT),
     (Use(Preset::Balance), "平衡分析", MINT),
     (Use(Preset::Collision), "碰撞分析", MINT),
+    (Use(Preset::Solver), "求解分组", MINT),
     (Use(Preset::Player), "角色调试", MINT),
 ];
 const SCOPES: &[Entry] = &[
@@ -86,6 +88,14 @@ const CONTACTS: &[Entry] = &[
     ),
     (L(Layer::Penetration), "穿透深度", CORAL),
 ];
+const SOLVER: &[Entry] = &[
+    (L(Layer::Merged), "聚合", MINT),
+    (
+        L(Layer::Coloring),
+        "并行着色",
+        Tint::from_rgb8(203, 163, 255),
+    ),
+];
 const GEOMETRY: &[Entry] = &[
     (Action::Geometry(Geometry::Raw), "原始几何", MINT),
     (Action::Geometry(Geometry::Solved), "求解几何", MINT),
@@ -103,11 +113,13 @@ const HEADER: &[Entry] = &[
 ];
 
 pub(super) fn controls() -> Vec<(String, Message)> {
-    [HEADER, PRESETS, SCOPES, BODIES, CONTACTS, GEOMETRY, DEPTH]
-        .into_iter()
-        .flatten()
-        .map(|(action, _, _)| (action.id(), Message::Inspect(*action)))
-        .collect()
+    [
+        HEADER, PRESETS, SCOPES, BODIES, CONTACTS, SOLVER, GEOMETRY, DEPTH,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(action, _, _)| (action.id(), Message::Inspect(*action)))
+    .collect()
 }
 
 impl Display {
@@ -186,7 +198,20 @@ impl Display {
                     "实心点受压，空心点为候选。冲量箭头采用非线性比例。".into(),
                     BODIES
                 ),
-                self.controls(CONTACTS)
+                self.controls(CONTACTS),
+                row![
+                    container(self.controls(SOLVER)).width(296),
+                    column![
+                        label("同色轮廓为聚合组，箭头指向组内支撑体", 13., MUTED),
+                        label(
+                            "圆点为接触，菱形为关节。实线为并行批次，虚线串行，红色溢出。",
+                            13.,
+                            MUTED
+                        )
+                    ]
+                ]
+                .spacing(14)
+                .align_y(Center)
             ]
             .spacing(7),
             group(
@@ -210,7 +235,7 @@ impl Display {
                 MUTED
             ),
         ]
-        .spacing(13);
+        .spacing(10);
         modal(body, 800.)
     }
 
@@ -233,6 +258,19 @@ impl Display {
                     value,
                     Tint::from_linear_rgba(tint[0], tint[1], tint[2], tint[3]),
                 ));
+            }
+            if !self.colors.is_empty() {
+                let mut legend = row![label("色号", 13., MUTED), space().width(Fill)]
+                    .spacing(6)
+                    .align_y(Center);
+                for &(index, [r, g, b, a]) in self.colors.iter().take(3) {
+                    legend =
+                        legend.push(tag(format!("{index}"), Tint::from_linear_rgba(r, g, b, a)));
+                }
+                if self.colors.len() > 3 {
+                    legend = legend.push(label(format!("+{}", self.colors.len() - 3), 13., MUTED));
+                }
+                lines = lines.push(legend);
             }
         }
         if let Some(warning) = self.warning {
@@ -259,6 +297,6 @@ mod tests {
             .into_iter()
             .map(|(id, _)| id)
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(actions.len(), 28);
+        assert_eq!(actions.len(), 31);
     }
 }

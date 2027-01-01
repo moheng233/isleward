@@ -1,9 +1,11 @@
 use super::{Context, Driver, GameResult, KeyCode, SpatialId, SpatialSnapshot, Workshop};
+use crate::logic::debug::Sampling;
 use isleward_render::debug::{DebugDraw, Depth};
 
 pub(super) mod check;
 mod display;
 mod draw;
+mod solver;
 mod support;
 
 pub(super) use display::{Action, Display};
@@ -20,6 +22,8 @@ pub(super) enum Layer {
     Friction,
     Penetration,
     Support,
+    Merged,
+    Coloring,
 }
 
 impl Layer {
@@ -50,6 +54,7 @@ pub(super) enum Preset {
     Structure,
     Balance,
     Collision,
+    Solver,
     Player,
 }
 
@@ -60,6 +65,7 @@ impl Preset {
             Self::Structure => &[Center, Collider],
             Self::Balance => &[Center, Group, Points, Normals, Support],
             Self::Collision => &[Collider, Points, Normals, Pressure, Friction, Penetration],
+            Self::Solver => &[Merged, Coloring],
             Self::Player => &[Character, Collider],
         };
         layers.iter().fold(0, |mask, l| mask | l.bit())
@@ -94,10 +100,17 @@ impl Options {
         self.layers & layer.bit() != 0
     }
 
-    fn sampling(self) -> bool {
-        self.enabled
-            && (self.scope == Scope::Neighbors
-                || self.layers & !(Layer::Character.bit() | Layer::Collider.bit()) != 0)
+    fn sampling(self) -> Sampling {
+        if !self.enabled {
+            return Sampling::Off;
+        }
+        if self.has(Layer::Merged) || self.has(Layer::Coloring) {
+            return Sampling::Solver;
+        }
+        Sampling::contacts(
+            self.scope == Scope::Neighbors
+                || self.layers & !(Layer::Character.bit() | Layer::Collider.bit()) != 0,
+        )
     }
 
     fn toggle(&mut self, bits: u16) {
@@ -129,7 +142,10 @@ impl Options {
             Action::Preset(preset) => {
                 self.layers = preset.layers();
                 self.enabled = true;
-                self.scope = if preset == Preset::Player {
+                if preset == Preset::Solver {
+                    self.depth = Depth::Always;
+                }
+                self.scope = if matches!(preset, Preset::Player | Preset::Solver) {
                     Scope::Nearby
                 } else {
                     Scope::Target
@@ -178,7 +194,11 @@ impl Inspector {
     fn pin(&mut self, aimed: Option<SpatialId>, multi: bool) {
         self.lost = false;
         self.alert = None;
-        self.options.scope = Scope::Target;
+        self.options.scope = if self.options.has(Layer::Merged) && aimed.is_some() {
+            Scope::Neighbors
+        } else {
+            Scope::Target
+        };
         if !multi {
             let release = self.pins.len() == 1 && self.pins.first() == aimed.as_ref();
             self.pins.clear();
@@ -217,12 +237,12 @@ impl Workshop {
         self.update_sampling(before);
     }
 
-    fn update_sampling(&mut self, before: bool) {
-        let enabled = self.inspector.options.sampling();
-        if enabled != before {
+    fn update_sampling(&mut self, before: Sampling) {
+        let sampling = self.inspector.options.sampling();
+        if sampling != before {
             match &mut self.driver {
-                Driver::Replay(world) => world.set_contact_debug(enabled),
-                Driver::Live(live) => live.set_contact_debug(enabled),
+                Driver::Replay(world) => world.set_physics_debug(sampling),
+                Driver::Live(live) => live.set_physics_debug(sampling),
             }
         }
     }
@@ -303,21 +323,45 @@ mod tests {
     #[test]
     fn hotkeys_and_master_keep_independent_layers() {
         let mut o = Options::default();
-        assert!(!o.sampling());
+        assert_eq!(o.sampling(), Sampling::Off);
         o.apply(Action::Toggle(Layer::Collider));
-        assert!(o.enabled && !o.sampling() && !o.has(Layer::Center));
+        assert!(o.enabled && !o.sampling().enabled() && !o.has(Layer::Center));
         o.apply(Action::Contacts);
-        assert!(o.sampling() && o.has(Layer::Points) && o.has(Layer::Normals));
+        assert_eq!(o.sampling(), Sampling::Contacts);
+        assert!(o.has(Layer::Points) && o.has(Layer::Normals));
         let saved = o.layers;
         o.apply(Action::Master);
-        assert!(!o.sampling());
+        assert_eq!(o.sampling(), Sampling::Off);
         o.apply(Action::Master);
         assert_eq!(o.layers, saved);
         o.apply(Action::Contacts);
-        assert!(o.has(Layer::Collider) && !o.sampling());
+        assert!(o.has(Layer::Collider) && !o.sampling().enabled());
         o.apply(Action::Toggle(Layer::Collider));
         assert!(!o.enabled);
         o.apply(Action::Toggle(Layer::Center));
         assert!(o.enabled && o.has(Layer::Center) && !o.has(Layer::Collider));
+    }
+
+    #[test]
+    fn solver_layers_can_be_sampled_separately_and_restore_after_hiding() {
+        let mut o = Options::default();
+        o.apply(Action::Preset(Preset::Solver));
+        assert_eq!(o.scope, Scope::Nearby);
+        assert_eq!(o.depth, Depth::Always);
+        o.apply(Action::Depth(Depth::Visible));
+        assert_eq!(o.depth, Depth::Visible);
+        assert_eq!(o.sampling(), Sampling::Solver);
+        o.apply(Action::Toggle(Layer::Merged));
+        assert!(o.has(Layer::Coloring) && !o.has(Layer::Merged));
+        assert_eq!(o.sampling(), Sampling::Solver);
+        o.apply(Action::Master);
+        assert_eq!(o.sampling(), Sampling::Off);
+        o.apply(Action::Master);
+        o.apply(Action::Contacts);
+        o.apply(Action::Toggle(Layer::Coloring));
+        assert_eq!(o.sampling(), Sampling::Contacts);
+        o.apply(Action::Toggle(Layer::Merged));
+        assert_eq!(o.sampling(), Sampling::Solver);
+        assert!(!o.has(Layer::Coloring));
     }
 }

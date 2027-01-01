@@ -2,11 +2,15 @@ use super::{
     DebugDraw, Depth, Display, Frame, Geometry, Layer, Options, Scope, SpatialId, SpatialSnapshot,
     Workshop,
     display::{BRIGHT as WHITE, CYAN, DIM as MUTED, GOLD, LIME, ORANGE, RED, TEAL, VIOLET},
+    solver,
     support::{self, Reason, Stability},
 };
 use crate::logic::debug::{self, Contact, ContactFrame};
 use glam::DVec3;
-use isleward_render::{Camera, RenderScene, debug::Marker};
+use isleward_render::{
+    Camera, RenderScene,
+    debug::{Color, Marker},
+};
 use std::collections::BTreeSet;
 
 fn ready(scene: &RenderScene, s: &SpatialSnapshot) -> bool {
@@ -26,6 +30,7 @@ fn geometry(
     camera: &Camera,
     o: Options,
     selected: bool,
+    group: Option<Color>,
 ) {
     let Some(body) = s.debug_body_state() else {
         return;
@@ -60,10 +65,12 @@ fn geometry(
         if p.w < -radius || p.x.abs().max(p.y.abs()) > p.w + margin {
             return;
         }
-        let mut ink = if part { VIOLET } else { color };
+        let mut ink = group.unwrap_or(if part { VIOLET } else { color });
         let width = if faint {
             ink = [0.75, 0.87, 1., 0.33];
             1.1
+        } else if group.is_some() {
+            if selected { 3.2 } else { 2. }
         } else if selected && !body.prescribed() {
             2.4
         } else {
@@ -344,6 +351,7 @@ impl Workshop {
             pins: i.pins.len(),
             target: String::new(),
             details: Vec::new(),
+            colors: Vec::new(),
             warning: i.alert.and_then(|(end, text)| (tick < end).then_some(text)),
         };
         if i.settings {
@@ -363,7 +371,7 @@ impl Workshop {
         let frame = self
             .deck()
             .debug_contacts()
-            .filter(|f| o.sampling() && f.tick == tick);
+            .filter(|f| o.sampling().enabled() && f.tick == tick);
         let mut ids: BTreeSet<_> = focus.iter().copied().collect();
         match o.scope {
             Scope::Target => (),
@@ -373,6 +381,9 @@ impl Workshop {
                         if selected(c.first) || selected(c.second) {
                             ids.extend([c.first, c.second]);
                         }
+                    }
+                    if let Some(layout) = &f.layout {
+                        solver::neighbors(layout, o, &focus, &mut ids);
                     }
                 }
             }
@@ -474,12 +485,28 @@ impl Workshop {
                     d.details.push((label, format!("{value:.3} {unit}"), color));
                 }
             }
-            if f.truncated {
+            if f.truncated
+                && (o.has(Layer::Support)
+                    || o.scope == Scope::Neighbors
+                    || o.sampling() == debug::Sampling::Contacts)
+            {
                 d.warning = Some("记录达上限，暂停余量分析");
             }
-        } else if o.sampling() {
+        } else if o.sampling().enabled() {
             d.warning = Some("等待有效接触采样");
         }
+        let groups = if o.sampling() == debug::Sampling::Solver
+            && let Some(f) = frame
+        {
+            if let Some(layout) = &f.layout {
+                solver::draw(&mut draw, &mut d, layout, self, &ids, &published, &focus)
+            } else {
+                d.warning = Some("等待下一次求解分组");
+                Default::default()
+            }
+        } else {
+            Default::default()
+        };
         if focus.len() == 1
             && focus_ready
             && let Some(b) = self
@@ -503,21 +530,27 @@ impl Workshop {
                 );
             }
         }
-        if o.has(Layer::Collider) {
+        if o.has(Layer::Collider) || !groups.is_empty() {
             let mode = match o.geometry {
                 Geometry::Raw => "原始几何",
                 Geometry::Solved => "求解几何",
                 Geometry::Compare => "双层对照",
             };
-            d.details.push(("碰撞体", mode.into(), LIME));
+            if o.has(Layer::Collider) {
+                d.details.push(("碰撞体", mode.into(), LIME));
+            }
             for s in &visible {
+                let group = groups.get(&s.id).copied();
+                if group.is_none() && !o.has(Layer::Collider) {
+                    continue;
+                }
                 let active = selected(s.id);
                 draw.set_depth(if !active && o.depth == Depth::XRay {
                     Depth::Visible
                 } else {
                     o.depth
                 });
-                geometry(&mut draw, s, &self.camera, o, active);
+                geometry(&mut draw, s, &self.camera, o, active, group);
                 if draw.is_full() {
                     break;
                 }

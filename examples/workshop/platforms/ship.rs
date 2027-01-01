@@ -1,5 +1,7 @@
 use super::{Action, DVec3, IVec3, LogicWorld, Pose, StructureCommand, Symbol, VoxelModel, forest};
+use crate::logic::{PilotState, SpatialSnapshot};
 use glam::DQuat;
+use isleward_render::debug::{DebugDraw, Depth};
 
 mod cabin;
 mod gangway;
@@ -35,6 +37,50 @@ pub(super) fn moor(world: &mut LogicWorld, origin: DVec3) -> Result<(), String> 
         },
     )?;
     Ok(())
+}
+
+pub(in crate::workshop) fn draw_exhaust(draw: &mut DebugDraw, ship: &SpatialSnapshot) {
+    let Some(pilot) = ship.pilot else { return };
+    if !pilot.powered || pilot.input.forward <= 0 || pilot.input.brake {
+        return;
+    }
+    let speed = ship.linear.length().min(PilotState::BOOST_SPEED);
+    let length = if pilot.input.boost {
+        2.4 + 0.05 * speed
+    } else {
+        1.2 + 0.035 * speed
+    };
+    let aft = ship.pose.rotation * DVec3::NEG_X;
+    draw.set_depth(Depth::Visible);
+    for y in [-33, 33] {
+        let nozzle = IVec3::new(-80, y, 22);
+        if ship.voxels.symbol_at(nozzle).material() != 28 {
+            continue;
+        }
+        let exit = ship.pose.point(nozzle.as_dvec3() / 8.) + aft * 0.01;
+        let pulse = 1. + 0.04 * (ship.tick as f64 * 0.69 + f64::from(y)).sin();
+        let ring: [DVec3; 8] = std::array::from_fn(|i| {
+            let (s, c) = (std::f64::consts::FRAC_PI_4 * (i as f64 + 0.5)).sin_cos();
+            ship.pose.rotation * DVec3::new(0., c, s)
+        });
+        for (radius, extent, color) in [
+            (0.64, 1., [0.02, 0.55, 1., 0.20]),
+            (0.46, 0.76, [0.08, 0.95, 1., 0.44]),
+            (0.26, 0.47, [0.80, 1., 1., 0.88]),
+        ] {
+            let tip = exit + aft * (length * extent * pulse);
+            for i in 0..ring.len() {
+                draw.polygon(
+                    &[
+                        exit + ring[i] * radius,
+                        exit + ring[(i + 1) % ring.len()] * radius,
+                        tip,
+                    ],
+                    color,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -90,6 +136,51 @@ mod tests {
             .is_err()
         );
         helm(world, HelmCommand::Take { ship, key, ray })
+    }
+
+    #[test]
+    fn bank_coast_brake_and_hold_pitch_at_speed() -> Result<(), String> {
+        use KeyCode::*;
+        let (mut world, _, ship) = board()?;
+        take_helm(&mut world, ship)?;
+        helm(&mut world, HelmCommand::Gangway { ship, stow: true })?;
+        world.advance_before(world.next_tick() + 200)?;
+        let mut leg = |ticks, keys: &[KeyCode], pitch| {
+            let mut input = controls(|k| keys.contains(&k));
+            input.pitch = pitch;
+            fly(&mut world, ship, input, ticks)?;
+            Ok::<_, String>(world.snapshot(ship).unwrap())
+        };
+        leg(360, &[Space], 0)?;
+        leg(120, &[], 0)?;
+        let cruise = leg(120, &[KeyW], 0)?;
+        assert!((16.0..19.0).contains(&cruise.linear.length()));
+        let bank = leg(90, &[KeyW, KeyA], 0)?;
+        assert!((bank.pose.rotation * DVec3::Y).z < -0.5);
+        assert!(bank.linear.y < -14.);
+        let straight = leg(60, &[KeyW], 0)?;
+        assert!((straight.pose.rotation * DVec3::Z).z > 0.99);
+        let boost = leg(90, &[KeyW, ShiftLeft], 0)?;
+        let coasting = leg(30, &[], 0)?;
+        assert!(boost.linear.length() > 33. && coasting.linear.length() > 30.);
+        assert!(coasting.linear.length() < boost.linear.length());
+        let stop = leg(180, &[KeyX], 0)?;
+        let distance = stop.pose.translation.distance(coasting.pose.translation);
+        assert!((25.0..36.0).contains(&distance) && stop.linear.length() < 0.15);
+        leg(120, &[KeyW], 0)?;
+        leg(35, &[KeyW], 75)?;
+        let climb = leg(90, &[KeyW], 0)?;
+        assert!((climb.pose.rotation * DVec3::X).z > 0.3 && climb.linear.z > 5.);
+        let level = leg(120, &[KeyW, KeyR], 0)?;
+        assert!((level.pose.rotation * DVec3::X).z.abs() < 0.01 && level.linear.z.abs() < 0.1);
+        leg(35, &[KeyW], -75)?;
+        let dive = leg(90, &[KeyW], 0)?;
+        assert!((dive.pose.rotation * DVec3::X).z < -0.3 && dive.linear.z < -5.);
+        world.release_workshop_control();
+        world.advance_before(world.next_tick() + 180)?;
+        let hover = world.snapshot(ship).unwrap();
+        assert!(hover.linear.length() < 0.1 && (hover.pose.rotation * DVec3::Z).z > 0.99);
+        Ok(())
     }
 
     #[test]
@@ -305,16 +396,21 @@ mod tests {
             (80, &[Space, KeyA]),
             (134, &[KeyA]),
             (66, &[]),
-            (490, &[ShiftLeft, KeyW]),
-            (292, &[ShiftLeft, KeyW, ControlLeft]),
+            (200, &[ShiftLeft, KeyW]),
+            (235, &[ShiftLeft, KeyW, ControlLeft]),
         ];
         for &(ticks, keys) in legs {
             assert!(world.gangway(ship).unwrap().stowed());
             fly(&mut world, ship, controls(|k| keys.contains(&k)), ticks)?;
         }
         let cruise = world.snapshot(ship).unwrap();
-        assert!(cruise.linear.truncate().length() > 18. && cruise.linear.z < -1.9);
-        fly(&mut world, ship, controls(|k| k == ControlLeft), 790)?;
+        assert!(cruise.linear.truncate().length() > 33. && cruise.linear.z < -1.9);
+        fly(
+            &mut world,
+            ship,
+            controls(|k| matches!(k, ControlLeft | KeyX)),
+            790,
+        )?;
         let arrived = world.snapshot(ship).unwrap();
         let deck = SITES[FREE].origin.as_dvec3();
         assert!(arrived.pilot.is_some_and(|p| p.landed && !p.powered));

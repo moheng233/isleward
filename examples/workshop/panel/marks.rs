@@ -193,6 +193,74 @@ impl Symbol {
     }
 }
 
+pub(super) fn flight_sight<'a>(sight: Option<super::helm::Sight>) -> View<'a> {
+    match sight {
+        Some(s) => Canvas::new(s).width(Fill).height(Fill).into(),
+        None => iced::widget::space().width(Fill).height(Fill).into(),
+    }
+}
+
+impl canvas::Program<Message, Theme, Renderer> for super::helm::Sight {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry<Renderer>> {
+        let mut f = Frame::new(renderer, bounds.size());
+        let point = |[x, y]: [f32; 2]| Point::new(bounds.width * x, bounds.height * y);
+        let mut mark = |p: Path, tint| {
+            f.stroke(&p, stroke(DARK.scale_alpha(0.76), 3.8));
+            f.stroke(&p, stroke(tint, 1.65));
+        };
+        let origin = point(self.nose);
+        let (x, y) = (origin.x, origin.y);
+        if let Some([u, v]) = self.horizon {
+            let tick = |r: f32, h: f32| (x + u * r + v * h, y + v * r - u * h);
+            for d in [-1., 1.] {
+                mark(
+                    path(&[tick(d * 48., 0.), tick(d * 76., 0.), tick(d * 76., 5.)]),
+                    BEAM,
+                );
+                mark(path(&[tick(d * 82., 0.), tick(d * 88., 0.)]), BEAM);
+            }
+        }
+        for d in [-1., 1.] {
+            mark(
+                path(&[(x + 15. * d, y + 4.), (x + 20. * d, y), (x + 32. * d, y)]),
+                WHITE,
+            );
+        }
+        if let Some(course) = self.course {
+            let pos = point(course);
+            let (u, v) = (pos.x, pos.y);
+            mark(Path::circle(pos, 6.), MINT);
+            mark(path(&[(u, v - 6.), (u, v - 11.)]), MINT);
+            for d in [-1., 1.] {
+                mark(path(&[(u + d * 6., v), (u + d * 11., v)]), MINT);
+            }
+        }
+        let [dx, dy] = self.stick;
+        let length = dx.hypot(dy);
+        if length > 0.035 {
+            let radius = 16. + length * 88.;
+            let along = |r| Point::new(x + dx * r / length, y + dy * r / length);
+            if radius > 26. {
+                mark(
+                    Path::line(along(16.), along(radius - 8.)),
+                    AMBER.scale_alpha(0.8),
+                );
+            }
+            mark(Path::circle(along(radius), 4.), AMBER);
+        }
+        vec![f.into_geometry()]
+    }
+}
+
 pub(super) struct Reticle {
     pub(super) removing: bool,
     pub(super) lock: Option<(Color, bool)>,

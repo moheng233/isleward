@@ -11,7 +11,7 @@ pub use preview::{PartIntent, PartPreview, PreviewModel};
 pub use render_view::{AntiAliasing, SceneView, ViewTiming};
 pub use scene::{OverlayFrame, Publication, RenderScene, RenderView};
 pub use voxel_render::{
-    camera::Camera,
+    camera::{Camera, FOV_Y},
     gpu::{
         compiled::SceneStats,
         material::{Material, Surface, Tile, TileMapping},

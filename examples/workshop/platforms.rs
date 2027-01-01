@@ -14,6 +14,7 @@ mod ship;
 mod tests;
 
 pub(super) use harbor::PINS as DOCK_PINS;
+pub(super) use ship::draw_exhaust;
 
 type Block<'a> = dyn FnMut([i32; 3], [i32; 3], u8) + 'a;
 

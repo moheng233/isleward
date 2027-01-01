@@ -8,6 +8,8 @@ pub struct Camera {
     pub position: DVec3,
     pub yaw: f64,
     pub pitch: f64,
+    pub up: DVec3,
+    pub fov_y: f64,
     pub width: u32,
     pub height: u32,
 }
@@ -18,6 +20,8 @@ impl Camera {
             position: origin + DVec3::new(8.0, -10.0, 7.0),
             yaw: 0.0,
             pitch: 0.0,
+            up: DVec3::Z,
+            fov_y: FOV_Y,
             width: 1024,
             height: 768,
         };
@@ -54,7 +58,7 @@ impl Camera {
         if self.width == 0 || self.height == 0 {
             return None;
         }
-        let focal = 1.0 / (FOV_Y * 0.5).tan();
+        let focal = 1.0 / (self.fov_y * 0.5).tan();
         let projection = DMat4::from_cols_array(&[
             focal * self.height as f64 / self.width as f64,
             0.0,
@@ -73,7 +77,7 @@ impl Camera {
             NEAR_METERS * FAR_METERS / (FAR_METERS - NEAR_METERS),
             0.0,
         ]);
-        let view = glam::dcamera::rh::view::look_at_mat4(DVec3::ZERO, self.forward(), DVec3::Z);
+        let view = glam::dcamera::rh::view::look_at_mat4(DVec3::ZERO, self.forward(), self.up);
         Some(projection * view)
     }
 }

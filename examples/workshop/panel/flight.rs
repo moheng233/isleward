@@ -12,7 +12,10 @@ pub(super) fn view<'a>(s: &'a State, flight: helm::Display, meter: Option<View<'
         speed,
         lift,
         heading,
+        pitch,
         thrust,
+        input,
+        sight,
         powered,
         landed,
         ramp,
@@ -26,6 +29,12 @@ pub(super) fn view<'a>(s: &'a State, flight: helm::Display, meter: Option<View<'
         } else {
             ("接地中", AMBER)
         }
+    } else if input.brake && speed > 0.1 || input.forward < 0 && speed > 10. {
+        ("制动", AMBER)
+    } else if input.boost && input.forward > 0 && !input.brake {
+        ("加力", BEAM)
+    } else if input.forward == 0 && speed > 7. {
+        ("滑行", MINT)
     } else if lift > 0.1 {
         ("爬升", BEAM)
     } else if lift < -0.1 {
@@ -33,7 +42,7 @@ pub(super) fn view<'a>(s: &'a State, flight: helm::Display, meter: Option<View<'
     } else if speed < 0.1 {
         ("悬停", MINT)
     } else {
-        ("平飞", MINT)
+        ("巡航", MINT)
     };
     let (ladder, tint) = if ramp.blocked {
         ("登船梯受阻", CORAL)
@@ -57,6 +66,11 @@ pub(super) fn view<'a>(s: &'a State, flight: helm::Display, meter: Option<View<'
         .spacing(9),
         rule(),
         pair("航向", format!("{heading:03}°"), WHITE),
+        pair(
+            "俯仰",
+            format!("{:+.0}°", if pitch.abs() < 0.5 { 0. } else { pitch }),
+            WHITE
+        ),
         pair("水平速度", format!("{speed:.1} m/s"), WHITE),
         pair(
             "升降速度",
@@ -101,9 +115,10 @@ pub(super) fn view<'a>(s: &'a State, flight: helm::Display, meter: Option<View<'
             row![
                 hint("空格", "上升"),
                 hint("Ctrl", "下降着陆"),
-                hint("Shift", "加速"),
+                hint("Shift + W", "加力"),
+                hint("X", "制动"),
                 hint("V", view),
-                hint("R", "回正")
+                hint("R", "改平")
             ]
         } else {
             let step = if ramp.stowed() {
@@ -120,17 +135,18 @@ pub(super) fn view<'a>(s: &'a State, flight: helm::Display, meter: Option<View<'
         };
         if powered {
             let course = row![
-                hint("W / S", "前后"),
+                hint("鼠标", "转向俯仰"),
+                hint("右键", "观察"),
+                hint("W / S", "推进倒车"),
                 hint("A / D", "转向"),
-                hint("Z / C", "横移"),
-                label("松开悬停", 14., MINT)
+                hint("Z / C", "横移")
             ]
             .align_y(Center)
-            .spacing(18);
+            .spacing(12);
             bottom = bottom.push(container(course).padding([8, 16]).style(surface));
         }
         bottom = bottom.push(
-            container(commands.align_y(Center).spacing(18))
+            container(commands.align_y(Center).spacing(14))
                 .padding([10, 16])
                 .style(surface),
         );
@@ -143,7 +159,7 @@ pub(super) fn view<'a>(s: &'a State, flight: helm::Display, meter: Option<View<'
         );
     }
     stack![
-        space().width(Fill).height(Fill),
+        marks::flight_sight(sight),
         container(top).padding(20).width(Fill),
         container(bottom)
             .padding(20)

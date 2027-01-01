@@ -754,6 +754,7 @@ impl Workshop {
     }
     fn release_control(&mut self) -> GameResult {
         self.jump_pending = false;
+        self.helm_camera.center_stick();
         self.held = None;
         self.replica = None;
         self.weld = None;
@@ -1129,6 +1130,10 @@ impl Workshop {
         if let (Some(nav), Some(display)) = (&self.voyage, state.navigation) {
             nav.illuminate(display, &mut inspection.draw, &self.camera, self.tick);
         }
+        if let Some(ship) = self.piloting() {
+            self.helm_camera
+                .draw_motion(&mut inspection.draw, &self.camera, ship);
+        }
         let overlays = OverlayFrame {
             grid,
             previews: &previews,
@@ -1291,8 +1296,13 @@ impl EventHandler for Workshop {
             self.advance_travel(ctx.time.delta.as_secs_f64().min(0.1));
             return Ok(());
         }
-        if let Some(ship) = self.piloting().map(|s| s.id) {
-            let input = helm::controls(|key| self.captured && ctx.keyboard.is_key_down(key));
+        if let Some((ship, powered)) = self.piloting().map(|s| (s.id, s.pilot.unwrap().powered)) {
+            let mut input = helm::controls(|key| self.captured && ctx.keyboard.is_key_down(key));
+            input.brake |= !self.captured;
+            let look = self.captured && ctx.mouse.is_button_down(MouseButton::Right);
+            let input = self
+                .helm_camera
+                .sample(input, powered, look, ctx.time.delta.as_secs_f64());
             self.steer(ship, input)?;
             self.follow_player();
             return Ok(());
@@ -1431,8 +1441,10 @@ impl EventHandler for Workshop {
     }
     fn raw_mouse_motion_event(&mut self, ctx: &mut Context, dx: f64, dy: f64) -> GameResult {
         if self.captured && !self.traveling() && dx.is_finite() && dy.is_finite() {
-            if self.piloting().is_some() {
-                self.helm_camera.pan(dx, dy);
+            if let Some(ship) = self.piloting() {
+                let look =
+                    !ship.pilot.unwrap().powered || ctx.mouse.is_button_down(MouseButton::Right);
+                self.helm_camera.motion(dx, dy, look);
                 self.follow_player();
                 return Ok(());
             }

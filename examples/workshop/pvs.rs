@@ -95,6 +95,8 @@ impl Player {
                 position: center,
                 yaw: 0.96,
                 pitch: -0.46,
+                up: DVec3::Z,
+                fov_y: isleward_render::FOV_Y,
                 width: 0,
                 height: 0,
             },

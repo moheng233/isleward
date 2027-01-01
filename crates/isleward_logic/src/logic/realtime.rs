@@ -115,6 +115,12 @@ impl Controls {
             if *last == tick {
                 if !intent.reset {
                     intent.input.movement.jump |= previous.input.movement.jump;
+                    if let (Some((ship, input)), Some((last_ship, last_input))) =
+                        (&mut intent.flight, previous.flight)
+                        && *ship == last_ship
+                    {
+                        input.level |= last_input.level;
+                    }
                     intent.reset = previous.reset;
                 }
                 *previous = intent;
@@ -575,6 +581,40 @@ mod tests {
             })
         );
         assert_eq!(pending.consume(3), None);
+    }
+
+    #[test]
+    fn quick_level_tap_survives_same_tick_steering_for_its_ship_only() {
+        let mut world = LogicWorld::default();
+        let mut spawn = || world.spawn(VoxelModel::empty(), Pose::IDENTITY).unwrap();
+        let ship = spawn();
+        let other = spawn();
+        let order = |target, level, steer| Movement {
+            flight: Some((
+                target,
+                PilotInput {
+                    level,
+                    steer,
+                    ..PilotInput::default()
+                },
+            )),
+            ..Movement::default()
+        };
+        let mut controls = Controls::default();
+        controls.record(boundary(1), order(ship, true, 0)).unwrap();
+        controls
+            .record(boundary(1), order(ship, false, 31))
+            .unwrap();
+        controls
+            .record(boundary(2), order(ship, false, 31))
+            .unwrap();
+        controls.record(boundary(3), order(ship, true, 0)).unwrap();
+        controls
+            .record(boundary(3), order(other, false, 7))
+            .unwrap();
+        assert_eq!(controls.consume(1), Some(order(ship, true, 31)));
+        assert_eq!(controls.consume(2), Some(order(ship, false, 31)));
+        assert_eq!(controls.consume(3), Some(order(other, false, 7)));
     }
 
     #[test]

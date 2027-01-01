@@ -208,9 +208,14 @@ impl PhysicsPipeline {
         events: &dyn crate::solver::kernel::pipeline::EventHandler,
     ) -> bool {
         self.refresh(state, hooks, events, None);
-        self.build_islands_and_solve_velocity_constraints(state, None);
-        Self::publish_forces(state, events, None);
-        let swept = self.staged_solver.post_solve_ccd_active;
+        #[cfg(not(feature = "avbd"))]
+        let swept = {
+            self.build_islands_and_solve_velocity_constraints(state, None);
+            Self::publish_forces(state, events, None);
+            self.staged_solver.post_solve_ccd_active
+        };
+        #[cfg(feature = "avbd")]
+        let swept = self.solve_test_kick(state, events);
         if swept {
             self.join_deferred_bvh_optimize(&mut state.broad_phase);
             state.ccd_solver.solve_continuous(
@@ -224,6 +229,54 @@ impl PhysicsPipeline {
             );
         }
         self.commit_drift(state);
+        swept
+    }
+
+    #[cfg(all(test, feature = "avbd"))]
+    fn solve_test_kick(&mut self, state: &mut State, events: &dyn EventHandler) -> bool {
+        use crate::solver::kernel::dynamics::ccd::ccd_solver::{Drift, Window};
+
+        let dt = state.integration_parameters.dt;
+        let window = Window {
+            time: 0.,
+            external_dt: dt,
+            drift_dt: dt,
+        };
+        let mut pass = SolvedPass::new(Phase::Kick, window);
+        self.solve_pass(state, &SolveSelection::kick(), &mut pass);
+        Self::publish_forces(state, events, Some(&pass));
+
+        // 内核测试允许稀疏槽位，不能用生产时钟的连续槽号索引轨迹。
+        let mut swept = false;
+        for body in state.islands.active_bodies() {
+            let rb = state.bodies.index_mut_internal(body);
+            if rb.body_type == RigidBodyType::KinematicPositionBased {
+                continue;
+            }
+            let velocity = if rb.is_dynamic() {
+                rb.ccd_vels
+            } else {
+                rb.vels
+            };
+            let path = Drift {
+                body,
+                time: window.time,
+                pose: rb.pos.position,
+                local_com: rb.local_center_of_mass(),
+                linear: velocity.linvel,
+                angular: velocity.angvel,
+            };
+            rb.pos.next_position = path.at(dt);
+            rb.ccd.ccd_active = rb.is_dynamic()
+                && rb.ccd.is_moving_fast_with_next_position(
+                    dt,
+                    &velocity,
+                    &rb.pos,
+                    path.local_com,
+                    rb.mprops.max_extent(),
+                );
+            swept |= rb.ccd.ccd_active;
+        }
         swept
     }
 

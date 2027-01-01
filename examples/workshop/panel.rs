@@ -133,6 +133,9 @@ impl Program for Panel {
             return space().into();
         };
         let art = &self.art;
+        if s.navigation.is_some_and(|nav| nav.cinematic) {
+            return space().into();
+        }
         if let Some(menu) = s.rotor_menu {
             return motor::view(menu, art, self.size.width);
         }
@@ -310,7 +313,7 @@ impl Workshop {
             return Ok(());
         }
         for action in std::mem::take(&mut ui.program.commands) {
-            if self.captured || self.stopped() {
+            if self.captured || self.stopped() || self.traveling() {
                 break;
             }
             if self.rotor_menu.is_some() {
@@ -378,6 +381,7 @@ fn plane_name(mode: Plane, axis: Option<usize>) -> &'static str {
 
 #[derive(PartialEq)]
 pub(super) struct State {
+    pub(super) navigation: Option<voyage::Display>,
     rotor_menu: Option<rotor::Settings>,
     pub(super) rotor_target: Option<crate::logic::RotorState>,
     tool: Tool,
@@ -478,6 +482,7 @@ impl State {
                 })
         };
         Self {
+            navigation: h.navigation(),
             rotor_menu: h.rotor_menu,
             rotor_target: None,
             tool: b.tool,

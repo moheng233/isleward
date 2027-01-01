@@ -263,6 +263,12 @@ impl<S> Realtime<S> {
                 let report = world.step_commands(commands.drain(..))?;
                 let snapshot = project(&world)?;
                 let mut slot = output.lock().unwrap();
+                if world.physics.last_travel_tick == Some(report.tick) {
+                    // 到达回执发布前排队的输入仍然来自出发地视角。
+                    let mut pending = inputs.lock().unwrap();
+                    pending.movement.clear();
+                    pending.tractor.clear();
+                }
                 let mut receipts = slot
                     .as_mut()
                     .map(|old| std::mem::take(&mut old.receipts))

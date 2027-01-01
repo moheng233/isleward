@@ -23,7 +23,9 @@ mod split;
 #[cfg(test)]
 mod tests;
 pub(super) mod tractor;
+mod travel;
 pub(super) use scene::Projection;
+pub use travel::{GATE_RADIUS, standing_on_gate};
 
 #[derive(Default)]
 pub(super) struct Physics {
@@ -37,6 +39,8 @@ pub(super) struct Physics {
     small_steps: Box<SmallSteps>,
     input: WorkshopControl,
     workshop: Option<movement::Movement>,
+    pub(super) workshop_gates: BTreeMap<SpatialId, DVec3>,
+    pub(super) last_travel_tick: Option<u64>,
     balanced: bool,
     pub(super) contact_debug: debug::Sampling,
     pub(super) contact_frame: Option<Arc<super::debug::ContactFrame>>,

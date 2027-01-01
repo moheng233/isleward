@@ -2,8 +2,6 @@ use super::*;
 use crate::DT;
 use crate::geometry::{boundary::View, patch::continuous_footing};
 
-const FLY_SPEED: f64 = 3.5;
-const FAST_FLY_SPEED: f64 = 10.;
 const WORKSHOP_JUMP_SPEED: f64 = 4.7;
 const WORKSHOP_AIR_FORCE: f64 = 0.3;
 const BLOCKED_NOTICE: u8 = 90;
@@ -13,6 +11,11 @@ pub struct WorkshopControl {
     pub movement: Control,
     pub jump_held: bool,
     pub descend: bool,
+}
+
+impl WorkshopControl {
+    pub const FLY_SPEED: f64 = 3.5;
+    pub const FAST_FLY_SPEED: f64 = 10.;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,9 +67,9 @@ impl Character {
             .with_z(vertical)
             .clamp_length_max(1.);
         let speed = if input.movement.run {
-            FAST_FLY_SPEED
+            WorkshopControl::FAST_FLY_SPEED
         } else {
-            FLY_SPEED
+            WorkshopControl::FLY_SPEED
         };
         let notice = self.flight.map_or(0, |f| f.blocked.saturating_sub(1));
         self.flight = Some(Flight {

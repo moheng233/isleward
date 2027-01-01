@@ -29,6 +29,21 @@ pub(super) fn shortcuts(b: &State) -> &'static [Hint] {
             SCROLL,
             RELEASE,
         ],
+        Tool::Hand if b.navigation.is_some_and(|n| n.aiming.is_some()) => &[
+            ("右键", "瞄准航标传送"),
+            ("F", "标记航标"),
+            ("双击空格", "飞行"),
+            SCROLL,
+            RELEASE,
+        ],
+        Tool::Hand if b.navigation.is_some() => &[
+            ("", "站上圆台传送"),
+            ("双击空格", "飞行"),
+            ("空格", "跳跃"),
+            ("T", "种树或移除"),
+            SCROLL,
+            RELEASE,
+        ],
         Tool::Hand if b.player => &[
             ("空格", "跳跃"),
             ("双击空格", "飞行"),
@@ -217,15 +232,68 @@ fn brand<'a>(s: &State) -> View<'a> {
     } else {
         "自由相机"
     };
+    let name = match s.navigation {
+        None => "体素工坊",
+        Some(nav) => nav.current.map_or("工坊空域", |i| platforms::SITES[i].name),
+    };
     let mut bar = row![
         Icon::Island.draw(22., MINT),
-        label("体素工坊", 18., WHITE),
+        label(name, 18., WHITE),
         tag(mode, MINT)
     ]
     .align_y(Center)
     .spacing(12);
     if s.active != 0 {
         bar = bar.push(tag(format!("施工中  {}", s.active), AMBER));
+    }
+    if let Some(nav) = s.navigation {
+        if nav.on_pad {
+            bar = bar.push(tag(
+                if s.tool == Tool::Hand {
+                    "传送台"
+                } else {
+                    "空手传送"
+                },
+                BEAM,
+            ));
+        }
+        let mut info = column![bar].spacing(9);
+        if let Some(b) = nav.bearing {
+            let direction = if b.turn.abs() < 5. {
+                "正前方".to_string()
+            } else if b.turn < 0. {
+                format!("左转 {:.0}°", -b.turn)
+            } else {
+                format!("右转 {:.0}°", b.turn)
+            };
+            let climb = if b.climb.abs() < 1. {
+                "同高度".to_string()
+            } else if b.climb > 0. {
+                format!("上升 {:.0} m", b.climb)
+            } else {
+                format!("下降 {:.0} m", -b.climb)
+            };
+            info = info
+                .push(
+                    row![
+                        Icon::Target.draw(18., BEAM),
+                        label(platforms::SITES[b.target].name, 16., BEAM),
+                        label(format!("{:.0} m", b.meters), 16., WHITE),
+                        label(direction, 15., WHITE),
+                        label(climb, 15., WHITE),
+                    ]
+                    .spacing(10)
+                    .align_y(Center),
+                )
+                .push(hint("Backspace", "取消标记"));
+        } else if let Some(hint) = nav.hint {
+            info = info.push(label(hint, 14., MUTED));
+        }
+        return container(info)
+            .padding([10, 14])
+            .max_width(372)
+            .style(surface)
+            .into();
     }
     container(bar).padding([10, 14]).style(surface).into()
 }
@@ -534,6 +602,7 @@ fn aim<'a>(s: &State) -> View<'a> {
             Some((if blocked.is_some() { CORAL } else { MINT }, true)),
             None,
         ),
+        _ if s.navigation.and_then(|n| n.aiming?.target).is_some() => (Some((AMBER, false)), None),
         _ => (None, None),
     };
     Reticle {
@@ -608,6 +677,31 @@ pub(super) fn view<'a>(
     }
     bottom = bottom.push(gear(s, art));
     let mut layers = stack![space().width(Fill).height(Fill)];
+    if let Some(aiming) = s.navigation.and_then(|n| n.aiming) {
+        for (i, anchor) in aiming.anchors.iter().enumerate() {
+            let Some([u, v]) = anchor else { continue };
+            let selected = aiming.target == Some(i);
+            let title = platforms::SITES[i].name;
+            let width = title.chars().count() as f32 * 15. + 22.;
+            let x = u * size.width - width * 0.5;
+            let y = v * size.height - 58.;
+            if x < 0. || x + width > size.width || y < 0. {
+                continue;
+            }
+            let (fg, bg, edge) = if selected {
+                (DARK, AMBER, WHITE)
+            } else {
+                (WHITE, INK, MINT)
+            };
+            let caption = container(label(title, 15., fg))
+                .width(width)
+                .height(26)
+                .align_x(Center)
+                .align_y(Center)
+                .style(move |_| box_style(bg, edge, 6.));
+            layers = layers.push(container(caption).padding(iced::Padding::ZERO.left(x).top(y)));
+        }
+    }
     if s.captured {
         layers = layers.push(aim(s));
     }

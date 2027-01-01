@@ -9,9 +9,14 @@ use isleward_render::{
 };
 use std::collections::VecDeque;
 
+pub(super) enum Submitted {
+    Travel,
+    Edit(Option<&'static str>),
+}
+
 #[derive(Default)]
 pub(super) struct Feedback {
-    submitted: VecDeque<Option<&'static str>>,
+    submitted: VecDeque<Submitted>,
     pending: Vec<TransactionId>,
 }
 
@@ -23,10 +28,15 @@ impl Feedback {
     ) -> Result<bool, String> {
         let command = command.into();
         let message = match command {
-            Command::Weld(_) => Some("正在焊接"),
-            Command::Object(crate::logic::ObjectCommand::Copy { .. }) => Some("已放置副本"),
-            Command::Object(crate::logic::ObjectCommand::Delete { .. }) => Some("已删除整个结构"),
-            _ => None,
+            Command::Travel { .. } => Submitted::Travel,
+            Command::Weld(_) => Submitted::Edit(Some("正在焊接")),
+            Command::Object(crate::logic::ObjectCommand::Copy { .. }) => {
+                Submitted::Edit(Some("已放置副本"))
+            }
+            Command::Object(crate::logic::ObjectCommand::Delete { .. }) => {
+                Submitted::Edit(Some("已删除整个结构"))
+            }
+            _ => Submitted::Edit(None),
         };
         let queued = live.submit(command)?;
         if queued {
@@ -35,9 +45,9 @@ impl Feedback {
         Ok(queued)
     }
 
-    pub fn receive(&mut self, id: Option<TransactionId>) -> Option<&'static str> {
+    pub fn receive(&mut self, id: Option<TransactionId>) -> Submitted {
         let message = self.submitted.pop_front().expect("receipt without command");
-        if message.is_some() {
+        if matches!(message, Submitted::Edit(Some(_))) {
             self.pending.extend(id);
         }
         message

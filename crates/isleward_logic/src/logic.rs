@@ -34,6 +34,7 @@ pub use physics::mechanisms;
 pub use physics::objects::{ObjectCommand, ObjectCopy};
 pub use physics::rotor::{RotorCommand, RotorState};
 pub use physics::tractor::{Grip, TractorInput};
+pub use physics::{GATE_RADIUS, standing_on_gate};
 use physics::{Physics, Rigid};
 use state::{CheckQueue, PartState};
 pub use state::{Health, HealthCheck, PartRef, StateCounts};
@@ -150,6 +151,7 @@ pub enum Command {
     Rotor(RotorCommand),
     Object(ObjectCommand),
     Weld(weld::WeldCommand),
+    Travel { from: SpatialId, to: SpatialId },
     Cancel(TransactionId),
 }
 
@@ -467,6 +469,7 @@ impl LogicWorld {
         entity.schedule(&mut self.editing, id, None);
         entity.simulation.parts.detach_all(id, &mut self.checks);
         self.physics.tractor.forget(id);
+        self.physics.workshop_gates.remove(&id);
         self.physics.publish(id, None);
         true
     }
@@ -517,6 +520,7 @@ impl LogicWorld {
             Command::Rotor(c) => return self.physics.control_rotor(*c),
             Command::Object(c) => return self.accept_object(*c),
             Command::Weld(c) => return self.accept_weld(*c),
+            Command::Travel { from, to } => return self.accept_travel(*from, *to),
             Command::Cancel(id) => self
                 .entities
                 .iter()
@@ -551,7 +555,9 @@ impl LogicWorld {
         let cancelling = matches!(&command, Command::Cancel(_));
         let mut release = None;
         let count = match command {
-            Command::Weld(_) | Command::Object(_) | Command::Rotor(_) => unreachable!(),
+            Command::Weld(_) | Command::Object(_) | Command::Rotor(_) | Command::Travel { .. } => {
+                unreachable!()
+            }
             Command::Brush(c) => agenda.request(
                 &entity.config,
                 self.next_tick,

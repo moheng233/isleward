@@ -384,6 +384,19 @@ fn axis(v: [i8; 3]) -> IVec3 {
     IVec3::from_array(v.map(i32::from))
 }
 
+pub(super) fn floor_voxel(model: &ModelVersion, feet: DVec3) -> Option<IVec3> {
+    let point = feet * CELLS_PER_METER;
+    let cell = point.floor().as_ivec3();
+    if point.z.fract() != 0. || cell.as_dvec3() != point.floor() {
+        return None;
+    }
+    let below = cell.checked_sub(IVec3::Z)?;
+    let symbol = model.symbol_at(below);
+    let local = point - below.as_dvec3();
+    let (t, _) = surface(symbol.state(), local, DVec3::NEG_Z, 0., 1.)?;
+    (t == 0.).then_some(below)
+}
+
 // The inner corner is a union, not an intersection of half spaces.
 fn surface(state: StateId, p: DVec3, v: DVec3, lo: f64, hi: f64) -> Option<(f64, IVec3)> {
     let shape = state.geometry();

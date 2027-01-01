@@ -4,6 +4,7 @@ use bootstarp_render::{GraphicsOptions, OffscreenDevice};
 use capture::{CaptureTarget, FORMAT, FrameReadbacks, HEIGHT, WIDTH};
 mod cabin;
 mod gravity_check;
+mod platforms_check;
 mod rotor_check;
 mod weld_check;
 
@@ -444,6 +445,8 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
 }
 
 pub(super) enum Capture {
+    Platforms,
+    Travel,
     Forest,
     Rotor,
     Gravity,
@@ -548,7 +551,10 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         h.finish_profile(d, q);
         return reads.finish_sync(d).map_err(|e| capture_error(&e));
     }
-    let mut h = if matches!(
+    let mut h = if matches!(mode, Capture::Platforms | Capture::Travel) {
+        let planted = platforms::load().map_err(BootError::Config)?;
+        Workshop::offscreen(d, FORMAT, WIDTH, HEIGHT, aa, Some(planted))
+    } else if matches!(
         mode,
         Capture::Gravity | Capture::Weld | Capture::Inspector | Capture::Rotor
     ) {
@@ -597,6 +603,8 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     };
     if !matches!(mode, Capture::Brush) {
         match mode {
+            Capture::Platforms => platforms_check::replay(&mut h, draw)?,
+            Capture::Travel => platforms_check::travel(&mut h, draw)?,
             Capture::Gravity => gravity_check::replay(&mut h, draw)?,
             Capture::Rotor => rotor_check::replay(&mut h, draw)?,
             Capture::Inspector => inspector::check::replay(&mut h, draw)?,

@@ -16,6 +16,7 @@ pub(super) struct Planted {
     pub world: LogicWorld,
     pub id: SpatialId,
     pub trees: Oaks,
+    pub gates: Option<super::platforms::Gates>,
 }
 
 pub(super) struct Oaks {
@@ -80,6 +81,7 @@ impl Planted {
             world,
             id,
             trees: Oaks { kind, close_up },
+            gates: None,
         })
     }
 }

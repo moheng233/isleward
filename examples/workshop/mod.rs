@@ -45,11 +45,13 @@ mod overlay;
 mod panel;
 mod performance;
 mod physics_replay;
+mod platforms;
 mod rotor;
 mod tree;
+mod voyage;
 mod weld;
 
-const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--mechanisms | --capture-mechanisms NEW_DIRECTORY | --capture-rotor NEW_DIRECTORY | --tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--capture-platforms NEW_DIRECTORY | --capture-travel NEW_DIRECTORY | --mechanisms | --capture-mechanisms NEW_DIRECTORY | --capture-rotor NEW_DIRECTORY | --tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; stand on a pad and right-click a highlighted gate with empty hands; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
 
 enum Mode {
     WindowCheck,
@@ -128,6 +130,8 @@ fn parse_args(
             continue;
         }
         let capture = match name {
+            "--capture-platforms" => audit::Capture::Platforms,
+            "--capture-travel" => audit::Capture::Travel,
             "--capture-forest" => audit::Capture::Forest,
             "--capture-rotor" => audit::Capture::Rotor,
             "--capture-gravity" => audit::Capture::Gravity,
@@ -173,7 +177,8 @@ pub fn run() -> GameResult {
             }
             planted
         }
-        None | Some(Mode::WindowCheck) => {
+        None => platforms::load().map_err(BootError::Config)?,
+        Some(Mode::WindowCheck) => {
             tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?
         }
     };
@@ -276,6 +281,7 @@ enum Driver {
 
 struct Workshop {
     trees: Option<tree::Oaks>,
+    voyage: Option<voyage::Voyage>,
     catalog: Option<fittings::Catalog>,
     parts: fittings::PartTool,
     part_press: Option<build::PartPress>,
@@ -353,6 +359,10 @@ impl Workshop {
     ) -> Self {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
+        let voyage = planted
+            .as_ref()
+            .and_then(|(p, _)| p.gates)
+            .map(voyage::Voyage::new);
         let (mut world, id, trees, catalog) = if let Some((planted, catalog)) = planted {
             (
                 planted.world,
@@ -368,7 +378,7 @@ impl Workshop {
             (world, id, None, None)
         };
         let debug_camera = trees.as_ref().is_some_and(|trees| trees.close_up.is_some());
-        if live {
+        if live && voyage.is_none() {
             initialize_live_physics(&mut world).expect("valid workshop physics");
             if !debug_camera {
                 gravity::practice_crate(&mut world).expect("clear deck for practice crate");
@@ -385,6 +395,7 @@ impl Workshop {
         };
         let mut host = Self {
             trees,
+            voyage,
             catalog,
             parts: fittings::PartTool::default(),
             part_press: None,
@@ -421,6 +432,21 @@ impl Workshop {
     }
     fn home(&mut self) {
         self.cancel_build();
+        if let Some(nav) = &self.voyage {
+            let player = self.deck().player.unwrap();
+            let index = if self.debug_camera {
+                platforms::HOME
+            } else {
+                nav.location(player.feet).unwrap_or(platforms::HOME)
+            };
+            let eye = if self.debug_camera {
+                platforms::SITES[index].feet() + DVec3::Z * 1.62
+            } else {
+                player.eye()
+            };
+            platforms::SITES[index].arrive(&mut self.camera, eye);
+            return;
+        }
         if let Some(config) = self.trees.as_ref().and_then(|trees| trees.close_up) {
             tree::Oaks::frame(config, &mut self.camera);
             return;
@@ -445,7 +471,7 @@ impl Workshop {
     }
 
     fn press_key(&mut self, ctx: &Context, key: KeyCode, repeat: bool) -> GameResult {
-        if self.rotor_key(key, repeat)? {
+        if self.navigation_key(key, repeat)? || self.rotor_key(key, repeat)? {
             return Ok(());
         }
         if repeat
@@ -573,7 +599,15 @@ impl Workshop {
                 self.cancel_build();
                 self.release_control()?;
                 self.debug_camera = true;
+                let offset = if self.voyage.is_some() {
+                    platforms::SITES[platforms::CAMP].origin.as_dvec3()
+                        - forest::CENTER.as_dvec3() / 8.
+                } else {
+                    DVec3::ZERO
+                };
+                self.camera.position -= offset;
                 forest::visit(&mut self.camera);
+                self.camera.position += offset;
             }
             KeyCode::KeyT
                 if self.captured
@@ -692,6 +726,7 @@ impl Workshop {
         self.library = None;
         self.inspector.settings = false;
         self.rotor_menu = None;
+        self.stop_travel();
         self.pending_rotor = None;
         if let Some(states) = last {
             self.install(states)?;
@@ -839,6 +874,11 @@ impl Workshop {
         }
         self.inspector.reconcile(&self.states, &states);
         self.states = states;
+        if let Some(nav) = &mut self.voyage
+            && let Some(player) = self.states[0].player
+        {
+            nav.update(player.feet);
+        }
         Ok(())
     }
 
@@ -1075,7 +1115,10 @@ impl Workshop {
             (previews, grid, part, state)
         };
         let reading = self.meter.as_ref().map(|m| m.reading);
-        let inspection = self.inspection(scene);
+        let mut inspection = self.inspection(scene);
+        if let (Some(nav), Some(display)) = (&self.voyage, state.navigation) {
+            nav.illuminate(display, &mut inspection.draw, &self.camera, self.tick);
+        }
         let overlays = OverlayFrame {
             grid,
             previews: &previews,
@@ -1163,26 +1206,15 @@ fn flight_velocity(yaw: f64, down: impl Fn(KeyCode) -> bool) -> DVec3 {
         + right * axis(down(KeyD), down(KeyA))
         + DVec3::Z * axis(down(Space), down(ControlLeft) || down(ControlRight));
     let speed = if down(ShiftLeft) || down(ShiftRight) {
-        10.
+        WorkshopControl::FAST_FLY_SPEED
     } else {
-        3.5
+        WorkshopControl::FLY_SPEED
     };
     direction.normalize_or_zero() * speed
 }
 
-impl EventHandler for Workshop {
-    fn input_layer(&mut self) -> Option<&mut dyn InputLayer> {
-        Some(self)
-    }
-    fn quit_event(&mut self, ctx: &mut Context) -> GameResult<bool> {
-        self.finish_profile(&ctx.gfx.device, &ctx.gfx.queue);
-        Ok(false)
-    }
-    fn update(&mut self, ctx: &mut Context) -> GameResult {
-        self.apply_ui()?;
-        if self.stopped() {
-            return Ok(());
-        }
+impl Workshop {
+    fn poll_live(&mut self) -> GameResult {
         let publication = match &mut self.driver {
             Driver::Live(live) => match live.poll() {
                 Ok(publication) => publication,
@@ -1194,6 +1226,13 @@ impl EventHandler for Workshop {
             self.install(publication.snapshot)?;
             for receipt in publication.receipts {
                 let feedback = self.weld_feedback.receive(receipt.transaction);
+                let feedback = match feedback {
+                    weld::Submitted::Travel => {
+                        self.travel_result(receipt.accepted);
+                        continue;
+                    }
+                    weld::Submitted::Edit(message) => message,
+                };
                 match (receipt.accepted, feedback) {
                     (Ok(_), Some(message)) => {
                         self.notice = Some((receipt.tick + Action::Place.duration(), message))
@@ -1209,6 +1248,30 @@ impl EventHandler for Workshop {
             if let Some(text) = self.weld_feedback.settle(&publication.outcomes) {
                 self.notice = Some((self.tick + 80, text));
             }
+        }
+        Ok(())
+    }
+}
+
+impl EventHandler for Workshop {
+    fn input_layer(&mut self) -> Option<&mut dyn InputLayer> {
+        Some(self)
+    }
+    fn quit_event(&mut self, ctx: &mut Context) -> GameResult<bool> {
+        self.finish_profile(&ctx.gfx.device, &ctx.gfx.queue);
+        Ok(false)
+    }
+    fn update(&mut self, ctx: &mut Context) -> GameResult {
+        self.apply_ui()?;
+        if !self.stopped() {
+            self.poll_live()?;
+        }
+        if self.stopped() {
+            return Ok(());
+        }
+        if self.traveling() {
+            self.advance_travel(ctx.time.delta.as_secs_f64().min(0.1));
+            return Ok(());
         }
         let control = self.player_control(ctx);
         if let Driver::Live(live) = &self.driver {
@@ -1281,7 +1344,11 @@ impl EventHandler for Workshop {
         _: f32,
         _: f32,
     ) -> GameResult {
-        if self.inspector.settings || self.library.is_some() || self.rotor_menu.is_some() {
+        if self.inspector.settings
+            || self.library.is_some()
+            || self.rotor_menu.is_some()
+            || self.traveling()
+        {
             return Ok(());
         }
         if self.captured && button == MouseButton::Middle {
@@ -1291,6 +1358,8 @@ impl EventHandler for Workshop {
             self.notice = Some((self.tick + 45, "已取消选区"));
         } else if button == MouseButton::Left && !self.captured {
             self.grab(true)?;
+        } else if self.captured && button == MouseButton::Right && self.brush.tool == Tool::Hand {
+            self.launch_travel()?;
         } else if self.captured && self.brush.tool == Tool::Weld {
             match button {
                 MouseButton::Right => self.select_weld()?,
@@ -1319,7 +1388,7 @@ impl EventHandler for Workshop {
         _: f32,
         _: f32,
     ) -> GameResult {
-        if self.captured && button == MouseButton::Right {
+        if self.captured && !self.traveling() && button == MouseButton::Right {
             if self.brush.tool == Tool::Gravity {
                 self.drop_held()?;
             } else if self.part_pressed() {
@@ -1331,7 +1400,7 @@ impl EventHandler for Workshop {
         Ok(())
     }
     fn raw_mouse_motion_event(&mut self, ctx: &mut Context, dx: f64, dy: f64) -> GameResult {
-        if self.captured && dx.is_finite() && dy.is_finite() {
+        if self.captured && !self.traveling() && dx.is_finite() && dy.is_finite() {
             if (self.held.is_some() || self.replica.is_some())
                 && ctx.keyboard.is_key_down(KeyCode::KeyR)
             {
@@ -1345,7 +1414,7 @@ impl EventHandler for Workshop {
         Ok(())
     }
     fn mouse_wheel_event(&mut self, ctx: &mut Context, _: f32, y: f32) -> GameResult {
-        if !self.captured || self.part_pressed() || !y.is_finite() || y == 0. {
+        if !self.captured || self.traveling() || self.part_pressed() || !y.is_finite() || y == 0. {
             return Ok(());
         }
         let manipulating = self.held.is_some() || self.replica.is_some();
@@ -1403,6 +1472,8 @@ mod tests {
 
         for flag in [
             "--capture-dir",
+            "--capture-platforms",
+            "--capture-travel",
             "--capture-rotor",
             "--capture-gravity",
             "--capture-weld",
@@ -1419,6 +1490,8 @@ mod tests {
             assert!(matches!(
                 (flag, capture),
                 ("--capture-dir", audit::Capture::Brush)
+                    | ("--capture-platforms", audit::Capture::Platforms)
+                    | ("--capture-travel", audit::Capture::Travel)
                     | ("--capture-rotor", audit::Capture::Rotor)
                     | ("--capture-gravity", audit::Capture::Gravity)
                     | ("--capture-weld", audit::Capture::Weld)

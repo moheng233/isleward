@@ -32,6 +32,7 @@ for path in (
     *sorted((root / "examples/workshop/pvs").glob("*.rs")),
     "examples/workshop/mechanisms.rs", "examples/workshop/mechanisms/display.rs",
     "examples/workshop/pvs.rs", "examples/workshop/rotor.rs",
+    "examples/workshop/platforms.rs", "examples/workshop/voyage.rs",
     "crates/isleward_logic/src/logic/physics/rotor.rs", "crates/isleward_logic/src/logic/physics.rs",
     "examples/workshop/mod.rs", "examples/workshop/build.rs", "examples/workshop/panel.rs", "examples/workshop/forest.rs",
     "examples/workshop/fittings.rs", "examples/workshop/overlay.rs", "examples/workshop/gravity.rs",

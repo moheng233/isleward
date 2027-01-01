@@ -133,7 +133,11 @@ impl Script {
             let (id, action, count) = match c {
                 Command::Brush(c) => (c.target, c.action, c.cells.len()),
                 Command::Structure(c) => (c.target, c.action, c.install.len()),
-                Command::Weld(_) | Command::Cancel(_) | Command::Rotor(_) | Command::Object(_) => {
+                Command::Weld(_)
+                | Command::Cancel(_)
+                | Command::Rotor(_)
+                | Command::Object(_)
+                | Command::Travel { .. } => {
                     unreachable!("物理基准只发送笔刷与结构事务")
                 }
             };

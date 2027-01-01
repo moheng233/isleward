@@ -25,6 +25,8 @@ fn embedded_font_rasterizes_the_hud_without_fallback() {
         include_str!("../mod.rs"),
         include_str!("../build.rs"),
         include_str!("../panel.rs"),
+        include_str!("../platforms.rs"),
+        include_str!("../voyage.rs"),
         include_str!("library.rs"),
         include_str!("hud.rs"),
         include_str!("style.rs"),
@@ -68,6 +70,9 @@ fn shaped_labels_fit_their_panels() {
     let mut text = text_engine::text();
     text.set_scale(1.);
     assert_eq!(text.line(16., "体素工坊").width, 64.);
+    for site in platforms::SITES {
+        assert!(text.line(14., site.task).width <= 344., "{}", site.task);
+    }
     for base in Face::ALL {
         for spin in Spin::ALL {
             let label = pose_name(Orientation { base, spin });
@@ -103,6 +108,7 @@ fn part_library_keeps_existing_slots_and_adds_the_rotor_once() {
 
 fn state(menu: bool) -> State {
     State {
+        navigation: None,
         rotor_menu: None,
         rotor_target: None,
         equipped: BuildItem::Voxel,

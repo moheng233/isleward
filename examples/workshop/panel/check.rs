@@ -69,6 +69,18 @@ impl Workshop {
         self.control_button(MouseButton::Right, ElementState::Pressed);
         self.control_button(MouseButton::Right, ElementState::Released);
         draw(self, "13-oak-reset")?;
+        for kind in [
+            Kind::Console,
+            Kind::Seat,
+            Kind::Locker,
+            Kind::Workbench,
+            Kind::Helm,
+        ] {
+            let choice = Choice::Part(kind);
+            self.point_control(choice.id());
+            assert_eq!(self.panel.as_ref().unwrap().program.focus, Some(choice));
+        }
+        draw(self, "14-helm")?;
         assert!(self.panel.as_ref().unwrap().program.commands.is_empty());
         assert!((self.brush.item, self.parts) == equipped);
         Ok(())

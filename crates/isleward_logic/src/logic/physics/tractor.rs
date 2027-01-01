@@ -311,7 +311,7 @@ impl Actions {
         body.sleeping = false;
         body.linear = DVec3::ZERO;
         body.angular = DVec3::ZERO;
-        if world.physics.rotors.axes.is_empty() {
+        if world.physics.rotors.is_empty() {
             body.gravity = if locked {
                 DVec3::ZERO
             } else {

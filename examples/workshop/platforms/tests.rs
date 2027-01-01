@@ -1,7 +1,12 @@
 use super::*;
 use crate::logic::{Command, Control, EditCommand, WorkshopControl};
 
-fn teleport(world: &mut LogicWorld, gates: &Gates, from: usize, to: usize) -> Result<(), String> {
+pub(super) fn teleport(
+    world: &mut LogicWorld,
+    gates: &Gates,
+    from: usize,
+    to: usize,
+) -> Result<(), String> {
     let report = world.step_commands([Command::Travel {
         from: gates[from],
         to: gates[to],

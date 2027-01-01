@@ -32,7 +32,8 @@ pub mod weld;
 
 pub use physics::mechanisms;
 pub use physics::objects::{ObjectCommand, ObjectCopy};
-pub use physics::rotor::{RotorCommand, RotorState};
+pub use physics::pilot::{HelmCommand, PilotInput, PilotState};
+pub use physics::rotor::{GangwayState, RotorCommand, RotorState};
 pub use physics::tractor::{Grip, TractorInput};
 pub use physics::{GATE_RADIUS, standing_on_gate};
 use physics::{Physics, Rigid};
@@ -101,6 +102,7 @@ impl SpatialEntity {
             family: self.family,
             family_size: physics.family_sizes.get(&self.family).copied().unwrap_or(1),
             player: physics.player,
+            pilot: physics.pilot_state(id),
             free_mass: body.filter(|b| !b.prescribed).map(|b| b.mass.kg),
             position_locked: rigid.is_some_and(|r| r.body.prescribed && !r.is_island()),
             grip: physics.tractor.grip(id, self.config.revision),
@@ -149,6 +151,7 @@ pub enum Command {
     Brush(EditCommand),
     Structure(StructureCommand),
     Rotor(RotorCommand),
+    Helm(HelmCommand),
     Object(ObjectCommand),
     Weld(weld::WeldCommand),
     Travel { from: SpatialId, to: SpatialId },
@@ -203,6 +206,7 @@ pub struct SpatialSnapshot {
     pub family: SpatialId,
     family_size: usize,
     pub player: Option<Character>,
+    pub pilot: Option<PilotState>,
     pub free_mass: Option<f64>,
     pub position_locked: bool,
     pub grip: Option<Grip>,
@@ -514,10 +518,17 @@ impl LogicWorld {
         mut command: Command,
         outcomes: &mut Vec<Outcome>,
     ) -> Result<Acceptance, String> {
+        if let Command::Helm(order) = command {
+            return self.accept_helm(order);
+        }
+        if self.physics.pilot.is_some() {
+            return Err("请先退出驾驶".into());
+        }
         let target = match &command {
             Command::Brush(c) => c.target,
             Command::Structure(c) => c.target,
             Command::Rotor(c) => return self.physics.control_rotor(*c),
+            Command::Helm(_) => unreachable!(),
             Command::Object(c) => return self.accept_object(*c),
             Command::Weld(c) => return self.accept_weld(*c),
             Command::Travel { from, to } => return self.accept_travel(*from, *to),
@@ -555,7 +566,11 @@ impl LogicWorld {
         let cancelling = matches!(&command, Command::Cancel(_));
         let mut release = None;
         let count = match command {
-            Command::Weld(_) | Command::Object(_) | Command::Rotor(_) | Command::Travel { .. } => {
+            Command::Weld(_)
+            | Command::Object(_)
+            | Command::Rotor(_)
+            | Command::Helm(_)
+            | Command::Travel { .. } => {
                 unreachable!()
             }
             Command::Brush(c) => agenda.request(

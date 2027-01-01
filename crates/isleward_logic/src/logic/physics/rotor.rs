@@ -15,12 +15,14 @@ use std::sync::LazyLock;
 use voxel::Shape;
 
 mod diagnostic;
+mod gangway;
 #[cfg(test)]
 mod recoil;
 #[cfg(test)]
 mod tests;
 
 use diagnostic::Stage;
+pub use gangway::GangwayState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RotorCommand {
@@ -49,15 +51,20 @@ pub struct RotorState {
 pub(in crate::logic) struct Rotors {
     pub(super) axes: BTreeMap<PartKey, RotorState>,
     pub(super) heads: BTreeMap<SpatialId, PartKey>,
+    gangways: BTreeMap<SpatialId, gangway::Gangway>,
 }
 
 impl Rotors {
+    pub(super) fn is_empty(&self) -> bool {
+        self.axes.is_empty() && self.gangways.is_empty()
+    }
+
     pub(super) fn is_head(&self, id: SpatialId) -> bool {
-        self.heads.contains_key(&id)
+        self.heads.contains_key(&id) || self.gangways.contains_key(&id)
     }
 
     pub(in crate::logic) fn connected(&self, id: SpatialId) -> bool {
-        self.is_head(id) || self.axes.values().any(|r| r.base == id)
+        self.is_head(id) || self.axes.values().any(|r| r.base == id) || self.gangway(id).is_some()
     }
 
     pub(super) fn insert(&mut self, base: SpatialId, key: PartKey, head: SpatialId) {
@@ -207,8 +214,13 @@ impl Shafts {
         bodies: &[TreeBody],
     ) -> Result<Option<PointResponse>, String> {
         let mut root = member;
-        while let Some(key) = rotors.heads.get(&root) {
-            root = rotors.axes[key].base;
+        while let Some(parent) = rotors
+            .heads
+            .get(&root)
+            .map(|key| rotors.axes[key].base)
+            .or_else(|| rotors.gangways.get(&root).map(|g| g.base))
+        {
+            root = parent;
         }
         // assemblies 按有序根创建，单独的动态体不在船表中。
         let ship = self
@@ -330,10 +342,19 @@ impl LogicWorld {
                 angle: r.angle,
                 speed: r.rpm * TAU / 60.,
             };
+            links.entry(r.base.local).or_insert_with(Vec::new).push((
+                joint,
+                state,
+                Some((parent, housing)),
+            ));
+        }
+        for g in rotors.gangways.values() {
+            let body = &bodies[slot(bodies, g.state.head.local)];
+            let (joint, state) = g.joint(body);
             links
-                .entry(r.base.local)
-                .or_insert_with(Vec::new)
-                .push((joint, state, parent, housing));
+                .entry(g.base.local)
+                .or_default()
+                .push((joint, state, None));
         }
         let mut result = Vec::new();
         for b in bodies {
@@ -354,10 +375,12 @@ impl LogicWorld {
             let mut housings = Vec::new();
             let mut parents = vec![b.id];
             while let Some(parent) = parents.pop() {
-                for (joint, state, tree, housing) in links.remove(&parent).into_iter().flatten() {
+                for (joint, state, interface) in links.remove(&parent).into_iter().flatten() {
                     parents.push(joint.link.id);
                     states.push((joint.link.id, state));
-                    housings.push((joint.link.id, tree, housing));
+                    if let Some((tree, housing)) = interface {
+                        housings.push((joint.link.id, tree, housing));
+                    }
                     joints.push(joint);
                 }
             }
@@ -403,7 +426,7 @@ impl LogicWorld {
     }
 
     pub(super) fn prepare_shafts(&mut self, bodies: &mut [TreeBody]) -> Result<(), String> {
-        if self.physics.rotors.axes.is_empty() {
+        if self.physics.rotors.is_empty() {
             self.physics.shafts.ships.clear();
         } else if self.physics.shafts.changed {
             let ships = self.assemblies(bodies).inspect_err(|e| {
@@ -445,6 +468,12 @@ impl Physics {
                     },
                 )
             })
+            .chain(
+                self.rotors
+                    .gangways
+                    .values()
+                    .map(|g| (g.state.head.local, g.drive(self.player))),
+            )
             .collect();
         self.shafts
             .project(bodies, true)
@@ -479,10 +508,15 @@ impl Physics {
         self.shafts.copy_motion(bodies);
         let rotors = Arc::make_mut(&mut self.rotors);
         for a in step.axes {
-            let key = rotors.heads[&SpatialId {
+            let member = SpatialId {
                 scope,
                 local: a.member.id,
-            }];
+            };
+            if let Some(g) = rotors.gangways.get_mut(&member) {
+                g.observe(a.state, self.player);
+                continue;
+            }
+            let key = rotors.heads[&member];
             let axis = rotors.axes.get_mut(&key).unwrap();
             axis.angle = a.state.angle;
             axis.rpm = a.state.speed * 60. / TAU;
@@ -511,7 +545,12 @@ impl Physics {
         self.shafts.copy_motion(bodies);
         let rotors = Arc::make_mut(&mut self.rotors);
         for (local, state) in self.shafts.ships.iter().flat_map(Ship::states) {
-            let key = rotors.heads[&SpatialId { scope, local }];
+            let member = SpatialId { scope, local };
+            if let Some(g) = rotors.gangways.get_mut(&member) {
+                g.state.speed = state.speed;
+                continue;
+            }
+            let key = rotors.heads[&member];
             rotors.axes.get_mut(&key).unwrap().rpm = state.speed * 60. / TAU;
         }
         Ok(())

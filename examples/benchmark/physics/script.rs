@@ -136,6 +136,7 @@ impl Script {
                 Command::Weld(_)
                 | Command::Cancel(_)
                 | Command::Rotor(_)
+                | Command::Helm(_)
                 | Command::Object(_)
                 | Command::Travel { .. } => {
                     unreachable!("物理基准只发送笔刷与结构事务")

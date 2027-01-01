@@ -247,6 +247,7 @@ impl Replay<'_> {
             Command::Object(_)
             | Command::Weld(_)
             | Command::Rotor(_)
+            | Command::Helm(_)
             | Command::Travel { .. }
             | Command::Cancel(_) => {
                 return Err(format!("{name} 回放编辑步骤仅支持体素笔刷和部件安装"));

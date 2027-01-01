@@ -6,8 +6,10 @@ use crate::{
     logic::{StructureCommand, pick::HitTarget},
     part::{PartConfig, PartId, PartInstance, PartType, Placement, TreeConfig},
 };
-use isleward::scenes::fittings::{beacon, cargo, rotor, rotor_dial, rotor_preview};
-use isleward_render::PartIntent;
+use isleward::scenes::fittings::{
+    beacon, cargo, console, helm, locker, rotor, rotor_dial, rotor_preview, seat, workbench,
+};
+use isleward_render::{MeshLod, PartIntent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Kind {
@@ -16,10 +18,25 @@ pub(super) enum Kind {
     Beacon,
     Oak,
     Rotor,
+    Helm,
+    Console,
+    Seat,
+    Locker,
+    Workbench,
 }
 
 impl Kind {
-    pub const ALL: [Self; 4] = [Self::Cargo, Self::Beacon, Self::Oak, Self::Rotor];
+    pub const ALL: [Self; 9] = [
+        Self::Cargo,
+        Self::Beacon,
+        Self::Oak,
+        Self::Rotor,
+        Self::Helm,
+        Self::Console,
+        Self::Seat,
+        Self::Locker,
+        Self::Workbench,
+    ];
 
     fn native(self) -> PartType {
         PartType::native(match self {
@@ -27,6 +44,11 @@ impl Kind {
             Self::Beacon => PartId::Beacon,
             Self::Oak => PartId::Oak,
             Self::Rotor => PartId::Rotor,
+            Self::Helm => PartId::Helm,
+            Self::Console => PartId::Console,
+            Self::Seat => PartId::Seat,
+            Self::Locker => PartId::Locker,
+            Self::Workbench => PartId::Workbench,
         })
     }
 
@@ -36,6 +58,11 @@ impl Kind {
             Self::Beacon => "航标",
             Self::Oak => "橡树",
             Self::Rotor => "旋转轴",
+            Self::Helm => "驾驶台",
+            Self::Console => "侧控台",
+            Self::Seat => "座椅",
+            Self::Locker => "储物柜",
+            Self::Workbench => "工作台",
         }
     }
 
@@ -45,6 +72,11 @@ impl Kind {
             Self::Beacon => ("5 × 5 × 12 格", Some("贴面放置")),
             Self::Oak => ("仅限平整草地", None),
             Self::Rotor => ("4 × 4 × 2 格", Some("内置马达")),
+            Self::Helm => ("8 × 10 × 10 格", Some("贴面放置")),
+            Self::Console => ("4 × 13 × 10 格", Some("贴面放置")),
+            Self::Seat => ("5 × 7 × 10 格", Some("贴面放置")),
+            Self::Locker => ("4 × 5 × 14 格", Some("贴面放置")),
+            Self::Workbench => ("5 × 11 × 14 格", Some("贴面放置")),
         }
     }
 
@@ -70,6 +102,24 @@ impl Catalog {
     pub fn meshes(&self, scene: &mut RenderScene) -> Result<(), String> {
         for (kind, mesh) in [(Kind::Cargo, cargo()), (Kind::Beacon, beacon())] {
             scene.register_mesh(&self.kinds[kind as usize], &mesh.vertices, &mesh.indices)?;
+        }
+        for (kind, [detail, far]) in [
+            (Kind::Helm, helm()),
+            (Kind::Console, console()),
+            (Kind::Seat, seat()),
+            (Kind::Locker, locker()),
+            (Kind::Workbench, workbench()),
+        ] {
+            scene.register_mesh_lods(
+                &self.kinds[kind as usize],
+                &detail.vertices,
+                &detail.indices,
+                &[MeshLod {
+                    below_pixels: 54.,
+                    vertices: &far.vertices,
+                    indices: &far.indices,
+                }],
+            )?;
         }
         let seat = rotor();
         let dial = rotor_dial();

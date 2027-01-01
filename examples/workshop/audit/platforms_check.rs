@@ -111,6 +111,9 @@ pub(super) fn replay(
                 .eq(h.states.iter().map(|s| (s.id, s.structure_revision)))
         );
         draw(h, &format!("{:02}-site-{i}", step + 3))?;
+        if i == DOCK {
+            ship_check::replay(h, &mut draw)?;
+        }
         if i == platforms::DRIVE {
             assert!(h.rotor_key(KeyCode::KeyE, false)?);
             assert!(h.rotor_menu.is_some() && h.navigation().unwrap().aiming.is_none());

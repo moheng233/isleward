@@ -17,7 +17,6 @@ pub(super) struct Planted {
     pub id: SpatialId,
     pub trees: Oaks,
     pub gates: Option<super::platforms::Gates>,
-    pub initial_focus: Option<DVec3>,
 }
 
 pub(super) struct Oaks {
@@ -83,7 +82,6 @@ impl Planted {
             id,
             trees: Oaks { kind, close_up },
             gates: None,
-            initial_focus: None,
         })
     }
 }

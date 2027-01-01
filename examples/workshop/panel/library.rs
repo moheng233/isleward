@@ -5,6 +5,7 @@ use iced::{
 };
 
 pub(super) const MATERIAL_COLUMNS: usize = Form::ALL.len();
+const CABIN_START: usize = fittings::Kind::Helm as usize;
 
 fn neighbor(page: BuildItem, from: Choice, key: KeyCode) -> Choice {
     use Choice::*;
@@ -41,8 +42,17 @@ fn neighbor(page: BuildItem, from: Choice, key: KeyCode) -> Choice {
         }
         Part(kind) => {
             let list = fittings::Kind::ALL;
-            let i = list.iter().position(|&k| k == kind).unwrap();
-            Part(list[step(i, list.len())])
+            let i = kind as usize;
+            let (row, count, other) = if i < CABIN_START {
+                (0, CABIN_START, CABIN_START)
+            } else {
+                (CABIN_START, list.len() - CABIN_START, 0)
+            };
+            let next = match key {
+                ArrowUp | ArrowDown => other + nearest(i - row, count, list.len() - count),
+                _ => row + step(i - row, count),
+            };
+            Part(list[next])
         }
         Tab(_) if page == BuildItem::Voxel => Material(0),
         Tab(_) => Part(fittings::Kind::ALL[0]),
@@ -73,6 +83,22 @@ fn part_selection_wraps_through_the_rotor_in_both_directions() {
     assert_eq!(next(Rotor, KeyCode::ArrowRight), Choice::Part(Cargo));
     assert_eq!(next(Cargo, KeyCode::ArrowLeft), Choice::Part(Rotor));
     assert_eq!(next(Rotor, KeyCode::ArrowLeft), Choice::Part(Oak));
+}
+
+#[test]
+fn cabin_parts_are_reachable_by_keyboard() {
+    use fittings::Kind::{self, Cargo, Helm, Rotor, Workbench};
+    let mut cursor = Choice::Part(Cargo);
+    let mut step = |key| {
+        cursor = neighbor(BuildItem::Part, cursor, key);
+        cursor
+    };
+    assert_eq!(step(KeyCode::ArrowDown), Choice::Part(Helm));
+    assert_eq!(step(KeyCode::ArrowLeft), Choice::Part(Workbench));
+    for &kind in &Kind::ALL[CABIN_START..] {
+        assert_eq!(step(KeyCode::ArrowRight), Choice::Part(kind));
+    }
+    assert_eq!(step(KeyCode::ArrowUp), Choice::Part(Rotor));
 }
 
 impl Workshop {
@@ -266,24 +292,24 @@ fn materials<'a>(s: &State, art: &'a art::Art, over: Option<Choice>) -> View<'a>
 }
 
 fn parts<'a>(s: &State, art: &'a art::Art, over: Option<Choice>) -> View<'a> {
-    let mut cards = row![].spacing(10);
-    for k in fittings::Kind::ALL {
-        let selected = s.equipped == BuildItem::Part && Some(k) == s.part;
-        let (first, note) = k.details();
-        let mut info = column![label(first, 14., MUTED)].spacing(4).align_x(Center);
-        if let Some(note) = note {
-            info = info.push(label(note, 14., MUTED));
+    let mut cards = column![].spacing(10);
+    let (general, cabin) = fittings::Kind::ALL.split_at(CABIN_START);
+    for group in [general, cabin] {
+        let mut line = row![].spacing(10);
+        for &k in group {
+            let selected = s.equipped == BuildItem::Part && Some(k) == s.part;
+            let body = column![
+                art.part(k, 91.),
+                row![label(k.name(), 17., WHITE), checked(selected)]
+                    .spacing(4)
+                    .align_y(Center),
+                label(k.details().0, 13., MUTED)
+            ]
+            .spacing(4)
+            .align_x(Center);
+            line = line.push(tile(Choice::Part(k), selected, over, body.into(), 154.));
         }
-        let body = column![
-            art.part(k, 134.),
-            row![label(k.name(), 19., WHITE), checked(selected)]
-                .spacing(4)
-                .align_y(Center),
-            info.height(42)
-        ]
-        .spacing(12)
-        .align_x(Center);
-        cards = cards.push(tile(Choice::Part(k), selected, over, body.into(), 282.));
+        cards = cards.push(line);
     }
     column![
         label("选择部件", 16., MUTED),
@@ -294,7 +320,7 @@ fn parts<'a>(s: &State, art: &'a art::Art, over: Option<Choice>) -> View<'a> {
             MUTED
         )
     ]
-    .spacing(16)
+    .spacing(10)
     .into()
 }
 

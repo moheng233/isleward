@@ -446,7 +446,6 @@ fn step(h: &mut Workshop, ctx: &mut Context, n: u64) -> GameResult {
 }
 
 pub(super) enum Capture {
-    Ship,
     Platforms,
     Travel,
     Forest,
@@ -553,10 +552,7 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
         h.finish_profile(d, q);
         return reads.finish_sync(d).map_err(|e| capture_error(&e));
     }
-    let mut h = if matches!(mode, Capture::Ship) {
-        let planted = platforms::shipyard().map_err(BootError::Config)?;
-        Workshop::offscreen(d, FORMAT, WIDTH, HEIGHT, aa, Some(planted))
-    } else if matches!(mode, Capture::Platforms | Capture::Travel) {
+    let mut h = if matches!(mode, Capture::Platforms | Capture::Travel) {
         let planted = platforms::load().map_err(BootError::Config)?;
         Workshop::offscreen(d, FORMAT, WIDTH, HEIGHT, aa, Some(planted))
     } else if matches!(
@@ -608,7 +604,6 @@ pub(super) fn run(dir: &Path, mode: Capture, aa: AntiAliasing) -> GameResult {
     };
     if !matches!(mode, Capture::Brush) {
         match mode {
-            Capture::Ship => ship_check::replay(&mut h, draw)?,
             Capture::Platforms => platforms_check::replay(&mut h, draw)?,
             Capture::Travel => platforms_check::travel(&mut h, draw)?,
             Capture::Gravity => gravity_check::replay(&mut h, draw)?,

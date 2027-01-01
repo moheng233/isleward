@@ -51,10 +51,10 @@ pub(super) const SITES: [Site; 6] = [
     },
     Site {
         name: "结构船坞",
-        task: "按 B 再按 F，右键依次拆掉两枚黄色吊销",
+        task: "沿青线登上剪云，或按 B 再按 F 右键拆黄销",
         origin: IVec3::new(-94, 103, 7),
         size: [72, 44],
-        pad: IVec3::new(216, -96, 0),
+        pad: harbor::DOCK_PAD,
         forward: IVec3::NEG_X,
         aim: harbor::DOCK_AIM,
         accent: 24,
@@ -166,29 +166,6 @@ impl Site {
 }
 
 pub(super) fn load() -> Result<tree::Planted, String> {
-    let mut scene = populate()?;
-    scene.world.spawn_player(SITES[HOME].feet())?;
-    scene.world.step([])?;
-    Ok(scene)
-}
-
-pub(super) fn shipyard() -> Result<tree::Planted, String> {
-    let mut scene = populate()?;
-    let berth = SITES[DOCK].origin.as_dvec3();
-    let pose = Pose {
-        translation: berth + DVec3::Z * 0.001,
-        ..Pose::IDENTITY
-    };
-    scene
-        .world
-        .spawn_rigid(ship::jianyun(), pose, DVec3::ZERO)?;
-    scene.world.spawn_player(berth - 16. * DVec3::X)?;
-    scene.world.step([])?;
-    scene.initial_focus = Some(berth + DVec3::new(-6.5, 0., 3.1));
-    Ok(scene)
-}
-
-fn populate() -> Result<tree::Planted, String> {
     let mut world = LogicWorld::default();
     let kind = PartType::native(PartId::Oak);
     let mut ids = Vec::with_capacity(SITES.len());
@@ -224,6 +201,9 @@ fn populate() -> Result<tree::Planted, String> {
     }
     drive::start(&mut world, gates[DRIVE])?;
     harbor::stack(&mut world, SITES[CARGO].origin.as_dvec3())?;
+    ship::moor(&mut world, SITES[DOCK].origin.as_dvec3())?;
+    world.spawn_player(SITES[HOME].feet())?;
+    world.step([])?;
     Ok(tree::Planted {
         world,
         id: gates[HOME],
@@ -232,6 +212,5 @@ fn populate() -> Result<tree::Planted, String> {
             close_up: None,
         },
         gates: Some(gates),
-        initial_focus: None,
     })
 }

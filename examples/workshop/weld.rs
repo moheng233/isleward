@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 
 pub(super) enum Submitted {
     Travel,
+    Helm,
     Edit(Option<&'static str>),
 }
 
@@ -29,6 +30,7 @@ impl Feedback {
         let command = command.into();
         let message = match command {
             Command::Travel { .. } => Submitted::Travel,
+            Command::Helm(_) => Submitted::Helm,
             Command::Weld(_) => Submitted::Edit(Some("正在焊接")),
             Command::Object(crate::logic::ObjectCommand::Copy { .. }) => {
                 Submitted::Edit(Some("已放置副本"))

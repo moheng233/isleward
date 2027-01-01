@@ -95,6 +95,54 @@ fn native_fittings_preserve_grip_occupied_cells_and_metric_proxies() {
 }
 
 #[test]
+fn cabin_parts_keep_their_mount_and_gaps_on_every_face() {
+    let mut ids = isleward_ecs::IdSource::default();
+    let target = IVec3::new(-32, 33, 7);
+    for (id, count) in [
+        (PartId::Helm, 544),
+        (PartId::Console, 378),
+        (PartId::Seat, 206),
+        (PartId::Locker, 280),
+        (PartId::Workbench, 473),
+    ] {
+        let kind = PartType::native(id);
+        let reference = Placement::new(kind, IVec3::ZERO, Orientation::default())
+            .resolve()
+            .unwrap();
+        let occupied: Vec<_> = reference.occupancy().flat_map(CellBox::cells).collect();
+        assert_eq!(occupied.len(), count);
+        assert!(occupied.contains(&IVec3::ZERO));
+        for orientation in orientations() {
+            let [x, y, z] = orientation
+                .axes()
+                .map(|a| IVec3::from_array(a.map(i32::from)));
+            let order = Placement::new(kind, target, orientation).supported_by(target - z);
+            let preview = order.resolve().unwrap();
+            let item = PartDefinitions::native()
+                .instantiate(&mut ids, order)
+                .unwrap();
+            assert_eq!(item.support(), Some(target - z));
+            assert!(item.collision().eq(preview.collision()));
+            assert!(item.pickup().eq(item.collision()));
+            let mut cells = item
+                .occupancy()
+                .flat_map(CellBox::cells)
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(cells.len(), count);
+            for p in &occupied {
+                let cell = target + x * p.x + y * p.y + z * p.z;
+                assert!(cells.remove(&cell), "{id:?} {orientation:?} {cell:?}");
+                let center = (cell.as_dvec3() + 0.5) / 8.;
+                assert!(
+                    item.pickup()
+                        .any(|b| center.cmpgt(b.min).all() && center.cmplt(b.max).all())
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn native_oak_preserves_default_recolored_and_reshaped_space() {
     let base = TreeConfig {
         seed: 73,

@@ -399,6 +399,9 @@ impl LogicWorld {
             let (plan, rotors) = match checked.and_then(|()| {
                 let e = self.entities.get_mut(&id).unwrap();
                 let plan = Partition::build(id, e, serial, self.last_id, &self.physics)?;
+                self.physics
+                    .rotors
+                    .check_gangway_mount(id, &plan.config.voxels)?;
                 let rotors = RotorChanges::prepare(self, id, serial, &plan)?;
                 Ok((plan, rotors))
             }) {

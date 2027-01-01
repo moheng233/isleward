@@ -27,7 +27,9 @@ fn embedded_font_rasterizes_the_hud_without_fallback() {
         include_str!("../panel.rs"),
         include_str!("../platforms.rs"),
         include_str!("../voyage.rs"),
+        include_str!("../helm.rs"),
         include_str!("library.rs"),
+        include_str!("flight.rs"),
         include_str!("hud.rs"),
         include_str!("style.rs"),
         include_str!("marks.rs"),
@@ -110,7 +112,17 @@ fn part_library_keeps_existing_slots_and_adds_the_rotor_once() {
         Choice::Part(kind) => Some(kind),
         _ => None,
     });
-    assert!(parts.eq([Kind::Cargo, Kind::Beacon, Kind::Oak, Kind::Rotor]));
+    assert!(parts.eq([
+        Kind::Cargo,
+        Kind::Beacon,
+        Kind::Oak,
+        Kind::Rotor,
+        Kind::Helm,
+        Kind::Console,
+        Kind::Seat,
+        Kind::Locker,
+        Kind::Workbench,
+    ]));
     assert_eq!(Kind::Rotor.name(), "旋转轴");
     assert!(Kind::Rotor.description().contains("4 × 4 × 2"));
 }
@@ -118,6 +130,7 @@ fn part_library_keeps_existing_slots_and_adds_the_rotor_once() {
 fn state(menu: bool) -> State {
     State {
         navigation: None,
+        helm: None,
         rotor_menu: None,
         rotor_target: None,
         equipped: BuildItem::Voxel,

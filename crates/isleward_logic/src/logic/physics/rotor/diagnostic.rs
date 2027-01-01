@@ -36,7 +36,7 @@ impl Physics {
         writeln!(
             out,
             "[rotor] tick={tick} stage={name} error={error} axes={} bodies={}",
-            self.rotors.axes.len(),
+            self.rotors.axes.len() + self.rotors.gangways.len(),
             bodies.len()
         )?;
         let mut members = BTreeMap::new();
@@ -48,13 +48,37 @@ impl Physics {
                 members.extend(assembly(ship).map(|b| (b.id, b)));
             }
         } else {
-            for r in self.rotors.axes.values() {
-                for id in [r.base.local, r.head.local] {
-                    if let Ok(i) = bodies.binary_search_by_key(&id, |b| b.id) {
-                        members.insert(id, &bodies[i]);
-                    }
+            let axes = self
+                .rotors
+                .axes
+                .values()
+                .map(|r| [r.base.local, r.head.local]);
+            let gangways = self
+                .rotors
+                .gangways
+                .values()
+                .map(|g| [g.base.local, g.state.head.local]);
+            for id in axes.chain(gangways).flatten() {
+                if let Ok(i) = bodies.binary_search_by_key(&id, |b| b.id) {
+                    members.insert(id, &bodies[i]);
                 }
             }
+        }
+        for g in self.rotors.gangways.values() {
+            let head = g.state.head.local;
+            let state = states.get(&head).copied().unwrap_or(State {
+                angle: g.state.angle,
+                speed: g.state.speed,
+            });
+            writeln!(
+                out,
+                "[gangway] base={} head={head} stow={} pivot_cell={:?} angle_rad={:?} speed_rad_s={:?}",
+                g.base.local,
+                g.state.stow,
+                g.pivot.to_array(),
+                state.angle,
+                state.speed
+            )?;
         }
         for r in self.rotors.axes.values() {
             let (base, head) = (r.base.local, r.head.local);

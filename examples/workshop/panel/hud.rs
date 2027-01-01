@@ -36,6 +36,7 @@ pub(super) fn shortcuts(b: &State) -> &'static [Hint] {
             SCROLL,
             RELEASE,
         ],
+        Tool::Hand if b.helm.is_some() => &[("WASD", "移动"), ("B", "改装"), SCROLL, RELEASE],
         Tool::Hand if b.navigation.is_some() => &[
             ("", "站上圆台传送"),
             ("双击空格", "飞行"),
@@ -308,7 +309,9 @@ fn gear<'a>(s: &State, art: &'a art::Art) -> View<'a> {
             Tool::Weld,
             Icon::Weld,
             "焊接",
-            s.rotor_target.is_none().then_some("E"),
+            (s.rotor_target.is_none()
+                && !matches!(s.helm, Some(helm::Display::Aboard { aimed: true })))
+            .then_some("E"),
         ),
     ] {
         if !s.physical_tools && matches!(tool, Tool::Gravity | Tool::Weld) {
@@ -620,6 +623,9 @@ pub(super) fn view<'a>(
     inspection: Option<&'a inspector::Display>,
     size: iced::Size,
 ) -> View<'a> {
+    if let Some(flight @ helm::Display::Flying { .. }) = s.helm {
+        return flight::view(s, flight, reading.map(|r| meter(r, true)));
+    }
     let mut left = column![brand(s)].spacing(10);
     let mut right = column![].align_x(iced::Right).spacing(10);
     if !s.captured {
@@ -669,6 +675,24 @@ pub(super) fn view<'a>(
     }
     if let Some(axis) = s.rotor_target {
         bottom = bottom.push(super::motor::prompt(axis));
+    } else if let Some(helm::Display::Aboard { aimed }) = s.helm {
+        let prompt = if aimed {
+            row![
+                key("E"),
+                label("接管剪云", 17., MINT),
+                tag("手动试飞", BEAM)
+            ]
+        } else {
+            row![
+                label("剪云", 16., MINT),
+                label("走到前窗，低头瞄准中央驾驶台", 15., WHITE)
+            ]
+        };
+        bottom = bottom.push(
+            container(prompt.align_y(Center).spacing(10))
+                .padding([8, 14])
+                .style(surface),
+        );
     }
     if s.captured {
         bottom = bottom.push(help(s));

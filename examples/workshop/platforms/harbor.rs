@@ -18,6 +18,7 @@ const TEAL: u8 = 30;
 const ORANGE: u8 = 31;
 const SILVER: u8 = 32;
 
+pub(super) const DOCK_PAD: IVec3 = IVec3::new(216, -96, 0);
 pub(in crate::workshop) const PINS: [IVec3; 2] =
     [IVec3::new(171, -106, 12), IVec3::new(171, -86, 12)];
 const LOAD: IVec3 = IVec3::new(157, -96, 8);
@@ -25,7 +26,7 @@ const START: IVec3 = IVec3::new(-164, -141, 0);
 const RUN: i32 = 6 * 8;
 
 pub(super) const CARGO_AIM: DVec3 = DVec3::new(-20.5, -17.625, 0.375);
-pub(super) const DOCK_AIM: DVec3 = DVec3::new(21.4375, -12., 1.3);
+pub(super) const DOCK_AIM: DVec3 = DVec3::new(21.4375, -10.6875, 1.5625);
 
 fn truss(block: &mut Block<'_>, x: i32, z: i32, color: u8) {
     for base in [z, z + 36] {
@@ -74,7 +75,30 @@ fn suspended_deck(block: &mut Block<'_>) {
     }
 }
 
+fn boarding_lane(block: &mut Block<'_>) {
+    let turn = DOCK_PAD.x + DOCK_PAD.y;
+    for y in DOCK_PAD.y..0 {
+        let x = turn - y - 1;
+        block([x - 4, y, -1], [x + 4, y, -1], 21);
+        block([x - 1, y, -1], [x + 1, y, -1], TEAL);
+    }
+    for y in (-76..-4).step_by(16) {
+        let x = turn - y - 1;
+        block([x, y - 5, -1], [x + 1, y, -1], WHITE);
+        block([x, y - 1, -1], [x + 5, y, -1], WHITE);
+    }
+    block([90, -3, -1], [turn, 2, -1], 21);
+    block([90, -1, -1], [turn, 0, -1], TEAL);
+    for x in [96, 108] {
+        for i in 0..4 {
+            block([x + i, i, -1], [x + i + 1, i, -1], WHITE);
+            block([x + i, -i - 1, -1], [x + i + 1, -i - 1, -1], WHITE);
+        }
+    }
+}
+
 pub(super) fn dock(block: &mut Block<'_>) {
+    let rails = [104, 176];
     block([-184, -127, -1], [183, 126, -1], STEEL_PANEL);
     for x in (-176..180).step_by(16) {
         block([x, -127, -1], [x, 126, -1], 21);
@@ -94,20 +118,22 @@ pub(super) fn dock(block: &mut Block<'_>) {
             let x = 192 + i * 3;
             block([x, y - 9, 0], [x + 2, y + 8, 11 - i * 2], WHITE);
         }
-        for x in [-48, 48] {
+        for x in rails {
             block([x - 10, y - 10, 12], [x + 10, y + 9, 16], STEEL_PANEL);
             block([x - 7, y - 6, 17], [x + 7, y + 5, 62], RED);
             block([x - 8, y - 7, 53], [x + 8, y + 6, 57], ORANGE);
         }
     }
-    for x in [-48, 48] {
+    for x in rails {
         truss(block, x, 62, RED);
     }
-    block([-45, -144, 63], [45, 143, 64], TIMBER_PANEL);
+    let [left, right] = rails;
+    block([left + 3, -144, 63], [right - 3, 143, 64], TIMBER_PANEL);
     for y in (-144..144).step_by(24) {
-        block([-48, y, 59], [48, y + 2, 62], STEEL_PANEL);
+        block([left, y, 59], [right, y + 2, 62], STEEL_PANEL);
     }
     suspended_deck(block);
+    boarding_lane(block);
 }
 
 pub(super) fn dock_load(id: SpatialId) -> StructureCommand {

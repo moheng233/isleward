@@ -1,7 +1,7 @@
 use super::debug::Sampling;
 use super::{
-    Command, Control, Health, HealthCheck, LogicWorld, Outcome, SpatialId, SpatialSnapshot,
-    TractorInput, TransactionId, WorkshopControl,
+    Command, Control, Health, HealthCheck, LogicWorld, Outcome, PilotInput, SpatialId,
+    SpatialSnapshot, TractorInput, TransactionId, WorkshopControl,
 };
 use bootstarp_tasks::{TaskLimits, TaskScheduler};
 use isleward_physics::HZ;
@@ -41,6 +41,7 @@ type Mailbox<S> = Arc<Mutex<Option<Publication<S>>>>;
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Movement {
     input: WorkshopControl,
+    flight: Option<(SpatialId, PilotInput)>,
     workshop: bool,
     reset: bool,
 }
@@ -63,7 +64,7 @@ impl From<WorkshopControl> for Movement {
         Self {
             input,
             workshop: true,
-            reset: false,
+            ..Self::default()
         }
     }
 }
@@ -165,7 +166,9 @@ impl Controls {
             if sample.reset {
                 world.release_workshop_control();
             }
-            if sample.workshop {
+            if let Some((ship, input)) = sample.flight {
+                world.pilot_control(ship, input);
+            } else if sample.workshop {
                 world.workshop_control(sample.input);
             } else {
                 world.control(sample.input.movement);
@@ -317,6 +320,13 @@ impl<S> Realtime<S> {
 
     pub fn workshop_control(&self, input: WorkshopControl) -> Result<(), String> {
         self.movement(input.into())
+    }
+
+    pub fn pilot_control(&self, ship: SpatialId, input: PilotInput) -> Result<(), String> {
+        self.movement(Movement {
+            flight: Some((ship, input)),
+            ..Movement::default()
+        })
     }
 
     fn movement(&self, input: Movement) -> Result<(), String> {

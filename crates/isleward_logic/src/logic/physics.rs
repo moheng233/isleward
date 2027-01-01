@@ -17,6 +17,7 @@ use isleward_physics::{
 pub mod mechanisms;
 mod movement;
 pub mod objects;
+pub(super) mod pilot;
 pub(super) mod rotor;
 mod scene;
 mod split;
@@ -30,6 +31,7 @@ pub use travel::{GATE_RADIUS, standing_on_gate};
 #[derive(Default)]
 pub(super) struct Physics {
     pub(super) player: Option<Character>,
+    pub(super) pilot: Option<pilot::Pilot>,
     pub(super) projection: Arc<Projection>,
     pub(super) family_sizes: BTreeMap<SpatialId, usize>,
     pub(super) tractor: tractor::Tractor,
@@ -312,7 +314,8 @@ impl Physics {
         command: &mut Command,
     ) -> Result<(), String> {
         let blocked = |c: &Collider| obstructed(target, pose, self.player, &self.projection, c);
-        if self.rotors.is_head(target) {
+        self.rotors.check_gangway_input(target, command)?;
+        if self.rotors.heads.contains_key(&target) {
             let touches_disk = match &*command {
                 Command::Brush(c) => c.cells.iter().copied().any(RotorState::disk_cell),
                 Command::Structure(c) => c.voxels.iter().any(|v| RotorState::disk_cell(v.cell)),
@@ -556,7 +559,7 @@ impl LogicWorld {
             .iter()
             .map(|b| {
                 let mut body = b.body.clone();
-                if !body.prescribed || !self.physics.rotors.axes.is_empty() {
+                if !body.prescribed || !self.physics.rotors.is_empty() {
                     body.gravity = self.gravity(body.center());
                 } else {
                     body.gravity = DVec3::ZERO;
@@ -571,7 +574,8 @@ impl LogicWorld {
             self.physics.shafts.changed = true;
         }
         self.prepare_shafts(&mut bodies)?;
-        let mut actor = self.physics.player;
+        let helm = self.drive_ship(&mut bodies);
+        let mut actor = self.physics.player.filter(|_| helm.is_none());
         let grip = actions.apply(self, &mut bodies);
         if let Some(applied) = &grip {
             self.physics
@@ -595,10 +599,17 @@ impl LogicWorld {
             self.physics.advance_shafts(&mut bodies, self.ids.scope())?
         };
         let grip = grip.map(|applied| applied.restore(&mut bodies));
+        if let Some(driven) = helm {
+            self.physics.finish_pilot(driven, &mut bodies);
+            actor = self.physics.player;
+        }
         if skipped_motion.is_none() {
             self.physics.contact_source_tick = Some(self.next_tick);
         }
-        if let Some(player) = actor.as_mut().filter(|p| !p.flying()) {
+        if let Some(player) = actor
+            .as_mut()
+            .filter(|p| !p.flying() && self.physics.pilot.is_none())
+        {
             player.finish_indexed(&mut self.physics.broad, &mut bodies)?;
             self.physics.finish_shafts(&mut bodies, self.ids.scope())?;
             self.record_footing(player, walk, &bodies);

@@ -1,7 +1,9 @@
 use glam::DVec3;
 use isleward_render::Vertex;
 
+mod cabin;
 mod rotor;
+pub use cabin::{console, helm, locker, seat, workbench};
 pub use rotor::{rotor, rotor_dial, rotor_preview};
 
 #[derive(Default, Clone)]

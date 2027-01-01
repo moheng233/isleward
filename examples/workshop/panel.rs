@@ -17,6 +17,7 @@ use performance::Reading;
 mod art;
 mod check;
 pub(super) use check::{check_browser, check_clicks};
+mod flight;
 mod hud;
 mod library;
 mod marks;
@@ -382,6 +383,7 @@ fn plane_name(mode: Plane, axis: Option<usize>) -> &'static str {
 #[derive(PartialEq)]
 pub(super) struct State {
     pub(super) navigation: Option<voyage::Display>,
+    helm: Option<helm::Display>,
     rotor_menu: Option<rotor::Settings>,
     pub(super) rotor_target: Option<crate::logic::RotorState>,
     tool: Tool,
@@ -483,6 +485,7 @@ impl State {
         };
         Self {
             navigation: h.navigation(),
+            helm: h.helm_display(),
             rotor_menu: h.rotor_menu,
             rotor_target: None,
             tool: b.tool,

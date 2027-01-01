@@ -39,6 +39,7 @@ pub(super) mod capture;
 mod fittings;
 mod forest;
 mod gravity;
+mod helm;
 mod inspector;
 mod mechanisms;
 mod overlay;
@@ -51,11 +52,10 @@ mod tree;
 mod voyage;
 mod weld;
 
-const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--ship | --capture-ship NEW_DIRECTORY | --capture-platforms NEW_DIRECTORY | --capture-travel NEW_DIRECTORY | --mechanisms | --capture-mechanisms NEW_DIRECTORY | --capture-rotor NEW_DIRECTORY | --tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; stand on a pad and right-click a highlighted gate with empty hands; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--capture-platforms NEW_DIRECTORY | --capture-travel NEW_DIRECTORY | --mechanisms | --capture-mechanisms NEW_DIRECTORY | --capture-rotor NEW_DIRECTORY | --tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; stand on a pad and right-click a highlighted gate with empty hands; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
 
 enum Mode {
     WindowCheck,
-    Ship,
     Capture(audit::Capture, PathBuf),
     Physics(PathBuf),
     Mechanisms(Option<PathBuf>),
@@ -102,10 +102,6 @@ fn parse_args(
             mode = Some(Mode::WindowCheck);
             continue;
         }
-        if name == "--ship" {
-            mode = Some(Mode::Ship);
-            continue;
-        }
         if name == "--mechanisms" {
             mode = Some(Mode::Mechanisms(None));
             continue;
@@ -135,7 +131,6 @@ fn parse_args(
             continue;
         }
         let capture = match name {
-            "--capture-ship" => audit::Capture::Ship,
             "--capture-platforms" => audit::Capture::Platforms,
             "--capture-travel" => audit::Capture::Travel,
             "--capture-forest" => audit::Capture::Forest,
@@ -183,7 +178,6 @@ pub fn run() -> GameResult {
             }
             planted
         }
-        Some(Mode::Ship) => platforms::shipyard().map_err(BootError::Config)?,
         None => platforms::load().map_err(BootError::Config)?,
         Some(Mode::WindowCheck) => {
             tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?
@@ -289,6 +283,7 @@ enum Driver {
 struct Workshop {
     trees: Option<tree::Oaks>,
     voyage: Option<voyage::Voyage>,
+    helm_camera: helm::View,
     catalog: Option<fittings::Catalog>,
     parts: fittings::PartTool,
     part_press: Option<build::PartPress>,
@@ -366,7 +361,6 @@ impl Workshop {
     ) -> Self {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
-        let initial_focus = planted.as_ref().and_then(|(p, _)| p.initial_focus);
         let voyage = planted
             .as_ref()
             .and_then(|(p, _)| p.gates)
@@ -409,6 +403,7 @@ impl Workshop {
             part_press: None,
             pending_rotor: None,
             rotor_menu: None,
+            helm_camera: helm::View::default(),
             library: None,
             guides: None,
             driver,
@@ -436,9 +431,6 @@ impl Workshop {
             renderer: None,
         };
         host.home();
-        if let Some(focus) = initial_focus {
-            host.camera.look_at(focus);
-        }
         host
     }
     fn home(&mut self) {
@@ -482,7 +474,10 @@ impl Workshop {
     }
 
     fn press_key(&mut self, ctx: &Context, key: KeyCode, repeat: bool) -> GameResult {
-        if self.navigation_key(key, repeat)? || self.rotor_key(key, repeat)? {
+        if self.helm_key(key, repeat)?
+            || self.navigation_key(key, repeat)?
+            || self.rotor_key(key, repeat)?
+        {
             return Ok(());
         }
         if repeat
@@ -821,6 +816,9 @@ impl Workshop {
     }
 
     fn follow_player(&mut self) {
+        if self.follow_helm() {
+            return;
+        }
         if !self.debug_camera
             && let Some(player) = self.deck().player
         {
@@ -884,6 +882,7 @@ impl Workshop {
             self.brush.cancel();
         }
         self.inspector.reconcile(&self.states, &states);
+        self.reconcile_helm(&states);
         self.states = states;
         if let Some(nav) = &mut self.voyage
             && let Some(player) = self.states[0].player
@@ -1242,6 +1241,14 @@ impl Workshop {
                         self.travel_result(receipt.accepted);
                         continue;
                     }
+                    weld::Submitted::Helm => {
+                        if let Err(reason) = receipt.accepted {
+                            self.notice =
+                                Some((self.tick + 120, "驾驶操作未生效，请检查驾驶台和着陆状态"));
+                            eprintln!("驾驶操作未生效 {reason}");
+                        }
+                        continue;
+                    }
                     weld::Submitted::Edit(message) => message,
                 };
                 match (receipt.accepted, feedback) {
@@ -1282,6 +1289,12 @@ impl EventHandler for Workshop {
         }
         if self.traveling() {
             self.advance_travel(ctx.time.delta.as_secs_f64().min(0.1));
+            return Ok(());
+        }
+        if let Some(ship) = self.piloting().map(|s| s.id) {
+            let input = helm::controls(|key| self.captured && ctx.keyboard.is_key_down(key));
+            self.steer(ship, input)?;
+            self.follow_player();
             return Ok(());
         }
         let control = self.player_control(ctx);
@@ -1355,6 +1368,12 @@ impl EventHandler for Workshop {
         _: f32,
         _: f32,
     ) -> GameResult {
+        if self.piloting().is_some() {
+            if button == MouseButton::Left && !self.captured {
+                self.grab(true)?;
+            }
+            return Ok(());
+        }
         if self.inspector.settings
             || self.library.is_some()
             || self.rotor_menu.is_some()
@@ -1412,6 +1431,11 @@ impl EventHandler for Workshop {
     }
     fn raw_mouse_motion_event(&mut self, ctx: &mut Context, dx: f64, dy: f64) -> GameResult {
         if self.captured && !self.traveling() && dx.is_finite() && dy.is_finite() {
+            if self.piloting().is_some() {
+                self.helm_camera.pan(dx, dy);
+                self.follow_player();
+                return Ok(());
+            }
             if (self.held.is_some() || self.replica.is_some())
                 && ctx.keyboard.is_key_down(KeyCode::KeyR)
             {
@@ -1425,7 +1449,13 @@ impl EventHandler for Workshop {
         Ok(())
     }
     fn mouse_wheel_event(&mut self, ctx: &mut Context, _: f32, y: f32) -> GameResult {
-        if !self.captured || self.traveling() || self.part_pressed() || !y.is_finite() || y == 0. {
+        if !self.captured
+            || self.traveling()
+            || self.piloting().is_some()
+            || self.part_pressed()
+            || !y.is_finite()
+            || y == 0.
+        {
             return Ok(());
         }
         let manipulating = self.held.is_some() || self.replica.is_some();
@@ -1467,8 +1497,6 @@ mod tests {
         let (mode, aa) = parse(&["--aa", "off", "--window-check"]).unwrap();
         assert!(matches!(mode, Some(Mode::WindowCheck)));
         assert_eq!(aa, AntiAliasing::Off);
-        let (mode, _) = parse(&["--ship"]).unwrap();
-        assert!(matches!(mode, Some(Mode::Ship)));
         let (mode, _) = parse(&["--set", "height=5m", "--tree", "--set", "yaw=-90deg"]).unwrap();
         assert!(
             matches!(mode, Some(Mode::Tree(None, vars)) if vars == ["height=5m", "yaw=-90deg"])
@@ -1485,7 +1513,6 @@ mod tests {
 
         for flag in [
             "--capture-dir",
-            "--capture-ship",
             "--capture-platforms",
             "--capture-travel",
             "--capture-rotor",
@@ -1504,7 +1531,6 @@ mod tests {
             assert!(matches!(
                 (flag, capture),
                 ("--capture-dir", audit::Capture::Brush)
-                    | ("--capture-ship", audit::Capture::Ship)
                     | ("--capture-platforms", audit::Capture::Platforms)
                     | ("--capture-travel", audit::Capture::Travel)
                     | ("--capture-rotor", audit::Capture::Rotor)
@@ -1524,8 +1550,6 @@ mod tests {
             &["--tree", "--set", "seed"],
             &["--capture-tree", "--tree"],
             &["--tree", "--window-check"],
-            &["--ship", "--tree"],
-            &["--capture-ship"],
             &["--tree", "--mechanisms"],
             &["--capture-mechanisms", "--mechanisms"],
             &["--mechanisms", "--capture-mechanisms", "rig"],

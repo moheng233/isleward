@@ -45,6 +45,7 @@ impl Movement {
 
 impl LogicWorld {
     pub fn control(&mut self, mut input: Control) {
+        self.physics.release_stick();
         input.jump |= self.physics.input.movement.jump;
         self.physics.input = WorkshopControl {
             movement: input,
@@ -53,12 +54,14 @@ impl LogicWorld {
     }
 
     pub fn workshop_control(&mut self, mut input: WorkshopControl) {
+        self.physics.release_stick();
         self.physics.workshop.get_or_insert_default();
         input.movement.jump |= self.physics.input.movement.jump;
         self.physics.input = input;
     }
 
     pub fn release_workshop_control(&mut self) {
+        self.physics.release_stick();
         self.physics.input = WorkshopControl::default();
         if let Some(motion) = self.physics.workshop.as_mut() {
             *motion = Movement::default();

@@ -10,6 +10,11 @@ pub enum PartId {
     Cargo,
     Beacon,
     Rotor,
+    Helm,
+    Console,
+    Seat,
+    Locker,
+    Workbench,
 }
 
 impl PartId {
@@ -39,7 +44,7 @@ pub enum Shape {
 }
 
 pub const ROTOR_WIDTH: i32 = 4;
-pub const PARTS: [PartSpec; 4] = checked_table([
+pub const PARTS: [PartSpec; 9] = checked_table([
     PartSpec {
         id: PartId::Oak,
         name: "isleward:part/OakTree",
@@ -87,6 +92,79 @@ pub const PARTS: [PartSpec; 4] = checked_table([
         initial_health: None,
         mass_kg: 24.,
         shape: Shape::Rotor,
+    },
+    PartSpec {
+        id: PartId::Helm,
+        name: "isleward:part/helm",
+        initial_health: None,
+        mass_kg: 96.,
+        shape: Shape::SolidCells {
+            size: IVec3::new(8, 10, 10),
+            grip: IVec3::new(5, 5, 0),
+            boxes: &[
+                (IVec3::new(3, 1, 0), IVec3::new(8, 9, 6)),
+                (IVec3::new(1, 0, 6), IVec3::new(8, 10, 10)),
+                (IVec3::new(0, 2, 6), IVec3::new(1, 8, 10)),
+            ],
+        },
+    },
+    PartSpec {
+        id: PartId::Console,
+        name: "isleward:part/console",
+        initial_health: None,
+        mass_kg: 54.,
+        shape: Shape::SolidCells {
+            size: IVec3::new(4, 13, 10),
+            grip: IVec3::new(2, 6, 0),
+            boxes: &[
+                (IVec3::new(1, 0, 0), IVec3::new(4, 13, 6)),
+                (IVec3::new(0, 0, 6), IVec3::new(4, 13, 8)),
+                (IVec3::new(0, 4, 8), IVec3::new(4, 9, 10)),
+            ],
+        },
+    },
+    PartSpec {
+        id: PartId::Seat,
+        name: "isleward:part/seat",
+        initial_health: None,
+        mass_kg: 22.,
+        shape: Shape::SolidCells {
+            size: IVec3::new(5, 7, 10),
+            grip: IVec3::new(2, 3, 0),
+            boxes: &[
+                (IVec3::new(1, 1, 0), IVec3::new(5, 6, 3)),
+                (IVec3::new(0, 0, 3), IVec3::new(5, 7, 5)),
+                (IVec3::new(3, 0, 5), IVec3::new(5, 7, 10)),
+                (IVec3::new(0, 0, 5), IVec3::new(3, 1, 6)),
+                (IVec3::new(0, 6, 5), IVec3::new(3, 7, 6)),
+            ],
+        },
+    },
+    PartSpec {
+        id: PartId::Locker,
+        name: "isleward:part/locker",
+        initial_health: None,
+        mass_kg: 42.,
+        shape: Shape::SolidCells {
+            size: IVec3::new(4, 5, 14),
+            grip: IVec3::new(2, 2, 0),
+            boxes: &[(IVec3::ZERO, IVec3::new(4, 5, 14))],
+        },
+    },
+    PartSpec {
+        id: PartId::Workbench,
+        name: "isleward:part/workbench",
+        initial_health: None,
+        mass_kg: 76.,
+        shape: Shape::SolidCells {
+            size: IVec3::new(5, 11, 14),
+            grip: IVec3::new(3, 5, 0),
+            boxes: &[
+                (IVec3::new(1, 0, 0), IVec3::new(5, 11, 6)),
+                (IVec3::new(0, 0, 6), IVec3::new(5, 11, 7)),
+                (IVec3::new(3, 0, 7), IVec3::new(5, 11, 14)),
+            ],
+        },
     },
 ]);
 
@@ -182,12 +260,20 @@ mod tests {
 
     #[test]
     fn declarations_can_move_without_renaming_or_rebinding_parts() {
-        const PERMUTED: [PartSpec; 4] = checked_table([PARTS[2], PARTS[3], PARTS[0], PARTS[1]]);
+        const PERMUTED: [PartSpec; PARTS.len()] = checked_table([
+            PARTS[2], PARTS[3], PARTS[0], PARTS[1], PARTS[8], PARTS[7], PARTS[6], PARTS[4],
+            PARTS[5],
+        ]);
         for (id, name) in [
             (PartId::Oak, "isleward:part/OakTree"),
             (PartId::Cargo, "workshop:part/cargo"),
             (PartId::Beacon, "workshop:part/beacon"),
             (PartId::Rotor, "workshop:part/rotor"),
+            (PartId::Helm, "isleward:part/helm"),
+            (PartId::Console, "isleward:part/console"),
+            (PartId::Seat, "isleward:part/seat"),
+            (PartId::Locker, "isleward:part/locker"),
+            (PartId::Workbench, "isleward:part/workbench"),
         ] {
             let spec = PERMUTED[id as usize];
             assert_eq!((spec.id, spec.name), (id, name));

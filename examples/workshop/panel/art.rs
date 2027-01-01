@@ -2,7 +2,7 @@ use super::{
     BuildItem, Form, Library, MATERIALS, RenderScene, State,
     fittings::{Catalog, Kind, PartTool},
 };
-use bootstarp_ui::{Model, ModelPreview, model_preview};
+use bootstarp_ui::{Model, ModelPreview, Orbit, model_preview};
 use glam::IVec3;
 use std::collections::{HashMap, hash_map::Entry};
 use voxel::{Face, Shape, StateId};
@@ -103,6 +103,15 @@ impl Art {
         let (_, model) = self.parts[kind as usize]
             .as_ref()
             .expect("prepared part model");
-        model_preview(model).size(size)
+        let card = model_preview(model).size(size);
+        match kind {
+            Kind::Helm | Kind::Console | Kind::Seat | Kind::Locker | Kind::Workbench => {
+                card.orbit(Orbit {
+                    azimuth: -57_f64.to_radians(),
+                    elevation: 30_f64.to_radians(),
+                })
+            }
+            _ => card,
+        }
     }
 }

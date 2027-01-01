@@ -232,11 +232,11 @@ impl ForceEvents {
         #[cfg(test)]
         super::solver_graph::count(|v| v.force += 1);
         let index = edge as usize;
-        let hint = edges.hints[index];
+        let hint = edges.hints()[index];
         let selectable =
             hint & super::PAIR_HINT_DYN_BIT != 0 && hint & super::PAIR_HINT_COUNT_MASK != 0;
         let subscribed = selectable && {
-            let pair = &edges.pairs[index];
+            let pair = &edges.pairs()[index];
             [pair.collider1, pair.collider2].into_iter().any(|h| {
                 colliders
                     .get(h)

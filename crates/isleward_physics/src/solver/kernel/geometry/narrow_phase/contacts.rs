@@ -211,8 +211,12 @@ impl NarrowPhase {
         self.update_awake_body_mask(islands);
         let awake_body_mask = core::mem::take(&mut self.awake_body_mask);
 
-        let (pairs, hints) = self.contact_graph.edges.columns_mut();
+        let (pairs, hints, verified, batch) =
+            self.contact_graph
+                .edges
+                .begin_batch(update_candidates, colliders, bodies);
         let hints_ptr = &crate::solver::kernel::utils::SyncPtr(hints.as_mut_ptr());
+        let verified_ptr = &crate::solver::kernel::utils::SyncPtr(verified.as_mut_ptr());
 
         let query_dispatcher = &*self.query_dispatcher;
 
@@ -221,6 +225,7 @@ impl NarrowPhase {
         let process_pair = |edge: &mut ContactPair,
                             edge_id: u32,
                             hint: &mut u16,
+                            stamp: &mut u32,
                             scratch: &mut super::surface::Scratch| {
             let support = support.filter(|_| {
                 let pair = &*edge;
@@ -256,6 +261,7 @@ impl NarrowPhase {
                 query_dispatcher,
                 &awake_body_mask,
                 hint,
+                batch.check(edge_id as usize, stamp),
                 &snd,
                 scratch,
             )
@@ -277,18 +283,17 @@ impl NarrowPhase {
                             edges_ptr.add(*next_id as usize) as *const _,
                         );
                     }
-                    // SAFETY: candidates are deduplicated live edge indices. Edges and
-                    // hints have equal length and neither allocation moves during broadcast.
-                    let (edge, hint) = unsafe {
+                    // SAFETY: 候选已去重，三列共享密集边号，广播期间不扩容或换位。
+                    let (edge, hint, stamp) = unsafe {
                         (
                             &mut *edges_ptr.add(*id as usize),
                             &mut *hints_ptr.add(*id as usize),
+                            &mut *verified_ptr.add(*id as usize),
                         )
                     };
-                    match stats
-                        .1
-                        .track(edge, |edge| process_pair(edge, *id, hint, &mut scratch))
-                    {
+                    match stats.1.track(edge, |edge| {
+                        process_pair(edge, *id, hint, stamp, &mut scratch)
+                    }) {
                         OUTCOME_RECYCLED_REQUALIFIED
                         | OUTCOME_FULL
                         | OUTCOME_FULL_COMPOSITE

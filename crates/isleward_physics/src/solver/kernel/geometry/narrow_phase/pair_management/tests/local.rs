@@ -331,6 +331,55 @@ fn replace_local_updates_a_sleeping_sensor_once_per_crossing() {
 }
 
 #[test]
+fn sleeping_edges_revalidate_after_a_shared_floor_changes_and_changes_back() {
+    with_workers(|_| {
+        let (mut w, mut pipeline) = setup();
+        let base = || (1, plate(-30., 0.));
+        let old = tree(1, [base()], None);
+        let extra = tree(2, [base(), (2, plate(2., 4.))], Some((&old, &[2])));
+        let restored = tree(3, [base()], Some((&extra, &[2])));
+        let floor = floor(&mut w, old);
+        let near = payload(&mut w, 1, 3., 0.5, false);
+        payload(&mut w, 2, 12., 0.5, false);
+        let mut cargo = remote_cargo(&mut w, 8);
+        cargo.push(near);
+        settle(&mut w, &mut pipeline, &cargo);
+
+        let epochs = |w: &State, co| {
+            let edge = w.narrow_phase.contact_edge(floor, co).unwrap();
+            w.narrow_phase.contact_graph.edges.geometry_epochs(edge)
+        };
+        let (rb, co) = cargo[0];
+        let (mut geometry, verified) = epochs(&w, co);
+        assert!(verified > 0 && verified >= geometry);
+        for next in [extra, restored] {
+            pipeline
+                .replace_local(&mut w, floor, BoundGeometry::Tree(next))
+                .unwrap();
+            pipeline.step(&mut w, &());
+            let (changed, prior) = epochs(&w, co);
+            assert!(changed > geometry);
+            assert_eq!(prior, verified);
+            assert!(cargo[..8].iter().all(|&(h, _)| w.bodies[h].is_sleeping()));
+            geometry = changed;
+        }
+        w.islands.wake_up(&mut w.bodies, rb, true);
+        pipeline.step(&mut w, &());
+        let (changed, current) = epochs(&w, co);
+        assert_eq!(changed, geometry);
+        assert!(current > geometry);
+        let edge = w.narrow_phase.contact_edge(floor, co).unwrap();
+        let pair = w.narrow_phase.contact_pair_at(edge).unwrap();
+        assert!(pair.total_impulse_magnitude() > 0.);
+        for &(h, other) in &cargo[1..8] {
+            assert!(w.bodies[h].is_sleeping());
+            assert_eq!(epochs(&w, other), (geometry, verified));
+        }
+        check_indices(&w);
+    });
+}
+
+#[test]
 fn replace_local_extends_one_cell_beyond_a_shared_static_root() {
     with_workers(|workers| {
         for remote in [0, 64, 1031] {

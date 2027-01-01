@@ -27,6 +27,9 @@ use crate::{
 use arrayvec::ArrayVec;
 use parry3d_f64::shape::PackedFeatureId;
 
+#[cfg(test)]
+mod raw_tests;
+
 #[derive(Clone, Copy)]
 pub(super) enum ContactRange {
     Projected(f64),
@@ -105,6 +108,8 @@ pub(super) struct Scratch {
     indices: Vec<([Merged; 2], usize)>,
     patches: Patches,
     plain: ArrayVec<PlainRow, MAX_MANIFOLD_POINTS>,
+    previous_raw: ArrayVec<[u64; 7], 8>,
+    previous_normal: [u64; 3],
     normals: [Vector; 2],
     previous_mask: Option<Exclusion>,
     old: Vec<SolvedSite>,
@@ -113,6 +118,34 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
+    fn bits(p: &Contact) -> [u64; 7] {
+        let [a, b, c] = p.local_p1.to_array();
+        let [x, y, z] = p.local_p2.to_array();
+        [a, b, c, x, y, z, p.dist].map(f64::to_bits)
+    }
+
+    // 一个盒面最多有八个裁剪点，求解表已约简和重排，不能拿来校验原表。
+    pub(super) fn capture_raw(&mut self, manifolds: &[ContactManifold]) {
+        self.previous_raw.clear();
+        if let [m] = manifolds
+            && m.points.len() <= self.previous_raw.capacity()
+        {
+            self.previous_normal = m.local_n1.to_array().map(f64::to_bits);
+            self.previous_raw.extend(m.points.iter().map(Self::bits));
+        }
+    }
+
+    fn same_points(&self, m: &ContactManifold) -> bool {
+        !self.previous_raw.is_empty()
+            && self.previous_raw.len() == m.points.len()
+            && self.previous_normal == m.local_n1.to_array().map(f64::to_bits)
+            && self
+                .previous_raw
+                .iter()
+                .copied()
+                .eq(m.points.iter().map(Self::bits))
+    }
+
     pub(super) fn continued_rows(&self, rigid: &RigidPairContacts, m: &ContactManifold) -> u8 {
         const { assert!(MAX_MANIFOLD_POINTS <= u8::BITS as usize) };
         let mut claimed = 0u8;
@@ -342,7 +375,7 @@ fn reassign(
     );
 }
 
-fn body_pose(body: &RigidBody) -> Pose {
+pub(super) fn body_pose(body: &RigidBody) -> Pose {
     Pose {
         translation: vec3(body.position().translation),
         rotation: quat(body.position().rotation),
@@ -436,6 +469,7 @@ impl<'a> Surface<'a> {
         manifolds: &[ContactManifold],
         arrival: Option<&SweepHit>,
         retained: bool,
+        check: super::contact_graph::revisions::Check<'_>,
         scratch: &mut Scratch,
     ) -> (Option<Self>, bool) {
         scratch.raw.clear();
@@ -491,10 +525,19 @@ impl<'a> Surface<'a> {
                             pair.b_in_a,
                         )
                 });
-            if !refresh_raw
+            let use_raw = !refresh_raw
                 && !split_face
-                && (driven_face || !convex::requires_motion(leaves, pair.b_in_a, &scratch.raw))
-            {
+                && (driven_face || {
+                    let required = check
+                        .previous
+                        .filter(|_| scratch.same_points(m))
+                        .unwrap_or_else(|| {
+                            convex::requires_motion(leaves, pair.b_in_a, &scratch.raw)
+                        });
+                    check.record(required);
+                    !required
+                });
+            if use_raw {
                 if !shapes.iter().any(|s| s.needs_boundary()) {
                     return (None, driven_face);
                 }

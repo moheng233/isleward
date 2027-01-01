@@ -147,6 +147,7 @@ pub(super) fn process_pair(
     query_dispatcher: &dyn PersistentQueryDispatcher<ContactManifoldData, ContactData>,
     awake_body_mask: &[bool],
     hint: &mut u16,
+    check: super::contact_graph::revisions::Check<'_>,
     snd: &std::sync::mpsc::Sender<PairTransition>,
     scratch: &mut Scratch,
 ) -> u8 {
@@ -410,6 +411,9 @@ pub(super) fn process_pair(
         let margin = support.map_or(effective_prediction_distance, |(_, limit)| {
             effective_prediction_distance.max(limit + contact_skin_sum)
         });
+        if check.previous.is_some() {
+            scratch.capture_raw(rigid.manifolds.as_slice());
+        }
         if let (Some(first), Some(second)) = (co1.shape.parry(), co2.shape.parry()) {
             rigid.manifolds.edit(|manifolds| {
                 let _ = query_dispatcher.contact_manifolds(
@@ -464,6 +468,7 @@ pub(super) fn process_pair(
             rigid.manifolds.as_slice(),
             arrival,
             retained > 0.,
+            check,
             scratch,
         );
         let derived = surface.is_some();

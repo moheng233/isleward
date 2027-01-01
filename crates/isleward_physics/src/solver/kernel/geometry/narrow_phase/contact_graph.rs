@@ -6,6 +6,9 @@ use crate::solver::kernel::geometry::{
     TemporaryInteractionIndex,
 };
 
+pub(super) mod revisions;
+use revisions::Revisions;
+
 #[derive(Clone)]
 pub(super) struct ContactGraph {
     pub(super) edges: ContactEdges,
@@ -26,6 +29,7 @@ pub(super) struct ContactEdges {
     links: InteractionGraph<ColliderHandle, ()>,
     pairs: Vec<ContactPair>,
     hints: Vec<u16>,
+    revisions: Revisions,
 }
 
 impl ContactEdges {
@@ -107,11 +111,13 @@ impl ContactGraph {
         };
         edges.pairs.push(pair);
         edges.hints.push(0);
+        edges.revisions.insert(edges.links.graph.nodes.len());
         self.forces.positions.push(u32::MAX);
         self.check_lengths();
     }
 
     pub(super) fn release_node(&mut self, node: ColliderGraphIndex) {
+        self.edges.revisions.release(node);
         self.edges.links.release_node(node);
     }
 
@@ -126,6 +132,7 @@ impl ContactGraph {
             links,
             pairs,
             hints,
+            revisions,
         } = &mut self.edges;
         #[cfg(test)]
         super::solver_graph::count(|v| v.removed += 1);
@@ -148,6 +155,7 @@ impl ContactGraph {
         self.forces.remove(edge);
         self.forces.positions.swap_remove(index);
         hints.swap_remove(index);
+        revisions.remove(index);
         links.remove_pair(id);
         let mut pair = pairs.swap_remove(index);
         clear_pair_solver_color(&mut self.colors, &mut pair);
@@ -193,6 +201,9 @@ impl ContactGraph {
         let n = self.edges.links.graph.edges.len();
         debug_assert_eq!(self.edges.pairs.len(), n);
         debug_assert_eq!(self.edges.hints.len(), n);
+        self.edges
+            .revisions
+            .check_lengths(self.edges.links.graph.nodes.len(), n);
         debug_assert_eq!(self.forces.positions.len(), n);
     }
 }

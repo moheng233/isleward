@@ -91,6 +91,13 @@ impl Gangway {
     }
 
     pub(super) fn drive(&self, player: Option<Character>) -> Drive {
+        // 放稳后由铰链下限承重，避免伺服器修正微小角差而持续唤醒整船。
+        if self.state.deployed() {
+            return Drive {
+                target_speed: 0.,
+                available_j: 0.,
+            };
+        }
         let target_speed = if self.state.stow && self.state.occupied(player) {
             0.
         } else {

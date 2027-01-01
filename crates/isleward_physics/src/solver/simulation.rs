@@ -1,7 +1,7 @@
 use super::kernel as r;
 use super::{
     Collider, ContactDiagnostic, FRICTION, Pose, Report,
-    small_steps::{SmallStepConfig, SmallStepStats},
+    small_steps::{LoadContact, SmallStepConfig, SmallStepStats},
 };
 use crate::{
     BodyGeometry, BodyOf, Mass,
@@ -278,6 +278,41 @@ impl Simulation {
         self.bindings
             .get(&b.id)
             .is_some_and(|entry| entry.geometry.matches(&b.colliders))
+    }
+
+    // 休眠岛不产生本刻冲量，沿本体的接触边查询支撑，不向当刻补写冲量。
+    pub(super) fn has_sleeping_load(
+        &self,
+        body: &BodyOf<impl BodyGeometry>,
+        accept: impl Fn(LoadContact) -> bool,
+    ) -> bool {
+        let Some(binding) = self.bindings.get(&body.id) else {
+            return false;
+        };
+        let rb = &self.world.bodies[binding.handle];
+        if !rb.is_sleeping() || !binding.geometry.matches(&body.colliders) {
+            return false;
+        }
+        let center = vector(body.center());
+        let narrow = &self.world.narrow_phase;
+        for &collider in rb.colliders() {
+            for (edge, other) in narrow.touching_edges_with(collider) {
+                let Some(parent) = self.world.colliders[other].parent() else {
+                    continue;
+                };
+                let pair = narrow.contact_pair_at(edge).expect("live contact");
+                if pair.has_retained_load(collider, center, |point, normal| {
+                    accept(LoadContact {
+                        other: self.world.bodies[parent].id,
+                        point: vec3(point),
+                        normal: vec3(normal),
+                    })
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[cfg(test)]

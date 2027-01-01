@@ -21,6 +21,41 @@ fn load() -> [Body; 2] {
 }
 
 #[test]
+fn unloaded_touch_is_not_support_even_when_asleep() {
+    let mut pair = load();
+    pair[1].gravity = DVec3::ZERO;
+    let mut broad = BroadPhase::default();
+    let mut solver = SmallSteps::default();
+    for _ in 0..60 {
+        solver.step(&mut broad, &mut pair, DT).unwrap();
+        assert!(!solver.has_load_contact(&pair[1], |_| true));
+    }
+    assert!(pair[1].sleeping);
+    assert_eq!(pair[1].pose.translation, DVec3::ZERO);
+}
+
+#[test]
+fn sleeping_load_tracks_the_support_until_it_is_removed() {
+    for (base, cargo) in [(1, 2), (2, 1)] {
+        let mut pair = load();
+        pair[0].id = base;
+        pair[1].id = cargo;
+        let mut broad = BroadPhase::default();
+        let mut solver = SmallSteps::default();
+        for _ in 0..60 {
+            solver.step(&mut broad, &mut pair, DT).unwrap();
+            assert!(solver.has_load_contact(&pair[1], |c| {
+                c.other == base && c.normal.z > 0.99 && c.point.z < pair[1].center().z
+            }));
+        }
+        assert!(pair[1].sleeping);
+        solver.step(&mut broad, &mut pair[1..], DT).unwrap();
+        assert!(!solver.has_load_contact(&pair[1], |_| true));
+        assert!(!pair[1].sleeping && pair[1].linear.z < 0.);
+    }
+}
+
+#[test]
 fn empty_and_prescribed_scenes_expire_old_supports() {
     let mut bp = BroadPhase::default();
     let mut engine = SmallSteps::new(SmallStepConfig::default()).unwrap();

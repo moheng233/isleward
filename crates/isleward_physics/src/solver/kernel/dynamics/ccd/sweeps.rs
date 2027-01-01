@@ -730,10 +730,11 @@ impl SweepLeaf<'_> {
             let axis = if other == 0 { a.normal } else { -a.normal };
             let n = a.poses[other].rotation.conjugate() * axis;
             let extreme = self.support(other, n);
+            let on_support = |p: DVec3| (extreme - p).dot(n) <= roundoff;
             let mut sum = DVec3::ZERO;
             let mut count = 0;
             for &p in self.vertices(other) {
-                if (extreme - p).dot(n) <= roundoff {
+                if on_support(p) {
                     sum += p;
                     count += 1;
                 }
@@ -781,11 +782,12 @@ impl SweepLeaf<'_> {
                             .all(|x| x.is_finite() && x <= roundoff)
                     })
             };
-            if count == 2
+            // 窄面斜交时只有面边穿过对方，仍须证明同一个材料点在整个时间窗内都未离开。
+            if count >= 2
                 && !self.pair.sensor
                 && self
-                    .supporting_edge(other, a, roundoff)
-                    .is_some_and(edge_inside)
+                    .segments(other)
+                    .any(|edge| edge.into_iter().all(on_support) && edge_inside(edge))
             {
                 return true;
             }

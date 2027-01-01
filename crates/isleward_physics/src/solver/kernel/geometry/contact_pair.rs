@@ -426,6 +426,37 @@ impl ContactPair {
         self.contacts.solver_manifolds()
     }
 
+    pub(in crate::solver) fn has_retained_load(
+        &self,
+        collider: ColliderHandle,
+        center: Vector,
+        accept: impl Fn(Vector, Vector) -> bool,
+    ) -> bool {
+        let first = self.collider1 == collider;
+        for manifold in self.solver_manifolds() {
+            let data = &manifold.data;
+            let flags = data.solver_flags;
+            if !flags.contains(SolverFlags::COMPUTE_RIGID_IMPULSES)
+                || flags.contains(SolverFlags::PREDICTED_SUPPORT)
+            {
+                continue;
+            }
+            let normal = if first { -data.normal } else { data.normal };
+            // 只认上次实际承重且仍相接的行，热启动缓存本身不代表支撑。
+            for row in &data.solver_contacts {
+                if !row.was_loaded() || row.dist > crate::precision::RIGID_CONTACT_M {
+                    continue;
+                }
+                let p = &manifold.points[row.contact_indices()[0] as usize].data;
+                let arm = if first { p.solver_dp1 } else { p.solver_dp2 };
+                if accept(center + arm, normal) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn candidates(&self) -> &[ContactManifold] {
         self.contacts.manifolds.as_slice()
     }
@@ -627,7 +658,6 @@ pub type ContactId = u64;
 
 pub const NEW_CONTACT_BIT: ContactId = 1 << 31;
 
-#[cfg(test)]
 impl SolverContact {
     pub(crate) fn was_loaded(&self) -> bool {
         self.contact_id[0] & NEW_CONTACT_BIT == 0

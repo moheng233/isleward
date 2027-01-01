@@ -40,7 +40,12 @@ fn gangway() -> VoxelModel {
                 };
                 put(x, y, level, material, profile);
             }
-            for y in [-7, 6] {
+            // 扶手内收一格，收梯时避开舱口两侧的立柱。
+            for (y, rail) in [(-7, -6), (6, 5)] {
+                if step == 0 && x < a + 2 {
+                    put(x, y, 0, STEEL_PANEL, Shape::Full);
+                    put(x, rail, 0, STEEL_PANEL, Shape::Full);
+                }
                 for level in (z - 1).max(1)..z + 2 {
                     if x == HINGE.x - 1 && level < z + 1 {
                         continue;
@@ -56,18 +61,18 @@ fn gangway() -> VoxelModel {
                     continue;
                 }
                 if x == a + 1 && (step % 2 == 0 || step == 7) {
-                    for level in z + 2..z + 9 {
-                        put(x, y, level, WHITE, Shape::Full);
+                    for level in (z + 1).max(2)..z + 8 {
+                        put(x, rail, level, WHITE, Shape::Full);
                     }
                 }
                 let height = z + 8 + (x - a) / 2;
-                put(x, y, height, BRASS, Shape::Full);
+                put(x, rail, height, BRASS, Shape::Full);
                 let slope = if (x - a) % 2 == 0 {
                     Shape::Full
                 } else {
                     Shape::RampUpXNeg
                 };
-                put(x, y, height + 1, BRASS, slope);
+                put(x, rail, height + 1, BRASS, slope);
             }
         }
     }

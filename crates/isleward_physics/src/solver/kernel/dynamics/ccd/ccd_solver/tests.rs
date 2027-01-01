@@ -1371,6 +1371,44 @@ fn chain_tail_edge_can_slide_out_separate_and_reenter_at_the_opposite_rim() {
 }
 
 #[test]
+fn crossed_support_faces_need_no_time_refinement() {
+    // 两个窄面交叉，所有角点和两个面心都在交叠区域之外。
+    let mut f = Fixture::default();
+    f.add(
+        mover(Vector::ZERO, Vector::ZERO),
+        [centered([0.125, 4., 0.5])],
+    );
+    f.add(
+        mover(Vector::ONE, Vector::new(0.001, 0., -1e-13)),
+        [centered([4., 0.125, 0.5])],
+    );
+    f.paths[1].angular = Vector::Z * 3e-8;
+    let scene = SweepScene {
+        bodies: &f.world.bodies,
+        colliders: &f.world.colliders,
+        joints: &f.world.impulse_joints,
+        narrow_phase: &f.world.narrow_phase,
+        solved: None,
+        hooks: &(),
+    };
+    let window = Window {
+        time: 0.,
+        external_dt: H,
+        drift_dt: H,
+    };
+    assert_eq!(
+        f.world
+            .ccd_solver
+            .query_limited(scene, window, &f.paths, 1, &mut f.result),
+        Frontier::Clear
+    );
+    let gap = 2_f64.powi(-35);
+    f.paths[1].pose.translation.z += gap;
+    f.paths[1].linear.z = -1.;
+    f.hit(0., H, &(), gap);
+}
+
+#[test]
 fn resting_faces_with_residual_spin_do_not_exhaust_the_sweep_budget() {
     for sliding in [0., 16.] {
         let mut f = Fixture::default();

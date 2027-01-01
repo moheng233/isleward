@@ -160,23 +160,15 @@ impl LogicWorld {
         if body.linear.length() > 0.2 || body.angular.length() > 0.04 {
             return false;
         }
-        self.physics.small_steps.impulses().iter().any(|c| {
-            let (support, up) = if c.second == body.id {
-                (c.first, c.normal.z)
-            } else if c.first == body.id {
-                (c.second, -c.normal.z)
-            } else {
-                return false;
-            };
-            support != ramp.local
-                && up > 0.9
-                && c.normal_impulse > 0.
+        self.physics.small_steps.has_load_contact(body, |c| {
+            c.other != ramp.local
+                && c.normal.z > 0.9
                 && c.point.z < body.center().z
                 && self
                     .physics
                     .projection
                     .body(SpatialId {
-                        local: support,
+                        local: c.other,
                         ..ramp
                     })
                     .is_some_and(|b| b.prescribed)

@@ -103,6 +103,13 @@ pub struct SmallSteps {
     simulation: Simulation,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LoadContact {
+    pub other: u64,
+    pub point: DVec3,
+    pub normal: DVec3,
+}
+
 impl Default for SmallSteps {
     fn default() -> Self {
         Self::new(SmallStepConfig::default()).expect("valid default solver parameters")
@@ -166,6 +173,31 @@ impl SmallSteps {
 
     pub fn impulses(&self) -> &[ContactDiagnostic] {
         self.simulation.impulses()
+    }
+
+    pub fn has_load_contact(
+        &self,
+        body: &BodyOf<impl BodyGeometry>,
+        accept: impl Fn(LoadContact) -> bool,
+    ) -> bool {
+        if body.sleeping {
+            return self.simulation.has_sleeping_load(body, accept);
+        }
+        self.impulses().iter().any(|c| {
+            let (other, normal) = if c.second == body.id {
+                (c.first, c.normal)
+            } else if c.first == body.id {
+                (c.second, -c.normal)
+            } else {
+                return false;
+            };
+            c.normal_impulse > 0.
+                && accept(LoadContact {
+                    other,
+                    point: c.point,
+                    normal,
+                })
+        })
     }
 
     pub fn translate_impulses(&mut self, delta: DVec3) {

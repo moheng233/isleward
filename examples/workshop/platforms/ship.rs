@@ -22,6 +22,8 @@ pub(super) fn moor(world: &mut LogicWorld, origin: DVec3) -> Result<(), String> 
         rotation: DQuat::from_rotation_z(std::f64::consts::PI),
     };
     let ship = world.spawn_rigid(model, pose, DVec3::ZERO)?;
+    // 梯脚和船脚齐平，随船一起落座，避免在已承重的甲板上生成梯脚。
+    gangway::mount(world, ship)?;
     forest::settle(
         world,
         StructureCommand {
@@ -32,7 +34,6 @@ pub(super) fn moor(world: &mut LogicWorld, origin: DVec3) -> Result<(), String> 
             install: cabin::furniture(),
         },
     )?;
-    gangway::mount(world, ship)?;
     Ok(())
 }
 
@@ -330,6 +331,21 @@ mod tests {
                 .iter()
                 .all(|p| arrived.parts.get(p.key()).is_some())
         );
+        world.pilot_control(ship, PilotInput::default());
+        helm(&mut world, HelmCommand::Gangway { ship, stow: false })?;
+        // 梯脚触地会产生碰撞，但不应在每刻重复拆分四个物理子步。
+        let mut sweeps = 0;
+        for _ in 0..200 {
+            world.step([])?;
+            sweeps += world.small_step_stats().unwrap().sweeps;
+        }
+        assert!(sweeps < 200, "放梯期间追加了 {sweeps} 次碰撞扫描");
+        world.advance_before(world.next_tick() + 60)?;
+        let parked = world.snapshot(ship).unwrap();
+        assert!(parked.gangway().unwrap().deployed());
+        assert!(parked.sleeping && world.snapshot(ramp).unwrap().sleeping);
+        assert!(parked.pilot.is_some_and(|p| p.landed && !p.powered));
+        assert_eq!(world.small_step_stats().unwrap().sweeps, 0);
         helm(&mut world, HelmCommand::Leave { ship })?;
         world.advance_before(world.next_tick() + 240)?;
         assert!(world.gangway(ship).unwrap().deployed());
@@ -338,6 +354,9 @@ mod tests {
         let player = world.player().unwrap();
         assert!(!player.flying());
         assert_eq!(player.support.unwrap().body, gates[FREE].get());
+        world.workshop_control(WorkshopControl::default());
+        world.advance_before(world.next_tick() + 90)?;
+        assert!(world.snapshot(ship).unwrap().sleeping && world.snapshot(ramp).unwrap().sleeping);
         Ok(())
     }
 }

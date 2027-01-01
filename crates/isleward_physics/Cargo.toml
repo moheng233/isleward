@@ -14,6 +14,7 @@ path = "src/solver/kernel"
 [features]
 default = ["adaptive-merge"]
 bench-narrow = []
+avbd = []
 adaptive-merge = []
 
 [dependencies]

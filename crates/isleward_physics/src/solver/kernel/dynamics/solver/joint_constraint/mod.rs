@@ -1,5 +1,7 @@
 // Adapted by Isleward from Rapier b0f27467, src/dynamics/solver/joint_constraint/mod.rs (Apache-2.0, see LICENSE-RAPIER).
 pub(super) use joint_velocity_constraint::JointConstraint;
+#[cfg(feature = "avbd")]
+pub(super) use joint_velocity_constraint::WritebackId;
 pub use joint_velocity_constraint::{JointSolverBody, MotorParameters};
 
 pub(crate) use joint_constraint_builder::JointConstraintBuilder;

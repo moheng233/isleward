@@ -1744,6 +1744,48 @@ fn immediate_repeats_are_local_to_the_resolved_site_and_bounded_travel() {
 }
 
 #[test]
+fn immediate_pivot_repeats_do_not_hide_the_faster_end() {
+    use crate::solver::kernel::pipeline::toi::{Phase, SolvedPass};
+    let time = 1_f64;
+    let mut f = Fixture::default();
+    f.add(
+        mover(Vector::ZERO, Vector::new(0.25, -0.2375, 0.)),
+        [centered([0.125; 3])],
+    );
+    f.add(
+        RigidBodyBuilder::fixed().translation(Vector::X * 0.25_f64.next_up()),
+        [centered([0.125; 3])],
+    );
+    f.paths[0].time = time;
+    f.paths[0].angular.z = 1.9;
+    let mut pass = SolvedPass::new(
+        Phase::Impact,
+        Window {
+            time,
+            external_dt: 0.,
+            drift_dt: 0.002,
+        },
+    );
+    pass.contact_tolerance = 0.0005;
+    let end = time + pass.window.drift_dt;
+    f.hit(time, end, &(), time.next_up());
+    pass.arrivals = f.result.hits.clone();
+    assert_eq!(pass.arrivals.len(), 4);
+    for hit in &mut pass.arrivals {
+        assert_eq!(hit.at, time.next_up());
+        hit.at = time;
+    }
+    f.query_after(time, end, &(), Some(&pass));
+    assert_eq!(f.result.hits.len(), 2, "{:?}", f.result.hits);
+    assert!(
+        f.result
+            .hits
+            .iter()
+            .all(|hit| hit.site.point.local[0].y < 0.)
+    );
+}
+
+#[test]
 fn adjacent_absolute_times_resolve_an_endpoint_entry_without_another_refinement() {
     let start = 1.0_f64;
     let end = start.next_up();

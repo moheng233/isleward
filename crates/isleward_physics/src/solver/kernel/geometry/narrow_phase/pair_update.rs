@@ -710,6 +710,18 @@ pub(super) fn process_pair(
         }
 
         let previous = rigid.friction_anchor.take();
+        #[cfg(feature = "avbd")]
+        {
+            rigid.friction_anchor = super::stiction::patch::update(
+                rigid.solver_manifolds_mut(),
+                [rb1, rb2],
+                [*co1.pos, *co2.pos],
+                pos12,
+                previous,
+                changed,
+            );
+        }
+        #[cfg(not(feature = "avbd"))]
         if !predicted && let [m] = rigid.solver_manifolds_mut() {
             rigid.friction_anchor = super::stiction::update(
                 m,

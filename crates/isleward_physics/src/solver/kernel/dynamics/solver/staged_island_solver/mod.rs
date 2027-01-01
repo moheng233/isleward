@@ -1,4 +1,6 @@
 // Adapted by Isleward from Rapier b0f27467, src/dynamics/solver/staged_island_solver/mod.rs (Apache-2.0, see LICENSE-RAPIER).
+#[cfg(any(test, feature = "avbd"))]
+mod avbd;
 mod delta;
 mod diagnostics;
 mod helpers;
@@ -197,6 +199,8 @@ unsafe impl Sync for SharedCtx<'_> {}
 pub(crate) struct StagedIslandSolver {
     #[cfg(feature = "adaptive-merge")]
     assembly: merging::Assembly,
+    #[cfg(feature = "avbd")]
+    avbd: avbd::Session,
     pub contact_constraints: ContactConstraintsSet,
     pub joint_constraints: JointConstraintsSet,
     pub diagnostics: diagnostics::Diagnostics,
@@ -240,6 +244,8 @@ impl StagedIslandSolver {
         Self {
             #[cfg(feature = "adaptive-merge")]
             assembly: merging::Assembly::default(),
+            #[cfg(feature = "avbd")]
+            avbd: avbd::Session::default(),
             contact_constraints: ContactConstraintsSet::new(),
             joint_constraints: JointConstraintsSet::new(),
             diagnostics: diagnostics::Diagnostics::default(),

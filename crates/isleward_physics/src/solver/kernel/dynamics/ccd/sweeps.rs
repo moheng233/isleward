@@ -302,6 +302,12 @@ impl SweepLeaf<'_> {
             .sum()
     }
 
+    fn spin_acceleration(&self) -> Real {
+        (0..2)
+            .map(|i| self.pair.motion[i].angular.length_squared() * self.radius[i])
+            .sum()
+    }
+
     fn axial_speed(&self, n: DVec3) -> Real {
         (0..2)
             .map(|i| vec3(self.pair.motion[i].angular).cross(n).length() * self.radius[i])
@@ -330,15 +336,12 @@ impl SweepLeaf<'_> {
         let start = pass.window.time;
         let dt = pass.window.drift_dt;
         // 绕质心匀速转动时，每个顶点在固定轴上的投影与端点弦线之差至多为 |ω|²r·dt²/8。
-        let curvature = (0..2)
-            .map(|i| self.pair.motion[i].angular.length_squared() * self.radius[i])
-            .sum::<Real>();
         let limit = if anchors.is_some() {
             CONTACT_BAND_M.min(pass.contact_tolerance)
         } else {
             pass.contact_tolerance
         };
-        let margin = limit - curvature * dt.powi(2) / 8.;
+        let margin = limit - self.spin_acceleration() * dt.powi(2) / 8.;
         margin > 0.
             && [start, start + dt].into_iter().all(|t| {
                 let [a, b] = self.poses(t);
@@ -413,17 +416,20 @@ impl SweepLeaf<'_> {
             })
     }
 
-    fn repeated_arrival(&self, at: Real, site: &Site, roundoff: Real) -> bool {
+    fn repeated_arrival(&self, at: Real, site: &Site, roundoff: Real, velocity: DVec3) -> bool {
         let Some((_, pass)) = self.pair.solved else {
             return false;
         };
         if pass.arrivals.is_empty() || at != pass.window.time.next_up() || self.pair.sensor {
             return false;
         }
-        // 纠偏漂移可能把同一棱重新推入舍入带。仅在整段余程的相对行程受限时延续接触。
-        let speed = self.relative.length() + self.spin_speed();
-        if speed * pass.window.drift_dt > pass.contact_tolerance {
-            return false;
+        let dt = pass.window.drift_dt;
+        if (self.relative.length() + self.spin_speed()) * dt > pass.contact_tolerance {
+            // 绕支点转动时远端行程不代表支点行程。由两侧向心加速度界定同一对材料点的余程。
+            let travel = dt * (velocity.length() + 0.5 * dt * self.spin_acceleration());
+            if travel + roundoff > CONTACT_BAND_M.min(pass.contact_tolerance) {
+                return false;
+            }
         }
         let key = self.pair.colliders.map(ColliderHandle::into_raw_parts);
         let start = pass
@@ -650,10 +656,8 @@ impl SweepLeaf<'_> {
         }
         // 插值两端分离轴。对任一对材料点，投影二阶导数还含 2n'·v 项。
         let dt = b.time - a.time;
-        let curvature = (0..2)
-            .map(|i| self.pair.motion[i].angular.length_squared() * self.radius[i])
-            .sum::<Real>();
-        let deviation = dt * (0.5 * dt * curvature + a.normal.distance(b.normal) * speed);
+        let deviation =
+            dt * (0.5 * dt * self.spin_acceleration() + a.normal.distance(b.normal) * speed);
         deviation < (a.gap.sqrt() + b.gap.sqrt()).powi(2)
     }
 
@@ -1598,7 +1602,9 @@ impl SweepLeaf<'_> {
             });
             let normal = poses[0].rotation * w.n_a;
             (b - a).dot(normal) < 0.
-                && !(adjacent && arrival.is_none() && self.repeated_arrival(at, site, roundoff))
+                && !(adjacent
+                    && arrival.is_none()
+                    && self.repeated_arrival(at, site, roundoff, b - a))
                 && !self.supported_arrival(site, normal)
         };
         let hit = |site| SweepHit {

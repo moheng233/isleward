@@ -53,6 +53,26 @@ pub(super) struct ObservationSlots<'a> {
 }
 
 impl Diagnostics {
+    #[cfg(feature = "avbd")]
+    pub(super) fn block_body(
+        &mut self,
+        slot: usize,
+        delta: super::avbd::Twist,
+        free: Option<FreeMotion>,
+    ) {
+        if self.audit
+            && let Some(motion) = free
+        {
+            self.free.push(Some(motion));
+        }
+        if self.convergence {
+            if self.sweep.len() <= slot {
+                self.sweep.resize(slot + 1, Sweep::Missing);
+            }
+            self.sweep[slot] = Sweep::Delta(delta.linvel, delta.angvel);
+        }
+    }
+
     #[cfg(feature = "adaptive-merge")]
     pub(super) fn balanced_free(
         &mut self,
@@ -98,7 +118,7 @@ impl Diagnostics {
         }
     }
 
-    #[cfg(feature = "adaptive-merge")]
+    #[cfg(any(feature = "avbd", feature = "adaptive-merge"))]
     pub(super) fn block_seed(
         &mut self,
         r: crate::solver::kernel::pipeline::toi::SolvedRow,
@@ -114,6 +134,14 @@ impl Diagnostics {
                 normal,
                 friction,
             }));
+        }
+    }
+
+    #[cfg(feature = "avbd")]
+    pub(super) fn block_rounds(&mut self, warm: usize, correction: usize, rounds: usize) {
+        self.warm_rows.push(warm);
+        if self.convergence && rounds > 0 {
+            self.rounds.push(Rounds::Observed(correction, rounds));
         }
     }
 

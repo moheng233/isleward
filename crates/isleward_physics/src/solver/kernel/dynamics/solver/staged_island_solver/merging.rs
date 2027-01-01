@@ -545,6 +545,10 @@ impl Assembly {
             data.warmstart_impulse = data.impulse;
             data.warmstart_tangent_impulse = data.tangent_impulse;
             data.warmstart_tangent_world = force - data.impulse * axis;
+            #[cfg(feature = "avbd")]
+            {
+                data.memory = Default::default();
+            }
             if self.reused[i] {
                 warm += 1;
                 diagnostics.block_seed(r, data.impulse, data.warmstart_tangent_world);

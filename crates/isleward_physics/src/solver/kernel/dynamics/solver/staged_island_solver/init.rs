@@ -46,14 +46,65 @@ impl StagedIslandSolver {
         let active = islands.island(island_id).bodies();
         let window = pass.as_ref().map(|p| p.window);
         let mut joint_samples = JointSamples::default();
-        #[cfg(feature = "adaptive-merge")]
-        let mut remaining = None;
+        #[cfg(feature = "avbd")]
+        assert!(pass.is_some(), "AVBD requires timed input");
         if let Some(p) = pass.as_deref_mut() {
             p.affected.clear();
             p.freeze(graph, store, impulse_joints, joint_indices);
             if let Some(set) = update {
                 p.affected
                     .extend(set.outputs().iter().map(|&i| active[i as usize]));
+            }
+        }
+        #[cfg(feature = "adaptive-merge")]
+        let mut remaining = if update.is_none()
+            && joint_indices.is_empty()
+            && active.len() >= 2
+            && base_params.num_solver_iterations == 1
+            && islands.solve_groups.iter().all(|g| g.extra_iters == 0)
+            && let Some(p) = pass.as_deref_mut()
+            && p.window.external_dt > 0.
+            && !p.rows.is_empty()
+            && self.assembly.prepare(active, bodies, store, p, base_params)
+        {
+            if self.assembly.complete() {
+                self.diagnostics
+                    .balanced_free(active, bodies, p.window.external_dt);
+                self.assembly
+                    .commit(active, bodies, store, p, &mut self.diagnostics);
+                return;
+            }
+            Some(self.assembly.separate(store, graph, p))
+        } else {
+            None
+        };
+        #[cfg(feature = "adaptive-merge")]
+        let graph = remaining.as_ref().unwrap_or(graph);
+        #[cfg(feature = "avbd")]
+        if let Some(p) = pass.as_deref_mut() {
+            p.projection.clear();
+            self.avbd.solve(
+                active,
+                bodies,
+                store,
+                islands,
+                impulse_joints,
+                joint_indices,
+                base_params,
+                update,
+                p,
+                &mut self.diagnostics,
+            );
+            #[cfg(feature = "adaptive-merge")]
+            if let Some(g) = remaining.take() {
+                self.assembly.restore(g, p);
+                self.assembly
+                    .commit(active, bodies, store, p, &mut self.diagnostics);
+            }
+            return;
+        }
+        if let Some(p) = pass.as_deref_mut() {
+            if update.is_some() {
                 if joint_indices.is_empty()
                     && super::SweepProjection::commit(p, bodies, store, &mut self.diagnostics)
                 {
@@ -61,24 +112,6 @@ impl StagedIslandSolver {
                 }
                 p.projection.clear();
             } else {
-                #[cfg(feature = "adaptive-merge")]
-                if joint_indices.is_empty()
-                    && active.len() >= 2
-                    && base_params.num_solver_iterations == 1
-                    && islands.solve_groups.iter().all(|g| g.extra_iters == 0)
-                    && p.window.external_dt > 0.
-                    && !p.rows.is_empty()
-                    && self.assembly.prepare(active, bodies, store, p, base_params)
-                {
-                    if self.assembly.complete() {
-                        self.diagnostics
-                            .balanced_free(active, bodies, p.window.external_dt);
-                        self.assembly
-                            .commit(active, bodies, store, p, &mut self.diagnostics);
-                        return;
-                    }
-                    remaining = Some(self.assembly.separate(store, graph, p));
-                }
                 let (keys, values) = p.prepare_joint_free(active, bodies);
                 joint_samples = JointSamples {
                     slots: keys,
@@ -86,8 +119,6 @@ impl StagedIslandSolver {
                 };
             }
         }
-        #[cfg(feature = "adaptive-merge")]
-        let graph = remaining.as_ref().unwrap_or(graph);
         let skipped = self.run_groups(
             num_workers,
             island_id,
@@ -108,7 +139,7 @@ impl StagedIslandSolver {
             pass.skipped_iterations = skipped;
             pass.reused_contact_chunks = self.deltas.iter().map(|d| d.reused).sum();
             #[cfg(feature = "adaptive-merge")]
-            if let Some(g) = remaining {
+            if let Some(g) = remaining.take() {
                 self.assembly.restore(g, pass);
                 self.assembly
                     .commit(active, bodies, store, pass, &mut self.diagnostics);

@@ -62,6 +62,9 @@ impl SweepProjection {
 
     pub(crate) fn predict(&mut self, hits: &[SweepHit], state: &State) {
         self.clear();
+        if cfg!(feature = "avbd") {
+            return;
+        }
         for group in hits.chunk_by(|a, b| a.colliders == b.colliders) {
             let Some(pair) = NormalProjection::predict(group, state) else {
                 self.clear();

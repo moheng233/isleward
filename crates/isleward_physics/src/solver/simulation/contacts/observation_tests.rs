@@ -14,8 +14,7 @@ fn world() -> r::State {
     w
 }
 
-#[test]
-fn patch_indices_preserve_collection_order_and_filtered_frame_positions() {
+fn observed_patches() -> Contacts {
     let mut w = world();
     w.gravity = -r::Vector::Z * 9.81;
     w.insert(
@@ -35,6 +34,12 @@ fn patch_indices_preserve_collection_order_and_filtered_frame_positions() {
     r::PhysicsPipeline::new().step(&mut w, &());
     contacts.collect(&w, 0., H, &mut SmallStepStats::default(), &mut Report::Off);
     assert_eq!(contacts.rows.len(), 12);
+    contacts
+}
+
+#[test]
+fn patch_indices_preserve_collection_order_and_filtered_frame_positions() {
+    let mut contacts = observed_patches();
     let mut expected: Vec<_> = (0..12).collect();
     expected.sort_by_key(|&i| contacts.rows[i].source.patch);
     assert_eq!(contacts.retained, expected);
@@ -60,6 +65,37 @@ fn patch_indices_preserve_collection_order_and_filtered_frame_positions() {
     for (sample, point) in frame.final_contacts.iter().zip(ends) {
         assert_eq!(sample.point, point);
     }
+}
+
+#[test]
+fn cached_order_rechecks_current_keys_ties_and_length_after_clear() {
+    let mut contacts = observed_patches();
+    let mut rows = std::mem::take(&mut contacts.rows);
+    let original = contacts.order.clone();
+    contacts.clear();
+    assert_eq!(contacts.order, original);
+    assert!(contacts.frame(H).final_contacts.is_empty());
+
+    let mut check = |rows: &[Row]| {
+        update_patch_order(rows, &mut contacts.order);
+        let mut expected: Vec<_> = (0..rows.len()).collect();
+        expected.sort_by_key(|&i| rows[i].source.patch);
+        assert_eq!(contacts.order, expected);
+    };
+    check(&rows);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.source.patch.bodies = [1, 2];
+        row.source.patch.leaves = [0, i % 3];
+    }
+    check(&rows);
+    for row in &mut rows {
+        row.source.patch.leaves = [0, 0];
+    }
+    check(&rows);
+    check(&rows[..5]);
+    check(&rows[1..]);
+    check(&[]);
+    check(&rows);
 }
 
 fn run_sweep(

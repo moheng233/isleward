@@ -53,11 +53,16 @@ struct Row {
     seed_index: u32,
 }
 
-fn patch_order(rows: &[Row], indices: &mut Vec<usize>) {
-    indices.clear();
-    indices.extend(0..rows.len());
+fn update_patch_order(rows: &[Row], order: &mut Vec<usize>) {
     // 同一接触面内的采集顺序决定等距匹配和冲量累加顺序。
-    indices.sort_unstable_by_key(|&i| (rows[i].source.patch, i));
+    let key = |&i: &usize| (rows[i].source.patch, i);
+    if order.len() != rows.len() {
+        order.clear();
+        order.extend(0..rows.len());
+    } else if order.is_sorted_by_key(key) {
+        return;
+    }
+    order.sort_unstable_by_key(key);
 }
 
 struct Observation<'a> {
@@ -70,6 +75,8 @@ struct Observation<'a> {
 pub(super) struct Contacts {
     starts: Vec<Start>,
     rows: Vec<Row>,
+    // 仅复用完整排列。末态按本次间隙筛选，不能删减下次待验证的行号。
+    order: Vec<usize>,
     retained: Vec<usize>,
     audit_seeds: Vec<(f64, DVec3)>,
     impulses: Vec<ContactDiagnostic>,
@@ -376,14 +383,19 @@ impl Contacts {
         if let Some(next) = frozen.first() {
             return Err(format!("unmatched solved row at {time}: {next:?}"));
         }
-        patch_order(&self.rows, &mut self.retained);
+        update_patch_order(&self.rows, &mut self.order);
         let mut constraints = 0;
         if let Some((e, m, id, ..)) = seeds.next() {
             return Err(format!("unmatched contact seed at {time}: {e}/{m}/{id}"));
         }
         let mut warm = Vec::new();
-        for &i in &self.retained {
+        for &i in &self.order {
             let row = &self.rows[i];
+            if row.gap <= tolerance
+                || (row.net.normal_impulse > SUPPORT_IMPULSE_NS && row.gap <= self.retention_m)
+            {
+                self.retained.push(i);
+            }
             if !row.solved {
                 continue;
             }
@@ -425,11 +437,6 @@ impl Contacts {
                 });
             }
         }
-        self.retained.retain(|&i| {
-            let r = &self.rows[i];
-            r.gap <= tolerance
-                || (r.net.normal_impulse > SUPPORT_IMPULSE_NS && r.gap <= self.retention_m)
-        });
         if constraints > 0 {
             stats.solves += 1;
             stats.contacts += constraints;

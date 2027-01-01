@@ -38,7 +38,7 @@ pub(super) struct Physics {
     input: WorkshopControl,
     workshop: Option<movement::Movement>,
     balanced: bool,
-    pub(super) contact_debug: bool,
+    pub(super) contact_debug: debug::Sampling,
     pub(super) contact_frame: Option<Arc<super::debug::ContactFrame>>,
     pub(super) contact_source_tick: Option<u64>,
 }
@@ -267,11 +267,12 @@ impl Physics {
                 }
                 self.small_steps.translate_impulses(velocity * DT);
             }
-            let contacts = (self.contact_debug && self.contact_frame.is_none()).then(|| {
-                let mut step = self.small_steps.contact_frame(&mut self.broad, bodies, DT);
-                step.events.clear();
-                (step, true)
-            });
+            let contacts =
+                (self.contact_debug.enabled() && self.contact_frame.is_none()).then(|| {
+                    let mut step = self.small_steps.contact_frame(&mut self.broad, bodies, DT);
+                    step.events.clear();
+                    (step, true)
+                });
             return Ok(AdvanceResult {
                 contacts,
                 skipped_motion: Some(velocity),
@@ -279,7 +280,7 @@ impl Physics {
         }
         self.balanced = false;
         self.small_steps.step(&mut self.broad, bodies, DT)?;
-        let contacts = self.contact_debug.then(|| {
+        let contacts = self.contact_debug.enabled().then(|| {
             (
                 self.small_steps.contact_frame(&mut self.broad, bodies, DT),
                 false,
@@ -578,6 +579,9 @@ impl LogicWorld {
         } else {
             Walk::Other
         };
+        self.physics
+            .small_steps
+            .set_layout_debug(self.physics.contact_debug == debug::Sampling::Solver);
         let AdvanceResult {
             contacts: contact_step,
             skipped_motion,
@@ -607,17 +611,15 @@ impl LogicWorld {
         for body in bodies {
             self.publish_motion(body);
         }
-        if self.physics.contact_debug {
+        if self.physics.contact_debug.enabled() {
             if let Some((step, cached)) = contact_step {
+                let id = |local| SpatialId {
+                    scope: self.ids.scope(),
+                    local,
+                };
                 let map_contact = |sample: solver::ContactSample| super::debug::Contact {
-                    first: SpatialId {
-                        scope: self.ids.scope(),
-                        local: sample.first,
-                    },
-                    second: SpatialId {
-                        scope: self.ids.scope(),
-                        local: sample.second,
-                    },
+                    first: id(sample.first),
+                    second: id(sample.second),
                     point: sample.point,
                     normal: sample.normal,
                     normal_impulse: sample.normal_impulse,
@@ -636,6 +638,14 @@ impl LogicWorld {
                     source_tick,
                     events: step.events.into_iter().map(map_contact).collect(),
                     final_contacts: step.final_contacts.into_iter().map(map_contact).collect(),
+                    layout: if cached {
+                        None
+                    } else {
+                        self.physics
+                            .small_steps
+                            .solver_layout()
+                            .map(|layout| layout.map_ids(id))
+                    },
                     truncated: step.truncated,
                 }));
             } else if let Some(velocity) = skipped_motion
@@ -645,6 +655,9 @@ impl LogicWorld {
                 let delta = velocity * DT;
                 for contact in &mut frame.final_contacts {
                     contact.point += delta;
+                }
+                if let Some(layout) = &mut frame.layout {
+                    layout.translate(delta);
                 }
                 frame.tick = self.next_tick;
                 frame.events.clear();

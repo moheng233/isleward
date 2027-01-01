@@ -1,3 +1,4 @@
+use super::debug::Sampling;
 use super::{
     Command, Control, Health, HealthCheck, LogicWorld, Outcome, SpatialId, SpatialSnapshot,
     TractorInput, TransactionId, WorkshopControl,
@@ -8,7 +9,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         mpsc::{self, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -181,7 +182,7 @@ pub struct Realtime<S = SpatialSnapshot> {
     epoch: Instant,
     first: u64,
     controls: Arc<Mutex<Controls>>,
-    contact_debug: Arc<AtomicBool>,
+    contact_debug: Arc<AtomicU8>,
     outstanding: usize,
     latest: Mailbox<S>,
     worker: Option<JoinHandle<Result<(), String>>>,
@@ -213,7 +214,7 @@ impl<S> Realtime<S> {
         let (tx, rx) = mpsc::sync_channel(CAPACITY);
         let controls = Arc::new(Mutex::new(Controls::default()));
         let inputs = controls.clone();
-        let contact_debug = Arc::new(AtomicBool::new(false));
+        let contact_debug = Arc::new(AtomicU8::new(Sampling::Off as u8));
         let debug_enabled = contact_debug.clone();
         let latest = Mailbox::<S>::default();
         let output = latest.clone();
@@ -254,7 +255,11 @@ impl<S> Realtime<S> {
                         &mut world,
                         epoch.elapsed(),
                     );
-                world.set_contact_debug(debug_enabled.load(Ordering::Relaxed));
+                world.set_physics_debug(match debug_enabled.load(Ordering::Relaxed) {
+                    value if value == Sampling::Solver as u8 => Sampling::Solver,
+                    value if value == Sampling::Contacts as u8 => Sampling::Contacts,
+                    _ => Sampling::Off,
+                });
                 let report = world.step_commands(commands.drain(..))?;
                 let snapshot = project(&world)?;
                 let mut slot = output.lock().unwrap();
@@ -318,7 +323,11 @@ impl<S> Realtime<S> {
     }
 
     pub fn set_contact_debug(&self, enabled: bool) {
-        self.contact_debug.store(enabled, Ordering::Relaxed);
+        self.set_physics_debug(Sampling::contacts(enabled));
+    }
+
+    pub fn set_physics_debug(&self, sampling: Sampling) {
+        self.contact_debug.store(sampling as u8, Ordering::Relaxed);
     }
 
     pub fn release_control(&self) -> Result<(), String> {

@@ -6,6 +6,26 @@ use isleward_physics::{
 };
 
 pub use isleward_physics::character::{EYE_HEIGHT, HEIGHT, RADIUS, STEP_HEIGHT};
+pub use isleward_physics::solver::layout::{ConstraintKind, SolverBackend, SolverLayout};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Sampling {
+    #[default]
+    Off,
+    Contacts,
+    Solver,
+}
+
+impl Sampling {
+    pub fn contacts(enabled: bool) -> Self {
+        if enabled { Self::Contacts } else { Self::Off }
+    }
+
+    pub fn enabled(self) -> bool {
+        self != Self::Off
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -102,5 +122,6 @@ pub struct ContactFrame {
     pub source_tick: u64,
     pub events: Vec<Contact>,
     pub final_contacts: Vec<Contact>,
+    pub layout: Option<SolverLayout<super::SpatialId>>,
     pub truncated: bool,
 }

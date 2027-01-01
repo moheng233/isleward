@@ -468,7 +468,7 @@ impl Physics {
                 &drives,
                 &mut loose,
                 &mut self.broad,
-                self.contact_debug,
+                self.contact_debug.enabled(),
             )
             .map_err(fail)
             .inspect_err(|e| self.log_failure(Stage::Advance, bodies, e))?;
@@ -490,7 +490,7 @@ impl Physics {
             axis.power_w = a.consumed_j / DT;
             axis.energy_j += a.consumed_j;
         }
-        let contacts = self.contact_debug.then_some((result, false));
+        let contacts = self.contact_debug.enabled().then_some((result, false));
         Ok(AdvanceResult {
             contacts,
             skipped_motion: None,

@@ -379,8 +379,12 @@ fn valid_pose(pose: Pose) -> bool {
 
 impl LogicWorld {
     pub fn set_contact_debug(&mut self, enabled: bool) {
-        self.physics.contact_debug = enabled;
-        if !enabled {
+        self.set_physics_debug(debug::Sampling::contacts(enabled));
+    }
+
+    pub fn set_physics_debug(&mut self, sampling: debug::Sampling) {
+        if self.physics.contact_debug != sampling {
+            self.physics.contact_debug = sampling;
             self.physics.contact_frame = None;
         }
     }

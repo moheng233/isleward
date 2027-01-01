@@ -536,6 +536,79 @@ fn impulses(world: &LogicWorld) -> &[solver::ContactDiagnostic] {
 }
 
 #[test]
+fn solver_layout_keeps_world_ids_and_never_wakes_a_balanced_world() {
+    use debug::Sampling;
+    for velocity in [DVec3::new(0.75, 0.25, 0.), DVec3::ZERO] {
+        let setup = || {
+            let (mut world, base) =
+                island([BASE, IVec3::X, IVec3::X + STRUT, IVec3::X + TOP], velocity);
+            let (due, _) = accept(
+                &mut world,
+                [brush(base, Action::Dismantle, IVec3::X + STRUT)],
+            );
+            world.advance_before(due).unwrap();
+            (world, base)
+        };
+        let (mut world, base) = setup();
+        let (mut reference, _) = setup();
+        world.set_physics_debug(Sampling::Solver);
+        let mut sampled = false;
+        for _ in 0..60 {
+            world.step([]).unwrap();
+            reference.step([]).unwrap();
+            assert_eq!(world.physics.balanced, reference.physics.balanced);
+            assert_eq!(impulses(&world), impulses(&reference));
+            for (a, b) in world
+                .physics
+                .projection
+                .iter()
+                .zip(reference.physics.projection.iter())
+            {
+                assert_eq!(a.body.pose, b.body.pose);
+                assert_eq!(a.body.linear, b.body.linear);
+                assert_eq!(a.body.angular, b.body.angular);
+                assert_eq!(a.body.sleeping, b.body.sleeping);
+            }
+            let frame = world.physics.contact_frame.as_ref().unwrap();
+            let layout = frame.layout.as_ref().unwrap();
+            for constraint in &layout.constraints {
+                assert!(constraint.bodies.contains(&base));
+                assert!(constraint.bodies.contains(&child(&world, base).id));
+                assert!(constraint.point.is_finite());
+                sampled = true;
+            }
+            if layout.backend == debug::SolverBackend::Avbd {
+                assert!(layout.constraints.is_empty());
+                sampled = true;
+            }
+        }
+        assert!(sampled);
+        if velocity != DVec3::ZERO {
+            continue;
+        }
+        assert!(world.physics.balanced);
+        let snapshot = world.snapshot(base).unwrap();
+        let cached = snapshot.debug_contacts().unwrap();
+        world.step([]).unwrap();
+        let frame = world.physics.contact_frame.as_ref().unwrap();
+        assert_eq!(frame.tick, cached.tick + 1);
+        assert_eq!(frame.source_tick, cached.source_tick);
+        assert_eq!(frame.layout, cached.layout);
+        for sampling in [Sampling::Contacts, Sampling::Off, Sampling::Solver] {
+            world.set_physics_debug(sampling);
+            world.step([]).unwrap();
+            assert!(world.physics.balanced);
+            let frame = world.physics.contact_frame.as_ref();
+            assert_eq!(frame.is_some(), sampling.enabled());
+            if let Some(f) = frame {
+                assert_eq!(f.source_tick, cached.source_tick);
+                assert!(f.layout.is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn default_steps_keep_debug_observational_and_move_cached_reactions_with_the_base() {
     for velocity in [DVec3::ZERO, DVec3::new(0.75, 0.25, 0.)] {
         let setup = || {

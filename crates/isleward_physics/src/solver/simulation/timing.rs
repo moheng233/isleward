@@ -30,6 +30,10 @@ impl SmallStepStats {
         work.repeated_passes += usize::from(pass.skipped_iterations != 0);
         work.skipped_iterations += pass.skipped_iterations;
         work.reused_contact_chunks += pass.reused_contact_chunks;
+        #[cfg(feature = "adaptive-merge")]
+        {
+            work.merged_bodies += pass.merged_bodies;
+        }
         work.body_steps += bodies;
         work.contact_rows += pass.rows.len();
         #[cfg(feature = "bench-narrow")]

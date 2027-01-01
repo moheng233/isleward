@@ -13,6 +13,7 @@ path = "src/solver/kernel"
 
 [features]
 bench-narrow = []
+adaptive-merge = []
 
 [dependencies]
 arrayvec = "0.7"

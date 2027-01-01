@@ -53,6 +53,70 @@ pub(super) struct ObservationSlots<'a> {
 }
 
 impl Diagnostics {
+    #[cfg(feature = "adaptive-merge")]
+    pub(super) fn balanced_free(
+        &mut self,
+        active: &[RigidBodyHandle],
+        bodies: &crate::solver::kernel::dynamics::RigidBodySet,
+        dt: Real,
+    ) {
+        if self.audit {
+            self.free.extend(active.iter().map(|&id| {
+                let rb = &bodies[id];
+                let increment = rb.forces.force * rb.mprops.effective_inv_mass * dt;
+                Some((
+                    id,
+                    increment,
+                    rb.linvel() + increment,
+                    super::merging::free_spin(rb, dt),
+                ))
+            }));
+        }
+        if self.convergence {
+            self.sweep
+                .resize(active.len(), Sweep::Delta(Vector::ZERO, Vector::ZERO));
+        }
+    }
+
+    #[cfg(feature = "adaptive-merge")]
+    pub(super) fn balanced(&mut self, slot: usize, count: usize) {
+        if self.convergence {
+            self.sweep.resize(count, Sweep::Missing);
+            self.sweep[slot] = Sweep::Delta(Vector::ZERO, Vector::ZERO);
+            if self.rounds.iter().all(|r| matches!(r, Rounds::NoContacts)) {
+                self.rounds.push(Rounds::Observed(0, 1));
+            }
+        }
+    }
+
+    #[cfg(feature = "adaptive-merge")]
+    pub(super) fn balanced_seeds(&mut self, warm: usize) {
+        if let Some(first) = self.warm_rows.first_mut() {
+            *first += warm;
+        } else {
+            self.warm_rows.push(warm);
+        }
+    }
+
+    #[cfg(feature = "adaptive-merge")]
+    pub(super) fn block_seed(
+        &mut self,
+        r: crate::solver::kernel::pipeline::toi::SolvedRow,
+        normal: Real,
+        friction: Vector,
+    ) {
+        if self.audit {
+            self.seeds.push(Some(Seed {
+                edge: r.edge as u32,
+                manifold: r.ordinal as u32,
+                row: r.row as u8,
+                point: r.point,
+                normal,
+                friction,
+            }));
+        }
+    }
+
     pub(crate) fn configure(&mut self, convergence: bool, audit: bool) {
         self.convergence = convergence;
         self.audit = audit;

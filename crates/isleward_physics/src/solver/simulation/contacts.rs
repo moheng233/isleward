@@ -53,6 +53,13 @@ struct Row {
     seed_index: u32,
 }
 
+fn patch_order(rows: &[Row], indices: &mut Vec<usize>) {
+    indices.clear();
+    indices.extend(0..rows.len());
+    // 同一接触面内的采集顺序决定等距匹配和冲量累加顺序。
+    indices.sort_unstable_by_key(|&i| (rows[i].source.patch, i));
+}
+
 struct Observation<'a> {
     time: f64,
     dt: f64,
@@ -63,6 +70,7 @@ struct Observation<'a> {
 pub(super) struct Contacts {
     starts: Vec<Start>,
     rows: Vec<Row>,
+    retained: Vec<usize>,
     audit_seeds: Vec<(f64, DVec3)>,
     impulses: Vec<ContactDiagnostic>,
     sources: Vec<Source>,
@@ -80,6 +88,7 @@ impl Contacts {
 
     pub(super) fn clear(&mut self) {
         self.rows.clear();
+        self.retained.clear();
         self.impulses.clear();
         self.sources.clear();
         self.frame_offset = DVec3::ZERO;
@@ -164,6 +173,7 @@ impl Contacts {
         report: &mut Report<'_>,
     ) -> Result<(), String> {
         self.rows.clear();
+        self.retained.clear();
         self.audit_seeds.clear();
         let mut frozen = pass.map(|p| p.rows.as_slice()).unwrap_or_default();
         let mut seeds = pipeline.seeds();
@@ -366,13 +376,17 @@ impl Contacts {
         if let Some(next) = frozen.first() {
             return Err(format!("unmatched solved row at {time}: {next:?}"));
         }
-        self.rows.sort_by_key(|r| r.source.patch);
+        patch_order(&self.rows, &mut self.retained);
         let mut constraints = 0;
         if let Some((e, m, id, ..)) = seeds.next() {
             return Err(format!("unmatched contact seed at {time}: {e}/{m}/{id}"));
         }
         let mut warm = Vec::new();
-        for row in self.rows.iter().filter(|row| row.solved) {
+        for &i in &self.retained {
+            let row = &self.rows[i];
+            if !row.solved {
+                continue;
+            }
             constraints += 1;
             if let Some(s) = &mut sample {
                 let patch = row.source.patch;
@@ -411,7 +425,8 @@ impl Contacts {
                 });
             }
         }
-        self.rows.retain(|r| {
+        self.retained.retain(|&i| {
+            let r = &self.rows[i];
             r.gap <= tolerance
                 || (r.net.normal_impulse > SUPPORT_IMPULSE_NS && r.gap <= self.retention_m)
         });
@@ -487,6 +502,10 @@ impl Contacts {
         (pair, poses, mask)
     }
 
+    fn retained_row(&self, i: usize) -> &Row {
+        &self.rows[self.retained[i]]
+    }
+
     fn target(
         &self,
         simulation: Option<&Simulation>,
@@ -495,13 +514,13 @@ impl Contacts {
         mut indices: Range<usize>,
     ) -> Option<usize> {
         let Some(key) = &old.key else {
-            return indices.find(|&i| self.rows[i].net == *c);
+            return indices.find(|&i| self.retained_row(i).net == *c);
         };
         let (pair, _, mask) = Self::geometry(simulation?, [c.first, c.second], key.response);
         let mut distance = f64::INFINITY;
         let mut nearest = None;
         for i in indices {
-            let Some(next) = &self.rows[i].source.key else {
+            let Some(next) = &self.retained_row(i).source.key else {
                 continue;
             };
             let [a, b] = key.site.point.local;
@@ -525,11 +544,12 @@ impl Contacts {
             return ContactStep::default();
         }
         let mut frame = ContactStep {
-            truncated: self.rows.len() > CONTACT_DEBUG_LIMIT,
+            truncated: self.retained.len() > CONTACT_DEBUG_LIMIT,
             ..ContactStep::default()
         };
         let mut patches = BTreeMap::<Patch, Range<usize>>::new();
-        for (i, row) in self.rows.iter().enumerate() {
+        for (i, &index) in self.retained.iter().enumerate() {
+            let row = &self.rows[index];
             patches.entry(row.source.patch).or_insert(i..i).end = i + 1;
             if i < CONTACT_DEBUG_LIMIT {
                 frame.final_contacts.push(ContactSample {
@@ -639,8 +659,8 @@ impl Contacts {
         for c in &mut self.impulses {
             c.point += delta;
         }
-        for row in &mut self.rows {
-            row.end += delta;
+        for &index in &self.retained {
+            self.rows[index].end += delta;
         }
     }
 }

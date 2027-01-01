@@ -14,6 +14,54 @@ fn world() -> r::State {
     w
 }
 
+#[test]
+fn patch_indices_preserve_collection_order_and_filtered_frame_positions() {
+    let mut w = world();
+    w.gravity = -r::Vector::Z * 9.81;
+    w.insert(
+        r::RigidBodyBuilder::fixed().binding(10, 0),
+        r::ColliderBuilder::cuboid(10., 10., 0.5),
+    );
+    for slot in [3, 1, 2] {
+        w.insert(
+            r::RigidBodyBuilder::dynamic()
+                .translation(r::Vector::new(slot as f64 * 2., 0., 1.))
+                .binding(10 - slot as u64, slot),
+            r::ColliderBuilder::cuboid(0.5, 0.5, 0.5),
+        );
+    }
+    let mut contacts = Contacts::default();
+    contacts.begin(&w);
+    r::PhysicsPipeline::new().step(&mut w, &());
+    contacts.collect(&w, 0., H, &mut SmallStepStats::default(), &mut Report::Off);
+    assert_eq!(contacts.rows.len(), 12);
+    let mut expected: Vec<_> = (0..12).collect();
+    expected.sort_by_key(|&i| contacts.rows[i].source.patch);
+    assert_eq!(contacts.retained, expected);
+    assert_eq!(
+        contacts.impulses(),
+        expected
+            .iter()
+            .map(|&i| contacts.rows[i].net)
+            .filter(|net| net.normal_impulse > REPORT_IMPULSE_NS)
+            .collect::<Vec<_>>()
+    );
+
+    contacts.retained.retain(|i| i % 3 != 1);
+    expected.retain(|i| i % 3 != 1);
+    let delta = DVec3::new(1., 2., 3.);
+    let ends: Vec<_> = expected
+        .iter()
+        .map(|&i| contacts.rows[i].end + delta)
+        .collect();
+    contacts.translate(delta);
+    let frame = contacts.frame(H);
+    assert_eq!(frame.final_contacts.len(), ends.len());
+    for (sample, point) in frame.final_contacts.iter().zip(ends) {
+        assert_eq!(sample.point, point);
+    }
+}
+
 fn run_sweep(
     biased: usize,
     stabilization: usize,

@@ -12,6 +12,7 @@ license-file = "LICENSE-RAPIER"
 path = "src/solver/kernel"
 
 [features]
+default = ["adaptive-merge"]
 bench-narrow = []
 adaptive-merge = []
 

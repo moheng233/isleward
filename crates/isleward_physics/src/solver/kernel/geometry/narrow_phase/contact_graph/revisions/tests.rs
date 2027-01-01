@@ -84,6 +84,25 @@ fn shared_translation_requires_exact_relative_offsets_and_no_rotation() {
 }
 
 #[test]
+fn reparenting_at_the_same_pose_invalidates_even_after_flags_are_consumed() {
+    let (mut w, mut g, bodies, nodes) = setup();
+    let h = g.edges.links.graph[nodes[1]];
+    let replacement = w.bodies.insert(
+        RigidBodyBuilder::dynamic()
+            .binding(5, 4)
+            .translation(Vector::X),
+    );
+    let all = [0, 1, 2];
+    check(&mut g, &w, all);
+    for parent in [Some(replacement), None, Some(bodies[1])] {
+        w.colliders.set_parent(h, parent, &mut w.bodies);
+        w.colliders.index_mut_internal(h).changes = ColliderChanges::empty();
+        assert_eq!(check(&mut g, &w, all), [false, false, true]);
+    }
+    assert_eq!(check(&mut g, &w, all), [true; 3]);
+}
+
+#[test]
 fn missed_edits_and_motion_invalidate_only_incident_certificates() {
     let (mut w, mut g, bodies, nodes) = setup();
     check(&mut g, &w, [0, 1, 2]);

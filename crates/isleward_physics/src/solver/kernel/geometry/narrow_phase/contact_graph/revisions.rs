@@ -49,7 +49,7 @@ struct Node {
     geometry_changed: u32,
     moved: u32,
     prior_move: u32,
-    parent: Option<RigidBodyHandle>,
+    parent: RigidBodyHandle,
     geometry: Geometry,
     rotation: DQuat,
     translation: DVec3,
@@ -63,7 +63,7 @@ fn bits(v: DVec3) -> [u64; 3] {
 impl Node {
     fn sample(&mut self, now: u32, collider: &Collider, bodies: &RigidBodySet) {
         self.sampled = now;
-        let parent = collider.parent();
+        let parent = collider.parent().unwrap_or_else(RigidBodyHandle::invalid);
         if self.geometry.refresh(collider.geometry.as_ref())
             || self.parent != parent
             || collider
@@ -73,8 +73,10 @@ impl Node {
             self.parent = parent;
             self.geometry_changed = now;
         }
-        let Some(handle) = parent else { return };
-        let pose = body_pose(&bodies[handle]);
+        let Some(body) = bodies.get(parent) else {
+            return;
+        };
+        let pose = body_pose(body);
         if pose.rotation.to_array().map(f64::to_bits) != self.rotation.to_array().map(f64::to_bits)
         {
             self.prior_move = now;

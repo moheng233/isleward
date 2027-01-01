@@ -6,6 +6,7 @@ pub const ROCK: u8 = 23;
 pub const TIMBER_PANEL: u8 = 33;
 pub const STEEL_PANEL: u8 = 34;
 pub const SOIL: u8 = 35;
+pub const GLASS: u8 = 36;
 
 #[derive(Clone, Copy)]
 pub struct MaterialSpec {
@@ -24,13 +25,14 @@ const fn spec(name: &'static str, slot: u8, density_kg_m3: f64) -> MaterialSpec 
     }
 }
 
-pub const MATERIALS: [MaterialSpec; 6] = [
+pub const MATERIALS: [MaterialSpec; 7] = [
     spec("isleward:material/oak_solid", OAK, 750.),
     spec("isleward:material/timber_panel", TIMBER_PANEL, 200.),
     spec("isleward:material/steel_panel", STEEL_PANEL, 1_200.),
     spec("isleward:material/rock", ROCK, 2_700.),
     spec("isleward:material/soil", SOIL, 1_600.),
     spec("isleward:material/grass", GRASS, 1_400.),
+    spec("isleward:material/glass", GLASS, 2_500.),
 ];
 
 const _: () = {

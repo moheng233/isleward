@@ -9,6 +9,7 @@ mod camp;
 mod drive;
 mod harbor;
 mod hull;
+mod ship;
 #[cfg(test)]
 mod tests;
 
@@ -165,6 +166,29 @@ impl Site {
 }
 
 pub(super) fn load() -> Result<tree::Planted, String> {
+    let mut scene = populate()?;
+    scene.world.spawn_player(SITES[HOME].feet())?;
+    scene.world.step([])?;
+    Ok(scene)
+}
+
+pub(super) fn shipyard() -> Result<tree::Planted, String> {
+    let mut scene = populate()?;
+    let berth = SITES[DOCK].origin.as_dvec3();
+    let pose = Pose {
+        translation: berth + DVec3::Z * 0.001,
+        ..Pose::IDENTITY
+    };
+    scene
+        .world
+        .spawn_rigid(ship::jianyun(), pose, DVec3::ZERO)?;
+    scene.world.spawn_player(berth - 16. * DVec3::X)?;
+    scene.world.step([])?;
+    scene.initial_focus = Some(berth + DVec3::new(-6.5, 0., 3.1));
+    Ok(scene)
+}
+
+fn populate() -> Result<tree::Planted, String> {
     let mut world = LogicWorld::default();
     let kind = PartType::native(PartId::Oak);
     let mut ids = Vec::with_capacity(SITES.len());
@@ -200,8 +224,6 @@ pub(super) fn load() -> Result<tree::Planted, String> {
     }
     drive::start(&mut world, gates[DRIVE])?;
     harbor::stack(&mut world, SITES[CARGO].origin.as_dvec3())?;
-    world.spawn_player(SITES[HOME].feet())?;
-    world.step([])?;
     Ok(tree::Planted {
         world,
         id: gates[HOME],
@@ -210,5 +232,6 @@ pub(super) fn load() -> Result<tree::Planted, String> {
             close_up: None,
         },
         gates: Some(gates),
+        initial_focus: None,
     })
 }

@@ -4,6 +4,8 @@ use iced::{
     widget::{button, column, container, mouse_area, row, space},
 };
 
+pub(super) const MATERIAL_COLUMNS: usize = Form::ALL.len();
+
 fn neighbor(page: BuildItem, from: Choice, key: KeyCode) -> Choice {
     use Choice::*;
     use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
@@ -12,19 +14,29 @@ fn neighbor(page: BuildItem, from: Choice, key: KeyCode) -> Choice {
         ArrowRight => (index + 1) % n,
         _ => index,
     };
+    let last_row = (MATERIALS.len() - 1) / MATERIAL_COLUMNS * MATERIAL_COLUMNS;
+    let width = |row| MATERIAL_COLUMNS.min(MATERIALS.len() - row);
+    let nearest = |col, from, to| (2 * col + 1) * to / (2 * from);
     match from {
-        Material(i) => match key {
-            ArrowUp if i >= 3 => Material(i - 3),
-            ArrowDown if i < 3 => Material(i + 3),
-            ArrowDown | ArrowUp => Shape(Form::ALL[i % 3]),
-            _ => Material(i / 3 * 3 + step(i % 3, 3)),
-        },
+        Material(i) => {
+            let col = i % MATERIAL_COLUMNS;
+            let row = i - col;
+            let count = width(row);
+            let material = |start| Material(start + nearest(col, count, width(start)));
+            match key {
+                ArrowUp if row > 0 => material(row - MATERIAL_COLUMNS),
+                ArrowDown if row < last_row => material(row + MATERIAL_COLUMNS),
+                ArrowDown | ArrowUp => Shape(Form::ALL[nearest(col, count, Form::ALL.len())]),
+                _ => Material(row + step(col, count)),
+            }
+        }
         Shape(form) => {
             let i = Form::ALL.iter().position(|&f| f == form).unwrap();
+            let material = |start| Material(start + nearest(i, Form::ALL.len(), width(start)));
             match key {
-                ArrowUp => Material(3 + i.min(2)),
-                ArrowDown => Material(i.min(2)),
-                _ => Shape(Form::ALL[step(i, 4)]),
+                ArrowUp => material(last_row),
+                ArrowDown => material(0),
+                _ => Shape(Form::ALL[step(i, Form::ALL.len())]),
             }
         }
         Part(kind) => {
@@ -35,6 +47,22 @@ fn neighbor(page: BuildItem, from: Choice, key: KeyCode) -> Choice {
         Tab(_) if page == BuildItem::Voxel => Material(0),
         Tab(_) => Part(fittings::Kind::ALL[0]),
     }
+}
+
+#[test]
+fn glass_is_reachable_in_the_partial_last_row() {
+    use Choice::{Material, Shape};
+    use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+    let next = |choice, key| neighbor(BuildItem::Voxel, choice, key);
+    assert_eq!(MATERIALS[6].0.slot, isleward_logic::material::GLASS);
+    assert_eq!(next(Material(5), ArrowRight), Material(6));
+    assert_eq!(next(Material(6), ArrowRight), Material(4));
+    assert_eq!(next(Material(4), ArrowLeft), Material(6));
+    assert_eq!(next(Material(3), ArrowDown), Material(6));
+    assert_eq!(next(Material(6), ArrowUp), Material(3));
+    assert_eq!(next(Material(6), ArrowDown), Shape(Form::Inner));
+    assert_eq!(next(Shape(Form::Inner), ArrowUp), Material(6));
+    assert_eq!(next(Shape(Form::Inner), ArrowDown), Material(3));
 }
 
 #[test]
@@ -171,14 +199,17 @@ pub(super) fn warm_up(art: &art::Art) -> View<'static> {
 
 fn material_cards(art: &art::Art, selected: Option<usize>, over: Option<Choice>) -> View<'static> {
     let mut grid = column![label("材质", 16., MUTED)].spacing(10);
-    for (group, materials) in MATERIALS.chunks(3).enumerate() {
+    for (group, materials) in MATERIALS.chunks(MATERIAL_COLUMNS).enumerate() {
         let mut cards = row![].spacing(10);
         for (column, (m, name)) in materials.iter().enumerate() {
-            let i = group * 3 + column;
+            let i = group * MATERIAL_COLUMNS + column;
             let chosen = selected == Some(i);
-            let cube = art.voxel(StateId::CUBE.geometry(), m.slot, 58.);
+            let cube = art.voxel(StateId::CUBE.geometry(), m.slot, 52.);
+            let title = row![label(*name, 17., WHITE), checked(chosen)]
+                .align_y(Center)
+                .spacing(5);
             let detail = column![
-                label(*name, 17., WHITE),
+                title,
                 label(
                     format!("{:.0} kg/m³", density(MaterialId(m.slot))),
                     13.,
@@ -186,9 +217,7 @@ fn material_cards(art: &art::Art, selected: Option<usize>, over: Option<Choice>)
                 )
             ]
             .spacing(5);
-            let content = row![cube, detail, checked(chosen)]
-                .spacing(8)
-                .align_y(Center);
+            let content = row![cube, detail].spacing(6).align_y(Center);
             cards = cards.push(tile(Choice::Material(i), chosen, over, content.into(), 88.));
         }
         grid = grid.push(cards);

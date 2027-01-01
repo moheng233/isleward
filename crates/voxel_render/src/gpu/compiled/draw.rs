@@ -1,11 +1,15 @@
 //! GPU-only Chunk8 directory compaction and direct vertex pulling into the GBuffer.
 
-use std::{fmt, num::NonZeroU64, sync::OnceLock};
+use std::{
+    fmt,
+    num::NonZeroU64,
+    sync::{Mutex, OnceLock},
+};
 
 use bootstarp_render::scene::RigidPose;
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec3, Vec3};
-use voxel::shape::{SHAPE_COUNT, SHAPE_TEMPLATES};
+use voxel::shape::{SHAPE_COUNT, SHAPE_FACES, SHAPE_TEMPLATES};
 use wgpu::{BufferUsages as U, ShaderStages as S, util::DeviceExt};
 
 use crate::{
@@ -28,13 +32,12 @@ pub(super) use packet::pack;
 #[path = "draw/tests.rs"]
 mod tests;
 
-/// Per primitive: three entity-local i32 components of the 16³ base and one u32 word.
+/// Three local i32 base coordinates (16³, or 8³ for glass) and one u32 primitive.
 pub(super) const RECORD_BYTES: u64 = 16;
 pub(super) const ENTITY_UNIFORM_BYTES: u64 = size_of::<FrameTransform>() as u64;
 const WORKGROUP_LANES: u32 = 64;
 const TRANSFORM_BANK_BYTES: u64 = 64 << 10;
 const TEMPLATE_LUT_WORDS: usize = TEMPLATE_SHAPES * TRIANGLES_PER_CELL;
-const COMPACT_WGSL: &str = include_str!("draw/compact.wgsl");
 const PULL_WGSL: &str = include_str!("draw/pull.wgsl");
 const TEMPLATE_VERTEX: &str = "vs_template";
 const TEMPLATE_VERTICES: u32 = 3;
@@ -210,6 +213,7 @@ pub(super) struct BatchDraw {
     quads: u32,
     records: u32,
     extended: u32,
+    pub(super) has_glass: bool,
     runs: [Runs; 2],
 }
 
@@ -235,9 +239,10 @@ impl BatchDraw {
         let origins = [0, self.quads];
         let mut cursor = origins;
         for (bucket, [q, nq, t, nt]) in parts {
-            if bucket == Bucket::Extended {
+            if bucket != Bucket::Simple {
                 self.extended += nq + nt;
             }
+            self.has_glass |= bucket == Bucket::MixedGlass && nq + nt > 0;
             for (i, (start, len)) in [(q, nq), (t, nt)].into_iter().enumerate() {
                 if len == 0 {
                     continue;
@@ -311,6 +316,7 @@ struct Raster {
     simple: Pipelines,
     extended: Option<Pipelines>,
     wire: OnceLock<Pipelines>,
+    glass: Mutex<Vec<(wgpu::TextureFormat, Pipelines)>>,
 }
 
 impl Raster {
@@ -327,6 +333,7 @@ impl Raster {
             simple,
             extended,
             wire: OnceLock::new(),
+            glass: Mutex::default(),
         }
     }
 }
@@ -395,7 +402,7 @@ impl Draw {
             });
         let compact_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Chunk8 compaction"),
-            source: wgpu::ShaderSource::Wgsl(COMPACT_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(compact_shader_source().into()),
         });
         let compact = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Chunk8 compaction"),
@@ -634,6 +641,7 @@ impl Draw {
             quads: totals.quads,
             records: n,
             extended: 0,
+            has_glass: false,
             runs: [const { Runs::Whole(Bucket::Simple) }; 2],
         })
     }
@@ -705,14 +713,48 @@ impl Draw {
             multiview_mask: None,
         });
         pass.set_bind_group(2, &self.materials.bind, &[]);
-        let (direct, bindings) = draw_streams(&mut pass, None, self, batches.clone());
+        let (direct, bindings) = draw_streams(&mut pass, Layer::Opaque, self, batches.clone());
         bootstarp_render::profile_plot!("Draw direct calls", direct);
         bootstarp_render::profile_plot!("Draw record bindings", bindings);
         if let Some(wire) = wire {
-            draw_streams(&mut pass, Some(wire), self, batches);
+            draw_streams(&mut pass, Layer::Wire(wire), self, batches);
         }
         append(&mut pass);
         (direct, bindings)
+    }
+
+    pub(super) fn render_glass<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
+    ) {
+        let mut cache = self.surface.glass.lock().unwrap();
+        let pipelines = match cache.iter().position(|(key, _)| *key == format) {
+            Some(index) => &cache[index].1,
+            None => {
+                let make = pipeline_factory(
+                    &self.device,
+                    &self.render_layout,
+                    &self.surface.shader,
+                    [format],
+                    RasterMode::Glass,
+                );
+                cache.push((
+                    format,
+                    Pipelines {
+                        quad: make("Glass quads", "vs_linear_quad", "fs_glass"),
+                        template: make("Glass templates", TEMPLATE_VERTEX, "fs_glass"),
+                        quad_vertices: 6,
+                        template_vertices: TEMPLATE_VERTICES,
+                    },
+                ));
+                &cache.last().unwrap().1
+            }
+        };
+        pass.set_bind_group(2, &self.materials.bind, &[]);
+        let (_calls, _) = draw_streams(pass, Layer::Glass(pipelines), self, batches);
+        bootstarp_render::profile_plot!("Glass direct calls", _calls);
     }
 }
 
@@ -795,9 +837,16 @@ fn bind_group<const N: usize>(
     })
 }
 
+fn compact_shader_source() -> String {
+    template_abi_wgsl() + include_str!("draw/compact.wgsl")
+}
+
 fn pull_shader_source() -> String {
     let mut source = template_abi_wgsl() + render_view::PARENT_WGSL + PULL_WGSL;
     material::append_shader(&mut source);
+    source.push_str(&format!(
+        "\nconst METERS_PER_VOXEL: f32 = {METERS_PER_VOXEL};\n"
+    ));
     source.push_str(include_str!("draw/surface.wgsl"));
     source
 }
@@ -815,7 +864,35 @@ fn template_lut() -> Result<[u32; TEMPLATE_LUT_WORDS], DrawError> {
                 "template table exceeds the compiler index width".into(),
             ));
         }
-        for (tri_index, tri) in template.triangles.iter().enumerate() {
+        // 整面与同材质玻璃半面相接，只画整面剩余的半个三角，沿用半面所在格和记录容量。
+        let complements = SHAPE_FACES[shape]
+            .axis
+            .iter()
+            .enumerate()
+            .filter_map(|(dir, face)| {
+                let &[mut tri] = face.as_slice() else {
+                    return None;
+                };
+                let axis = dir / 2;
+                for point in &mut tri.vertices {
+                    point[(axis + 1) % 3] = 1. - point[(axis + 1) % 3];
+                    point[(axis + 2) % 3] = 1. - point[(axis + 2) % 3];
+                }
+                tri.vertices.swap(1, 2);
+                Some((TRIANGLES_PER_CELL - 1 - dir, tri))
+            });
+        for (tri_index, tri) in template
+            .triangles
+            .iter()
+            .copied()
+            .enumerate()
+            .chain(complements)
+        {
+            if lut[template_index(shape, tri_index)] != 0 {
+                return Err(DrawError(format!(
+                    "template index collision at {shape}/{tri_index}"
+                )));
+            }
             let mut word = 0;
             for (j, corner) in tri.vertices.iter().flat_map(|v| v.to_array()).enumerate() {
                 if corner != 0.0 && corner != 1.0 {
@@ -848,6 +925,7 @@ fn template_lut() -> Result<[u32; TEMPLATE_LUT_WORDS], DrawError> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RasterMode {
     Fill,
+    Glass,
     PolygonLine,
     LineList,
 }
@@ -859,13 +937,13 @@ fn pipeline_factory<const N: usize>(
     formats: [wgpu::TextureFormat; N],
     mode: RasterMode,
 ) -> impl Fn(&str, &str, &str) -> wgpu::RenderPipeline {
-    let wire = mode != RasterMode::Fill;
+    let wire = matches!(mode, RasterMode::PolygonLine | RasterMode::LineList);
     let native_line = mode == RasterMode::PolygonLine;
     let fallback_line = mode == RasterMode::LineList;
     let targets = formats.map(|format| {
         Some(wgpu::ColorTargetState {
             format,
-            blend: None,
+            blend: (mode == RasterMode::Glass).then_some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })
     });
@@ -876,7 +954,14 @@ fn pipeline_factory<const N: usize>(
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: Some(vertex),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: match mode {
+                        RasterMode::Fill => &[("FILTER_GLASS", 0.)],
+                        RasterMode::Glass => &[("FILTER_GLASS", 1.)],
+                        _ => &[],
+                    },
+                    ..Default::default()
+                },
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState {
@@ -896,7 +981,7 @@ fn pipeline_factory<const N: usize>(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: GBUFFER_FORMAT_DEPTH,
-                depth_write_enabled: Some(!wire),
+                depth_write_enabled: Some(mode == RasterMode::Fill),
                 depth_compare: Some(if wire {
                     wgpu::CompareFunction::GreaterEqual
                 } else {
@@ -927,7 +1012,7 @@ fn pipelines(
     let wire = bucket.is_none();
     let fill = match bucket {
         Some(Bucket::Simple) => "fs_simple",
-        Some(Bucket::Extended) => "fs_extended",
+        Some(Bucket::Extended | Bucket::MixedGlass) => "fs_extended",
         None => "",
     };
     let mode = if !wire {
@@ -974,9 +1059,16 @@ fn pipelines(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Layer<'a> {
+    Opaque,
+    Wire(&'a Pipelines),
+    Glass(&'a Pipelines),
+}
+
 fn draw_streams<'a>(
     pass: &mut wgpu::RenderPass<'_>,
-    wire: Option<&Pipelines>,
+    layer: Layer<'_>,
     draw: &Draw,
     batches: impl Clone + Iterator<Item = (&'a EntityDraw, &'a BatchDraw)>,
 ) -> (usize, usize) {
@@ -991,19 +1083,23 @@ fn draw_streams<'a>(
             .clone()
             .flat_map(|(entity, batch)| {
                 batch
-                    .ranges(template, wire.is_some())
+                    .ranges(template, matches!(layer, Layer::Wire(_)))
+                    .filter(move |run| {
+                        !matches!(layer, Layer::Glass(_)) || run.bucket == Bucket::MixedGlass
+                    })
                     .map(move |run| (entity, batch, run))
             })
             .peekable();
         while let Some((entity, batch, run)) = stream.next() {
-            let pipelines = wire.unwrap_or_else(|| match run.bucket {
-                Bucket::Simple => &draw.surface.simple,
-                Bucket::Extended => draw
+            let pipelines = match (layer, run.bucket) {
+                (Layer::Wire(p) | Layer::Glass(p), _) => p,
+                (_, Bucket::Simple) => &draw.surface.simple,
+                (_, Bucket::Extended | Bucket::MixedGlass) => draw
                     .surface
                     .extended
                     .as_ref()
                     .expect("extended material pipeline"),
-            });
+            };
             let (pipeline, vertices) = if template {
                 (&pipelines.template, pipelines.template_vertices)
             } else {
@@ -1033,9 +1129,9 @@ fn draw_streams<'a>(
             while let Some((next_entity, next, next_run)) = stream.peek()
                 && entity.slot == next_entity.slot
                 && run.bucket == next_run.bucket
+                && next_run.start == 0
                 && batch.span.continues(&next.span, end)
             {
-                debug_assert_eq!(next_run.start, 0);
                 end += next_run.end;
                 stream.next();
             }

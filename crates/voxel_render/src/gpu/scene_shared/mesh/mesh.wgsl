@@ -65,7 +65,7 @@ fn load_halo(chunk: u32, lane: u32) -> u32 {
             halo[i] = 0u;
         } else {
             let shape = GS_STATE_GEOMETRY[raw & GS_STATE_MASK];
-            halo[i] = shape | (shapes[shape].full << HALO_FULL_SHIFT) |
+            halo[i] = shape | ((shapes[shape].full & 63u) << HALO_FULL_SHIFT) |
                       (cls << HALO_CLASS_SHIFT) | gs_summary_bits(raw);
         }
     }
@@ -88,10 +88,23 @@ fn material_run(at: u32, step: u32, limit: u32, summary: u32) -> u32 {
     return limit;
 }
 
-fn blocked(at: u32, dir: u32) -> bool {
+fn half_coverage(cell: u32, dir: u32) -> u32 {
+    return (shapes[cell & TEMPLATE_SHAPE_MASK].full >> (6u + 4u * dir)) & 15u;
+}
+
+const SOLID_FACE: u32 = 15u;
+const MATCHING_GLASS_FACE: u32 = 16u;
+
+fn neighbor_coverage(at: u32, dir: u32) -> u32 {
     let other = halo[u32(i32(at) + DELTA[dir])];
-    // 非 Opaque 或仅半覆盖的邻面都不遮挡。
-    return render_class(other) == 0u && (other & (1u << (HALO_FULL_SHIFT + (dir ^ 1u)))) != 0u;
+    let opposite = dir ^ 1u;
+    let full = (other & (1u << (HALO_FULL_SHIFT + opposite))) != 0u;
+    if render_class(other) == 0u { return select(0u, SOLID_FACE, full); }
+    if GLASS && render_class(halo[at]) == 2u && material_bits(at) == (other & ~GS_GEOMETRY_MASK) {
+        if full { return MATCHING_GLASS_FACE; }
+        return half_coverage(other, opposite);
+    }
+    return 0u;
 }
 
 fn slab(lane: u32) -> array<vec2<u32>, 3> {
@@ -106,7 +119,7 @@ fn slab(lane: u32) -> array<vec2<u32>, 3> {
         for (var u = 0u; u < 8u; u++) {
             let at = row_start + u * u_step;
             let own = halo[at];
-            if (own & (1u << (HALO_FULL_SHIFT + dir))) != 0u && !blocked(at, dir) {
+            if (own & (1u << (HALO_FULL_SHIFT + dir))) != 0u && neighbor_coverage(at, dir) == 0u {
                 bits[render_class(own)][v >> 2u] |= 1u << ((v & 3u) * 8u + u);
             }
         }
@@ -127,6 +140,36 @@ fn cell_word(p: vec3<u32>, origin: u32) -> u32 {
     return origin | p.x | (p.y << 4u) | (p.z << 8u);
 }
 
+// 玻璃按 Chunk8 寻址，原八分体位留给窗边标记。只给完整贴框的边着色，避免显出合面分界。
+fn pane_bits(mask: u32) -> u32 {
+    return ((mask & 1u) << 3u) | ((mask & 2u) << 6u) | ((mask & 4u) << 9u);
+}
+
+fn framed(at: u32) -> bool {
+    let cell = halo[at];
+    return render_class(cell) == 0u && (cell & TEMPLATE_SHAPE_MASK) != 0u;
+}
+
+fn framed_span(at: u32, step: u32, length: u32) -> bool {
+    for (var i = 0u; i < length; i++) {
+        if !framed(at + i * step) { return false; }
+    }
+    return true;
+}
+
+fn pane_quad(at: u32, du: u32, dv: u32, w: u32, h: u32) -> u32 {
+    let mask = u32(framed_span(at - du, dv, h)) | (u32(framed_span(at + w * du, dv, h)) << 1u) |
+               (u32(framed_span(at - dv, du, w)) << 2u);
+    return pane_bits(mask) | (u32(framed_span(at + h * dv, du, w)) << 21u);
+}
+
+fn pane_slope(at: u32) -> u32 {
+    for (var dir = 0u; dir < 6u; dir++) {
+        if framed(u32(i32(at) + DELTA[dir])) { return pane_bits(dir + 1u); }
+    }
+    return 0u;
+}
+
 fn pack_quad(lane: u32, u: u32, v: u32, w: u32, h: u32, cls: u32, origin: u32) -> u32 {
     let dir = lane / 8u;
     let axis = dir / 2u;
@@ -137,8 +180,11 @@ fn pack_quad(lane: u32, u: u32, v: u32, w: u32, h: u32, cls: u32, origin: u32) -
     xyz[u_axis] = u;
     xyz[v_axis] = v;
 
-    let summary = material_bits(halo_index(xyz));
-    let geom = cell_word(xyz, origin) | ((w - 1u) << 12u) | ((h - 1u) << 15u) |
+    let at = halo_index(xyz);
+    let summary = material_bits(at);
+    var extra = origin;
+    if GLASS && cls == 2u { extra = pane_quad(at, STRIDE[u_axis], STRIDE[v_axis], w, h); }
+    let geom = cell_word(xyz, extra) | ((w - 1u) << 12u) | ((h - 1u) << 15u) |
                (dir << 18u) | (cls << 21u);
     return gs_recolor(geom, summary);
 }
@@ -189,7 +235,15 @@ fn slope_mask(shape: u32, at: u32) -> u32 {
     var mask = shapes[shape].slope;
     for (var dir = 0u; dir < 6u; dir++) {
         let half = shapes[shape].half[dir];
-        if half != 0u && !blocked(at, dir) { mask |= half; }
+        if half == 0u { continue; }
+        let cover = neighbor_coverage(at, dir);
+        if cover == 0u {
+            mask |= half;
+        } else if GLASS && cover == MATCHING_GLASS_FACE {
+            mask |= 1u << (COMPLEMENT_LAST - dir);
+        } else if GLASS && cover != SOLID_FACE && cover != half_coverage(halo[at], dir) {
+            mask |= half;
+        }
     }
     return mask;
 }
@@ -297,7 +351,9 @@ fn emit(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
         let at = halo_index(p);
         let shape = halo[at] & TEMPLATE_SHAPE_MASK;
         var mask = slope_mask(shape, at);
-        let voxel = cell_word(p, origin) | (shape << TEMPLATE_CELL_BITS);
+        var extra = origin;
+        if GLASS && mask != 0u && render_class(halo[at]) == 2u { extra = BLEND_BIT | pane_slope(at); }
+        let voxel = cell_word(p, extra) | (shape << TEMPLATE_CELL_BITS);
         let summary = material_bits(at);
         while mask != 0u {
             let tri = firstTrailingBit(mask);

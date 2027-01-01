@@ -1,9 +1,11 @@
 use glam::{DQuat, DVec3, IVec3};
 use isleward_logic::{
     logic::{
-        LogicWorld, Pose, SpatialId, SpatialSnapshot, StructureCommand,
-        pick::{HitTarget, pick_scene},
+        Control, EditCommand, LogicWorld, Pose, SpatialId, SpatialSnapshot, StructureCommand,
+        WorkshopControl,
+        pick::{HitTarget, brush_hit, pick_scene},
     },
+    material::GLASS,
     part::{PartId, PartType, Placement},
     placement::Action,
 };
@@ -25,6 +27,89 @@ fn check_ray(states: &[SpatialSnapshot], eye: DVec3, ray: DVec3, reach: f64) -> 
     let indexed = pick_scene(states, eye, ray, reach).map(|(s, h)| (s.id, h));
     assert_eq!(indexed, expected, "{eye:?} {ray:?} reach={reach}");
     indexed.map(|(id, _)| id)
+}
+
+#[test]
+fn glass_blocks_picking_and_adds_mass_only_while_installed() -> Result<(), String> {
+    let mut world = LogicWorld::default();
+    let target = world.spawn_rigid(cube(), Pose::IDENTITY, DVec3::ZERO)?;
+    let eye = DVec3::new(0.0625, 0.0625, 1.);
+    let check = |state: SpatialSnapshot, cell: IVec3, kg: f64| {
+        assert_eq!(state.free_mass, Some(kg));
+        let normal = IVec3::Z;
+        let hit = state.pick(eye, DVec3::NEG_Z, 2.).unwrap();
+        assert_eq!(hit.target, HitTarget::Voxel { cell, normal });
+        let brush = brush_hit(&state, eye * 8., DVec3::NEG_Z, 16.).unwrap();
+        assert_eq!((brush.0, brush.1), (cell, normal));
+    };
+    let glass = Symbol::cube(GLASS);
+    let wood = 1.46484375;
+    let both = wood + 4.8828125;
+    for (action, before, after) in [
+        (Action::Place, (IVec3::ZERO, wood), (IVec3::Z, both)),
+        (Action::Dismantle, (IVec3::Z, both), (IVec3::ZERO, wood)),
+    ] {
+        let mut pending = world.step([EditCommand {
+            target,
+            action,
+            material: glass,
+            cells: vec![IVec3::Z],
+        }])?;
+        assert_eq!(pending.accepted.pop().unwrap()?, 1);
+        world.advance_before(pending.tick + action.duration())?;
+        check(world.snapshot(target).unwrap(), before.0, before.1);
+        assert_eq!(world.step([])?.committed, 1);
+        check(world.snapshot(target).unwrap(), after.0, after.1);
+    }
+    Ok(())
+}
+
+#[test]
+fn walk_through_a_glass_partition_only_after_removal() -> Result<(), String> {
+    let mut deck = VoxelModel::empty();
+    let mut edit = deck.begin_edit();
+    edit.fill(
+        IVec3::new(-12, -10, -1),
+        IVec3::new(32, 10, -1),
+        Symbol::cube(34),
+    )
+    .unwrap();
+    let glass = Symbol::cube(GLASS);
+    let cells: Vec<_> = (0..18)
+        .flat_map(|z| (-8..=8).map(move |y| IVec3::new(8, y, z)))
+        .collect();
+    for &cell in &cells {
+        edit.set(cell, glass).unwrap();
+    }
+    edit.publish();
+    let mut world = LogicWorld::default();
+    let target = world.spawn(deck, Pose::IDENTITY)?;
+    world.enable_island(target, IVec3::NEG_Z, DVec3::ZERO)?;
+    world.spawn_player(DVec3::ZERO)?;
+    world.workshop_control(WorkshopControl {
+        movement: Control {
+            direction: DVec3::X,
+            ..Control::default()
+        },
+        ..WorkshopControl::default()
+    });
+    world.advance_before(world.next_tick() + 40)?;
+    let stop = world.player().unwrap().feet;
+    assert!((stop.x - 0.7).abs() < 1e-4, "{stop:?}");
+    let count = cells.len();
+    let mut report = world.step([EditCommand {
+        target,
+        action: Action::Dismantle,
+        material: glass,
+        cells,
+    }])?;
+    assert_eq!(report.accepted.pop().unwrap()?, count);
+    world.advance_before(report.tick + Action::Dismantle.duration())?;
+    assert!((world.player().unwrap().feet.x - stop.x).abs() < 1e-4);
+    assert_eq!(world.step([])?.committed, count);
+    world.advance_before(world.next_tick() + 22)?;
+    assert!(world.player().unwrap().feet.x > 2.);
+    Ok(())
 }
 
 #[test]

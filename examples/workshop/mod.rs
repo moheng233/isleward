@@ -51,10 +51,11 @@ mod tree;
 mod voyage;
 mod weld;
 
-const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--capture-platforms NEW_DIRECTORY | --capture-travel NEW_DIRECTORY | --mechanisms | --capture-mechanisms NEW_DIRECTORY | --capture-rotor NEW_DIRECTORY | --tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; stand on a pad and right-click a highlighted gate with empty hands; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
+const USAGE: &str = "usage: workshop [--aa off|fxaa|smaa] [--ship | --capture-ship NEW_DIRECTORY | --capture-platforms NEW_DIRECTORY | --capture-travel NEW_DIRECTORY | --mechanisms | --capture-mechanisms NEW_DIRECTORY | --capture-rotor NEW_DIRECTORY | --tree | --capture-tree NEW_DIRECTORY | --capture-forest NEW_DIRECTORY | --capture-dir NEW_DIRECTORY | --capture-transactions NEW_DIRECTORY | --capture-ao NEW_DIRECTORY | --capture-materials NEW_DIRECTORY | --capture-physics NEW_DIRECTORY | --capture-gravity NEW_DIRECTORY | --capture-weld NEW_DIRECTORY | --capture-inspector NEW_DIRECTORY | --window-check]; tree modes accept --set name=value; stand on a pad and right-click a highlighted gate with empty hands; F4 toggles camera; F6 cycles AA; Shift+P physics inspector";
 
 enum Mode {
     WindowCheck,
+    Ship,
     Capture(audit::Capture, PathBuf),
     Physics(PathBuf),
     Mechanisms(Option<PathBuf>),
@@ -101,6 +102,10 @@ fn parse_args(
             mode = Some(Mode::WindowCheck);
             continue;
         }
+        if name == "--ship" {
+            mode = Some(Mode::Ship);
+            continue;
+        }
         if name == "--mechanisms" {
             mode = Some(Mode::Mechanisms(None));
             continue;
@@ -130,6 +135,7 @@ fn parse_args(
             continue;
         }
         let capture = match name {
+            "--capture-ship" => audit::Capture::Ship,
             "--capture-platforms" => audit::Capture::Platforms,
             "--capture-travel" => audit::Capture::Travel,
             "--capture-forest" => audit::Capture::Forest,
@@ -177,6 +183,7 @@ pub fn run() -> GameResult {
             }
             planted
         }
+        Some(Mode::Ship) => platforms::shipyard().map_err(BootError::Config)?,
         None => platforms::load().map_err(BootError::Config)?,
         Some(Mode::WindowCheck) => {
             tree::Planted::load(tree::Planting::Islands).map_err(BootError::Config)?
@@ -359,6 +366,7 @@ impl Workshop {
     ) -> Self {
         let mut camera = Camera::new(DVec3::ZERO);
         camera.resize(w, h);
+        let initial_focus = planted.as_ref().and_then(|(p, _)| p.initial_focus);
         let voyage = planted
             .as_ref()
             .and_then(|(p, _)| p.gates)
@@ -428,6 +436,9 @@ impl Workshop {
             renderer: None,
         };
         host.home();
+        if let Some(focus) = initial_focus {
+            host.camera.look_at(focus);
+        }
         host
     }
     fn home(&mut self) {
@@ -1456,6 +1467,8 @@ mod tests {
         let (mode, aa) = parse(&["--aa", "off", "--window-check"]).unwrap();
         assert!(matches!(mode, Some(Mode::WindowCheck)));
         assert_eq!(aa, AntiAliasing::Off);
+        let (mode, _) = parse(&["--ship"]).unwrap();
+        assert!(matches!(mode, Some(Mode::Ship)));
         let (mode, _) = parse(&["--set", "height=5m", "--tree", "--set", "yaw=-90deg"]).unwrap();
         assert!(
             matches!(mode, Some(Mode::Tree(None, vars)) if vars == ["height=5m", "yaw=-90deg"])
@@ -1472,6 +1485,7 @@ mod tests {
 
         for flag in [
             "--capture-dir",
+            "--capture-ship",
             "--capture-platforms",
             "--capture-travel",
             "--capture-rotor",
@@ -1490,6 +1504,7 @@ mod tests {
             assert!(matches!(
                 (flag, capture),
                 ("--capture-dir", audit::Capture::Brush)
+                    | ("--capture-ship", audit::Capture::Ship)
                     | ("--capture-platforms", audit::Capture::Platforms)
                     | ("--capture-travel", audit::Capture::Travel)
                     | ("--capture-rotor", audit::Capture::Rotor)
@@ -1509,6 +1524,8 @@ mod tests {
             &["--tree", "--set", "seed"],
             &["--capture-tree", "--tree"],
             &["--tree", "--window-check"],
+            &["--ship", "--tree"],
+            &["--capture-ship"],
             &["--tree", "--mechanisms"],
             &["--capture-mechanisms", "--mechanisms"],
             &["--mechanisms", "--capture-mechanisms", "rig"],

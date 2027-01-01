@@ -29,6 +29,13 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> records: array<DrawRecord>;
 @group(0) @binding(5) var<uniform> params: Params;
 
+fn record(origin: vec4i, word: u32) -> DrawRecord {
+    // 玻璃占用局部坐标的高位标记窗框，八分体信息取自源块。
+    let octant = (vec3u(u32(origin.w)) >> vec3u(0u, 1u, 2u)) & vec3u(1u);
+    let offset = select(vec3i(0), vec3i(octant) * 8, (word & BLEND_BIT) != 0u);
+    return DrawRecord(origin.xyz + offset, word);
+}
+
 @compute @workgroup_size(64)
 fn compact(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
     let total = directory[params.chunks];
@@ -43,13 +50,13 @@ fn compact(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index)
        chunk.quads > total.quads - chunk.quad_base || chunk.slopes > total.slopes - chunk.slope_base {
         return;
     }
-    let base = origins[group.x].xyz;
+    let origin = origins[group.x];
     for (var i = lane; i < chunk.quads; i += 64u) {
         let at = chunk.quad_base + i;
-        records[at] = DrawRecord(base, quads[at]);
+        records[at] = record(origin, quads[at]);
     }
     for (var i = lane; i < chunk.slopes; i += 64u) {
         let at = chunk.slope_base + i;
-        records[total.quads + at] = DrawRecord(base, slopes[at]);
+        records[total.quads + at] = record(origin, slopes[at]);
     }
 }

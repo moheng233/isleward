@@ -79,6 +79,39 @@ impl Workshop {
         self.apply_ui()
     }
 
+    pub(in crate::workshop) fn check_materials(
+        &mut self,
+        mut draw: impl FnMut(&mut Workshop, &str) -> GameResult,
+    ) -> GameResult {
+        use isleward_logic::material::{GLASS, ROCK};
+        let menu = self.library.unwrap();
+        self.check_controls_at(
+            1.,
+            &library_controls(BuildItem::Voxel, self.catalog.is_some()),
+        );
+        let initial = (self.brush.material, self.brush.form);
+        let glass = MATERIALS.iter().position(|(m, _)| m.slot == GLASS).unwrap();
+        self.click_ui(Choice::Material(glass).id())?;
+        assert_eq!(self.preview().symbol.material(), GLASS);
+        for (key, slot) in [(KeyCode::ArrowUp, ROCK), (KeyCode::ArrowDown, GLASS)] {
+            assert!(self.library_key(menu, key)?);
+            assert!(self.library_key(menu, KeyCode::Enter)?);
+            assert_eq!(self.preview().symbol.material(), slot);
+        }
+        for form in Form::ALL {
+            self.click_ui(Choice::Shape(form).id())?;
+            let preview = self.preview();
+            assert_eq!(preview.symbol.material(), GLASS);
+            assert_eq!(preview.symbol.state(), form.state(preview.pose));
+            if form == Form::Ramp {
+                draw(self, "library-glass")?;
+            }
+        }
+        self.click_ui(Choice::Material(initial.0).id())?;
+        self.click_ui(Choice::Shape(initial.1).id())?;
+        Ok(())
+    }
+
     pub(in crate::workshop) fn check_controls(
         &mut self,
         ctx: &Context,
@@ -202,15 +235,18 @@ pub(in crate::workshop) fn check_browser(h: &mut Workshop, ctx: &Context) -> Gam
     Ok(())
 }
 
+fn library_controls(page: BuildItem, has_parts: bool) -> Vec<(String, Message)> {
+    choices(page, has_parts)
+        .map(|c| (c.id(), Message::Choose(c)))
+        .collect()
+}
+
 pub(in crate::workshop) fn check_clicks(h: &mut Workshop, ctx: &mut Context) -> GameResult {
     let mut reached = std::collections::BTreeSet::new();
     let page = h.library.unwrap().page();
     let has_parts = h.catalog.is_some();
     h.refresh_overlay()?;
-    let controls: Vec<_> = choices(page, has_parts)
-        .map(|c| (c.id(), Message::Choose(c)))
-        .collect();
-    h.check_controls(ctx, &controls);
+    h.check_controls(ctx, &library_controls(page, has_parts));
     let select = |h: &mut Workshop, choice: Choice| -> GameResult {
         h.refresh_overlay()?;
         h.click_ui(choice.id())?;

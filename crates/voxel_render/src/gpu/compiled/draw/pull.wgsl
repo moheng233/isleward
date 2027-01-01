@@ -5,6 +5,13 @@ struct DrawRecord {
     word: u32,
 }
 
+// 0 opaque, 1 glass, default both for wireframe.
+override FILTER_GLASS: u32 = 2u;
+
+fn reject_layer(word: u32) -> bool {
+    return FILTER_GLASS < 2u && ((word & BLEND_BIT) != 0u) != (FILTER_GLASS == 1u);
+}
+
 @group(0) @binding(1) var<storage, read> templates: array<u32>;
 @group(1) @binding(0) var<storage, read> records: array<DrawRecord>;
 @group(1) @binding(1) var<storage, read> page1: array<DrawRecord>;
@@ -25,7 +32,12 @@ fn load_quad(i: u32) -> DrawRecord {
 }
 
 fn cell(word: u32) -> vec3i {
-    return vec3i((vec3u(word) >> vec3u(0u, 4u, 8u)) & vec3u(15u));
+    let mask = select(15u, 7u, (word & BLEND_BIT) != 0u);
+    return vec3i((vec3u(word) >> vec3u(0u, 4u, 8u)) & vec3u(mask));
+}
+
+fn pane_bits(word: u32) -> u32 {
+    return ((word >> 3u) & 1u) | ((word >> 6u) & 2u) | ((word >> 9u) & 4u);
 }
 
 fn finish(base: vec3i, offset: vec3i, local_normal: vec3f, word: u32) -> VsOut {
@@ -40,11 +52,11 @@ fn finish(base: vec3i, offset: vec3i, local_normal: vec3f, word: u32) -> VsOut {
     let origin = ((base & vec3i(i32(MATERIAL_WRAP) - 1)) ^ half_span) - half_span;
     let point = vec3f(origin + offset);
     let uv = surface_uv(point, local_normal);
-    return VsOut(clip, normal, mat, uv, entity.local_to_world_normal * -relative);
+    return VsOut(clip, normal, mat, uv, entity.local_to_world_normal * -relative, vec4f(1.0));
 }
 
 fn degenerate() -> VsOut {
-    return VsOut(vec4f(2.0, 0.0, 0.0, 1.0), vec3f(0.0), 256u, vec2f(0.0), vec3f(0.0));
+    return VsOut(vec4f(2.0, 0.0, 0.0, 1.0), vec3f(0.0), 256u, vec2f(0.0), vec3f(0.0), vec4f(1.0));
 }
 
 // Right-handed outward winding for either sign; u×v is +axis by the
@@ -59,7 +71,7 @@ const LINE_VERTICES: array<u32, 6> = array<u32, 6>(0u, 1u, 1u, 2u, 2u, 0u);
 fn quad_vertex(vi: u32, ii: u32) -> VsOut {
     let rec = load_quad(ii);
     let dir = (rec.word >> 18u) & 7u;
-    if dir >= 6u {
+    if dir >= 6u || reject_layer(rec.word) {
         return degenerate();
     }
     let axis = dir >> 1u;
@@ -69,19 +81,27 @@ fn quad_vertex(vi: u32, ii: u32) -> VsOut {
     let corner = CORNERS[select(REVERSED[vi], vi, pos != 0u)];
     var xyz = cell(rec.word);
     xyz[axis] += i32(pos);
-    xyz[u] += corner.x * i32(((rec.word >> 12u) & 7u) + 1u);
-    xyz[v] += corner.y * i32(((rec.word >> 15u) & 7u) + 1u);
+    let size = vec2i((vec2u(rec.word) >> vec2u(12u, 15u)) & vec2u(7u)) + vec2i(1);
+    let p = corner * size;
+    xyz[u] += p.x;
+    xyz[v] += p.y;
 
     var n = vec3f(0.0);
     n[axis] = select(-1.0, 1.0, pos != 0u);
-    return finish(rec.base, xyz, n, rec.word);
+    var out = finish(rec.base, xyz, n, rec.word);
+    if FILTER_GLASS == 1u {
+        let mask = pane_bits(rec.word) | (((rec.word >> 21u) & 1u) << 3u);
+        let border = (vec4u(mask) & vec4u(1u, 2u, 4u, 8u)) != vec4u(0u);
+        out.frame = select(vec4f(1.0), vec4f(vec4i(p.x, size.x - p.x, p.y, size.y - p.y)), border);
+    }
+    return out;
 }
 
 fn template_vertex(vi: u32, ii: u32) -> VsOut {
     let rec = records[ii];
     let shape_triangle = (rec.word >> TEMPLATE_CELL_BITS) & TEMPLATE_INDEX_MASK;
     let t = templates[shape_triangle];
-    if t == 0u {
+    if t == 0u || reject_layer(rec.word) {
         return degenerate();
     }
     // Three 1-bit XYZ corners (sourced from SHAPE_TEMPLATES), then the
@@ -89,7 +109,14 @@ fn template_vertex(vi: u32, ii: u32) -> VsOut {
     let bits = t >> (vi * 3u);
     let corner = vec3i((vec3u(bits) >> vec3u(0u, 1u, 2u)) & vec3u(1u));
     let n = vec3f((vec3u(t) >> vec3u(9u, 11u, 13u)) & vec3u(3u)) - vec3f(1.0);
-    return finish(rec.base, cell(rec.word) + corner, n, rec.word);
+    var out = finish(rec.base, cell(rec.word) + corner, n, rec.word);
+    let side = pane_bits(rec.word);
+    if FILTER_GLASS == 1u && side != 0u {
+        let dir = side - 1u;
+        let d = corner[dir >> 1u];
+        out.frame.x = f32(select(d, 1 - d, (dir & 1u) != 0u));
+    }
+    return out;
 }
 
 @vertex

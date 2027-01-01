@@ -6,10 +6,10 @@
 //!
 //! - 轴向 quad：`x:4 y:4 z:4 width-1:3 height-1:3 dir:3 class:2`；方向为
 //!   `-X,+X,-Y,+Y,-Z,+Z`；对轴 `a`，宽、高分别沿 `(a+1)%3`、`(a+2)%3`。
-//! - 模板三角：`x:4 y:4 z:4 geometry:6 triangle:4 0:1`；材质取自对应源格。
+//! - 模板三角：`x:4 y:4 z:4 geometry:6 triangle:4 glass:1`；材质取自对应源格。
 //!
 //! 两者的高 9 位携带 [`super::material`] 的有效摘要（包括材质 0）。完整轴面按
-//! 渲染类别和材质贪婪合并。只有全覆盖的 Opaque 邻面遮挡；
+//! 渲染类别和材质贪婪合并。全覆盖的 Opaque 邻面遮挡，玻璃模式还剔除同材质内面；
 //! 模板流含斜面和未遮挡的轴向半面。
 
 use super::material;
@@ -33,9 +33,12 @@ pub(crate) const TEMPLATE_SHAPE_BITS: u32 = 6;
 pub(crate) const TEMPLATE_SHAPES: usize = 1 << TEMPLATE_SHAPE_BITS;
 pub(crate) const TRIANGLES_PER_CELL: usize = 16;
 pub(crate) const TEMPLATE_INDEX_MASK: u32 = (TEMPLATE_SHAPES * TRIANGLES_PER_CELL - 1) as u32;
+const BLEND_BIT: u32 = (RenderClass::Blend as u32) << 21;
 const _: () = assert!(
     SHAPE_COUNT <= MAX_SHAPES
         && MAX_SHAPES == TEMPLATE_SHAPES
+        && BLEND_BIT == 1 << 22
+        && TEMPLATE_INDEX_MASK << TEMPLATE_CELL_BITS & BLEND_BIT == 0
         && TEMPLATE_INDEX_MASK << TEMPLATE_CELL_BITS & !material::GEOMETRY_MASK == 0
 );
 /// 每块最多 48 个切片，每个切片最多 64 个矩形。
@@ -154,7 +157,12 @@ pub(in crate::gpu) struct MeshScratch {
 
 impl MeshCompiler {
     /// 按渲染类别和材质合并完整轴面；所有成功写出的图元都携带有效材质摘要。
+    #[cfg(test)]
     pub fn new(device: &wgpu::Device) -> Result<Self, Error> {
+        Self::with_glass(device, false)
+    }
+
+    pub(in crate::gpu) fn with_glass(device: &wgpu::Device, glass: bool) -> Result<Self, Error> {
         let limits = device.limits();
         for (name, actual, required) in [
             (
@@ -236,7 +244,7 @@ impl MeshCompiler {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Chunk8 surface compiler"),
-            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source(glass).into()),
         });
         let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -497,6 +505,13 @@ fn shape_lookup() -> Result<[[u32; 8]; MAX_SHAPES], Error> {
                 dest[1] |= 1 << tri;
             } else if dest[0] & (1 << face) == 0 {
                 dest[2 + face] |= 1 << tri;
+                // 对面使用同一对局部轴。三角形覆盖相同三角才可互相遮挡。
+                let axis = face / 2;
+                for vertex in template.triangles[tri].vertices {
+                    let u = vertex[(axis + 1) % 3] as u32;
+                    let v = vertex[(axis + 2) % 3] as u32;
+                    dest[0] |= (1 << (u + 2 * v)) << (6 + 4 * face);
+                }
             }
         }
     }
@@ -508,14 +523,18 @@ pub(crate) fn template_abi_wgsl() -> String {
         "const TEMPLATE_CELL_BITS: u32 = {TEMPLATE_CELL_BITS}u;
          const TEMPLATE_SHAPE_BITS: u32 = {TEMPLATE_SHAPE_BITS}u;
          const TEMPLATE_SHAPE_MASK: u32 = {}u;
-         const TEMPLATE_INDEX_MASK: u32 = {TEMPLATE_INDEX_MASK}u;\n",
+         const TEMPLATE_INDEX_MASK: u32 = {TEMPLATE_INDEX_MASK}u;
+         const COMPLEMENT_LAST: u32 = {}u;
+         const BLEND_BIT: u32 = {BLEND_BIT}u;\n",
         TEMPLATE_SHAPES - 1,
+        TRIANGLES_PER_CELL - 1,
     )
 }
 
-fn shader_source() -> String {
+fn shader_source(glass: bool) -> String {
     format!(
         "{}{}
+         const GLASS: bool = {glass};
          const HALO_LEN: u32 = {HALO_LEN}u;
          const HALO_WORDS: u32 = {HALO_WORDS}u;
          const OCTANT_MASK: u32 = {OCTANT_MASK}u;
@@ -566,7 +585,7 @@ mod tests {
             }
             assert_eq!(seen >> TRIANGLES_PER_CELL, 0);
         }
-        let module = naga::front::wgsl::parse_str(&shader_source()).unwrap();
+        let module = naga::front::wgsl::parse_str(&shader_source(true)).unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::default(),

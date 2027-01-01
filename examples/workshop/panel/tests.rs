@@ -79,8 +79,17 @@ fn shaped_labels_fit_their_panels() {
             assert!(text.line(16., &label).width <= 172., "{label}");
         }
     }
-    for (_, name) in MATERIALS {
+    for (m, name) in MATERIALS {
         assert!(text.line(16., name).width <= 172., "{name}");
+        let density = format!("{:.0} kg/m³", density(MaterialId(m.slot)));
+        let columns = library::MATERIAL_COLUMNS as f32;
+        let card_width = (612. - (columns - 1.) * 10.) / columns;
+        let text_width = card_width - 52. - 6.;
+        assert!(
+            text.line(17., name).width + 5. + 16. <= text_width,
+            "{name}"
+        );
+        assert!(text.line(13., &density).width <= text_width, "{density}");
     }
     for kind in fittings::Kind::ALL {
         let (first, note) = kind.details();

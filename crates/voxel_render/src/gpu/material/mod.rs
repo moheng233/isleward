@@ -1,8 +1,10 @@
 use std::fmt::Write;
 
 use bytemuck::{Pod, Zeroable};
-use voxel::Slot;
+use voxel::{Slot, Symbol, surface_ir::codec::RenderClass};
 use wgpu::{ShaderStages, util::DeviceExt};
+
+use crate::scene::MaterialBuildRules;
 
 mod textures;
 use textures::Tiles;
@@ -27,6 +29,7 @@ impl Material {
 #[derive(Clone, Copy, Debug)]
 pub enum Surface {
     Solid,
+    Glass,
     Tiled {
         tile: Tile,
         period_voxels: u32,
@@ -50,11 +53,12 @@ pub enum TileMapping {
     QuarterTurnPatches,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Bucket {
     #[default]
     Simple,
     Extended,
+    MixedGlass,
 }
 
 struct Program {
@@ -146,6 +150,7 @@ impl Material {
         }
         let (program, layer, scale, tint, sheen) = match self.surface {
             Surface::Solid => (SOLID, 0, 0., false, 0.),
+            Surface::Glass => (SOLID, 0, 0., false, 0.),
             Surface::Tiled {
                 tile,
                 period_voxels,
@@ -187,7 +192,11 @@ impl Material {
                 scale,
                 sheen,
             },
-            program.bucket,
+            if matches!(self.surface, Surface::Glass) {
+                Bucket::MixedGlass
+            } else {
+                program.bucket
+            },
         ))
     }
 }
@@ -196,29 +205,44 @@ type Table = [GpuMaterial; 256];
 pub(super) const TABLE_BYTES: u64 = size_of::<Table>() as u64;
 const _: () = assert!(TABLE_BYTES == 8192);
 
-#[derive(Default)]
-pub(super) struct Complexity([u64; 4]);
+pub(super) struct Complexity {
+    slots: [Bucket; 256],
+    highest: Bucket,
+}
 
 impl Complexity {
     pub(super) fn simple_only(&self) -> bool {
-        self.0 == [0; 4]
+        self.highest == Bucket::Simple
+    }
+
+    pub(super) fn build_rules(&self) -> MaterialBuildRules {
+        MaterialBuildRules {
+            classes: self.slots.map(|bucket| match bucket {
+                Bucket::MixedGlass => RenderClass::Blend,
+                _ => RenderClass::Opaque,
+            }),
+        }
     }
 
     pub(super) fn classify(&self, slot: &Slot) -> Bucket {
-        let extended = |id: u8| self.0[usize::from(id / 64)] & (1 << (id % 64)) != 0;
-        let complex = match slot {
-            Slot::Empty => false,
-            Slot::Uniform(full) => extended(full.symbol().material()),
+        let classify = |sym: Symbol| self.slots[usize::from(sym.material())];
+        match slot {
+            Slot::Empty => Bucket::Simple,
+            Slot::Uniform(full) => classify(full.symbol()),
             Slot::Chunk(chunk) => {
                 let table = chunk.slots();
-                (0..table.len())
-                    .any(|i| extended(table.symbol_of(i as u16).expect("live slot").material()))
+                let mut bucket = Bucket::Simple;
+                for i in 0..table.len() {
+                    let sym = table.symbol_of(i as u16).expect("live slot");
+                    if sym != Symbol::AIR {
+                        bucket = bucket.max(classify(sym));
+                        if bucket == self.highest {
+                            break;
+                        }
+                    }
+                }
+                bucket
             }
-        };
-        if complex {
-            Bucket::Extended
-        } else {
-            Bucket::Simple
         }
     }
 }
@@ -236,7 +260,10 @@ fn encode(materials: &[Material]) -> Result<(Table, Complexity, Tiles), String> 
             sheen: 0.,
         }
     });
-    let mut complexity = Complexity::default();
+    let mut complexity = Complexity {
+        slots: [Bucket::Simple; 256],
+        highest: Bucket::Simple,
+    };
     let mut used = [false; 256];
     let mut tiles = Tiles::default();
     for &material in materials {
@@ -246,9 +273,8 @@ fn encode(materials: &[Material]) -> Result<(Table, Complexity, Tiles), String> 
         }
         let (row, bucket) = material.encode(&mut tiles)?;
         table[i] = row;
-        if bucket == Bucket::Extended {
-            complexity.0[i / 64] |= 1 << (i % 64);
-        }
+        complexity.slots[i] = bucket;
+        complexity.highest = complexity.highest.max(bucket);
     }
     Ok((table, complexity, tiles))
 }

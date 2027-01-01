@@ -16,4 +16,10 @@ pub trait GeometryPass {
         target: &GBuffer,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     );
+
+    fn has_transparency(&self) -> bool {
+        false
+    }
+
+    fn draw_transparency(&self, _pass: &mut wgpu::RenderPass<'_>, _format: wgpu::TextureFormat) {}
 }

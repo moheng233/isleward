@@ -131,15 +131,39 @@ impl SceneView {
         } else {
             (&self.resolve, Pass::Resolve)
         };
-        if let Some(aa) = &self.aa {
-            lighting.draw_with_timestamp_writes(encoder, &aa.scene, gpu.render(pass));
-            aa.encode(encoder, output, gpu, timing.end);
+        let lit = self.aa.as_ref().map_or(output, |aa| &aa.scene);
+        let mut end = timing.end;
+        let transparent = scene.has_transparency();
+        let timestamps = if transparent || self.aa.is_some() {
+            gpu.render(pass)
         } else {
-            lighting.draw_with_timestamp_writes(
-                encoder,
-                output,
-                timing.end.or_else(|| gpu.render(pass)),
-            );
+            end.take().or_else(|| gpu.render(pass))
+        };
+        lighting.draw_with_timestamp_writes(encoder, lit, timestamps);
+        if transparent {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Transparent surfaces"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: lit,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.target.depth_view(),
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                timestamp_writes: if self.aa.is_none() { end.take() } else { None },
+                ..Default::default()
+            });
+            scene.draw_transparency(&mut pass, self.format);
+        }
+        if let Some(aa) = &self.aa {
+            aa.encode(encoder, output, gpu, end);
         }
     }
 }

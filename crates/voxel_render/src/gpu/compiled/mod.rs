@@ -195,6 +195,7 @@ pub struct GpuScene {
     draw: Draw,
     workspace: Workspace,
     entities: BTreeMap<u64, ResidentEntity>,
+    glass_pages: Vec<(u64, DrawPageKey)>,
     stats: SceneStats,
     failed: Option<FailedRequest>,
     stream_failed: Option<(u64, Weak<ModelVersion>, CompiledSceneError)>,
@@ -222,17 +223,24 @@ impl GpuScene {
         device: &wgpu::Device,
         content: Option<(&wgpu::Queue, &[Material])>,
     ) -> Result<Self, CompiledSceneError> {
-        let workspace = Workspace::new(device)?;
-        let compiler = MeshCompiler::new(device)
-            .map_err(|error| CompiledSceneError::new(error.to_string()))?;
         let draw = Draw::with_materials(device, content)
             .map_err(|error| CompiledSceneError::new(error.to_string()))?;
+        let rules = draw.materials.complexity.build_rules();
+        let compiler = MeshCompiler::with_glass(
+            device,
+            rules
+                .classes
+                .contains(&voxel::surface_ir::codec::RenderClass::Blend),
+        )
+        .map_err(|error| CompiledSceneError::new(error.to_string()))?;
+        let workspace = Workspace::new(device, rules)?;
         Ok(Self {
             device: device.clone(),
             compiler,
             draw,
             workspace,
             entities: BTreeMap::new(),
+            glass_pages: Vec::new(),
             stats: SceneStats::default(),
             failed: None,
             stream_failed: None,
@@ -612,9 +620,13 @@ impl GpuScene {
         stats.slopes = 0;
         stats.extended_records = 0;
         stats.geometry_bytes = 0;
-        for entity in self.entities.values() {
+        self.glass_pages.clear();
+        for (&id, entity) in &self.entities {
             stats.pages += entity.pages.len();
-            for page in entity.pages.values() {
+            for (&key, page) in &entity.pages {
+                if page.batches.iter().any(|b| b.has_glass) {
+                    self.glass_pages.push((id, key));
+                }
                 stats.chunks += page.chunks;
                 stats.quads += page.quads;
                 stats.slopes += page.slopes;
@@ -707,6 +719,21 @@ impl GpuScene {
         );
     }
 
+    fn visible_glass(&self) -> impl Clone + Iterator<Item = (&EntityDraw, &draw::BatchDraw)> {
+        self.glass_pages
+            .iter()
+            .filter_map(|(id, key)| {
+                let entity = &self.entities[id];
+                entity.draw.page_test()(*key).then(|| (&entity.draw, &entity.pages[key]))
+            })
+            .flat_map(|(entity, page)| {
+                page.batches
+                    .iter()
+                    .filter(|b| b.has_glass)
+                    .map(move |batch| (entity, batch))
+            })
+    }
+
     pub fn set_wireframe(&mut self, enabled: bool) {
         self.draw.set_wireframe(enabled);
     }
@@ -748,6 +775,14 @@ impl render_view::GeometryPass for GpuScene {
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         self.draw_with(encoder, target, timestamps, |_| {});
+    }
+
+    fn has_transparency(&self) -> bool {
+        self.visible_glass().next().is_some()
+    }
+
+    fn draw_transparency(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat) {
+        self.draw.render_glass(pass, format, self.visible_glass());
     }
 }
 

@@ -66,7 +66,7 @@ fn compiled_draw_wgsl_validates() {
     let lighting =
         "fn shade_model(normal: vec3f, albedo: vec3f) -> vec4f { return vec4f(albedo, 1.0); }";
     for source in [
-        COMPACT_WGSL,
+        &compact_shader_source(),
         &pull_shader_source(),
         &model::shader_source(lighting),
     ] {

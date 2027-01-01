@@ -30,6 +30,53 @@ fn paint(model: &mut VoxelModel, cells: &[(I3, Symbol)]) {
     edit.publish();
 }
 
+#[test]
+fn glass_compilation_preserves_touching_solids_and_culls_matching_half_faces_across_pages() {
+    use crate::gpu::material::Surface;
+    use render_view::GeometryPass;
+    use voxel::Shape;
+
+    let gpu = HeadlessContext::create().unwrap();
+    let glass = [0, 255].map(|slot| Material {
+        slot,
+        color: [0.2, 0.5, 0.7],
+        surface: Surface::Glass,
+    });
+    let mut scene = GpuScene::with_materials(&gpu.device, &gpu.queue, &glass).unwrap();
+    let mut model = VoxelModel::empty();
+    let mut pair = |left: Symbol, right: Symbol, visible: bool| {
+        paint(&mut model, &[(I3::NEG_Y, left), (I3::ZERO, right)]);
+        preparation(
+            &gpu,
+            &mut scene,
+            &[SceneEntity {
+                id: SHIP,
+                model: &model,
+                pose: RigidPose::default(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(scene.has_transparency(), visible);
+        let stats = scene.stats();
+        (stats.quads, stats.slopes)
+    };
+    let wall = Symbol::cube(91);
+    let ramp = |shape: Shape, slot| Symbol::from_geometry(shape.as_u8(), slot);
+    assert_eq!(pair(wall, wall, false), (10, 0));
+    for m in glass {
+        let pane = Symbol::cube(m.slot);
+        assert_eq!(pair(wall, pane, true), (11, 0));
+        assert_eq!(pair(pane, pane, true), (10, 0));
+        let slope = ramp(Shape::RampUpXPos, m.slot);
+        let mirror = ramp(Shape::RampUpXNeg, m.slot);
+        assert_eq!(pair(pane, slope, true), (7, 4));
+        assert_eq!(pair(slope, pane, true), (7, 4));
+        assert_eq!(pair(slope, slope, true), (4, 6));
+        assert_eq!(pair(slope, mirror, true), (4, 8));
+        assert_eq!(pair(wall, wall, false), (10, 0));
+    }
+}
+
 fn inputs<'a>(
     ship: &'a VoxelModel,
     other: &'a VoxelModel,

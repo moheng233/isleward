@@ -726,4 +726,12 @@ impl GeometryPass for RenderScene {
             }
         });
     }
+
+    fn has_transparency(&self) -> bool {
+        self.voxels.has_transparency()
+    }
+
+    fn draw_transparency(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat) {
+        self.voxels.draw_transparency(pass, format);
+    }
 }

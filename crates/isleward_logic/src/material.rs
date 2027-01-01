@@ -1,4 +1,6 @@
-pub use isleward_defs::material::{GRASS, MATERIALS, OAK, ROCK, SOIL, STEEL_PANEL, TIMBER_PANEL};
+pub use isleward_defs::material::{
+    GLASS, GRASS, MATERIALS, OAK, ROCK, SOIL, STEEL_PANEL, TIMBER_PANEL,
+};
 use isleward_physics::CELL;
 use voxel::{MaterialId, Symbol};
 
@@ -39,6 +41,7 @@ mod tests {
             (ROCK, 5.2734375),
             (SOIL, 3.125),
             (GRASS, 2.734375),
+            (GLASS, 4.8828125),
             (21, 15.33203125),
             (31, 1.953125),
         ] {
@@ -54,6 +57,20 @@ mod tests {
         ] {
             let symbol = Symbol::from_geometry(shape.as_u8(), ROCK);
             assert_eq!(mass_kg(symbol) * 32_768., kg);
+        }
+    }
+
+    #[test]
+    fn glass_mass_follows_each_oriented_shape() {
+        for (shapes, fraction) in [
+            (Shape::ramps().as_slice(), 0.5),
+            (Shape::outer_corners().as_slice(), 1. / 3.),
+            (Shape::inner_corners().as_slice(), 2. / 3.),
+        ] {
+            for shape in shapes {
+                let glass = Symbol::from_geometry(shape.as_u8(), GLASS);
+                assert_eq!(mass_kg(glass), 4.8828125 * fraction);
+            }
         }
     }
 

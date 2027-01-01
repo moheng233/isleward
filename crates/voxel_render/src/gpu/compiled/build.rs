@@ -152,7 +152,10 @@ struct InFlight<T> {
 }
 
 impl Workspace {
-    pub(super) fn new(device: &wgpu::Device) -> Result<Self, CompiledSceneError> {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        rules: MaterialBuildRules,
+    ) -> Result<Self, CompiledSceneError> {
         let limits = device.limits();
         let max_binding = limits
             .max_storage_buffer_binding_size
@@ -174,7 +177,7 @@ impl Workspace {
             max_binding,
             input: BatchInput::new(device)?,
             edit_scratch: None,
-            classes: MaterialBuildRules::default().classes,
+            classes: rules.classes,
             last_submission: 0,
             stream: None,
             compacts: VecDeque::new(),

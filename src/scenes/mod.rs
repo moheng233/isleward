@@ -1,4 +1,4 @@
-use isleward_logic::material::{GRASS, OAK, ROCK, SOIL, STEEL_PANEL, TIMBER_PANEL};
+use isleward_logic::material::{GLASS, GRASS, OAK, ROCK, SOIL, STEEL_PANEL, TIMBER_PANEL};
 use isleward_render::{Material, Surface, Tile, TileMapping};
 
 pub mod fittings;
@@ -26,7 +26,7 @@ const fn tiled(
     }
 }
 
-pub const MATERIALS: [(Material, &str); 6] = [
+pub const MATERIALS: [(Material, &str); isleward_logic::material::MATERIALS.len()] = [
     (
         tiled(
             OAK,
@@ -93,6 +93,14 @@ pub const MATERIALS: [(Material, &str); 6] = [
         ),
         "草块",
     ),
+    (
+        Material {
+            slot: GLASS,
+            color: [0.18, 0.58, 0.74],
+            surface: Surface::Glass,
+        },
+        "玻璃",
+    ),
 ];
 
 pub fn scene_materials() -> Vec<Material> {
@@ -119,13 +127,18 @@ fn construction_library_matches_registered_materials_without_scenery_paint() {
     use std::collections::BTreeSet;
     let expected = isleward_logic::material::MATERIALS.map(|spec| spec.slot);
     let actual = MATERIALS.map(|(m, _)| m.slot);
-    assert_eq!(BTreeSet::from(actual), BTreeSet::from(expected));
+    assert_eq!(actual, expected);
     let scene = scene_materials();
     let slots: BTreeSet<_> = scene.iter().map(|m| m.slot).collect();
     assert_eq!(slots.len(), scene.len());
     for (m, _) in MATERIALS {
         assert!(slots.contains(&m.slot));
         let expected = match m.slot {
+            GLASS => {
+                assert!(matches!(m.surface, Surface::Glass));
+                assert_eq!(m.color, [0.18, 0.58, 0.74]);
+                continue;
+            }
             ROCK | SOIL => (32, TileMapping::MirrorPatchesU),
             GRASS => (32, TileMapping::QuarterTurnPatches),
             _ => (16, TileMapping::Repeat),
